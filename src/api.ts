@@ -4,7 +4,11 @@ import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscripti
 import { buildConfig, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { exportPreflight, negotiateExport, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
 import { migrateExportClientProfile, parseExportNegotiation } from './export-client-profiles';
-import { confirmedDeadLetterId, discardSourceDeadLetter, replaySourceDeadLetter, sourceDeadLetterQueue, sourceDeliveryStatus } from './source-change-delivery';
+import { confirmedDeadLetterId, discardSourceDeadLetter, sourceDeadLetterQueue, sourceDeliveryStatus } from './source-change-delivery';
+import { CapacityRevisionConflict } from './capacity-alerts';
+import { CapacityKeyConflict, capacityRetryIdentity } from './capacity-retries';
+import { cleanupEffectQuery, cleanupEscalationComparison, cleanupEscalationEffect } from './cleanup-effectiveness';
+import { previewRedriveDigest } from './redrive-digest';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -463,6 +467,7 @@ const routes: Record<string, Handler> = {
     const request = parseExportNegotiation(ctx.data, ctx.request.headers.get('User-Agent'));
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
     const { report, nodes } = negotiateExport(inventory, request, settings, ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.());
+    ctx.env.CLOUD?.recordNegotiationAudit?.({ ...report, download: request.download });
     if (!request.download) return ok(report);
     if (!nodes.length) return fail('没有可按协商策略导出的节点', 409, { report });
     const singbox = report.format === 'singbox';
@@ -470,6 +475,24 @@ const routes: Record<string, Handler> = {
       `subhub-${report.profileId}.${singbox ? 'json' : 'yaml'}`, true);
     response.headers.set('X-Subhub-Export-Selection', report.outcome);
     response.headers.set('X-Subhub-Export-Excluded', String(report.excluded.length));
+    return response;
+  },
+  'GET /api/export/profiles/audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.negotiationAudit) return fail('导出协商审计需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.negotiationAudit(ctx.url.searchParams));
+  },
+  'GET /api/export/profiles/audit/archive': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.negotiationAuditArchive) return fail('导出协商审计归档需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.negotiationAuditArchive(ctx.url.searchParams));
+  },
+  'GET /api/export/profiles/audit/archive/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.exportNegotiationArchive) return fail('导出协商审计归档需要云端协调器', 503);
+    const result = ctx.env.CLOUD.exportNegotiationArchive(ctx.url.searchParams);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Archive-SHA256', await sha256(result.text));
     return response;
   },
   'GET /api/export/compatibility': async ctx => {
@@ -583,7 +606,25 @@ const routes: Record<string, Handler> = {
     const cutoff = new Date(Date.now() - (Number(days) - 1) * 86_400_000).toISOString().slice(0, 10);
     return ok({ ...report, history: report.history.filter(row => row.day >= cutoff), requestedDays: Number(days) });
   },
+  'GET /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
+    const query = cleanupEffectQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.capacityCleanupMetrics) return fail('幂等清理指标需要云端协调器', 503);
+    const view = await ctx.env.CLOUD.capacityCleanupMetrics();
+    if (!query) return ok(view);
+    const escalationEffect = cleanupEscalationEffect(view, query.days);
+    return ok({ ...view, escalationEffect,
+      ...(query.compare && { escalationComparison: cleanupEscalationComparison(view, escalationEffect) }) });
+  },
+  'POST /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('清理积压升级策略不接受查询参数');
+    if (!ctx.env.CLOUD?.updateCleanupEscalation) return fail('清理积压升级策略需要云端协调器', 503);
+    const escalationPolicy = await ctx.env.CLOUD.updateCleanupEscalation(ctx.data);
+    if (!escalationPolicy) return fail('清理积压升级策略版本冲突，请刷新后重试', 409);
+    return ok({ escalationPolicy });
+  },
   'POST /api/ops/capacity-alerts': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('容量告警操作不接受查询参数');
     if (!ctx.env.CLOUD?.capacityAlertAction) return fail('容量告警需要云端协调器', 503);
     const action = ctx.data.action;
@@ -596,10 +637,35 @@ const routes: Record<string, Handler> = {
       expected.push('confirmed');
       if (action === 'apply_scale') expected.push('limit');
     }
+    const { expectedRevision, idempotencyKey } = ctx.data;
+    if (idempotencyKey !== undefined) expected.push('idempotencyKey');
+    if (expectedRevision !== undefined) {
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw new PublicError('容量处置版本无效');
+      expected.push('expectedRevision');
+    }
     if (Object.keys(ctx.data).length !== expected.length || Object.keys(ctx.data).some(key => !expected.includes(key))) {
       throw new PublicError('容量告警操作字段无效');
     }
-    return ok(await ctx.env.CLOUD.capacityAlertAction(action, id, action === 'apply_scale' ? ctx.data.limit : ctx.data.minutes));
+    const value = action === 'apply_scale' ? ctx.data.limit : ctx.data.minutes;
+    const identity = await capacityRetryIdentity(ctx.session.id, ctx.request.headers.get('Idempotency-Key'), idempotencyKey,
+      action, id, value, expectedRevision);
+    try {
+      const { replayed, ...report } = await ctx.env.CLOUD.capacityAlertAction(action, id, value, expectedRevision, identity);
+      const response = ok(report);
+      if (identity) response.headers.set('Idempotency-Replayed', replayed ? 'true' : 'false');
+      return response;
+    } catch (error) {
+      if (error instanceof CapacityKeyConflict) return fail(error.message, 409, {
+        guidance: { code: 'CAPACITY_IDEMPOTENCY_CONFLICT', retryable: false },
+      });
+      if (error instanceof CapacityRevisionConflict) return fail(error.message, 409, {
+        currentRevision: error.currentRevision,
+        guidance: { code: 'CAPACITY_REVISION_STALE', retryable: error.retryable },
+        retry: { method: 'GET', path: '/api/ops/capacity-alerts', expectedRevisionField: 'expectedRevision',
+          instruction: error.retryable ? '刷新并复核处置目标，仍适用时使用最新 revision 重试' : '刷新并重新选择处置目标，请勿重放原请求' },
+      });
+      throw error;
+    }
   },
   'POST /api/ops/observability': async ctx => {
     if (ctx.url.search) throw new PublicError('运维策略不接受查询参数');
@@ -623,13 +689,40 @@ const routes: Record<string, Handler> = {
   'GET /api/health/probe-decisions': async ctx => {
     if (ctx.url.search) throw new PublicError('探测决策查询不接受参数');
     if (!ctx.env.CLOUD?.probeDecisions) return fail('探测决策需要云端协调器', 503);
-    return ok({ strategy: 'source_round_robin', weighting: 'adaptive_starvation', withinSource: 'rotating_lanes_oldest_first',
-      decisions: ctx.env.CLOUD.probeDecisions() });
+    const decisions = ctx.env.CLOUD.probeDecisions();
+    return ok({ strategy: 'source_round_robin', weighting: decisions[0]?.weightEffect?.weighting ?? 'adaptive_starvation',
+      withinSource: 'rotating_lanes_oldest_first', decisions });
   },
   'GET /api/health/probe-fairness': async ctx => {
     if (ctx.url.search) throw new PublicError('探测公平性查询不接受参数');
     if (!ctx.env.CLOUD?.probeFairnessAudit) return fail('探测公平性审计需要云端协调器', 503);
     return ok(ctx.env.CLOUD.probeFairnessAudit());
+  },
+  'GET /api/health/probe-fairness/emergency-recovery/review': async ctx => {
+    if (!ctx.env.CLOUD?.probeRecoveryReview) return fail('紧急恢复复盘需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.probeRecoveryReview(ctx.url.searchParams));
+  },
+  'POST /api/health/probe-fairness/emergency-recovery/review': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('复盘更新不接受查询参数');
+    if (!ctx.env.CLOUD?.updateProbeRecoveryReview || !ctx.env.CLOUD.probeRecoveryReview) return fail('紧急恢复复盘需要云端协调器', 503);
+    if (!await ctx.env.CLOUD.updateProbeRecoveryReview(ctx.data)) {
+      return fail(ctx.data.action === 'set_sensitivity' ? '异常检测配置版本已变更，请刷新后重试' : '复盘已过期或标签版本已变更，请刷新后重试', 409);
+    }
+    return ok(ctx.env.CLOUD.probeRecoveryReview());
+  },
+  'POST /api/health/probe-fairness/emergency-recovery': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.authorizeProbeRecovery) return fail('探测权重紧急恢复需要云端协调器', 503);
+    const { expectedDecisionAt, expectedCooldownUntil, confirmed } = ctx.data;
+    if (ctx.url.search || Object.keys(ctx.data).length !== 3 || confirmed !== true ||
+        !Number.isSafeInteger(expectedDecisionAt) || expectedDecisionAt < 0 ||
+        !Number.isSafeInteger(expectedCooldownUntil) || expectedCooldownUntil <= expectedDecisionAt) {
+      throw new PublicError('紧急恢复需要最新决策时间、冷却截止时间和显式确认');
+    }
+    const weightRollback = await ctx.env.CLOUD.authorizeProbeRecovery(expectedDecisionAt, expectedCooldownUntil);
+    if (!weightRollback) return fail('探测决策已变化或不满足紧急恢复条件，请刷新公平性审计', 409);
+    return ok({ weightRollback });
   },
   'GET /api/health/budget': async ctx => {
     if (ctx.url.search) throw new PublicError('测活预算查询参数无效');
@@ -1065,11 +1158,48 @@ const routes: Record<string, Handler> = {
     throw new PublicError('来源治理请求无效');
   },
   'GET /api/subs/changes/delivery': async ctx => ok(await sourceDeliveryStatus(ctx.env.DB, ctx.url.searchParams)),
+  'GET /api/subs/changes/redrive-budget': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.sourceRedriveBudget) return fail('死信预算需要云端协调器', 503);
+    const params = ctx.url.searchParams;
+    const sourceId = params.get('sourceId');
+    if (params.size && (params.size !== 1 || !sourceId || !/^[\w-]{1,128}$/.test(sourceId))) {
+      throw new PublicError('死信预算来源筛选无效');
+    }
+    return ok(ctx.env.CLOUD.sourceRedriveBudget(sourceId ?? undefined));
+  },
+  'GET /api/subs/changes/redrive-budget/report': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.sourceRedriveReport) return fail('重投预算报告需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.sourceRedriveReport(ctx.url.searchParams));
+  },
+  'GET /api/subs/changes/redrive-budget/subscriptions': async ctx => {
+    if (ctx.url.search) throw new PublicError('重投报告订阅不接受查询参数');
+    if (!ctx.env.CLOUD?.redriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.redriveSubscriptions());
+  },
+  'POST /api/subs/changes/redrive-budget/subscriptions': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('重投报告订阅不接受查询参数');
+    if (!ctx.env.CLOUD?.updateRedriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
+    if (ctx.data.action === 'preview_template' || ctx.data.action === 'validate_template') {
+      return ok(previewRedriveDigest(ctx.data, Date.now(), ctx.env.CLOUD.redrivePreviewData));
+    }
+    return ok(await ctx.env.CLOUD.updateRedriveSubscriptions(ctx.data));
+  },
   'GET /api/subs/changes/dead-letters': async ctx => ok(await sourceDeadLetterQueue(ctx.env.DB, ctx.url.searchParams)),
   'POST /api/subs/changes/dead-letters/replay': async ctx => {
     const id = confirmedDeadLetterId(ctx.data, ctx.url.search);
-    if (!ctx.env.CLOUD?.deliverSourceChanges || !ctx.env.CLOUD.recordAdminAudit) return fail('死信重投需要云端协调器', 503);
-    const result = await replaySourceDeadLetter(ctx.env.DB, id);
+    if (!ctx.env.CLOUD?.deliverSourceChanges || !ctx.env.CLOUD.replaySourceDeadLetter || !ctx.env.CLOUD.recordAdminAudit) {
+      return fail('死信重投需要云端协调器', 503);
+    }
+    const result = await ctx.env.CLOUD.replaySourceDeadLetter(id);
+    if (result.retryAt !== undefined) {
+      const seconds = Math.max(1, Math.ceil((result.retryAt - Date.now()) / 1000));
+      const response = fail('重投预算已用尽或来源熔断，请稍后重试', 429, { retryAt: result.retryAt });
+      response.headers.set('Retry-After', String(seconds));
+      return response;
+    }
     await ctx.env.CLOUD.deliverSourceChanges();
     return ok(result);
   },
@@ -1363,9 +1493,13 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',
+  'POST /api/health/probe-fairness/emergency-recovery',
+  'POST /api/health/probe-fairness/emergency-recovery/review',
+  'POST /api/subs/changes/redrive-budget/subscriptions',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair',
   'POST /api/nodes/failed-cleanup', 'POST /api/ops/capacity-alerts',
+  'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
   [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));

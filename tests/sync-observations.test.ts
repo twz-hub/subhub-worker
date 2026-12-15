@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SOURCE_MUTATION_LIMIT, admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation } from '../src/sync-observations.ts';
+import { SOURCE_MUTATION_LIMIT, SOURCE_REDRIVE_GLOBAL_LIMIT, SOURCE_REDRIVE_SOURCE_LIMIT, SOURCE_REDRIVE_HISTORY_MS,
+  admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordRedriveSample, recordSourceSync, redriveAllowance, redriveEffect,
+  sourceSyncObservation } from '../src/sync-observations.ts';
 
 test('normalization bounds sources, sanitizes outcomes, and safely retains special identifiers', () => {
   const sources = Object.fromEntries(Array.from({ length: 105 }, (_, index) => [`source-${index}`, {
@@ -60,4 +62,119 @@ test('epoch zero remains a valid observed-since timestamp and source deletion fo
   assert.equal(sourceSyncObservation(state, '__proto__').observedSince, 0);
   state = forgetSourceSync(state, '__proto__');
   assert.equal(Object.hasOwn(state.sources, '__proto__'), false);
+});
+
+test('redrive budgets normalize per UTC day, bound source entries, and preserve circuit cooldowns', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const input = { redriveBudget: {
+    day: '2026-12-15', globalUsed: 999,
+    sources: {
+      source: { used: 999, blockedUntil: now + 60_000, lastAttemptAt: now },
+      invalid: { used: -1, blockedUntil: 'later', lastAttemptAt: -1 },
+    },
+  } };
+  const normalized = normalizeSyncObservations(input, now);
+  assert.equal(normalized.redriveBudget?.globalUsed, SOURCE_REDRIVE_GLOBAL_LIMIT);
+  assert.equal(normalized.redriveBudget?.sources.source.used, SOURCE_REDRIVE_SOURCE_LIMIT);
+  assert.equal(normalized.redriveBudget?.sources.source.blockedUntil, now + 60_000);
+  assert.equal(normalized.redriveBudget?.sources.invalid.used, 0);
+  const reset = normalizeSyncObservations(JSON.parse(JSON.stringify(normalized)), now + 86_400_000);
+  assert.equal(reset.redriveBudget?.day, '2026-12-16');
+  assert.equal(reset.redriveBudget?.globalUsed, 0);
+  assert.deepEqual(Object.keys(reset.redriveBudget?.sources ?? {}), []);
+});
+
+test('redrive success tiers honor sample, half, three-quarter and perfect boundaries at both scopes', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  for (const [samples, successes, tier, globalLimit, sourceLimit] of [
+    [0, 0, 'collecting', 24, 3], [5, 5, 'collecting', 24, 3], [6, 2, 'restricted', 12, 1],
+    [6, 3, 'reduced', 18, 2], [12, 8, 'reduced', 18, 2], [12, 9, 'normal', 24, 3],
+    [12, 11, 'normal', 24, 3], [6, 6, 'expanded', 36, 6],
+  ] as const) {
+    const outcomes = Array.from({ length: samples }, (_, index) => index < successes);
+    const budget = normalizeSyncObservations({ redriveBudget: { day: '2026-12-15', outcomes, lastOutcomeAt: now,
+      sources: { source: { outcomes, lastOutcomeAt: now } } } }, now).redriveBudget;
+    const global = redriveAllowance(budget, 'global');
+    const source = redriveAllowance(budget.sources.source, 'source');
+    assert.equal(global.tier, tier);
+    assert.equal(source.tier, tier);
+    assert.equal(global.limit, globalLimit);
+    assert.equal(source.limit, sourceLimit);
+    assert.equal(global.successRate, samples ? successes / samples : null);
+  }
+});
+
+test('redrive evidence outlives daily reservations but expires after inactivity and slides off earlier failures', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const history = { lastOutcomeAt: now, outcomes: Array(12).fill(false) };
+  const state = normalizeSyncObservations({ redriveBudget: { day: '2026-12-15', globalUsed: 30, ...history,
+    sources: { source: { used: 6, ...history } } } }, now);
+  assert.equal(state.redriveBudget.globalUsed, 30);
+  assert.equal(state.redriveBudget.sources.source.used, 6);
+  const next = normalizeSyncObservations(JSON.parse(JSON.stringify(state)), now + 86_400_000).redriveBudget;
+  assert.equal(next.globalUsed, 0);
+  assert.equal(next.sources.source.used, 0);
+  assert.equal(redriveAllowance(next, 'global').limit, 12);
+  for (let index = 0; index < 12; index++) recordRedriveSample(next, true, now + 86_400_000);
+  assert.equal(redriveAllowance(next, 'global').limit, 36);
+  assert.equal(next.outcomes.length, 12);
+  assert.equal(state.redriveBudget.outcomes[0], false);
+  const expired = normalizeSyncObservations(state, now + SOURCE_REDRIVE_HISTORY_MS).redriveBudget;
+  assert.equal(redriveAllowance(expired, 'global').tier, 'collecting');
+  assert.deepEqual(Object.keys(expired.sources), []);
+});
+
+test('malformed, undated and future evidence cannot grant expanded budgets', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const successes = Array(6).fill(true);
+  for (const evidence of [{ outcomes: successes }, { outcomes: successes, lastOutcomeAt: now + 1 },
+    { outcomes: [...successes, 'false'], lastOutcomeAt: now }, { outcomes: 'true', lastOutcomeAt: now }]) {
+    const budget = normalizeSyncObservations({ redriveBudget: { day: '2026-12-15', ...evidence,
+      sources: { source: evidence } } }, now).redriveBudget;
+    assert.equal(redriveAllowance(budget, 'global').limit, 24);
+    assert.equal(redriveAllowance(budget.sources.source, 'source').limit, 3);
+  }
+});
+
+test('redrive effect compares disjoint cohorts, waits for evidence and rolls the adaptive sample independently', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const state = normalizeSyncObservations(undefined, now);
+  const window = state.redriveBudget;
+  for (let index = 0; index < 6; index++) recordRedriveSample(window, index < 2, now, false);
+  for (let index = 0; index < 5; index++) recordRedriveSample(window, true, now, true);
+  assert.deepEqual(redriveEffect(window), {
+    before: { samples: 6, successes: 2, successRate: 1 / 3 },
+    after: { samples: 5, successes: 5, successRate: 1 }, deltaPercentagePoints: null, verdict: 'insufficient',
+  });
+  recordRedriveSample(window, true, now, true);
+  const restored = normalizeSyncObservations(JSON.parse(JSON.stringify(state)), now + 86_400_000);
+  const improved = redriveEffect(restored.redriveBudget);
+  assert.equal(improved.deltaPercentagePoints, 66.67);
+  assert.equal(improved.verdict, 'improved');
+  for (let index = 0; index < 8; index++) recordRedriveSample(restored.redriveBudget, false, now + 86_400_000, true);
+  const neutral = redriveEffect(restored.redriveBudget);
+  assert.equal(neutral.after.samples, 12);
+  assert.equal(neutral.after.successes, 4);
+  assert.equal(neutral.verdict, 'unchanged');
+  recordRedriveSample(restored.redriveBudget, false, now + 86_400_000, true);
+  const worse = redriveEffect(restored.redriveBudget);
+  assert.equal(worse.verdict, 'regressed');
+  assert.equal(worse.deltaPercentagePoints, -8.33);
+  assert.deepEqual(worse.before, improved.before);
+  const expired = normalizeSyncObservations(restored, now + 86_400_000 + SOURCE_REDRIVE_HISTORY_MS);
+  assert.deepEqual(redriveEffect(expired.redriveBudget), redriveEffect(normalizeSyncObservations(null).redriveBudget));
+});
+
+test('legacy results and malformed cohort histories never manufacture a before-after comparison', () => {
+  const now = Date.now();
+  const history = { outcomes: Array(12).fill(true), lastOutcomeAt: now };
+  for (const fields of [{}, { before: '1'.repeat(13), after: 'private' }, { before: [1], after: 100101 }]) {
+    const window = normalizeSyncObservations({ redriveBudget: { ...history, ...fields } }, now).redriveBudget;
+    recordRedriveSample(window, true, now);
+    assert.equal(redriveAllowance(window, 'global').tier, 'expanded');
+    const effect = redriveEffect(window);
+    assert.equal(effect.before.samples, 0);
+    assert.equal(effect.after.successRate, null);
+    assert.equal(effect.deltaPercentagePoints, null);
+  }
 });

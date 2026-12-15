@@ -6,6 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { FINGERPRINT_VERSION } from '../src/parser';
 import { createSchedulerState } from '../src/scheduler';
+import { SOURCE_REDRIVE_CIRCUIT_MS, SOURCE_REDRIVE_GLOBAL_LIMIT, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT,
+  SOURCE_REDRIVE_MAX_SOURCE_LIMIT, SOURCE_REDRIVE_SOURCE_LIMIT } from '../src/sync-observations';
 import type { Env } from '../src/types';
 import { sha256 } from '../src/util';
 
@@ -28,7 +30,8 @@ function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
   for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash',
-    '0005_backup_integrity', '0007_source_change_outbox', '0009_source_change_dead_letters', '0010_source_change_auto_redrive']) {
+    '0005_backup_integrity', '0007_source_change_outbox', '0009_source_change_dead_letters', '0010_source_change_auto_redrive',
+    '0011_source_redrive_policy']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -60,11 +63,25 @@ function fixture(context: TestContext) {
   for (const phase of Object.keys(scheduler.due) as Array<keyof typeof scheduler.due>) scheduler.due[phase] = time + 12 * 3600_000;
   const stored = new Map<string, unknown>([['scheduler', scheduler]]);
   let alarm: number | null = null;
-  let failInbox = false, interruptDelivery = false;
+  let failInbox = false, interruptDelivery = false, failReservation = false;
+  let failReport = false;
+  let failSubscription = false;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
       : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => {
+      if (failSubscription && values['redrive-subscriptions']) {
+        failSubscription = false;
+        throw new Error('synthetic_subscription_failure');
+      }
+      if (failReport && values['redrive-history']) {
+        failReport = false;
+        throw new Error('synthetic_report_failure');
+      }
+      if (failReservation && (values['sync-observations'] as any)?.redriveBudget?.globalUsed) {
+        failReservation = false;
+        throw new Error('synthetic_budget_failure');
+      }
       if (failInbox && (values['sync-observations'] as any)?.lastDeliveryId) {
         failInbox = false;
         throw new Error('synthetic_inbox_failure');
@@ -89,6 +106,9 @@ function fixture(context: TestContext) {
   return { sqlite, stored, queries, changes, call,
     async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
     failInboxOnce() { failInbox = true; },
+    failReservationOnce() { failReservation = true; },
+    failReportOnce() { failReport = true; },
+    failSubscriptionOnce() { failSubscription = true; },
     async interruptAfterCommit() {
       const internal = coordinator as any;
       await internal.ready;
@@ -120,6 +140,7 @@ test('D1 source changes left before coordinator delivery are replayed on alarm a
   assert.equal(changes[0].counts.added, 1);
   const status = await (await view.call(path + '?sourceId=source')).json() as any;
   assert.equal(status.deliveries[0].status, 'delivered');
+  assert.equal(status.deliveries[0].redrivePolicy, null);
   assert.equal(status.deliveries[0].deliveryId, changes[0].deliveryId);
   assert.doesNotMatch(JSON.stringify(status), /PRIVATE|TOKEN|example\.invalid|fingerprint|[a-f0-9]{64}/);
   assert.equal((await view.call(path + '?sourceId=a&sourceId=b')).status, 400);
@@ -190,6 +211,693 @@ test('a malformed outbox row is quarantined without blocking later valid notices
 });
 
 const deadLetterPath = '/api/subs/changes/dead-letters';
+const budgetPath = '/api/subs/changes/redrive-budget';
+const reportPath = `${budgetPath}/report`;
+const subscriptionsPath = `${budgetPath}/subscriptions`;
+
+function seedDeadLetters(view: ReturnType<typeof fixture>, sourceId: string, count: number, dueAt = view.time()) {
+  view.sqlite.prepare('INSERT OR IGNORE INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run(sourceId, 'PRIVATE_SOURCE', `https://example.invalid/PRIVATE_TOKEN/${sourceId}`, '[]', '');
+  const insert = view.sqlite.prepare(`INSERT INTO source_change_outbox(source_id,created_at,counts,attempts,failure,redrive_next_at)
+    VALUES(?,?,?,8,'DEAD_LETTER_INBOX_UNAVAILABLE',?)`);
+  const counts = JSON.stringify({ added: 1, removed: 0, retained: 0, linked: 1, unlinked: 0, renamed: 0, nameConflicts: 0 });
+  for (let index = 0; index < count; index++) insert.run(sourceId, view.time(), counts, dueAt);
+}
+
+test('only admins manage report subscriptions, with strict policies, persisted changes and no outbound destinations', async context => {
+  const view = fixture(context);
+  const alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const policy = { action: 'subscribe', id: 'operator', minSuccessPercent: 80, cadence: 'daily', sourceId: 'source' };
+  for (const path of [subscriptionsPath, alias]) {
+    for (const account of [null, 'reader']) {
+      assert.equal((await view.call(path, undefined, account)).status, account ? 403 : 401);
+      assert.equal((await view.call(path, policy, account)).status, account ? 403 : 401);
+    }
+    assert.equal((await view.call(path + '?id=operator')).status, 400);
+    assert.equal((await view.call(path + '?id=operator', policy)).status, 400);
+  }
+  for (const invalid of [{ cadence: 'hourly' }, { id: ' ' }, { minSuccessPercent: '80' }, { dropPercentagePoints: 0 },
+    { minimumSamples: 0 }, { sourceId: '/' }, { endpoint: 'https://PRIVATE.invalid/' }, { action: 'unsubscribe' }]) {
+    assert.equal((await view.call(alias, { ...policy, ...invalid })).status, 400);
+  }
+  assert.equal(view.stored.has('redrive-subscriptions'), false);
+  view.failSubscriptionOnce();
+  assert.equal((await view.call(subscriptionsPath, policy)).status, 500);
+  assert.deepEqual((await (await view.call(alias)).json() as any).subscriptions, []);
+  const before = view.changes();
+  const created = await (await view.call(alias, policy)).json() as any;
+  assert.equal(created.channel, 'inbox');
+  assert.equal(created.subscriptions.length, 1);
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual(await (await view.call(subscriptionsPath)).json(), created);
+  const removed = await (await view.call(subscriptionsPath, { action: 'unsubscribe', id: policy.id })).json() as any;
+  assert.deepEqual(removed.subscriptions, []);
+  await view.waitForAudit();
+  const events = (view.stored.get('audit-log') as any).entries.filter((event: any) => event.action === `POST ${subscriptionsPath}`);
+  assert.deepEqual(events.slice(-3).map((event: any) => event.status), [500, 200, 200]);
+  assert.doesNotMatch(JSON.stringify(events), /operator|PRIVATE|sourceId/);
+  assert.equal(view.changes(), before);
+});
+
+test('only administrators can preview or persist the inbox template, failed writes never change the delivery snapshot', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const midnight = Date.parse('2026-12-13T00:00:00Z');
+  view.stored.set('redrive-history', { version: 1, days: [
+    { day: '2026-12-12', total: [10, 1, 0, 0, 0, 0], sources: { source: [10, 1, 0, 0, 0, 0] } },
+  ] });
+  view.restart();
+  const template = { title: '合并 {changes} 项，{subscriptions} 份', line: '{id} {rule} {status}', maxLines: 2 };
+  const preview = { action: 'preview_template', template };
+  const update = { action: 'set_template', template };
+  for (const body of [preview, update]) {
+    assert.equal((await view.call(alias, body, null)).status, 401);
+    assert.equal((await view.call(subscriptionsPath, body, 'reader')).status, 403);
+    assert.equal((await view.call(subscriptionsPath, { ...body, id: 'no' })).status, 400);
+    assert.equal((await view.call(alias, { ...body, template: { ...template, line: '{sourceId}' } })).status, 400);
+  }
+  const sample = await (await view.call(alias, preview)).json() as any;
+  assert.equal(sample.digest.title, '合并 3 项，2 份');
+  assert.equal(view.stored.has('redrive-subscriptions'), false);
+  await view.call(subscriptionsPath, { action: 'subscribe', id: 'ops', cadence: 'daily', sourceId: 'source', minSuccessPercent: 80 });
+  const before = view.changes();
+  assert.equal((await view.call(alias, update)).status, 200);
+  view.failSubscriptionOnce();
+  assert.equal((await view.call(alias, { ...update, template: null })).status, 500);
+  const read = async () => (await (await view.call(subscriptionsPath)).json() as any);
+  assert.deepEqual((await read()).template, template);
+  assert.equal(view.changes(), before);
+  await view.waitForAudit();
+  view.restart();
+  await view.tick(midnight - view.time());
+  const delivered = await read();
+  assert.deepEqual(delivered.inbox[0].digest, { title: '合并 1 项，1 份', body: 'ops 成功率过低 触发', omitted: 0 });
+  const reset = await (await view.call(alias, { ...update, template: null })).json() as any;
+  assert.notDeepEqual(reset.template, template);
+  assert.deepEqual(reset.inbox, delivered.inbox);
+  await view.waitForAudit();
+  const events = (view.stored.get('audit-log') as any).entries.filter((entry: any) => entry.action === `POST ${subscriptionsPath}`);
+  assert.deepEqual(events.slice(-3).map((entry: any) => entry.status), [200, 500, 200]);
+  assert.doesNotMatch(JSON.stringify(events), /合并|sourceId|\{id\}/);
+  view.restart();
+  assert.deepEqual((await read()).inbox, delivered.inbox);
+});
+
+test('template validation previews safe defaults without changing the saved template or exposing invalid variables', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const template = { title: '原模板 {changes}', line: '{id} {status} {code} {successRate} {delta}', maxLines: 3, missing: '无对照' };
+  const action = 'validate_template';
+  const check = { action, template: { ...template, title: 'PRIVATE {sourceSecret}' } };
+  assert.equal((await view.call(alias, check, null)).status, 401);
+  assert.equal((await view.call(subscriptionsPath, check, 'reader')).status, 403);
+  assert.equal((await view.call(alias, { ...check, save: true })).status, 400);
+  assert.equal((await view.call(subscriptionsPath, { action: 'set_template', template })).status, 200);
+  const stored = structuredClone(view.stored.get('redrive-subscriptions'));
+  const invalid = await (await view.call(alias, check)).json() as any;
+  assert.equal(invalid.valid, false);
+  assert.deepEqual(invalid.issues[0], { field: 'title', code: 'unknown_variable', offset: 8 });
+  assert.ok(invalid.allowedVariables.line.includes('delta'));
+  assert.doesNotMatch(JSON.stringify(invalid), /PRIVATE|sourceSecret/);
+  assert.match(invalid.digest.title, /^重投告警/);
+  assert.equal(invalid.template.line, template.line);
+  const repaired = await (await view.call(subscriptionsPath, { action, template: invalid.template })).json() as any;
+  assert.equal(repaired.valid, true);
+  assert.deepEqual(repaired.issues, []);
+  assert.deepEqual(repaired.digest, invalid.digest);
+  const strict = await view.call(alias, { ...check, action: 'set_template' });
+  assert.equal(strict.status, 400);
+  assert.doesNotMatch(await strict.text(), /PRIVATE|sourceSecret/);
+  await view.waitForAudit();
+  assert.deepEqual(view.stored.get('redrive-subscriptions'), stored);
+  assert.doesNotMatch(JSON.stringify(view.stored.get('audit-log')), /PRIVATE|sourceSecret|无对照/);
+  view.restart();
+  assert.deepEqual((await (await view.call(alias)).json() as any).template, template);
+});
+
+test('template previews and validation share custom data without writing it to the coordinator or audit records', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const template = { title: '{subscriptions} 份', line: '{id} {status} {code} {successRate} {delta}', maxLines: 3 };
+  const row = { id: 'PRIVATE_TEST', code: 'REDRIVE_SUCCESS_DROP', transition: 'opened', through: '2026-12-11',
+    current: { samples: 10, successes: 3 }, previous: { samples: 6, successes: 4 } };
+  const input = { action: 'preview_template', template, previewData: { source: 'custom', changes: [row] } };
+  const before = await (await view.call(subscriptionsPath)).json();
+  const alarm = view.alarm(), writes = view.changes();
+  for (const path of [alias, subscriptionsPath]) {
+    assert.equal((await view.call(path, input, null)).status, 401);
+    assert.equal((await view.call(path, input, 'reader')).status, 403);
+    assert.equal((await view.call(path, { ...input, action: 'set_template' })).status, 400);
+    const invalid = await view.call(path, { ...input, previewData: { source: 'custom', changes: [{ ...row, url: 'PRIVATE' }] } });
+    assert.equal(invalid.status, 400);
+    assert.doesNotMatch(await invalid.text(), /PRIVATE/);
+  }
+  const preview = await (await view.call(alias, input)).json() as any;
+  assert.equal(preview.digest.body, 'PRIVATE_TEST 触发 REDRIVE_SUCCESS_DROP 30% -36.67 个百分点');
+  assert.equal(preview.variablePreview.lines[0].values.through, row.through);
+  const validation = await (await view.call(subscriptionsPath, { ...input, action: 'validate_template',
+    template: { ...template, title: '{unsupported}' } })).json() as any;
+  assert.equal(validation.valid, false);
+  assert.deepEqual(validation.variablePreview, preview.variablePreview);
+  assert.deepEqual(await (await view.call(alias)).json(), before);
+  await view.waitForAudit();
+  assert.equal(view.changes(), writes);
+  assert.equal(view.alarm(), alarm);
+  assert.doesNotMatch(JSON.stringify([...view.stored]), /PRIVATE_TEST|unsupported|36\.67 个百分点/);
+});
+
+test('delayed digest reports use the actual opening period and saved missing-value text across alarm retries', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const midnight = Date.parse('2026-12-13T00:00:00Z');
+  view.stored.set('redrive-history', { version: 1, days: [
+    { day: '2026-12-12', total: [10, 0, 0, 0, 0, 0], sources: { source: [10, 0, 0, 0, 0, 0] } },
+  ] });
+  view.restart();
+  const template = { title: '{changes} 项', line: '{id} {status} {rule} {samples} {successRate} {delta}', missing: '无对照', maxLines: 1 };
+  assert.equal((await view.call(alias, { action: 'set_template', template })).status, 200);
+  assert.equal((await view.call(alias, { action: 'subscribe', id: 'ops', cadence: 'daily', minSuccessPercent: 80, mergeMinutes: 5 })).status, 200);
+  await view.tick(midnight - view.time());
+  const pending = { action: 'preview_template', template, previewData: { source: 'pending' } };
+  const saved = structuredClone(view.stored.get('redrive-subscriptions'));
+  const alarm = view.alarm();
+  const preview = await (await view.call(alias, pending)).json() as any;
+  assert.equal(preview.variablePreview.source, 'pending');
+  assert.equal(preview.variablePreview.lines[0].values.successRate, '0%');
+  assert.deepEqual(view.stored.get('redrive-subscriptions'), saved);
+  assert.equal(view.alarm(), alarm);
+  view.failSubscriptionOnce();
+  await view.tick(5 * 60_000);
+  const read = async () => (await (await view.call(alias)).json() as any);
+  assert.deepEqual((await read()).inbox, []);
+  await view.tick(60_000);
+  const { inbox } = await read();
+  assert.equal(inbox.length, 1);
+  assert.deepEqual(inbox[0].changes[0].evidence, { samples: 10, successes: 0, deltaPercentagePoints: null });
+  assert.equal(inbox[0].digest.body, 'ops 触发 成功率过低 10 0% 无对照');
+  assert.deepEqual(inbox[0].digest.fallbacks, [{ line: 1, variables: ['delta'] }]);
+  await view.call(alias, { action: 'set_template', template: null });
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual((await read()).inbox, inbox);
+  assert.equal((await view.call(subscriptionsPath, pending)).status, 400);
+  const replay = await (await view.call(subscriptionsPath, { ...pending,
+    previewData: { source: 'inbox', deliveredAt: inbox[0].deliveredAt } })).json() as any;
+  assert.equal(replay.variablePreview.source, 'inbox');
+  assert.equal(replay.deliveredAt, inbox[0].deliveredAt);
+  assert.deepEqual(replay.digest, preview.digest);
+  assert.deepEqual(replay.digest, inbox[0].digest);
+  assert.deepEqual((await read()).inbox, inbox);
+});
+
+test('silenced subscriptions merge due changes once across paused alarms, failed commits and explicit resumes', async context => {
+  const view = fixture(context);
+  const midnight = Date.parse('2026-12-13T00:00:00Z'), due = midnight + 10 * 60_000, until = due + 30 * 60_000;
+  view.stored.set('scheduler', { ...createSchedulerState(view.time()), quotaPausedUntil: until });
+  view.stored.set('backend-policies', { cleanup: { nextAt: until, metadataAt: until, cursor: '' } });
+  view.stored.set('redrive-history', { version: 1, days: [
+    { day: '2026-12-12', total: [10, 1, 0, 0, 0, 0], sources: { source: [10, 1, 0, 0, 0, 0] } },
+  ] });
+  view.dropAlarm();
+  view.restart();
+  const read = async () => (await (await view.call(subscriptionsPath)).json() as any);
+  const policy = { action: 'subscribe', minSuccessPercent: 80, cadence: 'daily' };
+  const mute = { action: 'silence', minutes: 730, id: 'all' };
+  const alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  for (const [id, mergeMinutes] of [['all', 5], ['source', 10], ['manual', 0]]) {
+    assert.equal((await view.call(subscriptionsPath, { ...policy, id, mergeMinutes })).status, 200);
+  }
+  assert.equal((await view.call(alias, mute, 'reader')).status, 403);
+  assert.equal((await view.call(alias, { ...mute, minutes: 0 })).status, 400);
+  assert.equal((await view.call(alias, mute)).status, 200);
+  assert.equal((await view.call(alias, { ...mute, id: 'manual', minutes: 750 })).status, 200);
+  assert.equal(view.alarm(), midnight);
+  await view.step();
+  const queued = await read();
+  assert.deepEqual(queued.inbox, []);
+  assert.deepEqual(queued.subscriptions.map((item: any) => item.nextPushAt), [due, due, due + 20 * 60_000]);
+  assert.ok(queued.subscriptions.every((item: any) => item.reports.length === 1 && item.pending.length === 1));
+  await view.waitForAudit();
+  view.dropAlarm();
+  view.restart();
+  assert.deepEqual(await read(), queued);
+  assert.equal(view.alarm(), due);
+  const before = view.queries.length;
+  view.failSubscriptionOnce();
+  await view.step();
+  assert.equal(view.alarm(), due + 60_000);
+  assert.deepEqual((view.stored.get('redrive-subscriptions') as any).inbox, []);
+  await view.step();
+  assert.equal(view.queries.length, before);
+  const delivered = await read();
+  assert.equal(delivered.inbox.length, 1);
+  assert.deepEqual(delivered.inbox[0].changes.map((item: any) => item.id), ['all', 'source']);
+  assert.equal(delivered.inbox[0].deliveredAt, due + 60_000);
+  assert.equal(view.alarm(), due + 20 * 60_000);
+  const resume = { action: 'resume', id: 'manual' };
+  view.failSubscriptionOnce();
+  assert.equal((await view.call(alias, resume)).status, 500);
+  assert.deepEqual(await read(), delivered);
+  assert.equal((await view.call(alias, resume)).status, 200);
+  assert.ok(view.alarm()! <= view.time() + 1000);
+  await view.step();
+  view.restart();
+  const final = await read();
+  assert.equal(final.inbox.length, 2);
+  assert.deepEqual(final.inbox[0].changes.map((item: any) => item.id), ['manual']);
+  assert.ok(final.subscriptions.every((item: any) => item.nextPushAt === null));
+  assert.doesNotMatch(JSON.stringify(final.inbox), /PRIVATE|\.invalid|sourceId/);
+  assert.equal((await view.call(alias, resume)).status, 200);
+  await view.tick(1000);
+  assert.deepEqual((await read()).inbox, final.inbox);
+});
+
+test('alarms deliver final redrive outcomes once across quota pauses, failed inbox commits and restarts', async context => {
+  const view = fixture(context);
+  const midnight = Date.parse('2026-12-13T00:00:00Z');
+  const until = midnight + 120_000;
+  view.stored.set('backend-policies', { cleanup: { nextAt: until, metadataAt: until, cursor: '' } });
+  view.restart();
+  const policy = { action: 'subscribe', id: 'daily', minSuccessPercent: 90, cadence: 'daily', minimumSamples: 2 };
+  await view.call(subscriptionsPath, policy);
+  const read = async () => (await (await view.call(subscriptionsPath)).json() as any).subscriptions[0];
+  assert.equal((await read()).nextAt, midnight);
+  seedDeadLetters(view, 'source', 3);
+  view.sqlite.exec("UPDATE source_change_outbox SET counts='invalid' WHERE id=1");
+  await view.tick(1000);
+  assert.deepEqual((await read()).reports, []);
+  view.stored.set('scheduler', { ...createSchedulerState(view.time()), quotaPausedUntil: until });
+  view.dropAlarm();
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual((await read()).reports, []);
+  assert.equal(view.alarm(), midnight);
+  const before = view.queries.length;
+  view.failSubscriptionOnce();
+  await view.step();
+  assert.equal(view.alarm(), midnight + 60_000);
+  assert.deepEqual((view.stored.get('redrive-subscriptions') as any).subscriptions[0].reports, []);
+  await view.step();
+  assert.equal(view.queries.length, before);
+  assert.equal(view.alarm(), until);
+  view.restart();
+  const delivered = await read();
+  assert.equal(delivered.reports.length, 1);
+  assert.deepEqual(delivered.reports[0].current, { samples: 3, successes: 2, successRate: 2 / 3 });
+  assert.equal(delivered.reports[0].scheduledAt, midnight);
+  assert.equal(delivered.reports[0].generatedAt, midnight + 60_000);
+  assert.deepEqual(delivered.reports[0].events, [{ code: 'REDRIVE_SUCCESS_LOW', transition: 'opened' }]);
+  assert.doesNotMatch(JSON.stringify(delivered), /PRIVATE|deliveryId|\.invalid|counts/);
+  await view.call(subscriptionsPath, policy);
+  await view.tick(60_000);
+  assert.deepEqual(await read(), delivered);
+  seedDeadLetters(view, 'healthy', 3);
+  view.restart();
+  await view.tick(60_000);
+  await view.tick(midnight + 86_400_000 - view.time());
+  const recovered = await read();
+  assert.equal(recovered.reports.length, 2);
+  assert.deepEqual(recovered.reports[0].events, [{ code: 'REDRIVE_SUCCESS_LOW', transition: 'recovered' }]);
+  assert.deepEqual(recovered.activeAlerts, []);
+});
+
+test('daily redrive caps survive restart, skip the saturated front page and do not delay normal inbox traffic', async context => {
+  const view = fixture(context);
+  const budget = async () => await (await view.call(budgetPath)).json() as any;
+  const delivered = () => view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NOT NULL').get()!.n;
+  seedDeadLetters(view, 'source', 25);
+  seedDeadLetters(view, '__proto__', 1);
+  await view.tick(1000);
+  assert.equal(delivered(), SOURCE_REDRIVE_SOURCE_LIMIT);
+  const first = await budget();
+  assert.equal(first.globalUsed, SOURCE_REDRIVE_SOURCE_LIMIT);
+  assert.equal(first.sources[0].blockedUntil, null);
+  assert.equal(first.sources[0].nextAllowedAt, first.resetsAt);
+  assert.equal(first.sources[0].circuit, 'closed');
+  assert.equal(first.sources[0].remaining, 0);
+  assert.equal((await view.call(budgetPath + '?limit=2')).status, 400);
+  for (const query of ['sourceId=', 'sourceId=bad%20id', 'sourceId=source&sourceId=other', 'sourceId=source&extra=1']) {
+    assert.equal((await view.call(`${budgetPath}?${query}`)).status, 400);
+  }
+  const before = view.changes();
+  const refused = await view.call(`${deadLetterPath}/replay`, { deliveryId: 4, confirmed: true });
+  assert.equal(refused.status, 429);
+  assert.equal(Number(refused.headers.get('Retry-After')), (first.resetsAt - view.time()) / 1000);
+  assert.equal(view.changes(), before);
+  await view.tick(1000);
+  assert.equal(delivered(), SOURCE_REDRIVE_SOURCE_LIMIT + 1);
+  const second = await budget();
+  assert.equal(second.sources.find((entry: any) => entry.sourceId === '__proto__').used, 1);
+  const selected = await (await view.call(`${budgetPath}?sourceId=__proto__`)).json() as any;
+  assert.deepEqual(selected.adaptation, second.adaptation);
+  assert.deepEqual(selected.sources, second.sources.filter((entry: any) => entry.sourceId === '__proto__'));
+  assert.deepEqual((await (await view.call(`${budgetPath}?sourceId=missing`)).json() as any).sources, []);
+  assert.doesNotMatch(JSON.stringify(second), /PRIVATE|\.invalid|counts/);
+  assert.ok(view.alarm()! > view.time() + 1000);
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual(await budget(), second);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  assert.equal(delivered(), SOURCE_REDRIVE_SOURCE_LIMIT + 2);
+  assert.equal((await budget()).globalUsed, second.globalUsed);
+});
+
+test('manual and scheduled redrives share the expanded global limit, including at UTC rollover', async context => {
+  const view = fixture(context);
+  const budget = async () => await (await view.call('/api/v1/subs/changes/redrive-budget')).json() as any;
+  const count = SOURCE_REDRIVE_MAX_GLOBAL_LIMIT + 2;
+  for (let index = 0; index < count; index++) seedDeadLetters(view, `s-${index}`, 1);
+  const replay = (deliveryId: number) => view.call(`${deadLetterPath}/replay`, { deliveryId, confirmed: true });
+  assert.equal((await replay(1)).status, 200);
+  await view.tick(1000);
+  const full = await budget();
+  assert.equal(full.adaptation.baseline, SOURCE_REDRIVE_GLOBAL_LIMIT);
+  assert.equal(full.adaptation.tier, 'expanded');
+  assert.equal(full.adaptation.samples, 12);
+  assert.equal(full.adaptation.successRate, 1);
+  assert.deepEqual(full.adaptation.effect, {
+    before: { samples: 12, successes: 12, successRate: 1 },
+    after: { samples: 12, successes: 12, successRate: 1 }, deltaPercentagePoints: 0, verdict: 'unchanged',
+  });
+  assert.ok(full.sources.every((source: any) => source.effect.before.samples === 1 && !source.effect.after.samples));
+  assert.equal(full.globalUsed, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT);
+  assert.equal(full.globalLimit, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT);
+  assert.equal(full.remaining, 0);
+  assert.ok(full.sources.every((source: any) => source.blockedUntil === null && source.nextAllowedAt === full.resetsAt));
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NULL').get()!.n, 2);
+  view.restart();
+  const denied = await replay(count);
+  assert.equal(denied.status, 429);
+  assert.equal((await denied.json() as any).retryAt, full.resetsAt);
+  await view.tick(full.resetsAt - view.time() - 1);
+  assert.equal((await budget()).remaining, 0);
+  await view.tick(1);
+  const fresh = await budget();
+  assert.notEqual(fresh.day, full.day);
+  assert.equal(fresh.globalUsed, 2);
+  assert.equal(fresh.sources.filter((source: any) => source.used).length, 2);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NOT NULL').get()!.n, count);
+});
+
+test('one source earns and spends a larger daily allowance across midnight and coordinator restarts', async context => {
+  const view = fixture(context);
+  seedDeadLetters(view, 'source', 15);
+  const budget = async () => (await (await view.call(budgetPath)).json() as any);
+  await view.tick(1000);
+  const first = await budget();
+  assert.equal(first.sources[0].tier, 'collecting');
+  assert.equal(first.sources[0].samples, 3);
+  assert.equal(first.sources[0].limit, SOURCE_REDRIVE_SOURCE_LIMIT);
+  view.restart();
+  await view.tick(first.resetsAt - view.time());
+  const next = await budget();
+  assert.equal(next.sources[0].used, 3);
+  assert.equal(next.sources[0].samples, 6);
+  assert.equal(next.sources[0].limit, SOURCE_REDRIVE_MAX_SOURCE_LIMIT);
+  assert.equal(next.sources[0].remaining, 3);
+  view.restart();
+  await view.tick(1000);
+  const expanded = await budget();
+  assert.equal(expanded.sources[0].used, SOURCE_REDRIVE_MAX_SOURCE_LIMIT);
+  assert.equal(expanded.sources[0].successes, 9);
+  assert.equal(expanded.sources[0].effect.before.samples, 6);
+  assert.equal(expanded.sources[0].effect.after.samples, 3);
+  assert.equal(expanded.sources[0].effect.verdict, 'insufficient');
+  const delivery = await (await view.call('/api/subs/changes/delivery?sourceId=source')).json() as any;
+  assert.deepEqual(delivery.deliveries[0].redrivePolicy, { globalAdaptive: true, sourceAdaptive: true });
+  assert.equal(expanded.sources[0].nextAllowedAt, expanded.resetsAt);
+  const replay = await view.call(`${deadLetterPath}/replay`, { deliveryId: 10, confirmed: true });
+  assert.equal(replay.status, 429);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NULL').get()!.n, 6);
+});
+
+test('a rolled-back requeue batch reduces the budget without refunding reservations or blocking ordinary delivery', async context => {
+  const view = fixture(context);
+  for (let index = 0; index < 16; index++) seedDeadLetters(view, `failed-${index}`, 1);
+  view.sqlite.exec(`CREATE TRIGGER fail_requeue BEFORE DELETE ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'rolled_back'); END`);
+  await view.tick(1000);
+  view.sqlite.exec('DROP TRIGGER fail_requeue');
+  view.restart();
+  const budget = async () => (await (await view.call(budgetPath)).json() as any);
+  const reduced = await budget();
+  assert.equal(reduced.adaptation.tier, 'restricted');
+  assert.equal(reduced.globalLimit, 12);
+  assert.equal(reduced.globalUsed, 16);
+  assert.equal(reduced.remaining, 0);
+  assert.equal(reduced.adaptation.effect.before.samples, 12);
+  assert.equal(reduced.adaptation.effect.before.successRate, 0);
+  assert.equal(reduced.adaptation.effect.after.samples, 0);
+  assert.ok(reduced.sources.every((source: any) => source.samples === 1 && source.successRate === 0));
+  const denied = await view.call(`${deadLetterPath}/replay`, { deliveryId: 1, confirmed: true });
+  assert.equal(denied.status, 429);
+  assert.equal((await denied.json() as any).retryAt, reduced.resetsAt);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  await view.tick(60_000);
+  assert.deepEqual(await budget(), reduced);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NULL').get()!.n, 16);
+  await view.tick(reduced.resetsAt - view.time());
+  view.restart();
+  const recovered = await budget();
+  assert.equal(recovered.adaptation.effect.verdict, 'improved');
+  assert.equal(recovered.adaptation.effect.deltaPercentagePoints, 100);
+  assert.deepEqual(recovered.adaptation.effect.after, { samples: 12, successes: 12, successRate: 1 });
+  assert.ok(recovered.sources.every((source: any) => source.effect.after.samples === 0));
+  const priorWrites = view.changes();
+  const report = await (await view.call('/api/v1/subs/changes/redrive-budget/report?days=1')).json() as any;
+  assert.equal(report.previous.totals.before.samples, 16);
+  assert.equal(report.previous.totals.before.successes, 0);
+  assert.equal(report.current.totals.after.samples, 12);
+  assert.deepEqual(report.trend.overall, { verdict: 'improved', deltaPercentagePoints: 100 });
+  assert.equal(report.trend.adaptive.verdict, 'insufficient');
+  const source = await (await view.call(`${reportPath}?days=2&sourceId=failed-1`)).json() as any;
+  assert.equal(source.current.totals.before.samples, 2);
+  assert.equal(source.current.totals.before.successes, 1);
+  assert.equal(source.current.totals.after.samples, 0);
+  assert.equal((await view.call(`${reportPath}?through=2026-12-12&days=15`)).status, 400);
+  assert.equal((await view.call(`${reportPath}?days=1&days=1`)).status, 400);
+  assert.equal(view.changes(), priorWrites);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|failed-|\.invalid|deliveryId|counts/);
+  view.restart();
+  assert.deepEqual(await (await view.call(`${reportPath}?days=1`)).json(), report);
+});
+
+test('delayed receipts retain the policy of their original reservation even after restart and threshold crossing', async context => {
+  const view = fixture(context);
+  for (let index = 0; index < 8; index++) seedDeadLetters(view, `deferred-${index}`, 1);
+  view.sqlite.exec("UPDATE source_change_outbox SET failure='DEAD_LETTER_ACK_UNAVAILABLE' WHERE id=8");
+  view.sqlite.exec("UPDATE source_change_outbox SET counts='invalid' WHERE id<=6");
+  view.failInboxOnce();
+  await view.tick(1000);
+  const budget = async () => (await (await view.call(budgetPath)).json() as any).adaptation;
+  const pending = await budget();
+  assert.equal(pending.tier, 'restricted');
+  assert.equal(pending.effect.before.samples, 6);
+  assert.equal(pending.effect.after.samples, 0);
+  const report = async () => (await (await view.call(`${reportPath}?days=1`)).json() as any).current.totals;
+  assert.equal((await report()).samples, 6);
+  assert.equal(view.sqlite.prepare('SELECT redrive_policy FROM source_change_outbox WHERE id=8').get()!.redrive_policy, 0);
+  view.restart();
+  await view.tick(30_000);
+  const complete = await budget();
+  assert.deepEqual(complete.effect.before, { samples: 8, successes: 2, successRate: 0.25 });
+  assert.equal(complete.effect.after.samples, 0);
+  assert.deepEqual((await report()).before, { samples: 8, successes: 2, successRate: 0.25 });
+  seedDeadLetters(view, 'new-source', 1);
+  view.restart();
+  await view.tick(1000);
+  assert.equal((await budget()).effect.after.successes, 1);
+  assert.equal((await report()).after.successes, 1);
+  const delivery = await (await view.call('/api/subs/changes/delivery?sourceId=new-source')).json() as any;
+  assert.deepEqual(delivery.deliveries[0].redrivePolicy, { globalAdaptive: true, sourceAdaptive: false });
+});
+
+test('one failed history write retries the committed outcome and budget together without repeating delivery', async context => {
+  const view = fixture(context);
+  seedDeadLetters(view, 'source', 3);
+  view.failReportOnce();
+  await view.tick(1000);
+  assert.equal((view.stored.get('sync-observations') as any).redriveBudget.outcomes.length, 3);
+  assert.equal((view.stored.get('redrive-history') as any).days.length, 1);
+  view.restart();
+  await view.tick(60_000);
+  const report = await (await view.call(reportPath)).json() as any;
+  assert.equal(report.current.totals.samples, 3);
+  assert.equal(report.current.totals.successes, 3);
+  assert.equal((view.stored.get('sync-observations') as any).changes.length, 3);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NOT NULL').get()!.n, 3);
+  await view.tick(30 * 86_400_000);
+  assert.deepEqual((view.stored.get('redrive-history') as any).days, []);
+});
+
+test('a restricted source cannot spend a second slot while unrelated sources still process redrives', async context => {
+  const view = fixture(context);
+  seedDeadLetters(view, 'source', 4);
+  seedDeadLetters(view, 'other', 2);
+  view.stored.set('sync-observations', { redriveBudget: { day: '2026-12-11', sources: {
+    source: { used: 1, outcomes: Array(6).fill(false), lastOutcomeAt: view.time() - 86_400_000 },
+  } } });
+  view.restart();
+  await view.tick(1000);
+  const budget = await (await view.call(budgetPath)).json() as any;
+  const [other, source] = budget.sources;
+  assert.equal(budget.globalUsed, 3);
+  assert.equal(budget.adaptation.samples, 3);
+  assert.equal(other.successes, 2);
+  assert.equal(other.limit, 3);
+  assert.equal(source.used, 1);
+  assert.equal(source.limit, 1);
+  assert.equal(source.samples, 7);
+  assert.equal(source.successes, 1);
+  assert.equal(source.effect.before.samples, 0);
+  assert.equal(source.effect.after.samples, 1);
+  assert.equal(budget.adaptation.effect.before.samples, 3);
+  const delivery = await (await view.call('/api/subs/changes/delivery?sourceId=source')).json() as any;
+  assert.deepEqual(delivery.deliveries[0].redrivePolicy, { globalAdaptive: false, sourceAdaptive: true });
+  assert.equal(source.nextAllowedAt, budget.resetsAt);
+  assert.equal((await view.call(`${deadLetterPath}/replay`, { deliveryId: 2, confirmed: true })).status, 429);
+});
+
+test('quarantine and final delivery failure count once per redrive while intermediate retries only affect the circuit', async context => {
+  const view = fixture(context);
+  seedDeadLetters(view, 'source', 2);
+  view.sqlite.exec("UPDATE source_change_outbox SET counts='invalid' WHERE id=1");
+  view.failInboxOnce();
+  await view.tick(1000);
+  const budget = async () => (await (await view.call(budgetPath)).json() as any);
+  const pending = await budget();
+  assert.equal(pending.adaptation.samples, 1);
+  assert.equal(pending.sources[0].samples, 1);
+  assert.equal(pending.sources[0].circuit, 'open');
+  view.sqlite.exec("UPDATE source_change_outbox SET attempts=7 WHERE failure='INBOX_UNAVAILABLE'");
+  view.failInboxOnce();
+  await view.tick(30_000);
+  const failed = await budget();
+  assert.equal(failed.adaptation.samples, 2);
+  assert.equal(failed.adaptation.successes, 0);
+  assert.equal(failed.sources[0].samples, 2);
+  assert.equal(failed.sources[0].used, 2);
+  assert.doesNotMatch(JSON.stringify(failed), /counts|PRIVATE|outcomes/);
+});
+
+test('budget reservation fails closed, and two failed transactions open a durable source circuit with one half-open slot', async context => {
+  const view = fixture(context);
+  const budget = async () => await (await view.call(budgetPath)).json() as any;
+  const replay = () => view.call(`${deadLetterPath}/replay`, { deliveryId: 1, confirmed: true });
+  seedDeadLetters(view, 'source', 2, view.time() + SOURCE_REDRIVE_CIRCUIT_MS);
+  const before = view.changes();
+  view.failReservationOnce();
+  assert.equal((await replay()).status, 500);
+  assert.equal((await budget()).globalUsed, 0);
+  assert.equal(view.changes(), before);
+  view.sqlite.exec(`CREATE TRIGGER fail_redrive BEFORE DELETE ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'rolled_back'); END`);
+  for (const attempts of [1, 2]) {
+    assert.equal((await replay()).status, 503);
+    const current = await budget();
+    assert.equal(current.globalUsed, attempts);
+    assert.equal(current.sources[0].failures, attempts);
+    assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox').get()!.n, 2);
+  }
+  view.sqlite.exec('DROP TRIGGER fail_redrive');
+  const opened = (await budget()).sources[0];
+  assert.equal(opened.circuit, 'open');
+  assert.equal(opened.blockedUntil, view.time() + SOURCE_REDRIVE_CIRCUIT_MS);
+  assert.equal(opened.nextAllowedAt, opened.blockedUntil);
+  await view.waitForAudit();
+  view.restart();
+  assert.equal((await replay()).status, 429);
+  seedDeadLetters(view, 'other', 1);
+  await view.tick(SOURCE_REDRIVE_CIRCUIT_MS - 1);
+  assert.equal(view.sqlite.prepare("SELECT COUNT(*) AS n FROM source_change_outbox WHERE source_id='other' AND delivered_at IS NOT NULL").get()!.n, 1);
+  assert.equal((await replay()).headers.get('Retry-After'), '1');
+  await view.tick(1);
+  const closed = (await budget()).sources.find((entry: any) => entry.sourceId === 'source');
+  assert.equal(closed.circuit, 'closed');
+  assert.equal(closed.failures, 0);
+  assert.equal(closed.used, 3);
+  assert.equal(view.sqlite.prepare("SELECT COUNT(*) AS n FROM source_change_outbox WHERE source_id='source' AND delivered_at IS NULL").get()!.n, 1);
+});
+
+test('ordinary same-source delivery failures and successes leave a manual redrive circuit untouched', async context => {
+  const view = fixture(context);
+  const budget = async () => (await (await view.call(budgetPath)).json() as any).sources[0];
+  seedDeadLetters(view, 'source', 2, view.time() + 3_600_000);
+  view.failInboxOnce();
+  const replay = await view.call(`${deadLetterPath}/replay`, { deliveryId: 1, confirmed: true });
+  assert.equal(replay.status, 200);
+  assert.equal((await budget()).failures, 1);
+  assert.equal((await budget()).samples, 0);
+  const [pending] = (await (await view.call('/api/subs/changes/delivery')).json() as any).deliveries;
+  assert.equal(pending.automaticRedriveAttempts, 0);
+  assert.equal(pending.failure, 'INBOX_UNAVAILABLE');
+  await view.waitForAudit();
+  view.restart();
+  view.failInboxOnce();
+  await view.tick(30_000);
+  const opened = await budget();
+  assert.equal(opened.circuit, 'open');
+  assert.equal(opened.used, 1);
+  assert.equal(opened.samples, 0);
+  await view.tick(60_000);
+  assert.equal((await budget()).circuit, 'closed');
+  assert.equal((await budget()).successes, 1);
+  view.sqlite.exec(`CREATE TRIGGER fail_redrive BEFORE DELETE ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'rolled_back'); END`);
+  assert.equal((await view.call(`${deadLetterPath}/replay`, { deliveryId: 2, confirmed: true })).status, 503);
+  view.sqlite.exec('DROP TRIGGER fail_redrive');
+  const prior = await budget();
+  assert.equal(prior.failures, 1);
+  assert.equal(prior.nextAllowedAt, null);
+  view.failInboxOnce();
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  assert.deepEqual(await budget(), prior);
+  await view.tick(30_000);
+  assert.deepEqual(await budget(), prior);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NOT NULL').get()!.n, 2);
+});
+
+test('a delayed first alarm after UTC rollover still admits only one half-open probe', async context => {
+  const view = fixture(context);
+  const midnight = Date.parse('2026-12-13T00:00:00Z');
+  const blockedUntil = midnight + 60_000;
+  const attempt = blockedUntil - SOURCE_REDRIVE_CIRCUIT_MS;
+  await view.tick(attempt - view.time());
+  seedDeadLetters(view, 'source', 3);
+  view.stored.set('sync-observations', { redriveBudget: { day: '2026-12-12', globalUsed: 2,
+    sources: { source: { used: 2, failures: 2, blockedUntil, lastAttemptAt: attempt } } } });
+  view.restart();
+  await view.tick(blockedUntil - view.time() + 1000);
+  const budget = await (await view.call(budgetPath)).json() as any;
+  assert.equal(budget.globalUsed, 1);
+  assert.equal(budget.sources[0].circuit, 'closed');
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NULL').get()!.n, 2);
+  await view.tick(1000);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NULL').get()!.n, 0);
+});
+
+test('an open circuit crosses midnight, admits one probe, and reopens on an inbox failure without losing the receipt watermark', async context => {
+  const view = fixture(context);
+  const tomorrow = Date.parse('2026-12-13T00:00:00Z');
+  await view.tick(tomorrow - view.time() - 60_000);
+  seedDeadLetters(view, 'source', 3);
+  const until = view.time() + SOURCE_REDRIVE_CIRCUIT_MS;
+  view.stored.set('sync-observations', { redriveBudget: { day: '2026-12-12', globalUsed: 2,
+    sources: { source: { used: 2, failures: 2, blockedUntil: until, lastAttemptAt: view.time() } } } });
+  view.restart();
+  const budget = async () => await (await view.call(budgetPath)).json() as any;
+  await view.tick(60_000);
+  assert.equal((await budget()).sources[0].circuit, 'open');
+  assert.equal((await budget()).globalUsed, 0);
+  view.failInboxOnce();
+  await view.tick(until - view.time());
+  const failed = await budget();
+  assert.equal(failed.globalUsed, 1);
+  assert.equal(failed.sources[0].blockedUntil, view.time() + SOURCE_REDRIVE_CIRCUIT_MS);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE redrive_attempts=1').get()!.n, 1);
+  view.restart();
+  await view.tick(30_000);
+  assert.equal((await budget()).sources[0].circuit, 'closed');
+  assert.equal((view.stored.get('sync-observations') as any).changes.length, 1);
+  await view.tick(1000);
+  const changes = (view.stored.get('sync-observations') as any).changes;
+  assert.equal(new Set(changes.map((notice: any) => notice.deliveryId)).size, 3);
+  assert.equal((await budget()).globalUsed, 3);
+});
 
 test('dead letter actions and queries require admin before reading or mutating the queue', async context => {
   const view = fixture(context), before = view.changes();
