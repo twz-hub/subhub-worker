@@ -198,9 +198,9 @@
 .source-card-undo-exports li > span { grid-column: 1 / -1; }
 .source-card-undo-export-actions, .source-card-undo-export-trend-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; min-width: 0; margin-block: 8px; }
 .source-card-undo-export-actions :is(button, textarea), .source-card-undo-export-trend-controls :is(button, select) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-.source-card-undo-export-comparison { min-width: 0; margin-block: 10px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
-.source-card-undo-export-comparison legend { color: var(--text); font-weight: 650; }
-.source-card-undo-export-comparison > p, .source-card-undo-export-comparison [role="status"] { color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-undo-export-comparison, .source-card-undo-export-saved-comparison, .source-card-undo-export-period-comparison, .source-card-undo-export-preset-comparison { min-width: 0; margin-block: 10px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-undo-export-comparison legend, .source-card-undo-export-saved-comparison legend, .source-card-undo-export-period-comparison legend, .source-card-undo-export-preset-comparison legend { color: var(--text); font-weight: 650; }
+.source-card-undo-export-comparison > p, .source-card-undo-export-comparison [role="status"], .source-card-undo-export-saved-comparison > p, .source-card-undo-export-saved-comparison [role="status"], .source-card-undo-export-period-comparison > p, .source-card-undo-export-period-comparison [role="status"], .source-card-undo-export-preset-comparison > p, .source-card-undo-export-preset-comparison [role="status"] { color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-undo-export-comparison-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
 .source-card-undo-export-comparison-controls label { display: grid; flex: 1 1 220px; gap: 4px; min-width: 0; color: var(--text-dim); }
 .source-card-undo-export-comparison-controls :is(select, button) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
@@ -298,7 +298,7 @@
   .source-card-template-library :is(.source-card-template-filters, .source-card-template-grouping) label { flex-basis: 100%; }
   .source-card-template-library :is(.source-card-template-filters, .source-card-template-grouping) .btn { flex: 1 1 auto; }
   .source-card-template-library input.input { min-height: 44px; }
-  .source-card-undo-export-filters label, .source-card-undo-export-trend-controls label, .source-card-undo-trend-controls label, .source-card-filter-preset-controls label { flex-basis: 100%; }
+  .source-card-undo-export-filters label, .source-card-undo-export-trend-controls label, .source-card-undo-trend-controls label, .source-card-filter-preset-controls label, .source-card-undo-export-comparison-controls label { flex-basis: 100%; }
   .source-card-template-bulk > div > label { flex-basis: 100%; }
   .source-card-template-bulk .btn { flex: 1 1 100%; }
   .source-card-template-history dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }

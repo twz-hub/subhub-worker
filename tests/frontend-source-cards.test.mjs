@@ -2504,7 +2504,8 @@ test('filter preset share codes reject malformed, oversized and cross-kind value
   const exportCode = control('bulk-history-undo-exports-filter-preset-share-output').value;
   const prefix = 'subhub-filter-preset.v1:';
   assert.deepEqual(JSON.parse(decodeURIComponent(exportCode.slice(prefix.length))), {
-    kind: 'exports', values: { format: 'json', result: '', from: '', to: '', minRestored: '', maxRestored: '', minSkipped: '', maxSkipped: '' },
+    kind: 'exports', values: { format: 'json', result: '', from: '', to: '', minRestored: '', maxRestored: '', minSkipped: '', maxSkipped: '',
+      minBatches: '', maxBatches: '', trendWindow: '7', trendMetric: 'total' },
   });
   const exportInput = control('bulk-history-undo-exports-filter-preset-share-input');
   exportInput.value = libraryCode;
@@ -2535,6 +2536,7 @@ test('undo export-history filter presets save only filter fields and do not incl
   const stored = JSON.parse(localStorage.getItem('subhub.report-filter-presets.v1.11ht1wn.exports'));
   assert.deepEqual(stored.entries, [{ name: 'JSON 撤销', values: {
     format: 'json', result: '', from: '', to: '', minRestored: '', maxRestored: '', minSkipped: '', maxSkipped: '',
+    minBatches: '', maxBatches: '', trendWindow: '7', trendMetric: 'total',
   } }]);
   format.value = '';
   format.dispatch('change');
@@ -2548,6 +2550,30 @@ test('undo export-history filter presets save only filter fields and do not incl
   assert.equal(panel.querySelector('[data-source-card-read="share-template-bulk-history-undo-exports-list"]').children.length, 1);
   assert.doesNotMatch(JSON.stringify(stored), /日报|归档|alice|template/);
   assert.ok(view.files.length > 0);
+});
+
+test('legacy undo export presets migrate with open batch limits and default trend context', async () => {
+  const { control, localStorage } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
+  moveAllFavorites(control, '归档');
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  control('bulk-history-undo-stats-json').click();
+  const key = 'subhub.report-filter-presets.v1.11ht1wn.exports';
+  const schema = 'subhub.report-filter-presets.v1';
+  localStorage.setItem(key, JSON.stringify({ schema, entries: [{ name: '旧版预设', values: {
+    format: 'json', result: '', from: '', to: '', minRestored: '0', maxRestored: '', minSkipped: '', maxSkipped: '',
+  } }] }));
+  control('bulk-history-undo-exports-filter-preset-refresh').click();
+  const picker = control('bulk-history-undo-exports-filter-preset');
+  picker.value = '旧版预设';
+  picker.dispatch('change');
+  control('bulk-history-undo-exports-filter-preset-preview').click();
+  control('bulk-history-undo-exports-filter-preset-apply').click();
+  assert.equal(control('bulk-history-undo-exports-filter').value, 'json');
+  assert.equal(control('bulk-history-undo-exports-batches-min').value, '');
+  assert.equal(control('bulk-history-undo-exports-batches-max').value, '');
+  assert.equal(control('bulk-history-undo-exports-trend-window').value, '7');
+  assert.equal(control('bulk-history-undo-exports-trend-metric').value, 'total');
 });
 
 test('template search matches normalized names and built-in types, clears by keyboard and protects hidden selections', async () => {
@@ -4033,11 +4059,17 @@ test('undo export filters constrain restored and skipped counts, report totals a
   const minimum = control('bulk-history-undo-exports-restored-min');
   const maximum = control('bulk-history-undo-exports-restored-max');
   const skipped = control('bulk-history-undo-exports-skipped-max');
+  const batchesMin = control('bulk-history-undo-exports-batches-min');
+  const batchesMax = control('bulk-history-undo-exports-batches-max');
   const status = control('bulk-history-undo-exports').querySelector('[role="status"]');
   minimum.value = '2';
   skipped.value = '0';
+  batchesMin.value = '0';
+  batchesMax.value = '2';
   minimum.dispatch('change');
   skipped.dispatch('change');
+  batchesMin.dispatch('change');
+  batchesMax.dispatch('change');
   assert.equal(list.children.length, 1);
   assert.match(status.textContent, /显示 1\/1 条.*恢复 2 项.*跳过 0 项/);
   control('bulk-history-undo-exports-json').click();
@@ -4045,20 +4077,30 @@ test('undo export filters constrain restored and skipped counts, report totals a
   assert.deepEqual(filtered.filters, {
     format: 'all', result: 'all', from_utc: null, to_utc: null,
     min_restored_items: 2, max_restored_items: null, min_skipped_items: null, max_skipped_items: 0,
+    min_total_batches: 0, max_total_batches: 2,
   });
   assert.deepEqual(filtered.filtered_totals, { records: 1, restored_items: 2, skipped_items: 0 });
 
   const presetName = control('bulk-history-undo-exports-filter-preset-name');
+  const trendWindowControl = control('bulk-history-undo-exports-trend-window');
+  const trendMetricControl = control('bulk-history-undo-exports-trend-metric');
+  trendWindowControl.value = '30';
+  trendWindowControl.dispatch('change');
+  trendMetricControl.value = 'skipped_items';
+  trendMetricControl.dispatch('change');
   presetName.value = '数量边界';
   presetName.dispatch('input');
   control('bulk-history-undo-exports-filter-preset-save').click();
   const presets = JSON.parse(localStorage.getItem('subhub.report-filter-presets.v1.11ht1wn.exports'));
   assert.deepEqual(presets.entries[0].values, {
     format: '', result: '', from: '', to: '', minRestored: '2', maxRestored: '', minSkipped: '', maxSkipped: '0',
+    minBatches: '0', maxBatches: '2', trendWindow: '30', trendMetric: 'skipped_items',
   });
 
   minimum.value = '3';
+  batchesMin.value = '3';
   minimum.dispatch('change');
+  batchesMin.dispatch('change');
   assert.equal(list.children.length, 0);
   const picker = control('bulk-history-undo-exports-filter-preset');
   picker.value = '数量边界';
@@ -4067,6 +4109,10 @@ test('undo export filters constrain restored and skipped counts, report totals a
   control('bulk-history-undo-exports-filter-preset-apply').click();
   assert.equal(minimum.value, '2');
   assert.equal(skipped.value, '0');
+  assert.equal(batchesMin.value, '0');
+  assert.equal(batchesMax.value, '2');
+  assert.equal(trendWindowControl.value, '30');
+  assert.equal(trendMetricControl.value, 'skipped_items');
   assert.equal(list.children.length, 1);
 
   maximum.value = '1';
@@ -4078,6 +4124,8 @@ test('undo export filters constrain restored and skipped counts, report totals a
   assert.equal(minimum.value, '');
   assert.equal(maximum.value, '');
   assert.equal(skipped.value, '');
+  assert.equal(batchesMin.value, '');
+  assert.equal(batchesMax.value, '');
   assert.equal(list.children.length, 1);
 });
 
@@ -4112,7 +4160,8 @@ test('retained undo exports can be downloaded safely and summarized as zero-fill
   exportHistoryJson.focus();
   exportHistoryJson.click();
   const history = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(history.schema, 'subhub.report-template-undo-export-history.v1');
+  assert.equal(history.schema, 'subhub.report-template-undo-export-history.v2');
+  assert.equal(history.version, 2);
   assert.equal(history.retention_limit, 10);
   assert.equal(history.records.length, 1);
   assert.equal(history.records[0].format, 'json');
@@ -4127,7 +4176,7 @@ test('retained undo exports can be downloaded safely and summarized as zero-fill
   const exportHistoryCsv = control('bulk-history-undo-exports-csv');
   exportHistoryCsv.click();
   const historyCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
-  assert.match(historyCsv, /^\ufeffschema,version,filter_format,filter_result,filter_from_utc,filter_to_utc,filter_min_restored,filter_max_restored,filter_min_skipped,filter_max_skipped,exported_at_utc,format,result,total_batches,full_batches,partial_batches,total_restored_items,total_skipped_items\r\n/);
+  assert.match(historyCsv, /^\ufeffschema,version,filter_format,filter_result,filter_from_utc,filter_to_utc,filter_min_restored,filter_max_restored,filter_min_skipped,filter_max_skipped,filter_min_batches,filter_max_batches,exported_at_utc,format,result,total_batches,full_batches,partial_batches,total_restored_items,total_skipped_items\r\n/);
   assert.match(historyCsv, /"csv","partial",2,1,1,3,1\r\n$/);
   assert.doesNotMatch(historyCsv, /私有日报|私有周报|私有组|私有归档/);
 
@@ -4170,7 +4219,8 @@ test('retained undo exports can be downloaded safely and summarized as zero-fill
   const trendJsonButton = control('bulk-history-undo-exports-trend-json');
   trendJsonButton.click();
   const trend = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(trend.schema, 'subhub.report-template-undo-export-trend.v1');
+  assert.equal(trend.schema, 'subhub.report-template-undo-export-trend.v2');
+  assert.equal(trend.version, 2);
   assert.equal(trend.window_days, 30);
   assert.equal(trend.anchor_date_utc, '2026-12-17');
   assert.equal(trend.metric, 'skipped_items');
@@ -4183,8 +4233,140 @@ test('retained undo exports can be downloaded safely and summarized as zero-fill
   const trendCsvButton = control('bulk-history-undo-exports-trend-csv');
   trendCsvButton.click();
   const trendCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
-  assert.match(trendCsv, /^\ufeffschema,version,window_days,anchor_date_utc,filter_format,filter_result,filter_from_utc,filter_to_utc,filter_min_restored,filter_max_restored,filter_min_skipped,filter_max_skipped,metric,date_utc,json,csv,full,partial,total,restored_items,skipped_items\r\n/);
+  assert.match(trendCsv, /^\ufeffschema,version,window_days,anchor_date_utc,filter_format,filter_result,filter_from_utc,filter_to_utc,filter_min_restored,filter_max_restored,filter_min_skipped,filter_max_skipped,filter_min_batches,filter_max_batches,metric,date_utc,json,csv,full,partial,total,restored_items,skipped_items\r\n/);
   assert.match(trendCsv, /"2026-12-17",0,1,0,1,1,3,1/);
+});
+
+test('undo export analytics compare adjacent UTC periods, persist named comparisons and compare complete statistics presets', async () => {
+  let clock = Date.parse('2026-12-01T12:00:00Z');
+  class ClockDate extends Date { static now() { return clock; } }
+  const entries = [{ name: '日报', template: 'risk', favorite: true }, { name: '周报', template: 'summary', favorite: true }];
+  const { control, view, localStorage } = await templateLibraryFixture(entries, false, webcrypto, ClockDate);
+  const undo = () => {
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  };
+  const exportUndo = format => control(`bulk-history-undo-stats-${format}`).click();
+  moveAllFavorites(control, '归档');
+  undo();
+  exportUndo('json');
+  const historyFilter = control('bulk-history-undo-exports-filter');
+  historyFilter.value = 'json';
+  historyFilter.dispatch('change');
+  const name = control('bulk-history-undo-exports-filter-preset-name');
+  name.value = '仅 JSON';
+  name.dispatch('input');
+  control('bulk-history-undo-exports-filter-preset-save').click();
+
+  const trendWindow = control('bulk-history-undo-exports-trend-window');
+  const trendMetric = control('bulk-history-undo-exports-trend-metric');
+  trendWindow.value = '30';
+  trendWindow.dispatch('change');
+  trendMetric.value = 'skipped_items';
+  trendMetric.dispatch('change');
+  clock = Date.parse('2026-12-10T12:00:00Z');
+  moveAllFavorites(control, '归档');
+  undo();
+  exportUndo('csv');
+  historyFilter.value = 'csv';
+  historyFilter.dispatch('change');
+  name.value = '仅 CSV';
+  name.dispatch('input');
+  control('bulk-history-undo-exports-filter-preset-save').click();
+
+  const presets = JSON.parse(localStorage.getItem('subhub.report-filter-presets.v1.11ht1wn.exports'));
+  assert.equal(presets.entries.length, 2);
+  assert.equal(presets.entries[1].values.trendWindow, '30');
+  assert.equal(presets.entries[1].values.trendMetric, 'skipped_items');
+  const presetBase = control('bulk-history-undo-exports-preset-compare-base');
+  const presetTarget = control('bulk-history-undo-exports-preset-compare-target');
+  presetBase.value = '仅 JSON';
+  presetTarget.value = '仅 CSV';
+  presetBase.dispatch('change');
+  presetTarget.dispatch('change');
+  const presetRows = control('bulk-history-undo-exports-preset-compare-results');
+  assert.match(presetRows.textContent, /符合条件的记录.*1 → 1（0）/);
+  control('bulk-history-undo-exports-preset-compare-json').click();
+  const presetReport = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(presetReport.baseline.records, 1);
+  assert.equal(presetReport.comparison.records, 1);
+  assert.equal(presetReport.delta.records, 0);
+  assert.doesNotMatch(JSON.stringify(presetReport), /仅 JSON|仅 CSV|alice|日报|周报|归档/);
+  control('bulk-history-undo-exports-preset-compare-csv').click();
+  const presetCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
+  assert.match(presetCsv, /^\ufeffschema,version,metric,baseline,comparison,delta,baseline_filter_json,comparison_filter_json,retention_limit\r\n/);
+  assert.doesNotMatch(presetCsv, /仅 JSON|仅 CSV|alice|日报|周报|归档/);
+
+  historyFilter.value = '';
+  historyFilter.dispatch('change');
+  trendWindow.value = '7';
+  trendWindow.dispatch('change');
+  trendMetric.value = 'total';
+  trendMetric.dispatch('change');
+  const periodRows = control('bulk-history-undo-exports-period-compare-results');
+  assert.match(periodRows.textContent, /前一周期.*2026-11-27 至 2026-12-03 UTC/);
+  const periodStatus = control('bulk-history-undo-exports-period-compare-status');
+  assert.match(periodStatus.textContent, /不表示未保留历史/);
+  control('bulk-history-undo-exports-period-compare-json').click();
+  const periodReport = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(periodReport.window_days, 7);
+  assert.equal(periodReport.previous_period.from_utc, '2026-11-27');
+  assert.equal(periodReport.previous_period.to_utc, '2026-12-03');
+  assert.equal(periodReport.previous_period.records, 1);
+  assert.equal(periodReport.current_period.from_utc, '2026-12-04');
+  assert.equal(periodReport.current_period.records, 1);
+  assert.equal(periodReport.comparison.metric_value.delta, 0);
+  assert.match(periodReport.sampling, /不表示未保留历史/);
+  control('bulk-history-undo-exports-period-compare-csv').click();
+  const periodCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
+  assert.match(periodCsv, /^\ufeffschema,version,window_days,metric,period,from_utc,to_utc,measure,previous,current,delta,filter_format,filter_result,filter_from_utc,filter_to_utc,filter_min_restored,filter_max_restored,filter_min_skipped,filter_max_skipped,filter_min_batches,filter_max_batches,retention_note\r\n/);
+  assert.match(periodCsv, /"all","all",,,,/);
+
+  const comparisonBase = control('bulk-history-undo-exports-compare-base');
+  const comparisonTarget = control('bulk-history-undo-exports-compare-target');
+  comparisonBase.value = '1';
+  comparisonTarget.value = '0';
+  comparisonBase.dispatch('change');
+  comparisonTarget.dispatch('change');
+  const savedName = control('bulk-history-undo-exports-saved-compare-name');
+  savedName.value = '十二月阶段';
+  savedName.dispatch('input');
+  control('bulk-history-undo-exports-saved-compare-save').click();
+  const storeKey = 'subhub.report-filter-presets.v1.11ht1wn.exports.saved-comparisons.v1';
+  const saved = JSON.parse(localStorage.getItem(storeKey));
+  assert.equal(saved.schema, 'subhub.report-template-undo-export-saved-comparisons.v1');
+  assert.equal(saved.entries.length, 1);
+  assert.equal(saved.entries[0].name, '十二月阶段');
+  assert.doesNotMatch(JSON.stringify(saved), /alice|日报|周报|归档|batchId|moveId/i);
+  const remoteSnapshot = JSON.stringify({ schema: saved.schema, entries: saved.entries }, null, 2);
+  localStorage.setItem(storeKey, remoteSnapshot);
+  savedName.value = '不可覆盖';
+  savedName.dispatch('input');
+  control('bulk-history-undo-exports-saved-compare-rename').click();
+  assert.equal(localStorage.getItem(storeKey), remoteSnapshot);
+  assert.match(control('bulk-history-undo-exports-saved-compare-status').textContent, /其他标签页更改/);
+  control('bulk-history-undo-exports-saved-compare-refresh').click();
+
+  const historyClear = control('bulk-history-undo-exports-clear');
+  historyClear.click();
+  historyClear.click();
+  assert.equal(JSON.parse(localStorage.getItem(storeKey)).entries.length, 1);
+  historyFilter.value = '';
+  historyFilter.dispatch('change');
+  const savedPicker = control('bulk-history-undo-exports-saved-compare-picker');
+  savedPicker.value = '十二月阶段';
+  savedPicker.dispatch('change');
+  const savedRows = control('bulk-history-undo-exports-saved-compare-results');
+  assert.match(savedRows.textContent, /恢复项目/);
+  savedName.value = '阶段对照';
+  savedName.dispatch('input');
+  control('bulk-history-undo-exports-saved-compare-rename').click();
+  assert.equal(JSON.parse(localStorage.getItem(storeKey)).entries[0].name, '阶段对照');
+  const deleteButton = control('bulk-history-undo-exports-saved-compare-delete');
+  deleteButton.click();
+  assert.match(control('bulk-history-undo-exports-saved-compare-status').textContent, /按一次确认删除/);
+  deleteButton.click();
+  assert.equal(JSON.parse(localStorage.getItem(storeKey)).entries.length, 0);
 });
 
 test('undo export clearing confirms all formats, resets stale prompts and leaves undo statistics and stored history intact', async () => {

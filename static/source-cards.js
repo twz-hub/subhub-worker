@@ -50,8 +50,12 @@
   const BULK_HISTORY_LIMIT = 10;
   const BULK_HISTORY_SIZE = 24 * 1024;
   const UNDO_STATS_SCHEMA = 'subhub.report-template-undo-stats.v1';
-  const UNDO_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-undo-export-history.v1';
-  const UNDO_EXPORT_TREND_SCHEMA = 'subhub.report-template-undo-export-trend.v1';
+  const UNDO_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-undo-export-history.v2';
+  const UNDO_EXPORT_TREND_SCHEMA = 'subhub.report-template-undo-export-trend.v2';
+  const UNDO_EXPORT_COMPARISON_SCHEMA = 'subhub.report-template-undo-export-comparison.v1';
+  const UNDO_EXPORT_SAVED_COMPARISONS_SCHEMA = 'subhub.report-template-undo-export-saved-comparisons.v1';
+  const UNDO_EXPORT_SAVED_COMPARISONS_LIMIT = 8;
+  const UNDO_EXPORT_SAVED_COMPARISONS_SIZE = 24 * 1024;
   const UNDO_REMINDER_SCHEMA = 'subhub.report-template-undo-reminders.v1';
   const UNDO_REMINDER_SHARE_PREFIX = 'subhub-undo-reminder.v1:';
   const UNDO_EXPORT_HISTORY_LIMIT = 10;
@@ -670,19 +674,19 @@
   }
 
   function undoExportHistoryCsv({ filters, records }) {
-    const columns = ['schema', 'version', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'exported_at_utc', 'format', 'result', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
-    const rows = records.map(record => [UNDO_EXPORT_HISTORY_SCHEMA, 1, filters.format, filters.result, filters.from_utc, filters.to_utc,
+    const columns = ['schema', 'version', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches', 'exported_at_utc', 'format', 'result', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+    const rows = records.map(record => [UNDO_EXPORT_HISTORY_SCHEMA, 2, filters.format, filters.result, filters.from_utc, filters.to_utc,
       filters.min_restored, filters.max_restored, filters.min_skipped, filters.max_skipped,
-      ...columns.slice(10).map(column => record[column])].map(csvCell).join(','));
+      filters.min_batches, filters.max_batches, ...columns.slice(12).map(column => record[column])].map(csvCell).join(','));
     return `\ufeff${columns.join(',')}\r\n${rows.join('\r\n')}\r\n`;
   }
 
   function undoExportTrendCsv({ filters, window_days, anchor_date_utc, metric, rows }) {
-    const columns = ['schema', 'version', 'window_days', 'anchor_date_utc', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped',
+    const columns = ['schema', 'version', 'window_days', 'anchor_date_utc', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches',
       'metric', 'date_utc', 'json', 'csv', 'full', 'partial', 'total', 'restored_items', 'skipped_items'];
-    const metadata = [UNDO_EXPORT_TREND_SCHEMA, 1, window_days, anchor_date_utc, filters.format, filters.result, filters.from_utc, filters.to_utc,
-      filters.min_restored, filters.max_restored, filters.min_skipped, filters.max_skipped, metric];
-    return `\ufeff${columns.join(',')}\r\n${rows.map(row => [...metadata, ...columns.slice(13).map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+    const metadata = [UNDO_EXPORT_TREND_SCHEMA, 2, window_days, anchor_date_utc, filters.format, filters.result, filters.from_utc, filters.to_utc,
+      filters.min_restored, filters.max_restored, filters.min_skipped, filters.max_skipped, filters.min_batches, filters.max_batches, metric];
+    return `\ufeff${columns.join(',')}\r\n${rows.map(row => [...metadata, ...columns.slice(15).map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
   }
 
   function undoExportHistory({ action, current, beforeClear, presetKey }) {
@@ -692,7 +696,7 @@
     panel.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports';
     const summary = create('summary');
     const help = create('p');
-    help.textContent = `仅在当前账号的本页面板保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次发起的下载，最新的在前。可按格式、撤销结果、下载日期（UTC，含起止两天）及恢复/跳过项目数量范围组合筛选；留空不限。无法确认文件是否已保存。刷新、切换账号或清空批量操作历史后重置。`;
+    help.textContent = `仅在当前账号的本页面板保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次发起的下载，最新的在前。可按格式、撤销结果、下载日期（UTC，含起止两天）及批次/恢复/跳过项目数量范围组合筛选；留空不限。无法确认文件是否已保存。刷新、切换账号或清空批量操作历史后重置。`;
     const status = create('span');
     status.id = `source-card-undo-exports-status-${++groupSequence}`;
     status.setAttribute('role', 'status');
@@ -729,7 +733,9 @@
     const maxRestored = field('restored-max', '恢复项目最多', null, 'number');
     const minSkipped = field('skipped-min', '跳过项目最少', null, 'number');
     const maxSkipped = field('skipped-max', '跳过项目最多', null, 'number');
-    const inputs = [filter, result, from, to, minRestored, maxRestored, minSkipped, maxSkipped];
+    const minBatches = field('batches-min', '撤销批次最少', null, 'number');
+    const maxBatches = field('batches-max', '撤销批次最多', null, 'number');
+    const inputs = [filter, result, from, to, minRestored, maxRestored, minSkipped, maxSkipped, minBatches, maxBatches];
     const resetFilters = action('undo-exports-reset', '重置导出筛选', status);
     const list = create('ol');
     list.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-list';
@@ -783,6 +789,48 @@
     comparisonRows.className = 'source-card-undo-export-comparison-results';
     comparisonRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-compare-results';
     comparison.append(comparisonTitle, comparisonHelp, comparisonControls, comparisonStatus, comparisonRows);
+    const savedComparison = create('fieldset');
+    savedComparison.className = 'source-card-undo-export-saved-comparison';
+    const savedComparisonTitle = create('legend');
+    savedComparisonTitle.textContent = '已保存对比管理';
+    const savedComparisonHelp = create('p');
+    savedComparisonHelp.textContent = `可将当前两条记录的汇总对比按账号保存在本机，最多 ${UNDO_EXPORT_SAVED_COMPARISONS_LIMIT} 份；不会保存记录 ID、名称或明细。筛选、历史清空或刷新不会删除已保存的对比。`;
+    const savedComparisonControls = create('div');
+    savedComparisonControls.className = 'source-card-undo-export-comparison-controls';
+    const savedComparisonNameLabel = create('label');
+    savedComparisonNameLabel.textContent = '对比名称';
+    const savedComparisonName = create('input');
+    savedComparisonName.type = 'text';
+    savedComparisonName.className = 'input';
+    savedComparisonName.maxLength = 32;
+    savedComparisonName.autocomplete = 'off';
+    savedComparisonName.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-saved-compare-name';
+    savedComparisonNameLabel.appendChild(savedComparisonName);
+    const savedComparisonPickerLabel = create('label');
+    savedComparisonPickerLabel.textContent = '本机已保存对比';
+    const savedComparisonPicker = create('select');
+    savedComparisonPicker.className = 'input';
+    savedComparisonPicker.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-saved-compare-picker';
+    savedComparisonPickerLabel.appendChild(savedComparisonPicker);
+    const savedComparisonSave = action('undo-exports-saved-compare-save', '保存当前对比', status);
+    const savedComparisonRename = action('undo-exports-saved-compare-rename', '重命名对比', status);
+    const savedComparisonDelete = action('undo-exports-saved-compare-delete', '删除对比', status);
+    const savedComparisonRefresh = action('undo-exports-saved-compare-refresh', '重新读取对比', status);
+    savedComparisonControls.append(savedComparisonNameLabel, savedComparisonPickerLabel, savedComparisonSave,
+      savedComparisonRename, savedComparisonDelete, savedComparisonRefresh);
+    const savedComparisonStatus = create('span');
+    savedComparisonStatus.setAttribute('role', 'status');
+    savedComparisonStatus.setAttribute('aria-live', 'polite');
+    savedComparisonStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-saved-compare-status';
+    savedComparisonName.setAttribute('aria-describedby', savedComparisonStatus.id);
+    savedComparisonPicker.setAttribute('aria-describedby', savedComparisonStatus.id);
+    const savedComparisonRows = create('dl');
+    savedComparisonRows.className = 'source-card-undo-export-comparison-results';
+    savedComparisonRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-saved-compare-results';
+    const savedComparisonClear = action('undo-exports-saved-compare-clear', '清空已保存对比', savedComparisonStatus);
+    const savedComparisonCancel = action('undo-exports-saved-compare-cancel', '取消清空对比', savedComparisonStatus);
+    savedComparison.append(savedComparisonTitle, savedComparisonHelp, savedComparisonControls, savedComparisonStatus,
+      savedComparisonRows, savedComparisonClear, savedComparisonCancel);
     const trend = create('fieldset');
     trend.className = 'source-card-undo-export-trend';
     const trendTitle = create('legend');
@@ -836,36 +884,104 @@
     trendRows.setAttribute('role', 'list');
     trendRows.setAttribute('aria-label', '按 UTC 日期统计本页留存导出次数');
     trend.append(trendTitle, trendControls, trendStatus, trendRows);
+    const periodComparison = create('fieldset');
+    periodComparison.className = 'source-card-undo-export-period-comparison';
+    const periodComparisonTitle = create('legend');
+    periodComparisonTitle.textContent = '相邻等长 UTC 周期对照';
+    const periodComparisonHelp = create('p');
+    periodComparisonHelp.textContent = '以趋势最新匹配日为当前周期终点，对照前一段等长周期。零值只表示最近 10 条本页留存记录中无匹配项，不代表未保留记录的真实业务结果。';
+    const periodComparisonStatus = create('span');
+    periodComparisonStatus.setAttribute('role', 'status');
+    periodComparisonStatus.setAttribute('aria-live', 'polite');
+    periodComparisonStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-period-compare-status';
+    const periodComparisonRows = create('dl');
+    periodComparisonRows.className = 'source-card-undo-export-comparison-results';
+    periodComparisonRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-period-compare-results';
+    const periodComparisonControls = create('div');
+    periodComparisonControls.className = 'source-card-undo-export-comparison-controls';
+    const periodComparisonJson = action('undo-exports-period-compare-json', '导出周期对照 JSON', periodComparisonStatus);
+    const periodComparisonCsv = action('undo-exports-period-compare-csv', '导出周期对照 CSV', periodComparisonStatus);
+    periodComparisonControls.append(periodComparisonJson, periodComparisonCsv);
+    periodComparison.append(periodComparisonTitle, periodComparisonHelp, periodComparisonStatus, periodComparisonRows,
+      periodComparisonControls);
+    const presetComparison = create('fieldset');
+    presetComparison.className = 'source-card-undo-export-preset-comparison';
+    const presetComparisonTitle = create('legend');
+    presetComparisonTitle.textContent = '统计预设结果对照';
+    const presetComparisonHelp = create('p');
+    presetComparisonHelp.textContent = '比较两套已保存筛选在当前本页最多 10 条留存记录上的命中数和汇总差值；结果随留存历史变化，名称不写入下载文件。';
+    const presetComparisonControls = create('div');
+    presetComparisonControls.className = 'source-card-undo-export-comparison-controls';
+    const presetComparisonPicker = (kind, text) => {
+      const label = create('label');
+      label.textContent = text;
+      const select = create('select');
+      select.className = 'input';
+      select.dataset.sourceCardRead = `share-template-bulk-history-undo-exports-preset-compare-${kind}`;
+      label.appendChild(select);
+      presetComparisonControls.appendChild(label);
+      return select;
+    };
+    const presetComparisonBase = presetComparisonPicker('base', '基准统计预设');
+    const presetComparisonTarget = presetComparisonPicker('target', '对照统计预设');
+    const presetComparisonStatus = create('span');
+    presetComparisonStatus.setAttribute('role', 'status');
+    presetComparisonStatus.setAttribute('aria-live', 'polite');
+    presetComparisonStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-preset-compare-status';
+    presetComparisonBase.setAttribute('aria-describedby', presetComparisonStatus.id);
+    presetComparisonTarget.setAttribute('aria-describedby', presetComparisonStatus.id);
+    const presetComparisonJson = action('undo-exports-preset-compare-json', '导出预设对照 JSON', presetComparisonStatus);
+    const presetComparisonCsv = action('undo-exports-preset-compare-csv', '导出预设对照 CSV', presetComparisonStatus);
+    presetComparisonControls.append(presetComparisonJson, presetComparisonCsv);
+    const presetComparisonRows = create('dl');
+    presetComparisonRows.className = 'source-card-undo-export-comparison-results';
+    presetComparisonRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-preset-compare-results';
+    presetComparison.append(presetComparisonTitle, presetComparisonHelp, presetComparisonControls, presetComparisonStatus, presetComparisonRows);
+    let refreshPresetComparison = () => {};
     const presets = savedFilters({
       key: presetKey, scope: 'bulk-history-undo-exports-', label: '导出历史',
-      help: '只保存格式、撤销结果、UTC 日期范围及恢复/跳过数量范围，不含下载记录。',
+      help: '保存格式、撤销结果、UTC 日期范围、恢复/跳过/批次数量范围及趋势窗口/指标；不含下载记录。',
       current: () => current() && records.length > 0,
       capture: () => ({ format: filter.value, result: result.value,
         from: from.validity?.badInput ? null : from.value, to: to.validity?.badInput ? null : to.value,
         minRestored: minRestored.validity?.badInput ? null : minRestored.value,
         maxRestored: maxRestored.validity?.badInput ? null : maxRestored.value,
         minSkipped: minSkipped.validity?.badInput ? null : minSkipped.value,
-        maxSkipped: maxSkipped.validity?.badInput ? null : maxSkipped.value }),
+        maxSkipped: maxSkipped.validity?.badInput ? null : maxSkipped.value,
+        minBatches: minBatches.validity?.badInput ? null : minBatches.value,
+        maxBatches: maxBatches.validity?.badInput ? null : maxBatches.value,
+        trendWindow: trendWindow.value, trendMetric: trendMetric.value }),
       valid(values) {
         const { format, result, from, to } = values;
-        const legacy = Object.keys(values).length === 4;
+        const keys = Object.keys(values).sort();
+        const legacy = keys.join(',') === ['format', 'from', 'result', 'to'].sort().join(',');
+        const old = keys.join(',') === ['format', 'from', 'result', 'to', 'minRestored', 'maxRestored', 'minSkipped', 'maxSkipped'].sort().join(',');
+        const currentPreset = keys.join(',') === ['format', 'from', 'result', 'to', 'minRestored', 'maxRestored', 'minSkipped', 'maxSkipped', 'minBatches', 'maxBatches', 'trendWindow', 'trendMetric'].sort().join(',');
         const countKeys = ['minRestored', 'maxRestored', 'minSkipped', 'maxSkipped'];
-        const validCounts = legacy || Object.keys(values).length === 8 && countKeys.every(key =>
+        const validCounts = legacy || old && countKeys.every(key =>
+          typeof values[key] === 'string' && (values[key] === '' || /^\d{1,15}$/.test(values[key]) && Number.isSafeInteger(Number(values[key])))) ||
+          currentPreset && [...countKeys, 'minBatches', 'maxBatches'].every(key =>
           typeof values[key] === 'string' && (values[key] === '' || /^\d{1,15}$/.test(values[key]) && Number.isSafeInteger(Number(values[key]))));
         const minRestoredValue = legacy || values.minRestored === '' ? null : Number(values.minRestored);
         const maxRestoredValue = legacy || values.maxRestored === '' ? null : Number(values.maxRestored);
         const minSkippedValue = legacy || values.minSkipped === '' ? null : Number(values.minSkipped);
         const maxSkippedValue = legacy || values.maxSkipped === '' ? null : Number(values.maxSkipped);
+        const minBatchValue = !currentPreset || values.minBatches === '' ? null : Number(values.minBatches);
+        const maxBatchValue = !currentPreset || values.maxBatches === '' ? null : Number(values.maxBatches);
         return validCounts && ['', 'json', 'csv'].includes(format) && ['', 'full', 'partial'].includes(result)
           && [from, to].every(value => typeof value === 'string' && !value.startsWith('0000-') && !Number.isNaN(utcDay({ value })))
           && (!from || !to || from <= to)
           && (minRestoredValue === null || maxRestoredValue === null || minRestoredValue <= maxRestoredValue)
-          && (minSkippedValue === null || maxSkippedValue === null || minSkippedValue <= maxSkippedValue);
+          && (minSkippedValue === null || maxSkippedValue === null || minSkippedValue <= maxSkippedValue)
+          && (minBatchValue === null || maxBatchValue === null || minBatchValue <= maxBatchValue)
+          && (!currentPreset || ['7', '30'].includes(values.trendWindow) && ['total', 'partial', 'restored_items', 'skipped_items'].includes(values.trendMetric));
       },
-      describe({ format, result, from, to, minRestored = '', maxRestored = '', minSkipped = '', maxSkipped = '' }) {
+      describe({ format, result, from, to, minRestored = '', maxRestored = '', minSkipped = '', maxSkipped = '', minBatches = '', maxBatches = '', trendWindow = '7', trendMetric = 'total' }) {
         const outcome = result === 'partial' ? '含跳过项' : result === 'full' ? '全部完整撤销' : '不限';
         return [['格式', format ? format.toUpperCase() : '不限'], ['撤销结果', outcome], ['UTC 开始', from || '不限'], ['UTC 结束', to || '不限'],
-          ['恢复项目', `${minRestored || '不限'}–${maxRestored || '不限'}`], ['跳过项目', `${minSkipped || '不限'}–${maxSkipped || '不限'}`]];
+          ['恢复项目', `${minRestored || '不限'}–${maxRestored || '不限'}`], ['跳过项目', `${minSkipped || '不限'}–${maxSkipped || '不限'}`],
+          ['撤销批次', `${minBatches || '不限'}–${maxBatches || '不限'}`], ['趋势窗口', `${trendWindow} 个留存日`],
+          ['趋势指标', new Map([['total', '下载次数'], ['partial', '含跳过下载'], ['restored_items', '恢复项'], ['skipped_items', '跳过项']]).get(trendMetric) || '下载次数']];
       },
       apply(values) {
         filter.value = values.format;
@@ -876,10 +992,16 @@
         maxRestored.value = values.maxRestored ?? '';
         minSkipped.value = values.minSkipped ?? '';
         maxSkipped.value = values.maxSkipped ?? '';
+        minBatches.value = values.minBatches ?? '';
+        maxBatches.value = values.maxBatches ?? '';
+        trendWindow.value = values.trendWindow ?? '7';
+        trendMetric.value = values.trendMetric ?? 'total';
         render();
       },
+      onRecordsChange: () => refreshPresetComparison(),
     });
-    panel.append(summary, help, filters, controls, status, presets.panel, list, historyExports, comparison, trend);
+    panel.append(summary, help, filters, controls, status, presets.panel, presetComparison, list, historyExports, comparison,
+      savedComparison, trend, periodComparison);
 
     function utcDay(input) {
       if (input.validity?.badInput) return NaN;
@@ -899,7 +1021,8 @@
       };
       return { format: filter.value, result: result.value, from: utcDay(from), to: utcDay(to),
         minRestored: count(minRestored), maxRestored: count(maxRestored),
-        minSkipped: count(minSkipped), maxSkipped: count(maxSkipped) };
+        minSkipped: count(minSkipped), maxSkipped: count(maxSkipped),
+        minBatches: count(minBatches), maxBatches: count(maxBatches) };
     }
 
     function matching(record, criteria) {
@@ -909,16 +1032,118 @@
         && (criteria.minRestored === null || counts.total_restored_items >= criteria.minRestored)
         && (criteria.maxRestored === null || counts.total_restored_items <= criteria.maxRestored)
         && (criteria.minSkipped === null || counts.total_skipped_items >= criteria.minSkipped)
-        && (criteria.maxSkipped === null || counts.total_skipped_items <= criteria.maxSkipped);
+        && (criteria.maxSkipped === null || counts.total_skipped_items <= criteria.maxSkipped)
+        && (criteria.minBatches === null || counts.total_batches >= criteria.minBatches)
+        && (criteria.maxBatches === null || counts.total_batches <= criteria.maxBatches);
     }
 
     function invalidCriteria(criteria) {
       return Number.isNaN(criteria.from) || Number.isNaN(criteria.to) ||
-        [criteria.minRestored, criteria.maxRestored, criteria.minSkipped, criteria.maxSkipped].some(Number.isNaN) ||
+      [criteria.minRestored, criteria.maxRestored, criteria.minSkipped, criteria.maxSkipped, criteria.minBatches, criteria.maxBatches].some(Number.isNaN) ||
         (criteria.from !== null && criteria.to !== null && criteria.from > criteria.to) ||
         (criteria.minRestored !== null && criteria.maxRestored !== null && criteria.minRestored > criteria.maxRestored) ||
-        (criteria.minSkipped !== null && criteria.maxSkipped !== null && criteria.minSkipped > criteria.maxSkipped);
+        (criteria.minSkipped !== null && criteria.maxSkipped !== null && criteria.minSkipped > criteria.maxSkipped) ||
+        (criteria.minBatches !== null && criteria.maxBatches !== null && criteria.minBatches > criteria.maxBatches);
     }
+
+    function criteriaFromPreset(values) {
+      const date = value => value ? Date.parse(`${value}T00:00:00.000Z`) : null;
+      const count = value => value === undefined || value === '' ? null : Number(value);
+      return {
+        format: values.format || '', result: values.result || '', from: date(values.from), to: date(values.to),
+        minRestored: count(values.minRestored), maxRestored: count(values.maxRestored),
+        minSkipped: count(values.minSkipped), maxSkipped: count(values.maxSkipped),
+        minBatches: count(values.minBatches), maxBatches: count(values.maxBatches),
+      };
+    }
+
+    function summarizePreset(criteria) {
+      const matches = records.filter(record => matching(record, criteria));
+      const keys = ['total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+      return { records: matches.length, ...Object.fromEntries(keys.map(key => [key, matches.reduce((sum, record) => sum + record.counts[key], 0)])) };
+    }
+
+    function presetComparisonData() {
+      const entries = presets.getEntries();
+      const base = entries.find(entry => entry.name === presetComparisonBase.value);
+      const target = entries.find(entry => entry.name === presetComparisonTarget.value);
+      if (!base || !target || base.name === target.name) return null;
+      const baseCriteria = criteriaFromPreset(base.values);
+      const targetCriteria = criteriaFromPreset(target.values);
+      if (invalidCriteria(baseCriteria) || invalidCriteria(targetCriteria)) return null;
+      const baseline = summarizePreset(baseCriteria);
+      const comparison = summarizePreset(targetCriteria);
+      const metrics = ['records', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+      return {
+        schema: 'subhub.report-template-undo-export-preset-comparison.v1', version: 1,
+        generated_at_utc: new Date().toISOString(), retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
+        baseline_filter: { ...base.values }, comparison_filter: { ...target.values }, baseline, comparison,
+        delta: Object.fromEntries(metrics.map(key => [key, comparison[key] - baseline[key]])),
+      };
+    }
+
+    function renderPresetComparison() {
+      const entries = presets.getEntries();
+      const selectedBase = presetComparisonBase.value;
+      const selectedTarget = presetComparisonTarget.value;
+      const options = [['', entries.length ? '选择统计预设' : '暂无统计预设'], ...entries.map(entry => [entry.name, entry.name])];
+      for (const picker of [presetComparisonBase, presetComparisonTarget]) {
+        picker.replaceChildren(...options.map(([value, text]) => {
+          const option = create('option');
+          option.value = value;
+          option.textContent = text;
+          return option;
+        }));
+      }
+      presetComparisonBase.value = entries.some(entry => entry.name === selectedBase) ? selectedBase : entries[0]?.name || '';
+      presetComparisonTarget.value = entries.some(entry => entry.name === selectedTarget && entry.name !== presetComparisonBase.value)
+        ? selectedTarget : entries.find(entry => entry.name !== presetComparisonBase.value)?.name || '';
+      const report = presetComparisonData();
+      presetComparisonRows.replaceChildren();
+      presetComparisonJson.disabled = presetComparisonCsv.disabled = !current() || !report;
+      if (!report) {
+        presetComparisonBase.disabled = presetComparisonTarget.disabled = entries.length < 2;
+        presetComparisonStatus.textContent = entries.length < 2 ? '至少需要两套有效统计预设才能比较命中范围。' : '请选择两套不同的统计预设。';
+        return;
+      }
+      presetComparisonBase.disabled = presetComparisonTarget.disabled = false;
+      const labels = [
+        ['符合条件的记录', 'records'], ['撤销批次', 'total_batches'], ['完整撤销批次', 'full_batches'],
+        ['部分撤销批次', 'partial_batches'], ['恢复项目', 'total_restored_items'], ['跳过项目', 'total_skipped_items'],
+      ];
+      for (const [label, key] of labels) {
+        const term = create('dt');
+        term.textContent = label;
+        const value = create('dd');
+        const difference = report.delta[key];
+        value.textContent = `${report.baseline[key]} → ${report.comparison[key]}（${difference > 0 ? '+' : ''}${difference}）`;
+        presetComparisonRows.append(term, value);
+      }
+      presetComparisonStatus.textContent = `“${presetComparisonBase.value}” 对比 “${presetComparisonTarget.value}” · 仅基于本页最多 ${UNDO_EXPORT_HISTORY_LIMIT} 条留存汇总，名称不进入导出。`;
+    }
+
+    function exportPresetComparison(format) {
+      const button = format === 'json' ? presetComparisonJson : presetComparisonCsv;
+      const report = presetComparisonData();
+      if (!ready(button) || !report) return;
+      const toCsv = data => {
+        const metrics = [['records', '符合条件的记录'], ['total_batches', '撤销批次'], ['full_batches', '完整撤销批次'],
+          ['partial_batches', '部分撤销批次'], ['total_restored_items', '恢复项目'], ['total_skipped_items', '跳过项目']];
+        const columns = ['schema', 'version', 'metric', 'baseline', 'comparison', 'delta', 'baseline_filter_json', 'comparison_filter_json', 'retention_limit'];
+        return `\ufeff${columns.join(',')}\r\n${metrics.map(([key, label]) => [data.schema, data.version, label, data.baseline[key], data.comparison[key], data.delta[key],
+          JSON.stringify(data.baseline_filter), JSON.stringify(data.comparison_filter), data.retention_limit]
+          .map(csvCell).join(',')).join('\r\n')}\r\n`;
+      };
+      try {
+        const started = downloadExport(format, report, 'subhub-report-template-undo-export-preset-comparison', toCsv);
+        presetComparisonStatus.textContent = started ? `已发起两套统计预设结果对照 ${format.toUpperCase()} 下载；不包含预设名称。` : '当前浏览器不支持预设对照下载。';
+      } catch {
+        presetComparisonStatus.textContent = '统计预设对照导出失败，请检查浏览器下载权限后重试。';
+      }
+    }
+
+    refreshPresetComparison = renderPresetComparison;
+    renderPresetComparison();
 
     function retainedRows(visible) {
       return visible.map(record => ({
@@ -947,7 +1172,7 @@
       const values = record => Object.fromEntries(comparisonMetrics.map(([key]) => [key, record.counts[key]]));
       const base = values(comparisonBaseRecord);
       const target = values(comparisonTargetRecord);
-      return { schema: 'subhub.report-template-undo-export-comparison.v1', version: 1,
+      return { schema: UNDO_EXPORT_COMPARISON_SCHEMA, version: 1,
         baseline: { exported_at_utc: new Date(comparisonBaseRecord.at).toISOString(), format: comparisonBaseRecord.format,
           result: comparisonBaseRecord.result, counts: base },
         comparison: { exported_at_utc: new Date(comparisonTargetRecord.at).toISOString(), format: comparisonTargetRecord.format,
@@ -1011,6 +1236,223 @@
       }
     }
 
+    const savedComparisonKey = presetKey ? `${presetKey}.saved-comparisons.v1` : '';
+    const savedComparisonMetrics = ['total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+    let savedComparisonRecords = [];
+    let savedComparisonSnapshot;
+    let savedComparisonPending = null;
+
+    function validSavedComparisonSide(side) {
+      return side && Object.keys(side).sort().join(',') === ['exported_at_utc', 'format', 'result', 'counts'].sort().join(',') &&
+        typeof side.exported_at_utc === 'string' && Number.isFinite(Date.parse(side.exported_at_utc)) &&
+        new Date(side.exported_at_utc).toISOString() === side.exported_at_utc &&
+        ['json', 'csv'].includes(side.format) && ['full', 'partial'].includes(side.result) &&
+        side.counts && Object.keys(side.counts).sort().join(',') === [...savedComparisonMetrics].sort().join(',') &&
+        savedComparisonMetrics.every(key => integer(side.counts[key])) &&
+        side.counts.full_batches + side.counts.partial_batches === side.counts.total_batches &&
+        (side.result === 'partial') === (side.counts.total_skipped_items > 0);
+    }
+
+    function validSavedComparisons(entries) {
+      if (!Array.isArray(entries) || entries.length > UNDO_EXPORT_SAVED_COMPARISONS_LIMIT) return false;
+      const names = new Set();
+      return entries.every(entry => {
+        if (!entry || Object.keys(entry).sort().join(',') !== ['name', 'created_at_utc', 'baseline', 'comparison', 'delta'].sort().join(',') ||
+            !entry.name || entry.name !== safeReportTemplateName(entry.name) || entry.name.length > 32 || names.has(entry.name.toLocaleLowerCase()) ||
+            typeof entry.created_at_utc !== 'string' || !Number.isFinite(Date.parse(entry.created_at_utc)) ||
+            new Date(entry.created_at_utc).toISOString() !== entry.created_at_utc || !validSavedComparisonSide(entry.baseline) ||
+            !validSavedComparisonSide(entry.comparison) || !entry.delta ||
+            Object.keys(entry.delta).sort().join(',') !== [...savedComparisonMetrics].sort().join(',') ||
+            savedComparisonMetrics.some(key => entry.delta[key] !== entry.comparison.counts[key] - entry.baseline.counts[key])) return false;
+        names.add(entry.name.toLocaleLowerCase());
+        return true;
+      });
+    }
+
+    function readSavedComparisons(message = '') {
+      try {
+        if (!savedComparisonKey) throw new Error();
+        const raw = globalThis.localStorage.getItem(savedComparisonKey);
+        if (raw === null) {
+          savedComparisonSnapshot = null;
+          savedComparisonRecords = [];
+        } else {
+          if (typeof raw !== 'string' || raw.length > UNDO_EXPORT_SAVED_COMPARISONS_SIZE) throw new Error();
+          const data = JSON.parse(raw);
+          if (!data || Object.keys(data).length !== 2 || data.schema !== UNDO_EXPORT_SAVED_COMPARISONS_SCHEMA ||
+              !validSavedComparisons(data.entries)) throw new Error();
+          savedComparisonSnapshot = raw;
+          savedComparisonRecords = data.entries;
+        }
+      } catch {
+        savedComparisonSnapshot = undefined;
+        savedComparisonRecords = [];
+      }
+      renderSavedComparisons(message);
+    }
+
+    function selectedSavedComparison() {
+      return savedComparisonRecords.find(entry => entry.name === savedComparisonPicker.value);
+    }
+
+    function renderSavedComparisons(message = '') {
+      if (!current()) {
+        savedComparisonPicker.replaceChildren();
+        savedComparisonRows.replaceChildren();
+        savedComparisonSave.disabled = savedComparisonRename.disabled = savedComparisonDelete.disabled = savedComparisonClear.disabled = true;
+        savedComparisonRefresh.disabled = !savedComparisonKey;
+        savedComparisonStatus.textContent = '当前账号不可用；本机已保存对比已隐藏。';
+        return;
+      }
+      const selection = savedComparisonPicker.value;
+      savedComparisonPicker.replaceChildren(...[['', savedComparisonRecords.length ? '选择已保存对比' : '暂无已保存对比'],
+        ...savedComparisonRecords.map(entry => [entry.name, `${entry.name} · ${entry.created_at_utc.slice(0, 16).replace('T', ' ')} UTC`])]
+        .map(([value, text]) => {
+          const option = create('option');
+          option.value = value;
+          option.textContent = text;
+          return option;
+        }));
+      savedComparisonPicker.value = savedComparisonRecords.some(entry => entry.name === selection) ? selection : '';
+      const entry = selectedSavedComparison();
+      const locked = savedComparisonSnapshot === undefined || !savedComparisonKey;
+      const currentReport = comparisonReport();
+      const draft = safeReportTemplateName(savedComparisonName.value);
+      const duplicate = savedComparisonRecords.some(record => record.name.toLocaleLowerCase() === draft.toLocaleLowerCase() && record !== entry);
+      savedComparisonSave.disabled = locked || !current() || !currentReport || !draft || duplicate ||
+        savedComparisonRecords.length >= UNDO_EXPORT_SAVED_COMPARISONS_LIMIT;
+      savedComparisonRename.disabled = locked || !entry || !draft || duplicate || draft === entry?.name;
+      savedComparisonDelete.disabled = locked || !entry;
+      savedComparisonRefresh.disabled = !savedComparisonKey;
+      savedComparisonClear.disabled = locked || !savedComparisonRecords.length;
+      savedComparisonCancel.hidden = savedComparisonCancel.disabled = !savedComparisonPending;
+      savedComparisonDelete.textContent = savedComparisonPending?.kind === 'delete' ? '确认删除对比' : '删除对比';
+      savedComparisonClear.textContent = savedComparisonPending?.kind === 'clear' ? '确认清空对比' : '清空已保存对比';
+      savedComparisonRows.replaceChildren();
+      if (entry) {
+        for (const [key, label] of comparisonMetrics) {
+          const term = create('dt');
+          term.textContent = label;
+          const value = create('dd');
+          const difference = entry.delta[key];
+          value.textContent = `${entry.baseline.counts[key]} → ${entry.comparison.counts[key]}（${difference > 0 ? '+' : ''}${difference}）`;
+          savedComparisonRows.append(term, value);
+        }
+      }
+      savedComparisonStatus.textContent = locked ? '本机对比存档无法读取或格式无效，原存档保留且不能覆盖。'
+        : message || (savedComparisonPending ? '请确认本机对比管理操作，按 Esc 可取消。'
+          : entry ? `已载入“${entry.name}”的汇总差值。保存时间 ${entry.created_at_utc}。`
+            : savedComparisonRecords.length ? `本机保存 ${savedComparisonRecords.length}/${UNDO_EXPORT_SAVED_COMPARISONS_LIMIT} 份对比；请选择记录查看或管理。`
+              : '保存当前的基准/对比选择后，可在筛选或清空历史后继续查看。');
+    }
+
+    function writeSavedComparisons(next, message) {
+      if (!current() || savedComparisonSnapshot === undefined || !savedComparisonKey || !validSavedComparisons(next)) {
+        renderSavedComparisons('对比存档无效、容量不足或账号不可用；本机原存档保持不变。');
+        return false;
+      }
+      const serialized = JSON.stringify({ schema: UNDO_EXPORT_SAVED_COMPARISONS_SCHEMA, entries: next });
+      if (serialized.length > UNDO_EXPORT_SAVED_COMPARISONS_SIZE) {
+        renderSavedComparisons('本机对比存档超过容量上限；原存档保持不变。');
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(savedComparisonKey) !== savedComparisonSnapshot) {
+          savedComparisonPending = null;
+          renderSavedComparisons('检测到其他标签页更改本机对比；未覆盖存档，请重新读取。');
+          return false;
+        }
+        globalThis.localStorage.setItem(savedComparisonKey, serialized);
+        savedComparisonSnapshot = serialized;
+        savedComparisonRecords = next;
+        savedComparisonPending = null;
+        renderSavedComparisons(message);
+        return true;
+      } catch {
+        renderSavedComparisons('本机保存失败，原对比存档保持不变。请检查浏览器存储权限。');
+        return false;
+      }
+    }
+
+    function comparisonSnapshot(report, name) {
+      const copySide = side => ({ exported_at_utc: side.exported_at_utc, format: side.format, result: side.result,
+        counts: Object.fromEntries(savedComparisonMetrics.map(key => [key, side.counts[key]])) });
+      return { name, created_at_utc: new Date().toISOString(), baseline: copySide(report.baseline),
+        comparison: copySide(report.comparison), delta: Object.fromEntries(savedComparisonMetrics.map(key => [key, report.delta[key]])) };
+    }
+
+    savedComparisonPicker.addEventListener('change', () => {
+      if (!current()) return;
+      savedComparisonPending = null;
+      savedComparisonName.value = selectedSavedComparison()?.name || '';
+      renderSavedComparisons();
+    });
+    savedComparisonName.addEventListener('input', () => {
+      if (!savedComparisonPending) renderSavedComparisons();
+    });
+    savedComparisonSave.addEventListener('click', () => {
+      const report = comparisonReport();
+      const name = safeReportTemplateName(savedComparisonName.value);
+      if (!ready(savedComparisonSave) || !report || !name || name.length > 32 || savedComparisonRecords.length >= UNDO_EXPORT_SAVED_COMPARISONS_LIMIT) return;
+      if (savedComparisonRecords.some(entry => entry.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+        renderSavedComparisons('已有同名对比，请使用不同名称或选择后重命名。');
+        return;
+      }
+      writeSavedComparisons([comparisonSnapshot(report, name), ...savedComparisonRecords], `已保存“${name}”的汇总对比；不含记录 ID 或名称。`);
+      savedComparisonPicker.value = name;
+      renderSavedComparisons(savedComparisonStatus.textContent);
+    });
+    savedComparisonRename.addEventListener('click', () => {
+      const entry = selectedSavedComparison();
+      const name = safeReportTemplateName(savedComparisonName.value);
+      if (!ready(savedComparisonRename) || !entry || !name || name.length > 32) return;
+      writeSavedComparisons(savedComparisonRecords.map(item => item === entry ? { ...item, name } : item), `已将对比重命名为“${name}”。`);
+      savedComparisonPicker.value = name;
+      renderSavedComparisons(savedComparisonStatus.textContent);
+    });
+    savedComparisonDelete.addEventListener('click', () => {
+      const entry = selectedSavedComparison();
+      if (!ready(savedComparisonDelete) || !entry) return;
+      if (savedComparisonPending?.kind !== 'delete' || savedComparisonPending.name !== entry.name) {
+        savedComparisonPending = { kind: 'delete', name: entry.name };
+        renderSavedComparisons(`再按一次确认删除“${entry.name}”；按 Esc 取消。`);
+        savedComparisonDelete.focus();
+        return;
+      }
+      writeSavedComparisons(savedComparisonRecords.filter(item => item !== entry), `已删除“${entry.name}”；仅删除本机保存的对比。`);
+      savedComparisonPicker.value = '';
+      renderSavedComparisons(savedComparisonStatus.textContent);
+    });
+    savedComparisonClear.addEventListener('click', () => {
+      if (!ready(savedComparisonClear)) return;
+      if (savedComparisonPending?.kind !== 'clear') {
+        savedComparisonPending = { kind: 'clear' };
+        renderSavedComparisons(`确认清空全部 ${savedComparisonRecords.length} 份已保存对比？当前导出历史不变。`);
+        savedComparisonCancel.focus();
+        return;
+      }
+      writeSavedComparisons([], '已清空本机保存的对比；导出历史不变。');
+      savedComparisonPicker.value = '';
+      renderSavedComparisons(savedComparisonStatus.textContent);
+    });
+    savedComparisonCancel.addEventListener('click', () => {
+      if (!ready(savedComparisonCancel)) return;
+      savedComparisonPending = null;
+      renderSavedComparisons('已取消本机对比管理操作。');
+      savedComparisonClear.focus();
+    });
+    savedComparisonRefresh.addEventListener('click', () => {
+      if (current() && savedComparisonRefresh.isConnected) readSavedComparisons('已重新读取本机对比；当前筛选和留存历史不变。');
+    });
+    savedComparison.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !savedComparisonPending) return;
+      event.preventDefault();
+      event.stopPropagation();
+      savedComparisonPending = null;
+      renderSavedComparisons('已取消本机对比管理操作。');
+      savedComparisonClear.focus();
+    });
+
     function trendRowsFor(visible) {
       const days = Number(trendWindow.value);
       if (!visible.length || ![7, 30].includes(days)) return [];
@@ -1032,6 +1474,104 @@
       });
     }
 
+    function periodTotals(visible, start, end) {
+      const selectedRecords = visible.filter(record => record.at >= start && record.at < end);
+      return selectedRecords.reduce((totals, record) => {
+        totals[record.format] += 1;
+        totals[record.result] += 1;
+        totals.total += 1;
+        for (const key of ['total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items']) {
+          totals[key] += record.counts[key];
+        }
+        return totals;
+      }, { records: selectedRecords.length, json: 0, csv: 0, full: 0, partial: 0, total: 0,
+        total_batches: 0, full_batches: 0, partial_batches: 0, total_restored_items: 0, total_skipped_items: 0 });
+    }
+
+    function periodComparisonData(visible) {
+      if (!visible.length || ![7, 30].includes(Number(trendWindow.value))) return null;
+      const days = Number(trendWindow.value);
+      const anchor = Math.max(...visible.map(record => Date.parse(new Date(record.at).toISOString().slice(0, 10) + 'T00:00:00.000Z')));
+      const currentStart = anchor - (days - 1) * DAY;
+      const previousStart = currentStart - days * DAY;
+      const previous = periodTotals(visible, previousStart, currentStart);
+      const current = periodTotals(visible, currentStart, anchor + DAY);
+      const metric = ['total', 'partial', 'restored_items', 'skipped_items'].includes(trendMetric.value) ? trendMetric.value : 'total';
+      const metricField = new Map([['total', 'total'], ['partial', 'partial'], ['restored_items', 'total_restored_items'], ['skipped_items', 'total_skipped_items']]).get(metric);
+      const differenceKeys = ['total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+      return {
+        schema: 'subhub.report-template-undo-export-period-comparison.v1', version: 1,
+        window_days: days, metric, generated_at_utc: new Date().toISOString(), retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
+        sampling: '仅比较本页面板仍保留且符合筛选的导出记录；无匹配记录的时段计为 0，不表示未保留历史的真实业务结果。',
+        current_period: { from_utc: new Date(currentStart).toISOString().slice(0, 10), to_utc: new Date(anchor).toISOString().slice(0, 10), ...current },
+        previous_period: { from_utc: new Date(previousStart).toISOString().slice(0, 10), to_utc: new Date(currentStart - DAY).toISOString().slice(0, 10), ...previous },
+        filters: { format: filter.value || 'all', result: result.value || 'all', from_utc: from.value || null, to_utc: to.value || null,
+          min_restored_items: selected().minRestored, max_restored_items: selected().maxRestored,
+          min_skipped_items: selected().minSkipped, max_skipped_items: selected().maxSkipped,
+          min_total_batches: selected().minBatches, max_total_batches: selected().maxBatches },
+        comparison: {
+          metric_value: { previous: previous[metricField], current: current[metricField], delta: current[metricField] - previous[metricField] },
+          deltas: Object.fromEntries(differenceKeys.map(key => [key, current[key] - previous[key]])),
+        },
+      };
+    }
+
+    function renderPeriodComparison(visible) {
+      const report = periodComparisonData(visible);
+      periodComparisonRows.replaceChildren();
+      periodComparisonJson.disabled = periodComparisonCsv.disabled = !current() || !report;
+      if (!report) {
+        periodComparisonStatus.textContent = '当前筛选没有留存记录，无法对照相邻周期。';
+        return;
+      }
+      const metricLabel = new Map([['total', '下载次数'], ['partial', '含跳过下载'], ['restored_items', '恢复项'], ['skipped_items', '跳过项']]).get(report.metric);
+      for (const [label, values] of [
+        ['前一周期', report.previous_period], ['当前周期', report.current_period],
+        [`${metricLabel}差值`, report.comparison.metric_value],
+      ]) {
+        const term = create('dt');
+        term.textContent = label;
+        const value = create('dd');
+        value.textContent = label === `${metricLabel}差值`
+          ? `${values.previous} → ${values.current}（${values.delta > 0 ? '+' : ''}${values.delta}）`
+          : `${values.from_utc} 至 ${values.to_utc} UTC · ${values.records} 条留存记录 · ${values[report.metric === 'restored_items' ? 'total_restored_items' : report.metric === 'skipped_items' ? 'total_skipped_items' : report.metric]}`;
+        periodComparisonRows.append(term, value);
+      }
+      periodComparisonStatus.textContent = `${report.window_days} 日窗口 · ${report.sampling}`;
+    }
+
+    function exportPeriodComparison(format) {
+      const button = format === 'json' ? periodComparisonJson : periodComparisonCsv;
+      const criteria = selected();
+      const visible = invalidCriteria(criteria) ? [] : records.filter(record => matching(record, criteria));
+      const report = periodComparisonData(visible);
+      if (!ready(button) || !report) return;
+      const toCsv = data => {
+        const metrics = [
+          ['records', '留存记录'], ['json', 'JSON 下载'], ['csv', 'CSV 下载'], ['total_batches', '撤销批次'],
+          ['full_batches', '完整撤销批次'], ['partial_batches', '部分撤销批次'],
+          ['total_restored_items', '恢复项目'], ['total_skipped_items', '跳过项目'],
+        ];
+        const columns = ['schema', 'version', 'window_days', 'metric', 'period', 'from_utc', 'to_utc', 'measure', 'previous', 'current', 'delta',
+          'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored',
+          'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches', 'retention_note'];
+        const filterFields = [data.filters.format, data.filters.result, data.filters.from_utc, data.filters.to_utc,
+          data.filters.min_restored_items, data.filters.max_restored_items, data.filters.min_skipped_items, data.filters.max_skipped_items,
+          data.filters.min_total_batches, data.filters.max_total_batches];
+        const rows = metrics.map(([key, label]) => [data.schema, data.version, data.window_days, data.metric, label,
+          data.previous_period.from_utc, data.current_period.to_utc, label,
+          data.previous_period[key] ?? 0, data.current_period[key] ?? 0,
+          (data.current_period[key] ?? 0) - (data.previous_period[key] ?? 0), ...filterFields, data.sampling]);
+        return `\ufeff${columns.join(',')}\r\n${rows.map(row => row.map(csvCell).join(',')).join('\r\n')}\r\n`;
+      };
+      try {
+        const started = downloadExport(format, report, 'subhub-report-template-undo-export-period-comparison', toCsv);
+        periodComparisonStatus.textContent = started ? `已发起相邻 ${report.window_days} 日周期对照 ${format.toUpperCase()} 下载；仅含本页留存汇总。` : '当前浏览器不支持周期对照下载。';
+      } catch {
+        periodComparisonStatus.textContent = '周期对照导出失败，请检查浏览器下载权限后重试。';
+      }
+    }
+
     function exportHistory(format, button) {
       if (!ready(button)) return;
       const criteria = selected();
@@ -1040,12 +1580,13 @@
       if (!visible.length) return;
       const data = {
         schema: UNDO_EXPORT_HISTORY_SCHEMA,
-        version: 1,
+        version: 2,
         generated_at_utc: new Date().toISOString(),
         retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
         filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null,
           min_restored_items: criteria.minRestored, max_restored_items: criteria.maxRestored,
-          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped },
+          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
+          min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches },
         filtered_totals: { records: visible.length,
           restored_items: visible.reduce((sum, record) => sum + record.counts.total_restored_items, 0),
           skipped_items: visible.reduce((sum, record) => sum + record.counts.total_skipped_items, 0) },
@@ -1068,13 +1609,14 @@
       if (!rows.length) return;
       const data = {
         schema: UNDO_EXPORT_TREND_SCHEMA,
-        version: 1,
+        version: 2,
         window_days: Number(trendWindow.value),
         anchor_date_utc: rows.at(-1).date_utc,
         metric: trendMetric.value,
         filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null,
           min_restored_items: criteria.minRestored, max_restored_items: criteria.maxRestored,
-          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped },
+          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
+          min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches },
         retained_records: visible.length,
         rows,
       };
@@ -1094,6 +1636,7 @@
       presets.panel.hidden = !records.length;
       resetFilters.disabled = clear.disabled = !records.length;
       trendWindow.disabled = historyExportStatus.hidden = !records.length;
+      trendMetric.disabled = !records.length;
       clear.textContent = '清空全部导出历史';
       cancel.hidden = cancel.disabled = true;
       const visible = invalidRange ? [] : records.filter(record => matching(record, criteria));
@@ -1104,7 +1647,8 @@
         : invalidRange ? '日期范围无效或数量范围无效：检查 UTC 日期、非负整数，并确保最小值不大于最大值。'
           : visible.length ? `显示 ${visible.length}/${records.length} 条导出记录 · 恢复 ${visible.reduce((sum, record) => sum + record.counts.total_restored_items, 0)} 项 · 跳过 ${visible.reduce((sum, record) => sum + record.counts.total_skipped_items, 0)} 项。`
             : criteria.format && !criteria.result && criteria.from === null && criteria.to === null &&
-              criteria.minRestored === null && criteria.maxRestored === null && criteria.minSkipped === null && criteria.maxSkipped === null
+              criteria.minRestored === null && criteria.maxRestored === null && criteria.minSkipped === null && criteria.maxSkipped === null &&
+              criteria.minBatches === null && criteria.maxBatches === null
               ? '此格式暂无导出记录，请调整筛选。' : '当前筛选暂无导出记录，请调整筛选。');
       list.replaceChildren();
       for (const record of visible) {
@@ -1117,6 +1661,7 @@
         list.appendChild(row);
       }
       renderExportComparison(visible);
+      renderPeriodComparison(visible);
       trendRows.replaceChildren();
       if (!trendData.length) trendStatus.textContent = records.length && !visible.length
         ? '当前筛选没有可绘制的留存数据。' : '导出撤销统计后，可查看本页最近 7 或 30 个留存日。';
@@ -1142,6 +1687,8 @@
         trendStatus.textContent = `${trendData[0].date_utc} 至 ${trendData.at(-1).date_utc} UTC · ${visible.length} 条筛选内留存导出 · 当前按${metricLabel}绘图 · 最多保留 ${UNDO_EXPORT_HISTORY_LIMIT} 次 · 窗口以最新匹配记录日为锚点。`;
       }
       presets.refresh();
+      renderPresetComparison();
+      renderSavedComparisons();
     }
 
     function empty(message) {
@@ -1169,6 +1716,8 @@
       if (!ready(trendMetric)) return;
       render('已更新留存统计趋势指标。');
     });
+    periodComparisonJson.addEventListener('click', () => exportPeriodComparison('json'));
+    periodComparisonCsv.addEventListener('click', () => exportPeriodComparison('csv'));
     comparisonBase.addEventListener('change', () => {
       if (!ready(comparisonBase)) return;
       const visible = comparisonRecords;
@@ -1183,6 +1732,10 @@
     });
     comparisonJson.addEventListener('click', () => exportComparison('json'));
     comparisonCsv.addEventListener('click', () => exportComparison('csv'));
+    presetComparisonBase.addEventListener('change', renderPresetComparison);
+    presetComparisonTarget.addEventListener('change', renderPresetComparison);
+    presetComparisonJson.addEventListener('click', () => exportPresetComparison('json'));
+    presetComparisonCsv.addEventListener('click', () => exportPresetComparison('csv'));
     resetFilters.addEventListener('click', () => {
       if (!ready(resetFilters)) return;
       for (const input of inputs) input.value = '';
@@ -1216,6 +1769,7 @@
       cancel.click();
     });
     panel.addEventListener('toggle', () => { if (!panel.open) reset(); });
+    readSavedComparisons();
     empty();
     return {
       panel, reset, empty, refresh: () => presets.refresh(),
@@ -2609,7 +3163,7 @@
     };
   }
 
-  function savedFilters({ key, scope = '', label, help, current, capture, valid, describe, apply }) {
+  function savedFilters({ key, scope = '', label, help, current, capture, valid, describe, apply, onRecordsChange = () => {} }) {
     const panel = create('details');
     panel.className = 'source-card-filter-presets';
     const title = create('summary');
@@ -3029,6 +3583,7 @@
         snapshot = undefined;
       }
       render('', message);
+      onRecordsChange(records);
     }
 
     function unchanged() {
@@ -3058,6 +3613,7 @@
       snapshot = serialized;
       records = next;
       render(selection, message);
+      onRecordsChange(records);
       if (!selection) (picker.disabled ? name : picker).focus();
       return true;
     }
@@ -3332,7 +3888,7 @@
     });
     read();
     return {
-      panel, cancelDeletion,
+      panel, cancelDeletion, getEntries: () => records.map(record => ({ name: record.name, values: { ...record.values } })),
       refresh: sync,
       reset() {
         clearPreview();
