@@ -21,6 +21,12 @@ export interface DigestTemplate {
   missing?: string;
 }
 
+export interface DigestPreviewData {
+  source: 'sample' | 'custom' | 'inbox' | 'pending';
+  deliveredAt: number;
+  changes: DigestChange[];
+}
+
 const defaultTemplate: DigestTemplate = {
   title: '重投告警 · {subscriptions} 份订阅，触发 {opened} 项，恢复 {recovered} 项',
   line: '[{status}] {id} · {rule} · {through}',
@@ -107,15 +113,16 @@ export function normalizeDigestTemplate(input: unknown) {
   return issues.length ? { ...defaultTemplate } : template;
 }
 
-function inspectRequest(input: Record<string, unknown>) {
-  if (Object.keys(input).length !== 2 || !Object.hasOwn(input, 'template') || !Object.hasOwn(input, 'action')) {
+function inspectRequest(input: Record<string, unknown>, preview = false) {
+  const fieldCount = preview && Object.hasOwn(input, 'previewData') ? 3 : 2;
+  if (Object.keys(input).length !== fieldCount || !Object.hasOwn(input, 'template') || !Object.hasOwn(input, 'action')) {
     throw new PublicError('合并推送模板请求无效');
   }
   return inspectTemplate(input.template);
 }
 
-export function requestedDigestTemplate(input: Record<string, unknown>) {
-  const { template, issues } = inspectRequest(input);
+export function requestedDigestTemplate(input: Record<string, unknown>, preview = false) {
+  const { template, issues } = inspectRequest(input, preview);
   if (issues.length) throw new PublicError(`合并推送模板无效 (${issues[0].field} ${issues[0].code})`);
   return template;
 }
@@ -132,23 +139,21 @@ function format(pattern: string, fields: Record<string, string | number | null>,
   });
 }
 
-export function renderRedriveDigest(template: DigestTemplate, changes: DigestChange[], deliveredAt: number) {
-  const opened = changes.filter(change => change.transition === 'opened');
-  const recovered = changes.filter(change => change.transition === 'recovered');
-  const title = format(template.title, {
+function digestBindings(changes: DigestChange[], deliveredAt: number, maxLines: number) {
+  const order = changes.map((change, changeIndex) => ({ change, changeIndex }));
+  const opened = order.filter(row => row.change.transition === 'opened');
+  const recovered = order.filter(row => row.change.transition === 'recovered');
+  const title = {
     subscriptions: new Set(changes.map(change => change.id)).size,
     changes: changes.length,
     opened: opened.length,
     recovered: recovered.length,
     deliveredAt: new Date(deliveredAt).toISOString(),
-  });
-  const visible = [...opened, ...recovered].slice(0, template.maxLines);
-  const fallbacks: { line: number; variables: string[] }[] = [];
-  const lines = visible.map((change, index) => {
-    const skipped: string[] = [];
+  };
+  const lines = [...opened, ...recovered].map(({ change, changeIndex }, position) => {
     const evidence = change.evidence;
     const delta = evidence?.deltaPercentagePoints;
-    const text = format(template.line, {
+    const values = {
       id: change.id,
       rule: rules[change.code],
       code: change.code,
@@ -157,28 +162,53 @@ export function renderRedriveDigest(template: DigestTemplate, changes: DigestCha
       samples: evidence?.samples ?? null,
       successRate: evidence?.samples ? `${Math.round(evidence.successes * 10_000 / evidence.samples) / 100}%` : null,
       delta: delta == null ? null : `${delta > 0 ? '+' : ''}${delta} 个百分点`,
-    }, template.missing, skipped);
-    if (skipped.length) fallbacks.push({ line: index + 1, variables: skipped });
-    return text;
+    };
+    return { changeIndex, line: position < maxLines ? position + 1 : null, values };
   });
-  const omitted = changes.length - visible.length;
+  return { title, lines };
+}
+
+function renderBindings(template: DigestTemplate, bindings: ReturnType<typeof digestBindings>) {
+  const title = format(template.title, bindings.title);
+  const fallbacks: { line: number; variables: string[] }[] = [];
+  const lines: string[] = [];
+  for (const { line, values } of bindings.lines) {
+    if (line === null) break;
+    const skipped: string[] = [];
+    lines.push(format(template.line, values, template.missing, skipped));
+    if (skipped.length) fallbacks.push({ line, variables: skipped });
+  }
+  const omitted = bindings.lines.length - lines.length;
   if (omitted) lines.push(`另有 ${omitted} 项变化，详见消息明细`);
   return { title, body: lines.join('\n'), omitted, ...(fallbacks.length ? { fallbacks } : {}) };
 }
 
-export function previewRedriveDigest(input: Record<string, unknown>, nowMs = Date.now()) {
-  const validation = input.action === 'validate_template' ? inspectRequest(input) : null;
-  const template = validation?.template ?? requestedDigestTemplate(input);
+export function renderRedriveDigest(template: DigestTemplate, changes: DigestChange[], deliveredAt: number) {
+  return renderBindings(template, digestBindings(changes, deliveredAt, template.maxLines));
+}
+
+function sampleDigestData(nowMs: number): DigestPreviewData {
   const scheduledAt = Math.floor(nowMs / DAY_MS) * DAY_MS;
   const changes: DigestChange[] = [
     { id: 'daily', code: 'REDRIVE_SUCCESS_LOW', transition: 'opened', scheduledAt },
     { id: 'daily', code: 'REDRIVE_SUCCESS_DROP', transition: 'opened', scheduledAt },
     { id: 'weekly', code: 'REDRIVE_SUCCESS_LOW', transition: 'recovered', scheduledAt },
   ];
-  if (usesDigestEvidence(template)) {
-    changes[0].evidence = changes[1].evidence = { samples: 10, successes: 4, deltaPercentagePoints: -30 };
-    changes[2].evidence = { samples: 3, successes: 3, deltaPercentagePoints: null };
-  }
-  return { template, changes, deliveredAt: nowMs, digest: renderRedriveDigest(template, changes, nowMs),
+  changes[0].evidence = changes[1].evidence = { samples: 10, successes: 4, deltaPercentagePoints: -30 };
+  changes[2].evidence = { samples: 3, successes: 3, deltaPercentagePoints: null };
+  return { source: 'sample', deliveredAt: nowMs, changes };
+}
+
+export function previewRedriveDigest(input: Record<string, unknown>, nowMs = Date.now(),
+  readData?: (data: unknown, nowMs: number) => DigestPreviewData) {
+  const validation = input.action === 'validate_template' ? inspectRequest(input, true) : null;
+  const template = validation?.template ?? requestedDigestTemplate(input, true);
+  const frame = Object.hasOwn(input, 'previewData') ? readData?.(input.previewData, nowMs) : sampleDigestData(nowMs);
+  if (!frame) throw new PublicError('摘要预览数据不可用');
+  const { source, deliveredAt } = frame;
+  const bindings = digestBindings(frame.changes, deliveredAt, template.maxLines);
+  const changes = source === 'sample' && !usesDigestEvidence(template)
+    ? frame.changes.map(({ evidence: _evidence, ...change }) => change) : frame.changes;
+  return { template, changes, deliveredAt, digest: renderBindings(template, bindings), variablePreview: { source, ...bindings },
     ...(validation && { valid: !validation.issues.length, issues: validation.issues, allowedVariables: variables }) };
 }

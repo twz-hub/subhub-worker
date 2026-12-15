@@ -1,17 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { tsImport } from 'tsx/esm/api';
 import { API_JSON_LIMITS, scanJsonText } from '../src/json-structure.mjs';
 
-const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE [--checkpoint FILE | --resume FILE [--restart-expired]] [--max-items N] [--progress-every N])';
+const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE [--checkpoint FILE | --resume FILE [--restart-expired]] [--max-items N] [--progress-every N | --subscribe FILE])';
 const digestPattern = /^[a-f0-9]{64}$/i;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const checkpointLifetime = 24 * 60 * 60 * 1000;
 const manifestLimits = { ...API_JSON_LIMITS, depth: 3, properties: 3, arrayItems: 320,
   rootKeys: new Set(['version', 'files', 'requireComplete']) };
+const subscriptionEvents = ['started', 'progress', 'reverified', 'paused', 'cancelled', 'completed', 'failed'];
+const subscriptionModes = ['batch', 'checkpoint', 'resume', 'restart_expired'];
+const subscriptionLimits = { ...API_JSON_LIMITS, depth: 2, properties: 4, arrayItems: subscriptionEvents.length,
+  rootKeys: new Set(['version', 'events', 'modes', 'progressEvery']) };
 
 function readArchive(path, limit, strict = false) {
   const original = strict ? lstatSync(path) : null;
@@ -45,6 +49,23 @@ function readManifest(path) {
       manifest.requireComplete !== undefined && typeof manifest.requireComplete !== 'boolean' ||
       JSON.stringify(manifest) !== compact) throw new Error();
   return { ...manifest, digest: digest(bytes) };
+}
+
+function readSubscription(options) {
+  const path = resolve(options.subscribe[0]);
+  const checkpoint = (options.checkpoint ?? options.resume)?.[0];
+  if (checkpoint && existsSync(resolve(checkpoint)) && realpathSync(resolve(checkpoint)) === realpathSync(path)) throw new Error();
+  const bytes = readArchive(path, 4096, true);
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  scanJsonText(text, subscriptionLimits);
+  const { version, events, modes = subscriptionModes, progressEvery } = JSON.parse(text);
+  const validSelection = (selected, allowed) => Array.isArray(selected) && selected.length > 0 &&
+    new Set(selected).size === selected.length && selected.every(value => allowed.includes(value));
+  if (version !== 1 || !validSelection(events, subscriptionEvents) || !validSelection(modes, subscriptionModes)) throw new Error();
+  if (events.includes('progress')) {
+    if (!Number.isInteger(progressEvery) || progressEvery < 1 || progressEvery > 320) throw new Error();
+  } else if (progressEvery !== undefined) throw new Error();
+  return { events, modes, progressEvery };
 }
 
 function checkpointText(manifest, createdAt, checked) {
@@ -132,9 +153,9 @@ function pageLink(page, previous, last) {
   return { selection, generatedAt: page.generatedAt, nextBefore: page.nextBefore };
 }
 
-function batchProgress(options) {
-  const interval = Number(options['progress-every']?.[0]);
-  if (!interval) return;
+function batchProgress(options, subscription) {
+  const interval = subscription ? subscription.progressEvery : Number(options['progress-every']?.[0]);
+  if (!subscription && !interval) return;
   let mode = options.resume ? 'resume' : options.checkpoint ? 'checkpoint' : 'batch';
   let total = null;
   let checkpoint;
@@ -143,7 +164,7 @@ function batchProgress(options) {
   const counts = { processed: 0, reused: 0, reverified: 0, failed: 0 };
   process.stderr.on('error', () => { enabled = false; });
   function notify(event, reason) {
-    if (!enabled) return;
+    if (!enabled || subscription && (!subscription.events.includes(event) || !subscription.modes.includes(mode))) return;
     const message = { event, mode, total, ...counts, saved: checkpoint?.checked.length ?? null, reason };
     try {
       process.stderr.write(JSON.stringify(message) + '\n');
@@ -162,11 +183,13 @@ function batchProgress(options) {
       notify('started');
     },
     item(ok, reused, verified) {
-      if (verified && counts.processed < previouslyChecked) counts.reverified++;
+      const reverified = verified && counts.processed < previouslyChecked;
+      if (reverified) counts.reverified++;
       if (!ok) counts.failed++;
       counts.reused = reused;
       counts.processed++;
-      if (counts.processed < total && counts.processed % interval === 0) notify('progress');
+      if (subscription && reverified) notify('reverified', ok ? undefined : 'ITEM_VERIFICATION_FAILED');
+      if (interval && counts.processed < total && counts.processed % interval === 0) notify('progress');
     },
     finish(result) {
       if (result.ok) return notify('completed');
@@ -279,7 +302,7 @@ async function verify(args) {
   let options;
   try {
     const flags = { type: 'string', multiple: true };
-    options = parseArgs({ args, options: { input: flags, sha256: flags, manifest: flags,
+    options = parseArgs({ args, options: { input: flags, sha256: flags, manifest: flags, subscribe: flags,
       checkpoint: flags, resume: flags, 'max-items': flags, 'progress-every': flags,
       'restart-expired': { type: 'boolean', multiple: true } } }).values;
     if (Object.values(options).some(values => values.length !== 1 || !values[0])) throw new Error();
@@ -289,6 +312,7 @@ async function verify(args) {
     const validCount = value => /^[1-9]\d{0,2}$/.test(value) && Number(value) <= 320;
     if (options.checkpoint && options.resume || (options.checkpoint || options.resume) && !options.manifest ||
         limit && (!(options.checkpoint || options.resume) || !validCount(limit)) ||
+        options.subscribe && (!options.manifest || interval) ||
         interval && (!options.manifest || !validCount(interval))) throw new Error();
     if (options.manifest) {
       if (options.input || options.sha256) throw new Error();
@@ -296,13 +320,21 @@ async function verify(args) {
   } catch {
     return { ok: false, error: 'INVALID_ARGUMENTS', usage };
   }
+  let subscription;
+  if (options.subscribe) {
+    try {
+      subscription = readSubscription(options);
+    } catch {
+      return { ok: false, error: 'INVALID_OR_UNREADABLE_SUBSCRIPTION' };
+    }
+  }
   const cancellation = {};
   if (options.manifest) {
     for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => cancellation.signal ??= signal);
   }
   const verifier = await tsImport('../src/verify-negotiation-archive.ts', import.meta.url);
   if (options.manifest) {
-    const progress = batchProgress(options);
+    const progress = batchProgress(options, subscription);
     const result = await verifyBatch(resolve(options.manifest[0]), verifier, options, cancellation, progress).catch(verificationFailed);
     progress?.finish(result);
     return result;

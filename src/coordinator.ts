@@ -47,7 +47,7 @@ import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservab
 import { deliverSourceChanges, replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redriveReport, type RedriveHistory,
   type RedriveResultBatch } from './redrive-history';
-import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redriveSubscriptionView,
+import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -56,7 +56,7 @@ import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDE
   type CapacityCleanupMetrics, type CapacityRetryIdentity } from './capacity-retries';
 import { authorizeProbeRecovery, normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
 import { normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
-  updateProbeRecoveryTags, type ProbeRecoveryReviews } from './probe-recovery-review';
+  updateProbeRecoveryTags, updateReviewSensitivity, type ProbeRecoveryReviews } from './probe-recovery-review';
 import { negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView, normalizeNegotiationAudit,
   pruneNegotiationAudit, recordNegotiation, type NegotiationAuditState } from './export-negotiation-audit';
 
@@ -523,6 +523,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         sourceRedriveBudget: sourceId => sourceRedriveBudgetView(this.syncObservations, Date.now(), sourceId),
         sourceRedriveReport: params => redriveReport(this.redriveHistory, params),
         redriveSubscriptions: () => redriveSubscriptionView(this.subscriptions),
+        redrivePreviewData: (input, nowMs) => redrivePreviewData(this.subscriptions, input, nowMs),
         updateRedriveSubscriptions: async input => {
           await this.persistSubscriptions(updateRedriveSubscriptions(this.subscriptions, input));
           return redriveSubscriptionView(this.subscriptions);
@@ -540,8 +541,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
             return { ...entry, auditRetained };
           }) };
         },
-        updateProbeRecoveryTags: async input => {
-          const reviews = updateProbeRecoveryTags(this.recoveryReviews, input);
+        updateProbeRecoveryReview: async input => {
+          const reviews = input.action === 'set_sensitivity' ? updateReviewSensitivity(this.recoveryReviews, input)
+            : updateProbeRecoveryTags(this.recoveryReviews, input);
           if (!reviews) return false;
           if (reviews !== this.recoveryReviews) await this.persistScheduledState({}, this.scheduler.probeFairness, reviews);
           return true;

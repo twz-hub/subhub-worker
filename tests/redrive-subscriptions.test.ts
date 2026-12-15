@@ -3,7 +3,7 @@ import test from 'node:test';
 import { DAY_MS, utcDay } from '../src/free-policy';
 import { normalizeRedriveHistory, recordRedriveBatch } from '../src/redrive-history';
 import { previewRedriveDigest } from '../src/redrive-digest';
-import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redriveSubscriptionView,
+import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions } from '../src/redrive-subscriptions';
 
 const monday = Date.parse('2026-12-14T00:00:00Z');
@@ -23,6 +23,9 @@ const template = {
 
 test('digest previews expose only supported values, put openings first and preserve all changes when lines are capped', () => {
   const preview = previewRedriveDigest({ action: 'preview_template', template }, monday);
+  assert.equal(preview.variablePreview.source, 'sample');
+  assert.deepEqual(preview.variablePreview.lines.map(row => row.values.successRate), ['40%', '40%', '100%']);
+  assert.ok(preview.changes.every(change => !('evidence' in change)));
   assert.deepEqual(preview.digest, { title: '2026-12-14T00:00:00.000Z · 2 / 3 · +2 -1',
     body: 'daily 触发 成功率过低 REDRIVE_SUCCESS_LOW 截至 2026-12-13\n另有 2 项变化，详见消息明细', omitted: 2 });
   const first = updateRedriveSubscriptions(empty, { ...subscribe, dropPercentagePoints: null }, monday - 1);
@@ -72,6 +75,83 @@ test('digest templates fail closed on invalid placeholders, controls and oversiz
 
 const withRates = { title: '告警 {changes}', line: '{id} {status} {rule} {samples} 次 {successRate} {delta}',
   missing: '不可比', maxLines: 3 };
+
+const previewChange = { id: 'ops', code: 'REDRIVE_SUCCESS_LOW', transition: 'opened', through: '2026-12-13' };
+
+test('custom digest bindings expose formatted values in display order, even for omitted and missing variables', () => {
+  const changes = [
+    { ...previewChange, transition: 'recovered', current: { samples: 6, successes: 5 }, previous: { samples: 10, successes: 4 } },
+    { ...previewChange, id: 'failed', current: { samples: 10, successes: 0 }, previous: { samples: 8, successes: 3 } },
+    { ...previewChange, id: 'zero', current: { samples: 0, successes: 0 } },
+    { ...previewChange, id: 'missing', through: utcDay(monday - 30 * DAY_MS) },
+  ];
+  const input = { action: 'validate_template', template: withRates, previewData: { source: 'custom', changes } };
+  const preview = previewRedriveDigest(input, monday, (data, now) => redrivePreviewData(empty, data, now));
+  assert.equal(preview.valid, true);
+  const { source, title, lines } = preview.variablePreview;
+  assert.equal(source, 'custom');
+  assert.deepEqual(title, { subscriptions: 4, changes: 4, opened: 3, recovered: 1, deliveredAt: new Date(monday).toISOString() });
+  assert.deepEqual(lines.map(({ changeIndex, line, values }) => [changeIndex, line, values.samples, values.successRate, values.delta]), [
+    [1, 1, 10, '0%', '-37.5 个百分点'], [2, 2, 0, null, null], [3, 3, null, null, null], [0, null, 6, '83.33%', '+43.33 个百分点'],
+  ]);
+  assert.equal(lines[2].values.through, changes[3].through);
+  assert.deepEqual(preview.changes.map(change => change.id), changes.map(change => change.id));
+  assert.deepEqual(preview.digest.fallbacks, [{ line: 2, variables: ['successRate', 'delta'] },
+    { line: 3, variables: ['samples', 'successRate', 'delta'] }]);
+  assert.match(preview.digest.body, /0 次 不可比 不可比\nmissing 触发 成功率过低 不可比 次 不可比 不可比\n另有 1 项变化/);
+  assert.doesNotMatch(preview.digest.body, /ops/);
+  assert.throws(() => updateRedriveSubscriptions(empty, { ...input, action: 'set_template' }, monday), /模板/);
+});
+
+test('custom digest previews bound subscriptions, reject arbitrary variables and derive differences only with enough evidence', () => {
+  const custom = (changes: unknown) => redrivePreviewData(empty, { source: 'custom', changes }, monday);
+  const rows = Array.from({ length: 8 }, (_, index) => ['REDRIVE_SUCCESS_LOW', 'REDRIVE_SUCCESS_DROP'].map(code =>
+    ({ ...previewChange, id: `ops-${index}`, code }))).flat();
+  assert.equal(custom(rows).changes.length, 16);
+  const current = { samples: 10, successes: 3 };
+  assert.equal(custom([{ ...previewChange, current, previous: { samples: 5, successes: 1 } }]).changes[0].evidence?.deltaPercentagePoints, null);
+  for (const changes of [null, [], [null], 'PRIVATE', [previewChange, previewChange], [...rows, previewChange],
+    [...rows.filter(row => row.code === previewChange.code), previewChange], ...[
+      { id: 'PRIVATE!' }, { code: 'PRIVATE' }, { transition: 'pending' }, { sourceId: 'PRIVATE' },
+      { through: '2026-11-31' }, { through: '2026-12-14' }, { through: utcDay(monday - 31 * DAY_MS) },
+      { current: null }, { current: [1, 0] }, { current: { ...current, samples: 30_000_001 } },
+      { current: { ...current, successes: 11 } }, { current: { ...current, successes: -1 } },
+      { current: { ...current, successes: '1' } }, { current: { ...current, successRate: 1 } },
+      { current, delta: 'PRIVATE' }, { previous: current }, { current, previous: { ...current, samples: 5.5 } },
+    ].map(fields => [{ ...previewChange, ...fields }])]) {
+    assert.throws(() => custom(changes), /摘要预览/);
+  }
+  for (const data of [null, [], {}, { source: 'pending', extra: true }, { source: 'inbox' }, { source: 'custom' },
+    { source: 'custom', changes: rows, deliveredAt: monday }, { source: 'PRIVATE' }]) {
+    assert.throws(() => redrivePreviewData(empty, data, monday), /预览/);
+  }
+});
+
+test('pending previews include silenced changes without draining them and inbox replay never borrows newer evidence', () => {
+  const initial = updateRedriveSubscriptions(empty, { ...subscribe, sourceId: 'source' }, monday - 1);
+  const muted = updateRedriveSubscriptions(initial, { id: 'daily', action: 'silence', minutes: 5 }, monday - 1);
+  const history = redriveDays([10, 1]);
+  const pending = deliverRedriveReports(muted, history, monday);
+  const before = structuredClone(pending);
+  const queued = redrivePreviewData(pending, { source: 'pending' }, monday);
+  assert.deepEqual(queued.changes.map(change => change.evidence), Array(2).fill({ samples: 10, successes: 1, deltaPercentagePoints: -90 }));
+  assert.doesNotMatch(JSON.stringify(queued), /sourceId|queuedAt|silencedUntil/);
+  assert.deepEqual(pending, before);
+  assert.throws(() => redrivePreviewData(pending, { source: 'pending' }, monday + 30 * DAY_MS), /暂无/);
+  const due = nextSubscriptionAt(pending);
+  const delivered = deliverRedriveReports(pending, history, due);
+  const replay = { source: 'inbox', deliveredAt: due };
+  const result = previewRedriveDigest({ action: 'preview_template', template: withRates, previewData: replay }, due + DAY_MS,
+    (data, now) => redrivePreviewData(delivered, data, now));
+  assert.equal(result.deliveredAt, due);
+  assert.deepEqual(result.variablePreview.lines.map(line => line.values.samples), [null, null]);
+  assert.equal(result.digest.fallbacks?.length, 2);
+  assert.throws(() => redrivePreviewData(delivered, { source: 'pending' }, due), /暂无/);
+  assert.throws(() => redrivePreviewData(delivered, replay, due + 30 * DAY_MS), /过期/);
+  const [push] = delivered.inbox;
+  const split = push.changes.map(change => ({ ...push, changes: [change] }));
+  assert.throws(() => redrivePreviewData({ ...delivered, inbox: split }, replay, due), /唯一/);
+});
 
 test('template validation pinpoints invalid variables without echoing rejected text and previews a field-wise repair', () => {
   const inspect = (candidate: unknown) => previewRedriveDigest({ action: 'validate_template', template: candidate }, monday);

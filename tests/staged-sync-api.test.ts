@@ -334,6 +334,36 @@ test('template validation previews safe defaults without changing the saved temp
   assert.deepEqual((await (await view.call(alias)).json() as any).template, template);
 });
 
+test('template previews and validation share custom data without writing it to the coordinator or audit records', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const template = { title: '{subscriptions} 份', line: '{id} {status} {code} {successRate} {delta}', maxLines: 3 };
+  const row = { id: 'PRIVATE_TEST', code: 'REDRIVE_SUCCESS_DROP', transition: 'opened', through: '2026-12-11',
+    current: { samples: 10, successes: 3 }, previous: { samples: 6, successes: 4 } };
+  const input = { action: 'preview_template', template, previewData: { source: 'custom', changes: [row] } };
+  const before = await (await view.call(subscriptionsPath)).json();
+  const alarm = view.alarm(), writes = view.changes();
+  for (const path of [alias, subscriptionsPath]) {
+    assert.equal((await view.call(path, input, null)).status, 401);
+    assert.equal((await view.call(path, input, 'reader')).status, 403);
+    assert.equal((await view.call(path, { ...input, action: 'set_template' })).status, 400);
+    const invalid = await view.call(path, { ...input, previewData: { source: 'custom', changes: [{ ...row, url: 'PRIVATE' }] } });
+    assert.equal(invalid.status, 400);
+    assert.doesNotMatch(await invalid.text(), /PRIVATE/);
+  }
+  const preview = await (await view.call(alias, input)).json() as any;
+  assert.equal(preview.digest.body, 'PRIVATE_TEST 触发 REDRIVE_SUCCESS_DROP 30% -36.67 个百分点');
+  assert.equal(preview.variablePreview.lines[0].values.through, row.through);
+  const validation = await (await view.call(subscriptionsPath, { ...input, action: 'validate_template',
+    template: { ...template, title: '{unsupported}' } })).json() as any;
+  assert.equal(validation.valid, false);
+  assert.deepEqual(validation.variablePreview, preview.variablePreview);
+  assert.deepEqual(await (await view.call(alias)).json(), before);
+  await view.waitForAudit();
+  assert.equal(view.changes(), writes);
+  assert.equal(view.alarm(), alarm);
+  assert.doesNotMatch(JSON.stringify([...view.stored]), /PRIVATE_TEST|unsupported|36\.67 个百分点/);
+});
+
 test('delayed digest reports use the actual opening period and saved missing-value text across alarm retries', async context => {
   const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
   const midnight = Date.parse('2026-12-13T00:00:00Z');
@@ -345,6 +375,14 @@ test('delayed digest reports use the actual opening period and saved missing-val
   assert.equal((await view.call(alias, { action: 'set_template', template })).status, 200);
   assert.equal((await view.call(alias, { action: 'subscribe', id: 'ops', cadence: 'daily', minSuccessPercent: 80, mergeMinutes: 5 })).status, 200);
   await view.tick(midnight - view.time());
+  const pending = { action: 'preview_template', template, previewData: { source: 'pending' } };
+  const saved = structuredClone(view.stored.get('redrive-subscriptions'));
+  const alarm = view.alarm();
+  const preview = await (await view.call(alias, pending)).json() as any;
+  assert.equal(preview.variablePreview.source, 'pending');
+  assert.equal(preview.variablePreview.lines[0].values.successRate, '0%');
+  assert.deepEqual(view.stored.get('redrive-subscriptions'), saved);
+  assert.equal(view.alarm(), alarm);
   view.failSubscriptionOnce();
   await view.tick(5 * 60_000);
   const read = async () => (await (await view.call(alias)).json() as any);
@@ -358,6 +396,14 @@ test('delayed digest reports use the actual opening period and saved missing-val
   await view.call(alias, { action: 'set_template', template: null });
   await view.waitForAudit();
   view.restart();
+  assert.deepEqual((await read()).inbox, inbox);
+  assert.equal((await view.call(subscriptionsPath, pending)).status, 400);
+  const replay = await (await view.call(subscriptionsPath, { ...pending,
+    previewData: { source: 'inbox', deliveredAt: inbox[0].deliveredAt } })).json() as any;
+  assert.equal(replay.variablePreview.source, 'inbox');
+  assert.equal(replay.deliveredAt, inbox[0].deliveredAt);
+  assert.deepEqual(replay.digest, preview.digest);
+  assert.deepEqual(replay.digest, inbox[0].digest);
   assert.deepEqual((await read()).inbox, inbox);
 });
 

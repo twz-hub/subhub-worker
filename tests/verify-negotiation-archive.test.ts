@@ -119,6 +119,7 @@ test('offline CLI verifies on disk, never rewrites a file and returns distinct f
   assert.equal(run(2).error, 'INVALID_ARGUMENTS');
   assert.equal(run(2, '--sha256', checksum(bytes), '--input', file).error, 'INVALID_ARGUMENTS');
   assert.equal(run(2, '--sha256', checksum(bytes), '--progress-every', '1').error, 'INVALID_ARGUMENTS');
+  assert.equal(run(2, '--sha256', checksum(bytes), '--subscribe', file).error, 'INVALID_ARGUMENTS');
   assert.deepEqual(readFileSync(file), bytes);
   const malformed = Buffer.from(bytes.toString().replace('"degraded"', '"PRIVATE_VALUE"'));
   writeFileSync(file, malformed);
@@ -147,7 +148,7 @@ function batchFixture(context: TestContext) {
     assert.doesNotMatch(result.stderr + result.stdout, /PRIVATE|singbox|PROTOCOL_NOT_NEGOTIATED|[a-f0-9]{64}/i);
     events.length = 0;
     if (result.stderr) {
-      assert.ok(args.includes('--progress-every'));
+      assert.ok(args.includes('--progress-every') || args.includes('--subscribe'));
       for (const line of result.stderr.trimEnd().split('\n')) events.push(JSON.parse(line));
     }
     return JSON.parse(result.stdout);
@@ -457,4 +458,111 @@ test('broken progress output does not interrupt verification or affect the final
   const plain = run(0, manifest);
   const hook = `process.stderr.write=()=>{throw new Error('PRIVATE_STDERR')}`;
   assert.deepEqual(execute(clock(now, hook), 0, manifest, '--progress-every', '1'), plain);
+});
+
+test('a reusable subscription selects full rechecks including the last item and suppresses cache hits and initial work', context => {
+  const { root, save, execute, events } = batchFixture(context);
+  const checkpoint = join(root, 'PRIVATE_cache');
+  const subscription = join(root, 'PRIVATE_sub.json');
+  const settings = JSON.stringify({ version: 1, modes: ['resume', 'restart_expired'],
+    events: ['reverified', 'failed', 'paused', 'completed'] }, null, 2);
+  writeFileSync(subscription, settings);
+  const args = ['--subscribe', subscription];
+  const resume = [...args, '--resume', checkpoint, '--restart-expired'];
+  const files = Array.from({ length: 2 }, (_, index) => save(`PRIVATE_${index}.json`, download()));
+  const manifest = { version: 1, files };
+  const plain = execute(clock(now), 0, manifest);
+  assert.deepEqual(execute(clock(now), 0, manifest, '--checkpoint', checkpoint, ...args), { ...plain, reused: 0 });
+  assert.deepEqual(events, []);
+  assert.deepEqual(execute(clock(now + 1), 0, manifest, ...resume), { ...plain, reused: 2 });
+  assert.deepEqual(events.map(event => event.event), ['completed']);
+  save(files[1].file, Buffer.from('PRIVATE_BROKEN'));
+  assert.equal(execute(clock(now + 2), 1, manifest, ...resume).failed, 1);
+  assert.deepEqual(events, [
+    { event: 'reverified', mode: 'resume', processed: 2, total: 2, saved: 2, reverified: 1, reused: 1, failed: 1,
+      reason: 'ITEM_VERIFICATION_FAILED' },
+    { event: 'failed', mode: 'resume', processed: 2, total: 2, saved: 2, reverified: 1, reused: 1, failed: 1,
+      reason: 'BATCH_VERIFICATION_FAILED' },
+  ]);
+  save(files[1].file, download());
+  assert.deepEqual(execute(clock(now + 3), 0, manifest, ...resume), { ...plain, reused: 1 });
+  assert.deepEqual(events.map(event => [event.event, event.reverified, event.failed, event.reason]),
+    [['reverified', 1, 0, undefined], ['completed', 1, 0, undefined]]);
+  assert.deepEqual(execute(clock(expiresAt), 3, manifest, ...resume, '--max-items', '1'),
+    { ok: false, error: 'BATCH_PAUSED', total: 2, completed: 1, restartedExpired: true });
+  assert.deepEqual(events.map(event => [event.event, event.mode, event.reverified, event.saved]),
+    [['reverified', 'restart_expired', 1, 1], ['paused', 'restart_expired', 1, 1]]);
+  assert.deepEqual(execute(clock(expiresAt + 1), 0, manifest, ...resume), { ...plain, reused: 1 });
+  assert.deepEqual(events.map(event => [event.event, event.reverified]), [['completed', 0]]);
+  assert.equal(readFileSync(subscription, 'utf8'), settings);
+});
+
+test('subscriptions apply notification intervals and keep progress stream faults independent of verification', context => {
+  const { root, save, run, execute, events } = batchFixture(context);
+  const files = Array.from({ length: 5 }, (_, index) => save(`PRIVATE_${index}.json`, download()));
+  const manifest = { version: 1, files };
+  const subscription = join(root, 'PRIVATE_sub.json');
+  writeFileSync(subscription, JSON.stringify({ version: 1, events: ['started', 'progress', 'failed'], progressEvery: 2 }));
+  const args = ['--subscribe', subscription];
+  const plain = run(0, manifest);
+  assert.deepEqual(run(0, manifest, ...args), plain);
+  assert.deepEqual(events.map(event => [event.event, event.processed]), [['started', 0], ['progress', 2], ['progress', 4]]);
+  const hook = `process.stderr.write=()=>{throw new Error('PRIVATE_STDERR')}`;
+  assert.deepEqual(execute(clock(now, hook), 0, manifest, ...args), plain);
+  assert.deepEqual(events, []);
+  run(2, Buffer.from('PRIVATE_MANIFEST'), ...args);
+  assert.deepEqual(events.map(event => [event.event, event.reason]), [['failed', 'INVALID_OR_UNREADABLE_MANIFEST']]);
+});
+
+test('a failed checkpoint write emits only the subscribed failure without announcing an uncommitted recheck', context => {
+  const { root, save, execute, events } = batchFixture(context);
+  const checkpoint = join(root, 'PRIVATE_cache');
+  const subscription = join(root, 'PRIVATE_sub.json');
+  writeFileSync(subscription, JSON.stringify({ version: 1, events: ['reverified', 'failed'] }));
+  const archive = save('PRIVATE_item.json', download());
+  const manifest = { version: 1, files: [archive] };
+  execute(clock(now), 0, manifest, '--checkpoint', checkpoint);
+  const original = readFileSync(checkpoint);
+  save(archive.file, Buffer.from('PRIVATE_BROKEN'));
+  const hook = `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    fs.renameSync=()=>{throw new Error('PRIVATE_WRITE')}; syncBuiltinESMExports();`;
+  const result = execute(clock(now + 1, hook), 2, manifest, '--resume', checkpoint, '--subscribe', subscription);
+  assert.equal(result.error, 'CHECKPOINT_WRITE_FAILED');
+  assert.deepEqual(events, [{ event: 'failed', mode: 'resume', reason: result.error, processed: 0, total: 1,
+    saved: 1, reverified: 0, reused: 0, failed: 0 }]);
+  assert.deepEqual(readFileSync(checkpoint), original);
+});
+
+test('broken or conflicting subscriptions are rejected before replacing even an expired checkpoint', context => {
+  const { root, save, execute, events } = batchFixture(context);
+  const manifest = { version: 1, files: [save('PRIVATE_a.json', download())] };
+  const checkpoint = join(root, 'PRIVATE_cache');
+  execute(clock(now), 0, manifest, '--checkpoint', checkpoint);
+  const original = readFileSync(checkpoint);
+  const subscription = join(root, 'PRIVATE_sub.json');
+  const args = ['--resume', checkpoint, '--restart-expired', '--subscribe', subscription];
+  const valid = { version: 1, events: ['completed'] };
+  const invalid = { ok: false, error: 'INVALID_OR_UNREADABLE_SUBSCRIPTION' };
+  const reject = (...options: string[]) => {
+    assert.deepEqual(execute(clock(expiresAt), 2, manifest, ...options), invalid);
+    assert.deepEqual(events, []);
+    assert.deepEqual(readFileSync(checkpoint), original);
+  };
+  reject(...args);
+  for (const config of [Buffer.from([0xff]), Buffer.alloc(4097), Buffer.from('{"version":1,"events":[],"events":["failed"]}'),
+    { ...valid, version: 2 }, { ...valid, unknown: 'PRIVATE' }, { version: 1, events: [] }, { version: 1, events: ['PRIVATE'] },
+    { version: 1, events: ['completed', 'completed'] }, { ...valid, modes: [] }, { ...valid, modes: ['restart'] },
+    { ...valid, modes: ['batch', 'batch'] }, { ...valid, progressEvery: 1 }, { version: 1, events: ['progress'] },
+    ...[0, 321, '2', 1.5].map(progressEvery => ({ version: 1, events: ['progress'], progressEvery }))]) {
+    writeFileSync(subscription, Buffer.isBuffer(config) ? config : JSON.stringify(config));
+    reject(...args);
+  }
+  writeFileSync(subscription, JSON.stringify(valid));
+  assert.equal(execute(clock(expiresAt), 2, manifest, ...args, '--progress-every', '1').error, 'INVALID_ARGUMENTS');
+  assert.equal(execute(clock(expiresAt), 2, manifest, ...args, '--subscribe', subscription).error, 'INVALID_ARGUMENTS');
+  reject('--subscribe', subscription, '--checkpoint', subscription);
+  reject('--subscribe', subscription, '--resume', subscription);
+  linkSync(subscription, join(root, 'PRIVATE_alias.json'));
+  reject(...args);
+  assert.equal(readFileSync(subscription, 'utf8'), JSON.stringify(valid));
 });

@@ -9,6 +9,7 @@ import { FINGERPRINT_VERSION } from '../src/parser';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, CAPACITY_RETRY_LIMIT, capacityCleanupView,
   cleanupAlarmAt, cleanupEscalationAt, cleanupFailed, normalizeCapacityCleanup, updateCleanupEscalation } from '../src/capacity-retries';
 import { NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS, NEGOTIATION_AUDIT_RETENTION_MS } from '../src/export-negotiation-audit';
+import { DAY_MS } from '../src/free-policy';
 import { allocateProbes, normalizeProbeFairness, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
 import { createSchedulerState } from '../src/scheduler';
 import type { Env } from '../src/types';
@@ -802,6 +803,108 @@ test('cleanup backlog opens, escalates once and recovers only on a committed tra
 const cleanupPath = '/api/ops/capacity-alerts/idempotency/cleanup';
 const escalation = { expectedRevision: 0, escalateAfterMinutes: 1, reminderMinutes: 5, maxReminders: 1 };
 
+test('cleanup comparisons measure independent UTC cohorts at each cutoff and match complete policy snapshots', async context => {
+  const midnight = Date.parse('2026-12-15T00:00:00Z'), now = midnight + 3_600_000;
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), alias = cleanupPath.replace('/api/', '/api/v1/');
+  const metrics = updateCleanupEscalation(normalizeCapacityCleanup(undefined, now), escalation)!;
+  const policy = metrics.escalationPolicy;
+  const opened = (at: number) => cleanupFailed(cleanupFailed(metrics, 'alarm', at), 'alarm', at).backlogEvents[0];
+  const closed = (opening: ReturnType<typeof opened>, delay: number, ordinal: number) => ({ ...opening, transition: 'recovered',
+    at: opening.at + delay, ordinal, indexValid: true, overdue: 0, oldestOverdueMs: null, consecutiveFailures: 0 });
+  const timed = (opening: ReturnType<typeof opened>, delay: number, reminder = 0) => ({ ...opening, at: opening.at + delay,
+    transition: reminder ? 'reminder' : 'escalated', ordinal: 1 + reminder, policy: undefined,
+    timer: { reminder, policyRevision: policy.revision, afterMinutes: reminder ? 5 : 1 } });
+  const outside = opened(midnight - DAY_MS - 5), first = opened(midnight - DAY_MS), straddling = opened(midnight - 60_001);
+  const current = opened(midnight + 1), last = opened(midnight + 600_000);
+  const backlogEvents = [outside, closed(outside, 4, 1), first, timed(first, 60_000), timed(first, 360_000, 1), closed(first, 380_000, 3),
+    straddling, timed(straddling, 60_000), closed(straddling, 60_001, 2), current, timed(current, 70_000), closed(current, 80_000, 2),
+    last, closed(last, 1_000, 1)];
+  view.stored.set(CAPACITY_CLEANUP_METRICS, { ...metrics, backlogEvents });
+  view.restart();
+  const writes = view.changes();
+  const plain = await (await view.call(cleanupPath + '?effectDays=1', 'admin')).json() as any;
+  assert.equal(plain.escalationComparison, undefined);
+  const report = await (await view.call(alias + '?compare=previous&effectDays=1', 'admin')).json() as any;
+  assert.deepEqual(report.escalationEffect, plain.escalationEffect);
+  assert.equal(report.escalationEffect.from, midnight);
+  assert.equal(report.escalationEffect.through, now);
+  const { previous, partial, change, byPolicy } = report.escalationComparison;
+  assert.equal(partial, false);
+  assert.equal(previous.from, midnight - DAY_MS);
+  assert.equal(previous.through, midnight - 1);
+  assert.equal(previous.overall.opened, 2);
+  assert.equal(previous.overall.active, 1);
+  assert.equal(previous.overall.timers.pending, 1);
+  assert.equal(previous.overall.timers.recoveryRate, 0.5);
+  assert.equal(change.opened, 0);
+  assert.equal(change.active, -1);
+  assert.equal(change.recovered, 1);
+  assert.equal(change.resolvedBeforeEscalation, 1);
+  assert.deepEqual(change.recoveryMs, { samples: 1, p50: -379_000, p95: -300_000, max: -300_000 });
+  assert.equal(change.timers.previousDecided, 2);
+  assert.equal(change.timers.currentDecided, 1);
+  assert.equal(change.timers.recoveryRateDeltaPercentagePoints, 50);
+  assert.equal(change.timers.latenessMs.p95, 10_000);
+  assert.equal(change.timers.afterNoticeMs.p50, -10_000);
+  assert.deepEqual(byPolicy, [{ group: 'single', policy, status: 'matched', change }]);
+  assert.deepEqual(view.stored.get(CAPACITY_CLEANUP_METRICS), { ...metrics, backlogEvents });
+  assert.equal(view.changes(), writes);
+});
+
+test('comparison queries require a single valid window, and absent samples never produce rates or duration deltas', async context => {
+  const view = fixture(context);
+  for (const path of [cleanupPath, cleanupPath.replace('/api/', '/api/v1/')]) {
+    const query = path + '?effectDays=30&compare=previous';
+    assert.equal((await view.call(query)).status, 401);
+    assert.equal((await view.call(query, 'reader')).status, 403);
+    for (const suffix of ['compare=previous', 'effectDays=1&compare=', 'effectDays=30&compare=weekly',
+      'effectDays=30&compare=previous&compare=previous', 'effectDays=3&effectDays=3&compare=previous',
+      'effectDays=7&compare=previous&other=true']) {
+      assert.equal((await view.call(`${path}?${suffix}`, 'admin')).status, 400);
+    }
+    const { escalationEffect, escalationComparison } = await (await view.call(query, 'admin')).json() as any;
+    assert.equal(escalationComparison.previous.from, escalationEffect.from - 30 * DAY_MS);
+    assert.equal(escalationComparison.previous.through, escalationEffect.from - 1);
+    assert.equal(escalationComparison.change.timers.recoveryRateDeltaPercentagePoints, null);
+    assert.deepEqual(escalationComparison.change.afterCriticalMs, { samples: 0, p50: null, p95: null, max: null });
+    assert.deepEqual(escalationComparison.byPolicy, []);
+  }
+});
+
+test('cleanup comparisons refuse to attribute changes to mismatched, mixed or unknown policy versions', async context => {
+  const midnight = Date.parse('2026-12-15T00:00:00Z'), now = midnight + 3_600_000;
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context);
+  const metrics = updateCleanupEscalation(normalizeCapacityCleanup(undefined, now), escalation)!;
+  const policy = metrics.escalationPolicy, changed = { ...policy, maxReminders: 2 };
+  const pair = (at: number, opening?: typeof policy, closing = opening) => {
+    const event = cleanupFailed(cleanupFailed(metrics, 'alarm', at), 'alarm', at).backlogEvents[0];
+    return [{ ...event, policy: opening }, { ...event, policy: closing, at: at + 10, transition: 'recovered', ordinal: 1,
+      indexValid: true, overdue: 0, oldestOverdueMs: null, consecutiveFailures: 0 }];
+  };
+  const backlogEvents = [...pair(midnight - 6000, policy), ...pair(midnight - 4000, policy, { ...policy, revision: 2 }),
+    ...pair(midnight - 1000), ...pair(midnight, changed), ...pair(midnight + 1000, policy, changed), ...pair(midnight + 2000)];
+  const read = async () => (await (await view.call(cleanupPath + '?effectDays=1&compare=previous', 'admin')).json() as any).escalationComparison;
+  view.stored.set(CAPACITY_CLEANUP_METRICS, { ...metrics, backlogEvents });
+  view.restart();
+  const comparison = await read();
+  assert.deepEqual(comparison.byPolicy, [
+    { group: 'single', policy: changed, status: 'current_only', change: null },
+    { group: 'mixed', policy: null, status: 'unattributed', change: null },
+    { group: 'unknown', policy: null, status: 'unattributed', change: null },
+    { group: 'single', policy, status: 'previous_only', change: null },
+  ]);
+  assert.equal(comparison.change.recovered, 0);
+  view.stored.set(CAPACITY_CLEANUP_METRICS, { ...metrics, backlogEvents: backlogEvents.slice(1) });
+  view.restart();
+  const broken = await read();
+  assert.equal(broken.previous.excludedEvents, 1);
+  assert.equal(broken.partial, true);
+  assert.equal(broken.change, null);
+  assert.ok(broken.byPolicy.every((row: any) => row.status === 'partial' && row.change === null));
+});
+
 test('cleanup effects use the original policy and opening UTC day, separate old snapshots and reject malformed windows', async context => {
   const now = Date.parse('2026-12-15T01:00:00Z'), midnight = now - 3_600_000;
   context.mock.method(Date, 'now', () => now);
@@ -889,6 +992,11 @@ test('an escalation observed in the same cleanup as recovery earns no credit and
   assert.equal(capped.partial, true);
   assert.equal(capped.eventLimit, 24);
   assert.equal(capped.overall.recovered, 8);
+  const { escalationComparison } = await (await view.call(cleanupPath + '?effectDays=1&compare=previous', 'admin')).json() as any;
+  assert.equal(escalationComparison.partial, true);
+  assert.equal(escalationComparison.previous.partial, true);
+  assert.equal(escalationComparison.change, null);
+  assert.equal(escalationComparison.byPolicy[0].change, null);
   const truncated = events.slice(-23);
   truncated[3].timer.policyRevision = -1;
   truncated[3].timer.private = 'PRIVATE';
@@ -1294,6 +1402,50 @@ test('emergency recovery requires a live confirmed decision, is atomic across al
   assert.equal((await view.call(approve + '/review?actor=admin', 'admin')).status, 400);
 });
 
+test('review sensitivity is admin-only, independently versioned and durable even with no recovery records', async context => {
+  const view = fixture(context), path = '/api/health/probe-fairness/emergency-recovery/review';
+  const alias = path.replace('/api/', '/api/v1/');
+  const read = async () => await (await view.call(path + '?trendDays=7', 'admin')).json() as any;
+  const body = { action: 'set_sensitivity', expectedRevision: 0, rapidFlipThreshold: 2, spikeMinimum: 2, spikePeakMargin: 1 };
+  const before = view.changes();
+  const initial = await read();
+  assert.deepEqual(initial.sensitivity, { revision: 0, rapidFlipThreshold: 4, spikeMinimum: 4, spikePeakMargin: 2 });
+  for (const route of [path, alias]) {
+    assert.equal((await view.call(route, undefined, body)).status, 401);
+    assert.equal((await view.call(route, 'reader', body)).status, 403);
+    assert.equal((await view.call(route + '?trendDays=2', 'admin', body)).status, 400);
+    assert.equal((await view.call(route, 'admin', { ...body, tags: ['PRIVATE'] })).status, 400);
+    assert.equal((await view.call(route, 'admin', { ...body, rapidFlipThreshold: 1 })).status, 400);
+  }
+  view.failReviewWrite();
+  assert.equal((await view.call(alias, 'admin', body)).status, 500);
+  assert.deepEqual((await read()).sensitivity, initial.sensitivity);
+  const requests = [body, { ...body, spikeMinimum: 10 }];
+  const results = await Promise.all(requests.map((input, index) => view.call(index ? path : alias, 'admin', input)));
+  assert.deepEqual(results.map(response => response.status).sort(), [200, 409]);
+  const winner = results.findIndex(response => response.ok);
+  assert.match(await results[1 - winner].text(), /异常检测配置版本/);
+  const saved = (await results[winner].json() as any).sensitivity;
+  assert.deepEqual(saved, { revision: 1, rapidFlipThreshold: 2, spikeMinimum: requests[winner].spikeMinimum, spikePeakMargin: 1 });
+  await view.waitForAudit();
+  view.restart();
+  const restarted = await read();
+  assert.deepEqual(restarted.sensitivity, saved);
+  assert.deepEqual(restarted.entries, []);
+  assert.deepEqual(restarted.tagTrend.anomalies, []);
+  view.failReviewWrite();
+  const retry = await view.call(path, 'admin', requests[winner]);
+  assert.equal(retry.status, 200);
+  assert.deepEqual((await retry.json() as any).sensitivity, saved);
+  assert.equal((await view.call(path, 'admin', { ...body, expectedRevision: 1, spikePeakMargin: 8 })).status, 500);
+  assert.deepEqual((await read()).sensitivity, saved);
+  await view.waitForAudit();
+  const events = (view.stored.get('audit-log') as any).entries.filter((event: any) => event.action === `POST ${path}`);
+  assert.deepEqual(events.slice(-5).map((event: any) => event.status), [500, 200, 409, 200, 500]);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE|rapidFlipThreshold|spikeMinimum/);
+  assert.equal(view.changes(), before);
+});
+
 test('review tags enforce revisions across aliases, isolate failed writes and audit changes without free text', async context => {
   let now = Date.parse('2026-12-15T12:00:00Z');
   context.mock.method(Date, 'now', () => now);
@@ -1361,9 +1513,18 @@ test('review tags enforce revisions across aliases, isolate failed writes and au
   const anomalies = (await read('?trendDays=1&outcome=rejected')).tagTrend.anomalies;
   assert.deepEqual(anomalies, [{ day: '2026-12-16', tag: 'resolved', kind: 'rapid_flip', observed: 4, threshold: 4, windowMs: 600_000 }]);
   assert.deepEqual((await read('?trendDays=1&tag=resolved')).tagTrend.anomalies, []);
+  const configure = { action: 'set_sensitivity', expectedRevision: 0, rapidFlipThreshold: 5, spikeMinimum: 4, spikePeakMargin: 2 };
+  assert.equal((await view.call(alias, 'admin', configure)).status, 200);
+  await view.waitForAudit();
+  view.restart();
+  const adjusted = await read('?trendDays=1&outcome=rejected');
+  assert.deepEqual(adjusted.tagTrend.anomalies, []);
+  assert.equal(adjusted.entries[0].revision, 6);
+  assert.equal(adjusted.sensitivity.revision, 1);
   now += 7 * 86_400_000;
   assert.equal((await view.call(review, 'admin', { ...body, expectedRevision: 6 })).status, 409);
   assert.deepEqual((await read()).entries, []);
+  assert.deepEqual((await read()).sensitivity, adjusted.sensitivity);
 });
 
 test('an interrupted asynchronous audit write cannot link an older recovery review to a later decision', async context => {

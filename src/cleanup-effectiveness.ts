@@ -15,11 +15,18 @@ interface Episode {
   group: 'single' | 'mixed' | 'unknown';
 }
 
-export function cleanupEffectDays(params: URLSearchParams) {
+export function cleanupEffectQuery(params: URLSearchParams) {
   if (!params.size) return null;
-  const days = params.get('effectDays');
-  if (params.size !== 1 || !days || !/^(?:[1-9]|[12]\d|30)$/.test(days)) throw new PublicError('积压升级效果查询天数无效');
-  return Number(days);
+  const rawDays = params.get('effectDays'), compare = params.get('compare');
+  if (!rawDays || !/^(?:[1-9]|[12]\d|30)$/.test(rawDays) ||
+      compare !== null && compare !== 'previous' || params.size !== (compare === null ? 1 : 2)) {
+    throw new PublicError('积压升级效果查询窗口无效');
+  }
+  return { days: Number(rawDays), compare: compare === 'previous' };
+}
+
+function policyKey(policy: Policy) {
+  return [policy.revision, policy.escalateAfterMinutes, policy.reminderMinutes, policy.maxReminders].join(':');
 }
 
 function appendEvent(episode: Episode, event: BacklogEvent) {
@@ -28,7 +35,9 @@ function appendEvent(episode: Episode, event: BacklogEvent) {
   const policy = episode.opening.policy;
   const revision = event.timer?.policyRevision ?? event.policy?.revision;
   if (!policy || revision === undefined) episode.group = 'unknown';
-  else if (episode.group === 'single' && revision !== policy.revision) episode.group = 'mixed';
+  else if (episode.group === 'single' && (revision !== policy.revision || event.policy && policyKey(event.policy) !== policyKey(policy))) {
+    episode.group = 'mixed';
+  }
   if (event.transition === 'recovered') {
     if (!event.indexValid || event.overdue !== 0 || event.consecutiveFailures) return false;
     episode.recoveredAt = event.at;
@@ -52,11 +61,12 @@ function appendEvent(episode: Episode, event: BacklogEvent) {
   return true;
 }
 
-function episodesSince(events: BacklogEvent[], from: number) {
+function episodesSince(events: BacklogEvent[], from: number, through: number) {
   const episodes: Episode[] = [];
   let active: Episode | undefined;
   let excludedEvents = 0;
   for (const event of [...events].reverse()) {
+    if (event.at > through) break;
     if (event.openedAt < from) continue;
     if (event.transition === 'opened') {
       if (active) excludedEvents += active.events;
@@ -116,20 +126,78 @@ function measure(episodes: Episode[]) {
       recoveryRate: decided ? afterNotice.length / decided : null, latenessMs: timing(lateness), afterNoticeMs: timing(afterNotice) } };
 }
 
-export function cleanupEscalationEffect(view: CleanupView, days: number) {
-  const from = (Math.floor(view.generatedAt / DAY_MS) - days + 1) * DAY_MS;
-  const { episodes, excludedEvents } = episodesSince(view.backlogEvents, from);
-  const groups = new Map<number | string, { group: Episode['group']; policy: Policy | null; rows: Episode[] }>();
+export function cleanupEscalationEffect(view: CleanupView, days: number, through = view.generatedAt) {
+  const from = (Math.floor(through / DAY_MS) - days + 1) * DAY_MS;
+  const { episodes, excludedEvents } = episodesSince(view.backlogEvents, from, through);
+  const groups = new Map<string, { group: Episode['group']; policy: Policy | null; rows: Episode[] }>();
   for (const episode of episodes) {
     const policy = episode.group === 'single' ? episode.opening.policy! : null;
-    const key = policy?.revision ?? episode.group;
+    const key = policy ? policyKey(policy) : episode.group;
     const bucket = groups.get(key) ?? { group: episode.group, policy, rows: [] };
     bucket.rows.push(episode);
     groups.set(key, bucket);
   }
   const oldest = view.backlogEvents.at(-1);
   const truncated = view.backlogEvents.length === BACKLOG_HISTORY_LIMIT && oldest && oldest.at >= from;
-  return { days, from, through: view.generatedAt, eventLimit: BACKLOG_HISTORY_LIMIT, excludedEvents,
+  return { days, from, through, eventLimit: BACKLOG_HISTORY_LIMIT, excludedEvents,
     partial: Boolean(truncated || excludedEvents), overall: measure(episodes),
     byPolicy: Array.from(groups.values(), ({ group, policy, rows }) => ({ group, policy, ...measure(rows) })) };
+}
+
+function difference(current: number | null, previous: number | null) {
+  return current === null || previous === null ? null : current - previous;
+}
+
+function timingDelta(current: ReturnType<typeof timing>, previous: ReturnType<typeof timing>) {
+  return { samples: current.samples - previous.samples, p50: difference(current.p50, previous.p50),
+    p95: difference(current.p95, previous.p95), max: difference(current.max, previous.max) };
+}
+
+function compareMeasure(current: ReturnType<typeof measure>, previous: ReturnType<typeof measure>) {
+  const after = current.timers, before = previous.timers;
+  const rateDelta = difference(after.recoveryRate, before.recoveryRate);
+  return {
+    opened: current.opened - previous.opened,
+    active: current.active - previous.active,
+    recovered: current.recovered - previous.recovered,
+    directCritical: current.directCritical - previous.directCritical,
+    resolvedBeforeEscalation: current.resolvedBeforeEscalation - previous.resolvedBeforeEscalation,
+    timedEscalations: current.timedEscalations - previous.timedEscalations,
+    thresholdEscalations: current.thresholdEscalations - previous.thresholdEscalations,
+    recoveryMs: timingDelta(current.recoveryMs, previous.recoveryMs),
+    toCriticalMs: timingDelta(current.toCriticalMs, previous.toCriticalMs),
+    afterCriticalMs: timingDelta(current.afterCriticalMs, previous.afterCriticalMs),
+    timers: {
+      currentDecided: after.followedByRecovery + after.followedByReminder,
+      previousDecided: before.followedByRecovery + before.followedByReminder,
+      recoveryRateDeltaPercentagePoints: rateDelta === null ? null : Math.round(rateDelta * 10_000) / 100,
+      followedByRecovery: after.followedByRecovery - before.followedByRecovery,
+      followedByReminder: after.followedByReminder - before.followedByReminder,
+      reminders: after.reminders - before.reminders,
+      pending: after.pending - before.pending,
+      coincidentRecoveries: after.coincidentRecoveries - before.coincidentRecoveries,
+      latenessMs: timingDelta(after.latenessMs, before.latenessMs),
+      afterNoticeMs: timingDelta(after.afterNoticeMs, before.afterNoticeMs),
+    },
+  };
+}
+
+type EffectReport = ReturnType<typeof cleanupEscalationEffect>;
+
+function indexPolicies(report: EffectReport) {
+  return new Map(report.byPolicy.map(row => [row.policy ? policyKey(row.policy) : row.group, row]));
+}
+
+export function cleanupEscalationComparison(view: CleanupView, current: EffectReport) {
+  const previous = cleanupEscalationEffect(view, current.days, current.from - 1);
+  const partial = current.partial || previous.partial;
+  const after = indexPolicies(current), before = indexPolicies(previous);
+  const byPolicy = Array.from(new Set([...after.keys(), ...before.keys()]), key => {
+    const recent = after.get(key), earlier = before.get(key);
+    const { group, policy } = recent ?? earlier!;
+    const status = partial ? 'partial' : !policy ? 'unattributed' : !recent ? 'previous_only' : !earlier ? 'current_only' : 'matched';
+    return { group, policy, status, change: status === 'matched' && recent && earlier ? compareMeasure(recent, earlier) : null };
+  });
+  return { comparison: 'previous_utc_window', previous, partial, byPolicy,
+    change: partial ? null : compareMeasure(current.overall, previous.overall) };
 }

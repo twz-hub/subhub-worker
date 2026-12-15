@@ -1,7 +1,7 @@
 import { DAY_MS, utcDay } from './free-policy';
 import { redriveReport, type RedriveHistory } from './redrive-history';
 import { normalizeDigestTemplate, renderRedriveDigest, requestedDigestTemplate, usesDigestEvidence,
-  type DigestChange, type DigestTemplate } from './redrive-digest';
+  type DigestChange, type DigestPreviewData, type DigestTemplate } from './redrive-digest';
 import { compareRedriveRates, SOURCE_REDRIVE_MIN_SAMPLES } from './sync-observations';
 import { PublicError } from './util';
 
@@ -62,9 +62,10 @@ function readPolicy(input: Partial<Policy>): Policy | null {
   return { id, cadence, sourceId, minimumSamples, minSuccessPercent, dropPercentagePoints, mergeMinutes };
 }
 
-function counts(input: Counts): Counts {
-  return input && integer(input.samples, 0, 30_000_000) && integer(input.successes, 0, input.samples)
-    ? { samples: input.samples, successes: input.successes } : null;
+function counts(input: unknown, strict = false): Counts {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || strict && Object.keys(input).length !== 2) return null;
+  const { samples, successes } = input as Record<string, unknown>;
+  return integer(samples, 0, 30_000_000) && integer(successes, 0, samples) ? { samples, successes } : null;
 }
 
 function readChange(raw: AlertChange, policy: Policy, earliest: number, latest: number): AlertChange | null {
@@ -199,6 +200,67 @@ export function updateRedriveSubscriptions(state: RedriveSubscriptions, input: R
 
 function rate(value: Counts) {
   return value && { ...value, successRate: value.samples ? value.successes / value.samples : null };
+}
+
+function previewCounts(input: unknown) {
+  if (input === undefined) return null;
+  const result = counts(input, true);
+  if (!result) throw new PublicError('摘要预览的样本数或成功数无效');
+  return rate(result);
+}
+
+function customChanges(input: unknown, nowMs: number) {
+  if (!Array.isArray(input) || !input.length || input.length > LIMIT * 2) throw new PublicError('摘要预览明细数量无效');
+  const fields = new Set(['id', 'code', 'transition', 'through', 'current', 'previous']);
+  const used = new Set<string>(), subscriptions = new Set<string>();
+  return input.map((row): DigestChange => {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || Object.keys(row).some(key => !fields.has(key))) {
+      throw new PublicError('摘要预览明细格式无效');
+    }
+    const { id, code, transition, through } = row as Record<string, unknown>;
+    if (!validId(id) || code !== LOW && code !== DROP || transition !== 'opened' && transition !== 'recovered') {
+      throw new PublicError('摘要预览的订阅、规则或状态无效');
+    }
+    const scheduledAt = typeof through === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(through) ? Date.parse(through) + DAY_MS : NaN;
+    if (!integer(scheduledAt, oldestReport(nowMs), dayStart(nowMs)) || utcDay(scheduledAt - DAY_MS) !== through) {
+      throw new PublicError('摘要预览需要最近 30 个完整的 UTC 日');
+    }
+    const key = `${id}:${code}`;
+    subscriptions.add(id);
+    if (used.has(key) || subscriptions.size > LIMIT) throw new PublicError('摘要预览的订阅规则重复或订阅过多');
+    used.add(key);
+    const current = previewCounts(row.current), previous = previewCounts(row.previous);
+    const change: DigestChange = { id, code, transition, scheduledAt };
+    if (!current) {
+      if (previous) throw new PublicError('摘要预览缺少本期样本');
+      return change;
+    }
+    const deltaPercentagePoints = previous ? compareRedriveRates(previous, current).deltaPercentagePoints : null;
+    return { ...change, evidence: { samples: current.samples, successes: current.successes, deltaPercentagePoints } };
+  });
+}
+
+export function redrivePreviewData(state: RedriveSubscriptions, input: unknown, nowMs = Date.now()): DigestPreviewData {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new PublicError('摘要预览数据无效');
+  const { source, deliveredAt, changes } = input as Record<string, unknown>;
+  const fields = Object.keys(input).length;
+  if (source === 'custom' && fields === 2) return { source, deliveredAt: nowMs, changes: customChanges(changes, nowMs) };
+  if (source === 'inbox' && fields === 2 && integer(deliveredAt, 0, nowMs)) {
+    const matches = readInbox(state.inbox, state.subscriptions, nowMs).filter(push => push.deliveredAt === deliveredAt);
+    if (matches.length !== 1) throw new PublicError('摘要消息已过期、不存在或无法唯一定位');
+    return { source, deliveredAt, changes: matches[0].changes };
+  }
+  if (source === 'pending' && fields === 1) {
+    const pending = state.subscriptions.flatMap(item => item.pending.filter(change => change.scheduledAt >= oldestReport(nowMs))
+      .map(({ code, transition, scheduledAt }) => {
+        const change = { id: item.id, code, transition, scheduledAt };
+        const evidence = reportEvidence(item, change);
+        return { ...change, ...(evidence && { evidence }) };
+      }));
+    if (!pending.length) throw new PublicError('暂无待投递的摘要明细');
+    return { source, deliveredAt: nowMs, changes: pending };
+  }
+  throw new PublicError('摘要预览数据来源或字段无效');
 }
 
 function evaluate(policy: Policy, record: Delivery) {

@@ -7,8 +7,9 @@ const REVIEW_LIMIT = 48;
 const REVIEW_ROUNDS = 2;
 const TAG_EDIT_LIMIT = 128;
 const FLIP_WINDOW_MS = 10 * 60_000;
-const FLIP_THRESHOLD = 4;
 const SPIKE_BASELINE_DAYS = 3;
+const DEFAULT_SENSITIVITY = { revision: 0, rapidFlipThreshold: 4, spikeMinimum: 4, spikePeakMargin: 2 };
+type ReviewSensitivity = typeof DEFAULT_SENSITIVITY;
 const REVIEW_TAGS = ['confirmed', 'false_positive', 'needs_follow_up', 'policy_tuning', 'resolved'] as const;
 type ReviewTag = typeof REVIEW_TAGS[number];
 type TagEdit = [auditId: number, revision: number, at: number, before: number, after: number];
@@ -39,6 +40,7 @@ export interface ProbeRecoveryReviews {
   version: 1;
   entries: RecoveryReview[];
   tagEdits: TagEdit[];
+  sensitivity: ReviewSensitivity;
 }
 
 function evidence(input: unknown): Evidence | null {
@@ -93,12 +95,35 @@ function retained(at: number, nowMs: number) {
 
 function prune(state: ProbeRecoveryReviews, nowMs: number): ProbeRecoveryReviews {
   if (state.entries.every(entry => retained(entry.at, nowMs))) return state;
-  return retainEntries(state.entries.filter(entry => retained(entry.at, nowMs)), state.tagEdits);
+  return retainEntries(state, state.entries.filter(entry => retained(entry.at, nowMs)));
 }
 
-function retainEntries(entries: RecoveryReview[], edits: TagEdit[]): ProbeRecoveryReviews {
+function retainEntries(state: ProbeRecoveryReviews, entries: RecoveryReview[]): ProbeRecoveryReviews {
   const retainedIds = new Set(entries.map(entry => entry.auditId));
-  return { version: 1, entries, tagEdits: edits.filter(([auditId]) => retainedIds.has(auditId)) };
+  return { ...state, entries, tagEdits: state.tagEdits.filter(([auditId]) => retainedIds.has(auditId)) };
+}
+
+function readSensitivity(input: unknown, revision: unknown): ReviewSensitivity | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) return null;
+  const { rapidFlipThreshold, spikeMinimum, spikePeakMargin } = input as Record<string, unknown>;
+  if (typeof rapidFlipThreshold !== 'number' || !Number.isInteger(rapidFlipThreshold) || rapidFlipThreshold < 2 || rapidFlipThreshold > 10 ||
+      typeof spikeMinimum !== 'number' || !Number.isInteger(spikeMinimum) || spikeMinimum < 2 || spikeMinimum > 16 ||
+      typeof spikePeakMargin !== 'number' || !Number.isInteger(spikePeakMargin) || spikePeakMargin < 1 || spikePeakMargin > 8) return null;
+  return { revision, rapidFlipThreshold, spikeMinimum, spikePeakMargin };
+}
+
+export function updateReviewSensitivity(state: ProbeRecoveryReviews, input: Record<string, unknown>): ProbeRecoveryReviews | null {
+  const requested = readSensitivity(input, input.expectedRevision);
+  if (!requested || input.action !== 'set_sensitivity' || Object.keys(input).length !== 5) {
+    throw new PublicError('复盘异常检测配置无效，请指定版本、快速翻转次数（2–10）、突增下限（2–16）和峰值增量（1–8）');
+  }
+  const current = state.sensitivity;
+  const unchanged = requested.rapidFlipThreshold === current.rapidFlipThreshold &&
+    requested.spikeMinimum === current.spikeMinimum && requested.spikePeakMargin === current.spikePeakMargin;
+  if (unchanged && (requested.revision === current.revision || requested.revision === current.revision - 1)) return state;
+  if (requested.revision !== current.revision || current.revision === Number.MAX_SAFE_INTEGER) return null;
+  return { ...state, sensitivity: { ...requested, revision: current.revision + 1 } };
 }
 
 function readTags(value: unknown): ReviewTag[] | null {
@@ -156,8 +181,10 @@ export function normalizeProbeRecoveryReviews(input: unknown, nowMs = Date.now()
     if ((reviewReason(entry) === 'approved') !== (status === 200)) continue;
     entries.push(observeRounds(entry, Array.isArray(item.rounds) ? item.rounds.slice(0, REVIEW_ROUNDS) : [], nowMs));
   }
+  const stored = raw?.version === 1 ? raw.sensitivity : undefined;
   return { version: 1, entries: entries.sort((left, right) => left.auditId - right.auditId),
-    tagEdits: normalizeTagEdits(raw?.tagEdits, entries) };
+    tagEdits: normalizeTagEdits(raw?.tagEdits, entries),
+    sensitivity: readSensitivity(stored, stored?.revision) ?? { ...DEFAULT_SENSITIVITY } };
 }
 
 export function recordProbeRecoveryReview(state: ProbeRecoveryReviews, fairnessBefore: ProbeFairness | undefined,
@@ -166,7 +193,7 @@ export function recordProbeRecoveryReview(state: ProbeRecoveryReviews, fairnessB
   if (!Number.isSafeInteger(auditId) || auditId < 1 || current.entries.some(entry => entry.auditId === auditId)) return current;
   const entry: RecoveryReview = { auditId, at: nowMs, status: approved ? 200 : 409, expectedDecisionAt, expectedCooldownUntil,
     decision: evidence(fairnessBefore?.recent.at(-1)), rounds: [], tags: [], revision: 0, taggedAt: null };
-  return retainEntries([...current.entries, entry].slice(-REVIEW_LIMIT), current.tagEdits);
+  return retainEntries(current, [...current.entries, entry].slice(-REVIEW_LIMIT));
 }
 
 export function observeProbeRecovery(state: ProbeRecoveryReviews, fairnessAfter: ProbeFairness | undefined,
@@ -202,7 +229,7 @@ export function updateProbeRecoveryTags(state: ProbeRecoveryReviews, input: Reco
       entry.taggedAt !== null && entry.taggedAt > nowMs) return null;
   const updated = { ...entry, tags, revision: entry.revision + 1, taggedAt: nowMs };
   const edit: TagEdit = [auditId, updated.revision, nowMs, tagMask(entry.tags), tagMask(tags)];
-  return { version: 1, entries: current.entries.map(item => item === entry ? updated : item),
+  return { ...current, entries: current.entries.map(item => item === entry ? updated : item),
     tagEdits: [...current.tagEdits, edit].slice(-TAG_EDIT_LIMIT) };
 }
 
@@ -232,7 +259,8 @@ function reviewStatistics(entries: { tags: ReviewTag[]; outcome: ReviewOutcome }
   return { total: entries.length, untagged, byOutcome, byTag };
 }
 
-function detectTagAnomalies(series: { day: string; edits: number }[], edits: TagEdit[], start: number, partial: boolean) {
+function detectTagAnomalies(series: { day: string; edits: number }[], edits: TagEdit[], start: number, partial: boolean,
+  { rapidFlipThreshold, spikeMinimum, spikePeakMargin }: ReviewSensitivity) {
   const anomalies: TagAnomaly[] = [];
   const spikeDays: string[] = [];
   if (partial) return { anomalies, spikeDays };
@@ -256,14 +284,15 @@ function detectTagAnomalies(series: { day: string; edits: number }[], edits: Tag
     }
     for (const [index, current] of activity.entries()) {
       const { day } = series[index];
-      if (current.peak >= FLIP_THRESHOLD) {
-        anomalies.push({ day, tag, kind: 'rapid_flip', observed: current.peak, threshold: FLIP_THRESHOLD, windowMs: FLIP_WINDOW_MS });
+      if (current.peak >= rapidFlipThreshold) {
+        anomalies.push({ day, tag, kind: 'rapid_flip', observed: current.peak, threshold: rapidFlipThreshold, windowMs: FLIP_WINDOW_MS });
       }
       if (!spikeDays.includes(day)) continue;
       const prior = activity.slice(index - SPIKE_BASELINE_DAYS, index);
       for (const direction of ['added', 'removed'] as const) {
         const baseline = prior.map(row => row[direction].size);
-        const threshold = Math.max(4, baseline.reduce((total, count) => total + count, 0), Math.max(...baseline) + 2);
+        const threshold = Math.max(spikeMinimum, baseline.reduce((total, count) => total + count, 0),
+          Math.max(...baseline) + spikePeakMargin);
         const observed = current[direction].size;
         if (observed >= threshold) anomalies.push({ day, tag, kind: `${direction}_spike`, observed, threshold, baseline });
       }
@@ -273,7 +302,7 @@ function detectTagAnomalies(series: { day: string; edits: number }[], edits: Tag
   return { anomalies, spikeDays };
 }
 
-function reviewTagTrend(entries: RecoveryReview[], edits: TagEdit[], days: number, nowMs: number) {
+function reviewTagTrend(entries: RecoveryReview[], { tagEdits, sensitivity }: ProbeRecoveryReviews, days: number, nowMs: number) {
   const start = (Math.floor(nowMs / DAY_MS) - days + 1) * DAY_MS;
   const series = Array.from({ length: days }, (_, index) => ({
     day: utcDay(start + index * DAY_MS), edits: 0, cleared: 0,
@@ -283,7 +312,7 @@ function reviewTagTrend(entries: RecoveryReview[], edits: TagEdit[], days: numbe
     .map(entry => entry.auditId));
   const missing = new Set(selected);
   const inRange: TagEdit[] = [];
-  for (const edit of edits) {
+  for (const edit of tagEdits) {
     const [auditId, revision, at, before, after] = edit;
     if (!selected.has(auditId)) continue;
     if (revision === 1 || at < start) missing.delete(auditId);
@@ -302,7 +331,7 @@ function reviewTagTrend(entries: RecoveryReview[], edits: TagEdit[], days: numbe
     }
   }
   const partial = missing.size > 0;
-  return { days, series, partial, limit: TAG_EDIT_LIMIT, ...detectTagAnomalies(series, inRange, start, partial) };
+  return { days, series, partial, limit: TAG_EDIT_LIMIT, ...detectTagAnomalies(series, inRange, start, partial, sensitivity) };
 }
 
 export function probeRecoveryReviewView(state: ProbeRecoveryReviews, nowMs = Date.now(), params = new URLSearchParams()) {
@@ -316,6 +345,6 @@ export function probeRecoveryReviewView(state: ProbeRecoveryReviews, nowMs = Dat
       return !filters.tag || entry.tags.some(tag => tag === filters.tag);
     });
   return { version: 1, generatedAt: nowMs, retentionMs: AUDIT_RETENTION_MS, limit: REVIEW_LIMIT,
-    availableTags: [...REVIEW_TAGS], filters, statistics: reviewStatistics(entries), entries,
-    ...(trendDays ? { tagTrend: reviewTagTrend(entries, normalized.tagEdits, trendDays, nowMs) } : {}) };
+    availableTags: [...REVIEW_TAGS], sensitivity: normalized.sensitivity, filters, statistics: reviewStatistics(entries), entries,
+    ...(trendDays ? { tagTrend: reviewTagTrend(entries, normalized, trendDays, nowMs) } : {}) };
 }

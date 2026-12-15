@@ -4,7 +4,7 @@ import { AUDIT_RETENTION_MS } from '../src/audit-log';
 import { DAY_MS } from '../src/free-policy';
 import { allocateProbes, authorizeProbeRecovery, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
 import { normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
-  updateProbeRecoveryTags } from '../src/probe-recovery-review';
+  updateProbeRecoveryTags, updateReviewSensitivity } from '../src/probe-recovery-review';
 import { PublicError } from '../src/util';
 
 const start = Date.parse('2026-12-15T09:00:00.000Z');
@@ -402,4 +402,79 @@ test('rapid flips share one review and label in a rolling ten-minute window, bou
   state.tagEdits.shift();
   assert.equal(query().partial, true);
   assert.deepEqual(query().anomalies, []);
+});
+
+const sensitive = { action: 'set_sensitivity', expectedRevision: 0, rapidFlipThreshold: 2, spikeMinimum: 2, spikePeakMargin: 1 };
+
+test('sensitivity updates are revision guarded and survive tagging, new reviews, restarts and ledger expiry', () => {
+  const { review, latest, deadline } = fixture();
+  const initial = { revision: 0, rapidFlipThreshold: 4, spikeMinimum: 4, spikePeakMargin: 2 };
+  assert.deepEqual(probeRecoveryReviewView(review, now).sensitivity, initial);
+  const configured = updateReviewSensitivity(review, sensitive)!;
+  assert.deepEqual(review.sensitivity, initial);
+  assert.deepEqual(configured.sensitivity, { revision: 1, rapidFlipThreshold: 2, spikeMinimum: 2, spikePeakMargin: 1 });
+  assert.equal(updateReviewSensitivity(configured, sensitive), configured);
+  assert.equal(updateReviewSensitivity(configured, { ...sensitive, expectedRevision: 1 }), configured);
+  assert.equal(updateReviewSensitivity(configured, { ...sensitive, expectedRevision: 2 }), null);
+  assert.equal(updateReviewSensitivity(configured, { ...sensitive, spikeMinimum: 5 }), null);
+  const tagged = updateProbeRecoveryTags(configured, { auditId: 20, expectedRevision: 0, tags: ['resolved'] }, now)!;
+  const next = recordProbeRecoveryReview(tagged, undefined, latest.at, deadline, false, 21, now);
+  const restarted = normalizeProbeRecoveryReviews(JSON.parse(JSON.stringify(next)), now);
+  assert.deepEqual(restarted.sensitivity, configured.sensitivity);
+  const pruned = observeProbeRecovery(restarted, undefined, now + AUDIT_RETENTION_MS);
+  assert.deepEqual(pruned.entries, []);
+  assert.deepEqual(pruned.sensitivity, configured.sensitivity);
+  const maximum = { ...sensitive, expectedRevision: 1, rapidFlipThreshold: 10, spikeMinimum: 16, spikePeakMargin: 8 };
+  const updated = updateReviewSensitivity(pruned, maximum)!;
+  assert.deepEqual(updated.sensitivity, { revision: 2, rapidFlipThreshold: 10, spikeMinimum: 16, spikePeakMargin: 8 });
+  assert.equal(updateReviewSensitivity(updated, { ...maximum, expectedRevision: 0 }), null);
+});
+
+test('invalid sensitivity writes are rejected and stored corruption falls back without disclosing extra fields', () => {
+  const { review } = fixture();
+  for (const fields of [{ action: 'save' }, { private: 'PRIVATE' }, { expectedRevision: '0' }, { expectedRevision: -1 },
+    { expectedRevision: 0.1 }, { expectedRevision: Number.MAX_SAFE_INTEGER + 1 }, { rapidFlipThreshold: 1 },
+    { rapidFlipThreshold: 11 }, { rapidFlipThreshold: '2' }, { spikeMinimum: 1 }, { spikeMinimum: 17 },
+    { spikeMinimum: false }, { spikePeakMargin: 0 }, { spikePeakMargin: 9 }, { spikePeakMargin: 1.1 }]) {
+    assert.throws(() => updateReviewSensitivity(review, { ...sensitive, ...fields }), PublicError);
+  }
+  const configured = updateReviewSensitivity(review, sensitive)!;
+  const stored = configured.sensitivity;
+  for (const sensitivity of [undefined, null, [], { revision: 1 }, { ...stored, revision: -1 },
+    { ...stored, spikeMinimum: '4' }, { ...stored, rapidFlipThreshold: 20 }]) {
+    assert.deepEqual(normalizeProbeRecoveryReviews({ ...configured, sensitivity }, now), review);
+  }
+  assert.deepEqual(normalizeProbeRecoveryReviews({ ...configured, sensitivity: { ...stored, text: 'PRIVATE' } }, now), configured);
+});
+
+test('sensitivity changes recompute flips and spikes over existing edits while respecting filters and incomplete history', () => {
+  const { review, latest, deadline } = fixture();
+  const today = now + 3 * DAY_MS;
+  let state = review;
+  for (const [index, day] of [0, 1, 3, 3].entries()) {
+    const auditId = index + 21;
+    const at = now + day * DAY_MS;
+    state = recordProbeRecoveryReview(state, undefined, latest.at, deadline, false, auditId, at);
+    state = updateProbeRecoveryTags(state, { auditId, expectedRevision: 0, tags: ['confirmed'] }, at)!;
+  }
+  state = updateProbeRecoveryTags(state, { auditId: 20, expectedRevision: 0, tags: ['resolved'] }, today)!;
+  state = updateProbeRecoveryTags(state, { auditId: 20, expectedRevision: 1, tags: [] }, today)!;
+  const read = (query = 'trendDays=4') => probeRecoveryReviewView(state, today, new URLSearchParams(query)).tagTrend!;
+  const initial = read();
+  assert.deepEqual(initial.anomalies, []);
+  state = updateReviewSensitivity(state, sensitive)!;
+  const spike = { kind: 'added_spike', day: '2026-12-18', tag: 'confirmed', threshold: 2, observed: 2, baseline: [1, 1, 0] };
+  const flip = { kind: 'rapid_flip', day: '2026-12-18', tag: 'resolved', threshold: 2, observed: 2, windowMs: 600_000 };
+  assert.deepEqual(read().series, initial.series);
+  assert.deepEqual(read().anomalies, [spike, flip]);
+  assert.deepEqual(read('trendDays=4&outcome=rejected').anomalies, [spike]);
+  assert.deepEqual(read('trendDays=4&tag=untagged').anomalies, [flip]);
+  const configured = state;
+  for (const field of [{ spikeMinimum: 3 }, { spikePeakMargin: 2 }]) {
+    state = updateReviewSensitivity(configured, { ...sensitive, ...field, expectedRevision: 1 })!;
+    assert.deepEqual(read().anomalies, [flip]);
+  }
+  state = { ...configured, tagEdits: configured.tagEdits.slice(1) };
+  assert.equal(read().partial, true);
+  assert.deepEqual(read().anomalies, []);
 });
