@@ -27,6 +27,17 @@
   let pending = null, readSequence = 0, storedText;
   let historyKey, historyText, versions = [], rollback = null;
   let registryKey, registryText, registryInvalid = false, importedShares = [];
+  let trendExportState = null, trendPlan = null;
+  let trendPreferencePrefix = '', trendPreferenceConflict = false;
+  const trendPreferences = new Map();
+  const trendConflictLimit = 10;
+  const trendConflicts = [];
+  const trendExportSchema = 'subhub.template-group-trend.v1';
+  const trendFormats = new Map([['csv', 'CSV'], ['json', 'JSON']]);
+  const trendIntervals = new Map([['5', '每 5 分钟'], ['60', '每小时'], ['1440', '每 24 小时']]);
+  const trendReminders = new Map([
+    ['off', '关闭提醒'], ['0', '仅就绪时'], ['1', '提前 1 分钟'], ['5', '提前 5 分钟'], ['15', '提前 15 分钟'], ['60', '提前 1 小时'],
+  ]);
 
   function validText(value, length) {
     return typeof value === 'string' && value.length <= length &&
@@ -480,6 +491,10 @@
       renderRenewal();
     }
     renderBatchRenewal(now, controls.BatchRenewal.open ? reminder : null);
+    if (trendPlan && !trendPlan.file) {
+      const remindAt = trendReminderAt();
+      next = Math.min(next, remindAt > now ? remindAt : trendPlan.dueAt);
+    }
     if (previewedShare) {
       const { template, expiresAt } = previewedShare;
       const warning = reminder(expiresAt);
@@ -893,6 +908,358 @@
     const history = add('details', 'BatchTrendHistory', '', null, trend);
     add('summary', 'BatchTrendHistoryTitle', '查看各次统计（本机时间）', null, history);
     add('ol', 'BatchTrendList', '', null, history);
+    const actions = add('div', 'BatchTrendExportActions', '', null, trend);
+    actions.className = 'template-batch-trend-actions';
+    add('button', 'BatchTrendExportCsv', '导出趋势 CSV', () => exportGroupTrend('csv'), actions);
+    add('button', 'BatchTrendExportJson', '导出趋势 JSON', () => exportGroupTrend('json'), actions);
+    add('p', 'BatchTrendExportStatus', '', null, trend).setAttribute('role', 'status');
+    buildTrendPlan(add, trend);
+  }
+
+  function buildTrendPlan(add, trend) {
+    const panel = add('section', 'BatchTrendPlan', '', null, trend);
+    panel.className = 'template-batch-trend-plan';
+    panel.setAttribute('aria-labelledby', 'templateBatchTrendPlanTitle');
+    add('strong', 'BatchTrendPlanTitle', '趋势导出计划', null, panel);
+    add('p', 'BatchTrendPlanHelp', '仅本页生效，按当前组和指标生成快照，手动下载后重新计时。切换或重命名分组、更改指标、清空列表、刷新或切换账号会取消计划并丢弃快照。', null, panel);
+    const options = add('div', 'BatchTrendPlanOptions', '', null, panel);
+    function choice(name, title, choices) {
+      const label = add('label', name + 'Label', title, null, options);
+      const select = add('select', name, '', null, label);
+      select.className = 'input select';
+      select.autocomplete = 'off';
+      for (const [value, text] of choices) select.appendChild(new Option(text, value));
+    }
+    choice('BatchTrendPlanFormat', '快照格式', trendFormats);
+    choice('BatchTrendPlanInterval', '生成周期', trendIntervals);
+    choice('BatchTrendPlanReminder', '页内提醒', trendReminders);
+    add('p', 'BatchTrendPlanReminderHelp', '提前时间须短于生成周期。选择提前提醒时，快照就绪后还会再提醒一次。可随时关闭提醒，计划照常运行。', null, panel);
+    controls.BatchTrendPlanReminder.setAttribute('aria-describedby', 'templateBatchTrendPlanReminderHelp');
+    controls.BatchTrendPlanInterval.addEventListener('change', () => loadTrendPreferences());
+    controls.BatchTrendPlanReminder.addEventListener('change', changeTrendReminder);
+    buildTrendPreferences(add, panel);
+    const actions = add('div', 'BatchTrendPlanActions', '', null, panel);
+    actions.className = 'template-batch-trend-actions';
+    add('button', 'BatchTrendPlanStart', '启用计划', startTrendPlan, actions)
+      .setAttribute('aria-describedby', 'templateBatchTrendPlanHelp');
+    add('button', 'BatchTrendPlanDownload', '下载快照', downloadTrendSnapshot, actions)
+      .setAttribute('aria-describedby', 'templateBatchTrendPlanStatus');
+    add('button', 'BatchTrendPlanCancel', '取消计划', () => {
+      trendPlan = null;
+      controls.BatchTrendPlanStatus.textContent = '已取消趋势导出计划。';
+      refreshDeadlines();
+      controls.BatchTrendPlanStart.focus();
+    }, actions);
+    add('p', 'BatchTrendPlanStatus', '', null, panel).setAttribute('role', 'status');
+    const notice = document.createElement('div');
+    controls.BatchTrendPlanNotice = notice;
+    notice.id = 'templateBatchTrendPlanNotice';
+    notice.className = 'template-trend-notice';
+    notice.hidden = true;
+    const message = add('p', 'BatchTrendPlanMessage', '', null, notice);
+    message.setAttribute('role', 'status');
+    message.setAttribute('aria-atomic', 'true');
+    const shortcuts = add('div', 'BatchTrendPlanShortcuts', '', null, notice);
+    shortcuts.className = 'template-batch-trend-actions';
+    add('button', 'BatchTrendPlanJump', '前往导出计划', () => {
+      if (!trendPlan || notice.hidden) return;
+      controls.root.open = controls.BatchRenewal.open = controls.BatchStats.open = true;
+      (trendPlan.file ? controls.BatchTrendPlanDownload : controls.BatchTrendPlanReminder).focus();
+    }, shortcuts).setAttribute('aria-controls', 'templateBatchTrendPlan');
+    add('button', 'BatchTrendPlanDismiss', '收起本次提醒', () => {
+      if (!trendPlan || notice.hidden) return;
+      trendPlan.dismissed = trendPlan.file ? 'ready' : 'soon';
+      refreshDeadlines();
+      const target = !controls.root.open ? controls.Active.parentElement : !controls.BatchRenewal.open ? controls.BatchTitle :
+        !controls.BatchStats.open ? controls.BatchStatsTitle : controls.BatchTrendPlanReminder;
+      target?.focus();
+    }, shortcuts).setAttribute('aria-describedby', 'templateBatchTrendPlanMessage');
+    controls.root.after(notice);
+  }
+
+  function validTrendReminder(value, interval) {
+    return trendIntervals.has(interval) && trendReminders.has(value) && (value === 'off' || Number(value) < Number(interval));
+  }
+
+  function buildTrendPreferences(add, panel) {
+    const group = add('div', 'BatchTrendPreferences', '', null, panel);
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-labelledby', 'templateBatchTrendPreferenceTitle');
+    add('strong', 'BatchTrendPreferenceTitle', '提醒偏好', null, group);
+    add('p', 'BatchTrendPreferenceHelp', '更改提醒立即在本页生效。切换周期或重开页面会载入本机当前账号的已保存偏好。其他标签页的更改不会替换本页未保存的选择或运行中的提醒。计划和快照仅保留在本页。', null, group);
+    add('div', 'BatchTrendPreferencePreview', '', null, group);
+    const sync = add('p', 'BatchTrendPreferenceSync', '', null, group);
+    const actions = add('div', 'BatchTrendPreferenceActions', '', null, group);
+    actions.className = 'template-batch-trend-actions';
+    const description = 'templateBatchTrendPreferenceHelp templateBatchTrendPreferencePreview';
+    add('button', 'BatchTrendPreferenceLoad', '加载本机最新偏好', () => resolveTrendPreference(false), actions)
+      .setAttribute('aria-describedby', 'templateBatchTrendPreferenceSync');
+    add('button', 'BatchTrendPreferenceKeep', '保留本页选择', () => resolveTrendPreference(true), actions)
+      .setAttribute('aria-describedby', 'templateBatchTrendPreferenceSync');
+    add('button', 'BatchTrendPreferenceSave', '保存本周期偏好', () => saveTrendPreference(false), actions)
+      .setAttribute('aria-describedby', description);
+    add('button', 'BatchTrendPreferenceReset', '恢复本周期默认', () => saveTrendPreference(true), actions)
+      .setAttribute('aria-describedby', description);
+    const status = add('p', 'BatchTrendPreferenceStatus', '', null, group);
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-atomic', 'true');
+    sync.setAttribute('aria-live', 'polite');
+    const history = add('details', 'BatchTrendPreferenceHistory', '', null, group);
+    add('summary', 'BatchTrendPreferenceHistoryTitle', '', null, history);
+    add('p', 'BatchTrendPreferenceHistoryHelp', `仅本页保留当前账号最近 ${trendConflictLimit} 条冲突，按本机时间从新到旧排列。导出仅含 UTC 时间、周期、本页与本机提醒及处理结果。刷新、清空本页全部码或切换账号后清除。清空记录不影响当前选择和计划。`, null, history);
+    const list = add('ol', 'BatchTrendPreferenceHistoryList', '', null, history);
+    list.setAttribute('aria-labelledby', 'templateBatchTrendPreferenceHistoryTitle');
+    list.setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
+    const historyActions = add('div', 'BatchTrendPreferenceHistoryActions', '', null, history);
+    historyActions.className = 'template-batch-trend-actions';
+    add('button', 'BatchTrendPreferenceHistoryExportJson', '导出冲突记录 JSON', () => exportTrendConflicts('json'), historyActions)
+      .setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
+    add('button', 'BatchTrendPreferenceHistoryExportCsv', '导出冲突记录 CSV', () => exportTrendConflicts('csv'), historyActions)
+      .setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
+    add('button', 'BatchTrendPreferenceHistoryClear', '清空冲突记录', () => {
+      trendConflicts.length = 0;
+      renderTrendConflicts();
+      controls.BatchTrendPreferenceHistoryTitle.focus();
+    }, historyActions).setAttribute('aria-controls', 'templateBatchTrendPreferenceHistoryList');
+    add('p', 'BatchTrendPreferenceHistoryExportStatus', '', null, history).setAttribute('role', 'status');
+  }
+
+  function storedTrendReminder(interval) {
+    const value = trendPreferences.get(interval);
+    return validTrendReminder(value, interval) ? value : '0';
+  }
+
+  function readTrendPreference(interval) {
+    try { return localStorage.getItem(trendPreferencePrefix + interval); }
+    catch { return undefined; }
+  }
+
+  function trendPreferenceLabel(value, interval) {
+    return value === null ? '默认（仅就绪时）' : value === undefined ? '无法读取' :
+      validTrendReminder(value, interval) ? `已保存（${trendReminders.get(value)}）` : '偏好已损坏';
+  }
+
+  function renderTrendConflicts() {
+    controls.BatchTrendPreferenceHistoryTitle.textContent = `同步冲突记录 · ${trendConflicts.length} 条`;
+    controls.BatchTrendPreferenceHistoryClear.disabled = !trendConflicts.length;
+    controls.BatchTrendPreferenceHistoryExportJson.disabled = !trendConflicts.length;
+    controls.BatchTrendPreferenceHistoryExportCsv.disabled = !trendConflicts.length;
+    controls.BatchTrendPreferenceHistoryExportStatus.textContent = trendConflicts.length ? '' : '暂无可导出的冲突记录。';
+    controls.BatchTrendPreferenceHistoryList.tabIndex = trendConflicts.length ? 0 : -1;
+    controls.BatchTrendPreferenceHistoryList.replaceChildren(...trendConflicts.map(({ at, interval, choice, savedValue, result }) => {
+      const row = document.createElement('li');
+      row.textContent = `${new Date(at).toLocaleString()} · ${trendIntervals.get(interval)} · 本页「${trendReminders.get(choice)}」，本机${trendPreferenceLabel(savedValue, interval)} · ${result}`;
+      return row;
+    }));
+  }
+
+  function exportTrendConflicts(format) {
+    const status = controls.BatchTrendPreferenceHistoryExportStatus;
+    if (!trendPreferencePrefix || !batchShares.length || !trendConflicts.length || !trendFormats.has(format)) {
+      status.textContent = '暂无可导出的冲突记录。';
+      return;
+    }
+    try {
+      const schema = 'subhub.template-group-trend-reminder-conflicts.v1';
+      const rows = trendConflicts.map(({ at, interval, choice, savedValue, result }) => ({
+        observedAt: new Date(at).toISOString(),
+        intervalMinutes: Number(interval),
+        pageReminder: trendReminders.get(choice),
+        localReminder: trendPreferenceLabel(savedValue, interval),
+        result,
+      }));
+      let content;
+      if (format === 'csv') {
+        const header = 'schema,version,observed_at,interval_minutes,page_reminder,local_reminder,result';
+        const lines = rows.map(row => [schema, 1, row.observedAt, row.intervalMinutes, row.pageReminder,
+          row.localReminder, row.result].map(csvCell).join(','));
+        content = `\ufeff${header}\r\n${lines.join('\r\n')}\r\n`;
+      } else {
+        content = JSON.stringify({ schema, version: 1, count: rows.length, rows }, null, 2);
+      }
+      downloadTrendFile({ key: 'reminder-conflicts', format, content });
+      status.textContent = `已导出 ${rows.length} 条冲突记录（${trendFormats.get(format)}）。`;
+    } catch {
+      status.textContent = '冲突记录导出失败，请检查浏览器下载权限后重试。';
+    }
+  }
+
+  function finishTrendConflict(result) {
+    if (trendPreferenceConflict && trendConflicts.length) trendConflicts[0].result = result;
+    trendPreferenceConflict = false;
+  }
+
+  function reviewTrendConflict(interval) {
+    const choice = controls.BatchTrendPlanReminder.value;
+    const savedValue = trendPreferences.get(interval);
+    if (!validTrendReminder(choice, interval) || (savedValue !== null && !validTrendReminder(savedValue, interval))) {
+      return finishTrendConflict('偏好不可用');
+    }
+    if (choice === storedTrendReminder(interval)) return finishTrendConflict('本机偏好已与本页一致');
+    finishTrendConflict('本机偏好再次变化');
+    trendPreferenceConflict = true;
+    trendConflicts.unshift({ at: Date.now(), interval, choice, savedValue, result: '待处理' });
+    if (trendConflicts.length > trendConflictLimit) trendConflicts.pop();
+    if (trendConflicts.length === 1) controls.BatchTrendPreferenceHistory.open = true;
+  }
+
+  function renderTrendPreferencePreview() {
+    const current = controls.BatchTrendPlanInterval.value;
+    const preview = controls.BatchTrendPreferencePreview;
+    const rows = [];
+    for (const [interval, value] of trendPreferences) {
+      const row = document.createElement('span');
+      row.textContent = `${trendIntervals.get(interval)} · ${trendPreferenceLabel(value, interval)}`;
+      row.setAttribute('aria-current', String(current === interval));
+      rows.push(row);
+    }
+    preview.replaceChildren(...rows);
+  }
+
+  function renderTrendPreferences(message = '') {
+    renderTrendPreferencePreview();
+    const current = controls.BatchTrendPlanInterval.value;
+    const savedValue = trendPreferences.get(current);
+    const choice = controls.BatchTrendPlanReminder.value;
+    const available = savedValue === null || validTrendReminder(savedValue, current);
+    const matches = available && choice === storedTrendReminder(current);
+    if (matches || !available) finishTrendConflict(matches ? '已手动选为本机偏好' : '本机偏好不可用');
+    renderTrendConflicts();
+    const sync = controls.BatchTrendPreferenceSync;
+    const state = !available ? '无法同步' : matches ? '已同步' : trendPreferenceConflict ? '同步冲突' : '尚未保存';
+    sync.setAttribute('data-conflict', String(trendPreferenceConflict));
+    sync.textContent = trendPreferences.has(current) ? `${trendIntervals.get(current)} · ${state} · 本页「${trendReminders.get(choice)}」` +
+      (matches ? '' : `，本机${trendPreferenceLabel(savedValue, current)}`) +
+      (trendPreferenceConflict ? '。加载会替换本页提醒，保留不会写入本机。' : '') : '';
+    const keep = controls.BatchTrendPreferenceKeep;
+    if (!trendPreferenceConflict && document.activeElement === keep) controls.BatchTrendPlanReminder.focus();
+    keep.hidden = !trendPreferenceConflict;
+    controls.BatchTrendPreferenceSave.textContent = trendPreferenceConflict ? '用本页选择覆盖本机偏好' : '保存本周期偏好';
+    controls.BatchTrendPreferenceReset.textContent = trendPreferenceConflict ? '清除本机偏好并恢复默认' : '恢复本周期默认';
+    if (trendPreferences.has(current) && savedValue === undefined) message += '无法读取本周期偏好，请检查本机存储。本页仍可调整提醒。';
+    else if (savedValue != null && !validTrendReminder(savedValue, current)) message += '本周期偏好已损坏，请恢复本周期默认后再保存。';
+    controls.BatchTrendPreferenceStatus.textContent = message;
+  }
+
+  function loadTrendPreferences() {
+    finishTrendConflict('已切换周期');
+    trendPreferences.clear();
+    if (trendPreferencePrefix) {
+      for (const interval of trendIntervals.keys()) trendPreferences.set(interval, readTrendPreference(interval));
+    }
+    if (trendPlan) controls.BatchTrendPlanInterval.value = trendPlan.interval;
+    const interval = controls.BatchTrendPlanInterval.value;
+    const select = controls.BatchTrendPlanReminder;
+    for (const option of select.children) option.disabled = !validTrendReminder(option.value, interval);
+    select.value = trendPlan?.reminder ?? storedTrendReminder(interval);
+    renderTrendPreferences();
+  }
+
+  function syncTrendPreferences(key) {
+    const current = controls.BatchTrendPlanInterval.value;
+    const select = controls.BatchTrendPlanReminder;
+    const previous = trendPreferences.get(current);
+    const keep = batchShares.length && (trendPlan || select.value !== storedTrendReminder(current) ||
+      (previous !== null && !validTrendReminder(previous, current)));
+    for (const interval of trendIntervals.keys()) {
+      if (key === null || key === trendPreferencePrefix + interval) trendPreferences.set(interval, readTrendPreference(interval));
+    }
+    const latest = trendPreferences.get(current);
+    if (latest === previous) return renderTrendPreferencePreview();
+    if (latest !== null && !validTrendReminder(latest, current)) return renderTrendPreferences('本页选择不变。');
+    if (!keep) select.value = storedTrendReminder(current);
+    reviewTrendConflict(current);
+    renderTrendPreferences(trendPreferenceConflict ? '其他标签页已更改提醒偏好，本页选择不变。' : '已同步其他标签页的提醒偏好。');
+  }
+
+  function checkTrendPreference(interval, latest) {
+    if (latest === trendPreferences.get(interval)) return true;
+    trendPreferences.set(interval, latest);
+    reviewTrendConflict(interval);
+    renderTrendPreferences('本机提醒偏好已变化，未修改。请核对预览后重试。');
+    return false;
+  }
+
+  function resolveTrendPreference(keep) {
+    const interval = controls.BatchTrendPlanInterval.value;
+    if (!trendPreferencePrefix || !batchShares.length || !trendIntervals.has(interval) ||
+        (trendPlan && interval !== trendPlan.interval) || (keep && !trendPreferenceConflict)) return;
+    const latest = readTrendPreference(interval);
+    if (!checkTrendPreference(interval, latest)) return;
+    if (latest !== null && !validTrendReminder(latest, interval)) return renderTrendPreferences('本页选择不变。');
+    finishTrendConflict(keep ? `已保留本页选择（${trendReminders.get(controls.BatchTrendPlanReminder.value)}）` : '已加载本机偏好');
+    if (keep) return renderTrendPreferences('已保留本页选择，尚未保存。本机偏好未修改。');
+    controls.BatchTrendPlanReminder.value = storedTrendReminder(interval);
+    changeTrendReminder();
+    controls.BatchTrendPreferenceStatus.textContent = `已加载${trendIntervals.get(interval)}的本机最新偏好。`;
+  }
+
+  function changeTrendReminder() {
+    const select = controls.BatchTrendPlanReminder;
+    const interval = controls.BatchTrendPlanInterval.value;
+    if (!validTrendReminder(select.value, interval) || (trendPlan && interval !== trendPlan.interval)) {
+      select.value = trendPlan?.reminder ?? storedTrendReminder(interval);
+      controls.BatchTrendPreferenceStatus.textContent = '提醒无效，请选择短于生成周期的提前时间。';
+      return;
+    }
+    if (trendPlan && trendPlan.reminder !== select.value) {
+      trendPlan.reminder = select.value;
+      refreshDeadlines();
+    }
+    renderTrendPreferences(select.value === storedTrendReminder(interval) ? '' : '当前选择仅在本页生效，尚未保存。');
+  }
+
+  function saveTrendPreference(reset) {
+    if (!trendPreferencePrefix || !batchShares.length) return;
+    const interval = controls.BatchTrendPlanInterval.value;
+    const value = reset ? null : controls.BatchTrendPlanReminder.value;
+    const status = controls.BatchTrendPreferenceStatus;
+    if (!trendIntervals.has(interval) || (trendPlan && interval !== trendPlan.interval) || (!reset && !validTrendReminder(value, interval))) {
+      status.textContent = '偏好未修改，请核对生成周期和提醒时间。';
+      return;
+    }
+    const key = trendPreferencePrefix + interval;
+    try {
+      const previous = localStorage.getItem(key);
+      if (!checkTrendPreference(interval, previous)) return;
+      if (!reset && previous !== null && !validTrendReminder(previous, interval)) return renderTrendPreferences('');
+      writeOptional(key, value);
+    } catch {
+      status.textContent = '无法修改本机提醒偏好，已保留本页选择。请检查存储权限和剩余空间。';
+      return;
+    }
+    trendPreferences.set(interval, value);
+    finishTrendConflict(reset ? '已恢复默认' : `已覆盖本机偏好（${trendReminders.get(value)}）`);
+    if (reset) controls.BatchTrendPlanReminder.value = '0';
+    changeTrendReminder();
+    status.textContent = `${trendIntervals.get(interval)}已${reset ? '恢复默认' : '保存提醒偏好'}（${trendReminders.get(value ?? '0')}）。`;
+  }
+
+  function trendReminderAt() {
+    return trendPlan.dueAt - (Number(trendPlan.reminder) || 0) * 60000;
+  }
+
+  function renderTrendReminder(now) {
+    let text = '';
+    if (trendPlan && trendPlan.reminder !== 'off') {
+      const { name, key, format, dueAt, file, dismissed } = trendPlan;
+      const scope = `「${name}」· ${trendMetrics.get(key)} · ${trendFormats.get(format)}`;
+      if (file && dismissed !== 'ready') text = `${scope} 趋势快照已就绪，含 ${file.count} 次记录，请手动下载。`;
+      else if (!file && dismissed !== 'soon' && now >= trendReminderAt()) {
+        text = `${scope} 趋势快照即将生成，计划时间为 ${new Date(dueAt).toLocaleString()}（本机时间）。`;
+      }
+    }
+    const message = controls.BatchTrendPlanMessage;
+    if (message.textContent === text) return;
+    controls.BatchTrendPlanNotice.hidden = !text;
+    const planVisible = controls.root.open && controls.BatchRenewal.open && controls.BatchStats.open;
+    message.setAttribute('aria-live', planVisible && trendPlan?.file ? 'off' : 'polite');
+    message.textContent = text;
+  }
+
+  function trendPlanHint() {
+    if (trendPlan?.file) return ' · 趋势快照待下载';
+    return controls.BatchTrendPlanNotice.hidden ? '' : ' · 趋势快照即将生成';
   }
 
   function recordGroupChange(card, stats, now) {
@@ -933,6 +1300,184 @@
     }
     controls.BatchTrendBars.replaceChildren(...bars);
     controls.BatchTrendList.replaceChildren(...entries);
+    trendExportState = {
+      account: storageKey, folder: batchFilter, name, key, samples,
+      signature: trendSignature(samples),
+    };
+    controls.BatchTrendExportCsv.disabled = !samples.length;
+    controls.BatchTrendExportJson.disabled = !samples.length;
+    if (!samples.length) controls.BatchTrendExportStatus.textContent = '暂无可导出的趋势记录。';
+    else if (/暂无可导出/.test(controls.BatchTrendExportStatus.textContent)) controls.BatchTrendExportStatus.textContent = '';
+  }
+
+  function trendSignature(samples) {
+    return samples.map(sample => [sample.time, sample.total, sample.renewable, sample.skipped,
+      sample.soon, sample.expired].join(':')).join('|');
+  }
+
+  function trendExportRows(state) {
+    const label = trendMetrics.get(state.key);
+    return state.samples.map((sample, index) => ({
+      sample: index + 1,
+      observedAt: new Date(sample.time).toISOString(),
+      value: sample[state.key],
+      metric: state.key,
+      metricLabel: label,
+    }));
+  }
+
+  function csvCell(value) {
+    let text = String(value ?? '').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '').trim();
+    if (/^[=+\-@＝＋－＠]/.test(text)) text = `'${text}`;
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  }
+
+  function trendCsv(state, rows) {
+    const header = ['schema', 'version', 'group', 'metric', 'metric_label', 'sample', 'observed_at', 'value'];
+    const lines = rows.map(row => [trendExportSchema, 1, state.name, row.metric, row.metricLabel,
+      row.sample, row.observedAt, row.value].map(csvCell).join(','));
+    return `\ufeff${header.join(',')}\r\n${lines.join('\r\n')}\r\n`;
+  }
+
+  function trendJson(state, rows) {
+    return JSON.stringify({ schema: trendExportSchema, version: 1, group: state.name,
+      metric: state.key, metricLabel: trendMetrics.get(state.key), sampleCount: rows.length,
+      rows }, null, 2);
+  }
+
+  function trendFile(state, format) {
+    const rows = trendExportRows(state);
+    const content = format === 'csv' ? trendCsv(state, rows) : trendJson(state, rows);
+    return { key: state.key, format, content, count: rows.length };
+  }
+
+  function downloadTrendFile({ key, format, content }) {
+    const link = document.createElement('a');
+    if (typeof HTMLAnchorElement !== 'undefined' && !('download' in link)) throw new Error('下载不可用');
+    const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json';
+    const url = URL.createObjectURL(new Blob([content], { type: mime }));
+    try {
+      link.href = url;
+      link.download = `subhub-template-group-trend-${key}.${format}`;
+      link.click();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
+
+  function currentTrendState() {
+    const state = trendExportState;
+    const card = groupCards.get(batchFilter);
+    const currentKey = controls.BatchTrendMetric.value;
+    const currentSignature = card ? trendSignature(card.samples) : '';
+    if (!state || !storageKey || state.account !== storageKey || state.folder !== batchFilter ||
+        controls.BatchFilter.value !== batchFilter || !trendMetrics.has(currentKey) || state.key !== currentKey ||
+        state.samples !== card?.samples || state.signature !== currentSignature) return null;
+    return state;
+  }
+
+  function exportGroupTrend(format) {
+    const state = currentTrendState();
+    if (!state) {
+      controls.BatchTrendExportStatus.textContent = '趋势已变化或账号已切换，请重新查看后导出。';
+      refreshDeadlines();
+      return;
+    }
+    if (!trendFormats.has(format) || !state.samples.length) {
+      controls.BatchTrendExportStatus.textContent = '暂无可导出的趋势记录。';
+      return;
+    }
+    try {
+      const file = trendFile(state, format);
+      downloadTrendFile(file);
+      controls.BatchTrendExportStatus.textContent = `已导出 ${file.count} 次「${trendMetrics.get(state.key)}」趋势记录；文件不含分享码或模板内容。`;
+    } catch {
+      controls.BatchTrendExportStatus.textContent = '趋势导出失败，请检查浏览器下载权限后重试。';
+    }
+  }
+
+  function startTrendPlan() {
+    if (trendPlan) return;
+    const state = currentTrendState();
+    const format = controls.BatchTrendPlanFormat.value;
+    const interval = controls.BatchTrendPlanInterval.value;
+    const reminder = controls.BatchTrendPlanReminder.value;
+    if (!state?.samples.some(sample => sample.total)) {
+      controls.BatchTrendPlanStatus.textContent = '当前组暂无可用趋势记录，请核对分组和指标。';
+      return;
+    }
+    if (!trendFormats.has(format) || !trendIntervals.has(interval)) {
+      controls.BatchTrendPlanStatus.textContent = '请选择快照格式和生成周期。';
+      return;
+    }
+    if (!validTrendReminder(reminder, interval)) {
+      controls.BatchTrendPlanStatus.textContent = '请选择有效的页内提醒，提前时间须短于生成周期。';
+      return;
+    }
+    const { account, folder, name, key } = state;
+    trendPlan = { account, folder, name, key, format, interval, reminder };
+    scheduleTrendSnapshot('已启用计划。');
+  }
+
+  function scheduleTrendSnapshot(message) {
+    trendPlan.file = null;
+    trendPlan.dismissed = null;
+    trendPlan.dueAt = Date.now() + Number(trendPlan.interval) * 60000;
+    const { name, key, format, interval, dueAt } = trendPlan;
+    controls.BatchTrendPlanStatus.textContent = `${message}「${name}」· ${trendMetrics.get(key)} · ${trendFormats.get(format)} · ${trendIntervals.get(interval)}，下次生成于 ${new Date(dueAt).toLocaleString()}（本机时间）。`;
+    refreshDeadlines();
+    controls.BatchTrendPlanCancel.focus();
+  }
+
+  function trendPlanCurrent(state) {
+    return state && state.account === trendPlan.account && state.folder === trendPlan.folder &&
+      state.name === trendPlan.name && state.key === trendPlan.key && state.samples.length > 0;
+  }
+
+  function refreshTrendPlan(now) {
+    const state = currentTrendState();
+    const status = controls.BatchTrendPlanStatus;
+    if (trendPlan && !trendPlanCurrent(state)) {
+      trendPlan = null;
+      status.textContent = '分组或指标已变化，已取消计划并清除快照。';
+    }
+    if (trendPlan && !trendPlan.file && now >= trendPlan.dueAt) {
+      try {
+        trendPlan.file = trendFile(state, trendPlan.format);
+        status.textContent = `「${state.name}」· ${trendMetrics.get(state.key)} · ${trendFormats.get(trendPlan.format)} 快照已就绪，含 ${trendPlan.file.count} 次记录。生成于 ${new Date(now).toLocaleString()}（本机时间），等待下载。`;
+      } catch {
+        trendPlan = null;
+        status.textContent = '快照生成失败，计划已停止，请重新启用。';
+      }
+    }
+    const empty = !state?.samples.some(sample => sample.total);
+    const hint = '当前组暂无分享码记录，暂时无法启用计划。';
+    if (empty && !trendPlan) status.textContent = hint;
+    else if (status.textContent === hint) status.textContent = '';
+    controls.BatchTrendPlanFormat.disabled = controls.BatchTrendPlanInterval.disabled = !!trendPlan;
+    controls.BatchTrendPlanStart.disabled = empty || !!trendPlan;
+    controls.BatchTrendPlanCancel.disabled = !trendPlan;
+    controls.BatchTrendPlanDownload.disabled = !trendPlan?.file;
+    renderTrendReminder(now);
+  }
+
+  function downloadTrendSnapshot() {
+    if (!trendPlan?.file || controls.BatchTrendPlanDownload.disabled) return;
+    if (!trendPlanCurrent(currentTrendState())) {
+      trendPlan = null;
+      controls.BatchTrendPlanStatus.textContent = '趋势已变化，已取消计划并清除快照。';
+      refreshDeadlines();
+      return;
+    }
+    controls.BatchTrendPlanDownload.disabled = true;
+    try {
+      downloadTrendFile(trendPlan.file);
+    } catch {
+      controls.BatchTrendPlanDownload.disabled = false;
+      controls.BatchTrendPlanStatus.textContent = '快照下载失败，已保留快照。请确认浏览器支持下载并允许保存文件后重试。';
+      return;
+    }
+    scheduleTrendSnapshot('已请求下载快照。');
   }
 
   function createGroupCard(folder) {
@@ -997,8 +1542,9 @@
       card.nearest.textContent = Number.isFinite(next) ? `最近到期 ${new Date(next).toLocaleString()}` :
         total ? '暂无待到期的可续期码' : '空组';
     }
+    refreshTrendPlan(now);
     const all = totals.get('all');
-    const title = `分组统计 · 可续期 ${all.total - all.skipped} · 24 小时内到期 ${all.soon} · 已过期 ${all.expired}`;
+    const title = `分组统计 · 可续期 ${all.total - all.skipped} · 24 小时内到期 ${all.soon} · 已过期 ${all.expired}` + trendPlanHint();
     if (controls.BatchStatsTitle.textContent !== title) controls.BatchStatsTitle.textContent = title;
   }
 
@@ -1146,6 +1692,9 @@
     section.addEventListener('toggle', refreshDeadlines);
     controls.Renewal.after(section);
     window.addEventListener?.('storage', event => {
+      if (trendPreferencePrefix && (event.key === null || [...trendIntervals.keys()].some(interval => event.key === trendPreferencePrefix + interval))) {
+        syncTrendPreferences(event.key);
+      }
       if (!batchShares.length || ![storageKey, registryKey, null].includes(event.key)) return;
       if (!templatesCurrent() || !registryCurrent()) {
         setBatchShares([]);
@@ -1172,6 +1721,7 @@
     resetBatchOutput();
     batchShares = entries;
     controls.BatchRenewal.hidden = !entries.length;
+    controls.BatchTrendPreferenceLoad.disabled = controls.BatchTrendPreferenceSave.disabled = controls.BatchTrendPreferenceReset.disabled = !entries.length;
     controls.BatchGroupStatus.textContent = '';
     if (!entries.length) {
       batchGroups.clear();
@@ -1186,6 +1736,20 @@
       controls.BatchTrendBars.replaceChildren();
       controls.BatchTrendBars.setAttribute('aria-label', '暂无统计');
       controls.BatchTrendList.replaceChildren();
+      controls.BatchTrendExportCsv.disabled = true;
+      controls.BatchTrendExportJson.disabled = true;
+      controls.BatchTrendExportStatus.textContent = '';
+      trendExportState = null;
+      trendPlan = null;
+      controls.BatchTrendPlanFormat.value = 'csv';
+      controls.BatchTrendPlanInterval.value = '60';
+      trendConflicts.length = 0;
+      controls.BatchTrendPreferenceHistory.open = false;
+      loadTrendPreferences();
+      renderTrendReminder();
+      controls.BatchTrendPlanFormat.disabled = controls.BatchTrendPlanInterval.disabled = false;
+      controls.BatchTrendPlanStart.disabled = controls.BatchTrendPlanCancel.disabled = controls.BatchTrendPlanDownload.disabled = true;
+      controls.BatchTrendPlanStatus.textContent = '';
       batchFilter = 'all';
       controls.BatchGroupName.value = '';
       controls.BatchRenewal.open = false;
@@ -1246,7 +1810,7 @@
       if (text.textContent !== content) text.textContent = content;
       text.className = warning ? 'template-warning' : '';
     }
-    controls.BatchTitle.textContent = `批量续期 · 本页限时码 ${batchShares.length}/${limit}`;
+    controls.BatchTitle.textContent = `批量续期 · 本页限时码 ${batchShares.length}/${limit}` + trendPlanHint();
     controls.BatchAll.textContent = available && checked === available ? '取消全选' : '全选可续期';
     controls.BatchAll.disabled = !available;
     controls.BatchMove.disabled = !movableShares().length;
@@ -1564,6 +2128,7 @@
       });
       for (const field of [controls.Group, controls.Minimum, controls.Format]) field.addEventListener('input', indicate);
     }
+    trendPreferencePrefix = user ? 'subhub.import-template-trend-reminder.v1.' + encodeURIComponent(user) + '.' : '';
     setBatchShares([]);
     closeTransfer();
     storedText = undefined;
@@ -1584,6 +2149,7 @@
 
   function clear() {
     storageKey = null;
+    trendPreferencePrefix = '';
     storedText = undefined;
     saved = [];
     historyKey = historyText = undefined;

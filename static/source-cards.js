@@ -22,6 +22,12 @@
   const REPORT_TEMPLATE_SHARE_SCHEMA = 'subhub.report-template-share.v1';
   const REPORT_TEMPLATE_SHARE_PREFIX = 'subhub-report-template.v1:';
   const REPORT_TEMPLATE_SHARE_LIMIT = 2048;
+  const REPORT_TEMPLATE_LIBRARY_SCHEMA = 'subhub.report-template-library.v1';
+  const REPORT_TEMPLATE_LIBRARY_LIMIT = 12;
+  const REPORT_TEMPLATE_LIBRARY_SIZE = 4096;
+  const BULK_HISTORY_SCHEMA = 'subhub.report-template-bulk-history.v1';
+  const BULK_HISTORY_LIMIT = 10;
+  const BULK_HISTORY_SIZE = 24 * 1024;
   const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
   const REPORT_RATES = ['status', 'health_percent'];
   const REPORT_TEMPLATES = new Map([
@@ -518,6 +524,901 @@
     } catch { return null; }
   }
 
+  function safeReportTemplateName(value) {
+    if (typeof value !== 'string') return '';
+    const name = value.normalize('NFC').trim();
+    return name.length > 40 || /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(name) ? '' : name;
+  }
+
+  function validMoveId(value) {
+    return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+  }
+
+  function newMoveId() {
+    try {
+      const crypto = globalThis.crypto;
+      if (crypto.randomUUID) return crypto.randomUUID();
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      bytes[6] = (bytes[6] & 15) | 64;
+      bytes[8] = (bytes[8] & 63) | 128;
+      const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    } catch { return undefined; }
+  }
+
+  function readReportTemplateLibrary(key) {
+    try {
+      if (!key) return null;
+      const stored = globalThis.localStorage.getItem(key);
+      if (stored == null) return { entries: [], moves: [] };
+      if (typeof stored !== 'string' || stored.length > REPORT_TEMPLATE_LIBRARY_SIZE) return null;
+      const data = JSON.parse(stored);
+      if (data?.schema !== REPORT_TEMPLATE_LIBRARY_SCHEMA || Object.keys(data).length !== (data.moves === undefined ? 2 : 3) ||
+          !Array.isArray(data.entries) || data.entries.length > REPORT_TEMPLATE_LIBRARY_LIMIT) return null;
+      const moves = data.moves === undefined ? data.entries.map(() => null) : data.moves;
+      if (!Array.isArray(moves) || moves.length !== data.entries.length ||
+          moves.some((move, index) => move !== null && (!validMoveId(move) || !data.entries[index]?.favorite))) return null;
+      const names = new Set();
+      const groups = new Map();
+      for (const entry of data.entries) {
+        const name = safeReportTemplateName(entry?.name);
+        if (!name || name !== entry.name || Object.keys(entry).some(field => !['name', 'template', 'favorite', 'group'].includes(field)) ||
+            (entry.favorite !== undefined && typeof entry.favorite !== 'boolean') ||
+            !REPORT_TEMPLATES.has(entry.template) || names.has(name.toLowerCase())) return null;
+        if (entry.group !== undefined) {
+          const group = safeReportTemplateName(entry.group);
+          if (!entry.favorite || !group || group !== entry.group) return null;
+          const id = group.toLowerCase();
+          if (groups.has(id) && groups.get(id) !== group) return null;
+          groups.set(id, group);
+        }
+        names.add(name.toLowerCase());
+      }
+      return { entries: data.entries, moves };
+    } catch { return null; }
+  }
+
+  function readBulkHistory(key) {
+    try {
+      if (!key) return null;
+      const raw = globalThis.localStorage.getItem(key);
+      if (raw == null) return [];
+      if (typeof raw !== 'string' || raw.length > BULK_HISTORY_SIZE) return null;
+      const data = JSON.parse(raw);
+      if (data?.schema !== BULK_HISTORY_SCHEMA || Object.keys(data).length !== 2 ||
+          !Array.isArray(data.records) || data.records.length > BULK_HISTORY_LIMIT) return null;
+      const ids = new Set();
+      for (const record of data.records) {
+        const tracked = record?.id !== undefined;
+        if (tracked && (!validMoveId(record.id) || ids.has(record.id))) return null;
+        if (tracked) ids.add(record.id);
+        if (!integer(record?.at) || record.at > MAX_DATE || Object.keys(record).length !== (tracked ? 5 : 4) ||
+            record.to !== safeReportTemplateName(record.to) || !integer(record.skipped) ||
+            !Array.isArray(record.items) || !record.items.length || record.items.length + record.skipped > REPORT_TEMPLATE_LIBRARY_LIMIT) return null;
+        const names = new Set();
+        const groups = new Map();
+        for (const item of record.items) {
+          const name = safeReportTemplateName(item?.name);
+          if (!name || name !== item.name || names.has(name.toLowerCase()) || Object.keys(item).length !== (tracked ? 3 : 2) ||
+              (tracked && !REPORT_TEMPLATES.has(item.template)) ||
+              item.from !== safeReportTemplateName(item.from) || item.from.toLowerCase() === record.to.toLowerCase()) return null;
+          const group = item.from.toLowerCase();
+          if (tracked && groups.has(group) && groups.get(group) !== item.from) return null;
+          groups.set(group, item.from);
+          names.add(name.toLowerCase());
+        }
+      }
+      return data.records;
+    } catch { return null; }
+  }
+
+  const historyGroup = group => group ? `“${group}”` : '未分组';
+
+  function historyTime(timestamp) {
+    const time = create('time');
+    time.dateTime = new Date(timestamp).toISOString();
+    time.textContent = time.dateTime.replace('T', ' ').replace('Z', ' UTC');
+    return time;
+  }
+
+  function bulkHistoryPanel(key, { current, beforeChange, prepareUndo, restore }) {
+    const panel = create('details');
+    panel.className = 'source-card-template-history';
+    panel.dataset.sourceCardRead = 'share-template-bulk-history';
+    const summary = create('summary');
+    const help = create('p');
+    help.textContent = `仅在本机为当前账号保留最近 ${BULK_HISTORY_LIMIT} 次成功的批量移动，最新的在前。撤销会核对整条记录，不受当前筛选限制，只恢复移动后未改动的收藏。删除模板后仍保留当时的名称和分组。历史不会写入分享码或报告。`;
+    const undos = new Map();
+    const stats = create('div');
+    stats.className = 'source-card-template-undo-stats';
+    stats.dataset.sourceCardRead = 'share-template-bulk-history-undo-stats';
+    const totals = create('strong');
+    totals.setAttribute('aria-live', 'polite');
+    const scope = create('span');
+    scope.textContent = '仅统计当前账号在本页面板内成功撤销且仍在历史中的批次。跳过项仅计撤销时未恢复的收藏。刷新、切换账号或清空历史后统计重置。';
+    stats.append(totals, scope);
+    const list = create('div');
+    list.dataset.sourceCardRead = 'share-template-bulk-history-list';
+    const status = create('span');
+    status.id = `source-card-bulk-history-status-${++groupSequence}`;
+    status.setAttribute('role', 'status');
+    function action(kind, label, description = status) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardRead = `share-template-bulk-history-${kind}`;
+      button.setAttribute('aria-describedby', description.id);
+      button.textContent = label;
+      return button;
+    }
+    const clear = action('clear', '清空批量操作历史');
+    const cancel = action('cancel', '取消清空');
+    panel.append(summary, help, stats, list, status, clear, cancel);
+    let displayed;
+    let pending;
+
+    function updateUndoStats() {
+      if (!displayed) {
+        totals.textContent = '撤销统计暂不可用。';
+        return;
+      }
+      let restored = 0;
+      let skipped = 0;
+      let partial = 0;
+      for (const [id, result] of undos) {
+        if (!displayed.some(record => record.id === id)) {
+          undos.delete(id);
+          continue;
+        }
+        restored += result.restored;
+        skipped += result.skipped;
+        if (result.skipped) partial++;
+      }
+      totals.textContent = `撤销统计 · 共 ${undos.size} 批，完整撤销 ${undos.size - partial} 批，部分撤销 ${partial} 批，实际恢复 ${restored} 项，撤销时跳过 ${skipped} 项。`;
+    }
+
+    function reset() {
+      if (pending) {
+        pending.confirm.remove();
+        pending.cancel.remove();
+        pending.trigger.hidden = pending.trigger.disabled = false;
+        pending.feedback.textContent = '';
+        pending = undefined;
+      }
+      if (cancel.hidden) return;
+      clear.textContent = '清空批量操作历史';
+      cancel.hidden = cancel.disabled = true;
+      status.textContent = '';
+    }
+
+    function unchanged(operation) {
+      const records = readBulkHistory(key);
+      if (records && JSON.stringify(records) === JSON.stringify(displayed)) return true;
+      render(records, `历史已更改，已取消${operation}。请核对最新记录。`);
+      summary.focus();
+      return false;
+    }
+
+    function addUndo(row, record, title) {
+      const feedback = create('span');
+      feedback.className = 'source-card-template-undo';
+      feedback.id = `source-card-bulk-undo-${++groupSequence}`;
+      feedback.setAttribute('role', 'status');
+      row.appendChild(feedback);
+      if (!record.id) {
+        feedback.textContent = '此记录没有移动标识，仅供查看，无法安全撤销。';
+        return;
+      }
+      const trigger = action('undo', '撤销本次移动', feedback);
+      trigger.setAttribute('aria-label', `撤销本次移动 · ${title.textContent}`);
+      row.appendChild(trigger);
+      const outcome = create('span');
+      outcome.className = 'source-card-template-undo-result';
+      title.appendChild(outcome);
+
+      function showOutcome({ at, restored, skipped }) {
+        const label = create('span');
+        label.textContent = `${skipped ? '部分' : '完整'}撤销，恢复 ${restored} 项，跳过 ${skipped} 项`;
+        outcome.replaceChildren(historyTime(at), label);
+      }
+      if (undos.has(record.id)) showOutcome(undos.get(record.id));
+
+      function undo(confirming) {
+        if (!current() || !trigger.isConnected || !unchanged('撤销')) return;
+        reset();
+        beforeChange();
+        status.textContent = '';
+        const plan = prepareUndo(record);
+        if (!plan || !plan.count) {
+          feedback.textContent = plan ? `没有可恢复的收藏。${plan.details}` : '本机模板库已更改或不可用，已取消撤销。请核对最新列表。';
+          trigger.focus();
+          return;
+        }
+        const skipped = record.items.length - plan.count;
+        const counts = `${plan.count} 项收藏，跳过 ${skipped} 项。`;
+        if (confirming) {
+          const message = `已恢复 ${counts}`;
+          if (restore(plan.next, message)) {
+            const result = { at: Date.now(), restored: plan.count, skipped };
+            undos.set(record.id, result);
+            showOutcome(result);
+            updateUndoStats();
+            feedback.textContent = message + plan.details;
+          } else feedback.textContent = '无法写入本机模板库，撤销未执行。';
+          trigger.focus();
+          return;
+        }
+        feedback.textContent = `确定撤销本次移动？将恢复 ${counts}${plan.details}`;
+        const confirm = action('undo-confirm', '确认撤销', feedback);
+        const cancelUndo = action('undo-cancel', '取消撤销', feedback);
+        confirm.addEventListener('click', () => {
+          if (pending?.confirm === confirm && confirm.isConnected) undo(true);
+        });
+        cancelUndo.addEventListener('click', () => {
+          if (!current() || pending?.cancel !== cancelUndo || !cancelUndo.isConnected) return;
+          reset();
+          feedback.textContent = '已取消撤销。';
+          trigger.focus();
+        });
+        trigger.hidden = trigger.disabled = true;
+        pending = { trigger, feedback, confirm, cancel: cancelUndo };
+        row.append(confirm, cancelUndo);
+        cancelUndo.focus();
+      }
+      trigger.addEventListener('click', () => { if (!trigger.disabled) undo(false); });
+      row.addEventListener('toggle', () => {
+        if (!row.open && pending?.trigger === trigger) reset();
+      });
+    }
+
+    function render(records, message = '') {
+      reset();
+      displayed = records;
+      updateUndoStats();
+      clear.disabled = !records?.length;
+      summary.textContent = `批量操作历史 · ${records ? `${records.length} 条` : '不可用'}`;
+      status.textContent = !records ? '无法读取批量操作历史或格式无效，已停止写入以保护原数据。'
+        : message || (records.length ? '' : '暂无批量移动记录。');
+      list.replaceChildren();
+      for (const record of records || []) {
+        const row = create('details');
+        row.open = record === records[0];
+        const title = create('summary');
+        const counts = create('span');
+        counts.textContent = `移动 ${record.items.length} 项至${historyGroup(record.to)}，跳过 ${record.skipped} 项`;
+        title.append(historyTime(record.at), counts);
+        const items = create('dl');
+        for (const item of record.items) {
+          const name = create('dt');
+          name.textContent = item.name;
+          const change = create('dd');
+          change.textContent = `从${historyGroup(item.from)}移至${historyGroup(record.to)}`;
+          items.append(name, change);
+        }
+        row.append(title, items);
+        addUndo(row, record, title);
+        list.appendChild(row);
+      }
+    }
+
+    function record(id, to, changed, skipped) {
+      const records = readBulkHistory(key);
+      if (!records) {
+        render(null);
+        return false;
+      }
+      const items = changed.map(entry => ({ name: entry.name, from: entry.group || '', template: id ? entry.template : undefined }));
+      const next = [{ id, at: Date.now(), to, skipped, items }, ...records].slice(0, BULK_HISTORY_LIMIT);
+      const serialized = JSON.stringify({ schema: BULK_HISTORY_SCHEMA, records: next });
+      if (serialized.length > BULK_HISTORY_SIZE || (id && records.some(record => record.id === id))) {
+        render(records, '本次历史超出存储限制或标识重复，原历史未更改。');
+        return false;
+      }
+      try {
+        globalThis.localStorage.setItem(key, serialized);
+      } catch {
+        render(records, '无法保存本次历史，请检查浏览器存储权限与容量。');
+        return false;
+      }
+      render(next);
+      return true;
+    }
+
+    clear.addEventListener('click', () => {
+      if (!current() || clear.disabled || !clear.isConnected || !unchanged('清空')) return;
+      if (cancel.hidden) {
+        reset();
+        beforeChange();
+        clear.textContent = '确认清空历史';
+        cancel.hidden = cancel.disabled = false;
+        status.textContent = `确定清空当前账号的 ${displayed.length} 条历史？本页撤销统计也会清空。此操作无法撤销，不会更改模板或分组。`;
+        cancel.focus();
+        return;
+      }
+      try {
+        globalThis.localStorage.removeItem(key);
+      } catch {
+        render(displayed, '无法清空历史，请检查浏览器存储权限。');
+        clear.focus();
+        return;
+      }
+      render([], '已清空批量操作历史，模板和分组保持不变。');
+      summary.focus();
+    });
+    cancel.addEventListener('click', () => {
+      if (!current() || cancel.disabled || !cancel.isConnected) return;
+      reset();
+      status.textContent = '已取消清空历史。';
+      clear.focus();
+    });
+    panel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || (!pending && cancel.hidden)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      (pending?.cancel || cancel).click();
+    });
+    panel.addEventListener('toggle', () => {
+      if (!panel.open) reset();
+      else if (current()) render(readBulkHistory(key));
+    });
+    render(readBulkHistory(key));
+    return { panel, record, reset };
+  }
+
+  function reportTemplateLibrary(layout, current, apply, copy, imported) {
+    const key = safeId(layout.user) ? `${REPORT_TEMPLATE_LIBRARY_SCHEMA}.${layout.userKey}` : '';
+    const library = create('fieldset');
+    library.className = 'source-card-template-library';
+    const legend = create('legend');
+    const filters = create('div');
+    filters.className = 'source-card-template-filters';
+    const searchLabel = create('label');
+    searchLabel.textContent = '搜索模板';
+    const search = create('input');
+    search.dataset.sourceCardRead = 'share-template-search';
+    search.className = 'input';
+    search.type = 'search';
+    search.value = '';
+    search.maxLength = 80;
+    search.autocomplete = 'off';
+    search.placeholder = '输入名称或类型，如精简摘要、risk';
+    searchLabel.appendChild(search);
+    const results = create('span');
+    results.id = `source-card-library-results-${++groupSequence}`;
+    results.dataset.sourceCardRead = 'share-template-results';
+    results.setAttribute('aria-live', 'polite');
+    search.setAttribute('aria-describedby', results.id);
+    const clearSearch = create('button');
+    clearSearch.type = 'button';
+    clearSearch.className = 'btn btn-ghost btn-sm';
+    clearSearch.dataset.sourceCardRead = 'share-template-search-clear';
+    clearSearch.textContent = '清空搜索';
+    const favorites = create('button');
+    favorites.type = 'button';
+    favorites.className = 'btn btn-ghost btn-sm';
+    favorites.dataset.sourceCardRead = 'share-template-favorites-only';
+    favorites.setAttribute('aria-label', '仅看收藏');
+    favorites.setAttribute('aria-describedby', results.id);
+    const groupFilterLabel = create('label');
+    groupFilterLabel.textContent = '筛选收藏分组';
+    const groupFilter = create('select');
+    groupFilter.className = 'input';
+    groupFilter.dataset.sourceCardRead = 'share-template-group-filter';
+    groupFilter.setAttribute('aria-describedby', results.id);
+    groupFilterLabel.appendChild(groupFilter);
+    filters.append(searchLabel, clearSearch, favorites, groupFilterLabel);
+    const selectLabel = create('label');
+    selectLabel.textContent = '选择本机模板';
+    const list = create('select');
+    list.dataset.sourceCardRead = 'share-template-library';
+    list.className = 'input';
+    list.setAttribute('aria-describedby', results.id);
+    selectLabel.appendChild(list);
+    const nameLabel = create('label');
+    nameLabel.textContent = '模板名称（最多 40 字）';
+    const name = create('input');
+    name.dataset.sourceCardRead = 'share-template-name';
+    name.className = 'input';
+    name.type = 'text';
+    name.maxLength = 40;
+    name.autocomplete = 'off';
+    nameLabel.appendChild(name);
+    const status = create('span');
+    status.id = `source-card-library-status-${++groupSequence}`;
+    status.setAttribute('role', 'status');
+    const grouping = create('div');
+    grouping.className = 'source-card-template-grouping';
+    const suggestions = create('datalist');
+    suggestions.id = `source-card-library-groups-${++groupSequence}`;
+    function groupField(kind, title) {
+      const label = create('label');
+      label.textContent = `${title}（最多 40 字）`;
+      const input = create('input');
+      input.type = 'text';
+      input.className = 'input';
+      input.maxLength = 40;
+      input.autocomplete = 'off';
+      input.placeholder = '输入新组名或选择已有组';
+      input.dataset.sourceCardRead = `share-template-${kind}`;
+      input.setAttribute('list', suggestions.id);
+      input.setAttribute('aria-describedby', status.id);
+      label.appendChild(input);
+      return [label, input];
+    }
+    const [groupLabel, groupName] = groupField('group-name', '星标模板分组');
+    const actions = create('div');
+    const action = (kind, label, callback) => {
+      const button = create('button');
+      button.type = 'button';
+      button.dataset.sourceCardRead = `share-template-${kind}`;
+      button.className = 'btn btn-ghost btn-sm';
+      button.textContent = label;
+      button.setAttribute('aria-describedby', status.id);
+      button.addEventListener('click', () => {
+        if (!current() || library.disabled || button.disabled || !button.isConnected || !layout.trendFile) return;
+        history.reset();
+        if (removing && button !== remove) resetDeletion();
+        if (pendingMove && button !== bulkConfirm && button !== bulkCancel) resetBulkPreview();
+        if (!unchangedLibrary()) {
+          if (button === bulkConfirm || button === bulkCancel) bulkSummary.focus();
+          return;
+        }
+        const entry = selected();
+        if (kind.startsWith('library-') && !entry) return;
+        callback(entry);
+      });
+      return button;
+    };
+    const use = action('library-apply', '应用所选模板', entry => {
+      apply(entry.template);
+      status.textContent = `已应用“${entry.name}”，报告已按当前快照重新计算。`;
+    });
+    const share = action('library-copy', '复制所选模板码', entry => copy(entry.template));
+    const favorite = action('library-favorite', '', entry => {
+      const updated = { name: entry.name, template: entry.template };
+      if (!entry.favorite) updated.favorite = true;
+      const next = entries.map(item => item === entry ? updated : item);
+      const message = `已${entry.favorite ? '取消星标收藏' : '星标收藏'}“${entry.name}”。`;
+      if (write(next, entry.name, message, name.value) && favorite.disabled) {
+        (list.disabled ? favorites : list).focus();
+      }
+    });
+    favorite.setAttribute('aria-label', '星标收藏所选模板');
+    const assign = action('library-group', '移入分组', entry => {
+      const group = targetGroup();
+      if (group) move(entry, group);
+    });
+    const ungroup = action('library-ungroup', '移回未分组', entry => move(entry, ''));
+    grouping.append(groupLabel, suggestions, assign, ungroup);
+    const bulk = create('details');
+    bulk.className = 'source-card-template-bulk';
+    const bulkSummary = create('summary');
+    bulkSummary.textContent = '批量整理收藏分组';
+    const bulkHelp = create('span');
+    bulkHelp.textContent = '仅列出当前筛选可见的星标模板。更改筛选会清空勾选。批量移动成功后，本机会保留操作历史，可在下方逐条查看、撤销或清空历史。';
+    const bulkCount = create('span');
+    bulkCount.dataset.sourceCardRead = 'share-template-bulk-count';
+    bulkCount.setAttribute('aria-live', 'polite');
+    const bulkAll = action('bulk-all', '全选可见收藏', () => setBulkChecked(true));
+    const bulkClear = action('bulk-clear', '取消全选', () => setBulkChecked(false));
+    const bulkChoices = create('div');
+    bulkChoices.className = 'source-card-template-bulk-picks';
+    bulkChoices.setAttribute('role', 'group');
+    bulkChoices.setAttribute('aria-label', '可见的星标模板');
+    const [bulkLabel, bulkGroup] = groupField('bulk-group-name', '批量移入的分组');
+    const bulkAssign = action('bulk-group', '预览批量移入', () => {
+      const group = targetGroup(bulkGroup);
+      if (group) previewBulk(group);
+    });
+    const bulkUngroup = action('bulk-ungroup', '预览移回未分组', () => previewBulk(''));
+    const bulkPreview = create('span');
+    bulkPreview.id = `source-card-library-bulk-preview-${++groupSequence}`;
+    bulkPreview.dataset.sourceCardRead = 'share-template-bulk-preview';
+    bulkPreview.setAttribute('aria-live', 'polite');
+    const bulkConfirm = action('bulk-confirm', '确认批量移动', confirmBulk);
+    bulkConfirm.setAttribute('aria-describedby', bulkPreview.id);
+    const bulkCancel = action('bulk-cancel', '取消批量移动', () => {
+      const trigger = pendingMove.group ? bulkAssign : bulkUngroup;
+      resetBulkPreview();
+      status.textContent = '已取消批量移动。';
+      trigger.focus();
+    });
+    const bulkPanel = create('div');
+    bulkPanel.append(bulkHelp, bulkCount, bulkAll, bulkClear, bulkChoices, bulkLabel, bulkAssign, bulkUngroup,
+      bulkPreview, bulkConfirm, bulkCancel);
+    bulk.append(bulkSummary, bulkPanel);
+    const history = bulkHistoryPanel(key ? `${BULK_HISTORY_SCHEMA}.${layout.userKey}` : '', {
+      current: () => current() && !library.disabled && layout.trendFile,
+      beforeChange() {
+        resetDeletion();
+        resetBulkPreview();
+      },
+      prepareUndo,
+      restore: (next, message) => write(next, list.value, message, name.value),
+    });
+    const remove = action('library-delete', '删除所选模板', entry => {
+      if (removing === entry) {
+        if (write(entries.filter(item => item !== entry), '', `已删除本机模板“${entry.name}”。`)) {
+          (list.disabled ? name : list).focus();
+        }
+        return;
+      }
+      removing = entry;
+      remove.textContent = '确认删除';
+      cancel.hidden = false;
+      status.textContent = `确定删除“${entry.name}”？已生成的分享码仍可用。`;
+    });
+    const cancel = create('button');
+    cancel.className = 'btn btn-ghost btn-sm';
+    cancel.type = 'button';
+    cancel.textContent = '取消删除';
+    cancel.dataset.sourceCardRead = 'share-template-library-cancel';
+    cancel.addEventListener('click', () => {
+      resetDeletion();
+      status.textContent = '已取消删除。';
+      remove.focus();
+    });
+    const saveCurrent = action('save', '', () => save(layout.trendFile.template || 'full'));
+    const saveImport = action('import-save', '', () => {
+      const preview = imported();
+      if (preview) save(preview.template);
+    });
+    actions.append(favorite, use, share, remove, cancel);
+    library.append(legend, filters, results, selectLabel, actions, grouping, nameLabel, saveCurrent, saveImport, bulk, status, history.panel);
+    let entries;
+    let moves;
+    let visible = [];
+    let favoritesOnly = false;
+    let removing;
+    let pendingMove;
+    const bulkPicks = new Map();
+    let canApply = false;
+    let hasPreview = false;
+    const selected = () => visible.find(entry => entry.name === list.value);
+    const existing = value => entries?.find(entry => entry.name.toLowerCase() === value.toLowerCase());
+    const groupKey = group => group ? `group:${group}` : 'ungrouped';
+
+    function unchangedLibrary() {
+      const fresh = readReportTemplateLibrary(key);
+      if (fresh && JSON.stringify(fresh) === JSON.stringify({ entries, moves })) return true;
+      load(fresh, '', '本机模板库已更改，操作已取消。请核对最新列表后重试。');
+      return false;
+    }
+
+    function existingGroup(group) {
+      return entries?.find(entry => entry.group?.toLowerCase() === group.toLowerCase())?.group || group;
+    }
+
+    function targetGroup(input = groupName) {
+      return existingGroup(safeReportTemplateName(input.value));
+    }
+
+    function withGroup(entry, group) {
+      const updated = { name: entry.name, template: entry.template, favorite: true };
+      if (group) updated.group = group;
+      return updated;
+    }
+
+    function moveEntries(changed, group) {
+      return entries.map(entry => changed.includes(entry) ? withGroup(entry, group) : entry);
+    }
+
+    function prepareUndo(record) {
+      if (!unchangedLibrary()) return null;
+      const next = [...entries];
+      let count = 0;
+      const details = record.items.map(item => {
+        const index = entries.findIndex(entry => entry.name === item.name);
+        const entry = entries[index];
+        const title = `“${item.name}”`;
+        if (!entry) return `${title}已删除或改名，跳过。`;
+        if (!entry.favorite) return `${title}已取消星标，跳过。`;
+        if (entry.template !== item.template) return `${title}模板类型已变，跳过。`;
+        if ((entry.group || '') !== record.to) return `${title}分组已变，跳过。`;
+        if (moves[index] !== record.id) return `${title}已更新、被替换或再次移动，跳过。`;
+        const group = existingGroup(item.from);
+        next[index] = withGroup(entry, group);
+        count++;
+        return `${title}从${historyGroup(record.to)}恢复到${historyGroup(group)}。`;
+      });
+      return { next, count, details: details.join('\n') };
+    }
+
+    const destination = group => group ? `移入“${group}”` : '移回未分组';
+
+    function move(entry, group) {
+      if (!entry.favorite || group === (entry.group || '')) return;
+      const next = moveEntries([entry], group);
+      const message = `已将“${entry.name}”${destination(group)}。`;
+      if (write(next, entry.name, message, name.value)) {
+        (selected() ? groupName : list.disabled ? groupFilter : list).focus();
+      }
+    }
+
+    function resetBulkPreview() {
+      pendingMove = undefined;
+      bulkPreview.textContent = '';
+      bulkConfirm.hidden = bulkConfirm.disabled = bulkCancel.hidden = bulkCancel.disabled = true;
+    }
+
+    function setBulkChecked(checked) {
+      for (const pick of bulkPicks.values()) pick.checked = checked;
+      status.textContent = sync();
+      (checked ? bulkClear : bulkAll).focus();
+    }
+
+    function bulkSelection() {
+      return visible.filter(entry => entry.favorite && bulkPicks.get(entry)?.checked);
+    }
+
+    function syncBulk(locked) {
+      resetBulkPreview();
+      for (const pick of bulkPicks.values()) {
+        pick.disabled = locked;
+        if (locked) pick.checked = false;
+      }
+      const picked = bulkSelection();
+      bulkCount.textContent = bulkPicks.size ? `已勾选 ${picked.length}/${bulkPicks.size} 项收藏` : '当前没有可勾选的收藏。';
+      bulkAll.disabled = locked || picked.length === bulkPicks.size;
+      bulkClear.disabled = locked || !picked.length;
+      bulkGroup.disabled = locked || !bulkPicks.size;
+      if (bulkGroup.disabled) bulkGroup.value = '';
+      const group = targetGroup(bulkGroup);
+      bulkAssign.disabled = locked || !group || !picked.some(entry => entry.group !== group);
+      bulkUngroup.disabled = locked || !picked.some(entry => entry.group);
+      return bulkGroup.value && !group;
+    }
+
+    function previewBulk(group) {
+      const picked = bulkSelection();
+      const changed = picked.filter(entry => (entry.group || '') !== group);
+      if (!changed.length) return;
+      const oldGroups = new Set(changed.map(entry => entry.group).filter(Boolean));
+      const empty = [...oldGroups].filter(name => !entries.some(entry => entry.group === name && !changed.includes(entry)));
+      const details = changed.map(entry => `“${entry.name}”（${entry.group || '未分组'}）`).join('、');
+      const skipped = picked.length - changed.length;
+      bulkPreview.textContent = `将 ${changed.length} 项收藏${destination(group)}，保留星标。${details}。` +
+        (skipped ? `跳过 ${skipped} 项已在目标分组的收藏。` : '') +
+        (empty.length ? `“${empty.join('”、“')}”将成为空组并消失。` : '');
+      pendingMove = { group, picked, changed };
+      status.textContent = '';
+      bulkConfirm.hidden = bulkConfirm.disabled = bulkCancel.hidden = bulkCancel.disabled = false;
+      bulkConfirm.focus();
+    }
+
+    function confirmBulk() {
+      if (!pendingMove) return;
+      const { group, picked, changed } = pendingMove;
+      const checked = bulkSelection();
+      const matches = matchingEntries();
+      if ((group && group !== targetGroup(bulkGroup)) || checked.length !== picked.length ||
+          picked.some((entry, index) => checked[index] !== entry || !matches.includes(entry))) {
+        render(list.value, '勾选项、筛选或分组已变化，请重新预览。', name.value, groupName.value);
+        bulkSummary.focus();
+        return;
+      }
+      resetBulkPreview();
+      const message = `已将 ${changed.length} 项收藏${destination(group)}。`;
+      const moveId = newMoveId();
+      if (write(moveEntries(changed, group), list.value, message, name.value, moveId)) {
+        if (!history.record(moveId, group, changed, picked.length - changed.length)) status.textContent += '本次移动成功，但历史未保存，请检查本机存储。';
+        else if (!moveId) status.textContent += '浏览器无法生成移动标识，本次移动不可撤销。';
+        (bulkAll.disabled ? groupFilter : bulkAll).focus();
+      } else (group ? bulkAssign : bulkUngroup).focus();
+    }
+
+    function resetDeletion() {
+      if (removing) status.textContent = '';
+      removing = undefined;
+      remove.textContent = '删除所选模板';
+      cancel.hidden = true;
+    }
+
+    function sync() {
+      resetDeletion();
+      history.reset();
+      const title = safeReportTemplateName(name.value);
+      const duplicate = existing(title);
+      const hiddenDuplicate = Boolean(duplicate && !visible.includes(duplicate));
+      const locked = library.disabled || !entries;
+      const invalidBulkGroup = syncBulk(locked);
+      const entry = selected();
+      name.disabled = search.disabled = favorites.disabled = groupFilter.disabled = locked;
+      clearSearch.disabled = locked || !search.value;
+      favorites.setAttribute('aria-pressed', String(favoritesOnly));
+      favorites.textContent = favoritesOnly ? '★ 仅看收藏' : '☆ 仅看收藏';
+      list.disabled = locked || !visible.length;
+      share.disabled = remove.disabled = favorite.disabled = locked || !entry;
+      favorite.setAttribute('aria-pressed', String(Boolean(entry?.favorite)));
+      favorite.textContent = entry?.favorite ? '★ 取消星标收藏' : '☆ 星标收藏';
+      const group = targetGroup();
+      groupName.disabled = locked || !entry?.favorite;
+      assign.disabled = groupName.disabled || !group || entry.group === group;
+      ungroup.disabled = groupName.disabled || !entry.group;
+      use.disabled = share.disabled || !canApply;
+      saveCurrent.disabled = locked || !title || hiddenDuplicate;
+      saveCurrent.textContent = duplicate ? '用当前模板更新同名模板' : '保存当前模板';
+      saveImport.disabled = saveCurrent.disabled || !hasPreview;
+      saveImport.textContent = duplicate ? '用预览模板更新同名模板' : '按上方名称保存预览模板';
+      if ((groupName.value && !group) || invalidBulkGroup) return '请输入 1–40 字的组名，不能包含控制字符。';
+      if (name.value && !title) return '请输入 1–40 字的名称，不能包含控制字符。';
+      if (hiddenDuplicate) return '同名模板已被隐藏，请调整筛选条件再更新。';
+      return '';
+    }
+
+    function option(value, label) {
+      const item = create('option');
+      item.value = value;
+      item.textContent = label;
+      return item;
+    }
+
+    function load(next, selection, message, draft = selection) {
+      entries = next?.entries;
+      moves = next?.moves;
+      const activeGroup = groupFilter.value || '';
+      const groups = new Map((entries || []).filter(entry => entry.group).map(entry => [groupKey(entry.group), entry.group]));
+      groupFilter.replaceChildren(option('', '不限分组'), option('ungrouped', '未分组收藏'));
+      suggestions.replaceChildren();
+      for (const [value, group] of groups) {
+        groupFilter.appendChild(option(value, `分组 · ${group}`));
+        suggestions.appendChild(option(group, group));
+      }
+      if (activeGroup && activeGroup !== 'ungrouped' && !groups.has(activeGroup)) {
+        groupFilter.value = '';
+        render('', `${message}原分组已为空，已解除分组筛选。`, draft === selection ? '' : draft);
+      } else {
+        groupFilter.value = activeGroup;
+        render(selection, message, draft);
+      }
+    }
+
+    function matchingEntries() {
+      const query = search.value.normalize('NFC').trim().toLowerCase();
+      return (entries || []).filter(entry => (!favoritesOnly || entry.favorite) &&
+        (!groupFilter.value || groupKey(entry.group) === groupFilter.value) &&
+        (entry.name.toLowerCase().includes(query) || entry.template.includes(query) || REPORT_TEMPLATES.get(entry.template).label.includes(query)));
+    }
+
+    function render(selection, message, draft, groupDraft) {
+      visible = matchingEntries();
+      legend.textContent = `本机模板库 · ${entries?.length || 0}/${REPORT_TEMPLATE_LIBRARY_LIMIT}`;
+      if (!entries?.length) results.textContent = entries ? '模板库为空，请先保存模板。' : '';
+      else if (visible.length) results.textContent = `显示 ${visible.length}/${entries.length} 项`;
+      else results.textContent = favoritesOnly && !search.value.trim() && !groupFilter.value ? '暂无星标收藏，请关闭“仅看收藏”后选择模板加星。' : '没有匹配的模板，请调整筛选条件。';
+      list.replaceChildren(option('', visible.length ? '请选择' : entries?.length ? '无匹配模板' : '暂无模板'));
+      bulkChoices.replaceChildren();
+      bulkPicks.clear();
+      bulkGroup.value = '';
+      for (const entry of visible) {
+        const label = `${entry.favorite ? '★ ' : ''}${entry.name} · ${REPORT_TEMPLATES.get(entry.template).label}`;
+        list.appendChild(option(entry.name, entry.group ? `${label} · ${entry.group}` : label));
+        if (!entry.favorite) continue;
+        const row = create('label');
+        row.textContent = `${label} · ${entry.group || '未分组'}`;
+        const pick = create('input');
+        pick.type = 'checkbox';
+        pick.autocomplete = 'off';
+        pick.dataset.sourceCardRead = 'share-template-bulk-pick';
+        pick.value = entry.name;
+        pick.checked = false;
+        pick.addEventListener('change', () => {
+          if (current() && pick.isConnected && !pick.disabled) status.textContent = sync();
+        });
+        row.prepend(pick);
+        bulkChoices.appendChild(row);
+        bulkPicks.set(entry, pick);
+      }
+      list.value = visible.some(entry => entry.name === selection) ? selection : '';
+      name.value = draft === selection ? list.value : draft;
+      const entry = selected();
+      groupName.value = entry?.favorite ? groupDraft ?? entry.group ?? '' : '';
+      const warning = sync();
+      status.textContent = entries ? message || warning : '本机模板库不可用或格式无效，已锁定以保护原数据。仍可直接分享和应用模板。';
+    }
+
+    function write(next, selection, message, draft, moveId = null) {
+      const nextMoves = next.map(entry => {
+        const index = entries.indexOf(entry);
+        return index < 0 ? moveId : moves[index];
+      });
+      const data = { schema: REPORT_TEMPLATE_LIBRARY_SCHEMA, entries: next };
+      if (nextMoves.some(Boolean)) data.moves = nextMoves;
+      const serialized = JSON.stringify(data);
+      if (serialized.length > REPORT_TEMPLATE_LIBRARY_SIZE) {
+        resetDeletion();
+        status.textContent = '本机模板库超出容量限制，原模板未更改。';
+        return false;
+      }
+      try {
+        globalThis.localStorage.setItem(key, serialized);
+      } catch {
+        resetDeletion();
+        status.textContent = '无法写入本机模板库。请检查浏览器存储权限与容量，原模板未更改。';
+        return false;
+      }
+      load({ entries: next, moves: nextMoves }, selection, message, draft);
+      return true;
+    }
+
+    function save(template) {
+      const title = safeReportTemplateName(name.value);
+      if (!entries || library.disabled || !title || !REPORT_TEMPLATES.has(template)) return;
+      const duplicate = existing(title);
+      if (duplicate && !visible.includes(duplicate)) return;
+      if (!duplicate && entries.length >= REPORT_TEMPLATE_LIBRARY_LIMIT) {
+        status.textContent = `最多保存 ${REPORT_TEMPLATE_LIBRARY_LIMIT} 项，请先删除一项。`;
+        return;
+      }
+      const updated = { ...duplicate, name: title, template };
+      const next = duplicate ? entries.map(entry => entry === duplicate ? updated : entry) : [...entries, updated];
+      const message = `已${duplicate ? '更新' : '收藏'}“${title}” · ${REPORT_TEMPLATES.get(template).label}。`;
+      write(next, title, duplicate ? message : `${message}新模板未加星，可选择后点“星标收藏”。`);
+    }
+
+    const filter = () => render(selected()?.name || '', '', name.value, groupName.value);
+    search.addEventListener('input', filter);
+    clearSearch.addEventListener('click', () => {
+      search.value = '';
+      filter();
+      search.focus();
+    });
+    favorites.addEventListener('click', () => {
+      favoritesOnly = !favoritesOnly;
+      if (!favoritesOnly) groupFilter.value = '';
+      filter();
+    });
+    groupFilter.addEventListener('change', () => {
+      if (groupFilter.value) favoritesOnly = true;
+      filter();
+    });
+    list.addEventListener('change', () => {
+      list.value = name.value = selected()?.name || '';
+      groupName.value = selected()?.group || '';
+      status.textContent = '';
+      sync();
+    });
+    name.addEventListener('input', () => { status.textContent = sync(); });
+    groupName.addEventListener('input', () => { status.textContent = sync(); });
+    bulkGroup.addEventListener('input', () => { status.textContent = sync(); });
+    bulk.addEventListener('toggle', () => {
+      if (!bulk.open) resetBulkPreview();
+    });
+    library.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      if (event.target === search && event.key === 'Enter') {
+        event.preventDefault();
+        if (!list.disabled) list.focus();
+        return;
+      }
+      if (event.key !== 'Escape') return;
+      const revertGroup = event.target === groupName && groupName.value !== (selected()?.group || '');
+      const clearBulkGroup = event.target === bulkGroup && bulkGroup.value;
+      if (!pendingMove && !removing && !revertGroup && !clearBulkGroup && (event.target !== search || !search.value)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (pendingMove) bulkCancel.click();
+      else if (removing) cancel.click();
+      else if (clearBulkGroup) {
+        bulkGroup.value = '';
+        status.textContent = sync();
+      } else if (revertGroup) {
+        groupName.value = selected()?.group || '';
+        status.textContent = sync();
+      } else clearSearch.click();
+    });
+    load(readReportTemplateLibrary(key), '', '名称仅保留在当前账号的浏览器中，不随分享码发送。');
+    return {
+      library,
+      refresh(locked, matched, preview) {
+        library.disabled = locked;
+        canApply = matched;
+        hasPreview = Boolean(preview);
+        sync();
+      },
+    };
+  }
+
   function comparisonReportCsv(report) {
     const columns = comparisonColumns(report.template);
     const header = columns.map(([name]) => name).join(',');
@@ -641,7 +1542,7 @@
     const shareSummary = create('summary');
     shareSummary.textContent = '分享报告模板';
     const shareHelp = create('p');
-    shareHelp.textContent = '分享码仅包含模板标识、字段与差异定义，不含快照、分组名称、账号或来源数据。复制下方代码发送给其他面板用户。';
+    shareHelp.textContent = '本机模板库按账号隔离，最多保存 12 项，仅记录名称、内置模板编号、星标、收藏分组和批量移动标识。取消星标会移出分组，空组自动消失。分享码仅含模板配置，不含名称、星标、快照、分组名称或来源数据。';
     const createShareCode = create('button');
     createShareCode.type = 'button';
     createShareCode.className = 'btn btn-ghost btn-sm';
@@ -710,14 +1611,56 @@
     let sourceReport;
     let selectedReport;
     let importedTemplate = null;
+    let shareCodeTemplate = '';
+    const templateLibrary = reportTemplateLibrary(layout, current, templateKey => {
+      if (!sourceReport?.groups.some(row => row.current && row.status !== '空分组')) return false;
+      layout.trendFile.template = templateKey;
+      resetSharing();
+      updateReport();
+      return true;
+    }, copyTemplateCode, () => validatedImport());
+    shareDetails.appendChild(templateLibrary.library);
+    function syncSharing() {
+      const matched = Boolean(sourceReport?.groups.some(row => row.current && row.status !== '空分组'));
+      const locked = !layout.trendFile || pending;
+      applyImport.disabled = locked || !matched || !importedTemplate;
+      templateLibrary.refresh(locked, matched, importedTemplate);
+    }
+    function validatedImport() {
+      if (!importedTemplate) return null;
+      const validated = parseReportTemplateShareCode(importCode.value);
+      if (validated?.template === importedTemplate.template) return validated;
+      importedTemplate = null;
+      importPreview.textContent = '分享码已更改，请重新验证。';
+      syncSharing();
+      return null;
+    }
     function resetSharing() {
       shareCode.value = '';
+      shareCodeTemplate = '';
       copyShare.disabled = true;
       shareStatus.textContent = '';
       importCode.value = '';
       importPreview.textContent = '';
       importedTemplate = null;
-      applyImport.disabled = true;
+      syncSharing();
+    }
+    async function copyTemplateCode(templateKey) {
+      if (!current() || pending || !layout.trendFile || !REPORT_TEMPLATES.has(templateKey)) return;
+      const code = reportTemplateShareCode(templateKey);
+      if (!code) return;
+      shareCodeTemplate = templateKey;
+      shareCode.value = code;
+      copyShare.disabled = false;
+      try {
+        await globalThis.navigator.clipboard.writeText(code);
+        if (current() && code === shareCode.value) shareStatus.textContent = '已复制模板分享码。';
+      } catch {
+        if (!current() || code !== shareCode.value) return;
+        shareCode.focus();
+        shareCode.select?.();
+        shareStatus.textContent = '无法自动复制，请手动复制已选中的模板码。';
+      }
     }
     template.addEventListener('change', () => {
       if (!current() || !section.contains(template) || !layout.trendFile) return;
@@ -735,6 +1678,7 @@
         return;
       }
       shareCode.value = code;
+      shareCodeTemplate = layout.trendFile.template || 'full';
       copyShare.disabled = false;
       shareCode.focus();
       shareCode.select?.();
@@ -743,42 +1687,30 @@
     copyShare.addEventListener('click', async () => {
       const code = shareCode.value;
       if (!current() || pending || !layout.trendFile || !code || !section.contains(copyShare) ||
-          code !== reportTemplateShareCode(layout.trendFile.template || 'full')) return;
-      try {
-        await navigator.clipboard.writeText(code);
-        if (current() && code === shareCode.value) shareStatus.textContent = '已复制模板分享码。';
-      } catch {
-        if (!current() || code !== shareCode.value) return;
-        shareCode.focus();
-        shareCode.select?.();
-        shareStatus.textContent = '无法自动复制，请手动复制已选中的模板码。';
-      }
+          code !== reportTemplateShareCode(shareCodeTemplate)) return;
+      await copyTemplateCode(shareCodeTemplate);
     });
     importCode.addEventListener('input', () => {
       importedTemplate = null;
-      applyImport.disabled = true;
       importPreview.textContent = '';
+      syncSharing();
     });
     previewImport.addEventListener('click', () => {
       if (!current() || pending || !layout.trendFile || !section.contains(previewImport)) return;
       importedTemplate = parseReportTemplateShareCode(importCode.value);
       if (!importedTemplate) {
         importPreview.textContent = '分享码无效、内容超限或模板版本不兼容；当前模板未更改。';
-        applyImport.disabled = true;
+        syncSharing();
         return;
       }
       importPreview.textContent = `预览：${importedTemplate.label} · ${importedTemplate.scope} · ${importedTemplate.columns.length} 列。不包含报告数据；应用后会按本页当前快照重新计算。`;
-      applyImport.disabled = !layout.trendFile || pending || !sourceReport?.groups.some(row => row.current && row.status !== '空分组');
+      syncSharing();
     });
     applyImport.addEventListener('click', () => {
       if (!current() || pending || !layout.trendFile || !importedTemplate || applyImport.disabled || !section.contains(applyImport)) return;
-      if (parseReportTemplateShareCode(importCode.value)?.template !== importedTemplate.template) {
-        importedTemplate = null;
-        applyImport.disabled = true;
-        importPreview.textContent = '分享码已更改，请重新验证。';
-        return;
-      }
-      const { template: key, label } = importedTemplate;
+      const validated = validatedImport();
+      if (!validated) return;
+      const { template: key, label } = validated;
       layout.trendFile.template = key;
       resetSharing();
       updateReport();
@@ -824,7 +1756,7 @@
       template.disabled = !layout.trendFile || pending || !matched;
       createShareCode.disabled = !layout.trendFile || pending;
       previewImport.disabled = createShareCode.disabled;
-      applyImport.disabled = !importedTemplate || !layout.trendFile || pending || !matched;
+      syncSharing();
       for (const button of reportButtons) button.disabled = !count || !matched;
       if (pending) {
         reportHint.textContent = '正在读取文件，暂不可导出对比报告。';

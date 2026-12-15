@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
@@ -1461,6 +1462,1091 @@ test('report template share codes preview and apply only validated configuration
   previewButton.click();
   assert.equal(applyButton.disabled, true);
   assert.doesNotMatch(view.body.textContent, /private-account|private-name|private-source-id/);
+});
+
+test('report template library saves, updates, previews, copies and deletes account-scoped entries safely', async () => {
+  const storage = new Map();
+  const copied = [];
+  const userKey = user => {
+    let hash = 2166136261;
+    for (let index = 0; index < user.length; index++) {
+      hash ^= user.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  };
+  storage.set(`subhub.report-template-library.v1.${userKey('bob')}`, JSON.stringify({
+    schema: 'subhub.report-template-library.v1', entries: [{ name: '仅 Bob', template: 'full' }],
+  }));
+  const view = trendDownloads({
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    },
+    navigator: { clipboard: { writeText: async value => { copied.push(value); } } },
+  });
+  const box = sourceRows(view, ['library-source']);
+  const reader = trendReader(view);
+  const source = { id: 'library-source', group: '工作组' };
+  view.api.update(box, [source], { user: 'alice' });
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+
+  const list = reader.control('share-template-library');
+  const name = reader.control('share-template-name');
+  const save = reader.control('share-template-save');
+  assert.equal(list.children.length, 1);
+  name.value = 'Weekly Check';
+  name.dispatch('input');
+  assert.equal(save.disabled, false);
+  save.click();
+  assert.match(view.body.querySelector('.source-card-template-library').querySelector('[role="status"]').textContent, /已收藏“Weekly Check”/);
+  assert.equal(list.value, 'Weekly Check');
+
+  const template = reader.control('report-template');
+  template.value = 'risk';
+  template.dispatch('change');
+  name.value = ' weekly check ';
+  name.dispatch('input');
+  save.click();
+  assert.match(list.textContent, /仅风险/);
+  const storedKey = `subhub.report-template-library.v1.${userKey('alice')}`;
+  assert.ok(storedKey);
+  let stored = JSON.parse(storage.get(storedKey));
+  assert.deepEqual(stored.entries, [{ name: 'weekly check', template: 'risk' }]);
+
+  const createButton = reader.control('share-template-create');
+  template.value = 'summary';
+  template.dispatch('change');
+  createButton.click();
+  const code = reader.control('share-template-code').value;
+  const importCode = reader.control('share-template-import-code');
+  importCode.value = code;
+  reader.control('share-template-preview').click();
+  name.value = '导入摘要';
+  name.dispatch('input');
+  const saveImport = reader.control('share-template-import-save');
+  assert.equal(saveImport.disabled, false);
+  saveImport.click();
+  stored = JSON.parse(storage.get(storedKey));
+  assert.deepEqual(stored.entries.map(entry => entry.name), ['weekly check', '导入摘要']);
+  assert.equal(stored.entries[1].template, 'summary');
+
+  list.value = '导入摘要';
+  list.dispatch('change');
+  reader.control('share-template-library-apply').click();
+  assert.equal(reader.control('report-template').value, 'summary');
+  reader.control('report-template').value = 'full';
+  reader.control('report-template').dispatch('change');
+  reader.control('share-template-library-copy').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(copied.length, 1);
+  assert.equal(JSON.parse(decodeURIComponent(copied[0].slice('subhub-report-template.v1:'.length))).template, 'summary');
+  assert.equal(reader.control('report-template').value, 'full');
+
+  storage.set(storedKey, JSON.stringify({ schema: 'subhub.report-template-library.v1', entries: [{ name: '外部更新', template: 'full' }] }));
+  list.value = 'weekly check';
+  list.dispatch('change');
+  reader.control('share-template-library-copy').click();
+  assert.match(view.body.textContent, /本机模板库已更改.*操作已取消/);
+  assert.equal(copied.length, 1);
+
+  list.value = '外部更新';
+  list.dispatch('change');
+  const remove = reader.control('share-template-library-delete');
+  remove.click();
+  assert.match(view.body.textContent, /确定删除“外部更新”/);
+  reader.control('share-template-library-cancel').click();
+  assert.match(view.body.textContent, /已取消删除/);
+  remove.click();
+  reader.control('share-template-library').dispatch('keydown', { key: 'Escape' });
+  assert.match(view.body.textContent, /已取消删除/);
+  remove.click();
+  remove.click();
+  stored = JSON.parse(storage.get(storedKey));
+  assert.deepEqual(stored.entries, []);
+
+  view.api.update(box, [source], { user: 'bob' });
+  const bobList = view.body.querySelector('[data-source-card-read="share-template-library"]');
+  assert.deepEqual(bobList.children.map(option => option.value), ['', '仅 Bob']);
+  view.api.update(box, [source], { user: 'alice' });
+  const aliceList = view.body.querySelector('[data-source-card-read="share-template-library"]');
+  assert.deepEqual(aliceList.children.map(option => option.value), ['']);
+});
+
+async function templateLibraryFixture(entries, denyWrites = false, crypto = webcrypto) {
+  const schema = 'subhub.report-template-library.v1';
+  const key = `${schema}.11ht1wn`;
+  const storage = new Map();
+  const replace = next => storage.set(key, JSON.stringify({ schema, entries: next }));
+  const stored = () => JSON.parse(storage.get(key)).entries;
+  replace(entries);
+  const copied = [];
+  const writes = [];
+  const localStorage = {
+    getItem: name => storage.get(name) ?? null,
+    setItem(name, value) {
+      if (name === key) writes.push(value);
+      if (denyWrites && name === key) throw new Error('quota');
+      storage.set(name, value);
+    },
+    removeItem: name => storage.delete(name),
+  };
+  const view = trendDownloads({
+    localStorage,
+    crypto,
+    navigator: { clipboard: { writeText: async value => { copied.push(value); } } },
+  });
+  const box = sourceRows(view, ['library-source']);
+  const reader = trendReader(view);
+  const switchUser = user => view.api.update(box, [{ id: 'library-source', group: '工作组' }], { user });
+  switchUser('alice');
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+  const control = kind => reader.control(`share-template-${kind}`);
+  return { view, reader, control, switchUser, stored, replace, copied, writes, localStorage };
+}
+
+test('template search matches normalized names and built-in types, clears by keyboard and protects hidden selections', async () => {
+  const entries = [{ name: 'Café Ops', template: 'risk' }, { name: '周报', template: 'summary' }];
+  const { view, reader, control, stored, copied } = await templateLibraryFixture(entries);
+  const search = control('search');
+  const clear = control('search-clear');
+  const results = control('results');
+  const list = control('library');
+  const name = control('name');
+  const remove = control('library-delete');
+  const options = () => list.children.map(option => option.value);
+  const filter = query => {
+    search.value = query;
+    search.dispatch('input');
+  };
+  assert.equal(search.type, 'search');
+  assert.equal(search.getAttribute('aria-describedby'), results.id);
+  assert.equal(results.getAttribute('aria-live'), 'polite');
+  assert.equal(clear.disabled, true);
+  filter('  CAFE\u0301  ');
+  assert.deepEqual(options(), ['', 'Café Ops']);
+  assert.match(results.textContent, /1\/2/);
+  search.focus();
+  search.dispatch('keydown', { key: 'Enter', isComposing: true });
+  assert.equal(view.document.activeElement, search);
+  search.dispatch('keydown', { key: 'Enter' });
+  assert.equal(view.document.activeElement, list);
+  list.value = 'Café Ops';
+  list.dispatch('change');
+  remove.click();
+  assert.equal(remove.textContent, '确认删除');
+  filter('RISK');
+  assert.equal(list.value, 'Café Ops');
+  assert.equal(remove.textContent, '删除所选模板');
+  remove.click();
+  search.dispatch('keydown', { key: 'Escape' });
+  assert.equal(search.value, 'RISK');
+  assert.equal(control('library-cancel').hidden, true);
+  filter('摘要');
+  assert.deepEqual(options(), ['', '周报']);
+  assert.equal(list.value, '');
+  assert.equal(name.value, '');
+  list.value = 'Café Ops';
+  list.dispatch('change');
+  for (const action of ['library-apply', 'library-copy', 'library-favorite', 'library-delete']) {
+    assert.equal(control(action).disabled, true);
+    control(action).click();
+  }
+  name.value = 'café ops';
+  name.dispatch('input');
+  assert.equal(control('save').disabled, true);
+  assert.match(view.body.textContent, /同名模板已被隐藏/);
+  assert.equal(reader.control('report-template').value, 'full');
+  assert.deepEqual(copied, []);
+  filter('不存在的名称');
+  assert.deepEqual(options(), ['']);
+  assert.equal(list.disabled, true);
+  assert.match(results.textContent, /没有匹配/);
+  clear.click();
+  assert.equal(view.document.activeElement, search);
+  assert.equal(search.value, '');
+  assert.equal(list.value, '');
+  assert.deepEqual(options(), ['', 'Café Ops', '周报']);
+  filter('周报');
+  search.dispatch('keydown', { key: 'Escape' });
+  assert.equal(search.value, '');
+  assert.deepEqual(stored(), entries);
+});
+
+test('stars persist per account through same-name saves and preview updates without changing share codes', async () => {
+  const other = { name: '另一项', template: 'risk' };
+  const { view, reader, control, switchUser, stored, copied } = await templateLibraryFixture([{ name: 'Daily', template: 'full' }, other]);
+  const list = control('library');
+  const favorite = control('library-favorite');
+  const only = control('favorites-only');
+  const search = control('search');
+  const template = reader.control('report-template');
+  list.value = 'Daily';
+  list.dispatch('change');
+  assert.equal(favorite.getAttribute('aria-pressed'), 'false');
+  control('library-delete').click();
+  favorite.click();
+  assert.equal(control('library-cancel').hidden, true);
+  assert.equal(favorite.getAttribute('aria-pressed'), 'true');
+  assert.match(list.textContent, /★ Daily/);
+  assert.deepEqual(stored(), [{ name: 'Daily', template: 'full', favorite: true }, other]);
+  only.click();
+  assert.equal(only.getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(list.children.map(option => option.value), ['', 'Daily']);
+  template.value = 'summary';
+  template.dispatch('change');
+  control('name').value = ' daily ';
+  control('name').dispatch('input');
+  control('save').click();
+  assert.deepEqual(stored(), [{ name: 'daily', template: 'summary', favorite: true }, other]);
+  template.value = 'changes';
+  template.dispatch('change');
+  control('create').click();
+  const code = control('code').value;
+  control('import-code').value = code;
+  control('preview').click();
+  control('import-save').click();
+  assert.deepEqual(stored(), [{ name: 'daily', template: 'changes', favorite: true }, other]);
+  control('library-copy').click();
+  assert.deepEqual(copied, [code]);
+  assert.doesNotMatch(decodeURIComponent(code), /daily|favorite|★/i);
+  search.value = '风险';
+  search.dispatch('input');
+  assert.equal(list.disabled, true);
+  assert.equal(favorite.disabled, true);
+  switchUser('bob');
+  assert.equal(control('search').value, '');
+  assert.equal(control('favorites-only').getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(control('library').children.map(option => option.value), ['']);
+  switchUser('alice');
+  await reader.read(view.files[0].blob);
+  const restored = control('library');
+  assert.match(restored.textContent, /★ daily · 仅差异/);
+  restored.value = 'daily';
+  restored.dispatch('change');
+  control('favorites-only').click();
+  control('library-favorite').click();
+  assert.deepEqual(stored(), [{ name: 'daily', template: 'changes' }, other]);
+  assert.equal(restored.value, '');
+  assert.equal(control('name').value, '');
+  assert.equal(control('library-apply').disabled, true);
+  assert.equal(view.document.activeElement, control('favorites-only'));
+  assert.match(control('results').textContent, /暂无星标收藏/);
+  control('favorites-only').click();
+  assert.deepEqual(restored.children.map(option => option.value), ['', 'daily', '另一项']);
+});
+
+test('star changes reject invalid records, stale storage and failed writes without overwriting templates', async () => {
+  const entry = { name: '日报', template: 'full' };
+  for (const invalid of [{ ...entry, favorite: 'true' }, { ...entry, favorite: true, extra: 1 }]) {
+    const { control, stored } = await templateLibraryFixture([invalid]);
+    assert.equal(control('search').disabled, true);
+    assert.equal(control('library-favorite').disabled, true);
+    assert.equal(control('save').disabled, true);
+    assert.deepEqual(stored(), [invalid]);
+  }
+  const { view, control, stored, replace } = await templateLibraryFixture([entry], true);
+  const list = control('library');
+  list.value = entry.name;
+  list.dispatch('change');
+  control('library-favorite').click();
+  assert.match(view.body.textContent, /无法写入本机模板库/);
+  assert.equal(control('library-favorite').getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(stored(), [entry]);
+  replace([{ ...entry, favorite: true }]);
+  control('library-favorite').click();
+  assert.match(view.body.textContent, /本机模板库已更改.*操作已取消/);
+  assert.equal(list.value, '');
+  assert.match(list.textContent, /★ 日报/);
+  assert.deepEqual(stored(), [{ ...entry, favorite: true }]);
+});
+
+test('favorite groups reuse normalized names, survive updates and stay out of other accounts and share codes', async () => {
+  const daily = { name: 'Daily', template: 'full' };
+  const weekly = { name: '周报', template: 'summary', favorite: true };
+  const { view, reader, control, switchUser, stored, copied } = await templateLibraryFixture([daily, weekly]);
+  const list = control('library');
+  const group = control('group-name');
+  const assign = control('library-group');
+  list.value = daily.name;
+  list.dispatch('change');
+  assert.equal(group.disabled, true);
+  control('library-favorite').click();
+  assert.equal(group.disabled, false);
+  group.value = '  Cafe\u0301 Ops  ';
+  group.dispatch('input');
+  assign.click();
+  assert.equal(group.value, 'Café Ops');
+  assert.equal(view.document.activeElement, group);
+  assert.equal(assign.disabled, true);
+  assert.match(list.textContent, /★ Daily · 完整报告 · Café Ops/);
+  list.value = weekly.name;
+  list.dispatch('change');
+  assert.equal(group.value, '');
+  group.value = 'CAFÉ OPS';
+  group.dispatch('input');
+  assign.click();
+  assert.deepEqual(control('group-filter').children.map(item => item.value), ['', 'ungrouped', 'group:Café Ops']);
+  assert.deepEqual(stored(), [{ ...daily, favorite: true, group: 'Café Ops' }, { ...weekly, group: 'Café Ops' }]);
+  group.value = '无效\u200b';
+  group.dispatch('input');
+  assert.equal(assign.disabled, true);
+  assert.match(view.body.textContent, /组名，不能包含控制字符/);
+  group.dispatch('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(group.value, '无效\u200b');
+  group.dispatch('keydown', { key: 'Escape' });
+  assert.equal(group.value, 'Café Ops');
+  control('save').click();
+  assert.deepEqual(stored()[1], { ...weekly, template: 'full', group: 'Café Ops' });
+  const template = reader.control('report-template');
+  template.value = 'risk';
+  template.dispatch('change');
+  control('create').click();
+  const code = control('code').value;
+  control('import-code').value = code;
+  control('preview').click();
+  control('import-save').click();
+  assert.deepEqual(stored()[1], { ...weekly, template: 'risk', group: 'Café Ops' });
+  control('library-copy').click();
+  assert.deepEqual(copied, [code]);
+  assert.doesNotMatch(decodeURIComponent(code), /Café Ops|周报|favorite/i);
+  switchUser('bob');
+  assert.doesNotMatch(view.body.textContent, /Café Ops/);
+  assert.equal(control('group-name').value, '');
+  switchUser('alice');
+  await reader.read(view.files[0].blob);
+  assert.match(control('group-filter').textContent, /Café Ops/);
+  assert.equal(control('group-filter').value, '');
+});
+
+test('group filters intersect with search and clear selections when moving, ungrouping or removing stars', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '工作' };
+  const weekly = { name: '周报', template: 'summary', favorite: true, group: '工作' };
+  const other = { name: '其他', template: 'risk' };
+  const { view, control, stored } = await templateLibraryFixture([daily, weekly, other]);
+  const list = control('library');
+  const group = control('group-filter');
+  const options = () => list.children.map(item => item.value);
+  list.value = other.name;
+  list.dispatch('change');
+  group.value = 'group:工作';
+  group.dispatch('change');
+  assert.equal(control('favorites-only').getAttribute('aria-pressed'), 'true');
+  assert.equal(list.value, '');
+  assert.deepEqual(options(), ['', daily.name, weekly.name]);
+  control('name').value = other.name;
+  control('name').dispatch('input');
+  assert.equal(control('save').disabled, true);
+  control('search').value = '风险';
+  control('search').dispatch('input');
+  assert.deepEqual(options(), ['', daily.name]);
+  list.value = daily.name;
+  list.dispatch('change');
+  control('library-delete').click();
+  control('library-ungroup').click();
+  assert.equal(control('library-cancel').hidden, true);
+  assert.deepEqual(stored()[0], { name: daily.name, template: 'risk', favorite: true });
+  assert.equal(list.disabled, true);
+  assert.equal(control('group-name').value, '');
+  assert.equal(view.document.activeElement, group);
+  list.value = daily.name;
+  list.dispatch('change');
+  assert.equal(control('library-group').disabled, true);
+  assert.equal(control('library-ungroup').disabled, true);
+  group.value = 'ungrouped';
+  group.dispatch('change');
+  assert.deepEqual(options(), ['', daily.name]);
+  list.value = daily.name;
+  list.dispatch('change');
+  control('group-name').value = '个人';
+  control('group-name').dispatch('input');
+  control('library-group').click();
+  assert.equal(stored()[0].group, '个人');
+  assert.equal(list.value, '');
+  control('search-clear').click();
+  group.value = 'group:工作';
+  group.dispatch('change');
+  list.value = weekly.name;
+  list.dispatch('change');
+  control('library-favorite').click();
+  assert.deepEqual(stored()[1], { name: weekly.name, template: 'summary' });
+  assert.deepEqual(group.children.map(item => item.value), ['', 'ungrouped', 'group:个人']);
+  assert.equal(group.value, '');
+  assert.equal(list.value, '');
+  assert.deepEqual(options(), ['', daily.name]);
+  group.value = 'group:个人';
+  group.dispatch('change');
+  control('favorites-only').click();
+  assert.equal(group.value, '');
+  assert.deepEqual(options(), ['', daily.name, weekly.name, other.name]);
+});
+
+test('group edits protect invalid, read-only and concurrently changed libraries', async () => {
+  const entry = { name: '周报', template: 'summary', favorite: true, group: '工作' };
+  for (const invalid of [{ ...entry, favorite: false }, { ...entry, group: '' }, { ...entry, group: 'a'.repeat(41) }, { ...entry, group: 42 }]) {
+    const { control, stored } = await templateLibraryFixture([invalid]);
+    assert.equal(control('group-filter').disabled, true);
+    assert.equal(control('save').disabled, true);
+    assert.deepEqual(stored(), [invalid]);
+  }
+  const { view, control, stored, replace } = await templateLibraryFixture([entry], true);
+  const list = control('library');
+  list.value = entry.name;
+  list.dispatch('change');
+  control('library-ungroup').click();
+  assert.match(view.body.textContent, /无法写入本机模板库/);
+  assert.equal(control('group-name').value, entry.group);
+  assert.deepEqual(stored(), [entry]);
+  const changed = { ...entry, group: '另一页' };
+  replace([changed]);
+  control('library-ungroup').click();
+  assert.equal(list.value, '');
+  assert.equal(control('group-name').value, '');
+  assert.match(control('group-filter').textContent, /另一页/);
+  assert.match(view.body.textContent, /本机模板库已更改.*操作已取消/);
+  assert.deepEqual(stored(), [changed]);
+});
+
+test('bulk grouping previews only visible favorites, skips unchanged entries and commits once without changing share codes', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '工作' };
+  const weekly = { name: '周报', template: 'summary', favorite: true };
+  const monthly = { name: '月报', template: 'full', favorite: true, group: 'Café Ops' };
+  const hidden = { ...daily, name: '其他' };
+  const ordinary = { name: '简报', template: 'full' };
+  const entries = [daily, weekly, monthly, hidden, ordinary];
+  const { view, control, stored, writes } = await templateLibraryFixture(entries);
+  control('create').click();
+  const code = control('code').value;
+  control('search').value = '报';
+  control('search').dispatch('input');
+  const picks = view.body.querySelectorAll('[data-source-card-read="share-template-bulk-pick"]');
+  assert.deepEqual(picks.map(pick => pick.value), ['日报', '周报', '月报']);
+  assert.ok(picks.every(pick => pick.type === 'checkbox' && pick.closest('label').textContent.includes(pick.value)));
+  const group = control('bulk-group-name');
+  const assign = control('bulk-group');
+  const preview = control('bulk-preview');
+  const confirm = control('bulk-confirm');
+  assert.equal(group.getAttribute('list'), control('group-name').getAttribute('list'));
+  assert.equal(confirm.getAttribute('aria-describedby'), preview.id);
+  assert.equal(confirm.disabled, true);
+  control('bulk-all').click();
+  assert.ok(picks.every(pick => pick.checked));
+  assert.equal(view.document.activeElement, control('bulk-clear'));
+  control('bulk-clear').click();
+  assert.ok(picks.every(pick => !pick.checked));
+  assert.equal(control('bulk-ungroup').disabled, true);
+  picks[0].checked = true;
+  picks[0].dispatch('change');
+  assert.match(control('bulk-count').textContent, /1\/3/);
+  group.value = '  Cafe\u0301 OPS  ';
+  group.dispatch('input');
+  assign.click();
+  assert.match(preview.textContent, /1 项收藏移入“Café Ops”.*日报/);
+  assert.doesNotMatch(preview.textContent, /周报|月报|其他|简报|空组/);
+  assert.equal(view.document.activeElement, confirm);
+  confirm.dispatch('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(confirm.hidden, false);
+  confirm.dispatch('keydown', { key: 'Escape' });
+  assert.equal(view.document.activeElement, assign);
+  assert.equal(confirm.hidden, true);
+  assert.equal(picks[0].checked, true);
+  control('bulk-all').click();
+  assign.click();
+  assert.match(preview.textContent, /2 项收藏移入“Café Ops”.*日报.*周报.*跳过 1 项/);
+  assert.doesNotMatch(preview.textContent, /空组/);
+  assert.equal(writes.length, 0);
+  confirm.click();
+  confirm.click();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(stored(), [{ ...daily, group: monthly.group }, { ...weekly, group: monthly.group }, monthly, hidden, ordinary]);
+  assert.equal(control('library').value, '');
+  assert.equal(group.value, '');
+  assert.match(control('bulk-count').textContent, /0\/3/);
+  control('bulk-all').click();
+  group.value = monthly.group;
+  group.dispatch('input');
+  assert.equal(assign.disabled, true);
+  assert.equal(control('code').value, code);
+  assert.doesNotMatch(decodeURIComponent(code), /Café|日报|favorite|工作/);
+});
+
+test('bulk moves invalidate changed selections and filters, preview empty groups and retain stars when ungrouping', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true };
+  const weekly = { name: '周报', template: 'summary', favorite: true };
+  const other = { name: '待定', template: 'full', favorite: true };
+  const entries = [{ ...daily, group: '工作' }, { ...weekly, group: '工作' }, other];
+  const { view, control, stored, writes } = await templateLibraryFixture(entries);
+  const filter = control('group-filter');
+  const all = control('bulk-all');
+  const group = control('bulk-group-name');
+  const assign = control('bulk-group');
+  const ungroup = control('bulk-ungroup');
+  const confirm = control('bulk-confirm');
+  const preview = control('bulk-preview');
+  all.click();
+  ungroup.click();
+  filter.value = 'group:工作';
+  filter.dispatch('change');
+  assert.match(control('bulk-count').textContent, /0\/2/);
+  assert.equal(confirm.hidden, true);
+  all.click();
+  ungroup.click();
+  const stalePick = control('bulk-pick');
+  control('search').value = '摘要';
+  control('search').dispatch('input');
+  stalePick.checked = true;
+  stalePick.dispatch('change');
+  confirm.click();
+  assert.match(control('bulk-count').textContent, /0\/1/);
+  assert.equal(ungroup.disabled, true);
+  control('search-clear').click();
+  all.click();
+  for (const invalid of ['   ', '错误\u200b', 'a'.repeat(41)]) {
+    group.value = invalid;
+    group.dispatch('input');
+    assert.equal(assign.disabled, true);
+    assert.match(view.body.textContent, /组名，不能包含控制字符/);
+  }
+  group.value = '研发';
+  group.dispatch('input');
+  assign.click();
+  group.value = '  新分组  ';
+  group.dispatch('input');
+  assert.equal(confirm.hidden, true);
+  assign.click();
+  assert.match(preview.textContent, /2 项收藏移入“新分组”.*“工作”将成为空组/);
+  control('bulk-cancel').click();
+  assert.equal(preview.textContent, '');
+  assert.equal(writes.length, 0);
+  assign.click();
+  confirm.click();
+  assert.equal(filter.value, '');
+  assert.match(view.body.textContent, /已解除分组筛选/);
+  assert.deepEqual(stored(), [{ ...daily, group: '新分组' }, { ...weekly, group: '新分组' }, other]);
+  all.click();
+  ungroup.click();
+  const first = control('bulk-pick');
+  first.checked = false;
+  first.dispatch('change');
+  assert.equal(confirm.disabled, true);
+  assert.equal(preview.textContent, '');
+  all.click();
+  ungroup.click();
+  assert.match(preview.textContent, /2 项收藏移回未分组.*跳过 1 项/);
+  confirm.click();
+  assert.deepEqual(stored(), [daily, weekly, other]);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(filter.children.map(option => option.value), ['', 'ungrouped']);
+  all.click();
+  assert.equal(ungroup.disabled, true);
+});
+
+test('bulk confirmation rejects stale filters, changed or damaged storage, detached accounts and failed writes', async () => {
+  const daily = { name: '日报', template: 'full', favorite: true, group: '原组' };
+  const weekly = { ...daily, name: '周报' };
+  const entries = [daily, weekly];
+  const { view, control, switchUser, stored, replace, writes } = await templateLibraryFixture(entries);
+  const confirm = control('bulk-confirm');
+  const preview = () => {
+    control('bulk-all').click();
+    control('bulk-ungroup').click();
+    assert.equal(confirm.disabled, false);
+  };
+  preview();
+  control('search').value = '日报';
+  confirm.click();
+  assert.equal(writes.length, 0);
+  assert.match(view.body.textContent, /请重新预览/);
+  control('search-clear').click();
+  preview();
+  const changed = [{ ...daily, group: '其他标签页' }, weekly];
+  replace(changed);
+  confirm.click();
+  assert.deepEqual(stored(), changed);
+  assert.match(view.body.textContent, /本机模板库已更改.*操作已取消/);
+  assert.match(control('group-filter').textContent, /其他标签页/);
+  assert.equal(confirm.hidden, true);
+  preview();
+  switchUser('bob');
+  confirm.click();
+  assert.equal(writes.length, 0);
+  assert.deepEqual(stored(), changed);
+  assert.doesNotMatch(view.body.textContent, /日报|周报|其他标签页/);
+  const denied = await templateLibraryFixture(entries, true);
+  denied.control('bulk-all').click();
+  denied.control('bulk-ungroup').click();
+  denied.control('bulk-confirm').click();
+  assert.equal(denied.writes.length, 1);
+  assert.equal(denied.control('bulk-history-list').children.length, 0);
+  assert.deepEqual(denied.stored(), entries);
+  assert.match(denied.view.body.textContent, /无法写入本机模板库/);
+  assert.match(denied.control('bulk-count').textContent, /2\/2/);
+  assert.equal(denied.control('bulk-confirm').hidden, true);
+  denied.control('bulk-ungroup').click();
+  denied.replace([{ ...daily, favorite: false }]);
+  denied.control('bulk-confirm').click();
+  assert.equal(denied.writes.length, 1);
+  assert.equal(denied.control('bulk-all').disabled, true);
+  assert.equal(denied.control('bulk-group-name').disabled, true);
+  assert.equal(denied.control('bulk-pick'), null);
+  assert.match(denied.view.body.textContent, /格式无效，已锁定/);
+});
+
+const historySchema = 'subhub.report-template-bulk-history.v1';
+const historyKey = `${historySchema}.11ht1wn`;
+
+function moveAllFavorites(control, target) {
+  control('bulk-all').click();
+  if (target) {
+    control('bulk-group-name').value = target;
+    control('bulk-group-name').dispatch('input');
+  }
+  control(target ? 'bulk-group' : 'bulk-ungroup').click();
+  control('bulk-confirm').click();
+}
+
+test('bulk history keeps only successful changes with timestamps, original groups and skip counts, isolated from reports and other accounts', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '原组' };
+  const weekly = { name: '周报', template: 'summary', favorite: true };
+  const skipped = { name: '未移动', template: 'full', favorite: true, group: 'Café' };
+  const { view, reader, control, switchUser, localStorage } = await templateLibraryFixture([daily, weekly, skipped]);
+  const history = control('bulk-history');
+  const list = control('bulk-history-list');
+  assert.match(history.textContent, /暂无批量移动记录/);
+  assert.equal(control('bulk-history-clear').disabled, true);
+  control('bulk-all').click();
+  control('bulk-ungroup').click();
+  control('bulk-cancel').click();
+  assert.equal(localStorage.getItem(historyKey), null);
+  moveAllFavorites(control, '  Cafe\u0301  ');
+  control('bulk-confirm').click();
+  assert.equal(list.children.length, 1);
+  const timestamp = list.querySelector('time').dateTime;
+  assert.match(timestamp, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  const [id, weeklyId, skippedId] = JSON.parse(localStorage.getItem('subhub.report-template-library.v1.11ht1wn')).moves;
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  assert.equal(weeklyId, id);
+  assert.equal(skippedId, null);
+  const initial = { id, at: Date.parse(timestamp), to: 'Café', skipped: 1, items: [
+    { name: '日报', from: '原组', template: 'risk' }, { name: '周报', from: '', template: 'summary' },
+  ] };
+  assert.deepEqual(JSON.parse(localStorage.getItem(historyKey)), { schema: historySchema, records: [initial] });
+  assert.match(list.textContent, /UTC.*移动 2 项至“Café”，跳过 1 项.*日报.*从“原组”移至“Café”.*周报.*从未分组移至“Café”/);
+  assert.doesNotMatch(list.textContent, /未移动|工作组|library-source|alice/);
+  control('create').click();
+  reader.control('report-json').click();
+  assert.doesNotMatch(decodeURIComponent(control('code').value), /日报|周报|原组|Café|history/);
+  assert.doesNotMatch(await view.files.at(-1).blob.text(), /日报|周报|原组|Café|history/);
+  assert.equal(decodeURIComponent(control('code').value).includes(id), false);
+  assert.equal((await view.files.at(-1).blob.text()).includes(id), false);
+  moveAllFavorites(control, '');
+  assert.match(list.children[0].textContent, /移动 3 项至未分组，跳过 0 项.*从“Café”移至未分组/);
+  const saved = localStorage.getItem(historyKey);
+  assert.deepEqual(JSON.parse(saved).records[1], initial);
+  const stale = control('bulk-history-clear');
+  stale.click();
+  switchUser('bob');
+  stale.click();
+  assert.doesNotMatch(view.body.textContent, /日报|周报|原组|Café/);
+  assert.equal(localStorage.getItem(historyKey), saved);
+  switchUser('alice');
+  assert.equal(control('bulk-history-list').children.length, 2);
+  assert.match(control('bulk-history-list').textContent, /从“原组”移至“Café”/);
+  view.api.clear();
+  assert.doesNotMatch(view.body.textContent, /日报|周报|原组|Café/);
+});
+
+test('bulk history previews and restores the selected older move across filters, preserving unrelated groups and original history', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '原组' };
+  const weekly = { name: '周报', template: 'summary', favorite: true };
+  const other = { name: '其他', template: 'changes', favorite: true, group: '其他组' };
+  const { view, reader, control, stored, writes, localStorage, switchUser } = await templateLibraryFixture([daily, weekly, other]);
+  const filter = value => {
+    control('search').value = value;
+    control('search').dispatch('input');
+  };
+  filter('报');
+  moveAllFavorites(control, '合并组');
+  filter('其他');
+  moveAllFavorites(control, '');
+  const saved = localStorage.getItem(historyKey);
+  switchUser('bob');
+  switchUser('alice');
+  await reader.read(view.files[0].blob);
+  const group = control('group-filter');
+  group.value = 'group:合并组';
+  group.dispatch('change');
+  filter('日报');
+  const row = control('bulk-history-list').children[1];
+  row.open = true;
+  const undo = row.querySelector('[data-source-card-read="share-template-bulk-history-undo"]');
+  undo.click();
+  const cancel = control('bulk-history-undo-cancel');
+  assert.equal(view.document.activeElement, cancel);
+  assert.equal(cancel.getAttribute('aria-describedby'), row.querySelector('[role="status"]').id);
+  assert.match(row.textContent, /将恢复 2 项收藏，跳过 0 项.*日报.*从“合并组”恢复到“原组”.*周报.*恢复到未分组/s);
+  const stale = control('bulk-history-undo-confirm');
+  cancel.dispatch('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(cancel.isConnected, true);
+  cancel.dispatch('keydown', { key: 'Escape' });
+  assert.equal(view.document.activeElement, undo);
+  assert.equal(cancel.isConnected, false);
+  undo.click();
+  stale.click();
+  control('bulk-history-undo-cancel').click();
+  assert.equal(view.document.activeElement, undo);
+  assert.match(row.textContent, /已取消撤销/);
+  assert.equal(writes.length, 2);
+  undo.click();
+  const confirm = control('bulk-history-undo-confirm');
+  confirm.click();
+  confirm.click();
+  assert.equal(view.document.activeElement, undo);
+  assert.match(row.textContent, /已恢复 2 项收藏，跳过 0 项.*日报.*恢复到“原组”.*周报.*恢复到未分组/s);
+  assert.equal(group.value, '');
+  assert.match(group.textContent, /原组/);
+  assert.equal(control('search').value, '日报');
+  assert.equal(localStorage.getItem(historyKey), saved);
+  assert.deepEqual(stored(), [daily, weekly, { name: '其他', template: 'changes', favorite: true }]);
+  undo.click();
+  assert.match(row.textContent, /没有可恢复的收藏/);
+  assert.equal(control('bulk-history-undo-confirm'), null);
+  assert.equal(writes.length, 3);
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  assert.deepEqual(stored(), [daily, weekly, other]);
+  assert.equal(writes.length, 4);
+});
+
+test('bulk undo uses random bytes when UUID generation is unavailable and explains untracked moves without browser crypto', async () => {
+  const entry = { name: '日报', template: 'full', favorite: true };
+  const fallback = await templateLibraryFixture([entry], false, { getRandomValues: bytes => webcrypto.getRandomValues(bytes) });
+  moveAllFavorites(fallback.control, '归档');
+  fallback.control('bulk-history-undo').click();
+  fallback.control('bulk-history-undo-confirm').click();
+  assert.deepEqual(fallback.stored(), [entry]);
+  const unavailable = await templateLibraryFixture([entry], false, null);
+  moveAllFavorites(unavailable.control, '归档');
+  assert.deepEqual(unavailable.stored(), [{ ...entry, group: '归档' }]);
+  assert.equal(unavailable.control('bulk-history-undo'), null);
+  assert.match(unavailable.view.body.textContent, /本次移动不可撤销/);
+});
+
+test('bulk undo skips later edits, unstars, deletions, same-name replacements and moves away and back, showing actual groups', async () => {
+  const entries = ['保留', '更新', '移走', '取消星标', '删除', '替换', '改类型'].map(name => ({ name, template: 'full', favorite: true, group: 'OPS' }));
+  const { control, reader, stored } = await templateLibraryFixture(entries);
+  moveAllFavorites(control, '新组');
+  const select = value => {
+    control('library').value = value;
+    control('library').dispatch('change');
+  };
+  const assign = value => {
+    control('group-name').value = value;
+    control('group-name').dispatch('input');
+    control('library-group').click();
+  };
+  select('更新');
+  control('save').click();
+  assign('ops');
+  select('移走');
+  assign('第三组');
+  assign('新组');
+  select('取消星标');
+  control('library-favorite').click();
+  for (const name of ['删除', '替换']) {
+    select(name);
+    control('library-delete').click();
+    control('library-delete').click();
+  }
+  control('name').value = '替换';
+  control('name').dispatch('input');
+  control('save').click();
+  control('library-favorite').click();
+  assign('新组');
+  select('改类型');
+  reader.control('report-template').value = 'risk';
+  reader.control('report-template').dispatch('change');
+  control('save').click();
+  const before = stored();
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  const result = control('bulk-history-list').querySelector('[role="status"]').textContent;
+  assert.match(result, /已恢复 1 项收藏，跳过 6 项.*“保留”从“新组”恢复到“ops”/);
+  assert.match(result, /“移走”已更新、被替换或再次移动/);
+  assert.match(result, /“替换”已更新、被替换或再次移动/);
+  assert.match(result, /“删除”已删除或改名/);
+  assert.match(result, /“取消星标”已取消星标/);
+  assert.match(result, /“改类型”模板类型已变/);
+  assert.deepEqual(stored(), [{ ...entries[0], group: 'ops' }, ...before.slice(1)]);
+});
+
+test('undo cancels on stale history, changed library, pending clear, filtering and account changes', async () => {
+  const daily = { name: '日报', template: 'full', favorite: true };
+  const { view, control, stored, localStorage, replace, switchUser, writes } = await templateLibraryFixture([daily]);
+  moveAllFavorites(control, '一组');
+  const panel = control('bulk-history');
+  const preview = () => {
+    control('bulk-history-undo').click();
+    return control('bulk-history-undo-confirm');
+  };
+  const first = preview();
+  control('bulk-history-clear').click();
+  first.click();
+  const second = preview();
+  assert.equal(control('bulk-history-cancel').hidden, true);
+  control('search').dispatch('input');
+  second.click();
+  assert.equal(control('bulk-history-undo-confirm'), null);
+  const third = preview();
+  const saved = localStorage.getItem(historyKey);
+  const changed = saved.replace('一组', '外部分组');
+  localStorage.setItem(historyKey, changed);
+  third.click();
+  assert.match(panel.textContent, /历史已更改，已取消撤销/);
+  assert.equal(view.document.activeElement, panel.querySelector('summary'));
+  assert.equal(localStorage.getItem(historyKey), changed);
+  localStorage.setItem(historyKey, saved);
+  panel.open = true;
+  panel.dispatch('toggle');
+  const fourth = preview();
+  replace(stored());
+  fourth.click();
+  assert.match(panel.textContent, /本机模板库已更改或不可用，已取消撤销/);
+  assert.deepEqual(stored(), [{ ...daily, group: '一组' }]);
+  control('bulk-history-undo').click();
+  assert.equal(control('bulk-history-undo-confirm'), null);
+  assert.equal(writes.length, 1);
+  moveAllFavorites(control, '二组');
+  const detached = preview();
+  switchUser('bob');
+  detached.click();
+  assert.deepEqual(stored(), [{ ...daily, group: '二组' }]);
+  assert.doesNotMatch(view.body.textContent, /日报|一组|二组/);
+  assert.equal(writes.length, 2);
+});
+
+test('undo commits only the library and remains retryable after failed writes without changing legacy or original history', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '工作' };
+  const { control, stored, localStorage } = await templateLibraryFixture([daily]);
+  const legacy = { at: Date.now(), to: '', skipped: 0, items: [{ name: daily.name, from: '旧组' }] };
+  localStorage.setItem(historyKey, JSON.stringify({ schema: historySchema, records: [legacy] }));
+  moveAllFavorites(control, '');
+  const rows = control('bulk-history-list').children;
+  assert.match(rows[1].textContent, /旧组.*仅供查看/);
+  assert.equal(rows[1].querySelector('button'), null);
+  const saved = localStorage.getItem(historyKey);
+  assert.deepEqual(JSON.parse(saved).records[1], legacy);
+  const write = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('private-error'); };
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  assert.match(rows[0].textContent, /无法写入本机模板库，撤销未执行/);
+  assert.doesNotMatch(rows[0].textContent, /private-error|已恢复/);
+  assert.deepEqual(stored(), [{ name: daily.name, template: daily.template, favorite: true }]);
+  const keys = [];
+  localStorage.setItem = (key, value) => { keys.push(key); write(key, value); };
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  assert.deepEqual(keys, ['subhub.report-template-library.v1.11ht1wn']);
+  assert.equal(localStorage.getItem(historyKey), saved);
+  assert.deepEqual(stored(), [daily]);
+  assert.match(rows[0].textContent, /已恢复 1 项收藏/);
+});
+
+test('bulk undo statistics count committed full and partial restores, excluding original move skips and failed attempts', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true };
+  const weekly = { ...daily, name: '周报' };
+  const skipped = { ...daily, name: '留在原组', group: '目标' };
+  const { control, localStorage } = await templateLibraryFixture([daily, weekly, skipped]);
+  const stats = control('bulk-history-undo-stats');
+  const list = control('bulk-history-list');
+  const undo = () => control('bulk-history-undo').click();
+  moveAllFavorites(control, '目标');
+  const saved = localStorage.getItem(historyKey);
+  undo();
+  control('bulk-history-undo-cancel').click();
+  const write = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('quota'); };
+  undo();
+  control('bulk-history-undo-confirm').click();
+  assert.match(stats.textContent, /共 0 批.*实际恢复 0 项，撤销时跳过 0 项/);
+  assert.equal(list.querySelectorAll('time').length, 1);
+  localStorage.setItem = write;
+  undo();
+  const confirm = control('bulk-history-undo-confirm');
+  const before = Date.now();
+  confirm.click();
+  confirm.click();
+  undo();
+  const outcome = list.querySelector('.source-card-template-undo-result');
+  const at = Date.parse(outcome.querySelector('time').dateTime);
+  assert.ok(at >= before && at <= Date.now());
+  assert.match(outcome.textContent, /UTC.*完整撤销，恢复 2 项，跳过 0 项/);
+  assert.match(stats.textContent, /共 1 批，完整撤销 1 批，部分撤销 0 批，实际恢复 2 项，撤销时跳过 0 项/);
+  assert.equal(localStorage.getItem(historyKey), saved);
+  moveAllFavorites(control, '目标');
+  control('library').value = weekly.name;
+  control('library').dispatch('change');
+  control('library-favorite').click();
+  undo();
+  control('bulk-history-undo-confirm').click();
+  const panel = control('bulk-history');
+  panel.open = true;
+  panel.dispatch('toggle');
+  assert.match(stats.textContent, /共 2 批，完整撤销 1 批，部分撤销 1 批，实际恢复 3 项，撤销时跳过 1 项/);
+  assert.match(list.children[0].textContent, /部分撤销，恢复 1 项，跳过 1 项/);
+  assert.match(list.children[1].textContent, /完整撤销，恢复 2 项，跳过 0 项/);
+});
+
+test('bulk undo statistics follow retained history, successful clearing and the current account panel', async () => {
+  const { control, localStorage, switchUser } = await templateLibraryFixture([{ name: '日报', template: 'full', favorite: true }]);
+  const stats = () => control('bulk-history-undo-stats').textContent;
+  const moveAndUndo = () => {
+    moveAllFavorites(control, '归档');
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  };
+  moveAndUndo();
+  for (let index = 1; index <= 9; index++) moveAllFavorites(control, `第${index}组`);
+  assert.match(stats(), /共 1 批/);
+  moveAllFavorites(control, '第十组');
+  assert.match(stats(), /共 0 批/);
+  moveAndUndo();
+  const clear = control('bulk-history-clear');
+  clear.click();
+  control('bulk-history-cancel').click();
+  const remove = localStorage.removeItem;
+  localStorage.removeItem = () => { throw new Error('denied'); };
+  clear.click();
+  clear.click();
+  assert.match(stats(), /共 1 批/);
+  localStorage.removeItem = remove;
+  clear.click();
+  clear.click();
+  assert.match(stats(), /共 0 批/);
+  moveAndUndo();
+  assert.match(stats(), /共 1 批/);
+  switchUser('bob');
+  assert.match(stats(), /共 0 批/);
+  switchUser('alice');
+  assert.match(stats(), /共 0 批/);
+  assert.equal(control('bulk-history-list').children.length, 1);
+});
+
+test('history clearing requires fresh confirmation and handles cancellation, storage conflicts and removal failures independently', async () => {
+  const entry = { name: '日报', template: 'summary', favorite: true };
+  const { view, control, localStorage, stored, writes } = await templateLibraryFixture([entry]);
+  moveAllFavorites(control, '第一组');
+  const panel = control('bulk-history');
+  const clear = control('bulk-history-clear');
+  const cancel = control('bulk-history-cancel');
+  const saved = localStorage.getItem(historyKey);
+  clear.click();
+  assert.match(panel.textContent, /确定清空当前账号的 1 条历史.*无法撤销/);
+  assert.equal(view.document.activeElement, cancel);
+  cancel.dispatch('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(cancel.hidden, false);
+  cancel.dispatch('keydown', { key: 'Escape' });
+  assert.equal(cancel.hidden, true);
+  assert.equal(view.document.activeElement, clear);
+  assert.equal(localStorage.getItem(historyKey), saved);
+  clear.click();
+  const changed = saved.replace('第一组', '另一标签页');
+  localStorage.setItem(historyKey, changed);
+  clear.click();
+  assert.equal(localStorage.getItem(historyKey), changed);
+  assert.match(panel.textContent, /另一标签页.*历史已更改，已取消清空/);
+  const remove = localStorage.removeItem;
+  localStorage.removeItem = () => { throw new Error('private-error'); };
+  clear.click();
+  clear.click();
+  assert.match(panel.textContent, /无法清空历史/);
+  assert.doesNotMatch(panel.textContent, /private-error/);
+  assert.equal(localStorage.getItem(historyKey), changed);
+  localStorage.removeItem = remove;
+  clear.click();
+  clear.click();
+  assert.equal(localStorage.getItem(historyKey), null);
+  assert.equal(clear.disabled, true);
+  assert.equal(view.document.activeElement, panel.querySelector('summary'));
+  assert.equal(control('bulk-history-list').children.length, 0);
+  assert.deepEqual(stored(), [{ ...entry, group: '第一组' }]);
+  assert.equal(writes.length, 1);
+});
+
+test('bulk history caps retention and preserves earlier data when saving a successful move fails', async () => {
+  const entry = { name: '日报', template: 'summary', favorite: true };
+  const { view, control, localStorage, stored } = await templateLibraryFixture([entry]);
+  for (let index = 1; index <= 11; index++) moveAllFavorites(control, `第${index}组`);
+  const saved = localStorage.getItem(historyKey);
+  const records = JSON.parse(saved).records;
+  assert.equal(records.length, 10);
+  assert.equal(records[0].to, '第11组');
+  assert.equal(records.at(-1).to, '第2组');
+  const write = localStorage.setItem;
+  localStorage.setItem = (key, value) => {
+    if (key === historyKey) throw new Error('private-error');
+    write(key, value);
+  };
+  moveAllFavorites(control, '第12组');
+  assert.deepEqual(stored(), [{ ...entry, group: '第12组' }]);
+  assert.match(view.body.textContent, /移动成功，但历史未保存/);
+  assert.doesNotMatch(control('bulk-history').textContent, /private-error|第12组/);
+  assert.equal(localStorage.getItem(historyKey), saved);
+});
+
+test('invalid or oversized history is neither displayed nor overwritten and does not lock template edits', async () => {
+  const entry = { name: '日报', template: 'risk', favorite: true };
+  const { control, localStorage, stored } = await templateLibraryFixture([entry]);
+  const item = { name: '异常记录', from: '旧组' };
+  const record = { at: Date.now(), to: '新组', items: [item], skipped: 0 };
+  const invalid = [{ ...record, extra: 1 }, { ...record, at: -1 }, { ...record, skipped: 12 }, { ...record, items: [item, item] },
+    { ...record, to: item.from }, { ...record, to: '新组\u200b' }, { ...record, items: [{ ...item, template: 'risk' }] }];
+  const raws = invalid.map(value => JSON.stringify({ schema: historySchema, records: [value] }));
+  raws.push('{invalid', ' '.repeat(24 * 1024) + JSON.stringify({ schema: historySchema, records: [record] }));
+  for (const [index, raw] of raws.entries()) {
+    localStorage.setItem(historyKey, raw);
+    moveAllFavorites(control, `目标${index}`);
+    assert.equal(stored()[0].group, `目标${index}`);
+    assert.equal(localStorage.getItem(historyKey), raw);
+    assert.equal(control('bulk-history-clear').disabled, true);
+    assert.match(control('bulk-history').textContent, /格式无效/);
+    assert.doesNotMatch(control('bulk-history').textContent, /异常记录/);
+  }
+});
+
+test('report template library fails closed on invalid storage and keeps saved codes selectable when clipboard access fails', async () => {
+  const invalidView = trendDownloads({ localStorage: { getItem: () => '{invalid', setItem() { assert.fail('invalid data must not be overwritten'); } } });
+  const invalidBox = sourceRows(invalidView, ['invalid-library-source']);
+  const invalidReader = trendReader(invalidView);
+  invalidView.api.update(invalidBox, [{ id: 'invalid-library-source', group: '工作组' }], { user: 'alice' });
+  invalidView.button('json').click();
+  await invalidReader.read(invalidView.files[0].blob);
+  assert.equal(invalidReader.control('share-template-save').disabled, true);
+  assert.match(invalidView.body.querySelector('.source-card-template-library').textContent, /格式无效，已锁定/);
+
+  const storage = new Map();
+  const deniedView = trendDownloads({
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    navigator: { clipboard: { writeText: async () => { throw new Error('clipboard denied'); } } },
+  });
+  const box = sourceRows(deniedView, ['copy-source']);
+  const reader = trendReader(deniedView);
+  deniedView.api.update(box, [{ id: 'copy-source', group: '工作组' }], { user: 'alice' });
+  deniedView.button('json').click();
+  await reader.read(deniedView.files[0].blob);
+  const name = reader.control('share-template-name');
+  name.value = '备用模板';
+  name.dispatch('input');
+  reader.control('share-template-save').click();
+  reader.control('share-template-library-copy').click();
+  await new Promise(resolve => setImmediate(resolve));
+  const codeField = reader.control('share-template-code');
+  assert.ok(codeField.value.startsWith('subhub-report-template.v1:'));
+  assert.equal(deniedView.document.activeElement, codeField);
+  assert.match(reader.control('share-template-copy').parentNode.textContent, /无法自动复制，请手动复制已选中的模板码/);
 });
 
 test('comparison CSV neutralizes formula-like group names and distinguishes zero from unknown or missing samples', async () => {
