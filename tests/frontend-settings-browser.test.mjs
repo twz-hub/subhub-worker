@@ -88,6 +88,8 @@ class Element {
 
   focus(options) { this.ownerDocument.activeElement = this; this.focusOptions = options; }
 
+  select() { this.selected = true; }
+
   contains(node) {
     return node === this || this.children.some(child => child.contains(node));
   }
@@ -2164,6 +2166,92 @@ test('chart sharing library only collects a reviewed external code and preserves
   rename.dispatch('click');
   assert.match(status.textContent, /保存失败/);
   assert.equal(storage.getItem(key), saved);
+});
+
+function chartShareMetric(stats, label) {
+  const term = stats.querySelectorAll('dt').find(item => item.textContent === label);
+  return term.parentNode.querySelector('dd').textContent;
+}
+
+test('chart sharing statistics count successful actions, separate library actions and clear without changing templates', async () => {
+  const { view, storage, chart, box, copy, paste } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const clipboard = [];
+  view.context.navigator = { clipboard: { writeText: async text => clipboard.push(text) } };
+  await copy.events.click();
+  assert.equal(chartShareMetric(stats, '分享码生成'), '1 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '1 次当前样式 1 · 模板库 0');
+
+  view.context.navigator.clipboard.writeText = async () => { throw new Error('clipboard denied'); };
+  await copy.events.click();
+  assert.equal(chartShareMetric(stats, '分享码生成'), '2 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '1 次当前样式 1 · 模板库 0');
+
+  view.context.navigator.clipboard.writeText = async text => clipboard.push(text);
+  paste('subhub-reminder-chart.v1:percent|green|001');
+  assert.equal(chartShareMetric(stats, '成功对照'), '1 次收到的分享码 1 · 模板库 0');
+  box.querySelectorAll('button')[3].dispatch('click');
+  assert.equal(chartShareMetric(stats, '成功套用'), '1 次收到的分享码 1 · 模板库 0');
+
+  paste('subhub-reminder-chart.v1:totals|gray|010');
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, , previewSaved, copySaved] = library.querySelectorAll('button');
+  const [, , list, name] = library.querySelectorAll('input, select');
+  name.value = '收到的模板';
+  receive.dispatch('click');
+  assert.equal(chartShareMetric(stats, '模板收录'), '1 次当前样式 0 · 收到的分享 1');
+  assert.equal(list.value, '收到的模板');
+  await copySaved.events.click();
+  assert.equal(chartShareMetric(stats, '复制成功'), '2 次当前样式 1 · 模板库 1');
+  list.value = '收到的模板';
+  list.dispatch('change');
+  previewSaved.dispatch('click');
+  assert.equal(chartShareMetric(stats, '成功对照'), '3 次收到的分享码 2 · 模板库 1');
+  box.querySelectorAll('button')[3].dispatch('click');
+  assert.equal(chartShareMetric(stats, '成功套用'), '2 次收到的分享码 1 · 模板库 1');
+
+  name.value = '本页模板';
+  save.dispatch('click');
+  assert.equal(chartShareMetric(stats, '模板收录'), '2 次当前样式 1 · 收到的分享 1');
+  save.dispatch('click');
+  assert.equal(chartShareMetric(stats, '模板收录'), '2 次当前样式 1 · 收到的分享 1');
+  const savedTemplates = storage.getItem('subhub.reminder-chart-template-library.v1.admin%20one');
+  assert.ok(![...storage.data.keys()].some(key => key.includes('share-stats')));
+
+  const clear = stats.querySelector('button');
+  clear.dispatch('click');
+  assert.match(clear.textContent, /再次确认/);
+  clear.dispatch('click');
+  assert.equal(chartShareMetric(stats, '分享码生成'), '0 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '0 次当前样式 0 · 模板库 0');
+  assert.equal(storage.getItem('subhub.reminder-chart-template-library.v1.admin%20one'), savedTemplates);
+  assert.deepEqual(view.calls, []);
+  assert.ok(clipboard.length >= 2);
+});
+
+test('chart sharing statistics survive same-account redraws and ignore late clipboard completions after account changes', async () => {
+  const { view, chart, copy } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const finishCopies = [];
+  view.context.navigator = { clipboard: { writeText: () => new Promise(resolve => { finishCopies.push(resolve); }) } };
+  const pending = copy.events.click();
+  assert.equal(chartShareMetric(stats, '分享码生成'), '1 次本页生成');
+  view.windowEvents.get('storage')({ key: 'subhub.reminder-chart-template-library.v1.admin%20one' });
+  assert.equal(chartShareMetric(stats, '分享码生成'), '1 次本页生成');
+  finishCopies.shift()();
+  await pending;
+  assert.equal(chartShareMetric(stats, '复制成功'), '1 次当前样式 1 · 模板库 0');
+
+  const pendingAfterSwitch = copy.events.click();
+  view.state.me.id = 'other';
+  view.SubHubSettingsBrowser.mount();
+  const otherChart = customDecisionChart(view);
+  const otherStats = otherChart.editor.querySelector('.settings-chart-share-stats');
+  assert.equal(chartShareMetric(otherStats, '分享码生成'), '0 次本页生成');
+  finishCopies.shift()();
+  await pendingAfterSwitch;
+  assert.equal(chartShareMetric(stats, '复制成功'), '1 次当前样式 1 · 模板库 0');
+  assert.equal(chartShareMetric(otherStats, '复制成功'), '0 次当前样式 0 · 模板库 0');
 });
 
 test('chart template library preserves drafts, isolates accounts and permits safe edits at its cap', () => {

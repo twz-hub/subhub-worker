@@ -1218,6 +1218,53 @@ test('conflict snapshots are isolated to the active page and cap retention witho
   assert.equal(fields.templateBatchTrendSnapshotSummary.textContent, '本页尚无冲突趋势快照。');
 });
 
+test('conflict snapshot comparison aligns only overlapping buckets and labels missing periods without zero filling', async () => {
+  const { api, fields, storage, windowEvents, save, issue, clock } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('1', 'private note');
+  const preference = fields.templateBatchTrendPlanReminder;
+  const key = reminderKey('60');
+  preference.value = 'off';
+  preference.events.change();
+  storage.set(key, '5');
+  windowEvents.storage({ key });
+  const capture = fields.templateBatchTrendSnapshotCapture;
+  capture.events.click();
+
+  fields.templateBatchTrendPreferenceKeep.events.click();
+  clock.advance(60 * 60 * 1000);
+  storage.set(key, '15');
+  windowEvents.storage({ key });
+  capture.events.click();
+
+  const base = fields.templateBatchTrendSnapshotCompareBase;
+  const target = fields.templateBatchTrendSnapshotCompareTarget;
+  const summary = fields.templateBatchTrendSnapshotCompareSummary;
+  const rows = fields.templateBatchTrendSnapshotCompareRows;
+  assert.equal(base.value, '1');
+  assert.equal(target.value, '2');
+  assert.match(summary.textContent, /重合 5\/7 个时段/);
+  const comparisonRows = rows.children.map(row => row.textContent).join(' ');
+  assert.match(comparisonRows, /基准缺失/);
+  assert.match(comparisonRows, /目标缺失/);
+  for (const row of rows.children.filter(item => /缺失/.test(item.textContent))) assert.doesNotMatch(row.textContent, /→/);
+
+  fields.templateBatchTrendSnapshotCompareSwap.events.click();
+  assert.equal(base.value, '2');
+  assert.equal(target.value, '1');
+  assert.match(summary.textContent, /重合 5\/7 个时段/);
+  assert.match(rows.children.map(row => row.textContent).join(' '), /待处理 \+1/);
+
+  fields.templateBatchTrendPreferenceHistoryTrendDays.events.click();
+  capture.events.click();
+  target.value = '3';
+  target.events.change();
+  assert.match(summary.textContent, /粒度不同/);
+  assert.equal(rows.children.length, 0);
+  assert.equal(fields.templateBatchTrendSnapshotCompareSwap.disabled, false);
+});
+
 test('reminder conflict trend native buttons preserve focus, empty hours and every terminal result', async () => {
   const { api, fields, storage, windowEvents, save, issue, clock, document, download } = batchFixture();
   api.mount('alice');

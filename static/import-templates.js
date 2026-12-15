@@ -35,6 +35,7 @@
   const trendSnapshotLimit = 8;
   const trendSnapshots = [];
   let trendSnapshotSequence = 0;
+  let trendCompareBaseId = '', trendCompareTargetId = '';
   let trendConflictWindow = 'hours', trendConflictBucket = null;
   const emptyConflictSummary = '暂无可导出的冲突趋势汇总。';
   const trendConflictResults = new Map([
@@ -1099,6 +1100,29 @@
     add('p', 'BatchTrendSnapshotSummary', '', null, panel).setAttribute('aria-live', 'polite');
     const rows = add('ol', 'BatchTrendSnapshotRows', '', null, panel);
     rows.setAttribute('aria-label', '快照各时段的处理结果，时间为 UTC');
+    const compare = add('section', 'BatchTrendSnapshotCompare', '', null, panel);
+    compare.className = 'template-conflict-snapshot-compare';
+    add('h3', 'BatchTrendSnapshotCompareTitle', '快照对比', null, compare);
+    add('p', 'BatchTrendSnapshotCompareHelp', '只对照同粒度且 UTC 起止边界完全一致的重合时段；缺少的时段明确列出，不按零计算。窗口外总量仅在全部时段完整对齐时比较。', null, compare);
+    const selectors = add('div', 'BatchTrendSnapshotCompareSelectors', '', null, compare);
+    selectors.className = 'template-batch-trend-actions';
+    for (const [name, labelText] of [['Base', '基准快照'], ['Target', '目标快照']]) {
+      const label = add('label', `BatchTrendSnapshotCompare${name}Label`, labelText, null, selectors);
+      const select = add('select', `BatchTrendSnapshotCompare${name}`, '', null, label);
+      select.className = 'input select';
+      select.addEventListener('change', () => {
+        if (name === 'Base') trendCompareBaseId = select.value;
+        else trendCompareTargetId = select.value;
+        renderTrendSnapshotComparison();
+      });
+    }
+    add('button', 'BatchTrendSnapshotCompareSwap', '交换基准与目标', () => {
+      [trendCompareBaseId, trendCompareTargetId] = [trendCompareTargetId, trendCompareBaseId];
+      listTrendSnapshots();
+    }, selectors);
+    add('p', 'BatchTrendSnapshotCompareSummary', '', null, compare).setAttribute('aria-live', 'polite');
+    const compareRows = add('ol', 'BatchTrendSnapshotCompareRows', '', null, compare);
+    compareRows.setAttribute('aria-label', '快照对比结果，时间为 UTC');
     const actions = add('div', 'BatchTrendSnapshotActions', '', null, panel);
     actions.className = 'template-batch-trend-actions';
     add('button', 'BatchTrendSnapshotExport', '下载所选快照 JSON', exportTrendSnapshot, actions);
@@ -1106,6 +1130,8 @@
       const snapshot = selectedTrendSnapshot();
       if (!snapshot) return;
       trendSnapshots.splice(trendSnapshots.indexOf(snapshot), 1);
+      if (trendCompareBaseId === snapshot.id) trendCompareBaseId = '';
+      if (trendCompareTargetId === snapshot.id) trendCompareTargetId = '';
       listTrendSnapshots('已移除所选快照，原冲突记录不变。');
       (picker.disabled ? capture : picker).focus();
     }, actions);
@@ -1138,7 +1164,79 @@
     }));
     picker.value = trendSnapshots[0]?.id || '';
     picker.disabled = !trendSnapshots.length;
+    const validIds = new Set(trendSnapshots.map(snapshot => snapshot.id));
+    if (!validIds.has(trendCompareBaseId)) trendCompareBaseId = '';
+    if (!validIds.has(trendCompareTargetId)) trendCompareTargetId = '';
+    if (trendSnapshots.length > 1) {
+      trendCompareBaseId ||= trendSnapshots.at(-1).id;
+      trendCompareTargetId ||= trendSnapshots[0].id;
+      if (trendCompareBaseId === trendCompareTargetId) {
+        trendCompareBaseId = trendSnapshots.at(-1).id;
+        trendCompareTargetId = trendSnapshots[0].id;
+      }
+    }
+    for (const [name, selected] of [['Base', trendCompareBaseId], ['Target', trendCompareTargetId]]) {
+      const select = controls[`BatchTrendSnapshotCompare${name}`];
+      if (!select) continue;
+      const options = trendSnapshots.map(({ id, capturedAt, data }, index) =>
+        new Option(`${index + 1} · ${capturedAt.slice(0, 19).replace('T', ' ')} · ${data.window === 'hours' ? '6 小时' : '7 天'}`, id));
+      select.replaceChildren(...options);
+      select.value = selected;
+      select.disabled = trendSnapshots.length < 2;
+    }
     renderTrendSnapshot(message);
+    renderTrendSnapshotComparison();
+  }
+
+  function renderTrendSnapshotComparison() {
+    const baseSelect = controls.BatchTrendSnapshotCompareBase;
+    const targetSelect = controls.BatchTrendSnapshotCompareTarget;
+    const summary = controls.BatchTrendSnapshotCompareSummary;
+    const rows = controls.BatchTrendSnapshotCompareRows;
+    const swap = controls.BatchTrendSnapshotCompareSwap;
+    if (!baseSelect || !targetSelect) return;
+    const base = trendSnapshots.find(snapshot => snapshot.id === baseSelect.value);
+    const target = trendSnapshots.find(snapshot => snapshot.id === targetSelect.value);
+    swap.disabled = !base || !target || base.id === target.id;
+    rows.replaceChildren();
+    if (!base || !target || base.id === target.id) {
+      summary.textContent = trendSnapshots.length < 2 ? '至少保存两份快照后可对比。' : '请选择两份不同的有效快照。';
+      return;
+    }
+    if (base.data.window !== target.data.window) {
+      summary.textContent = `粒度不同（${base.data.window === 'hours' ? '小时' : '日'}与${target.data.window === 'hours' ? '小时' : '日'}），无法计算差值。`;
+      return;
+    }
+    const baseByWindow = new Map(base.data.rows.map(row => [`${row.startAt}/${row.endAt}`, row]));
+    const targetByWindow = new Map(target.data.rows.map(row => [`${row.startAt}/${row.endAt}`, row]));
+    const keys = [...new Set([...baseByWindow.keys(), ...targetByWindow.keys()])].sort();
+    const overlap = keys.filter(key => baseByWindow.has(key) && targetByWindow.has(key));
+    const missingBase = keys.filter(key => !baseByWindow.has(key));
+    const missingTarget = keys.filter(key => !targetByWindow.has(key));
+    const fields = ['total', ...trendConflictResults.keys()];
+    const totalChange = Object.fromEntries(fields.map(field => [field,
+      overlap.reduce((sum, key) => sum + targetByWindow.get(key)[field] - baseByWindow.get(key)[field], 0)]));
+    const signed = value => `${value > 0 ? '+' : ''}${value}`;
+    const resultLabel = field => field === 'total' ? '冲突合计' : trendConflictResults.get(field);
+    const formatTotals = totals => fields.map(field => `${resultLabel(field)} ${totals[field]}`).join(' · ');
+    const windowText = key => {
+      const [start, end] = key.split('/');
+      return `${start.slice(0, 16).replace('T', ' ')}–${end.slice(11, 16)} UTC`;
+    };
+    summary.textContent = `${base.capturedAt} → ${target.capturedAt} · 重合 ${overlap.length}/${keys.length} 个时段` +
+      (overlap.length ? ` · 目标减基准：${fields.map(field => `${resultLabel(field)} ${signed(totalChange[field])}`).join(' · ')}` : ' · 没有可对齐的重合时段');
+    if (!missingBase.length && !missingTarget.length && base.data.rows.length === target.data.rows.length) {
+      summary.textContent += ` · 窗口外 ${signed(target.data.outsideCount - base.data.outsideCount)}`;
+    }
+    for (const key of keys) {
+      const saved = baseByWindow.get(key);
+      const latest = targetByWindow.get(key);
+      const item = document.createElement('li');
+      item.textContent = !saved ? `${windowText(key)} · 基准缺失，目标：${formatTotals(latest)}`
+        : !latest ? `${windowText(key)} · 目标缺失，基准：${formatTotals(saved)}`
+          : `${windowText(key)} · ${fields.map(field => `${resultLabel(field)} ${signed(latest[field] - saved[field])}（${saved[field]} → ${latest[field]}）`).join(' · ')}`;
+      rows.appendChild(item);
+    }
   }
 
   function selectedTrendSnapshot() {

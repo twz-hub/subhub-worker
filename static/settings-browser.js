@@ -731,6 +731,24 @@
   ]);
   const defaultChartStyle = { mode: 'full', color: 'blue', empty: true, mark: true, newest: false };
   const chartTemplateLimit = 12;
+  const chartShareMetricFields = ['generated', 'copiedCurrent', 'copiedLibrary', 'comparedShared', 'comparedLibrary',
+    'appliedShared', 'appliedLibrary', 'collectedCurrent', 'collectedReceived'];
+  let chartShareMetricState = null;
+
+  function chartShareMetrics(accountId) {
+    if (chartShareMetricState?.accountId !== accountId) {
+      chartShareMetricState = {
+        accountId,
+        counts: Object.fromEntries(chartShareMetricFields.map(field => [field, 0])),
+        render: null,
+      };
+    }
+    return chartShareMetricState;
+  }
+
+  function renderChartShareMetrics(state, message = '') {
+    state.render?.(message);
+  }
 
   function validChartTemplates(rows) {
     return rows.length <= chartTemplateLimit && rows.every(row => row && Object.keys(row).length === 3 &&
@@ -832,7 +850,7 @@
     return validChartStyle(style) ? style : null;
   }
 
-  function chartStyleSharing(editor, read, ready, useStyle) {
+  function chartStyleSharing(editor, accountId, read, ready, useStyle) {
     const panel = document.createElement('details');
     panel.className = 'settings-chart-sharing';
     const title = document.createElement('summary');
@@ -869,6 +887,92 @@
     controls.append(preview, discard);
     panel.append(title, hint, copy, output, label, input, controls, feedback, diff, apply);
     editor.appendChild(panel);
+    const metrics = chartShareMetrics(accountId);
+    const metricsPanel = document.createElement('section');
+    metricsPanel.className = 'settings-chart-share-stats';
+    metricsPanel.setAttribute('aria-label', '图表分享统计');
+    const metricsTitle = document.createElement('h4');
+    metricsTitle.textContent = '本页分享统计';
+    const metricsHint = document.createElement('p');
+    metricsHint.className = 'hint';
+    metricsHint.textContent = '只统计本页当前账号的成功操作；复制成功仅表示浏览器剪贴板写入成功，不代表对方已收到或采用。计数仅保存在内存，刷新、登出或切换账号后重置，不保存分享码。';
+    const metricsList = document.createElement('dl');
+    metricsList.className = 'settings-chart-share-metrics';
+    const metricItems = [];
+    function addMetric(key, label) {
+      const row = document.createElement('div');
+      const term = document.createElement('dt');
+      term.textContent = label;
+      const definition = document.createElement('dd');
+      const value = document.createElement('strong');
+      const detail = document.createElement('span');
+      definition.append(value, detail);
+      row.append(term, definition);
+      metricsList.appendChild(row);
+      metricItems.push({ key, value, detail });
+    }
+    addMetric('generated', '分享码生成');
+    addMetric('copiedCurrent', '复制成功');
+    addMetric('comparedShared', '成功对照');
+    addMetric('appliedShared', '成功套用');
+    addMetric('collectedCurrent', '模板收录');
+    const clearMetrics = settingsButton('清空本页分享统计');
+    const metricsStatus = document.createElement('p');
+    metricsStatus.setAttribute('role', 'status');
+    metricsStatus.setAttribute('aria-live', 'polite');
+    metricsPanel.append(metricsTitle, metricsHint, metricsList, clearMetrics, metricsStatus);
+    editor.appendChild(metricsPanel);
+    let confirmingMetricsClear = false;
+    function renderMetrics(message = '') {
+      const counts = metrics.counts;
+      const copied = counts.copiedCurrent + counts.copiedLibrary;
+      const compared = counts.comparedShared + counts.comparedLibrary;
+      const applied = counts.appliedShared + counts.appliedLibrary;
+      const collected = counts.collectedCurrent + counts.collectedReceived;
+      const values = {
+        generated: [counts.generated, '本页生成'],
+        copiedCurrent: [copied, `当前样式 ${counts.copiedCurrent} · 模板库 ${counts.copiedLibrary}`],
+        comparedShared: [compared, `收到的分享码 ${counts.comparedShared} · 模板库 ${counts.comparedLibrary}`],
+        appliedShared: [applied, `收到的分享码 ${counts.appliedShared} · 模板库 ${counts.appliedLibrary}`],
+        collectedCurrent: [collected, `当前样式 ${counts.collectedCurrent} · 收到的分享 ${counts.collectedReceived}`],
+      };
+      for (const metric of metricItems) {
+        const [value, detail] = values[metric.key];
+        metric.value.textContent = `${value} 次`;
+        metric.detail.textContent = detail;
+      }
+      const hasMetrics = chartShareMetricFields.some(field => counts[field] > 0);
+      clearMetrics.disabled = !hasMetrics;
+      clearMetrics.textContent = confirmingMetricsClear ? '再次确认清空本页统计' : '清空本页分享统计';
+      if (message) metricsStatus.textContent = message;
+    }
+    metrics.render = renderMetrics;
+    renderMetrics();
+    function recordMetric(field) {
+      if (!ready() || chartShareMetricState !== metrics) return false;
+      metrics.counts[field]++;
+      confirmingMetricsClear = false;
+      renderChartShareMetrics(metrics, '本页成功操作统计已更新。');
+      return true;
+    }
+    clearMetrics.addEventListener('click', () => {
+      if (!ready() || chartShareMetricState !== metrics) return;
+      if (!confirmingMetricsClear) {
+        confirmingMetricsClear = true;
+        renderMetrics('再次点击以清空本页统计；不会更改模板库或分享码。');
+        return;
+      }
+      for (const field of chartShareMetricFields) metrics.counts[field] = 0;
+      confirmingMetricsClear = false;
+      renderChartShareMetrics(metrics, '已清空本页分享统计。');
+    });
+    metricsPanel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !confirmingMetricsClear) return;
+      event.preventDefault();
+      confirmingMetricsClear = false;
+      renderMetrics('已取消清空统计，模板库未更改。');
+      clearMetrics.focus();
+    });
     let ticket = 0;
     let plan;
 
@@ -883,7 +987,7 @@
     }
     reset();
     input.addEventListener('input', () => reset());
-    async function copyCode(code) {
+    async function copyCode(code, source = 'current', generated = false) {
       if (!ready()) return;
       reset();
       panel.open = true;
@@ -894,9 +998,12 @@
       const pending = ticket;
       output.value = code;
       output.hidden = discard.disabled = false;
+      if (generated) recordMetric('generated');
       try {
         await globalThis.navigator.clipboard.writeText(code);
-        if (ticket === pending && ready()) feedback.textContent = '已复制图表模板分享码。';
+        if (!ready()) return;
+        recordMetric(source === 'library' ? 'copiedLibrary' : 'copiedCurrent');
+        if (ticket === pending) feedback.textContent = '已复制图表模板分享码。';
       } catch {
         if (ticket !== pending || !ready()) return;
         output.focus();
@@ -904,7 +1011,7 @@
         feedback.textContent = '请手动复制已选中的分享码。';
       }
     }
-    copy.addEventListener('click', () => copyCode(chartStyleCode(read())));
+    copy.addEventListener('click', () => copyCode(chartStyleCode(read()), 'current', true));
     function previewCode(code, current) {
       if (!ready()) return;
       panel.open = true;
@@ -935,6 +1042,7 @@
       feedback.textContent = changes ? `${changes} 项不同，套用将替换当前样式。` : '五项均与当前样式一致。';
       apply.disabled = !changes;
       plan = { incoming, original: chartStyleCode(local), text: input.value, current };
+      recordMetric(typeof current === 'function' ? 'comparedLibrary' : 'comparedShared');
       if (current) diff.focus();
     }
     preview.addEventListener('click', () => previewCode(input.value));
@@ -950,7 +1058,9 @@
         feedback.textContent = '内容已变化，请重新对照。';
         return false;
       }
+      const fromLibrary = typeof plan.current === 'function';
       useStyle(plan.incoming);
+      recordMetric(fromLibrary ? 'appliedLibrary' : 'appliedShared');
       reset(true);
       feedback.textContent = '已套用分享样式，尚未保存。';
       copy.focus();
@@ -968,7 +1078,8 @@
       event.stopPropagation();
       clear();
     });
-    return { reset, previewCode, copyCode, reviewedCode };
+    return { reset, previewCode, copyCode, reviewedCode,
+      recordCollection(received) { recordMetric(received ? 'collectedReceived' : 'collectedCurrent'); } };
   }
 
   function chartTemplateLibrary(editor, accountId, read, ready, sharing) {
@@ -1072,7 +1183,7 @@
       status.textContent = '已取消删除确认，模板未更改。';
       remove.focus();
     });
-    function saveCode(code, replace, control) {
+    function saveCode(code, replace, control, received = false) {
       if (!live(control) || !validChartStyle(read())) return render('本机模板库已变化或不可用。请载入最新列表后重试。');
       const cleanName = name.value.trim().normalize('NFC');
       const cleanGroup = category.value.trim().normalize('NFC');
@@ -1087,6 +1198,7 @@
       const next = replace ? rows.map(row => row === entry ? record : row) : [record, ...rows];
       if (!store.write(next)) return render('模板库已变化或保存失败。请载入最新列表，核对后重试。');
       rows = next;
+      if (!replace) sharing.recordCollection(received);
       search.value = group.value = '';
       name.value = cleanName;
       category.value = cleanGroup;
@@ -1098,7 +1210,7 @@
       if (!live(receive)) return;
       const code = sharing.reviewedCode();
       if (!code) return render('请先粘贴分享码并完成逐项对照，再收录。');
-      saveCode(code, false, receive);
+      saveCode(code, false, receive, true);
     });
     rename.addEventListener('click', () => {
       const entry = selected();
@@ -1113,8 +1225,9 @@
     copy.addEventListener('click', () => {
       const entry = selected();
       if (!entry || !live(copy)) return;
-      void sharing.copyCode(entry.code);
+      const copying = sharing.copyCode(entry.code, 'library');
       status.textContent = `已准备复制“${entry.name}”的分享码。`;
+      return copying;
     });
     remove.addEventListener('click', () => {
       const entry = selected();
@@ -1183,7 +1296,7 @@
     status.setAttribute('role', 'status');
     actions.append(save, reload, reset);
     editor.append(actions, status);
-    const sharing = chartStyleSharing(editor, read, () => !editor.hidden && isCurrent() && !auditBusy(), style => {
+    const sharing = chartStyleSharing(editor, accountId, read, () => !editor.hidden && isCurrent() && !auditBusy(), style => {
       apply(style);
       changed();
     });
@@ -4158,6 +4271,7 @@
     element('settingsAuditPolicy')?.querySelector('.settings-reminder-transfer')?.remove();
     policy?.reminder?.remove();
     policy = null;
+    chartShareMetricState = null;
     alertTemplateKey = '';
     alertTemplateSnapshot = null;
     customAlertTemplate = { fields: [...alertPeriodFields], delta: [...alertDeltaFields] };

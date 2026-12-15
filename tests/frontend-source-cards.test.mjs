@@ -1608,6 +1608,106 @@ async function templateLibraryFixture(entries, denyWrites = false, crypto = webc
   return { view, reader, control, switchUser, stored, replace, copied, writes, localStorage, downloadOptions };
 }
 
+test('template filter presets persist named filters, apply group and favorite state, and protect cross-tab edits', async () => {
+  const entries = [
+    { name: '日报', template: 'risk', favorite: true, group: '工作' },
+    { name: '周报', template: 'summary', favorite: true, group: '工作' },
+    { name: '私用', template: 'full', favorite: false },
+  ];
+  const { control, localStorage, switchUser } = await templateLibraryFixture(entries);
+  const search = control('search');
+  const favorite = control('favorites-only');
+  const group = control('group-filter');
+  const picker = control('filter-preset');
+  const name = control('filter-preset-name');
+  const save = control('filter-preset-save');
+  const status = control('filter-preset-status');
+  const presetKey = 'subhub.report-filter-presets.v1.11ht1wn';
+  search.value = '日报';
+  search.dispatch('input');
+  favorite.click();
+  group.value = 'group:工作';
+  group.dispatch('change');
+  name.value = '工作日报';
+  name.dispatch('input');
+  assert.equal(save.disabled, false);
+  assert.equal(picker.getAttribute('aria-describedby'), status.id);
+  save.click();
+  const saved = JSON.parse(localStorage.getItem(presetKey));
+  assert.equal(saved.schema, 'subhub.report-filter-presets.v1');
+  assert.deepEqual(saved.entries, [{ name: '工作日报', values: { search: '日报', favorites: true, group: 'group:工作' } }]);
+
+  search.value = '';
+  search.dispatch('input');
+  favorite.click();
+  group.value = '';
+  group.dispatch('change');
+  picker.value = '工作日报';
+  picker.dispatch('change');
+  assert.equal(search.value, '日报');
+  assert.equal(favorite.getAttribute('aria-pressed'), 'true');
+  assert.equal(group.value, 'group:工作');
+  assert.match(status.textContent, /已应用/);
+
+  localStorage.setItem(presetKey, JSON.stringify({ schema: saved.schema, entries: [{ ...saved.entries[0], name: '另一个标签页' }] }));
+  name.value = '新筛选';
+  name.dispatch('input');
+  save.click();
+  assert.match(status.textContent, /其他标签页已修改/);
+  assert.equal(JSON.parse(localStorage.getItem(presetKey)).entries[0].name, '另一个标签页');
+  control('filter-preset-refresh').click();
+  assert.deepEqual(picker.children.map(option => option.value), ['', '另一个标签页']);
+
+  picker.value = '另一个标签页';
+  picker.dispatch('change');
+  name.value = '新名称';
+  name.dispatch('input');
+  control('filter-preset-rename').click();
+  assert.equal(JSON.parse(localStorage.getItem(presetKey)).entries[0].name, '新名称');
+  picker.value = '新名称';
+  picker.dispatch('change');
+  const presetPanel = picker.parentNode.parentNode.parentNode;
+  const remove = control('filter-preset-delete');
+  remove.click();
+  assert.match(status.textContent, /按 Esc 取消/);
+  presetPanel.open = true;
+  presetPanel.dispatch('keydown', { key: 'Escape' });
+  assert.match(status.textContent, /已取消删除/);
+  remove.click();
+  remove.click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(presetKey)).entries, []);
+
+  switchUser('bob');
+  assert.equal(control('filter-preset-save').disabled, true);
+});
+
+test('undo export-history filter presets save only filter fields and do not include export records', async () => {
+  const { control, view, localStorage } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
+  moveAllFavorites(control, '归档');
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  control('bulk-history-undo-stats-json').click();
+  const panel = control('bulk-history-undo-exports');
+  const format = control('bulk-history-undo-exports-filter');
+  const preset = control('bulk-history-undo-exports-filter-preset');
+  const name = control('bulk-history-undo-exports-filter-preset-name');
+  format.value = 'json';
+  format.dispatch('change');
+  name.value = 'JSON 撤销';
+  name.dispatch('input');
+  control('bulk-history-undo-exports-filter-preset-save').click();
+  const stored = JSON.parse(localStorage.getItem('subhub.report-filter-presets.v1.11ht1wn.exports'));
+  assert.deepEqual(stored.entries, [{ name: 'JSON 撤销', values: { format: 'json', result: '', from: '', to: '' } }]);
+  format.value = '';
+  format.dispatch('change');
+  preset.value = 'JSON 撤销';
+  preset.dispatch('change');
+  assert.equal(format.value, 'json');
+  assert.equal(panel.querySelector('[data-source-card-read="share-template-bulk-history-undo-exports-list"]').children.length, 1);
+  assert.doesNotMatch(JSON.stringify(stored), /日报|归档|alice|template/);
+  assert.ok(view.files.length > 0);
+});
+
 test('template search matches normalized names and built-in types, clears by keyboard and protects hidden selections', async () => {
   const entries = [{ name: 'Café Ops', template: 'risk' }, { name: '周报', template: 'summary' }];
   const { view, reader, control, stored, copied } = await templateLibraryFixture(entries);
@@ -2418,6 +2518,19 @@ test('undo trend groups retained successful restores by UTC day, filters metrics
   assert.match(control('bulk-history-trend-status').textContent, /7 天 UTC · 撤销批次 · 共 1/);
   const today = new Date().toISOString().slice(0, 10);
   assert.match(rows.textContent, new RegExp(`${today} UTC.*1 批 · 恢复 2 · 跳过 0`));
+  const threshold = control('bulk-history-trend-threshold');
+  const reminder = control('bulk-history-trend-reminder');
+  const locate = control('bulk-history-trend-locate');
+  const acknowledge = control('bulk-history-trend-acknowledge');
+  threshold.value = '1';
+  threshold.dispatch('change');
+  assert.match(reminder.textContent, new RegExp(`趋势提醒.*单日 ≥ 1.*今日 UTC 1.*${today}`));
+  assert.equal(acknowledge.disabled, false);
+  locate.click();
+  assert.match(view.document.activeElement.textContent, new RegExp(`${today} UTC`));
+  acknowledge.click();
+  assert.match(reminder.textContent, /已读/);
+  assert.equal(acknowledge.hidden, true);
   metric.value = 'restored';
   metric.dispatch('change');
   assert.match(control('bulk-history-trend-status').textContent, /恢复项目 · 共 2/);
