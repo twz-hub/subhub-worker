@@ -514,6 +514,63 @@ test('subscriptions apply notification intervals and keep progress stream faults
   assert.deepEqual(events.map(event => [event.event, event.reason]), [['failed', 'INVALID_OR_UNREADABLE_MANIFEST']]);
 });
 
+test('multiple notification subscriptions union matching intervals and events without widening other modes', context => {
+  const { root, save, run, events } = batchFixture(context);
+  const files = Array.from({ length: 7 }, (_, index) => save(`PRIVATE_${index}.json`, download()));
+  const manifest = { version: 1, files };
+  const args = [
+    { events: ['started', 'progress', 'completed'], modes: ['batch', 'checkpoint'], progressEvery: 2 },
+    { events: ['started', 'progress', 'completed'], modes: ['batch'], progressEvery: 3 },
+    { events: ['progress', 'reverified', 'failed'], modes: ['resume'], progressEvery: 4 },
+    { events: ['reverified', 'failed'] },
+  ].map((fields, index) => {
+    const path = join(root, `PRIVATE_sub_${index}.json`);
+    writeFileSync(path, JSON.stringify({ version: 1, ...fields }));
+    return ['--subscribe', path];
+  });
+  const plain = run(0, manifest);
+  assert.deepEqual(run(0, manifest, ...args.flat()), plain);
+  assert.deepEqual(events.map(row => [row.event, row.processed]), [
+    ['started', 0], ['progress', 2], ['progress', 3], ['progress', 4], ['progress', 6], ['completed', 7],
+  ]);
+  const snapshot = [...events];
+  assert.deepEqual(run(0, manifest, ...[...args].reverse().flat()), plain);
+  assert.deepEqual(events, snapshot);
+  const checkpoint = join(root, 'PRIVATE_checkpoint');
+  run(0, manifest, '--checkpoint', checkpoint, ...args.flat());
+  assert.deepEqual(events.map(row => row.processed), [0, 2, 4, 6, 7]);
+  save(files[3].file, Buffer.from('PRIVATE_BROKEN'));
+  run(1, manifest, '--resume', checkpoint, ...args.flat());
+  assert.deepEqual(events.map(row => [row.event, row.mode, row.processed, row.reverified, row.failed]), [
+    ['reverified', 'resume', 4, 1, 1], ['progress', 'resume', 4, 1, 1], ['failed', 'resume', 7, 1, 1],
+  ]);
+  assert.equal(events[0].reason, 'ITEM_VERIFICATION_FAILED');
+});
+
+test('subscription merges validate every input before opening a checkpoint or emitting any event', context => {
+  const { root, save, execute, events } = batchFixture(context);
+  const files = [save('PRIVATE_page.json', download())];
+  const manifest = { version: 1, files };
+  const checkpoint = join(root, 'PRIVATE_state');
+  const args = Array.from({ length: 9 }, (_, index) => {
+    const path = join(root, `PRIVATE_${index}.json`);
+    writeFileSync(path, JSON.stringify({ version: 1, events: ['started', 'completed', 'failed'] }));
+    return ['--subscribe', path];
+  });
+  const eight = args.slice(0, 8).flat();
+  assert.equal(execute(clock(now), 2, manifest, ...args.flat()).error, 'INVALID_ARGUMENTS');
+  assert.equal(execute(clock(now), 0, manifest, ...eight, '--checkpoint', checkpoint).ok, true);
+  assert.deepEqual(events.map(row => row.event), ['started', 'completed']);
+  const before = readFileSync(checkpoint);
+  const restart = ['--resume', checkpoint, '--restart-expired'];
+  writeFileSync(args[7][1], JSON.stringify({ version: 1, events: ['PRIVATE'] }));
+  for (const subs of [eight, [...args[0], '--subscribe', checkpoint]]) {
+    assert.equal(execute(clock(expiresAt), 2, manifest, ...restart, ...subs).error, 'INVALID_OR_UNREADABLE_SUBSCRIPTION');
+    assert.deepEqual(readFileSync(checkpoint), before);
+    assert.deepEqual(events, []);
+  }
+});
+
 test('a failed checkpoint write emits only the subscribed failure without announcing an uncommitted recheck', context => {
   const { root, save, execute, events } = batchFixture(context);
   const checkpoint = join(root, 'PRIVATE_cache');

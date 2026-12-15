@@ -28,6 +28,7 @@ const actions = new Set([
   'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/health/probe-fairness/emergency-recovery',
   'POST /api/health/probe-fairness/emergency-recovery/review',
+  'ALARM /api/health/probe-fairness/emergency-recovery/review',
   'POST /api/subs/changes/redrive-budget/subscriptions',
   'GET /api/export/profiles/audit/archive/export',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard',

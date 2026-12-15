@@ -168,11 +168,34 @@ export function removeRedriveSubscriptions(state: RedriveSubscriptions, remove: 
   return { ...state, subscriptions, inbox: readInbox(state.inbox, subscriptions, nowMs) };
 }
 
+function mergeSubscriptions(state: RedriveSubscriptions, input: Record<string, unknown>, nowMs: number) {
+  const { keep, ids } = input;
+  if (Object.keys(input).length !== 3 || !validId(keep) || !Array.isArray(ids) || ids.length < 2 ||
+      ids.length > LIMIT || !ids.every(validId) || new Set(ids).size !== ids.length || !ids.includes(keep)) {
+    throw new PublicError('重投报告订阅合并参数无效');
+  }
+  const current = normalizeRedriveSubscriptions(state, nowMs);
+  const selected = current.subscriptions.filter(item => ids.includes(item.id));
+  if (selected.length !== ids.length) throw new PublicError('重投报告订阅合并包含不存在的订阅');
+  const comparable = ({ id: _id, ...rest }: Subscription) => JSON.stringify(rest);
+  if (new Set(selected.map(comparable)).size !== 1) {
+    throw new PublicError('只有策略、进度、静默及待发状态完全相同的订阅才能合并');
+  }
+  const removed = new Set(ids.filter(id => id !== keep));
+  const subscriptions = current.subscriptions.filter(item => !removed.has(item.id));
+  const key = (change: DigestChange) => `${change.code}:${change.scheduledAt}`;
+  const retained = new Set(current.inbox.flatMap(push => push.changes.filter(change => change.id === keep).map(key)));
+  const remapped = current.inbox.map(push => ({ ...push, changes: push.changes.map(change =>
+    removed.has(change.id) && !retained.has(key(change)) ? { ...change, id: keep } : change) }));
+  return { ...current, subscriptions, inbox: readInbox(remapped, subscriptions, nowMs) };
+}
+
 export function updateRedriveSubscriptions(state: RedriveSubscriptions, input: Record<string, unknown>, nowMs = Date.now()): RedriveSubscriptions {
   if (input.action === 'set_template') {
     const template = requestedDigestTemplate(input);
     return JSON.stringify(template) === JSON.stringify(state.template) ? state : { ...state, template };
   }
+  if (input.action === 'merge_subscriptions') return mergeSubscriptions(state, input, nowMs);
   if (!validId(input.id)) throw new PublicError('重投报告订阅标识无效');
   const existing = state.subscriptions.find(item => item.id === input.id);
   const fields = Object.keys(input).length;

@@ -20,7 +20,7 @@ import type { configHistoryView } from './config-history';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
 import type { ProbeFairness, probeFairnessAudit } from './probe-fairness';
-import type { probeRecoveryReviewView } from './probe-recovery-review';
+import type { calibrateReviewSensitivity, probeRecoveryReviewView } from './probe-recovery-review';
 import type { apiRateLimitView } from './api-rate-limits';
 import type { NodeTagPolicy } from './node-tag-rules';
 import type { AuditAlertPolicy } from './audit-alerts';
@@ -311,6 +311,7 @@ export interface CloudRuntime {
   probeDecisions?(): ProbeFairness['recent'];
   probeFairnessAudit?(): ReturnType<typeof probeFairnessAudit>;
   probeRecoveryReview?(params?: URLSearchParams): ReturnType<typeof probeRecoveryReviewView>;
+  calibrateReviewSensitivity?(): ReturnType<typeof calibrateReviewSensitivity>;
   updateProbeRecoveryReview?(input: Record<string, unknown>): Promise<boolean>;
   authorizeProbeRecovery?(decisionAt: number, cooldownUntil: number): Promise<ReturnType<typeof probeFairnessAudit>['weightRollback'] | null>;
   deliverSourceChanges?(): Promise<void>;

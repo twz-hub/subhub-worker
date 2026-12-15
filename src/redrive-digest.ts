@@ -27,6 +27,8 @@ export interface DigestPreviewData {
   changes: DigestChange[];
 }
 
+type DigestPreviewRedaction = 'none' | 'identifiers' | 'evidence' | 'strict';
+
 const defaultTemplate: DigestTemplate = {
   title: '重投告警 · {subscriptions} 份订阅，触发 {opened} 项，恢复 {recovered} 项',
   line: '[{status}] {id} · {rule} · {through}',
@@ -114,8 +116,8 @@ export function normalizeDigestTemplate(input: unknown) {
 }
 
 function inspectRequest(input: Record<string, unknown>, preview = false) {
-  const fieldCount = preview && Object.hasOwn(input, 'previewData') ? 3 : 2;
-  if (Object.keys(input).length !== fieldCount || !Object.hasOwn(input, 'template') || !Object.hasOwn(input, 'action')) {
+  const allowed = preview ? ['action', 'template', 'previewData', 'redaction'] : ['action', 'template'];
+  if (!Object.hasOwn(input, 'template') || !Object.hasOwn(input, 'action') || Object.keys(input).some(key => !allowed.includes(key))) {
     throw new PublicError('合并推送模板请求无效');
   }
   return inspectTemplate(input.template);
@@ -129,6 +131,33 @@ export function requestedDigestTemplate(input: Record<string, unknown>, preview 
 
 export function usesDigestEvidence(template: DigestTemplate) {
   return /\{(?:samples|successRate|delta)\}/.test(template.line);
+}
+
+function requestedPreviewRedaction(input: Record<string, unknown>): DigestPreviewRedaction {
+  const level = Object.hasOwn(input, 'redaction') ? input.redaction : 'strict';
+  if (level !== 'none' && level !== 'identifiers' && level !== 'evidence' && level !== 'strict') {
+    throw new PublicError('摘要预览脱敏等级无效');
+  }
+  return level;
+}
+
+function redactPreviewChanges(changes: DigestChange[], level: DigestPreviewRedaction): DigestChange[] {
+  const maskIdentifiers = level === 'identifiers' || level === 'strict';
+  const maskEvidence = level === 'evidence' || level === 'strict';
+  const aliases = new Map<string, string>();
+  return changes.map(({ id, code, transition, scheduledAt, evidence }) => {
+    let displayId = id;
+    if (maskIdentifiers) {
+      displayId = aliases.get(id) ?? `订阅-${aliases.size + 1}`;
+      aliases.set(id, displayId);
+    }
+    const change: DigestChange = { id: displayId, code, transition, scheduledAt };
+    if (!maskEvidence && evidence) {
+      const { samples, successes, deltaPercentagePoints } = evidence;
+      change.evidence = { samples, successes, deltaPercentagePoints };
+    }
+    return change;
+  });
 }
 
 function format(pattern: string, fields: Record<string, string | number | null>, missing = '暂无数据', skipped?: string[]) {
@@ -203,12 +232,14 @@ export function previewRedriveDigest(input: Record<string, unknown>, nowMs = Dat
   readData?: (data: unknown, nowMs: number) => DigestPreviewData) {
   const validation = input.action === 'validate_template' ? inspectRequest(input, true) : null;
   const template = validation?.template ?? requestedDigestTemplate(input, true);
+  const redaction = requestedPreviewRedaction(input);
   const frame = Object.hasOwn(input, 'previewData') ? readData?.(input.previewData, nowMs) : sampleDigestData(nowMs);
   if (!frame) throw new PublicError('摘要预览数据不可用');
   const { source, deliveredAt } = frame;
-  const bindings = digestBindings(frame.changes, deliveredAt, template.maxLines);
-  const changes = source === 'sample' && !usesDigestEvidence(template)
-    ? frame.changes.map(({ evidence: _evidence, ...change }) => change) : frame.changes;
-  return { template, changes, deliveredAt, digest: renderBindings(template, bindings), variablePreview: { source, ...bindings },
+  const changes = redactPreviewChanges(frame.changes, redaction);
+  const bindings = digestBindings(changes, deliveredAt, template.maxLines);
+  const visibleChanges = source === 'sample' && !usesDigestEvidence(template)
+    ? changes.map(({ evidence: _evidence, ...change }) => change) : changes;
+  return { template, redaction, changes: visibleChanges, deliveredAt, digest: renderBindings(template, bindings), variablePreview: { source, ...bindings },
     ...(validation && { valid: !validation.issues.length, issues: validation.issues, allowedVariables: variables }) };
 }

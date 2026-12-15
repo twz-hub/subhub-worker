@@ -22,7 +22,7 @@ const template = {
 };
 
 test('digest previews expose only supported values, put openings first and preserve all changes when lines are capped', () => {
-  const preview = previewRedriveDigest({ action: 'preview_template', template }, monday);
+  const preview = previewRedriveDigest({ action: 'preview_template', template, redaction: 'none' }, monday);
   assert.equal(preview.variablePreview.source, 'sample');
   assert.deepEqual(preview.variablePreview.lines.map(row => row.values.successRate), ['40%', '40%', '100%']);
   assert.ok(preview.changes.every(change => !('evidence' in change)));
@@ -85,7 +85,7 @@ test('custom digest bindings expose formatted values in display order, even for 
     { ...previewChange, id: 'zero', current: { samples: 0, successes: 0 } },
     { ...previewChange, id: 'missing', through: utcDay(monday - 30 * DAY_MS) },
   ];
-  const input = { action: 'validate_template', template: withRates, previewData: { source: 'custom', changes } };
+  const input = { action: 'validate_template', redaction: 'none', template: withRates, previewData: { source: 'custom', changes } };
   const preview = previewRedriveDigest(input, monday, (data, now) => redrivePreviewData(empty, data, now));
   assert.equal(preview.valid, true);
   const { source, title, lines } = preview.variablePreview;
@@ -101,6 +101,78 @@ test('custom digest bindings expose formatted values in display order, even for 
   assert.match(preview.digest.body, /0 次 不可比 不可比\nmissing 触发 成功率过低 不可比 次 不可比 不可比\n另有 1 项变化/);
   assert.doesNotMatch(preview.digest.body, /ops/);
   assert.throws(() => updateRedriveSubscriptions(empty, { ...input, action: 'set_template' }, monday), /模板/);
+});
+
+test('preview redaction masks every binding before rendering including changes omitted from the digest', () => {
+  const current = { samples: 125, successes: 45 }, previous = { samples: 10, successes: 7 };
+  const row = { ...previewChange, id: 'PRIVATE_A', current, previous };
+  const changes = [{ ...row, transition: 'recovered' }, { ...row, id: 'PRIVATE_B' }, { ...row, code: 'REDRIVE_SUCCESS_DROP' }];
+  const input = { action: 'preview_template', template: { ...withRates, maxLines: 1 }, previewData: { source: 'custom', changes } };
+  const snapshot = structuredClone(input);
+  const render = (options = {}) => previewRedriveDigest({ ...input, ...options }, monday,
+    (data, now) => redrivePreviewData(empty, data, now));
+  const strict = render();
+  assert.equal(strict.redaction, 'strict');
+  assert.deepEqual(strict, render({ redaction: 'strict' }));
+  assert.deepEqual(strict.changes.map(change => change.id), ['订阅-1', '订阅-2', '订阅-1']);
+  assert.equal(strict.variablePreview.title.subscriptions, 2);
+  assert.deepEqual(strict.variablePreview.lines.map(({ values, line }) => [values.id, line]),
+    [['订阅-2', 1], ['订阅-1', null], ['订阅-1', null]]);
+  assert.ok(strict.variablePreview.lines.every(({ values }) => values.samples === null && values.successRate === null && values.delta === null));
+  assert.deepEqual(strict.digest.fallbacks, [{ line: 1, variables: ['samples', 'successRate', 'delta'] }]);
+  assert.match(strict.digest.body, /^订阅-2 触发 成功率过低 不可比 次 不可比 不可比\n另有 2 项变化/);
+  assert.doesNotMatch(JSON.stringify(strict), /PRIVATE|"evidence"|"successes"|36%|-34 个百分点/);
+  const aliases = render({ redaction: 'identifiers', action: 'validate_template' });
+  assert.equal(aliases.valid, true);
+  assert.doesNotMatch(JSON.stringify(aliases), /PRIVATE/);
+  assert.match(aliases.digest.body, /^订阅-2 触发 成功率过低 125 次 36% -34 个百分点/);
+  assert.deepEqual(aliases.changes[0].evidence, { ...current, deltaPercentagePoints: -34 });
+  const masked = render({ redaction: 'evidence' });
+  assert.deepEqual(masked.changes.map(change => change.id), changes.map(change => change.id));
+  assert.ok(masked.changes.every(change => !('evidence' in change)));
+  assert.match(masked.digest.body, /^PRIVATE_B 触发 成功率过低 不可比 次 不可比 不可比/);
+  const plain = render({ redaction: 'none' });
+  assert.match(plain.digest.body, /^PRIVATE_B 触发 成功率过低 125 次 36% -34 个百分点/);
+  assert.deepEqual(plain.variablePreview.lines[2].values.samples, 125);
+  assert.deepEqual(input, snapshot);
+});
+
+test('redaction is a preview-only option and rejects unknown levels before reading a stored message', () => {
+  const sample = previewRedriveDigest({ action: 'preview_template', template: withRates }, monday);
+  assert.equal(sample.redaction, 'strict');
+  assert.doesNotMatch(JSON.stringify(sample), /daily|weekly|40%|100%/);
+  const previewData = { source: 'pending' };
+  for (const action of ['preview_template', 'validate_template']) {
+    for (const redaction of [undefined, null, true, false, 0, '', 'NONE', 'constructor', 'private', ['none'], { level: 'none' }]) {
+      assert.throws(() => previewRedriveDigest({ action, template, previewData, redaction }, monday,
+        () => assert.fail('unexpected data lookup')), /脱敏/);
+    }
+    assert.throws(() => previewRedriveDigest({ action, template, redaction: 'none', other: true }, monday), /请求无效/);
+  }
+  for (const redaction of ['none', 'identifiers', 'evidence', 'strict']) {
+    assert.throws(() => updateRedriveSubscriptions(empty, { action: 'set_template', template, redaction }, monday), /请求无效/);
+  }
+});
+
+test('pending and inbox previews redact underlying evidence without changing the current or delivered digest', () => {
+  const configured = updateRedriveSubscriptions(empty, { action: 'set_template', template: withRates }, monday - 1);
+  const initial = updateRedriveSubscriptions(configured, { ...subscribe, id: 'PRIVATE_SUB', mergeMinutes: 1 }, monday - 1);
+  const history = redriveDays([10, 1]);
+  const pending = deliverRedriveReports(initial, history, monday);
+  const deliveredAt = nextSubscriptionAt(pending);
+  const inbox = deliverRedriveReports(pending, history, deliveredAt);
+  for (const state of [pending, inbox]) {
+    const snapshot = structuredClone(state);
+    const previewData = state === pending ? { source: 'pending' } : { source: 'inbox', deliveredAt };
+    const input = { action: 'validate_template', template: { ...withRates, title: '{id}' }, previewData };
+    const preview = previewRedriveDigest(input, deliveredAt, (data, now) => redrivePreviewData(state, data, now));
+    assert.equal(preview.valid, false);
+    assert.equal(preview.redaction, 'strict');
+    assert.equal(preview.variablePreview.title.subscriptions, 1);
+    assert.doesNotMatch(JSON.stringify(preview), /PRIVATE|10%|-90 个百分点|"successes"/);
+    assert.deepEqual(state, snapshot);
+  }
+  assert.match(redriveSubscriptionView(inbox, deliveredAt).inbox[0].digest.body, /PRIVATE_SUB 触发 成功率过低 10 次 10% -90 个百分点/);
 });
 
 test('custom digest previews bound subscriptions, reject arbitrary variables and derive differences only with enough evidence', () => {
@@ -141,7 +213,7 @@ test('pending previews include silenced changes without draining them and inbox 
   const due = nextSubscriptionAt(pending);
   const delivered = deliverRedriveReports(pending, history, due);
   const replay = { source: 'inbox', deliveredAt: due };
-  const result = previewRedriveDigest({ action: 'preview_template', template: withRates, previewData: replay }, due + DAY_MS,
+  const result = previewRedriveDigest({ action: 'preview_template', template: withRates, redaction: 'none', previewData: replay }, due + DAY_MS,
     (data, now) => redrivePreviewData(delivered, data, now));
   assert.equal(result.deliveredAt, due);
   assert.deepEqual(result.variablePreview.lines.map(line => line.values.samples), [null, null]);
@@ -214,11 +286,11 @@ test('digest measurement snapshots retain zeros and recoveries after reports rot
 });
 
 test('rate digests mark missing comparison samples only on visible lines and keep the default literal stable', () => {
-  const sample = previewRedriveDigest({ action: 'validate_template', template: withRates }, monday);
+  const sample = previewRedriveDigest({ action: 'validate_template', template: withRates, redaction: 'none' }, monday);
   assert.equal(sample.valid, true);
   assert.deepEqual(sample.digest.fallbacks, [{ line: 3, variables: ['delta'] }]);
   assert.match(sample.digest.body, /3 次 100% 不可比$/);
-  const capped = previewRedriveDigest({ action: 'preview_template', template: { ...withRates, maxLines: 2 } }, monday);
+  const capped = previewRedriveDigest({ action: 'preview_template', redaction: 'none', template: { ...withRates, maxLines: 2 } }, monday);
   assert.equal(capped.digest.fallbacks, undefined);
   const initial = updateRedriveSubscriptions(empty, { ...subscribe, minimumSamples: 1 }, monday - 1);
   const configured = updateRedriveSubscriptions(initial, { action: 'set_template',

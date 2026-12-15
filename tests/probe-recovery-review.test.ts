@@ -3,7 +3,7 @@ import test from 'node:test';
 import { AUDIT_RETENTION_MS } from '../src/audit-log';
 import { DAY_MS } from '../src/free-policy';
 import { allocateProbes, authorizeProbeRecovery, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
-import { normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
+import { calibrateReviewSensitivity, normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
   updateProbeRecoveryTags, updateReviewSensitivity } from '../src/probe-recovery-review';
 import { PublicError } from '../src/util';
 
@@ -477,4 +477,107 @@ test('sensitivity changes recompute flips and spikes over existing edits while r
   state = { ...configured, tagEdits: configured.tagEdits.slice(1) };
   assert.equal(read().partial, true);
   assert.deepEqual(read().anomalies, []);
+});
+
+const calibrationStart = Date.parse('2026-12-15T00:00:00Z');
+const calibrationEnd = calibrationStart + 6 * DAY_MS;
+
+function calibrationFixture(volumes: number[], flips = 1) {
+  let state = normalizeProbeRecoveryReviews(undefined, calibrationStart);
+  let auditId = 100;
+  for (const [day, volume] of volumes.entries()) {
+    const at = calibrationStart + day * DAY_MS;
+    for (let index = 0; index < volume; index++) {
+      state = recordProbeRecoveryReview(state, undefined, 1, 2, false, ++auditId, at);
+      for (let revision = 0; revision < (index ? 1 : flips); revision++) {
+        const tags = revision % 2 ? [] : ['confirmed'];
+        state = updateProbeRecoveryTags(state, { auditId, expectedRevision: revision, tags }, at + revision)!;
+      }
+    }
+  }
+  return state;
+}
+
+test('calibration replays both thresholds on the last six complete days and offers a versioned, read-only proposal', () => {
+  let state = calibrationFixture([1, 0, 1, 1, 0, 3]);
+  state = updateProbeRecoveryTags(state, { auditId: 106, expectedRevision: 1, tags: [] }, calibrationEnd - 1)!;
+  const snapshot = structuredClone(state);
+  const result = calibrateReviewSensitivity(state, calibrationEnd);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.from, calibrationStart);
+  assert.equal(result.through, calibrationEnd - 1);
+  assert.equal(result.activeDays, 4);
+  assert.equal(result.edits, 7);
+  assert.equal(result.reviews, 6);
+  assert.deepEqual(result.baseline, { flipPeak: 1, tagVolume: 1, volumeDeviation: 0 });
+  assert.deepEqual(result.proposal, sensitive);
+  assert.deepEqual(result.replay, {
+    current: { rapid_flip: 0, added_spike: 0, removed_spike: 0 },
+    proposed: { rapid_flip: 0, added_spike: 1, removed_spike: 0 },
+  });
+  assert.doesNotMatch(JSON.stringify(result), /auditId|sourceId|nodeId|tagEdits|confirmed|entries|private-/);
+  assert.deepEqual(state, snapshot);
+  const today = updateProbeRecoveryTags(state, { auditId: 106, expectedRevision: 2, tags: ['confirmed'] }, calibrationEnd)!;
+  assert.deepEqual(calibrateReviewSensitivity(today, calibrationEnd), result);
+  const restarted = normalizeProbeRecoveryReviews(JSON.parse(JSON.stringify(today)), calibrationEnd + 10_000);
+  assert.deepEqual(calibrateReviewSensitivity(restarted, calibrationEnd + 10_000), result);
+  const applied = updateReviewSensitivity(restarted, result.proposal!)!;
+  const replayed = calibrateReviewSensitivity(applied, calibrationEnd);
+  assert.deepEqual(replayed.replay?.current, result.replay?.proposed);
+  assert.equal(replayed.proposal?.expectedRevision, 1);
+  assert.equal(updateReviewSensitivity(applied, result.proposal!), applied);
+  const manual = updateReviewSensitivity(restarted, { ...sensitive, rapidFlipThreshold: 7 })!;
+  assert.equal(updateReviewSensitivity(manual, result.proposal!), null);
+  assert.equal(calibrateReviewSensitivity(restarted, calibrationEnd + AUDIT_RETENTION_MS).status, 'insufficient_history');
+});
+
+test('calibration excludes incomplete days, sparse samples, missing tag edits and potentially evicted reviews', () => {
+  const sparse = calibrationFixture([1, 1, 1]);
+  const atLimit = calibrationFixture([16, 16, 16]);
+  const enough = calibrationFixture([2, 2, 2]);
+  const single = calibrationFixture([1], 2);
+  let repeated = single;
+  for (let revision = 2; revision < 6; revision++) {
+    repeated = updateProbeRecoveryTags(repeated, { auditId: 101, expectedRevision: revision,
+      tags: revision % 2 ? [] : ['confirmed'] }, calibrationStart + Math.floor(revision / 2) * DAY_MS)!;
+  }
+  for (const sample of [sparse, repeated, calibrationFixture([3, 3]), calibrationFixture([0, 0, 0, 0, 0, 0, 8])]) {
+    const report = calibrateReviewSensitivity(sample, calibrationEnd);
+    assert.equal(report.status, 'insufficient_history');
+    assert.equal(report.baseline, null);
+    assert.equal(report.proposal, null);
+    assert.equal(report.replay, null);
+  }
+  assert.equal(calibrateReviewSensitivity(enough, calibrationEnd).status, 'ready');
+  for (const sample of [atLimit, { ...enough, tagEdits: enough.tagEdits.slice(1) }, calibrationFixture([1, 1, 1], 44)]) {
+    const report = calibrateReviewSensitivity(sample, calibrationEnd);
+    assert.equal(report.status, 'partial_history');
+    assert.equal(report.proposal, null);
+    assert.equal(report.replay, null);
+  }
+});
+
+test('calibration counts distinct reviews per direction, clips thresholds and resists a day of repeated toggles', () => {
+  const state = calibrationFixture([1, 10, 20], 11);
+  const result = calibrateReviewSensitivity(state, calibrationEnd);
+  assert.equal(result.status, 'ready');
+  assert.deepEqual(result.baseline, { flipPeak: 11, tagVolume: 10, volumeDeviation: 9 });
+  assert.deepEqual(result.proposal, { ...sensitive, rapidFlipThreshold: 10, spikeMinimum: 11, spikePeakMargin: 8 });
+  assert.equal(result.replay?.proposed.rapid_flip, 3);
+  let high = calibrationFixture([20]);
+  for (let revision = 1; revision < 3; revision++) {
+    for (const entry of high.entries) {
+      high = updateProbeRecoveryTags(high, { auditId: entry.auditId, expectedRevision: revision,
+        tags: revision === 1 ? [] : ['confirmed'] }, calibrationStart + DAY_MS * revision)!;
+    }
+  }
+  assert.equal(calibrateReviewSensitivity(high, calibrationEnd).proposal?.spikeMinimum, 16);
+  let burst = calibrationFixture([2, 2, 2]);
+  for (let revision = 1; revision <= 25; revision++) {
+    burst = updateProbeRecoveryTags(burst, { auditId: 106, expectedRevision: revision,
+      tags: revision % 2 ? [] : ['confirmed'] }, calibrationStart + 2 * DAY_MS + revision)!;
+  }
+  const robust = calibrateReviewSensitivity(burst, calibrationEnd);
+  assert.deepEqual(robust.proposal, { ...sensitive, spikeMinimum: 3 });
+  assert.equal(robust.replay?.proposed.rapid_flip, 1);
 });
