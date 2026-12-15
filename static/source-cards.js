@@ -24,8 +24,10 @@
   const REPORT_TEMPLATE_SHARE_LIMIT = 2048;
   const REPORT_TEMPLATE_LIBRARY_SCHEMA = 'subhub.report-template-library.v1';
   const REPORT_TEMPLATE_LIBRARY_LIMIT = 12;
+  const REPORT_TEMPLATE_LIBRARY_SIZE = 4096;
   const BULK_HISTORY_SCHEMA = 'subhub.report-template-bulk-history.v1';
   const BULK_HISTORY_LIMIT = 10;
+  const BULK_HISTORY_SIZE = 24 * 1024;
   const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
   const REPORT_RATES = ['status', 'health_percent'];
   const REPORT_TEMPLATES = new Map([
@@ -528,15 +530,34 @@
     return name.length > 40 || /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(name) ? '' : name;
   }
 
+  function validMoveId(value) {
+    return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+  }
+
+  function newMoveId() {
+    try {
+      const crypto = globalThis.crypto;
+      if (crypto.randomUUID) return crypto.randomUUID();
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      bytes[6] = (bytes[6] & 15) | 64;
+      bytes[8] = (bytes[8] & 63) | 128;
+      const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    } catch { return undefined; }
+  }
+
   function readReportTemplateLibrary(key) {
     try {
       if (!key) return null;
       const stored = globalThis.localStorage.getItem(key);
-      if (stored == null) return [];
-      if (typeof stored !== 'string' || stored.length > 4096) return null;
+      if (stored == null) return { entries: [], moves: [] };
+      if (typeof stored !== 'string' || stored.length > REPORT_TEMPLATE_LIBRARY_SIZE) return null;
       const data = JSON.parse(stored);
-      if (data?.schema !== REPORT_TEMPLATE_LIBRARY_SCHEMA || Object.keys(data).length !== 2 ||
+      if (data?.schema !== REPORT_TEMPLATE_LIBRARY_SCHEMA || Object.keys(data).length !== (data.moves === undefined ? 2 : 3) ||
           !Array.isArray(data.entries) || data.entries.length > REPORT_TEMPLATE_LIBRARY_LIMIT) return null;
+      const moves = data.moves === undefined ? data.entries.map(() => null) : data.moves;
+      if (!Array.isArray(moves) || moves.length !== data.entries.length ||
+          moves.some((move, index) => move !== null && (!validMoveId(move) || !data.entries[index]?.favorite))) return null;
       const names = new Set();
       const groups = new Map();
       for (const entry of data.entries) {
@@ -553,7 +574,7 @@
         }
         names.add(name.toLowerCase());
       }
-      return data.entries;
+      return { entries: data.entries, moves };
     } catch { return null; }
   }
 
@@ -562,19 +583,28 @@
       if (!key) return null;
       const raw = globalThis.localStorage.getItem(key);
       if (raw == null) return [];
-      if (typeof raw !== 'string' || raw.length > 24 * 1024) return null;
+      if (typeof raw !== 'string' || raw.length > BULK_HISTORY_SIZE) return null;
       const data = JSON.parse(raw);
       if (data?.schema !== BULK_HISTORY_SCHEMA || Object.keys(data).length !== 2 ||
           !Array.isArray(data.records) || data.records.length > BULK_HISTORY_LIMIT) return null;
+      const ids = new Set();
       for (const record of data.records) {
-        if (!integer(record?.at) || record.at > MAX_DATE || Object.keys(record).length !== 4 ||
+        const tracked = record?.id !== undefined;
+        if (tracked && (!validMoveId(record.id) || ids.has(record.id))) return null;
+        if (tracked) ids.add(record.id);
+        if (!integer(record?.at) || record.at > MAX_DATE || Object.keys(record).length !== (tracked ? 5 : 4) ||
             record.to !== safeReportTemplateName(record.to) || !integer(record.skipped) ||
             !Array.isArray(record.items) || !record.items.length || record.items.length + record.skipped > REPORT_TEMPLATE_LIBRARY_LIMIT) return null;
         const names = new Set();
+        const groups = new Map();
         for (const item of record.items) {
           const name = safeReportTemplateName(item?.name);
-          if (!name || name !== item.name || names.has(name.toLowerCase()) || Object.keys(item).length !== 2 ||
+          if (!name || name !== item.name || names.has(name.toLowerCase()) || Object.keys(item).length !== (tracked ? 3 : 2) ||
+              (tracked && !REPORT_TEMPLATES.has(item.template)) ||
               item.from !== safeReportTemplateName(item.from) || item.from.toLowerCase() === record.to.toLowerCase()) return null;
+          const group = item.from.toLowerCase();
+          if (tracked && groups.has(group) && groups.get(group) !== item.from) return null;
+          groups.set(group, item.from);
           names.add(name.toLowerCase());
         }
       }
@@ -582,36 +612,110 @@
     } catch { return null; }
   }
 
-  function bulkHistoryPanel(key, current, beforeClear) {
+  const historyGroup = group => group ? `“${group}”` : '未分组';
+
+  function bulkHistoryPanel(key, { current, beforeChange, prepareUndo, restore }) {
     const panel = create('details');
     panel.className = 'source-card-template-history';
     panel.dataset.sourceCardRead = 'share-template-bulk-history';
     const summary = create('summary');
     const help = create('p');
-    help.textContent = `仅在本机为当前账号保留最近 ${BULK_HISTORY_LIMIT} 次成功的批量移动，最新的在前。删除模板后仍保留当时的名称和分组。历史不会写入分享码或报告。`;
+    help.textContent = `仅在本机为当前账号保留最近 ${BULK_HISTORY_LIMIT} 次成功的批量移动，最新的在前。撤销会核对整条记录，不受当前筛选限制，只恢复移动后未改动的收藏。删除模板后仍保留当时的名称和分组。历史不会写入分享码或报告。`;
     const list = create('div');
     list.dataset.sourceCardRead = 'share-template-bulk-history-list';
     const status = create('span');
     status.id = `source-card-bulk-history-status-${++groupSequence}`;
     status.setAttribute('role', 'status');
-    const clear = create('button');
-    const cancel = create('button');
-    for (const button of [clear, cancel]) {
+    function action(kind, label, description = status) {
+      const button = create('button');
       button.type = 'button';
       button.className = 'btn btn-ghost btn-sm';
-      button.setAttribute('aria-describedby', status.id);
+      button.dataset.sourceCardRead = `share-template-bulk-history-${kind}`;
+      button.setAttribute('aria-describedby', description.id);
+      button.textContent = label;
+      return button;
     }
-    clear.dataset.sourceCardRead = 'share-template-bulk-history-clear';
-    cancel.dataset.sourceCardRead = 'share-template-bulk-history-cancel';
-    cancel.textContent = '取消清空';
+    const clear = action('clear', '清空批量操作历史');
+    const cancel = action('cancel', '取消清空');
     panel.append(summary, help, list, status, clear, cancel);
     let displayed;
+    let pending;
 
     function reset() {
+      if (pending) {
+        pending.confirm.remove();
+        pending.cancel.remove();
+        pending.trigger.hidden = pending.trigger.disabled = false;
+        pending.feedback.textContent = '';
+        pending = undefined;
+      }
       if (cancel.hidden) return;
       clear.textContent = '清空批量操作历史';
       cancel.hidden = cancel.disabled = true;
       status.textContent = '';
+    }
+
+    function unchanged(operation) {
+      const records = readBulkHistory(key);
+      if (records && JSON.stringify(records) === JSON.stringify(displayed)) return true;
+      render(records, `历史已更改，已取消${operation}。请核对最新记录。`);
+      summary.focus();
+      return false;
+    }
+
+    function addUndo(row, record, title) {
+      const feedback = create('span');
+      feedback.className = 'source-card-template-undo';
+      feedback.id = `source-card-bulk-undo-${++groupSequence}`;
+      feedback.setAttribute('role', 'status');
+      row.appendChild(feedback);
+      if (!record.id) {
+        feedback.textContent = '此记录没有移动标识，仅供查看，无法安全撤销。';
+        return;
+      }
+      const trigger = action('undo', '撤销本次移动', feedback);
+      trigger.setAttribute('aria-label', `撤销本次移动 · ${title.textContent}`);
+      row.appendChild(trigger);
+
+      function undo(confirming) {
+        if (!current() || !trigger.isConnected || !unchanged('撤销')) return;
+        reset();
+        beforeChange();
+        status.textContent = '';
+        const plan = prepareUndo(record);
+        if (!plan || !plan.count) {
+          feedback.textContent = plan ? `没有可恢复的收藏。${plan.details}` : '本机模板库已更改或不可用，已取消撤销。请核对最新列表。';
+          trigger.focus();
+          return;
+        }
+        const counts = `${plan.count} 项收藏，跳过 ${record.items.length - plan.count} 项。`;
+        if (confirming) {
+          const message = `已恢复 ${counts}`;
+          feedback.textContent = restore(plan.next, message) ? message + plan.details : '无法写入本机模板库，撤销未执行。';
+          trigger.focus();
+          return;
+        }
+        feedback.textContent = `确定撤销本次移动？将恢复 ${counts}${plan.details}`;
+        const confirm = action('undo-confirm', '确认撤销', feedback);
+        const cancelUndo = action('undo-cancel', '取消撤销', feedback);
+        confirm.addEventListener('click', () => {
+          if (pending?.confirm === confirm && confirm.isConnected) undo(true);
+        });
+        cancelUndo.addEventListener('click', () => {
+          if (!current() || pending?.cancel !== cancelUndo || !cancelUndo.isConnected) return;
+          reset();
+          feedback.textContent = '已取消撤销。';
+          trigger.focus();
+        });
+        trigger.hidden = trigger.disabled = true;
+        pending = { trigger, feedback, confirm, cancel: cancelUndo };
+        row.append(confirm, cancelUndo);
+        cancelUndo.focus();
+      }
+      trigger.addEventListener('click', () => { if (!trigger.disabled) undo(false); });
+      row.addEventListener('toggle', () => {
+        if (!row.open && pending?.trigger === trigger) reset();
+      });
     }
 
     function render(records, message = '') {
@@ -622,7 +726,6 @@
       status.textContent = !records ? '无法读取批量操作历史或格式无效，已停止写入以保护原数据。'
         : message || (records.length ? '' : '暂无批量移动记录。');
       list.replaceChildren();
-      const groupLabel = group => group ? `“${group}”` : '未分组';
       for (const record of records || []) {
         const row = create('details');
         row.open = record === records[0];
@@ -631,31 +734,37 @@
         time.dateTime = new Date(record.at).toISOString();
         time.textContent = time.dateTime.replace('T', ' ').replace('Z', ' UTC');
         const counts = create('span');
-        counts.textContent = `移动 ${record.items.length} 项至${groupLabel(record.to)}，跳过 ${record.skipped} 项`;
+        counts.textContent = `移动 ${record.items.length} 项至${historyGroup(record.to)}，跳过 ${record.skipped} 项`;
         title.append(time, counts);
         const items = create('dl');
         for (const item of record.items) {
           const name = create('dt');
           name.textContent = item.name;
           const change = create('dd');
-          change.textContent = `从${groupLabel(item.from)}移至${groupLabel(record.to)}`;
+          change.textContent = `从${historyGroup(item.from)}移至${historyGroup(record.to)}`;
           items.append(name, change);
         }
         row.append(title, items);
+        addUndo(row, record, title);
         list.appendChild(row);
       }
     }
 
-    function record(to, changed, skipped) {
+    function record(id, to, changed, skipped) {
       const records = readBulkHistory(key);
       if (!records) {
         render(null);
         return false;
       }
-      const items = changed.map(entry => ({ name: entry.name, from: entry.group || '' }));
-      const next = [{ at: Date.now(), to, skipped, items }, ...records].slice(0, BULK_HISTORY_LIMIT);
+      const items = changed.map(entry => ({ name: entry.name, from: entry.group || '', template: id ? entry.template : undefined }));
+      const next = [{ id, at: Date.now(), to, skipped, items }, ...records].slice(0, BULK_HISTORY_LIMIT);
+      const serialized = JSON.stringify({ schema: BULK_HISTORY_SCHEMA, records: next });
+      if (serialized.length > BULK_HISTORY_SIZE || (id && records.some(record => record.id === id))) {
+        render(records, '本次历史超出存储限制或标识重复，原历史未更改。');
+        return false;
+      }
       try {
-        globalThis.localStorage.setItem(key, JSON.stringify({ schema: BULK_HISTORY_SCHEMA, records: next }));
+        globalThis.localStorage.setItem(key, serialized);
       } catch {
         render(records, '无法保存本次历史，请检查浏览器存储权限与容量。');
         return false;
@@ -665,25 +774,20 @@
     }
 
     clear.addEventListener('click', () => {
-      if (!current() || clear.disabled || !clear.isConnected) return;
-      const records = readBulkHistory(key);
-      if (!records || JSON.stringify(records) !== JSON.stringify(displayed)) {
-        render(records, '历史已更改，已取消清空。请核对最新记录。');
-        summary.focus();
-        return;
-      }
+      if (!current() || clear.disabled || !clear.isConnected || !unchanged('清空')) return;
       if (cancel.hidden) {
-        beforeClear();
+        reset();
+        beforeChange();
         clear.textContent = '确认清空历史';
         cancel.hidden = cancel.disabled = false;
-        status.textContent = `确定清空当前账号的 ${records.length} 条历史？此操作无法撤销，不会更改模板或分组。`;
+        status.textContent = `确定清空当前账号的 ${displayed.length} 条历史？此操作无法撤销，不会更改模板或分组。`;
         cancel.focus();
         return;
       }
       try {
         globalThis.localStorage.removeItem(key);
       } catch {
-        render(records, '无法清空历史，请检查浏览器存储权限。');
+        render(displayed, '无法清空历史，请检查浏览器存储权限。');
         clear.focus();
         return;
       }
@@ -697,10 +801,10 @@
       clear.focus();
     });
     panel.addEventListener('keydown', event => {
-      if (event.key !== 'Escape' || event.isComposing || cancel.hidden) return;
+      if (event.key !== 'Escape' || event.isComposing || (!pending && cancel.hidden)) return;
       event.preventDefault();
       event.stopPropagation();
-      cancel.click();
+      (pending?.cancel || cancel).click();
     });
     panel.addEventListener('toggle', () => {
       if (!panel.open) reset();
@@ -804,9 +908,7 @@
         history.reset();
         if (removing && button !== remove) resetDeletion();
         if (pendingMove && button !== bulkConfirm && button !== bulkCancel) resetBulkPreview();
-        const fresh = readReportTemplateLibrary(key);
-        if (!fresh || JSON.stringify(fresh) !== JSON.stringify(entries)) {
-          load(fresh, '', '本机模板库已更改，操作已取消。请核对最新列表后重试。');
+        if (!unchangedLibrary()) {
           if (button === bulkConfirm || button === bulkCancel) bulkSummary.focus();
           return;
         }
@@ -842,7 +944,7 @@
     const bulkSummary = create('summary');
     bulkSummary.textContent = '批量整理收藏分组';
     const bulkHelp = create('span');
-    bulkHelp.textContent = '仅列出当前筛选可见的星标模板。更改筛选会清空勾选。批量移动成功后，本机会保留操作历史，可在下方查看和清空。';
+    bulkHelp.textContent = '仅列出当前筛选可见的星标模板。更改筛选会清空勾选。批量移动成功后，本机会保留操作历史，可在下方逐条查看、撤销或清空历史。';
     const bulkCount = create('span');
     bulkCount.dataset.sourceCardRead = 'share-template-bulk-count';
     bulkCount.setAttribute('aria-live', 'polite');
@@ -874,11 +976,15 @@
     bulkPanel.append(bulkHelp, bulkCount, bulkAll, bulkClear, bulkChoices, bulkLabel, bulkAssign, bulkUngroup,
       bulkPreview, bulkConfirm, bulkCancel);
     bulk.append(bulkSummary, bulkPanel);
-    const history = bulkHistoryPanel(key ? `${BULK_HISTORY_SCHEMA}.${layout.userKey}` : '',
-      () => current() && !library.disabled && layout.trendFile, () => {
+    const history = bulkHistoryPanel(key ? `${BULK_HISTORY_SCHEMA}.${layout.userKey}` : '', {
+      current: () => current() && !library.disabled && layout.trendFile,
+      beforeChange() {
         resetDeletion();
         resetBulkPreview();
-      });
+      },
+      prepareUndo,
+      restore: (next, message) => write(next, list.value, message, name.value),
+    });
     const remove = action('library-delete', '删除所选模板', entry => {
       if (removing === entry) {
         if (write(entries.filter(item => item !== entry), '', `已删除本机模板“${entry.name}”。`)) {
@@ -909,6 +1015,7 @@
     actions.append(favorite, use, share, remove, cancel);
     library.append(legend, filters, results, selectLabel, actions, grouping, nameLabel, saveCurrent, saveImport, bulk, status, history.panel);
     let entries;
+    let moves;
     let visible = [];
     let favoritesOnly = false;
     let removing;
@@ -920,18 +1027,50 @@
     const existing = value => entries?.find(entry => entry.name.toLowerCase() === value.toLowerCase());
     const groupKey = group => group ? `group:${group}` : 'ungrouped';
 
-    function targetGroup(input = groupName) {
-      const group = safeReportTemplateName(input.value);
+    function unchangedLibrary() {
+      const fresh = readReportTemplateLibrary(key);
+      if (fresh && JSON.stringify(fresh) === JSON.stringify({ entries, moves })) return true;
+      load(fresh, '', '本机模板库已更改，操作已取消。请核对最新列表后重试。');
+      return false;
+    }
+
+    function existingGroup(group) {
       return entries?.find(entry => entry.group?.toLowerCase() === group.toLowerCase())?.group || group;
     }
 
+    function targetGroup(input = groupName) {
+      return existingGroup(safeReportTemplateName(input.value));
+    }
+
+    function withGroup(entry, group) {
+      const updated = { name: entry.name, template: entry.template, favorite: true };
+      if (group) updated.group = group;
+      return updated;
+    }
+
     function moveEntries(changed, group) {
-      return entries.map(entry => {
-        if (!changed.includes(entry)) return entry;
-        const updated = { name: entry.name, template: entry.template, favorite: true };
-        if (group) updated.group = group;
-        return updated;
+      return entries.map(entry => changed.includes(entry) ? withGroup(entry, group) : entry);
+    }
+
+    function prepareUndo(record) {
+      if (!unchangedLibrary()) return null;
+      const next = [...entries];
+      let count = 0;
+      const details = record.items.map(item => {
+        const index = entries.findIndex(entry => entry.name === item.name);
+        const entry = entries[index];
+        const title = `“${item.name}”`;
+        if (!entry) return `${title}已删除或改名，跳过。`;
+        if (!entry.favorite) return `${title}已取消星标，跳过。`;
+        if (entry.template !== item.template) return `${title}模板类型已变，跳过。`;
+        if ((entry.group || '') !== record.to) return `${title}分组已变，跳过。`;
+        if (moves[index] !== record.id) return `${title}已更新、被替换或再次移动，跳过。`;
+        const group = existingGroup(item.from);
+        next[index] = withGroup(entry, group);
+        count++;
+        return `${title}从${historyGroup(record.to)}恢复到${historyGroup(group)}。`;
       });
+      return { next, count, details: details.join('\n') };
     }
 
     const destination = group => group ? `移入“${group}”` : '移回未分组';
@@ -1009,8 +1148,10 @@
       }
       resetBulkPreview();
       const message = `已将 ${changed.length} 项收藏${destination(group)}。`;
-      if (write(moveEntries(changed, group), list.value, message, name.value)) {
-        if (!history.record(group, changed, picked.length - changed.length)) status.textContent += '本次移动成功，但历史未保存，请检查本机存储。';
+      const moveId = newMoveId();
+      if (write(moveEntries(changed, group), list.value, message, name.value, moveId)) {
+        if (!history.record(moveId, group, changed, picked.length - changed.length)) status.textContent += '本次移动成功，但历史未保存，请检查本机存储。';
+        else if (!moveId) status.textContent += '浏览器无法生成移动标识，本次移动不可撤销。';
         (bulkAll.disabled ? groupFilter : bulkAll).focus();
       } else (group ? bulkAssign : bulkUngroup).focus();
     }
@@ -1062,7 +1203,8 @@
     }
 
     function load(next, selection, message, draft = selection) {
-      entries = next;
+      entries = next?.entries;
+      moves = next?.moves;
       const activeGroup = groupFilter.value || '';
       const groups = new Map((entries || []).filter(entry => entry.group).map(entry => [groupKey(entry.group), entry.group]));
       groupFilter.replaceChildren(option('', '不限分组'), option('ungrouped', '未分组收藏'));
@@ -1124,15 +1266,27 @@
       status.textContent = entries ? message || warning : '本机模板库不可用或格式无效，已锁定以保护原数据。仍可直接分享和应用模板。';
     }
 
-    function write(next, selection, message, draft) {
+    function write(next, selection, message, draft, moveId = null) {
+      const nextMoves = next.map(entry => {
+        const index = entries.indexOf(entry);
+        return index < 0 ? moveId : moves[index];
+      });
+      const data = { schema: REPORT_TEMPLATE_LIBRARY_SCHEMA, entries: next };
+      if (nextMoves.some(Boolean)) data.moves = nextMoves;
+      const serialized = JSON.stringify(data);
+      if (serialized.length > REPORT_TEMPLATE_LIBRARY_SIZE) {
+        resetDeletion();
+        status.textContent = '本机模板库超出容量限制，原模板未更改。';
+        return false;
+      }
       try {
-        globalThis.localStorage.setItem(key, JSON.stringify({ schema: REPORT_TEMPLATE_LIBRARY_SCHEMA, entries: next }));
+        globalThis.localStorage.setItem(key, serialized);
       } catch {
         resetDeletion();
         status.textContent = '无法写入本机模板库。请检查浏览器存储权限与容量，原模板未更改。';
         return false;
       }
-      load(next, selection, message, draft);
+      load({ entries: next, moves: nextMoves }, selection, message, draft);
       return true;
     }
 
@@ -1337,7 +1491,7 @@
     const shareSummary = create('summary');
     shareSummary.textContent = '分享报告模板';
     const shareHelp = create('p');
-    shareHelp.textContent = '本机模板库按账号隔离，最多保存 12 项，仅记录名称、内置模板编号、星标和收藏分组。取消星标会移出分组，空组自动消失。分享码仅含模板配置，不含名称、星标、快照、分组名称或来源数据。';
+    shareHelp.textContent = '本机模板库按账号隔离，最多保存 12 项，仅记录名称、内置模板编号、星标、收藏分组和批量移动标识。取消星标会移出分组，空组自动消失。分享码仅含模板配置，不含名称、星标、快照、分组名称或来源数据。';
     const createShareCode = create('button');
     createShareCode.type = 'button';
     createShareCode.className = 'btn btn-ghost btn-sm';

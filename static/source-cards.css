@@ -99,6 +99,7 @@
 .source-card-template-history dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 6px 10px; margin: 0 0 10px; }
 .source-card-template-history dt { color: var(--text); font-weight: 600; }
 .source-card-template-history dd { margin: 0; }
+.source-card-template-history .source-card-template-undo:not(:empty) { padding: 8px; border-inline-start: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel)); white-space: pre-line; }
 .source-card-template-history .btn { margin: 0 4px 4px 0; max-width: 100%; }
 .source-card-template-library .btn[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); color: var(--text); font-weight: 650; }
 .source-card-template-library [data-source-card-read="share-template-results"] { color: var(--text-dim); font-variant-numeric: tabular-nums; }

@@ -30,6 +30,8 @@
   let trendExportState = null, trendPlan = null;
   let trendPreferencePrefix = '', trendPreferenceConflict = false;
   const trendPreferences = new Map();
+  const trendConflictLimit = 10;
+  const trendConflicts = [];
   const trendExportSchema = 'subhub.template-group-trend.v1';
   const trendFormats = new Map([['csv', 'CSV'], ['json', 'JSON']]);
   const trendIntervals = new Map([['5', '每 5 分钟'], ['60', '每小时'], ['1440', '每 24 小时']]);
@@ -1002,6 +1004,17 @@
     status.setAttribute('role', 'status');
     status.setAttribute('aria-atomic', 'true');
     sync.setAttribute('aria-live', 'polite');
+    const history = add('details', 'BatchTrendPreferenceHistory', '', null, group);
+    add('summary', 'BatchTrendPreferenceHistoryTitle', '', null, history);
+    add('p', 'BatchTrendPreferenceHistoryHelp', `仅本页保留当前账号最近 ${trendConflictLimit} 条冲突，按本机时间从新到旧排列。刷新、清空本页全部码或切换账号后清除。清空记录不影响当前选择和计划。`, null, history);
+    const list = add('ol', 'BatchTrendPreferenceHistoryList', '', null, history);
+    list.setAttribute('aria-labelledby', 'templateBatchTrendPreferenceHistoryTitle');
+    list.setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
+    add('button', 'BatchTrendPreferenceHistoryClear', '清空冲突记录', () => {
+      trendConflicts.length = 0;
+      renderTrendConflicts();
+      controls.BatchTrendPreferenceHistoryTitle.focus();
+    }, history).setAttribute('aria-controls', 'templateBatchTrendPreferenceHistoryList');
   }
 
   function storedTrendReminder(interval) {
@@ -1017,6 +1030,36 @@
   function trendPreferenceLabel(value, interval) {
     return value === null ? '默认（仅就绪时）' : value === undefined ? '无法读取' :
       validTrendReminder(value, interval) ? `已保存（${trendReminders.get(value)}）` : '偏好已损坏';
+  }
+
+  function renderTrendConflicts() {
+    controls.BatchTrendPreferenceHistoryTitle.textContent = `同步冲突记录 · ${trendConflicts.length} 条`;
+    controls.BatchTrendPreferenceHistoryClear.disabled = !trendConflicts.length;
+    controls.BatchTrendPreferenceHistoryList.tabIndex = trendConflicts.length ? 0 : -1;
+    controls.BatchTrendPreferenceHistoryList.replaceChildren(...trendConflicts.map(({ at, interval, choice, savedValue, result }) => {
+      const row = document.createElement('li');
+      row.textContent = `${new Date(at).toLocaleString()} · ${trendIntervals.get(interval)} · 本页「${trendReminders.get(choice)}」，本机${trendPreferenceLabel(savedValue, interval)} · ${result}`;
+      return row;
+    }));
+  }
+
+  function finishTrendConflict(result) {
+    if (trendPreferenceConflict && trendConflicts.length) trendConflicts[0].result = result;
+    trendPreferenceConflict = false;
+  }
+
+  function reviewTrendConflict(interval) {
+    const choice = controls.BatchTrendPlanReminder.value;
+    const savedValue = trendPreferences.get(interval);
+    if (!validTrendReminder(choice, interval) || (savedValue !== null && !validTrendReminder(savedValue, interval))) {
+      return finishTrendConflict('偏好不可用');
+    }
+    if (choice === storedTrendReminder(interval)) return finishTrendConflict('本机偏好已与本页一致');
+    finishTrendConflict('本机偏好再次变化');
+    trendPreferenceConflict = true;
+    trendConflicts.unshift({ at: Date.now(), interval, choice, savedValue, result: '待处理' });
+    if (trendConflicts.length > trendConflictLimit) trendConflicts.pop();
+    if (trendConflicts.length === 1) controls.BatchTrendPreferenceHistory.open = true;
   }
 
   function renderTrendPreferencePreview() {
@@ -1039,7 +1082,8 @@
     const choice = controls.BatchTrendPlanReminder.value;
     const available = savedValue === null || validTrendReminder(savedValue, current);
     const matches = available && choice === storedTrendReminder(current);
-    if (matches || !available) trendPreferenceConflict = false;
+    if (matches || !available) finishTrendConflict(matches ? '已手动选为本机偏好' : '本机偏好不可用');
+    renderTrendConflicts();
     const sync = controls.BatchTrendPreferenceSync;
     const state = !available ? '无法同步' : matches ? '已同步' : trendPreferenceConflict ? '同步冲突' : '尚未保存';
     sync.setAttribute('data-conflict', String(trendPreferenceConflict));
@@ -1057,7 +1101,7 @@
   }
 
   function loadTrendPreferences() {
-    trendPreferenceConflict = false;
+    finishTrendConflict('已切换周期');
     trendPreferences.clear();
     if (trendPreferencePrefix) {
       for (const interval of trendIntervals.keys()) trendPreferences.set(interval, readTrendPreference(interval));
@@ -1074,8 +1118,8 @@
     const current = controls.BatchTrendPlanInterval.value;
     const select = controls.BatchTrendPlanReminder;
     const previous = trendPreferences.get(current);
-    const keep = trendPlan || select.value !== storedTrendReminder(current) ||
-      (previous !== null && !validTrendReminder(previous, current));
+    const keep = batchShares.length && (trendPlan || select.value !== storedTrendReminder(current) ||
+      (previous !== null && !validTrendReminder(previous, current)));
     for (const interval of trendIntervals.keys()) {
       if (key === null || key === trendPreferencePrefix + interval) trendPreferences.set(interval, readTrendPreference(interval));
     }
@@ -1083,14 +1127,14 @@
     if (latest === previous) return renderTrendPreferencePreview();
     if (latest !== null && !validTrendReminder(latest, current)) return renderTrendPreferences('本页选择不变。');
     if (!keep) select.value = storedTrendReminder(current);
-    trendPreferenceConflict = select.value !== storedTrendReminder(current);
+    reviewTrendConflict(current);
     renderTrendPreferences(trendPreferenceConflict ? '其他标签页已更改提醒偏好，本页选择不变。' : '已同步其他标签页的提醒偏好。');
   }
 
   function checkTrendPreference(interval, latest) {
     if (latest === trendPreferences.get(interval)) return true;
     trendPreferences.set(interval, latest);
-    trendPreferenceConflict = true;
+    reviewTrendConflict(interval);
     renderTrendPreferences('本机提醒偏好已变化，未修改。请核对预览后重试。');
     return false;
   }
@@ -1102,7 +1146,7 @@
     const latest = readTrendPreference(interval);
     if (!checkTrendPreference(interval, latest)) return;
     if (latest !== null && !validTrendReminder(latest, interval)) return renderTrendPreferences('本页选择不变。');
-    trendPreferenceConflict = false;
+    finishTrendConflict(keep ? `已保留本页选择（${trendReminders.get(controls.BatchTrendPlanReminder.value)}）` : '已加载本机偏好');
     if (keep) return renderTrendPreferences('已保留本页选择，尚未保存。本机偏好未修改。');
     controls.BatchTrendPlanReminder.value = storedTrendReminder(interval);
     changeTrendReminder();
@@ -1144,6 +1188,7 @@
       return;
     }
     trendPreferences.set(interval, value);
+    finishTrendConflict(reset ? '已恢复默认' : `已覆盖本机偏好（${trendReminders.get(value)}）`);
     if (reset) controls.BatchTrendPlanReminder.value = '0';
     changeTrendReminder();
     status.textContent = `${trendIntervals.get(interval)}已${reset ? '恢复默认' : '保存提醒偏好'}（${trendReminders.get(value ?? '0')}）。`;
@@ -1657,6 +1702,8 @@
       trendPlan = null;
       controls.BatchTrendPlanFormat.value = 'csv';
       controls.BatchTrendPlanInterval.value = '60';
+      trendConflicts.length = 0;
+      controls.BatchTrendPreferenceHistory.open = false;
       loadTrendPreferences();
       renderTrendReminder();
       controls.BatchTrendPlanFormat.disabled = controls.BatchTrendPlanInterval.disabled = false;

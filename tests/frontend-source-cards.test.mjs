@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
@@ -1573,7 +1574,7 @@ test('report template library saves, updates, previews, copies and deletes accou
   assert.deepEqual(aliceList.children.map(option => option.value), ['']);
 });
 
-async function templateLibraryFixture(entries, denyWrites = false) {
+async function templateLibraryFixture(entries, denyWrites = false, crypto = webcrypto) {
   const schema = 'subhub.report-template-library.v1';
   const key = `${schema}.11ht1wn`;
   const storage = new Map();
@@ -1593,6 +1594,7 @@ async function templateLibraryFixture(entries, denyWrites = false) {
   };
   const view = trendDownloads({
     localStorage,
+    crypto,
     navigator: { clipboard: { writeText: async value => { copied.push(value); } } },
   });
   const box = sourceRows(view, ['library-source']);
@@ -2123,7 +2125,13 @@ test('bulk history keeps only successful changes with timestamps, original group
   assert.equal(list.children.length, 1);
   const timestamp = list.querySelector('time').dateTime;
   assert.match(timestamp, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
-  const initial = { at: Date.parse(timestamp), to: 'Café', skipped: 1, items: [{ name: '日报', from: '原组' }, { name: '周报', from: '' }] };
+  const [id, weeklyId, skippedId] = JSON.parse(localStorage.getItem('subhub.report-template-library.v1.11ht1wn')).moves;
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  assert.equal(weeklyId, id);
+  assert.equal(skippedId, null);
+  const initial = { id, at: Date.parse(timestamp), to: 'Café', skipped: 1, items: [
+    { name: '日报', from: '原组', template: 'risk' }, { name: '周报', from: '', template: 'summary' },
+  ] };
   assert.deepEqual(JSON.parse(localStorage.getItem(historyKey)), { schema: historySchema, records: [initial] });
   assert.match(list.textContent, /UTC.*移动 2 项至“Café”，跳过 1 项.*日报.*从“原组”移至“Café”.*周报.*从未分组移至“Café”/);
   assert.doesNotMatch(list.textContent, /未移动|工作组|library-source|alice/);
@@ -2131,6 +2139,8 @@ test('bulk history keeps only successful changes with timestamps, original group
   reader.control('report-json').click();
   assert.doesNotMatch(decodeURIComponent(control('code').value), /日报|周报|原组|Café|history/);
   assert.doesNotMatch(await view.files.at(-1).blob.text(), /日报|周报|原组|Café|history/);
+  assert.equal(decodeURIComponent(control('code').value).includes(id), false);
+  assert.equal((await view.files.at(-1).blob.text()).includes(id), false);
   moveAllFavorites(control, '');
   assert.match(list.children[0].textContent, /移动 3 项至未分组，跳过 0 项.*从“Café”移至未分组/);
   const saved = localStorage.getItem(historyKey);
@@ -2146,6 +2156,203 @@ test('bulk history keeps only successful changes with timestamps, original group
   assert.match(control('bulk-history-list').textContent, /从“原组”移至“Café”/);
   view.api.clear();
   assert.doesNotMatch(view.body.textContent, /日报|周报|原组|Café/);
+});
+
+test('bulk history previews and restores the selected older move across filters, preserving unrelated groups and original history', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '原组' };
+  const weekly = { name: '周报', template: 'summary', favorite: true };
+  const other = { name: '其他', template: 'changes', favorite: true, group: '其他组' };
+  const { view, reader, control, stored, writes, localStorage, switchUser } = await templateLibraryFixture([daily, weekly, other]);
+  const filter = value => {
+    control('search').value = value;
+    control('search').dispatch('input');
+  };
+  filter('报');
+  moveAllFavorites(control, '合并组');
+  filter('其他');
+  moveAllFavorites(control, '');
+  const saved = localStorage.getItem(historyKey);
+  switchUser('bob');
+  switchUser('alice');
+  await reader.read(view.files[0].blob);
+  const group = control('group-filter');
+  group.value = 'group:合并组';
+  group.dispatch('change');
+  filter('日报');
+  const row = control('bulk-history-list').children[1];
+  row.open = true;
+  const undo = row.querySelector('[data-source-card-read="share-template-bulk-history-undo"]');
+  undo.click();
+  const cancel = control('bulk-history-undo-cancel');
+  assert.equal(view.document.activeElement, cancel);
+  assert.equal(cancel.getAttribute('aria-describedby'), row.querySelector('[role="status"]').id);
+  assert.match(row.textContent, /将恢复 2 项收藏，跳过 0 项.*日报.*从“合并组”恢复到“原组”.*周报.*恢复到未分组/s);
+  const stale = control('bulk-history-undo-confirm');
+  cancel.dispatch('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(cancel.isConnected, true);
+  cancel.dispatch('keydown', { key: 'Escape' });
+  assert.equal(view.document.activeElement, undo);
+  assert.equal(cancel.isConnected, false);
+  undo.click();
+  stale.click();
+  control('bulk-history-undo-cancel').click();
+  assert.equal(view.document.activeElement, undo);
+  assert.match(row.textContent, /已取消撤销/);
+  assert.equal(writes.length, 2);
+  undo.click();
+  const confirm = control('bulk-history-undo-confirm');
+  confirm.click();
+  confirm.click();
+  assert.equal(view.document.activeElement, undo);
+  assert.match(row.textContent, /已恢复 2 项收藏，跳过 0 项.*日报.*恢复到“原组”.*周报.*恢复到未分组/s);
+  assert.equal(group.value, '');
+  assert.match(group.textContent, /原组/);
+  assert.equal(control('search').value, '日报');
+  assert.equal(localStorage.getItem(historyKey), saved);
+  assert.deepEqual(stored(), [daily, weekly, { name: '其他', template: 'changes', favorite: true }]);
+  undo.click();
+  assert.match(row.textContent, /没有可恢复的收藏/);
+  assert.equal(control('bulk-history-undo-confirm'), null);
+  assert.equal(writes.length, 3);
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  assert.deepEqual(stored(), [daily, weekly, other]);
+  assert.equal(writes.length, 4);
+});
+
+test('bulk undo uses random bytes when UUID generation is unavailable and explains untracked moves without browser crypto', async () => {
+  const entry = { name: '日报', template: 'full', favorite: true };
+  const fallback = await templateLibraryFixture([entry], false, { getRandomValues: bytes => webcrypto.getRandomValues(bytes) });
+  moveAllFavorites(fallback.control, '归档');
+  fallback.control('bulk-history-undo').click();
+  fallback.control('bulk-history-undo-confirm').click();
+  assert.deepEqual(fallback.stored(), [entry]);
+  const unavailable = await templateLibraryFixture([entry], false, null);
+  moveAllFavorites(unavailable.control, '归档');
+  assert.deepEqual(unavailable.stored(), [{ ...entry, group: '归档' }]);
+  assert.equal(unavailable.control('bulk-history-undo'), null);
+  assert.match(unavailable.view.body.textContent, /本次移动不可撤销/);
+});
+
+test('bulk undo skips later edits, unstars, deletions, same-name replacements and moves away and back, showing actual groups', async () => {
+  const entries = ['保留', '更新', '移走', '取消星标', '删除', '替换', '改类型'].map(name => ({ name, template: 'full', favorite: true, group: 'OPS' }));
+  const { control, reader, stored } = await templateLibraryFixture(entries);
+  moveAllFavorites(control, '新组');
+  const select = value => {
+    control('library').value = value;
+    control('library').dispatch('change');
+  };
+  const assign = value => {
+    control('group-name').value = value;
+    control('group-name').dispatch('input');
+    control('library-group').click();
+  };
+  select('更新');
+  control('save').click();
+  assign('ops');
+  select('移走');
+  assign('第三组');
+  assign('新组');
+  select('取消星标');
+  control('library-favorite').click();
+  for (const name of ['删除', '替换']) {
+    select(name);
+    control('library-delete').click();
+    control('library-delete').click();
+  }
+  control('name').value = '替换';
+  control('name').dispatch('input');
+  control('save').click();
+  control('library-favorite').click();
+  assign('新组');
+  select('改类型');
+  reader.control('report-template').value = 'risk';
+  reader.control('report-template').dispatch('change');
+  control('save').click();
+  const before = stored();
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  const result = control('bulk-history-list').querySelector('[role="status"]').textContent;
+  assert.match(result, /已恢复 1 项收藏，跳过 6 项.*“保留”从“新组”恢复到“ops”/);
+  assert.match(result, /“移走”已更新、被替换或再次移动/);
+  assert.match(result, /“替换”已更新、被替换或再次移动/);
+  assert.match(result, /“删除”已删除或改名/);
+  assert.match(result, /“取消星标”已取消星标/);
+  assert.match(result, /“改类型”模板类型已变/);
+  assert.deepEqual(stored(), [{ ...entries[0], group: 'ops' }, ...before.slice(1)]);
+});
+
+test('undo cancels on stale history, changed library, pending clear, filtering and account changes', async () => {
+  const daily = { name: '日报', template: 'full', favorite: true };
+  const { view, control, stored, localStorage, replace, switchUser, writes } = await templateLibraryFixture([daily]);
+  moveAllFavorites(control, '一组');
+  const panel = control('bulk-history');
+  const preview = () => {
+    control('bulk-history-undo').click();
+    return control('bulk-history-undo-confirm');
+  };
+  const first = preview();
+  control('bulk-history-clear').click();
+  first.click();
+  const second = preview();
+  assert.equal(control('bulk-history-cancel').hidden, true);
+  control('search').dispatch('input');
+  second.click();
+  assert.equal(control('bulk-history-undo-confirm'), null);
+  const third = preview();
+  const saved = localStorage.getItem(historyKey);
+  const changed = saved.replace('一组', '外部分组');
+  localStorage.setItem(historyKey, changed);
+  third.click();
+  assert.match(panel.textContent, /历史已更改，已取消撤销/);
+  assert.equal(view.document.activeElement, panel.querySelector('summary'));
+  assert.equal(localStorage.getItem(historyKey), changed);
+  localStorage.setItem(historyKey, saved);
+  panel.open = true;
+  panel.dispatch('toggle');
+  const fourth = preview();
+  replace(stored());
+  fourth.click();
+  assert.match(panel.textContent, /本机模板库已更改或不可用，已取消撤销/);
+  assert.deepEqual(stored(), [{ ...daily, group: '一组' }]);
+  control('bulk-history-undo').click();
+  assert.equal(control('bulk-history-undo-confirm'), null);
+  assert.equal(writes.length, 1);
+  moveAllFavorites(control, '二组');
+  const detached = preview();
+  switchUser('bob');
+  detached.click();
+  assert.deepEqual(stored(), [{ ...daily, group: '二组' }]);
+  assert.doesNotMatch(view.body.textContent, /日报|一组|二组/);
+  assert.equal(writes.length, 2);
+});
+
+test('undo commits only the library and remains retryable after failed writes without changing legacy or original history', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '工作' };
+  const { control, stored, localStorage } = await templateLibraryFixture([daily]);
+  const legacy = { at: Date.now(), to: '', skipped: 0, items: [{ name: daily.name, from: '旧组' }] };
+  localStorage.setItem(historyKey, JSON.stringify({ schema: historySchema, records: [legacy] }));
+  moveAllFavorites(control, '');
+  const rows = control('bulk-history-list').children;
+  assert.match(rows[1].textContent, /旧组.*仅供查看/);
+  assert.equal(rows[1].querySelector('button'), null);
+  const saved = localStorage.getItem(historyKey);
+  assert.deepEqual(JSON.parse(saved).records[1], legacy);
+  const write = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('private-error'); };
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  assert.match(rows[0].textContent, /无法写入本机模板库，撤销未执行/);
+  assert.doesNotMatch(rows[0].textContent, /private-error|已恢复/);
+  assert.deepEqual(stored(), [{ name: daily.name, template: daily.template, favorite: true }]);
+  const keys = [];
+  localStorage.setItem = (key, value) => { keys.push(key); write(key, value); };
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  assert.deepEqual(keys, ['subhub.report-template-library.v1.11ht1wn']);
+  assert.equal(localStorage.getItem(historyKey), saved);
+  assert.deepEqual(stored(), [daily]);
+  assert.match(rows[0].textContent, /已恢复 1 项收藏/);
 });
 
 test('history clearing requires fresh confirmation and handles cancellation, storage conflicts and removal failures independently', async () => {
