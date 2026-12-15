@@ -32,6 +32,10 @@
   const trendPreferences = new Map();
   const trendConflictLimit = 10;
   const trendConflicts = [];
+  let trendConflictWindow = 'hours', trendConflictBucket = null;
+  const trendConflictResults = new Map([
+    ['pending', '待处理'], ['kept', '已保留本页'], ['loaded', '已加载本机'], ['other', '其他结束结果'],
+  ]);
   const trendExportSchema = 'subhub.template-group-trend.v1';
   const trendFormats = new Map([['csv', 'CSV'], ['json', 'JSON']]);
   const trendIntervals = new Map([['5', '每 5 分钟'], ['60', '每小时'], ['1440', '每 24 小时']]);
@@ -1006,10 +1010,11 @@
     sync.setAttribute('aria-live', 'polite');
     const history = add('details', 'BatchTrendPreferenceHistory', '', null, group);
     add('summary', 'BatchTrendPreferenceHistoryTitle', '', null, history);
-    add('p', 'BatchTrendPreferenceHistoryHelp', `仅本页保留当前账号最近 ${trendConflictLimit} 条冲突，按本机时间从新到旧排列。导出仅含 UTC 时间、周期、本页与本机提醒及处理结果。刷新、清空本页全部码或切换账号后清除。清空记录不影响当前选择和计划。`, null, history);
+    add('p', 'BatchTrendPreferenceHistoryHelp', `仅本页保留当前账号最近 ${trendConflictLimit} 条冲突，按本机时间从新到旧排列。趋势合并所有周期，不受分享码分组筛选影响。JSON 和 CSV 导出始终包含本页全部最近 ${trendConflictLimit} 条记录；清空也针对全部记录。导出仅含 UTC 时间、周期、本页与本机提醒及处理结果。刷新、清空本页全部码或切换账号后清除。清空记录不影响当前选择和计划。`, null, history);
+    buildTrendConflictChart(add, history);
     const list = add('ol', 'BatchTrendPreferenceHistoryList', '', null, history);
     list.setAttribute('aria-labelledby', 'templateBatchTrendPreferenceHistoryTitle');
-    list.setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
+    list.setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp templateBatchTrendPreferenceHistoryTrendSummary');
     const historyActions = add('div', 'BatchTrendPreferenceHistoryActions', '', null, history);
     historyActions.className = 'template-batch-trend-actions';
     add('button', 'BatchTrendPreferenceHistoryExportJson', '导出冲突记录 JSON', () => exportTrendConflicts('json'), historyActions)
@@ -1018,10 +1023,47 @@
       .setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
     add('button', 'BatchTrendPreferenceHistoryClear', '清空冲突记录', () => {
       trendConflicts.length = 0;
+      trendConflictWindow = 'hours';
       renderTrendConflicts();
       controls.BatchTrendPreferenceHistoryTitle.focus();
     }, historyActions).setAttribute('aria-controls', 'templateBatchTrendPreferenceHistoryList');
     add('p', 'BatchTrendPreferenceHistoryExportStatus', '', null, history).setAttribute('role', 'status');
+  }
+
+  function buildTrendConflictChart(add, history) {
+    const trend = add('div', 'BatchTrendPreferenceHistoryTrend', '', null, history);
+    trend.className = 'template-conflict-trend';
+    trend.setAttribute('role', 'group');
+    trend.setAttribute('aria-labelledby', 'templateBatchTrendPreferenceHistoryTrendTitle');
+    add('strong', 'BatchTrendPreferenceHistoryTrendTitle', '冲突趋势', null, trend);
+    add('p', 'BatchTrendPreferenceHistoryTrendHelp', '小时窗口从最新冲突的本机整点向前分桶；日窗口按本地日历日向前分桶，夏令时日可能有 23 或 25 小时。柱图按时间从早到晚排列，空柱表示该时段没有保留记录。其他结束结果包括覆盖、恢复默认、偏好再次变化等。点击或按回车、空格筛选列表，再次选择取消筛选。', null, trend);
+    const windowActions = add('div', 'BatchTrendPreferenceHistoryTrendWindows', '', null, trend);
+    windowActions.className = 'template-batch-trend-actions';
+    windowActions.setAttribute('role', 'group');
+    windowActions.setAttribute('aria-label', '冲突趋势时间窗口');
+    add('button', 'BatchTrendPreferenceHistoryTrendHours', '最近 6 小时', () => setTrendConflictWindow('hours'), windowActions)
+      .setAttribute('aria-pressed', 'true');
+    add('button', 'BatchTrendPreferenceHistoryTrendDays', '最近 7 天', () => setTrendConflictWindow('days'), windowActions)
+      .setAttribute('aria-pressed', 'false');
+    const chart = add('div', 'BatchTrendPreferenceHistoryTrendChart', '', null, trend);
+    chart.setAttribute('role', 'group');
+    chart.setAttribute('aria-label', '冲突记录时段柱图，选择柱子筛选下面的冲突列表');
+    chart.setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryTrendHelp templateBatchTrendPreferenceHistoryTrendSummary');
+    const legend = add('div', 'BatchTrendPreferenceHistoryTrendLegend', '', null, trend);
+    legend.className = 'template-conflict-legend';
+    for (const result of trendConflictResults.keys()) {
+      const item = document.createElement('span');
+      item.className = 'template-conflict-result-' + result;
+      legend.appendChild(item);
+    }
+    const summary = add('p', 'BatchTrendPreferenceHistoryTrendSummary', '', null, trend);
+    summary.setAttribute('role', 'status');
+    summary.setAttribute('aria-atomic', 'true');
+    add('button', 'BatchTrendPreferenceHistoryTrendAll', '显示全部记录', () => {
+      trendConflictBucket = null;
+      renderTrendConflictList();
+      controls.BatchTrendPreferenceHistoryList.focus();
+    }, trend).setAttribute('aria-controls', 'templateBatchTrendPreferenceHistoryList');
   }
 
   function storedTrendReminder(interval) {
@@ -1039,14 +1081,133 @@
       validTrendReminder(value, interval) ? `已保存（${trendReminders.get(value)}）` : '偏好已损坏';
   }
 
+  function setTrendConflictWindow(value) {
+    if (!['hours', 'days'].includes(value)) return;
+    trendConflictWindow = value;
+    trendConflictBucket = null;
+    renderTrendConflictList();
+  }
+
+  function trendConflictBuckets() {
+    const latest = trendConflicts.reduce((value, row) => Math.max(value, row.at), 0) || Date.now();
+    const latestDate = new Date(latest);
+    const isHours = trendConflictWindow === 'hours';
+    const count = isHours ? 6 : 7;
+    const buckets = [];
+    if (isHours) latestDate.setTime(latest - (latest - latestDate.getTimezoneOffset() * 60000) % shareHour);
+    for (let index = count - 1; index >= 0; index--) {
+      const start = new Date(latestDate);
+      if (isHours) start.setTime(start.getTime() - index * shareHour);
+      else {
+        start.setDate(start.getDate() - index);
+        start.setHours(0, 0, 0, 0);
+      }
+      buckets.push({ start: start.getTime(), rows: [], pending: 0, kept: 0, loaded: 0, other: 0 });
+    }
+    for (const row of trendConflicts) {
+      let bucket = null;
+      for (const candidate of buckets) {
+        if (row.at >= candidate.start) bucket = candidate;
+      }
+      if (!bucket) continue;
+      bucket.rows.push(row);
+      const result = row.result === '待处理' ? 'pending' : row.result.startsWith('已保留本页选择') ? 'kept' :
+        row.result === '已加载本机偏好' ? 'loaded' : 'other';
+      bucket[result]++;
+    }
+    return buckets;
+  }
+
+  function trendConflictBucketLabel(bucket) {
+    const start = new Date(bucket.start);
+    if (trendConflictWindow === 'days') return start.toLocaleDateString();
+    const offset = -start.getTimezoneOffset();
+    const sign = offset < 0 ? '-' : '+';
+    const hours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0');
+    const minutes = String(Math.abs(offset) % 60).padStart(2, '0');
+    return `${start.toLocaleDateString()} ${start.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })} UTC${sign}${hours}:${minutes}`;
+  }
+
+  function renderTrendConflictChart() {
+    const chart = controls.BatchTrendPreferenceHistoryTrendChart;
+    const activeBucket = document.activeElement?.conflictBucket;
+    const buckets = trendConflictBuckets();
+    if (trendConflictBucket !== null && !buckets.some(bucket => bucket.start === trendConflictBucket)) trendConflictBucket = null;
+    controls.BatchTrendPreferenceHistoryTrendHours.setAttribute('aria-pressed', String(trendConflictWindow === 'hours'));
+    controls.BatchTrendPreferenceHistoryTrendDays.setAttribute('aria-pressed', String(trendConflictWindow === 'days'));
+    const timezone = new Intl.DateTimeFormat().resolvedOptions().timeZone || '本机时区';
+    const maxCount = Math.max(1, ...buckets.map(bucket => bucket.rows.length));
+    const columns = buckets.map(bucket => {
+      const label = trendConflictBucketLabel(bucket);
+      const resultCounts = [...trendConflictResults].map(([result, name]) => `${name} ${bucket[result]} 条`).join(' · ');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'template-conflict-bucket';
+      button.conflictBucket = bucket.start;
+      button.setAttribute('aria-pressed', String(trendConflictBucket === bucket.start));
+      button.setAttribute('aria-label', `${label} · ${resultCounts} · 共 ${bucket.rows.length} 条`);
+      button.setAttribute('aria-controls', 'templateBatchTrendPreferenceHistoryList');
+      button.title = `${label} · ${resultCounts}`;
+      button.addEventListener('click', () => {
+        if (!Array.from(chart.children).includes(button)) return;
+        trendConflictBucket = trendConflictBucket === bucket.start ? null : bucket.start;
+        renderTrendConflictList();
+      });
+      const count = document.createElement('span');
+      count.className = 'template-conflict-bucket-count';
+      count.textContent = String(bucket.rows.length);
+      const bar = document.createElement('span');
+      bar.className = 'template-conflict-bucket-bar';
+      bar.setAttribute('aria-hidden', 'true');
+      for (const result of trendConflictResults.keys()) {
+        const fill = document.createElement('i');
+        fill.className = 'template-conflict-result-' + result;
+        fill.setAttribute('style', `height:${bucket[result] ? Math.max(3, Math.round(64 * bucket[result] / maxCount)) : 0}px`);
+        bar.appendChild(fill);
+      }
+      const period = document.createElement('span');
+      period.className = 'template-conflict-bucket-label';
+      period.textContent = trendConflictWindow === 'days' ? new Date(bucket.start).toLocaleDateString(undefined, { month: '2-digit', day: '2-digit' }) : label;
+      button.appendChild(count);
+      button.appendChild(bar);
+      button.appendChild(period);
+      return button;
+    });
+    chart.replaceChildren(...columns);
+    if (activeBucket !== undefined) {
+      (columns.find(button => button.conflictBucket === activeBucket) || controls.BatchTrendPreferenceHistoryTrendHours).focus();
+    }
+    const selected = buckets.find(bucket => bucket.start === trendConflictBucket);
+    const matching = selected ? selected.rows : trendConflicts;
+    const windowLabel = trendConflictWindow === 'hours' ? '最近 6 小时' : '最近 7 个本地自然日';
+    const selectionLabel = selected ? `${trendConflictBucketLabel(selected)} · 显示 ${matching.length} 条` : `显示全部 ${trendConflicts.length} 条`;
+    const chartCount = buckets.reduce((value, bucket) => value + bucket.rows.length, 0);
+    const endpointLabel = trendConflicts.length ? '截至最新冲突所在时段' : '截至当前本机时段';
+    const legend = controls.BatchTrendPreferenceHistoryTrendLegend;
+    [...trendConflictResults].forEach(([result, label], index) => {
+      const total = buckets.reduce((value, bucket) => value + bucket[result], 0);
+      legend.children[index].textContent = `${label} ${total}`;
+    });
+    const emptyLabel = trendConflicts.length ? '' : '暂无冲突记录，仅显示空时段 · ';
+    controls.BatchTrendPreferenceHistoryTrendSummary.textContent = `${emptyLabel}${windowLabel} · ${endpointLabel} · ${timezone}（本机时区） · 合并所有周期 · 图内 ${chartCount} 条，窗口外 ${trendConflicts.length - chartCount} 条 · ${selectionLabel} · 导出始终包含全部 ${trendConflicts.length} 条最近记录。`;
+    controls.BatchTrendPreferenceHistoryTrendAll.disabled = trendConflictBucket === null;
+    return matching;
+  }
+
   function renderTrendConflicts() {
+    if (!trendConflicts.length) trendConflictBucket = null;
     controls.BatchTrendPreferenceHistoryTitle.textContent = `同步冲突记录 · ${trendConflicts.length} 条`;
     controls.BatchTrendPreferenceHistoryClear.disabled = !trendConflicts.length;
     controls.BatchTrendPreferenceHistoryExportJson.disabled = !trendConflicts.length;
     controls.BatchTrendPreferenceHistoryExportCsv.disabled = !trendConflicts.length;
     controls.BatchTrendPreferenceHistoryExportStatus.textContent = trendConflicts.length ? '' : '暂无可导出的冲突记录。';
-    controls.BatchTrendPreferenceHistoryList.tabIndex = trendConflicts.length ? 0 : -1;
-    controls.BatchTrendPreferenceHistoryList.replaceChildren(...trendConflicts.map(({ at, interval, choice, savedValue, result }) => {
+    renderTrendConflictList();
+  }
+
+  function renderTrendConflictList() {
+    const visible = renderTrendConflictChart();
+    controls.BatchTrendPreferenceHistoryList.tabIndex = visible.length ? 0 : -1;
+    controls.BatchTrendPreferenceHistoryList.replaceChildren(...visible.map(({ at, interval, choice, savedValue, result }) => {
       const row = document.createElement('li');
       row.textContent = `${new Date(at).toLocaleString()} · ${trendIntervals.get(interval)} · 本页「${trendReminders.get(choice)}」，本机${trendPreferenceLabel(savedValue, interval)} · ${result}`;
       return row;
@@ -1744,6 +1905,8 @@
       controls.BatchTrendPlanFormat.value = 'csv';
       controls.BatchTrendPlanInterval.value = '60';
       trendConflicts.length = 0;
+      trendConflictWindow = 'hours';
+      trendConflictBucket = null;
       controls.BatchTrendPreferenceHistory.open = false;
       loadTrendPreferences();
       renderTrendReminder();

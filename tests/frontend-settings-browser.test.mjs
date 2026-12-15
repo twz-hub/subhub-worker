@@ -1879,6 +1879,136 @@ test('opening a trend preview shows the exact SVG and CSV and refreshes while sw
   assert.deepEqual(view.calls, []);
 });
 
+function customDecisionChart(view) {
+  const records = reminderDecisions(view);
+  const chart = records.history.querySelector('.settings-decision-trend');
+  const template = chart.querySelector('#settingsDecisionChartTemplate');
+  const editor = chart.querySelector('.settings-chart-style');
+  const preview = chart.querySelector('.settings-decision-preview');
+  const [save, load, reset] = editor.querySelectorAll('button');
+  const [svg, csv] = chart.querySelectorAll('[data-decision-chart]');
+  const field = key => editor.querySelector(`[data-chart-style="${key}"]`);
+  const choose = value => { template.value = value; template.dispatch('change'); };
+  choose('custom');
+  return { records, chart, editor, preview, save, load, reset, svg, csv, field, choose,
+    change(key, value) {
+      const control = field(key);
+      if (control.type === 'checkbox') control.checked = value;
+      else control.value = value;
+      control.dispatch('change');
+    },
+  };
+}
+
+const chartStyleKey = 'subhub.reminder-chart-style.v1.admin%20one';
+
+test('custom trend template controls order, visible periods, selection and colors in both previews and downloads', async () => {
+  const storage = auditStorage();
+  const midnight = Date.UTC(2026, 4, 1);
+  const rows = ['local', 'import', 'import'].map((decision, index) => ({
+    decision, time: index === 2 ? midnight - 1 : midnight, field: 'node', before: '0', incoming: '10',
+  }));
+  storage.setItem('subhub.reminder-decisions.v1.admin%20one', JSON.stringify(rows));
+  const view = auditFixture({ storage });
+  const { records, chart, editor, preview, choose, change, svg, csv } = customDecisionChart(view);
+  assert.equal(editor.hidden, false);
+  chart.querySelectorAll('[data-decision-time]')[5].dispatch('click');
+  preview.open = true;
+  preview.dispatch('toggle');
+  change('mode', 'percent');
+  change('color', 'green');
+  change('empty', false);
+  change('mark', false);
+  change('newest', true);
+  assert.match(chart.querySelector('#settingsDecisionChartScope').textContent, /导出 2 个时段，最新在前，省略空时段，隐藏选中标记/);
+  assert.equal(records.items().length, 1);
+  assert.equal(storage.getItem(chartStyleKey), null);
+  svg.dispatch('click');
+  csv.dispatch('click');
+  const image = await view.downloads[0].blob.text();
+  const table = await view.downloads[1].blob.text();
+  assert.equal(view.downloads[0].name, 'subhub-reminder-trend-day-custom-2026-05-01.svg');
+  assert.equal(decodeURIComponent(preview.querySelector('img').src.split(',')[1]), image);
+  assert.match(image, /取舍占比/);
+  assert.match(image, /#086353/);
+  assert.doesNotMatch(image, /#1856bd|已选|undefined|NaN/);
+  assert.equal(image.match(/transform="translate/g).length, 2);
+  assert.equal(preview.querySelector('pre').textContent, table);
+  assert.deepEqual(table.trim().split('\r\n'), [
+    'field,decision,unit,start_utc,import_percent,local_percent,total',
+    'all,all,day,2026-05-01T00:00:00.000Z,50.0,50.0,2',
+    'all,all,day,2026-04-30T00:00:00.000Z,100.0,0.0,1',
+  ]);
+  choose('full');
+  assert.equal(editor.hidden, true);
+  assert.match(preview.querySelector('pre').textContent, /import_count,local_count,total,selected/);
+  assert.equal(preview.querySelector('pre').textContent.trim().split('\r\n').length, 8);
+  choose('custom');
+  assert.equal(preview.querySelector('pre').textContent, table);
+  assert.equal(view.blobs.size, 0);
+  assert.deepEqual(view.calls, []);
+});
+
+test('custom chart style persists only on request, isolates accounts and guards stale or failed writes', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const controls = customDecisionChart(view);
+  await controls.records.preview('0', '60');
+  controls.records.apply.dispatch('click');
+  controls.change('mode', 'totals');
+  controls.change('empty', false);
+  controls.change('color', 'gray');
+  const write = storage.setItem;
+  storage.setItem = () => { throw new Error('quota'); };
+  controls.save.dispatch('click');
+  assert.match(controls.editor.textContent, /保存失败/);
+  storage.setItem = write;
+  controls.save.dispatch('click');
+  const saved = storage.getItem(chartStyleKey);
+  assert.deepEqual(JSON.parse(saved), [{ mode: 'totals', color: 'gray', empty: false, mark: true, newest: false }]);
+  const restored = customDecisionChart(auditFixture({ storage }));
+  assert.equal(restored.field('color').value, 'gray');
+  assert.equal(restored.field('empty').checked, false);
+  const other = customDecisionChart(auditFixture({ storage, user: 'bob' }));
+  assert.equal(other.field('color').value, 'blue');
+  controls.reset.dispatch('click');
+  assert.equal(controls.field('mode').value, 'full');
+  assert.equal(storage.getItem(chartStyleKey), saved);
+  storage.removeItem(chartStyleKey);
+  view.windowEvents.get('storage')({ key: chartStyleKey });
+  assert.match(controls.editor.textContent, /其他标签页已更新模板/);
+  controls.save.dispatch('click');
+  assert.match(controls.editor.textContent, /本机模板已变化/);
+  assert.equal(storage.getItem(chartStyleKey), null);
+  controls.load.dispatch('click');
+  controls.change('color', 'red"/><script>');
+  controls.save.dispatch('click');
+  controls.svg.dispatch('click');
+  assert.equal(view.downloads.length, 0);
+  assert.equal(storage.getItem(chartStyleKey), null);
+  controls.reset.dispatch('click');
+  view.SubHubSettingsBrowser.clear();
+  controls.save.dispatch('click');
+  assert.equal(storage.getItem(chartStyleKey), null);
+});
+
+test('a corrupt chart style is protected without disabling temporary customization', async () => {
+  const storage = auditStorage();
+  const corrupt = '[{"mode":"full","color":"invalid","empty":true,"mark":true,"newest":false}]';
+  storage.setItem(chartStyleKey, corrupt);
+  const view = auditFixture({ storage });
+  const controls = customDecisionChart(view);
+  await controls.records.preview('0', '60');
+  controls.records.apply.dispatch('click');
+  assert.match(controls.editor.textContent, /无法读取本机模板/);
+  assert.equal(controls.save.disabled, true);
+  controls.change('color', 'gray');
+  controls.save.dispatch('click');
+  controls.svg.dispatch('click');
+  assert.equal(storage.getItem(chartStyleKey), corrupt);
+  assert.match(await view.downloads[0].blob.text(), /#263238/);
+});
+
 test('trend files use the current hourly filters and guard empty, pending, stale or detached downloads', async () => {
   const storage = auditStorage();
   const key = 'subhub.reminder-decisions.v1.admin%20one';
@@ -2641,6 +2771,198 @@ test('batch group history keeps ten successful batches in this page and resets o
   assert.equal(history.querySelectorAll('details').length, 0);
   assert.doesNotMatch(history.textContent, /分组 11|period/);
   assert.equal(history.open, false);
+});
+
+function batchUndo(batch, index = 0) {
+  const box = batch.library.shelf.querySelector('.settings-share-history');
+  const row = box.querySelectorAll('details')[index];
+  const [trigger, confirm, cancel] = row.querySelectorAll('button');
+  const preview = row.querySelector('.settings-share-undo-review');
+  return { box, row, trigger, confirm, cancel, preview };
+}
+
+test('confirmed preset undo restores the original groups across filters in one write and cannot replay', () => {
+  const storage = batchStorage();
+  const before = JSON.parse(storage.getItem(shareLibraryKey));
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  batch.all.dispatch('click');
+  batch.prepare('group:甲');
+  batch.confirm.dispatch('click');
+  batch.library.source('generated');
+  const { box, row, trigger, confirm, preview } = batchUndo(batch);
+  const writes = [];
+  const write = storage.setItem;
+  storage.setItem = (key, text) => { writes.push(key); write(key, text); };
+  trigger.dispatch('click');
+  assert.equal(view.document.activeElement, confirm);
+  assert.equal(confirm.getAttribute('aria-describedby'), preview.id);
+  assert.match(preview.textContent, /将恢复 2 项，跳过 0 项/);
+  assert.match(preview.textContent, /收到的分享 · 组「乙」 · alerts, delta_alerts/);
+  assert.match(preview.textContent, /未分组 · records/);
+  assert.doesNotMatch(preview.textContent, /本机生成|period|subhub-alert/);
+  confirm.dispatch('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() { this.cancelBubble = true; } });
+  assert.equal(view.document.activeElement, trigger);
+  assert.equal(confirm.disabled, true);
+  confirm.dispatch('click');
+  assert.deepEqual(writes, []);
+  trigger.dispatch('click');
+  confirm.dispatch('click');
+  assert.deepEqual(JSON.parse(storage.getItem(shareLibraryKey)), before);
+  assert.deepEqual(writes, [shareLibraryKey]);
+  assert.equal(view.document.activeElement, row.querySelector('summary'));
+  assert.match(row.textContent, /已完整撤销，恢复 2 项，跳过 0 项/);
+  assert.equal(row.querySelector('button'), null);
+  assert.equal(batch.library.filter.value, 'generated');
+  assert.equal(batch.picks().length, 1);
+  trigger.dispatch('click');
+  confirm.dispatch('click');
+  box.querySelector('select').dispatch('change');
+  assert.match(box.textContent, /已完整撤销/);
+  assert.deepEqual(writes, [shareLibraryKey]);
+  assert.deepEqual(view.calls, []);
+});
+
+test('partial preset undo skips re-collected, manually moved back and removed entries', () => {
+  const storage = batchStorage();
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  batch.all.dispatch('click');
+  batch.prepare('new', '月底');
+  batch.confirm.dispatch('click');
+  batch.library.source('generated');
+  batch.library.moveTo('none');
+  batch.library.moveTo('group:月底');
+  batch.library.source('received');
+  batch.library.forget.dispatch('click');
+  batch.library.forget.dispatch('click');
+  batch.library.collectCode('alerts|alerts');
+  const { row, trigger, confirm, preview } = batchUndo(batch);
+  trigger.dispatch('click');
+  assert.match(preview.textContent, /将恢复 1 项，跳过 3 项/);
+  assert.match(preview.textContent, /跳过（预设已更新）/);
+  assert.match(preview.textContent, /跳过（已移除）/);
+  assert.match(preview.textContent, /跳过（已重新收录）/);
+  confirm.dispatch('click');
+  assert.match(row.textContent, /已部分撤销，恢复 1 项，跳过 3 项/);
+  const result = JSON.parse(storage.getItem(shareLibraryKey));
+  assert.deepEqual(result.map(item => item.group), ['月底', '月底', undefined]);
+  assert.equal(result[0].time, Date.UTC(2026, 4, 1));
+  assert.deepEqual(view.calls, []);
+});
+
+test('preset undo handles a no-longer-retained original group and permits no restore when all members changed', () => {
+  const storage = batchStorage();
+  const before = storage.getItem(shareLibraryKey);
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  batch.all.dispatch('click');
+  batch.prepare('group:乙');
+  batch.confirm.dispatch('click');
+  assert.doesNotMatch(batch.library.groups.textContent, /组「甲」/);
+  let undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  assert.match(undo.preview.textContent, /将恢复 3 项/);
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), before);
+  assert.match(batch.library.groups.textContent, /组「甲」/);
+  batch.all.dispatch('click');
+  batch.prepare('new', '之后');
+  batch.confirm.dispatch('click');
+  batch.all.dispatch('click');
+  batch.prepare('none');
+  batch.confirm.dispatch('click');
+  undo = batchUndo(batch, 1);
+  const { trigger, confirm, preview } = undo;
+  const snapshot = storage.getItem(shareLibraryKey);
+  trigger.dispatch('click');
+  assert.match(preview.textContent, /暂无可恢复的预设/);
+  assert.match(preview.textContent, /分组已变化/);
+  assert.equal(confirm.disabled, true);
+  confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), snapshot);
+  assert.deepEqual(view.calls, []);
+});
+
+test('successive preset undo restores the earlier move identity and protects against stale storage and failed writes', () => {
+  const storage = batchStorage();
+  const before = storage.getItem(shareLibraryKey);
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  for (const name of ['初次', '再次']) {
+    batch.all.dispatch('click');
+    batch.prepare('new', name);
+    batch.confirm.dispatch('click');
+  }
+  let undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  const write = storage.setItem;
+  const moved = storage.getItem(shareLibraryKey);
+  storage.setItem = () => { throw new Error('quota'); };
+  undo.confirm.dispatch('click');
+  assert.match(undo.preview.textContent, /撤销未写入/);
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  storage.setItem = write;
+  undo.trigger.dispatch('click');
+  undo.confirm.dispatch('click');
+  assert.ok(JSON.parse(storage.getItem(shareLibraryKey)).every(item => item.group === '初次'));
+  view.windowEvents.get('storage')({ key: shareLibraryKey });
+  undo = batchUndo(batch, 1);
+  undo.trigger.dispatch('click');
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), before);
+  batch.all.dispatch('click');
+  batch.prepare('new', '陈旧');
+  batch.confirm.dispatch('click');
+  undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  storage.setItem(shareLibraryKey, before);
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), before);
+  assert.match(batch.library.shelf.textContent, /分享库已变化/);
+  undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  assert.match(undo.preview.textContent, /暂无可恢复的预设/);
+  view.context.authEpoch++;
+  undo.confirm.dispatch('click');
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(undo.box.querySelectorAll('details').length, 0);
+  assert.equal(storage.getItem(shareLibraryKey), before);
+});
+
+test('new moves, filtering and removal confirmations expire any pending preset undo', () => {
+  const storage = batchStorage();
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  batch.all.dispatch('click');
+  batch.prepare('new', '完成');
+  batch.confirm.dispatch('click');
+  const moved = storage.getItem(shareLibraryKey);
+  let undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  batch.pick(0);
+  undo.confirm.dispatch('click');
+  assert.equal(undo.confirm.disabled, true);
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  undo.trigger.dispatch('click');
+  batch.library.forget.dispatch('click');
+  assert.equal(undo.confirm.disabled, true);
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  batch.library.cancelForget.dispatch('click');
+  undo.trigger.dispatch('click');
+  batch.library.source('received');
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  const [erase] = undo.box.querySelectorAll('button');
+  erase.dispatch('click');
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  erase.dispatch('click');
+  assert.equal(undo.box.querySelectorAll('details').length, 0);
+  assert.equal(storage.getItem(shareLibraryKey), moved);
 });
 
 test('batch preset moves preview only filtered shares and write one snapshot with unchanged IDs, fields and times', async () => {

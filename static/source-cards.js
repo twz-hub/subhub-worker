@@ -28,6 +28,7 @@
   const BULK_HISTORY_SCHEMA = 'subhub.report-template-bulk-history.v1';
   const BULK_HISTORY_LIMIT = 10;
   const BULK_HISTORY_SIZE = 24 * 1024;
+  const UNDO_STATS_SCHEMA = 'subhub.report-template-undo-stats.v1';
   const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
   const REPORT_RATES = ['status', 'health_percent'];
   const REPORT_TEMPLATES = new Map([
@@ -450,17 +451,21 @@
   }
 
   function downloadTrend(format, data) {
+    const report = data.schema === TREND_REPORT_SCHEMA || data.schema === REPORT_TEMPLATE_SCHEMA;
+    const suffix = data.template ? `-${data.template}` : '';
+    return downloadExport(format, data, `subhub-group-health-${report ? 'comparison' : 'trend'}${suffix}`, report ? comparisonReportCsv : trendExportCsv);
+  }
+
+  function downloadExport(format, data, filename, toCsv) {
     const anchor = create('a');
     if (!('download' in anchor) || typeof Blob !== 'function' || typeof globalThis.URL?.createObjectURL !== 'function' || typeof URL.revokeObjectURL !== 'function') return false;
-    const report = data.schema === TREND_REPORT_SCHEMA || data.schema === REPORT_TEMPLATE_SCHEMA;
-    const text = format === 'json' ? JSON.stringify(data, null, 2) : report ? comparisonReportCsv(data) : trendExportCsv(data);
+    const text = format === 'json' ? JSON.stringify(data, null, 2) : toCsv(data);
     const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
     const url = URL.createObjectURL(new Blob([text], { type }));
     if (!url) return false;
     try {
       anchor.href = url;
-      const suffix = data.template ? `-${data.template}` : '';
-      anchor.download = `subhub-group-health-${report ? 'comparison' : 'trend'}${suffix}.${format}`;
+      anchor.download = `${filename}.${format}`;
       anchor.hidden = true;
       document.body.appendChild(anchor);
       anchor.click();
@@ -621,6 +626,13 @@
     return time;
   }
 
+  function undoStatsCsv({ totals, batches }) {
+    const rows = batches.map(batch => ({ ...batch, ...totals }));
+    const columns = Object.keys(rows[0]);
+    const lines = rows.map(row => columns.map(column => csvCell(row[column])).join(','));
+    return `\ufeff${columns.join(',')}\r\n${lines.join('\r\n')}\r\n`;
+  }
+
   function bulkHistoryPanel(key, { current, beforeChange, prepareUndo, restore }) {
     const panel = create('details');
     panel.className = 'source-card-template-history';
@@ -635,7 +647,8 @@
     const totals = create('strong');
     totals.setAttribute('aria-live', 'polite');
     const scope = create('span');
-    scope.textContent = '仅统计当前账号在本页面板内成功撤销且仍在历史中的批次。跳过项仅计撤销时未恢复的收藏。刷新、切换账号或清空历史后统计重置。';
+    scope.id = `source-card-undo-stats-scope-${++groupSequence}`;
+    scope.textContent = '仅统计当前账号在本页面板内成功撤销且仍在历史中的批次。跳过项仅计撤销时未恢复的收藏。刷新、切换账号或清空历史后统计重置。导出仅含汇总、每批撤销结果与 UTC 时间，不含账号、分组、模板或移动标识。';
     stats.append(totals, scope);
     const list = create('div');
     list.dataset.sourceCardRead = 'share-template-bulk-history-list';
@@ -653,28 +666,62 @@
     }
     const clear = action('clear', '清空批量操作历史');
     const cancel = action('cancel', '取消清空');
+    const exportActions = create('div');
+    const exportStatus = create('span');
+    exportStatus.setAttribute('role', 'status');
+    const exportButtons = [];
+    let exportData;
+    for (const format of ['json', 'csv']) {
+      const button = action(`undo-stats-${format}`, `导出 ${format.toUpperCase()} 撤销统计`, scope);
+      button.addEventListener('click', () => {
+        if (!current() || button.disabled || !button.isConnected || !stats.contains(button) || !exportData?.batches.length || !unchanged('导出')) return;
+        try {
+          const started = downloadExport(format, exportData, 'subhub-report-template-undo-stats', undoStatsCsv);
+          exportStatus.textContent = started ? `已发起 ${format.toUpperCase()} 撤销统计下载。` : '当前浏览器不支持文件下载。';
+        } catch {
+          exportStatus.textContent = '撤销统计导出失败，请检查浏览器下载权限后重试。';
+        }
+      });
+      exportActions.appendChild(button);
+      exportButtons.push(button);
+    }
+    stats.append(exportActions, exportStatus);
     panel.append(summary, help, stats, list, status, clear, cancel);
     let displayed;
     let pending;
 
     function updateUndoStats() {
+      exportStatus.textContent = '';
+      exportData = null;
+      for (const button of exportButtons) button.disabled = !displayed || !undos.size;
       if (!displayed) {
         totals.textContent = '撤销统计暂不可用。';
         return;
       }
+      const batches = [];
       let restored = 0;
       let skipped = 0;
       let partial = 0;
-      for (const [id, result] of undos) {
-        if (!displayed.some(record => record.id === id)) {
-          undos.delete(id);
-          continue;
-        }
+      for (const record of displayed) {
+        const result = undos.get(record.id);
+        if (!result) continue;
+        batches.push({
+          undone_at_utc: new Date(result.at).toISOString(),
+          status: result.skipped ? '部分撤销' : '完整撤销',
+          restored_items: result.restored,
+          skipped_items: result.skipped,
+        });
         restored += result.restored;
         skipped += result.skipped;
         if (result.skipped) partial++;
       }
-      totals.textContent = `撤销统计 · 共 ${undos.size} 批，完整撤销 ${undos.size - partial} 批，部分撤销 ${partial} 批，实际恢复 ${restored} 项，撤销时跳过 ${skipped} 项。`;
+      const full = batches.length - partial;
+      exportData = {
+        schema: UNDO_STATS_SCHEMA,
+        totals: { total_batches: batches.length, full_batches: full, partial_batches: partial, total_restored_items: restored, total_skipped_items: skipped },
+        batches,
+      };
+      totals.textContent = `撤销统计 · 共 ${batches.length} 批，完整撤销 ${full} 批，部分撤销 ${partial} 批，实际恢复 ${restored} 项，撤销时跳过 ${skipped} 项。`;
     }
 
     function reset() {
@@ -773,6 +820,11 @@
 
     function render(records, message = '') {
       reset();
+      for (const record of displayed || []) {
+        if (!undos.has(record.id)) continue;
+        const retained = records?.find(item => item.id === record.id);
+        if (!retained || JSON.stringify(retained) !== JSON.stringify(record)) undos.delete(record.id);
+      }
       displayed = records;
       updateUndoStats();
       clear.disabled = !records?.length;

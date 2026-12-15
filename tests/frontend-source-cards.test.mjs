@@ -1592,11 +1592,12 @@ async function templateLibraryFixture(entries, denyWrites = false, crypto = webc
     },
     removeItem: name => storage.delete(name),
   };
-  const view = trendDownloads({
+  const downloadOptions = {
     localStorage,
     crypto,
     navigator: { clipboard: { writeText: async value => { copied.push(value); } } },
-  });
+  };
+  const view = trendDownloads(downloadOptions);
   const box = sourceRows(view, ['library-source']);
   const reader = trendReader(view);
   const switchUser = user => view.api.update(box, [{ id: 'library-source', group: '工作组' }], { user });
@@ -1604,7 +1605,7 @@ async function templateLibraryFixture(entries, denyWrites = false, crypto = webc
   view.button('json').click();
   await reader.read(view.files[0].blob);
   const control = kind => reader.control(`share-template-${kind}`);
-  return { view, reader, control, switchUser, stored, replace, copied, writes, localStorage };
+  return { view, reader, control, switchUser, stored, replace, copied, writes, localStorage, downloadOptions };
 }
 
 test('template search matches normalized names and built-in types, clears by keyboard and protects hidden selections', async () => {
@@ -2372,6 +2373,8 @@ test('bulk undo statistics count committed full and partial restores, excluding 
   undo();
   control('bulk-history-undo-confirm').click();
   assert.match(stats.textContent, /共 0 批.*实际恢复 0 项，撤销时跳过 0 项/);
+  assert.equal(control('bulk-history-undo-stats-json').disabled, true);
+  assert.equal(control('bulk-history-undo-stats-csv').disabled, true);
   assert.equal(list.querySelectorAll('time').length, 1);
   localStorage.setItem = write;
   undo();
@@ -2413,6 +2416,7 @@ test('bulk undo statistics follow retained history, successful clearing and the 
   assert.match(stats(), /共 1 批/);
   moveAllFavorites(control, '第十组');
   assert.match(stats(), /共 0 批/);
+  assert.equal(control('bulk-history-undo-stats-json').disabled, true);
   moveAndUndo();
   const clear = control('bulk-history-clear');
   clear.click();
@@ -2426,6 +2430,7 @@ test('bulk undo statistics follow retained history, successful clearing and the 
   clear.click();
   clear.click();
   assert.match(stats(), /共 0 批/);
+  assert.equal(control('bulk-history-undo-stats-csv').disabled, true);
   moveAndUndo();
   assert.match(stats(), /共 1 批/);
   switchUser('bob');
@@ -2433,6 +2438,123 @@ test('bulk undo statistics follow retained history, successful clearing and the 
   switchUser('alice');
   assert.match(stats(), /共 0 批/);
   assert.equal(control('bulk-history-list').children.length, 1);
+});
+
+test('bulk undo exports match panel totals and UTC outcomes without identifiers, private fields or storage writes', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '原组' };
+  const weekly = { ...daily, name: '周报' };
+  const skipped = { ...daily, name: '未移动', group: '归档' };
+  const { view, control, localStorage } = await templateLibraryFixture([daily, weekly, skipped]);
+  const stats = control('bulk-history-undo-stats');
+  const undo = () => {
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  };
+  moveAllFavorites(control, '归档');
+  undo();
+  moveAllFavorites(control, '归档');
+  control('library').value = weekly.name;
+  control('library').dispatch('change');
+  control('library-favorite').click();
+  undo();
+  moveAllFavorites(control, '未撤销');
+  const outcomes = control('bulk-history-list').querySelectorAll('.source-card-template-undo-result');
+  const partial = outcomes[1].querySelector('time').dateTime;
+  const full = outcomes[2].querySelector('time').dateTime;
+  assert.match(stats.textContent, /共 2 批，完整撤销 1 批，部分撤销 1 批，实际恢复 3 项，撤销时跳过 1 项/);
+  const changes = [];
+  localStorage.setItem = localStorage.removeItem = key => changes.push(key);
+  for (const format of ['json', 'csv']) {
+    const button = control(`bulk-history-undo-stats-${format}`);
+    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute('aria-describedby'), stats.querySelector('span').id);
+    button.focus();
+    button.click();
+    assert.equal(view.document.activeElement, button);
+    assert.match(stats.querySelector('[role="status"]').textContent, new RegExp(`已发起 ${format.toUpperCase()} 撤销统计下载`));
+    assert.equal(view.files.at(-1).name, `subhub-report-template-undo-stats.${format}`);
+  }
+  assert.deepEqual(changes, []);
+  const [, json, csv] = view.files;
+  assert.equal(json.blob.type, 'application/json;charset=utf-8');
+  assert.deepEqual(JSON.parse(await json.blob.text()), {
+    schema: 'subhub.report-template-undo-stats.v1',
+    totals: { total_batches: 2, full_batches: 1, partial_batches: 1, total_restored_items: 3, total_skipped_items: 1 },
+    batches: [
+      { undone_at_utc: partial, status: '部分撤销', restored_items: 1, skipped_items: 1 },
+      { undone_at_utc: full, status: '完整撤销', restored_items: 2, skipped_items: 0 },
+    ],
+  });
+  assert.equal(csv.blob.type, 'text/csv;charset=utf-8');
+  assert.deepEqual(Buffer.from(await csv.blob.arrayBuffer()).toString('utf8').split('\r\n'), [
+    '\ufeffundone_at_utc,status,restored_items,skipped_items,total_batches,full_batches,partial_batches,total_restored_items,total_skipped_items',
+    `"${partial}","部分撤销",1,1,2,1,1,3,1`, `"${full}","完整撤销",2,0,2,1,1,3,1`, '',
+  ]);
+});
+
+test('bulk undo export rechecks history, drops replaced batches and disables empty or unreadable results', async () => {
+  const { view, control, localStorage } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
+  const button = control('bulk-history-undo-stats-json');
+  assert.equal(button.disabled, true);
+  button.dispatch('click');
+  for (const group of ['第一组', '第二组']) {
+    moveAllFavorites(control, group);
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  }
+  const changed = localStorage.getItem(historyKey).replace('第一组', '另一组');
+  localStorage.setItem(historyKey, changed);
+  button.click();
+  assert.equal(view.files.length, 1);
+  assert.match(control('bulk-history').textContent, /历史已更改，已取消导出/);
+  assert.match(control('bulk-history-undo-stats').textContent, /共 1 批/);
+  assert.equal(localStorage.getItem(historyKey), changed);
+  button.click();
+  assert.equal(JSON.parse(await view.files[1].blob.text()).batches.length, 1);
+  localStorage.setItem(historyKey, '{invalid');
+  button.click();
+  assert.equal(button.disabled, true);
+  assert.match(control('bulk-history-undo-stats').textContent, /暂不可用/);
+  assert.equal(localStorage.getItem(historyKey), '{invalid');
+  assert.equal(view.files.length, 2);
+});
+
+test('bulk undo export retries failed downloads and blocks pending reads, detached controls and other accounts', async () => {
+  const { view, control, reader, switchUser, downloadOptions } = await templateLibraryFixture([{ name: '日报', template: 'full', favorite: true }]);
+  moveAllFavorites(control, '归档');
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  const button = control('bulk-history-undo-stats-csv');
+  const stats = control('bulk-history-undo-stats');
+  downloadOptions.blocked = true;
+  button.focus();
+  button.click();
+  assert.match(stats.textContent, /撤销统计导出失败.*重试/);
+  assert.doesNotMatch(stats.textContent, /private-browser-error/);
+  assert.equal(view.document.activeElement, button);
+  assert.equal(view.body.querySelector('a'), null);
+  downloadOptions.blocked = false;
+  button.click();
+  assert.match(stats.textContent, /已发起 CSV 撤销统计下载/);
+  assert.deepEqual(view.revoked, ['blob:test-0', 'blob:test-1', 'blob:test-2']);
+  const request = Promise.withResolvers();
+  await reader.read({ size: 10, text: () => request.promise });
+  button.dispatch('click');
+  request.resolve('invalid');
+  await new Promise(resolve => setImmediate(resolve));
+  reader.control('clear').click();
+  button.dispatch('click');
+  for (const user of ['bob', 'alice', '']) {
+    switchUser(user);
+    await reader.read(view.files[0].blob);
+    button.dispatch('click');
+    const current = control('bulk-history-undo-stats-csv');
+    assert.equal(current.disabled, true);
+    current.dispatch('click');
+  }
+  view.api.clear();
+  button.dispatch('click');
+  assert.equal(view.files.length, 2);
 });
 
 test('history clearing requires fresh confirmation and handles cancellation, storage conflicts and removal failures independently', async () => {
