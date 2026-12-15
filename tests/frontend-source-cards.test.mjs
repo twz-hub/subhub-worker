@@ -1582,15 +1582,17 @@ async function templateLibraryFixture(entries, denyWrites = false) {
   replace(entries);
   const copied = [];
   const writes = [];
-  const view = trendDownloads({
-    localStorage: {
-      getItem: name => storage.get(name) ?? null,
-      setItem(name, value) {
-        if (name === key) writes.push(value);
-        if (denyWrites && name === key) throw new Error('quota');
-        storage.set(name, value);
-      },
+  const localStorage = {
+    getItem: name => storage.get(name) ?? null,
+    setItem(name, value) {
+      if (name === key) writes.push(value);
+      if (denyWrites && name === key) throw new Error('quota');
+      storage.set(name, value);
     },
+    removeItem: name => storage.delete(name),
+  };
+  const view = trendDownloads({
+    localStorage,
     navigator: { clipboard: { writeText: async value => { copied.push(value); } } },
   });
   const box = sourceRows(view, ['library-source']);
@@ -1600,7 +1602,7 @@ async function templateLibraryFixture(entries, denyWrites = false) {
   view.button('json').click();
   await reader.read(view.files[0].blob);
   const control = kind => reader.control(`share-template-${kind}`);
-  return { view, reader, control, switchUser, stored, replace, copied, writes };
+  return { view, reader, control, switchUser, stored, replace, copied, writes, localStorage };
 }
 
 test('template search matches normalized names and built-in types, clears by keyboard and protects hidden selections', async () => {
@@ -2075,6 +2077,7 @@ test('bulk confirmation rejects stale filters, changed or damaged storage, detac
   denied.control('bulk-ungroup').click();
   denied.control('bulk-confirm').click();
   assert.equal(denied.writes.length, 1);
+  assert.equal(denied.control('bulk-history-list').children.length, 0);
   assert.deepEqual(denied.stored(), entries);
   assert.match(denied.view.body.textContent, /无法写入本机模板库/);
   assert.match(denied.control('bulk-count').textContent, /2\/2/);
@@ -2087,6 +2090,144 @@ test('bulk confirmation rejects stale filters, changed or damaged storage, detac
   assert.equal(denied.control('bulk-group-name').disabled, true);
   assert.equal(denied.control('bulk-pick'), null);
   assert.match(denied.view.body.textContent, /格式无效，已锁定/);
+});
+
+const historySchema = 'subhub.report-template-bulk-history.v1';
+const historyKey = `${historySchema}.11ht1wn`;
+
+function moveAllFavorites(control, target) {
+  control('bulk-all').click();
+  if (target) {
+    control('bulk-group-name').value = target;
+    control('bulk-group-name').dispatch('input');
+  }
+  control(target ? 'bulk-group' : 'bulk-ungroup').click();
+  control('bulk-confirm').click();
+}
+
+test('bulk history keeps only successful changes with timestamps, original groups and skip counts, isolated from reports and other accounts', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '原组' };
+  const weekly = { name: '周报', template: 'summary', favorite: true };
+  const skipped = { name: '未移动', template: 'full', favorite: true, group: 'Café' };
+  const { view, reader, control, switchUser, localStorage } = await templateLibraryFixture([daily, weekly, skipped]);
+  const history = control('bulk-history');
+  const list = control('bulk-history-list');
+  assert.match(history.textContent, /暂无批量移动记录/);
+  assert.equal(control('bulk-history-clear').disabled, true);
+  control('bulk-all').click();
+  control('bulk-ungroup').click();
+  control('bulk-cancel').click();
+  assert.equal(localStorage.getItem(historyKey), null);
+  moveAllFavorites(control, '  Cafe\u0301  ');
+  control('bulk-confirm').click();
+  assert.equal(list.children.length, 1);
+  const timestamp = list.querySelector('time').dateTime;
+  assert.match(timestamp, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  const initial = { at: Date.parse(timestamp), to: 'Café', skipped: 1, items: [{ name: '日报', from: '原组' }, { name: '周报', from: '' }] };
+  assert.deepEqual(JSON.parse(localStorage.getItem(historyKey)), { schema: historySchema, records: [initial] });
+  assert.match(list.textContent, /UTC.*移动 2 项至“Café”，跳过 1 项.*日报.*从“原组”移至“Café”.*周报.*从未分组移至“Café”/);
+  assert.doesNotMatch(list.textContent, /未移动|工作组|library-source|alice/);
+  control('create').click();
+  reader.control('report-json').click();
+  assert.doesNotMatch(decodeURIComponent(control('code').value), /日报|周报|原组|Café|history/);
+  assert.doesNotMatch(await view.files.at(-1).blob.text(), /日报|周报|原组|Café|history/);
+  moveAllFavorites(control, '');
+  assert.match(list.children[0].textContent, /移动 3 项至未分组，跳过 0 项.*从“Café”移至未分组/);
+  const saved = localStorage.getItem(historyKey);
+  assert.deepEqual(JSON.parse(saved).records[1], initial);
+  const stale = control('bulk-history-clear');
+  stale.click();
+  switchUser('bob');
+  stale.click();
+  assert.doesNotMatch(view.body.textContent, /日报|周报|原组|Café/);
+  assert.equal(localStorage.getItem(historyKey), saved);
+  switchUser('alice');
+  assert.equal(control('bulk-history-list').children.length, 2);
+  assert.match(control('bulk-history-list').textContent, /从“原组”移至“Café”/);
+  view.api.clear();
+  assert.doesNotMatch(view.body.textContent, /日报|周报|原组|Café/);
+});
+
+test('history clearing requires fresh confirmation and handles cancellation, storage conflicts and removal failures independently', async () => {
+  const entry = { name: '日报', template: 'summary', favorite: true };
+  const { view, control, localStorage, stored, writes } = await templateLibraryFixture([entry]);
+  moveAllFavorites(control, '第一组');
+  const panel = control('bulk-history');
+  const clear = control('bulk-history-clear');
+  const cancel = control('bulk-history-cancel');
+  const saved = localStorage.getItem(historyKey);
+  clear.click();
+  assert.match(panel.textContent, /确定清空当前账号的 1 条历史.*无法撤销/);
+  assert.equal(view.document.activeElement, cancel);
+  cancel.dispatch('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(cancel.hidden, false);
+  cancel.dispatch('keydown', { key: 'Escape' });
+  assert.equal(cancel.hidden, true);
+  assert.equal(view.document.activeElement, clear);
+  assert.equal(localStorage.getItem(historyKey), saved);
+  clear.click();
+  const changed = saved.replace('第一组', '另一标签页');
+  localStorage.setItem(historyKey, changed);
+  clear.click();
+  assert.equal(localStorage.getItem(historyKey), changed);
+  assert.match(panel.textContent, /另一标签页.*历史已更改，已取消清空/);
+  const remove = localStorage.removeItem;
+  localStorage.removeItem = () => { throw new Error('private-error'); };
+  clear.click();
+  clear.click();
+  assert.match(panel.textContent, /无法清空历史/);
+  assert.doesNotMatch(panel.textContent, /private-error/);
+  assert.equal(localStorage.getItem(historyKey), changed);
+  localStorage.removeItem = remove;
+  clear.click();
+  clear.click();
+  assert.equal(localStorage.getItem(historyKey), null);
+  assert.equal(clear.disabled, true);
+  assert.equal(view.document.activeElement, panel.querySelector('summary'));
+  assert.equal(control('bulk-history-list').children.length, 0);
+  assert.deepEqual(stored(), [{ ...entry, group: '第一组' }]);
+  assert.equal(writes.length, 1);
+});
+
+test('bulk history caps retention and preserves earlier data when saving a successful move fails', async () => {
+  const entry = { name: '日报', template: 'summary', favorite: true };
+  const { view, control, localStorage, stored } = await templateLibraryFixture([entry]);
+  for (let index = 1; index <= 11; index++) moveAllFavorites(control, `第${index}组`);
+  const saved = localStorage.getItem(historyKey);
+  const records = JSON.parse(saved).records;
+  assert.equal(records.length, 10);
+  assert.equal(records[0].to, '第11组');
+  assert.equal(records.at(-1).to, '第2组');
+  const write = localStorage.setItem;
+  localStorage.setItem = (key, value) => {
+    if (key === historyKey) throw new Error('private-error');
+    write(key, value);
+  };
+  moveAllFavorites(control, '第12组');
+  assert.deepEqual(stored(), [{ ...entry, group: '第12组' }]);
+  assert.match(view.body.textContent, /移动成功，但历史未保存/);
+  assert.doesNotMatch(control('bulk-history').textContent, /private-error|第12组/);
+  assert.equal(localStorage.getItem(historyKey), saved);
+});
+
+test('invalid or oversized history is neither displayed nor overwritten and does not lock template edits', async () => {
+  const entry = { name: '日报', template: 'risk', favorite: true };
+  const { control, localStorage, stored } = await templateLibraryFixture([entry]);
+  const item = { name: '异常记录', from: '旧组' };
+  const record = { at: Date.now(), to: '新组', items: [item], skipped: 0 };
+  const invalid = [{ ...record, extra: 1 }, { ...record, at: -1 }, { ...record, skipped: 12 }, { ...record, items: [item, item] },
+    { ...record, to: item.from }, { ...record, to: '新组\u200b' }, { ...record, items: [{ ...item, template: 'risk' }] }];
+  const raws = invalid.map(value => JSON.stringify({ schema: historySchema, records: [value] }));
+  raws.push('{invalid', ' '.repeat(24 * 1024) + JSON.stringify({ schema: historySchema, records: [record] }));
+  for (const [index, raw] of raws.entries()) {
+    localStorage.setItem(historyKey, raw);
+    moveAllFavorites(control, `目标${index}`);
+    assert.equal(stored()[0].group, `目标${index}`);
+    assert.equal(localStorage.getItem(historyKey), raw);
+    assert.equal(control('bulk-history-clear').disabled, true);
+    assert.match(control('bulk-history').textContent, /格式无效/);
+    assert.doesNotMatch(control('bulk-history').textContent, /异常记录/);
+  }
 });
 
 test('report template library fails closed on invalid storage and keeps saved codes selectable when clipboard access fails', async () => {

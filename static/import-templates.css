@@ -198,7 +198,16 @@ body.light .template-warning { color: #814200; }
   color: var(--text-dim);
 }
 #templateBatchTrendPreferencePreview [aria-current="true"] { color: var(--text); font-weight: 650; }
+#templateBatchTrendPreferenceSync:not(:empty) {
+  color: var(--text);
+  padding: .5rem .625rem;
+  background: var(--panel);
+  border-inline-start: 3px solid var(--border-strong);
+  line-height: 1.6;
+}
+#templateBatchTrendPreferenceSync[data-conflict="true"]:not(:empty) { border-inline-start-color: var(--warn); font-weight: 650; }
 #templateBatchTrendPreferenceActions button { margin: 0; height: auto; overflow-wrap: anywhere; }
+#templateBatchTrendPreferenceActions :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #templateBatchTrendPlanStatus, #templateBatchTrendPreferenceStatus { color: var(--text); }
 #templateBatchTrendExportStatus:empty, #templateBatchTrendPlanStatus:empty, #templateBatchTrendPreferenceStatus:empty { display: none; }
 .template-trend-notice:not([hidden]) {

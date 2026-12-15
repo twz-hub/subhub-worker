@@ -24,6 +24,8 @@
   const REPORT_TEMPLATE_SHARE_LIMIT = 2048;
   const REPORT_TEMPLATE_LIBRARY_SCHEMA = 'subhub.report-template-library.v1';
   const REPORT_TEMPLATE_LIBRARY_LIMIT = 12;
+  const BULK_HISTORY_SCHEMA = 'subhub.report-template-bulk-history.v1';
+  const BULK_HISTORY_LIMIT = 10;
   const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
   const REPORT_RATES = ['status', 'health_percent'];
   const REPORT_TEMPLATES = new Map([
@@ -555,6 +557,159 @@
     } catch { return null; }
   }
 
+  function readBulkHistory(key) {
+    try {
+      if (!key) return null;
+      const raw = globalThis.localStorage.getItem(key);
+      if (raw == null) return [];
+      if (typeof raw !== 'string' || raw.length > 24 * 1024) return null;
+      const data = JSON.parse(raw);
+      if (data?.schema !== BULK_HISTORY_SCHEMA || Object.keys(data).length !== 2 ||
+          !Array.isArray(data.records) || data.records.length > BULK_HISTORY_LIMIT) return null;
+      for (const record of data.records) {
+        if (!integer(record?.at) || record.at > MAX_DATE || Object.keys(record).length !== 4 ||
+            record.to !== safeReportTemplateName(record.to) || !integer(record.skipped) ||
+            !Array.isArray(record.items) || !record.items.length || record.items.length + record.skipped > REPORT_TEMPLATE_LIBRARY_LIMIT) return null;
+        const names = new Set();
+        for (const item of record.items) {
+          const name = safeReportTemplateName(item?.name);
+          if (!name || name !== item.name || names.has(name.toLowerCase()) || Object.keys(item).length !== 2 ||
+              item.from !== safeReportTemplateName(item.from) || item.from.toLowerCase() === record.to.toLowerCase()) return null;
+          names.add(name.toLowerCase());
+        }
+      }
+      return data.records;
+    } catch { return null; }
+  }
+
+  function bulkHistoryPanel(key, current, beforeClear) {
+    const panel = create('details');
+    panel.className = 'source-card-template-history';
+    panel.dataset.sourceCardRead = 'share-template-bulk-history';
+    const summary = create('summary');
+    const help = create('p');
+    help.textContent = `仅在本机为当前账号保留最近 ${BULK_HISTORY_LIMIT} 次成功的批量移动，最新的在前。删除模板后仍保留当时的名称和分组。历史不会写入分享码或报告。`;
+    const list = create('div');
+    list.dataset.sourceCardRead = 'share-template-bulk-history-list';
+    const status = create('span');
+    status.id = `source-card-bulk-history-status-${++groupSequence}`;
+    status.setAttribute('role', 'status');
+    const clear = create('button');
+    const cancel = create('button');
+    for (const button of [clear, cancel]) {
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.setAttribute('aria-describedby', status.id);
+    }
+    clear.dataset.sourceCardRead = 'share-template-bulk-history-clear';
+    cancel.dataset.sourceCardRead = 'share-template-bulk-history-cancel';
+    cancel.textContent = '取消清空';
+    panel.append(summary, help, list, status, clear, cancel);
+    let displayed;
+
+    function reset() {
+      if (cancel.hidden) return;
+      clear.textContent = '清空批量操作历史';
+      cancel.hidden = cancel.disabled = true;
+      status.textContent = '';
+    }
+
+    function render(records, message = '') {
+      reset();
+      displayed = records;
+      clear.disabled = !records?.length;
+      summary.textContent = `批量操作历史 · ${records ? `${records.length} 条` : '不可用'}`;
+      status.textContent = !records ? '无法读取批量操作历史或格式无效，已停止写入以保护原数据。'
+        : message || (records.length ? '' : '暂无批量移动记录。');
+      list.replaceChildren();
+      const groupLabel = group => group ? `“${group}”` : '未分组';
+      for (const record of records || []) {
+        const row = create('details');
+        row.open = record === records[0];
+        const title = create('summary');
+        const time = create('time');
+        time.dateTime = new Date(record.at).toISOString();
+        time.textContent = time.dateTime.replace('T', ' ').replace('Z', ' UTC');
+        const counts = create('span');
+        counts.textContent = `移动 ${record.items.length} 项至${groupLabel(record.to)}，跳过 ${record.skipped} 项`;
+        title.append(time, counts);
+        const items = create('dl');
+        for (const item of record.items) {
+          const name = create('dt');
+          name.textContent = item.name;
+          const change = create('dd');
+          change.textContent = `从${groupLabel(item.from)}移至${groupLabel(record.to)}`;
+          items.append(name, change);
+        }
+        row.append(title, items);
+        list.appendChild(row);
+      }
+    }
+
+    function record(to, changed, skipped) {
+      const records = readBulkHistory(key);
+      if (!records) {
+        render(null);
+        return false;
+      }
+      const items = changed.map(entry => ({ name: entry.name, from: entry.group || '' }));
+      const next = [{ at: Date.now(), to, skipped, items }, ...records].slice(0, BULK_HISTORY_LIMIT);
+      try {
+        globalThis.localStorage.setItem(key, JSON.stringify({ schema: BULK_HISTORY_SCHEMA, records: next }));
+      } catch {
+        render(records, '无法保存本次历史，请检查浏览器存储权限与容量。');
+        return false;
+      }
+      render(next);
+      return true;
+    }
+
+    clear.addEventListener('click', () => {
+      if (!current() || clear.disabled || !clear.isConnected) return;
+      const records = readBulkHistory(key);
+      if (!records || JSON.stringify(records) !== JSON.stringify(displayed)) {
+        render(records, '历史已更改，已取消清空。请核对最新记录。');
+        summary.focus();
+        return;
+      }
+      if (cancel.hidden) {
+        beforeClear();
+        clear.textContent = '确认清空历史';
+        cancel.hidden = cancel.disabled = false;
+        status.textContent = `确定清空当前账号的 ${records.length} 条历史？此操作无法撤销，不会更改模板或分组。`;
+        cancel.focus();
+        return;
+      }
+      try {
+        globalThis.localStorage.removeItem(key);
+      } catch {
+        render(records, '无法清空历史，请检查浏览器存储权限。');
+        clear.focus();
+        return;
+      }
+      render([], '已清空批量操作历史，模板和分组保持不变。');
+      summary.focus();
+    });
+    cancel.addEventListener('click', () => {
+      if (!current() || cancel.disabled || !cancel.isConnected) return;
+      reset();
+      status.textContent = '已取消清空历史。';
+      clear.focus();
+    });
+    panel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || cancel.hidden) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel.click();
+    });
+    panel.addEventListener('toggle', () => {
+      if (!panel.open) reset();
+      else if (current()) render(readBulkHistory(key));
+    });
+    render(readBulkHistory(key));
+    return { panel, record, reset };
+  }
+
   function reportTemplateLibrary(layout, current, apply, copy, imported) {
     const key = safeId(layout.user) ? `${REPORT_TEMPLATE_LIBRARY_SCHEMA}.${layout.userKey}` : '';
     const library = create('fieldset');
@@ -646,6 +801,7 @@
       button.setAttribute('aria-describedby', status.id);
       button.addEventListener('click', () => {
         if (!current() || library.disabled || button.disabled || !button.isConnected || !layout.trendFile) return;
+        history.reset();
         if (removing && button !== remove) resetDeletion();
         if (pendingMove && button !== bulkConfirm && button !== bulkCancel) resetBulkPreview();
         const fresh = readReportTemplateLibrary(key);
@@ -686,7 +842,7 @@
     const bulkSummary = create('summary');
     bulkSummary.textContent = '批量整理收藏分组';
     const bulkHelp = create('span');
-    bulkHelp.textContent = '仅列出当前筛选可见的星标模板。更改筛选会清空勾选。';
+    bulkHelp.textContent = '仅列出当前筛选可见的星标模板。更改筛选会清空勾选。批量移动成功后，本机会保留操作历史，可在下方查看和清空。';
     const bulkCount = create('span');
     bulkCount.dataset.sourceCardRead = 'share-template-bulk-count';
     bulkCount.setAttribute('aria-live', 'polite');
@@ -718,6 +874,11 @@
     bulkPanel.append(bulkHelp, bulkCount, bulkAll, bulkClear, bulkChoices, bulkLabel, bulkAssign, bulkUngroup,
       bulkPreview, bulkConfirm, bulkCancel);
     bulk.append(bulkSummary, bulkPanel);
+    const history = bulkHistoryPanel(key ? `${BULK_HISTORY_SCHEMA}.${layout.userKey}` : '',
+      () => current() && !library.disabled && layout.trendFile, () => {
+        resetDeletion();
+        resetBulkPreview();
+      });
     const remove = action('library-delete', '删除所选模板', entry => {
       if (removing === entry) {
         if (write(entries.filter(item => item !== entry), '', `已删除本机模板“${entry.name}”。`)) {
@@ -746,7 +907,7 @@
       if (preview) save(preview.template);
     });
     actions.append(favorite, use, share, remove, cancel);
-    library.append(legend, filters, results, selectLabel, actions, grouping, nameLabel, saveCurrent, saveImport, bulk, status);
+    library.append(legend, filters, results, selectLabel, actions, grouping, nameLabel, saveCurrent, saveImport, bulk, status, history.panel);
     let entries;
     let visible = [];
     let favoritesOnly = false;
@@ -849,6 +1010,7 @@
       resetBulkPreview();
       const message = `已将 ${changed.length} 项收藏${destination(group)}。`;
       if (write(moveEntries(changed, group), list.value, message, name.value)) {
+        if (!history.record(group, changed, picked.length - changed.length)) status.textContent += '本次移动成功，但历史未保存，请检查本机存储。';
         (bulkAll.disabled ? groupFilter : bulkAll).focus();
       } else (group ? bulkAssign : bulkUngroup).focus();
     }
@@ -862,6 +1024,7 @@
 
     function sync() {
       resetDeletion();
+      history.reset();
       const title = safeReportTemplateName(name.value);
       const duplicate = existing(title);
       const hiddenDuplicate = Boolean(duplicate && !visible.includes(duplicate));

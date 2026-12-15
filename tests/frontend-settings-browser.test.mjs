@@ -1596,6 +1596,113 @@ function reminderDecisions(view) {
   };
 }
 
+test('decision trends stack UTC days, skip empty bins by keyboard and export only the selected period', async () => {
+  const storage = auditStorage();
+  const key = 'subhub.reminder-decisions.v1.admin%20one';
+  const midnight = Date.UTC(2026, 4, 1);
+  const day = 86400000;
+  const rows = [
+    { time: midnight + 1, field: 'audit', decision: 'local', before: '0', incoming: '10' },
+    { time: midnight, field: 'node', decision: 'import', before: '10', incoming: '30' },
+    { time: midnight - day - 1, field: 'node', decision: 'local', before: '10', incoming: '0' },
+    { time: midnight - 6 * day, field: 'audit', decision: 'import', before: '0', incoming: '60' },
+    { time: midnight - 6 * day - 1, field: 'node', decision: 'local', before: '0', incoming: '30' },
+  ];
+  storage.setItem(key, JSON.stringify(rows));
+  const view = auditFixture({ storage });
+  const records = reminderDecisions(view);
+  const chart = records.history.querySelector('.settings-decision-trend');
+  const bars = () => chart.querySelectorAll('[data-decision-time]');
+  const [csv, json] = records.history.querySelectorAll('[data-decision-export]');
+  assert.equal(chart.hidden, false);
+  assert.match(chart.textContent, /2026-04-25 至 2026-05-01 UTC · 图中 4\/5 项，峰值 2 项/);
+  assert.equal(bars().length, 7);
+  assert.equal(bars()[5].disabled, true);
+  assert.match(bars()[6].getAttribute('aria-label'), /使用文件 1 · 保留本机 1/);
+  assert.deepEqual(bars()[6].querySelector('.settings-alert-track').children.map(fill => fill.style.height), ['50%', '50%']);
+  for (const [index, keyName, expected] of [[0, 'ArrowRight', 4], [4, 'End', 6], [6, 'ArrowLeft', 4], [4, 'Home', 0]]) {
+    let prevented = false;
+    bars()[index].dispatch('keydown', { key: keyName, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(view.document.activeElement, bars()[expected]);
+  }
+  assert.equal(records.items().length, 5);
+  records.clear.dispatch('click');
+  bars()[6].dispatch('click');
+  assert.equal(records.cancel.hidden, true);
+  assert.equal(view.document.activeElement, bars()[6]);
+  assert.equal(bars()[6].getAttribute('aria-pressed'), 'true');
+  assert.equal(records.items().length, 2);
+  assert.match(records.history.querySelector('#settingsDecisionExportScope').textContent, /2026-05-01 UTC · 导出当前筛选的 2 项/);
+  json.dispatch('click');
+  const result = JSON.parse(await view.downloads[0].blob.text());
+  assert.deepEqual(result.period, { start_utc: '2026-05-01T00:00:00.000Z', unit: 'day' });
+  assert.deepEqual(result.entries.map(row => row.field), ['audit', 'node']);
+  csv.dispatch('click');
+  const lines = (await view.downloads[1].blob.text()).trim().split('\r\n');
+  assert.equal(lines.length, 3);
+  assert.ok(lines.slice(1).every(line => line.startsWith('2026-05-01T')));
+  bars()[6].dispatch('click');
+  assert.equal(records.items().length, 5);
+  assert.equal(chart.querySelector('button').hidden, true);
+  assert.equal(storage.getItem(key), JSON.stringify(rows));
+  assert.deepEqual(view.calls, []);
+});
+
+test('hourly decision trends follow the latest filtered entry and clear drilldown on scope or storage changes', async () => {
+  const storage = auditStorage();
+  const key = 'subhub.reminder-decisions.v1.admin%20one';
+  const midnight = Date.UTC(2026, 4, 1);
+  const rows = [
+    { time: midnight + 60000, field: 'audit', decision: 'import', before: '10', incoming: '30' },
+    { time: midnight - 1, field: 'node', decision: 'local', before: '0', incoming: '10' },
+    { time: midnight - 5 * 3600000, field: 'node', decision: 'import', before: '0', incoming: '10' },
+    { time: midnight - 5 * 3600000 - 1, field: 'node', decision: 'local', before: '0', incoming: '10' },
+  ];
+  storage.setItem(key, JSON.stringify(rows));
+  const view = auditFixture({ storage });
+  const records = reminderDecisions(view);
+  const chart = records.history.querySelector('.settings-decision-trend');
+  const bars = () => chart.querySelectorAll('[data-decision-time]');
+  const axis = chart.querySelector('select');
+  const reset = chart.querySelector('button');
+  bars()[6].dispatch('click');
+  axis.value = 'hours';
+  axis.dispatch('change');
+  assert.equal(records.items().length, 4);
+  assert.equal(bars().length, 6);
+  assert.match(chart.textContent, /2026-04-30 19:00 至 2026-05-01 00:00 UTC · 图中 3\/4 项/);
+  assert.match(bars()[4].textContent, /23时/);
+  bars()[0].dispatch('click');
+  records.history.querySelector('[data-decision-field="node"]').dispatch('click');
+  assert.equal(reset.hidden, true);
+  assert.equal(records.items().length, 3);
+  assert.match(chart.textContent, /2026-04-30 18:00 至 2026-04-30 23:00 UTC · 图中 3\/3 项/);
+  bars()[0].dispatch('click');
+  records.history.querySelector('[data-decision-export="json"]').dispatch('click');
+  const file = JSON.parse(await view.downloads[0].blob.text());
+  assert.equal(file.field, 'node');
+  assert.deepEqual(file.period, { start_utc: '2026-04-30T18:00:00.000Z', unit: 'hour' });
+  assert.equal(file.entries.length, 1);
+  reset.dispatch('click');
+  assert.equal(view.document.activeElement, axis);
+  assert.equal(records.items().length, 3);
+  bars()[0].dispatch('click');
+  records.filter.value = 'local';
+  records.filter.dispatch('change');
+  assert.equal(records.items().length, 2);
+  assert.equal(reset.hidden, true);
+  bars()[0].dispatch('click');
+  storage.setItem(key, JSON.stringify(rows.slice(1)));
+  view.windowEvents.get('storage')({ key });
+  assert.equal(reset.hidden, true);
+  assert.equal(records.items().length, 2);
+  records.clear.dispatch('click');
+  records.clear.dispatch('click');
+  assert.equal(chart.hidden, true);
+  assert.equal(bars().length, 0);
+});
+
 test('preference decisions record only confirmed conflicts with before, incoming and final values', async () => {
   const storage = auditStorage();
   const view = auditFixture({ storage });
@@ -2127,12 +2234,156 @@ function sharedLibrary(view) {
   const shared = presetSharing(view);
   const shelf = shared.box.querySelector('.settings-share-library');
   const [collect, previewSaved, copySaved, forget, clear, cancelForget] = shelf.querySelectorAll('button');
-  const [filter, saved] = shelf.querySelectorAll('select');
-  return { ...shared, shelf, collect, previewSaved, copySaved, forget, clear, cancelForget, filter, saved,
+  const filter = shelf.querySelector('[aria-label="按分享来源筛选"]');
+  const saved = shelf.querySelector('[aria-label="已收录的字段分享码"]');
+  const groups = shelf.querySelector('[aria-label="按收录分组筛选"]');
+  const organizer = shelf.querySelector('.settings-share-groups');
+  const destination = organizer.querySelector('select');
+  const groupName = organizer.querySelector('input');
+  const move = organizer.querySelector('button');
+  return { ...shared, shelf, collect, previewSaved, copySaved, forget, clear, cancelForget, filter, saved, groups, organizer,
+    destination, groupName, move,
+    group(value) { groups.value = value; groups.dispatch('change'); },
+    moveTo(value, name = '') {
+      destination.value = value;
+      destination.dispatch('change');
+      if (value === 'new') {
+        groupName.value = name;
+        groupName.dispatch('input');
+      }
+      move.dispatch('click');
+    },
     source(value) { filter.value = value; filter.dispatch('change'); },
     collectCode(text) { shared.paste(`subhub-alert-fields.v1:${text}`); collect.dispatch('click'); },
   };
 }
+
+test('collected presets keep their local group on duplicate collection and never put it in previews or copies', async () => {
+  const key = 'subhub.settings-field-shares.v1.admin%20one';
+  const storage = auditStorage();
+  const legacy = { source: 'received', fields: ['period'], delta: ['alerts'], time: 12345 };
+  storage.setItem(key, JSON.stringify([legacy]));
+  const view = auditFixture({ storage });
+  const library = sharedLibrary(view);
+  const clipboard = [];
+  view.context.navigator = { clipboard: { writeText: async text => clipboard.push(text) } };
+  assert.match(library.saved.textContent, /未分组/);
+  assert.equal(library.move.disabled, true);
+  library.group('none');
+  library.moveTo('new', '  <夜班>  ');
+  assert.equal(library.groups.value, 'group:<夜班>');
+  assert.equal(view.document.activeElement, library.saved);
+  assert.equal(library.saved.querySelector('option').children.length, 0);
+  assert.deepEqual(JSON.parse(storage.getItem(key)), [{ ...legacy, group: '<夜班>' }]);
+  view.advance(600);
+  library.collectCode('period|alerts');
+  assert.equal(library.groups.value, 'all');
+  assert.deepEqual(JSON.parse(storage.getItem(key)), [{ ...legacy, group: '<夜班>', time: Date.UTC(2026, 4, 1) + 600 }]);
+  library.previewSaved.dispatch('click');
+  assert.equal(library.input.value, 'subhub-alert-fields.v1:period|alerts');
+  assert.doesNotMatch(library.preview.textContent, /夜班/);
+  await library.copySaved.events.click();
+  assert.deepEqual(clipboard, ['subhub-alert-fields.v1:period|alerts']);
+  const restored = sharedLibrary(auditFixture({ storage }));
+  assert.match(restored.groups.textContent, /组「<夜班>」（1）/);
+  assert.doesNotMatch(sharedLibrary(auditFixture({ storage, user: 'other' })).shelf.textContent, /夜班/);
+  restored.group('group:<夜班>');
+  restored.moveTo('none');
+  assert.equal(restored.groups.value, 'none');
+  assert.doesNotMatch(restored.groups.textContent, /夜班/);
+  assert.doesNotMatch(storage.getItem(key), /group|夜班/);
+  assert.deepEqual(view.calls, []);
+});
+
+test('library group counts follow source, allow moving to another group and invalidate pending removals', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const library = sharedLibrary(view);
+  const clipboard = [];
+  view.context.navigator = { clipboard: { writeText: async text => clipboard.push(text) } };
+  library.setFields(['period'], []);
+  library.add('导出日期');
+  await library.copy.events.click();
+  assert.deepEqual(clipboard, ['subhub-alert-fields.v1:period|']);
+  library.collect.dispatch('click');
+  library.moveTo('new', 'all');
+  library.collectCode('period|');
+  library.collectCode('alerts|');
+  library.moveTo('new', '对账');
+  library.group('group:all');
+  assert.equal(library.saved.children.length, 1);
+  library.source('received');
+  assert.equal(library.saved.children.length, 0);
+  assert.equal(library.organizer.hidden, true);
+  assert.match(library.groups.textContent, /全部分组（2）.*未分组（1）.*组「all」（0）/);
+  library.clear.dispatch('click');
+  assert.match(library.shelf.textContent, /全部 3 项，包含其他来源和分组/);
+  library.group('group:对账');
+  assert.equal(library.cancelForget.hidden, true);
+  assert.equal(library.organizer.hidden, false);
+  const id = library.saved.value;
+  library.forget.dispatch('click');
+  library.moveTo('group:all');
+  assert.equal(library.cancelForget.hidden, true);
+  assert.equal(library.saved.value, id);
+  assert.equal(library.groups.value, 'group:all');
+  assert.equal(library.filter.value, 'received');
+  assert.doesNotMatch(library.groups.textContent, /对账/);
+  library.source('all');
+  assert.equal(library.saved.children.length, 2);
+  assert.match(library.groups.textContent, /组「all」（2）/);
+  library.group('none');
+  assert.equal(library.saved.children.length, 1);
+  assert.match(library.saved.textContent, /收到的分享/);
+  assert.deepEqual(view.calls, []);
+});
+
+test('group edits reject unsafe or duplicate names, keep retryable drafts and guard storage or session changes', () => {
+  const key = 'subhub.settings-field-shares.v1.admin%20one';
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const library = sharedLibrary(view);
+  library.collectCode('records|');
+  library.moveTo('new', '汇总');
+  library.collectCode('alerts|');
+  const before = storage.getItem(key);
+  for (const name of ['  ', 'a'.repeat(25), '伪\u202e装', '断\u0000行', '汇总']) {
+    library.moveTo('new', name);
+    assert.equal(view.document.activeElement, library.groupName);
+    assert.match(library.shelf.textContent, /请输入 1 至 24 字/);
+    assert.equal(storage.getItem(key), before);
+  }
+  const write = storage.setItem;
+  storage.setItem = () => { throw new Error('quota'); };
+  library.moveTo('new', '跟进');
+  assert.equal(library.groupName.value, '跟进');
+  assert.match(library.shelf.textContent, /无法写入/);
+  assert.equal(storage.getItem(key), before);
+  storage.setItem = write;
+  library.move.dispatch('click');
+  assert.equal(JSON.parse(storage.getItem(key))[0].group, '跟进');
+  storage.setItem(key, before);
+  library.moveTo('group:汇总');
+  assert.match(library.shelf.textContent, /分享库已变化/);
+  assert.equal(storage.getItem(key), before);
+  const invalid = JSON.stringify([{ ...JSON.parse(before)[0], group: 'PRIVATE\u202e' }]);
+  storage.setItem(key, invalid);
+  view.windowEvents.get('storage')({ key });
+  assert.match(library.shelf.textContent, /无法读取/);
+  assert.doesNotMatch(library.shelf.textContent, /PRIVATE/);
+  assert.equal(library.organizer.hidden, true);
+  storage.setItem(key, before);
+  view.windowEvents.get('storage')({ key });
+  view.setAdmin(false);
+  library.moveTo('group:汇总');
+  view.setAdmin(true);
+  view.context.authEpoch++;
+  library.moveTo('new', '过期会话');
+  assert.equal(storage.getItem(key), before);
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(library.groupName.value, '');
+  assert.doesNotMatch(library.shelf.textContent, /汇总|过期会话/);
+});
 
 test('the share library only stores explicitly collected canonical fields and separates origins per account', async () => {
   const key = 'subhub.settings-field-shares.v1.admin%20one';

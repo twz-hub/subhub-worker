@@ -310,6 +310,11 @@
     return value.fields.every(field => alertPeriodFields.includes(field)) && value.delta.every(field => alertDeltaFields.includes(field));
   }
 
+  function validPresetName(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 24 && value === value.trim() &&
+      !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value);
+  }
+
   function alertPresetCode(item) {
     return alertPresetPrefix + item.fields.join(',') + '|' + item.delta.join(',');
   }
@@ -684,7 +689,119 @@
     return { box, render, reset() { field = 'all'; }, get field() { return field; }, get label() { return labels.get(field); } };
   }
 
-  function reminderDecisionFile(rows, filter, format, field) {
+  function mountDecisionTrend(onChange) {
+    const box = document.createElement('section');
+    box.className = 'settings-decision-trend';
+    const heading = document.createElement('h4');
+    heading.id = 'settingsDecisionTrendHeading';
+    heading.textContent = '取舍趋势';
+    box.setAttribute('aria-labelledby', heading.id);
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls';
+    const axis = document.createElement('select');
+    axis.className = 'input select';
+    axis.setAttribute('aria-label', '取舍趋势时间范围');
+    axis.append(settingsOption('days', '按日 · 7 天'), settingsOption('hours', '按小时 · 6 小时'));
+    axis.value = 'days';
+    const reset = settingsButton('取消时段筛选');
+    controls.append(axis, reset);
+    const hint = document.createElement('p');
+    hint.textContent = '从最新一项匹配记录向前统计。实色为使用文件，斜纹为保留本机，— 表示该时段没有保留记录。选择柱子可筛选列表和导出。';
+    const bars = document.createElement('div');
+    bars.className = 'settings-alert-bars';
+    bars.setAttribute('role', 'group');
+    const summary = document.createElement('p');
+    summary.setAttribute('role', 'status');
+    box.append(heading, controls, hint, bars, summary);
+    let selected = null;
+
+    function clear() {
+      selected = null;
+      onChange();
+    }
+    axis.addEventListener('change', clear);
+    reset.addEventListener('click', () => {
+      clear();
+      axis.focus();
+    });
+    bars.addEventListener('keydown', event => {
+      if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+      const choices = Array.from(bars.children).filter(bar => !bar.disabled);
+      const index = choices.indexOf(event.target);
+      if (index < 0) return;
+      const target = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: choices.length - 1 }[event.key];
+      if (!Number.isInteger(target)) return;
+      event.preventDefault();
+      choices[Math.min(choices.length - 1, Math.max(0, target))].focus();
+    });
+    function render(rows, label) {
+      bars.replaceChildren();
+      box.hidden = !rows.length;
+      if (!rows.length) {
+        selected = null;
+        summary.textContent = '';
+        return;
+      }
+      const hourly = axis.value === 'hours';
+      const unit = hourly ? dayMs / 24 : dayMs;
+      const count = hourly ? 6 : 7;
+      const last = Math.floor(Math.max(...rows.map(row => row.time)) / unit) * unit;
+      const bins = Array.from({ length: count }, (_, index) => {
+        const start = last - (count - 1 - index) * unit;
+        const matches = rows.filter(row => row.time >= start && row.time < start + unit);
+        const imports = matches.filter(row => row.decision === 'import').length;
+        const iso = new Date(start).toISOString();
+        const time = hourly ? iso.slice(0, -8).replace('T', ' ') : iso.split('T')[0];
+        return { start, time, matches, imports, retained: matches.length - imports };
+      });
+      selected = bins.find(bin => bin.start === selected?.start && bin.matches.length) || null;
+      reset.hidden = !selected;
+      const peak = Math.max(...bins.map(bin => bin.matches.length));
+      const total = bins.reduce((sum, bin) => sum + bin.matches.length, 0);
+      const range = `${bins[0].time} 至 ${bins.at(-1).time} UTC`;
+      bars.setAttribute('aria-label', `${label} · ${range}，左右键切换有记录的时段`);
+      for (const bin of bins) {
+        const bar = document.createElement('button');
+        bar.type = 'button';
+        bar.dataset.decisionTime = String(bin.start);
+        bar.disabled = !bin.matches.length;
+        bar.title = `${bin.time} UTC · 使用文件 ${bin.imports} · 保留本机 ${bin.retained}`;
+        bar.setAttribute('aria-label', bar.title);
+        bar.setAttribute('aria-pressed', String(selected === bin));
+        bar.setAttribute('aria-controls', 'settingsDecisionRows settingsDecisionExportScope');
+        const value = document.createElement('strong');
+        value.textContent = String(bin.matches.length || '—');
+        const track = document.createElement('span');
+        track.className = 'settings-alert-track';
+        for (const amount of [bin.retained, bin.imports]) {
+          const fill = document.createElement('span');
+          fill.style.height = `${100 * amount / peak}%`;
+          track.appendChild(fill);
+        }
+        const tick = document.createElement('span');
+        tick.textContent = hourly ? `${bin.time.slice(-5, -3)}时` : `${bin.time.slice(-2)}日`;
+        bar.append(value, track, tick);
+        bar.addEventListener('click', () => {
+          if (bar.disabled || !bars.contains(bar)) return;
+          selected = selected === bin ? null : bin;
+          onChange();
+          bars.querySelector(`[data-decision-time="${bin.start}"]`)?.focus({ preventScroll: true });
+        });
+        bars.appendChild(bar);
+      }
+      summary.textContent = `${range} · 图中 ${total}/${rows.length} 项，峰值 ${peak} 项。` + (selected ?
+        `已选 ${selected.time} UTC，使用文件 ${selected.imports}，保留本机 ${selected.retained}。` : '列表和导出包含所有匹配时段。');
+    }
+    return { box, render, reset() { selected = null; },
+      get label() { return selected ? `${selected.time} UTC · ` : ''; },
+      get rows() { return selected?.matches; },
+      get period() {
+        return selected ? { start_utc: new Date(selected.start).toISOString(), unit: axis.value === 'hours' ? 'hour' : 'day' } : null;
+      },
+    };
+  }
+
+  function reminderDecisionFile(rows, filter, format, field, period) {
     const entries = rows.map(row => ({
       time_utc: new Date(row.time).toISOString(),
       field: row.field,
@@ -695,7 +812,7 @@
     }));
     if (format === 'json') return JSON.stringify({
       schema: 'subhub.reminder-decisions.v1', exportedAt: new Date().toISOString(), filter,
-      ...(field === 'all' ? {} : { field }), entries,
+      ...(field === 'all' ? {} : { field }), ...(period ? { period } : {}), entries,
     }, null, 2);
     const columns = Object.keys(entries[0]);
     const lines = entries.map(entry => columns.map(key => {
@@ -736,7 +853,8 @@
     controls.append(filter, clear, cancel, retry);
     const notice = document.createElement('p');
     notice.setAttribute('role', 'status');
-    const stats = mountDecisionStats(() => render());
+    const trend = mountDecisionTrend(() => render());
+    const stats = mountDecisionStats(changeScope);
     const list = document.createElement('ol');
     list.id = 'settingsDecisionRows';
     list.setAttribute('aria-label', '偏好冲突解决记录');
@@ -757,7 +875,7 @@
     });
     const result = document.createElement('p');
     result.setAttribute('role', 'status');
-    history.append(title, hint, retain, controls, stats.box, notice, list, exports, result);
+    history.append(title, hint, retain, controls, stats.box, trend.box, notice, list, exports, result);
     box.appendChild(history);
     let rows = store.read(), unsaved = false;
     const unavailable = '无法读取本机取舍记录，原存档未更改。新记录仅在本页可见。';
@@ -773,14 +891,14 @@
 
     function download(format) {
       if (!isCurrent() || auditBusy() || !cancel.hidden) return;
-      const visible = visibleRows(filteredDecisions());
+      const visible = trend.rows || visibleRows(filteredDecisions());
       if (!visible.length) return;
       if (store.saved && !store.current()) {
         result.textContent = '本机存档已变化或暂时无法读取，请核对最新记录后导出。';
         return;
       }
       try {
-        downloadAuditFile('reminder-decisions', reminderDecisionFile(visible, filter.value, format, stats.field), format);
+        downloadAuditFile('reminder-decisions', reminderDecisionFile(visible, filter.value, format, stats.field, trend.period), format);
         result.textContent = `已请求下载 ${visible.length} 项取舍记录（${format.toUpperCase()}），不含账号和文件名。`;
       } catch {
         result.textContent = '无法下载取舍记录，请检查浏览器下载权限后重试。';
@@ -790,7 +908,9 @@
     function render(message = '') {
       const filtered = filteredDecisions();
       stats.render(filtered);
-      const visible = visibleRows(filtered);
+      const matches = visibleRows(filtered);
+      trend.render(matches, stats.label);
+      const visible = trend.rows || matches;
       const state = unsaved ? '有记录未保存' : store.saved ? '本机保存' : '仅本页';
       title.textContent = `偏好冲突解决记录 · ${visible.length}/${rows.length} 项 · ${state}`;
       remember.checked = store.saved;
@@ -799,7 +919,7 @@
       clear.textContent = '清空全部记录';
       cancel.hidden = true;
       retry.hidden = !unsaved;
-      scope.textContent = `${stats.label} · 导出当前筛选的 ${visible.length} 项记录${unsaved ? '（含本页未保存的取舍）' : ''}。时间为 UTC，0 秒表示关闭。`;
+      scope.textContent = `${stats.label} · ${trend.label}导出当前筛选的 ${visible.length} 项记录${unsaved ? '（含本页未保存的取舍）' : ''}。时间为 UTC，0 秒表示关闭。`;
       result.textContent = '';
       for (const button of downloads) button.disabled = !visible.length;
       notice.textContent = message || (unsaved ? failed : !store.available ? unavailable : !visible.length ? '当前没有符合条件的记录。' : '');
@@ -818,7 +938,11 @@
       }
     }
 
-    filter.addEventListener('change', () => render());
+    function changeScope(message = '') {
+      trend.reset();
+      render(message);
+    }
+    filter.addEventListener('change', () => changeScope());
     remember.addEventListener('change', () => {
       if (!isCurrent() || auditBusy()) return render();
       if (!store.write(remember.checked ? rows : null)) return render(failed);
@@ -866,7 +990,7 @@
         if (!isCurrent() || ![null, key].includes(event.key)) return;
         rows = store.read();
         unsaved = false;
-        render(store.available ? '已同步本机取舍记录。' : unavailable);
+        changeScope(store.available ? '已同步本机取舍记录。' : unavailable);
       },
       record(plan, choices) {
         const time = Date.now();
@@ -881,7 +1005,7 @@
         const message = unsaved ? failed : `本次记录 ${additions.length} 项取舍。`;
         filter.value = 'all';
         stats.reset();
-        render(store.available ? message : unavailable);
+        changeScope(store.available ? message : unavailable);
         return message;
       },
     };
@@ -1455,7 +1579,7 @@
     const save = settingsButton('收录当前分享码');
     const help = document.createElement('p');
     help.id = 'settingsShareLibraryHelp';
-    const helpText = '生成或预览后可收录到本机。仅按账号保存字段、来源和时间。移除记录不会让已发出的分享码失效。';
+    const helpText = '生成或预览后可收录到本机。按账号保存字段、来源、时间和分组。分组不会写入分享码。移除记录不会让已发出的分享码失效。';
     save.setAttribute('aria-describedby', help.id);
     const title = document.createElement('strong');
     const controls = document.createElement('div');
@@ -1464,14 +1588,18 @@
     filter.className = 'input select';
     filter.setAttribute('aria-label', '按分享来源筛选');
     filter.append(settingsOption('all', '全部来源'), ...Array.from(sources, ([key, label]) => settingsOption(key, label)));
+    const groupFilter = document.createElement('select');
+    groupFilter.className = 'input select';
+    groupFilter.setAttribute('aria-label', '按收录分组筛选');
     const select = document.createElement('select');
     select.className = 'input select';
+    select.id = 'settingsShareLibrarySelection';
     select.setAttribute('aria-label', '已收录的字段分享码');
     const columns = document.createElement('p');
     columns.id = 'settingsShareLibraryColumns';
     columns.setAttribute('aria-live', 'polite');
     select.setAttribute('aria-describedby', columns.id);
-    controls.append(filter, select);
+    controls.append(filter, groupFilter, select);
     const actions = document.createElement('div');
     actions.className = 'settings-audit-controls';
     const preview = settingsButton('重新预览');
@@ -1482,17 +1610,38 @@
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
     actions.append(preview, copy, remove, clear, cancel);
-    shelf.append(help, save, title, controls, columns, actions, status);
+    const organizer = document.createElement('div');
+    organizer.className = 'settings-audit-controls settings-share-groups';
+    organizer.setAttribute('role', 'group');
+    organizer.setAttribute('aria-label', '整理所选分享码');
+    const destination = document.createElement('select');
+    destination.className = 'input select';
+    destination.setAttribute('aria-label', '移入收录分组');
+    const groupName = document.createElement('input');
+    groupName.className = 'input';
+    groupName.type = 'text';
+    groupName.autocomplete = 'off';
+    groupName.maxLength = 24;
+    groupName.placeholder = '新分组名，最多 24 字';
+    groupName.setAttribute('aria-label', '新收录分组名');
+    const move = settingsButton('移动所选');
+    move.setAttribute('aria-controls', select.id);
+    organizer.append(destination, groupName, move);
+    shelf.append(help, save, title, controls, columns, actions, organizer, status);
     panel.appendChild(shelf);
 
     const storageKey = () => sameAuditAccount() ? `subhub.settings-field-shares.v1.${encodeURIComponent(policy.accountId)}` : '';
     const identity = item => `${item.source}:${alertPresetCode(item)}`;
-    const valid = rows => rows.length <= limit && rows.every(row => row && Object.keys(row).length === 4 &&
+    const valid = rows => rows.length <= limit && rows.every(row => row &&
+      (row.group === undefined ? Object.keys(row).length === 4 : Object.keys(row).length === 5 && validPresetName(row.group)) &&
       sources.has(row.source) && Number.isSafeInteger(row.time) && row.time > 0 && row.time <= 8640000000000000 &&
       validAlertFields(row) && alertPresetCode(row) === alertPresetCode(orderedAlertFields(row))) &&
       new Set(rows.map(identity)).size === rows.length;
     let key, store, items = [], pending, candidate;
-    const visible = () => items.filter(item => filter.value === 'all' || item.source === filter.value);
+    const groupKey = item => item.group ? `group:${item.group}` : 'none';
+    const groupLabel = item => item.group ? `组「${item.group}」` : '未分组';
+    const bySource = () => items.filter(item => filter.value === 'all' || item.source === filter.value);
+    const visible = () => bySource().filter(item => groupFilter.value === 'all' || groupKey(item) === groupFilter.value);
     const selected = () => visible().find(item => identity(item) === select.value);
 
     function cancelRemoval(message = '') {
@@ -1508,18 +1657,40 @@
       save.disabled = !candidate || !store?.available;
       cancelRemoval();
     }
+    function updateMove() {
+      const item = selected();
+      groupName.hidden = destination.value !== 'new';
+      move.disabled = !item || destination.value === groupKey(item);
+      move.textContent = destination.value === 'new' ? '新建并移入' : '移动所选';
+    }
     function showSelection() {
       const item = selected();
       preview.disabled = copy.disabled = remove.disabled = !item;
-      columns.textContent = item ? `导出列 ${alertComparisonColumns(item).join(', ')}` : '当前来源下暂无分享码。';
+      columns.textContent = item ? `${groupLabel(item)} · 导出列 ${alertComparisonColumns(item).join(', ')}` : '当前筛选下暂无分享码。';
+      organizer.hidden = !item;
+      groupName.value = '';
+      destination.value = item ? groupKey(item) : 'none';
+      updateMove();
     }
-    function render(message = '') {
+    function render(message = '', preferred = '', scope = groupFilter.value) {
       cancelRemoval(message);
+      const groups = new Map([['none', '未分组']]);
+      for (const item of items) groups.set(groupKey(item), groupLabel(item));
+      const sourceRows = bySource();
+      const groupOptions = Array.from(groups, ([value, label]) => {
+        const count = sourceRows.filter(item => groupKey(item) === value).length;
+        return settingsOption(value, `${label}（${count}）`);
+      });
+      groupFilter.replaceChildren(settingsOption('all', `全部分组（${sourceRows.length}）`), ...groupOptions);
+      groupFilter.value = groups.has(scope) ? scope : 'all';
+      destination.replaceChildren(settingsOption('new', '新建分组…'),
+        ...Array.from(groups, ([value, label]) => settingsOption(value, `移至${label}`)));
       const rows = visible();
       title.textContent = `本机分享库 · 显示 ${rows.length}/${items.length} 项 · 上限 ${limit} 项`;
       select.replaceChildren(...rows.map(item => settingsOption(identity(item),
-        `${sources.get(item.source)} · ${new Date(item.time).toLocaleString()} · ${item.fields.length} 周期列 / ${item.delta.length} 差值列`)));
-      select.value = rows.length ? identity(rows[0]) : '';
+        `${groupLabel(item)} · ${sources.get(item.source)} · ${new Date(item.time).toLocaleString()} · ${item.fields.length} 周期列 / ${item.delta.length} 差值列`)));
+      const chosen = rows.find(item => identity(item) === preferred) || rows[0];
+      select.value = chosen ? identity(chosen) : '';
       select.disabled = !rows.length;
       clear.disabled = !items.length;
       showSelection();
@@ -1530,7 +1701,7 @@
       items = store?.read() || [];
       filter.value = 'all';
       stage();
-      render(message);
+      render(message, '', 'all');
       help.textContent = key && !store.available ? '本机分享库无法读取，原存档未更改。仍可预览分享码。' : helpText;
     }
     function ready() {
@@ -1540,26 +1711,57 @@
       load('分享库已变化或暂时无法读取，请核对后重试。');
       return false;
     }
-    function commit(next, message, showAll = false) {
+    function commit(next, message, { showAll, moved } = {}) {
       if (!store.write(next.length ? next : null)) {
         cancelRemoval('无法写入本机分享库，请检查本机存储后重试。');
         return false;
       }
       items = next;
       if (showAll) filter.value = 'all';
-      render(message);
+      const scope = showAll ? 'all' : moved && groupFilter.value !== 'all' ? groupKey(moved) : groupFilter.value;
+      render(message, moved && identity(moved), scope);
       return true;
     }
     save.addEventListener('click', () => {
       if (!candidate || !store?.available || !ready()) return;
-      const remaining = items.filter(item => identity(item) !== identity(candidate));
+      const previous = items.find(item => identity(item) === identity(candidate));
+      const remaining = items.filter(item => item !== previous);
       if (remaining.length >= limit) return cancelRemoval(`已满 ${limit} 项，请先移除不需要的分享码。`);
-      const message = remaining.length === items.length ? '已收录分享码。' : '相同来源和字段已收录，已更新收录时间。';
-      const next = [{ ...candidate, time: Date.now() }, ...remaining];
-      if (commit(next, message, true)) select.focus();
+      const message = previous ? '相同来源和字段已收录，已更新收录时间，分组不变。' : '已收录分享码。';
+      const next = [{ ...(previous || candidate), time: Date.now() }, ...remaining];
+      if (commit(next, message, { showAll: true })) select.focus();
     });
     filter.addEventListener('change', () => render());
+    groupFilter.addEventListener('change', () => render());
     select.addEventListener('change', () => { cancelRemoval(); showSelection(); });
+    destination.addEventListener('change', () => {
+      cancelRemoval();
+      updateMove();
+      if (!groupName.hidden) groupName.focus();
+    });
+    groupName.addEventListener('input', () => cancelRemoval());
+    move.addEventListener('click', () => {
+      const item = selected();
+      if (!item || !ready()) return;
+      const moved = { ...item };
+      if (destination.value === 'new') {
+        const name = groupName.value.trim();
+        if (!validPresetName(name) || items.some(row => row.group === name)) {
+          groupName.focus();
+          return cancelRemoval('请输入 1 至 24 字且不含控制字符的新组名。已有分组请从列表选择。');
+        }
+        moved.group = name;
+      } else if (destination.value === 'none') {
+        delete moved.group;
+      } else {
+        const target = items.find(row => groupKey(row) === destination.value);
+        if (!target) return;
+        moved.group = target.group;
+      }
+      if (moved.group === item.group) return;
+      const next = items.map(row => row === item ? moved : row);
+      if (commit(next, `已从${groupLabel(item)}移至${groupLabel(moved)}，收录时间不变。`, { moved })) select.focus();
+    });
     preview.addEventListener('click', () => {
       const item = selected();
       if (item && ready()) previewCode(item);
@@ -1579,7 +1781,7 @@
         pending = token;
         cancel.hidden = false;
         target.textContent = all ? '确认清空分享库' : '确认移除';
-        status.textContent = all ? `将清空全部 ${items.length} 项，包含其他来源。再次点击确认。` : '将移除所选分享码，再次点击确认。本机预设不受影响。';
+        status.textContent = all ? `将清空全部 ${items.length} 项，包含其他来源和分组。再次点击确认。` : '将移除所选分享码，再次点击确认。本机预设不受影响。';
         return;
       }
       if (commit(all ? [] : items.filter(row => row !== item), all ? '已清空分享库。' : '已移除分享码。')) {
@@ -1761,10 +1963,8 @@
     comparison.editor.appendChild(box);
 
     let key, store, items = [], pendingAction;
-    const validName = value => typeof value === 'string' && value.length > 0 && value.length <= name.maxLength &&
-      value === value.trim() && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value);
     const valid = rows => rows.length <= limit && rows.every(item => item && Object.keys(item).length === 3 &&
-      validName(item.name) && validAlertFields(item)) && new Set(rows.map(item => item.name)).size === rows.length;
+      validPresetName(item.name) && validAlertFields(item)) && new Set(rows.map(item => item.name)).size === rows.length;
     const selected = () => items.find(item => item.name === select.value);
     const storageKey = () => sameAuditAccount() ? `subhub.settings-alert-presets.v1.${encodeURIComponent(policy.accountId)}` : '';
     const sharing = mountPresetSharing(box, comparison, { ready, current, selected, reset, applyFields });
@@ -1858,7 +2058,7 @@
     save.addEventListener('click', () => {
       if (!ready()) return;
       const value = name.value.trim();
-      if (!validName(value)) {
+      if (!validPresetName(value)) {
         name.focus();
         return reset('请输入 1 至 24 字的预设名，不得包含控制字符。');
       }
