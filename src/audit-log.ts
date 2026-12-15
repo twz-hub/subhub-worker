@@ -25,6 +25,8 @@ const actions = new Set([
   'POST /api/health/scores/snapshot', 'POST /api/me/sessions/revoke',
   'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'GET /api/audit/export',
+  'POST /api/audit/filter-presets/shares', 'POST /api/audit/filter-presets/shares/revoke',
+  'POST /api/audit/filter-presets/shares/redeem',
   'GET /api/export/validation-rules/audit', 'POST /api/export/validation-rules',
   'POST /api/export/plans/execute',
   'POST /api/ops/capacity-alerts',
@@ -43,6 +45,9 @@ export interface AuditEntry extends AdminAuditEvent {
 }
 export interface AuditLogState { version: 1; sequence: number; entries: AuditEntry[] }
 export function isAuditedAction(action: string): boolean { return actions.has(action); }
+export function isAuditedActionPrefix(prefix: string): boolean {
+  return [...actions].some(action => action.startsWith(prefix));
+}
 const validStatus = (status: unknown): status is number => Number.isInteger(status) && Number(status) >= 100 && Number(status) <= 599;
 const outcome = (status: number) => status < 400 ? 'success' as const : status < 500 ? 'rejected' as const : 'failed' as const;
 

@@ -254,6 +254,69 @@ test('CSV audit export preserves scoped projections and redacts fixed entry rows
   }
 });
 
+test('paged audit export returns a bound cursor and resumes the same filtered snapshot', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 3000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now - 2000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 403 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/nodes/import', status: 200 }, now);
+  const firstUrl = new URL('https://panel.invalid/api/audit/export?format=json&scope=entries&statusClass=2xx&pageSize=2');
+  const first = JSON.parse(auditExport(state, firstUrl, now).text);
+  assert.equal(first.count, 2);
+  assert.deepEqual(first.entries.map((entry: any) => entry.id), [1, 4]);
+  assert.equal(first.pagination.snapshotSequence, 4);
+  assert.equal(first.pagination.matched, 2);
+  assert.equal(first.pagination.hasMore, false);
+  assert.equal(first.pagination.nextCursor, null);
+
+  const allUrl = new URL('https://panel.invalid/api/audit/export?format=ndjson&scope=entries&pageSize=2');
+  const allFirst = auditExport(state, allUrl, now);
+  const metadata = JSON.parse(allFirst.text.split('\n')[0]);
+  assert.equal(metadata.pagination.hasMore, true);
+  assert.ok(metadata.pagination.nextCursor);
+  const secondUrl = new URL(allUrl);
+  secondUrl.searchParams.set('cursor', metadata.pagination.nextCursor);
+  const secondRows = auditExport(state, secondUrl, now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(secondRows.slice(1).map((row: any) => row.id), [3, 4]);
+  const secondMetadata = secondRows[0];
+  assert.equal(secondMetadata.pagination.afterId, 2);
+  assert.equal(secondMetadata.pagination.hasMore, false);
+  assert.equal(secondMetadata.pagination.nextCursor, null);
+});
+
+test('paged audit export rejects cursor selector changes and snapshot drift', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now);
+  const firstUrl = new URL('https://panel.invalid/api/audit/export?scope=entries&pageSize=1');
+  const first = JSON.parse(auditExport(state, firstUrl, now).text);
+  const cursor = first.pagination.nextCursor;
+  assert.ok(cursor);
+  const changed = new URL(firstUrl);
+  changed.searchParams.set('cursor', cursor);
+  changed.searchParams.set('outcome', 'failed');
+  assert.throws(() => auditExport(state, changed, now), /^PublicError: 审计导出续页游标与查询不匹配$/);
+  const drifted = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now);
+  const resumed = new URL(firstUrl);
+  resumed.searchParams.set('cursor', cursor);
+  assert.throws(() => auditExport(drifted, resumed, now), /^PublicError: 审计导出快照已变化，请重新开始$/);
+  const malformed = new URL(firstUrl);
+  malformed.searchParams.set('cursor', 'not-a-cursor');
+  assert.throws(() => auditExport(state, malformed, now), /^PublicError: 审计导出续页游标无效$/);
+});
+
+test('paged CSV exports keep a fixed row width and expose pagination proof', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 403 }, now);
+  const output = auditExport(state, new URL('https://panel.invalid/api/audit/export?format=csv&scope=full&pageSize=1'), now);
+  const rows = output.text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.equal(rows[0].length, 25);
+  assert.ok(rows.every(row => row.length === rows[0].length));
+  assert.equal(rows[1][0], 'metadata');
+  assert.match(rows[1][24], /snapshotSequence/);
+});
+
 test('audit export summary follows since filter and remains bounded and deterministic', () => {
   const now = Date.parse('2026-12-12T12:00:00.000Z');
   let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 2000);

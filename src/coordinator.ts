@@ -7,8 +7,10 @@ import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLin
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { applyAuditFilterPreset, exportAuditFilterPresetBundle as exportPresetsBundle,
-  auditFilterPresetStatistics, filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle, readAuditFilterPresets, updateAuditFilterPresets,
-  type AuditFilterPresetListQuery } from './audit-filter-presets';
+  auditFilterPresetStatistics, auditFilterPresetStatisticsDownload, filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle,
+  readAuditFilterPresets, updateAuditFilterPresets, type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
+import { createAuditFilterPresetShare, listAuditFilterPresetShares, redeemAuditFilterPresetShare,
+  revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -83,6 +85,7 @@ const CLEANUP_TEMPLATE_SHARE_STATS = 'cleanup-template-share-stats';
 const EXPORT_VALIDATION_RULES = 'export-validation-rules';
 const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
 const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
+const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
 const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
 
@@ -237,7 +240,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
-        CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS]);
+        CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS, AUDIT_FILTER_PRESET_SHARES]);
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
       const reviews = stored.get('probe-recovery-reviews');
@@ -636,9 +639,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
           return query ? filterAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS), query) : readAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS));
         },
-        auditFilterPresetStatistics: async () => {
+        auditFilterPresetStatistics: async (query?: AuditFilterPresetStatisticsQuery) => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
-          return auditFilterPresetStatistics(stored.get(AUDIT_FILTER_PRESETS), this.auditLog);
+          return auditFilterPresetStatistics(stored.get(AUDIT_FILTER_PRESETS), this.auditLog, Date.now(), query);
+        },
+        downloadAuditFilterPresetStatistics: async (query: AuditFilterPresetStatisticsQuery) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return auditFilterPresetStatisticsDownload(stored.get(AUDIT_FILTER_PRESETS), this.auditLog, query);
         },
         updateAuditFilterPresets: async command => {
           const result = await ctx.storage.transaction(async transaction => {
@@ -674,6 +681,55 @@ export class SubHubCoordinator extends DurableObject<Env> {
           });
           if (result.error) throw new PublicError(result.error);
           return result.change!.result;
+        },
+        auditFilterPresetShares: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESET_SHARES]);
+          return listAuditFilterPresetShares(stored.get(AUDIT_FILTER_PRESET_SHARES));
+        },
+        createAuditFilterPresetShare: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
+            try {
+              const change = await createAuditFilterPresetShare(current, command);
+              await transaction.put({ [AUDIT_FILTER_PRESET_SHARES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!;
+        },
+        revokeAuditFilterPresetShare: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
+            try {
+              const change = revokeAuditFilterPresetShare(current, command);
+              if (change.state) await transaction.put({ [AUDIT_FILTER_PRESET_SHARES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!;
+        },
+        redeemAuditFilterPresetShare: async token => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
+            try {
+              const change = await redeemAuditFilterPresetShare(current, token);
+              await transaction.put({ [AUDIT_FILTER_PRESET_SHARES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!;
         },
         adminAuditLog: async url => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);

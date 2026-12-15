@@ -24,9 +24,10 @@
 - `POST /api/alerts/dedup/preview` 保留纯预览。定时监控 webhook 发送路径另按告警码执行有状态同码合并、冷却和升级；成功通知启用时必须配置队列文件，否则失败关闭。默认通知仍关闭。
 - `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源支持 `equal_share`、`weighted_share`、`proportional_demand` 与 `priority_first`；权重优先策略只重排已到期且预算可承受的来源，不绕过同步间隔或写预算。管理员 `POST /api/settings` 的策略变更会记录审计事件。
 - `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
-- `GET /api/audit/export` 支持精确 `status=100..599`、`statusClass=2xx|3xx|4xx|5xx`、固定动作/`actionPrefix`、结果和时间筛选；可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，不延长保留期。`scope=full`（默认）返回元数据、统计和记录，`scope=summary` 仅返回元数据与统计，`scope=entries` 仅返回元数据和脱敏记录，`scope=statistics` 返回不含明细的 action、结果、HTTP 状态和 UTC 日聚合行；JSON、NDJSON 与 CSV 均保持对应结构。下载响应带 `X-Subhub-Audit-SHA256`（正文 UTF-8 字节的小写 SHA-256）和 `X-Subhub-Audit-Bytes`，客户端可在落盘后复核完整附件。`GET /api/audit` 使用同样的 `statusClass` 与 `actionPrefix`，并在游标分页前完成筛选。
+- `GET /api/audit/export` 支持精确 `status=100..599`、`statusClass=2xx|3xx|4xx|5xx`、固定动作/`actionPrefix`、结果和时间筛选；可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，不延长保留期。`scope=full`（默认）返回元数据、统计和记录，`scope=summary` 仅返回元数据与统计，`scope=entries` 仅返回元数据和脱敏记录，`scope=statistics` 返回不含明细的 action、结果、HTTP 状态和 UTC 日聚合行；JSON、NDJSON 与 CSV 均保持对应结构。下载响应带 `X-Subhub-Audit-SHA256`（正文 UTF-8 字节的小写 SHA-256）和 `X-Subhub-Audit-Bytes`，客户端可在落盘后复核完整附件。可选 `pageSize=1..100` 返回绑定格式、范围、筛选指纹和审计序号的 base64url `cursor`，续页期间检测快照漂移、筛选变化和序列缺口；CSV 每页列宽固定。`GET /api/audit` 使用同样的 `statusClass` 与 `actionPrefix`，并在游标分页前完成筛选。
 - `GET /api/audit/filter-presets` 查询协调器持久化的最多 24 个审计筛选预设及损坏降级标记；可组合 `q`（ID/名称不区分大小写子串）、`action`、`outcome`、`status`、`lookbackDays` 做严格精确筛选。管理员 `POST /api/audit/filter-presets` 以 `create|update|delete` 管理预设，提交全局 `expectedStateRevision`，更新/删除还需提交当前预设 `expectedRevision`。预设只存固定审计动作、结果、HTTP 状态与 1–7 日相对窗口，不保存审计正文；状态及版本校验通过同一 DO 存储事务提交，版本冲突返回 409，损坏状态拒绝覆盖。`GET /api/audit` 和 `/api/audit/export` 支持 `presetId=<id>` 应用预设；冲突的显式筛选返回 400，匹配的显式筛选可并用。管理员变更操作会进入既有管理员审计日志。
-- `GET /api/audit/filter-presets/statistics` 逐预设实际应用当前固定筛选和相对时间窗到保留审计记录，返回匹配数量、HTTP 状态/结果分布及最近匹配的脱敏动作元数据。不会把统计持久化或更改预设 revision。
+- `GET /api/audit/filter-presets/statistics` 逐预设实际应用当前固定筛选和相对时间窗到保留审计记录，返回匹配数量、HTTP 状态/结果分布及最近匹配的脱敏动作元数据。可组合 `q`、`minMatchingEntries`、`outcome`、`statusClass` 做有界筛选；指定 `format=json|csv` 下载同一结果并附 SHA-256/字节数。不会把统计持久化或更改预设 revision。
+- `GET /api/audit/filter-presets/shares` 返回限时、限次的预设分享状态（不返回令牌）；管理员 `POST /api/audit/filter-presets/shares` 创建分享，仅在创建响应返回一次明文令牌。`POST /api/audit/filter-presets/shares/revoke` 以状态/条目 revision 撤销，`POST /api/audit/filter-presets/shares/redeem` 以令牌原子兑换可移植预设包并递增使用次数。令牌只存 SHA-256，兑换过期、撤销、耗尽或重复请求均拒绝，分享状态与审计在同一 Durable Object 事务中提交。
 - `GET /api/audit/filter-presets/export` 下载不含本地 revision/时间戳的有界 v1 预设包；`POST /api/audit/filter-presets/import` 以 `{mode:"merge"|"replace",expectedStateRevision,bundle}` 原子导入。导入包最多 24 项、16 KiB，只允许固定筛选字段；merge 遇编号冲突或 replace 遇版本冲突均拒绝，不会部分写入。下载响应提供正文 SHA-256 与 UTF-8 字节数，导入仅管理员可用。
 - `GET /api/audit/export?scope=proof` 下载保留管理员审计链证明，支持 JSON、NDJSON 与 CSV；证明只包含固定链字段、锚点、全局头和完整性标记，不包含请求正文或凭证。协调器先校验持久化链、保留日志对应关系和截断边界；损坏链仍以 `integrity:"invalid"` 明确导出，结构非法或叠加筛选直接拒绝。`completeRetainedSet` 仅表示当前保留样本已完整覆盖，不代表历史无缺失。
 - `GET /api/subs/conflicts/trends?days=7&sourceId=optional` 按 UTC 日聚合保留的来源内容变更，报告冲突、增删改名及关联变化的趋势和来源分布。窗口为 1–30 日，最多处理 100 条通知；历史不足时标记 `partial`，不返回来源正文或节点标识之外的敏感字段。`compare=previous` 额外比较前一相邻等长 UTC 窗口，任一窗口不完整时不返回差值；`format=csv|jsonl` 下载脱敏趋势附件，JSON 默认响应不变。
@@ -37,7 +38,7 @@
 - `POST /api/export/validate` 可选 `ruleId` 应用已启用规则，校验规则版本与违反约束一同返回；不传 `ruleId` 时保留原校验行为。
 - `POST /api/export/validate` 的每次校验会在协调器事务中追加脱敏统计事件，仅保留规则编号/revision、格式、有效状态和固定规则违反码；未指定规则的校验记在 `default`。校验正文、节点、地址和凭证不落入统计。管理员 `GET /api/export/validation/statistics?days=7&ruleId=optional&valid=invalid&violation=RULE_NODE_LIMIT` 返回 1–30 日 UTC 日聚合和实际保留样本；`valid=all|valid|invalid`、`violation=<固定违反码>` 可叠加筛选。`compare=previous` 比较相邻等长 UTC 窗口，报告检查数、有效/无效数及违反总数差；当前或上一窗口历史不完整时省略差值。报告的 `issues` 按实际违反次数和受影响样本列出固定问题，`nextActions` 给出对应可执行的规则/导出处理动作；支持 JSON、NDJSON、CSV，明确指定 `format` 时下载附件并含 UTF-8 字节数及 SHA-256。最多保留 512 项或 30 日。
 - `POST /api/export/plans/execute` 会在发放附件前，将成功执行或已知格式的拒绝尝试事务追加到有界执行记录。仅保存格式、结果类别、选择数量、字节数、耗时和固定拒绝码，不保存计划、节点 ID 或导出正文。管理员 `GET /api/export/plans/history?days=30&exportFormat=singbox&status=completed` 查询 1–90 日趋势及排他游标分页；可叠加 `minSelectedCount/maxSelectedCount` 与 `minBytes/maxBytes` 范围筛选，范围会同时约束明细和聚合。`scope=full|summary|statistics` 分别返回明细及趋势、仅总体结果、或仅按状态/结果/UTC 日聚合；统计投影不含节点明细。`compare=previous` 比较相邻等长 UTC 窗口的尝试/成功/拒绝、选择量、字节及平均耗时；任一窗口样本可能不完整时省略差值。`format=json|ndjson|csv` 下载同筛选报告及 UTC 日聚合。最多保留 512 项、128 KiB 或 90 日，淘汰/过期样本会标记 `partial`。
-- 管理员 `GET /api/audit/trends?bucket=day&periods=7&compare=previous` 按完整 UTC 日或周（周一开始）返回审计操作总量、结果、HTTP 状态及动作维度；可叠加固定 `action`、`outcome`、`status` 精确筛选。日窗口为 1–7 日，周窗口为 1–4 周。相邻等长窗口比较只有在两个窗口均落于七日/200 条审计保留覆盖内且历史未截断/损坏时提供逐桶及总体差值；`format=json|ndjson|csv` 下载相同脱敏聚合并附 SHA-256 与字节数。
+- 管理员 `GET /api/audit/trends?bucket=day&periods=7&compare=previous` 按完整 UTC 日或周（周一开始）返回审计操作总量、结果、HTTP 状态及动作维度；可叠加固定 `action`、`actionPrefix`、`outcome`、`status` 与 `statusClass` 交集筛选。日窗口为 1–7 日，周窗口为 1–4 周。相邻等长窗口比较只有在两个窗口均落于七日/200 条审计保留覆盖内且历史未截断/损坏时提供逐桶及总体差值；`format=json|ndjson|csv` 下载相同脱敏聚合并附 SHA-256 与字节数。
 - `GET /api/ops/capacity-alerts/idempotency/cleanup?shareStats=1` 返回仍有效模板分享的访问次数、最近成功访问时间及失败访问次数；对有效分享携带覆盖或附加参数的拒绝请求也会计为失败。统计与分享状态分开持久化，过期或撤销分享自动从结果中剔除，不记录请求者或报告正文。
 - `GET /api/ops/capacity-alerts/idempotency/cleanup?shareTrend=1&days=7` 返回有效分享最近 1–30 个 UTC 日的成功与失败访问次数，保留每个分享及合计日序列。旧版统计、损坏历史或被有界保留淘汰的时间段标记 `partial`；可用 `shareId` 限定单个分享。
 - `POST /api/ops/consistency-repair` 的 `action: "plan"` 创建限时、加密的 dry-run 计划；确认应用必须提交原计划令牌及 `confirmed: true`。仅移除订阅中指向不存在节点的引用，更新前核对原快照，使用数据写锁和条件写，并记录管理员审计；库存变化或计划过期时必须重新生成计划。
@@ -98,6 +99,10 @@
 | GET | /api/audit/alerts | admin | 查询审计告警及抑制状态 |
 | GET | /api/audit/filter-presets | admin | 查询持久化审计筛选预设 |
 | GET | /api/audit/filter-presets/statistics | admin | 查询预设对保留审计记录的匹配统计 |
+| GET | /api/audit/filter-presets/shares | admin | 查询预设分享状态（不含令牌） |
+| POST | /api/audit/filter-presets/shares | admin | 创建限时限次预设分享 |
+| POST | /api/audit/filter-presets/shares/revoke | admin | 撤销预设分享 |
+| POST | /api/audit/filter-presets/shares/redeem | admin | 原子兑换预设分享令牌 |
 | POST | /api/audit/filter-presets | admin | 以乐观版本管理审计筛选预设 |
 | GET | /api/audit/filter-presets/export | admin | 下载脱敏审计筛选预设包 |
 | POST | /api/audit/filter-presets/import | admin | 原子导入审计筛选预设包 |

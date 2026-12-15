@@ -1,4 +1,4 @@
-import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, type AuditEntry, selectAuditEntries, summarizeAuditEntries } from './audit-log';
+import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, normalizeAuditLog, type AuditEntry, selectAuditEntries, summarizeAuditEntries } from './audit-log';
 import { PublicError, sha256, textEncoder } from './util';
 
 export async function auditAttachmentIntegrity(text: string): Promise<{ sha256: string; bytes: number }> {
@@ -68,6 +68,107 @@ export interface AuditChainProofExport {
 const chainEntryKeys = new Set(['id', 'at', 'action', 'status', 'actor', 'outcome', 'previousHash', 'hash']);
 const auditHash = /^[a-f0-9]{64}$/;
 const AUDIT_PROOF_CHAIN_LIMIT = 4096;
+const AUDIT_EXPORT_PAGE_LIMIT = 100;
+
+interface AuditExportCursor {
+  version: 1;
+  sequence: number;
+  afterId: number;
+  pageSize: number;
+  format: 'json' | 'ndjson' | 'csv';
+  scope: 'full' | 'summary' | 'entries' | 'statistics';
+  filters: { query: string };
+}
+
+interface AuditExportPage {
+  snapshotSequence: number;
+  afterId: number;
+  pageSize: number;
+  matched: number;
+  returned: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+  partial: boolean;
+}
+
+function encodeAuditExportCursor(cursor: AuditExportCursor): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(cursor));
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+}
+
+function decodeAuditExportCursor(value: string): AuditExportCursor {
+  try {
+    if (!/^[A-Za-z0-9_-]{1,2048}$/.test(value)) throw new Error();
+    const base64 = value.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - value.length % 4) % 4);
+    const binary = atob(base64);
+    const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+    const decoded: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) throw new Error();
+    const cursor = decoded as Record<string, unknown>;
+    const sequence = cursor.sequence;
+    const afterId = cursor.afterId;
+    const pageSize = cursor.pageSize;
+    const filters = cursor.filters;
+    const filterQuery = filters && typeof filters === 'object' && !Array.isArray(filters)
+      ? (filters as Record<string, unknown>).query : undefined;
+    if (Object.keys(cursor).sort().join(',') !== 'afterId,filters,format,pageSize,scope,sequence,version' ||
+        cursor.version !== 1 || !Number.isSafeInteger(sequence) || Number(sequence) < 0 ||
+        !Number.isSafeInteger(afterId) || Number(afterId) < 1 || Number(afterId) > Number(sequence) ||
+        !Number.isSafeInteger(pageSize) || Number(pageSize) < 1 || Number(pageSize) > AUDIT_EXPORT_PAGE_LIMIT ||
+        !['json', 'ndjson', 'csv'].includes(String(cursor.format)) ||
+        !['full', 'summary', 'entries', 'statistics'].includes(String(cursor.scope)) ||
+        !filters || typeof filters !== 'object' || Array.isArray(filters) ||
+        Object.keys(filters as object).length !== 1 || typeof filterQuery !== 'string' || filterQuery.length > 4096) throw new Error();
+    return cursor as unknown as AuditExportCursor;
+  } catch {
+    throw new PublicError('审计导出续页游标无效');
+  }
+}
+
+function exportSelectorUrl(url: URL): URL {
+  const selector = new URL(url.origin + url.pathname);
+  url.searchParams.forEach((value, key) => { if (key !== 'cursor' && key !== 'pageSize') selector.searchParams.append(key, value); });
+  return selector;
+}
+
+function selectorFingerprint(url: URL, format: string, scope: string): string {
+  const pairs: string[] = [];
+  url.searchParams.forEach((value, key) => {
+    if (key !== 'cursor' && key !== 'pageSize' && key !== 'format' && key !== 'scope') pairs.push(`${key}=${value}`);
+  });
+  pairs.push(`format=${format}`, `scope=${scope}`);
+  pairs.sort();
+  return pairs.join('&');
+}
+
+function pageAuditEntries(retained: AuditEntry[], selected: AuditEntry[], sequence: number,
+  cursor: AuditExportCursor | null, pageSize: number, fingerprint: string,
+  format: AuditExportCursor['format'], scope: AuditExportCursor['scope']): { entries: AuditEntry[]; page: AuditExportPage } {
+  const afterId = cursor?.afterId ?? 0;
+  const snapshotEntries = retained.filter(entry => entry.id <= sequence);
+  const availableIds = snapshotEntries.filter(entry => entry.id > afterId).map(entry => entry.id);
+  let partial = false;
+  if (afterId > 0) {
+    let expectedId = afterId + 1;
+    for (const id of availableIds) {
+      if (id !== expectedId) partial = true;
+      expectedId = id + 1;
+    }
+    if (expectedId <= sequence) partial = true;
+  } else if (snapshotEntries.some((entry, index) => index > 0 && entry.id !== snapshotEntries[index - 1].id + 1)) {
+    partial = true;
+  }
+  const candidates = selected.filter(entry => entry.id > afterId && entry.id <= sequence);
+  const entries = candidates.slice(0, pageSize);
+  const hasMore = candidates.length > pageSize;
+  const nextCursor = hasMore && entries.length > 0 ? encodeAuditExportCursor({ version: 1, sequence,
+    afterId: entries.at(-1)!.id, pageSize, format, scope,
+    filters: { query: fingerprint } }) : null;
+  return { entries, page: { snapshotSequence: sequence, afterId, pageSize, matched: candidates.length,
+    returned: entries.length, hasMore, nextCursor, partial } };
+}
 
 function auditChainProofExport(format: string, proof: AuditChainProofExport, nowMs: number) {
   if (!proof || (proof.integrity !== 'verified' && proof.integrity !== 'invalid') ||
@@ -133,7 +234,10 @@ function auditStatisticsRows(summary: ReturnType<typeof summarizeAuditEntries>):
 export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?: AuditChainProofExport) {
   const format = url.searchParams.get('format') || 'json';
   const scope = url.searchParams.get('scope') ?? 'full';
+  const cursorValues = url.searchParams.getAll('cursor');
+  const pageSizeValues = url.searchParams.getAll('pageSize');
   if (url.searchParams.getAll('format').length > 1 || url.searchParams.getAll('scope').length > 1 ||
+      cursorValues.length > 1 || pageSizeValues.length > 1 ||
       !['json', 'ndjson', 'csv'].includes(format) || !['full', 'summary', 'entries', 'statistics', 'proof'].includes(scope)) {
     throw new PublicError('审计导出参数无效');
   }
@@ -147,26 +251,54 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
     }
     return auditChainProofExport(format, proof, nowMs);
   }
-  const { entries, filters } = selectAuditEntries(input, url, nowMs, 'export');
+  const pageSizeText = pageSizeValues[0] ?? null;
+  if (pageSizeText !== null && !/^(?:[1-9]|[1-9]\d|100)$/.test(pageSizeText)) {
+    throw new PublicError('审计导出分页参数无效');
+  }
+  const pageSize = pageSizeText === null ? null : Number(pageSizeText);
+  const cursor = cursorValues.length ? decodeAuditExportCursor(cursorValues[0]) : null;
+  const selector = exportSelectorUrl(url);
+  const fingerprint = selectorFingerprint(url, format, scope);
+  if (cursor && (cursor.format !== format || cursor.scope !== scope || cursor.filters.query !== fingerprint ||
+      pageSize !== null && pageSize !== cursor.pageSize)) {
+    throw new PublicError('审计导出续页游标与查询不匹配');
+  }
+  const selected = selectAuditEntries(input, selector, nowMs, 'export');
+  const normalized = normalizeAuditLog(input, nowMs);
+  const paginationEnabled = pageSize !== null || cursor !== null;
+  let entries = selected.entries;
+  let page: AuditExportPage | null = null;
+  if (paginationEnabled) {
+    const paged = pageAuditEntries(selected.retained, selected.entries, cursor?.sequence ?? normalized.sequence,
+      cursor, pageSize ?? cursor!.pageSize, fingerprint, format as AuditExportCursor['format'], scope as AuditExportCursor['scope']);
+    if (cursor && cursor.sequence !== normalized.sequence) throw new PublicError('审计导出快照已变化，请重新开始');
+    entries = paged.entries;
+    page = paged.page;
+  }
   const computedSummary = summarizeAuditEntries(entries);
   const summary = scope === 'entries' || scope === 'statistics' ? undefined : computedSummary;
   const statistics = scope === 'statistics' ? auditStatisticsRows(computedSummary) : undefined;
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: AUDIT_MAX_ENTRIES, retentionDays: AUDIT_RETENTION_MS / 86_400_000, count: entries.length, completeHistory: false,
-    ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters, summary };
+    ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters: selected.filters, summary,
+    ...(page === null ? {} : { pagination: page }) };
   const rows = scope === 'summary' || scope === 'statistics' ? undefined : entries;
   if (format === 'csv') {
     const columns = ['record_type', 'version', 'generated_at', 'scope', 'count', 'complete_history', 'filters', 'summary',
       'entry_id', 'entry_at', 'action', 'status', 'actor', 'outcome', 'stat_dimension', 'stat_action', 'stat_status',
       'stat_outcome', 'stat_day', 'stat_count', 'stat_success', 'stat_rejected', 'stat_failed', 'stat_total'];
+    if (page !== null) columns.push('pagination');
     const row = (values: unknown[]) => values.map(auditCsvCell).join(',') + '\r\n';
     const metadataRow = ['metadata', metadata.version, metadata.generatedAt, metadata.scope, metadata.count,
-      metadata.completeHistory, metadata.filters, metadata.summary];
+      metadata.completeHistory, metadata.filters, metadata.summary, ...Array(16).fill(null),
+      ...(page === null ? [] : [metadata.pagination])];
     const entryRows = (rows ?? []).map(entry => ['entry', null, null, null, null, null, null, null,
-      entry.id, entry.at, entry.action, entry.status, entry.actor, entry.outcome]);
+      entry.id, entry.at, entry.action, entry.status, entry.actor, entry.outcome, ...Array(10).fill(null),
+      ...(page === null ? [] : [null])]);
     const statisticRows = (statistics ?? []).map(statistic => ['statistic', null, null, null, null, null, null, null,
       null, null, null, null, null, null, statistic.dimension, statistic.action, statistic.status,
-      statistic.outcome, statistic.day, statistic.count, statistic.success, statistic.rejected, statistic.failed, statistic.total]);
+      statistic.outcome, statistic.day, statistic.count, statistic.success, statistic.rejected, statistic.failed, statistic.total,
+      ...(page === null ? [] : [null])]);
     const text = '\uFEFF' + row(columns) + row(metadataRow) + [...entryRows, ...statisticRows].map(row).join('');
     return { format, text, contentType: 'text/csv; charset=utf-8' };
   }

@@ -42,6 +42,14 @@ export interface AuditFilterPresetListQuery {
   lookbackDays: number | null;
 }
 
+export interface AuditFilterPresetStatisticsQuery {
+  q: string | null;
+  minMatchingEntries: number | null;
+  outcome: AuditFilterOutcome | null;
+  statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
+  format: 'json' | 'csv';
+}
+
 type AuditFilterPresetCommand =
   | { action: 'create'; expectedStateRevision: number; id: string; name: string; filters: unknown }
   | { action: 'update'; expectedStateRevision: number; expectedRevision: number; id: string; name?: string; filters?: unknown }
@@ -144,6 +152,26 @@ export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditF
     throw new PublicError('审计筛选预设查询参数无效');
   }
   return { q, action, outcome: outcome as AuditFilterOutcome | null, status, lookbackDays };
+}
+
+export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams): AuditFilterPresetStatisticsQuery {
+  const allowed = new Set(['q', 'minMatchingEntries', 'outcome', 'statusClass', 'format']);
+  let invalid = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
+  const q = params.get('q');
+  const minText = params.get('minMatchingEntries');
+  const outcome = params.get('outcome');
+  const statusClass = params.get('statusClass');
+  const format = params.get('format') ?? 'json';
+  const minMatchingEntries = minText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(minText) ? Number(minText) : null;
+  if (invalid || q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
+      minText !== null && minMatchingEntries === null || outcome !== null &&
+      outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
+      statusClass !== null && !/^[2-5]xx$/.test(statusClass) || format !== 'json' && format !== 'csv') {
+    throw new PublicError('审计筛选预设统计查询参数无效');
+  }
+  return { q, minMatchingEntries, outcome: outcome as AuditFilterOutcome | null,
+    statusClass: statusClass as AuditFilterPresetStatisticsQuery['statusClass'], format: format as 'json' | 'csv' };
 }
 
 export function filterAuditFilterPresets(input: unknown, query: AuditFilterPresetListQuery, nowMs = Date.now()): AuditFilterPresetsRead {
@@ -346,9 +374,22 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
   return applied;
 }
 
-export function auditFilterPresetStatistics(presetInput: unknown, auditInput: unknown, nowMs = Date.now()) {
+function validStatisticsQuery(query: AuditFilterPresetStatisticsQuery): boolean {
+  return isRecord(query) && Object.keys(query).every(key => ['q', 'minMatchingEntries', 'outcome', 'statusClass', 'format'].includes(key)) &&
+    (query.q === null || typeof query.q === 'string' && query.q.trim() === query.q && query.q.length >= 1 && query.q.length <= 64 &&
+      !/[\u0000-\u001f\u007f]/.test(query.q)) &&
+    (query.minMatchingEntries === null || Number.isSafeInteger(query.minMatchingEntries) && query.minMatchingEntries >= 0 && query.minMatchingEntries <= 999) &&
+    (query.outcome === null || query.outcome === 'success' || query.outcome === 'rejected' || query.outcome === 'failed') &&
+    (query.statusClass === null || /^[2-5]xx$/.test(query.statusClass)) && (query.format === 'json' || query.format === 'csv');
+}
+
+export function auditFilterPresetStatistics(presetInput: unknown, auditInput: unknown, nowMs = Date.now(),
+  query?: AuditFilterPresetStatisticsQuery) {
+  if (query !== undefined && !validStatisticsQuery(query)) throw new PublicError('审计筛选预设统计查询参数无效');
   const presets = readAuditFilterPresets(presetInput, nowMs);
   const audit = normalizeAuditLog(auditInput, nowMs);
+  const needle = query?.q?.toLocaleLowerCase('en-US') ?? null;
+  const statusClass = query?.statusClass ?? null;
   const reports = presets.state.presets.map(preset => {
     const url = applyAuditFilterPreset(new URL(`https://panel.invalid/api/audit?presetId=${encodeURIComponent(preset.id)}`),
       presets.state, nowMs);
@@ -365,8 +406,36 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
       byOutcome: page.matchingSummary.byOutcome, byStatus: page.matchingSummary.byStatus,
       lastMatch: latest ? { id: latest.id, at: latest.at, action: latest.action, status: latest.status,
         outcome: latest.outcome } : null };
-  });
+  }).filter(report => (needle === null || report.id.toLocaleLowerCase('en-US').includes(needle) || report.name.toLocaleLowerCase('en-US').includes(needle)) &&
+    (query?.minMatchingEntries === null || query?.minMatchingEntries === undefined || report.matchingEntries >= query.minMatchingEntries) &&
+    (query?.outcome === null || query?.outcome === undefined || report.byOutcome[query.outcome] > 0) &&
+    (statusClass === null || report.byStatus.some(row => Math.floor(row.status / 100) === Number(statusClass[0]))));
   return { scope: 'audit_filter_preset_statistics' as const, generatedAt: new Date(nowMs).toISOString(),
     degraded: presets.degraded, auditRetainedEntries: audit.entries.length,
-    statistics: reports };
+    ...(query === undefined ? {} : { filters: { q: query.q, minMatchingEntries: query.minMatchingEntries,
+      outcome: query.outcome, statusClass: query.statusClass }, matchedPresets: reports.length }), statistics: reports };
+}
+
+function csvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : typeof value === 'string' ? value : JSON.stringify(value);
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+export function auditFilterPresetStatisticsDownload(presetInput: unknown, auditInput: unknown,
+  query: AuditFilterPresetStatisticsQuery, nowMs = Date.now()) {
+  const report = auditFilterPresetStatistics(presetInput, auditInput, nowMs, query);
+  if (query.format === 'json') return { format: query.format, filename: 'subhub-audit-filter-preset-statistics.json',
+    contentType: 'application/json; charset=utf-8', text: JSON.stringify(report) };
+  const columns = ['record_type', 'generated_at', 'scope', 'filters', 'matched_presets', 'preset_id', 'preset_name',
+    'revision', 'matching_entries', 'success', 'rejected', 'failed', 'by_status', 'last_match_id', 'last_match_at',
+    'last_match_action', 'last_match_status', 'last_match_outcome'];
+  const row = (values: unknown[]) => values.map(csvCell).join(',') + '\r\n';
+  const text = '\uFEFF' + row(columns) + row(['metadata', report.generatedAt, report.scope, report.filters,
+    report.matchedPresets, null, null, null, null, null, null, null, null, null, null, null, null, null]) +
+    report.statistics.map(statistic => row(['statistic', null, null, null, null, statistic.id, statistic.name, statistic.revision,
+      statistic.matchingEntries, statistic.byOutcome.success, statistic.byOutcome.rejected, statistic.byOutcome.failed,
+      statistic.byStatus, statistic.lastMatch?.id ?? null, statistic.lastMatch?.at ?? null, statistic.lastMatch?.action ?? null,
+      statistic.lastMatch?.status ?? null, statistic.lastMatch?.outcome ?? null])).join('');
+  return { format: query.format, filename: 'subhub-audit-filter-preset-statistics.csv',
+    contentType: 'text/csv; charset=utf-8', text };
 }

@@ -7,6 +7,7 @@ import { auditExport } from '../src/audit-export';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log';
 import { applyAuditFilterPreset, auditFilterPresetStatistics, exportAuditFilterPresetBundle, filterAuditFilterPresets, importAuditFilterPresetBundle,
   readAuditFilterPresets, updateAuditFilterPresets } from '../src/audit-filter-presets';
+import { createAuditFilterPresetShare, listAuditFilterPresetShares, redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from '../src/audit-filter-preset-shares';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -23,6 +24,7 @@ const secret = 'synthetic-audit-presets-secret-at-least-32-characters';
 const now = Date.parse('2026-12-16T12:00:00.000Z');
 function fixture(role: 'admin' | 'user') {
   let state: unknown;
+  let shareState: unknown;
   let log = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
   const events: AdminAuditEvent[] = [];
   const env = { SESSION_SECRET: secret, CLOUD: {
@@ -46,6 +48,22 @@ function fixture(role: 'admin' | 'user') {
     },
     exportAdminAudit: async (url: URL) => auditExport(log, applyAuditFilterPreset(url, state, now), now),
     recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event, now); },
+    auditFilterPresetShares: async () => listAuditFilterPresetShares(shareState, now),
+    createAuditFilterPresetShare: async (command: unknown) => {
+      const change = await createAuditFilterPresetShare(shareState, command, now);
+      shareState = structuredClone(change.state);
+      return change;
+    },
+    revokeAuditFilterPresetShare: async (command: unknown) => {
+      const change = revokeAuditFilterPresetShare(shareState, command, now);
+      if (change.state) shareState = structuredClone(change.state);
+      return change;
+    },
+    redeemAuditFilterPresetShare: async (token: string) => {
+      const change = await redeemAuditFilterPresetShare(shareState, token, now);
+      shareState = structuredClone(change.state);
+      return change;
+    },
   }, DB: { prepare(sql: string) {
     const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
       if (sql.startsWith('SELECT id,username,role,session_version FROM users')) return { id: 'private-id', username: 'private-user', role, session_version: 'v1' };
@@ -134,4 +152,19 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
     filters: { action: 'POST /api/nodes/import', outcome: 'rejected', lookbackDays: 1 } });
   assert.equal(updated.status, 200);
   assert.equal((await admin.read('/api/audit?presetId=failed-imports')).status, 200);
+
+  const shareCreated = await admin.request('/api/audit/filter-presets/shares', {
+    action: 'create', expectedStateRevision: 0, bundle, ttlMinutes: 60, maxUses: 1,
+  });
+  assert.equal(shareCreated.status, 200);
+  const shareBody = await shareCreated.json() as any;
+  assert.match(shareBody.token, /^[0-9a-f]{64}$/);
+  assert.equal('state' in shareBody, false);
+  assert.equal('tokenHash' in shareBody.share, false);
+  const shareList = await admin.read('/api/audit/filter-presets/shares');
+  assert.equal((await shareList.json() as any).shares.length, 1);
+  const redeemed = await admin.request('/api/audit/filter-presets/shares/redeem', { token: shareBody.token });
+  assert.equal(redeemed.status, 200);
+  assert.equal((await redeemed.json() as any).bundle.presets[0].id, 'failed-imports');
+  assert.equal((await admin.request('/api/audit/filter-presets/shares/redeem', { token: shareBody.token })).status, 404);
 });

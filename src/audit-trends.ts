@@ -1,4 +1,4 @@
-import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, type AuditEntry } from './audit-log';
+import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, isAuditedActionPrefix, type AuditEntry } from './audit-log';
 import { DAY_MS } from './free-policy';
 import { PublicError } from './util';
 
@@ -15,8 +15,10 @@ export interface AuditTrendQuery {
   periods: number;
   compare: 'previous' | null;
   action: string | null;
+  actionPrefix: string | null;
   outcome: AuditOutcome | null;
   status: number | null;
+  statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
   periodMs: number;
   from: number;
   through: number;
@@ -63,7 +65,8 @@ export interface AuditTrendReport {
   scope: 'retained_admin_audit_trend';
   generatedAt: string;
   window: ReturnType<typeof windowDescriptor>;
-  filters: { action: string | null; outcome: AuditOutcome | null; status: number | null };
+  filters: { action: string | null; actionPrefix: string | null; outcome: AuditOutcome | null; status: number | null;
+    statusClass: AuditTrendQuery['statusClass'] };
   partial: boolean;
   series: AuditTrendBucketRow[];
   totals: AuditTrendCounts;
@@ -104,7 +107,7 @@ function invalid(message = '审计趋势查询参数无效'): never {
 }
 
 function validateUniqueParams(params: URLSearchParams): void {
-  const allowed = new Set(['bucket', 'periods', 'compare', 'action', 'outcome', 'status']);
+  const allowed = new Set(['bucket', 'periods', 'compare', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass']);
   params.forEach((_value, key) => {
     if (!allowed.has(key) || params.getAll(key).length !== 1) invalid();
     allowed.delete(key);
@@ -132,6 +135,18 @@ function parseStatus(value: string | null): number | null {
   return Number(value);
 }
 
+function parseActionPrefix(value: string | null): string | null {
+  if (value === null) return null;
+  if (!/^(?:GET|POST|ALARM) \/api\/[A-Za-z0-9/_-]{0,120}$/.test(value) || !isAuditedActionPrefix(value)) invalid('审计趋势动作前缀无效');
+  return value;
+}
+
+function parseStatusClass(value: string | null): AuditTrendQuery['statusClass'] {
+  if (value === null) return null;
+  if (!/^[2-5]xx$/.test(value)) invalid('审计趋势状态类别无效');
+  return value as AuditTrendQuery['statusClass'];
+}
+
 export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()): AuditTrendQuery {
   if (!validNow(nowMs)) invalid('审计趋势时间无效');
   validateUniqueParams(params);
@@ -147,13 +162,15 @@ export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()
   if (compare !== null && compare !== 'previous') invalid('审计趋势对比方式无效');
   const action = params.get('action');
   if (action !== null && !isAuditedAction(action)) invalid('审计趋势动作无效');
+  const actionPrefix = parseActionPrefix(params.get('actionPrefix'));
   const outcomeValue = params.get('outcome');
   if (outcomeValue !== null && !OUTCOMES.includes(outcomeValue as AuditOutcome)) invalid('审计趋势结果无效');
   const status = parseStatus(params.get('status'));
+  const statusClass = parseStatusClass(params.get('statusClass'));
   const periodMs = bucket === 'day' ? DAY_MS : WEEK_MS;
   const currentStart = periodStart(nowMs, bucket);
   const from = currentStart - (periods - 1) * periodMs;
-  return { bucket, periods, compare, action, outcome: outcomeValue as AuditOutcome | null, status, periodMs,
+  return { bucket, periods, compare, action, actionPrefix, outcome: outcomeValue as AuditOutcome | null, status, statusClass, periodMs,
     from, through: currentStart + periodMs - 1 };
 }
 
@@ -276,7 +293,9 @@ function windowBuckets(window: TrendWindow, query: AuditTrendQuery, entries: Aud
 
 function matchingEntries(entries: AuditEntry[], query: AuditTrendQuery): AuditEntry[] {
   return entries.filter(entry => (query.action === null || entry.action === query.action) &&
-    (query.outcome === null || entry.outcome === query.outcome) && (query.status === null || entry.status === query.status));
+    (query.actionPrefix == null || entry.action.startsWith(query.actionPrefix)) &&
+    (query.outcome === null || entry.outcome === query.outcome) && (query.status === null || entry.status === query.status) &&
+    (query.statusClass == null || `${Math.floor(entry.status / 100)}xx` === query.statusClass));
 }
 
 function reportCountInWindow(entries: AuditEntry[], window: TrendWindow): number {
@@ -315,7 +334,8 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
     scope: 'retained_admin_audit_trend' as const,
     generatedAt: new Date(nowMs).toISOString(),
     window: windowDescriptor(currentWindow, query),
-    filters: { action: query.action, outcome: query.outcome, status: query.status },
+    filters: { action: query.action ?? null, actionPrefix: query.actionPrefix ?? null, outcome: query.outcome ?? null,
+      status: query.status ?? null, statusClass: query.statusClass ?? null },
     partial: currentPartial,
     series: currentSeries,
     totals: countEntries(selected.filter(entry => { const at = Date.parse(entry.at); return at >= currentWindow.from && at <= currentWindow.through; })),

@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  AUDIT_FILTER_PRESET_SHARE_LIMITS,
+  createAuditFilterPresetShare,
+  isAuditFilterPresetShareBundle,
+  listAuditFilterPresetShares,
+  readAuditFilterPresetShares,
+  redeemAuditFilterPresetShare,
+  revokeAuditFilterPresetShare,
+  shareAuditFilterPresetBundle,
+} from '../src/audit-filter-preset-shares';
+
+const now = Date.parse('2026-12-16T12:00:00.000Z');
+const bundle = { version: 1 as const, presets: [{ id: 'failed-imports', name: 'Failed imports',
+  filters: { action: 'POST /api/nodes/import', outcome: 'rejected' as const, status: 422, lookbackDays: 3 } }] };
+
+async function created(overrides: Record<string, unknown> = {}) {
+  return createAuditFilterPresetShare(null, {
+    action: 'create', expectedStateRevision: 0, bundle, ttlMinutes: 60, maxUses: 2, ...overrides,
+  }, now);
+}
+
+test('missing share state defaults empty and list exposes metadata only', () => {
+  assert.deepEqual(readAuditFilterPresetShares(null, now), { state: { version: 1, revision: 0, shares: [] }, degraded: false, expired: 0 });
+  assert.deepEqual(listAuditFilterPresetShares(null, now), []);
+});
+
+test('create stores only a token hash and returns one-time bearer token separately', async () => {
+  const result = await created();
+  assert.match(result.token, /^[0-9a-f]{64}$/);
+  assert.equal(result.state.shares.length, 1);
+  assert.equal(Object.hasOwn(result.state.shares[0], 'token'), false);
+  assert.match(result.state.shares[0].tokenHash, /^[0-9a-f]{64}$/);
+  assert.notEqual(result.state.shares[0].tokenHash, result.token);
+  assert.deepEqual(result.share, { shareId: result.state.shares[0].shareId,
+    createdAt: now, expiresAt: now + 60 * 60_000, maxUses: 2, usedCount: 0, remainingUses: 2,
+    revoked: false, bundlePresetCount: 1, revision: 1 });
+  assert.deepEqual(listAuditFilterPresetShares(result.state, now), [result.share]);
+});
+
+test('bundle normalization is portable and excludes source metadata or audit content', async () => {
+  const result = await created();
+  const portable = shareAuditFilterPresetBundle(result.state.shares[0].bundle);
+  assert.deepEqual(portable, bundle);
+  assert.notEqual(portable, result.state.shares[0].bundle);
+  assert.equal(isAuditFilterPresetShareBundle(portable), true);
+  assert.equal(JSON.stringify(result.state).includes('AuditEntry'), false);
+  assert.throws(() => shareAuditFilterPresetBundle({ version: 1, presets: [{ id: 'secret', name: 'x',
+    filters: { status: 500 }, audit: { password: 'private' } }] }), /导入包无效/);
+  assert.equal(isAuditFilterPresetShareBundle({ version: 9, presets: [] }), false);
+});
+
+test('redeem atomically increments use count and returns a cloned bundle', async () => {
+  const result = await created();
+  const first = await redeemAuditFilterPresetShare(result.state, result.token, now + 1);
+  assert.equal(first.state.revision, 2);
+  assert.equal(first.share.usedCount, 1);
+  assert.equal(first.share.remainingUses, 1);
+  assert.deepEqual(first.bundle, bundle);
+  assert.notEqual(first.bundle, result.state.shares[0].bundle);
+  first.bundle.presets[0].name = 'mutated local copy';
+  assert.equal(first.state.shares[0].bundle.presets[0].name, 'Failed imports');
+  const second = await redeemAuditFilterPresetShare(first.state, result.token, now + 2);
+  assert.equal(second.share.usedCount, 2);
+  assert.equal(second.share.remainingUses, 0);
+  await assert.rejects(() => redeemAuditFilterPresetShare(second.state, result.token, now + 3), /无效或已失效/);
+});
+
+test('redeem rejects malformed, unknown, revoked, expired and replayed tokens', async () => {
+  const result = await created({ maxUses: 1 });
+  for (const token of ['', 'not-a-token', 'a'.repeat(64)]) {
+    await assert.rejects(() => redeemAuditFilterPresetShare(result.state, token, now), /无效或已失效/);
+  }
+  const revoked = revokeAuditFilterPresetShare(result.state, { action: 'revoke', expectedStateRevision: 1,
+    expectedRevision: 1, shareId: result.share.shareId }, now + 1);
+  assert.ok(revoked.state);
+  await assert.rejects(() => redeemAuditFilterPresetShare(revoked.state, result.token, now + 2), /无效或已失效/);
+  const short = await created({ ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes });
+  await assert.rejects(() => redeemAuditFilterPresetShare(short.state, short.token,
+    now + AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes * 60_000), /无效或已失效/);
+});
+
+test('revoke uses both state and item revisions and is idempotently observable', async () => {
+  const result = await created();
+  assert.throws(() => revokeAuditFilterPresetShare(result.state, { action: 'revoke', expectedStateRevision: 0,
+    expectedRevision: 1, shareId: result.share.shareId }, now), /状态版本冲突/);
+  assert.throws(() => revokeAuditFilterPresetShare(result.state, { action: 'revoke', expectedStateRevision: 1,
+    expectedRevision: 2, shareId: result.share.shareId }, now), /版本冲突/);
+  const revoked = revokeAuditFilterPresetShare(result.state, { action: 'revoke', expectedStateRevision: 1,
+    expectedRevision: 1, shareId: result.share.shareId }, now + 1);
+  assert.ok(revoked.state);
+  assert.equal(revoked.revoked, true);
+  assert.equal(revoked.share?.revoked, true);
+  assert.equal(revoked.state?.revision, 2);
+  const again = revokeAuditFilterPresetShare(revoked.state, { action: 'revoke', expectedStateRevision: 2,
+    expectedRevision: 2, shareId: result.share.shareId }, now + 2);
+  assert.equal(again.state, null);
+  assert.equal(again.revoked, false);
+});
+
+test('create enforces bounded ttl, use count, bundle size and optimistic state revision', async () => {
+  for (const overrides of [
+    { ttlMinutes: 1 },
+    { ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes + 1 },
+    { maxUses: 0 },
+    { maxUses: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses + 1 },
+    { expectedStateRevision: 1 },
+    { bundle: { version: 1, presets: [] } },
+    { bundle: { version: 2, presets: [] } },
+    { bundle: { version: 1, presets: [{ id: 'x', name: 'x', filters: { status: 500, secret: 'no' } }] } },
+  ]) await assert.rejects(() => created(overrides), /无效|版本冲突|导入包/);
+  const huge = { version: 1 as const, presets: [{ id: 'x', name: 'x'.repeat(AUDIT_FILTER_PRESET_SHARE_LIMITS.bundleBytes), filters: { status: 500 } }] };
+  await assert.rejects(() => created({ bundle: huge }), /导入包无效/);
+});
+
+test('corrupted state is degraded for reads and cannot be overwritten', async () => {
+  const result = await created();
+  const corrupt = structuredClone(result.state);
+  corrupt.shares[0].bundle.presets[0].filters = { status: 600 } as never;
+  assert.equal(readAuditFilterPresetShares(corrupt, now).degraded, true);
+  assert.throws(() => readAuditFilterPresetShares(corrupt, now, true), /存储版本/);
+  await assert.rejects(() => createAuditFilterPresetShare(corrupt, {
+    action: 'create', expectedStateRevision: 1, bundle, ttlMinutes: 60, maxUses: 1,
+  }, now), /存储版本/);
+});
+
+test('expired rows are omitted from active state without exposing their bundle', async () => {
+  const result = await created({ ttlMinutes: 5 });
+  const atExpiry = now + 5 * 60_000;
+  const read = readAuditFilterPresetShares(result.state, atExpiry);
+  assert.equal(read.expired, 1);
+  assert.deepEqual(read.state.shares, []);
+  assert.deepEqual(listAuditFilterPresetShares(result.state, atExpiry), []);
+});

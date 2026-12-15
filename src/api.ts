@@ -47,7 +47,7 @@ import { nodeHistoryReplay } from './node-history-replay';
 import { previewSyncConflicts } from './sync-conflicts';
 import { conflictTrendExport, conflictTrendReport, parseConflictTrendQuery } from './conflict-trends';
 import { configRollbackAuditQuery } from './config-rollback-audit';
-import { parseAuditFilterPresetListQuery } from './audit-filter-presets';
+import { parseAuditFilterPresetListQuery, parseAuditFilterPresetStatisticsQuery } from './audit-filter-presets';
 import { parseAuditTrendQuery } from './audit-trends';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
@@ -1112,9 +1112,15 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit/filter-presets/statistics': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (ctx.url.search) throw new PublicError('审计筛选预设统计不接受查询参数');
-    return ctx.env.CLOUD?.auditFilterPresetStatistics
-      ? ok(await ctx.env.CLOUD.auditFilterPresetStatistics()) : fail('审计筛选预设统计需要云端协调器', 503);
+    const query = parseAuditFilterPresetStatisticsQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.auditFilterPresetStatistics) return fail('审计筛选预设统计需要云端协调器', 503);
+    if (!ctx.url.searchParams.has('format')) return ok(await ctx.env.CLOUD.auditFilterPresetStatistics(query));
+    if (!ctx.env.CLOUD.downloadAuditFilterPresetStatistics) return fail('审计筛选预设统计需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.downloadAuditFilterPresetStatistics(query);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Preset-Statistics-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Preset-Statistics-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
   },
   'POST /api/audit/filter-presets': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1151,6 +1157,53 @@ const routes: Record<string, Handler> = {
         return fail(error.message, 409);
       }
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/audit/filter-presets/shares': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('预设分享查询不接受查询参数');
+    return ctx.env.CLOUD?.auditFilterPresetShares
+      ? ok({ shares: await ctx.env.CLOUD.auditFilterPresetShares() }) : fail('预设分享需要云端协调器', 503);
+  },
+  'POST /api/audit/filter-presets/shares': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('预设分享不接受查询参数');
+    if (!ctx.env.CLOUD?.createAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.createAuditFilterPresetShare(ctx.data);
+      return ok({ token: result.token, share: result.share });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/audit/filter-presets/shares/revoke': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('预设分享撤销不接受查询参数');
+    if (!ctx.env.CLOUD?.revokeAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.revokeAuditFilterPresetShare(ctx.data);
+      return change.revoked ? ok(change) : fail('预设分享不存在或已撤销', 404);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/audit/filter-presets/shares/redeem': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || Object.keys(ctx.data).length !== 1 || typeof ctx.data.token !== 'string') {
+      throw new PublicError('预设分享兑换参数无效');
+    }
+    if (!ctx.env.CLOUD?.redeemAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.redeemAuditFilterPresetShare(ctx.data.token);
+      return ok({ bundle: result.bundle, share: result.share });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('令牌')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
       throw error;
     }
   },
@@ -1810,7 +1863,9 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
-  'POST /api/audit/filter-presets/import', 'POST /api/distribution/template', 'POST /api/config/rollback',
+  'POST /api/audit/filter-presets/import', 'POST /api/audit/filter-presets/shares',
+  'POST /api/audit/filter-presets/shares/revoke', 'POST /api/audit/filter-presets/shares/redeem',
+  'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/export/validation-rules', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
   'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute',

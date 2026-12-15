@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendAuditLog } from '../src/audit-log';
-import { applyAuditFilterPreset, AUDIT_FILTER_PRESET_LIMITS, filterAuditFilterPresets, parseAuditFilterPresetListQuery, readAuditFilterPresets,
-  auditFilterPresetStatistics, exportAuditFilterPresetBundle, importAuditFilterPresetBundle, resolveAuditFilterPreset, updateAuditFilterPresets }
+import { applyAuditFilterPreset, AUDIT_FILTER_PRESET_LIMITS, filterAuditFilterPresets, parseAuditFilterPresetListQuery,
+  parseAuditFilterPresetStatisticsQuery, readAuditFilterPresets, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
+  exportAuditFilterPresetBundle, importAuditFilterPresetBundle, resolveAuditFilterPreset, updateAuditFilterPresets }
   from '../src/audit-filter-presets';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
@@ -143,6 +144,24 @@ test('preset statistics derive outcome, status and latest match from retained au
     lastMatch: { id: 2, at: new Date(now - 1_000).toISOString(), action: 'POST /api/nodes/import', status: 422,
       outcome: 'rejected' } }]);
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE|password|server/);
+});
+
+test('preset statistics support bounded filters and deterministic CSV export', () => {
+  let state = updateAuditFilterPresets(null, create(), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'server-errors', name: 'Server errors', filters: { status: 503 } }, now + 1)!.state;
+  let audit = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
+  audit = appendAuditLog(audit, { action: 'POST /api/settings', status: 503 }, now - 500);
+  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams('q=errors&minMatchingEntries=1&statusClass=5xx'));
+  assert.deepEqual(query, { q: 'errors', minMatchingEntries: 1, outcome: null, statusClass: '5xx', format: 'json' });
+  const report = auditFilterPresetStatistics(state, audit, now + 1, query);
+  assert.equal(report.matchedPresets, 1);
+  assert.deepEqual(report.statistics.map(item => item.id), ['server-errors']);
+  const csv = auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'csv' }, now + 1);
+  assert.match(csv.text, /^\uFEFF"record_type","generated_at","scope"/);
+  assert.match(csv.text, /"server-errors"/);
+  for (const value of ['q=', 'minMatchingEntries=1000', 'outcome=unknown', 'statusClass=6xx', 'format=ndjson', 'q=errors&q=server']) {
+    assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams(value)), /查询参数无效/);
+  }
 });
 
 test('preset bundles export only portable filters and never source revisions or timestamps', () => {

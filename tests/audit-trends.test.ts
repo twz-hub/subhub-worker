@@ -122,3 +122,19 @@ test('trend exports preserve aggregate, aligned comparison, and checksum-ready a
   assert.match(csv.text, /"previous_by_action"/);
   assert.match(csv.text, /"period","","2026-12-16","2026-12-15"/);
 });
+
+test('trend supports audited action prefixes and status classes as an intersection', () => {
+  const query = parseAuditTrendQuery(new URLSearchParams('periods=1&actionPrefix=POST%20/api/nodes&statusClass=4xx'), now);
+  const report = auditTrendReport([
+    entry(1, now - 1000, 'POST /api/nodes/import', 422),
+    entry(2, now - 900, 'POST /api/nodes/delete', 503),
+    entry(3, now - 800, 'POST /api/settings', 422),
+    entry(4, now - 700, 'GET /api/nodes', 404),
+  ], query, now);
+  assert.equal(report.totals.total, 1);
+  assert.deepEqual(report.totals.byAction, [{ key: 'POST /api/nodes/import', count: 1 }]);
+  assert.deepEqual(report.filters, { action: null, actionPrefix: 'POST /api/nodes', outcome: null, status: null, statusClass: '4xx' });
+  for (const value of ['actionPrefix=POST%20/api/private', 'statusClass=6xx', 'actionPrefix=POST%20/api/nodes&actionPrefix=POST%20/api/nodes']) {
+    assert.throws(() => parseAuditTrendQuery(new URLSearchParams(value)), /无效/);
+  }
+});
