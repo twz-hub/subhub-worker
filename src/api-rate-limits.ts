@@ -25,6 +25,7 @@ const FAIRNESS_BURST_ALLOWANCE: Partial<Record<ManagedClass, number>> = Object.f
 const externalAuth = new Set(['/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/password', '/api/users/create']);
 const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/revoke', '/api/me/sessions/revoke-all',
   '/api/backups/recovery-drill', '/api/ops/consistency-repair',
+  '/api/health/probe-fairness/emergency-recovery',
   '/api/nodes/failed-cleanup',
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
 const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '/api/config/compare', '/api/audit/alerts', '/api/nodes/import', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
