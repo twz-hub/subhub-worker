@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { appendAuditLog } from '../src/audit-log';
 import { applyAuditFilterPreset, AUDIT_FILTER_PRESET_LIMITS, filterAuditFilterPresets, parseAuditFilterPresetListQuery, readAuditFilterPresets,
-  exportAuditFilterPresetBundle, importAuditFilterPresetBundle, resolveAuditFilterPreset, updateAuditFilterPresets }
+  auditFilterPresetStatistics, exportAuditFilterPresetBundle, importAuditFilterPresetBundle, resolveAuditFilterPreset, updateAuditFilterPresets }
   from '../src/audit-filter-presets';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
@@ -127,6 +128,21 @@ test('preset listing applies strict text and exact filter criteria without mutat
     assert.throws(() => parseAuditFilterPresetListQuery(new URLSearchParams(value)), /查询参数无效/);
   }
   assert.throws(() => filterAuditFilterPresets(state, { ...query, status: 600 }, now), /查询参数无效/);
+});
+
+test('preset statistics derive outcome, status and latest match from retained audit entries', () => {
+  const state = updateAuditFilterPresets(null, create(), now)!.state;
+  let audit = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 3 * 86_400_000 - 1);
+  audit = appendAuditLog(audit, { action: 'POST /api/nodes/import', status: 422 }, now - 1_000);
+  audit = appendAuditLog(audit, { action: 'POST /api/settings', status: 200 }, now - 500);
+  const report = auditFilterPresetStatistics(state, audit, now);
+  assert.equal(report.scope, 'audit_filter_preset_statistics');
+  assert.equal(report.auditRetainedEntries, 3);
+  assert.deepEqual(report.statistics, [{ id: 'failed-imports', name: 'Failed imports', revision: 1, matchingEntries: 1,
+    byOutcome: { success: 0, rejected: 1, failed: 0 }, byStatus: [{ status: 422, count: 1 }],
+    lastMatch: { id: 2, at: new Date(now - 1_000).toISOString(), action: 'POST /api/nodes/import', status: 422,
+      outcome: 'rejected' } }]);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|password|server/);
 });
 
 test('preset bundles export only portable filters and never source revisions or timestamps', () => {

@@ -1110,6 +1110,12 @@ const routes: Record<string, Handler> = {
     return ctx.env.CLOUD?.auditFilterPresets
       ? ok({ ...await ctx.env.CLOUD.auditFilterPresets(query) }) : fail('审计筛选预设需要云端协调器', 503);
   },
+  'GET /api/audit/filter-presets/statistics': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计筛选预设统计不接受查询参数');
+    return ctx.env.CLOUD?.auditFilterPresetStatistics
+      ? ok(await ctx.env.CLOUD.auditFilterPresetStatistics()) : fail('审计筛选预设统计需要云端协调器', 503);
+  },
   'POST /api/audit/filter-presets': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('审计筛选预设不接受查询参数');

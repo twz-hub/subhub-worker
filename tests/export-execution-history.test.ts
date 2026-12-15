@@ -232,3 +232,67 @@ test('JSON, NDJSON, and CSV exports carry the same safe rows and trend data', ()
     assert.doesNotMatch(output, /password|server|nodeId|private\.example/);
   }
 });
+
+test('selected-count and byte range filters constrain entries and all aggregate views', () => {
+  let state: unknown = null;
+  state = append(state, { ...completed, selectedCount: 1, bytes: 100 }, now - 3_000);
+  state = append(state, { ...completed, selectedCount: 8, bytes: 8_000 }, now - 2_000);
+  state = append(state, { ...rejected, selectedCount: 12, bytes: null }, now - 1_000);
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&minSelectedCount=2&maxSelectedCount=10&minBytes=1000&maxBytes=9000'));
+  const view = exportExecutionHistoryView(state, query, now);
+  assert.deepEqual(view.entries.map(entry => entry.id), [2]);
+  assert.equal(view.matchingEntries, 1);
+  assert.deepEqual(view.summary, { attempts: 1, completed: 1, rejected: 0, selectedCount: 8,
+    bytes: 8000, averageDurationMs: 35 });
+  assert.deepEqual(view.filters, { exportFormat: null, status: null, outcome: null, reason: null,
+    minDurationMs: null, maxDurationMs: null, minSelectedCount: 2, maxSelectedCount: 10,
+    minBytes: 1000, maxBytes: 9000 });
+  assert.deepEqual(view.statistics.byStatus, [{ key: 'completed', attempts: 1, completed: 1, rejected: 0,
+    selectedCount: 8, bytes: 8000, averageDurationMs: 35 }]);
+  assert.deepEqual(view.statistics.byOutcome, [{ key: 'ready', attempts: 1, completed: 1, rejected: 0,
+    selectedCount: 8, bytes: 8000, averageDurationMs: 35 }]);
+  assert.equal(view.statistics.byDay.length, 1);
+  for (const invalid of [
+    'minSelectedCount=-1', 'maxSelectedCount=5001', 'minSelectedCount=9&maxSelectedCount=8',
+    'minBytes=-1', 'maxBytes=67108865', 'minBytes=99&maxBytes=10',
+  ]) assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(invalid)), /查询无效/);
+});
+
+test('statistics scope is a stable aggregate-only projection in JSON, NDJSON and CSV', () => {
+  let state: unknown = null;
+  state = append(state, completed, now - 2_000);
+  state = append(state, rejected, now - 1_000);
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams('days=1&scope=statistics'));
+  const view = exportExecutionHistoryView(state, query, now);
+  assert.equal(view.reportScope, 'statistics');
+  assert.deepEqual(view.entries, []);
+  assert.deepEqual(view.daily, []);
+  assert.deepEqual(view.byFormat, []);
+  assert.deepEqual(view.statistics.byStatus.map(row => row.key), ['completed', 'rejected']);
+  assert.deepEqual(view.statistics.byOutcome.map(row => row.key), ['blocked', 'ready']);
+  assert.equal(view.statistics.byDay[0].attempts, 2);
+  const ndjson = exportExecutionHistoryDownload(state, { ...query, format: 'ndjson' }, now).text;
+  const ndjsonRows = ndjson.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjsonRows[0].type, 'metadata');
+  assert.equal(ndjsonRows.filter(row => row.type === 'entry').length, 0);
+  assert.equal(ndjsonRows.filter(row => row.type === 'statistic').length, 5);
+  const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text;
+  assert.match(csv, /"record_type","id"/);
+  assert.match(csv, /"statistic",""/);
+  assert.doesNotMatch(csv, /"entry","/);
+  const csvRows = csv.trimEnd().split('\r\n');
+  const fieldCount = (line: string) => {
+    let quoted = false;
+    let fields = 1;
+    for (let index = 0; index < line.length; index++) {
+      if (line[index] === '"') {
+        if (quoted && line[index + 1] === '"') index++;
+        else quoted = !quoted;
+      } else if (line[index] === ',' && !quoted) fields++;
+    }
+    assert.equal(quoted, false);
+    return fields;
+  };
+  assert.ok(csvRows.every(row => fieldCount(row) === fieldCount(csvRows[0])));
+});

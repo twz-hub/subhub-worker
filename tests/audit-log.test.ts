@@ -446,3 +446,30 @@ test('the highest valid audit ID remains visible until an explicit before cursor
   assert.equal(page.matchingEntries, 1);
   assert.deepEqual(page.entries, []);
 });
+
+test('audit action-prefix and HTTP status-class filters are strict and cursor-stable', () => {
+  const state = { version: 1, entries: [
+    { id: 1, at: new Date(now - 5).toISOString(), action: 'POST /api/settings', status: 200 },
+    { id: 2, at: new Date(now - 4).toISOString(), action: 'POST /api/settings', status: 503 },
+    { id: 3, at: new Date(now - 3).toISOString(), action: 'POST /api/restore', status: 500 },
+    { id: 4, at: new Date(now - 2).toISOString(), action: 'GET /api/backup', status: 404 },
+    { id: 5, at: new Date(now - 1).toISOString(), action: 'POST /api/settings', status: 403 },
+  ] };
+  const prefix = auditLogPage(state, new URL('https://panel.invalid/api/audit?actionPrefix=POST%20%2Fapi%2Fsettings&limit=2'), now);
+  assert.deepEqual(prefix.entries.map(entry => entry.id), [5, 2]);
+  assert.equal(prefix.matchingEntries, 3);
+  assert.deepEqual(prefix.filters, { action: null, actionPrefix: 'POST /api/settings', outcome: null });
+  const failed = auditLogPage(state, new URL('https://panel.invalid/api/audit?actionPrefix=POST%20%2Fapi%2F&statusClass=5xx'), now);
+  assert.deepEqual(failed.entries.map(entry => entry.id), [3, 2]);
+  assert.equal(failed.matchingEntries, 2);
+  const page = auditLogPage(state, new URL('https://panel.invalid/api/audit?actionPrefix=POST%20%2Fapi%2F&statusClass=5xx&limit=1&before=3'), now);
+  assert.deepEqual(page.entries.map(entry => entry.id), [2]);
+  for (const query of [
+    'actionPrefix=GET%20/api/does-not-exist', 'actionPrefix=POST%20/api%20',
+    'actionPrefix=POST%20/api/&actionPrefix=POST%20/api/', 'statusClass=1xx', 'statusClass=200',
+    'statusClass=5xx&statusClass=4xx', 'statusClass=PRIVATE',
+  ]) {
+    assert.throws(() => auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}`), now), /审计查询参数无效/);
+    assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?${query}`), now), /审计导出参数无效/);
+  }
+});

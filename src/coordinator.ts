@@ -7,7 +7,7 @@ import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLin
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { applyAuditFilterPreset, exportAuditFilterPresetBundle as exportPresetsBundle,
-  filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle, readAuditFilterPresets, updateAuditFilterPresets,
+  auditFilterPresetStatistics, filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle, readAuditFilterPresets, updateAuditFilterPresets,
   type AuditFilterPresetListQuery } from './audit-filter-presets';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
@@ -635,6 +635,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
         auditFilterPresets: async (query?: AuditFilterPresetListQuery) => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
           return query ? filterAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS), query) : readAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS));
+        },
+        auditFilterPresetStatistics: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return auditFilterPresetStatistics(stored.get(AUDIT_FILTER_PRESETS), this.auditLog);
         },
         updateAuditFilterPresets: async command => {
           const result = await ctx.storage.transaction(async transaction => {

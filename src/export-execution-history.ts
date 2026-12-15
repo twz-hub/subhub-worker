@@ -46,6 +46,10 @@ export interface ExportExecutionHistoryQuery {
   reason: ExportExecutionHistoryReason | null;
   minDurationMs: number | null;
   maxDurationMs: number | null;
+  minSelectedCount?: number | null;
+  maxSelectedCount?: number | null;
+  minBytes?: number | null;
+  maxBytes?: number | null;
   format: 'json' | 'ndjson' | 'csv';
   scope?: 'full' | 'summary' | 'statistics';
   compare?: 'previous';
@@ -152,7 +156,8 @@ function rejectQuery(): never {
 
 export function parseExportExecutionHistoryQuery(params: URLSearchParams): ExportExecutionHistoryQuery {
   const allowed = new Set(['days', 'limit', 'before', 'exportFormat', 'status', 'outcome', 'reason',
-    'minDurationMs', 'maxDurationMs', 'format', 'scope', 'compare']);
+    'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
+    'format', 'scope', 'compare']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const daysText = params.get('days') ?? '30';
@@ -164,6 +169,10 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
   const reason = params.get('reason');
   const minDurationText = params.get('minDurationMs');
   const maxDurationText = params.get('maxDurationMs');
+  const minSelectedCountText = params.get('minSelectedCount');
+  const maxSelectedCountText = params.get('maxSelectedCount');
+  const minBytesText = params.get('minBytes');
+  const maxBytesText = params.get('maxBytes');
   const format = params.get('format') ?? 'json';
   const scope = params.get('scope');
   const compare = params.get('compare');
@@ -179,6 +188,16 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
       minDurationText !== null && Number(minDurationText) > EXPORT_EXECUTION_HISTORY_LIMITS.durationMs ||
       maxDurationText !== null && Number(maxDurationText) > EXPORT_EXECUTION_HISTORY_LIMITS.durationMs ||
       minDurationText !== null && maxDurationText !== null && Number(minDurationText) > Number(maxDurationText) ||
+      minSelectedCountText !== null && !/^(?:0|[1-9]\d{0,3})$/.test(minSelectedCountText) ||
+      maxSelectedCountText !== null && !/^(?:0|[1-9]\d{0,3})$/.test(maxSelectedCountText) ||
+      minSelectedCountText !== null && Number(minSelectedCountText) > EXPORT_EXECUTION_HISTORY_LIMITS.selectedCount ||
+      maxSelectedCountText !== null && Number(maxSelectedCountText) > EXPORT_EXECUTION_HISTORY_LIMITS.selectedCount ||
+      minSelectedCountText !== null && maxSelectedCountText !== null && Number(minSelectedCountText) > Number(maxSelectedCountText) ||
+      minBytesText !== null && !/^(?:0|[1-9]\d{0,7})$/.test(minBytesText) ||
+      maxBytesText !== null && !/^(?:0|[1-9]\d{0,7})$/.test(maxBytesText) ||
+      minBytesText !== null && Number(minBytesText) > EXPORT_EXECUTION_HISTORY_LIMITS.outputBytes ||
+      maxBytesText !== null && Number(maxBytesText) > EXPORT_EXECUTION_HISTORY_LIMITS.outputBytes ||
+      minBytesText !== null && maxBytesText !== null && Number(minBytesText) > Number(maxBytesText) ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv' ||
       scope !== null && scope !== 'full' && scope !== 'summary' && scope !== 'statistics' ||
       compare !== null && compare !== 'previous' || compare !== null && beforeText !== null) return rejectQuery();
@@ -188,13 +207,18 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
     minDurationMs: minDurationText === null ? null : Number(minDurationText),
     maxDurationMs: maxDurationText === null ? null : Number(maxDurationText),
     format: format as ExportExecutionHistoryQuery['format'],
+    ...(minSelectedCountText === null ? {} : { minSelectedCount: Number(minSelectedCountText) }),
+    ...(maxSelectedCountText === null ? {} : { maxSelectedCount: Number(maxSelectedCountText) }),
+    ...(minBytesText === null ? {} : { minBytes: Number(minBytesText) }),
+    ...(maxBytesText === null ? {} : { maxBytes: Number(maxBytesText) }),
     ...(scope === null ? {} : { scope: scope as ExportExecutionHistoryQuery['scope'] }),
     ...(compare === null ? {} : { compare: compare as 'previous' }) };
 }
 
 function validQuery(query: ExportExecutionHistoryQuery) {
   return isRecord(query) && Object.keys(query).every(key => ['days', 'limit', 'before', 'exportFormat', 'status', 'outcome',
-    'reason', 'minDurationMs', 'maxDurationMs', 'format', 'scope', 'compare'].includes(key)) &&
+    'reason', 'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
+    'format', 'scope', 'compare'].includes(key)) &&
     Number.isSafeInteger(query.days) && query.days >= 1 && query.days <= EXPORT_EXECUTION_HISTORY_LIMITS.days &&
     Number.isSafeInteger(query.limit) && query.limit >= 1 && query.limit <= EXPORT_EXECUTION_HISTORY_LIMITS.page &&
     (query.before === null || Number.isSafeInteger(query.before) && query.before > 0) &&
@@ -207,6 +231,18 @@ function validQuery(query: ExportExecutionHistoryQuery) {
     (query.maxDurationMs === null || Number.isSafeInteger(query.maxDurationMs) && query.maxDurationMs >= 0 &&
       query.maxDurationMs <= EXPORT_EXECUTION_HISTORY_LIMITS.durationMs) &&
     (query.minDurationMs === null || query.maxDurationMs === null || query.minDurationMs <= query.maxDurationMs) &&
+    (query.minSelectedCount === undefined || query.minSelectedCount === null || Number.isSafeInteger(query.minSelectedCount) &&
+      query.minSelectedCount >= 0 && query.minSelectedCount <= EXPORT_EXECUTION_HISTORY_LIMITS.selectedCount) &&
+    (query.maxSelectedCount === undefined || query.maxSelectedCount === null || Number.isSafeInteger(query.maxSelectedCount) &&
+      query.maxSelectedCount >= 0 && query.maxSelectedCount <= EXPORT_EXECUTION_HISTORY_LIMITS.selectedCount) &&
+    (query.minSelectedCount === undefined || query.minSelectedCount === null || query.maxSelectedCount === undefined ||
+      query.maxSelectedCount === null || query.minSelectedCount <= query.maxSelectedCount) &&
+    (query.minBytes === undefined || query.minBytes === null || Number.isSafeInteger(query.minBytes) &&
+      query.minBytes >= 0 && query.minBytes <= EXPORT_EXECUTION_HISTORY_LIMITS.outputBytes) &&
+    (query.maxBytes === undefined || query.maxBytes === null || Number.isSafeInteger(query.maxBytes) &&
+      query.maxBytes >= 0 && query.maxBytes <= EXPORT_EXECUTION_HISTORY_LIMITS.outputBytes) &&
+    (query.minBytes === undefined || query.minBytes === null || query.maxBytes === undefined ||
+      query.maxBytes === null || query.minBytes <= query.maxBytes) &&
     (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv') &&
     (query.scope === undefined || query.scope === 'full' || query.scope === 'summary' || query.scope === 'statistics') &&
     (query.compare === undefined || query.compare === 'previous');
@@ -225,6 +261,30 @@ interface TrendBucket {
   selectedCount: number;
   bytes: number;
   durationTotal: number;
+}
+
+interface StatisticsBucket {
+  key: string;
+  attempts: number;
+  completed: number;
+  rejected: number;
+  selectedCount: number;
+  bytes: number;
+  durationTotal: number;
+}
+
+function statisticsRow(bucket: StatisticsBucket) {
+  return { key: bucket.key, attempts: bucket.attempts, completed: bucket.completed,
+    rejected: bucket.rejected, selectedCount: bucket.selectedCount, bytes: bucket.bytes,
+    averageDurationMs: bucket.attempts ? Math.round(bucket.durationTotal / bucket.attempts) : 0 };
+}
+
+function addStatistics(bucket: StatisticsBucket, entry: ExportExecutionHistoryEntry) {
+  bucket.attempts++;
+  bucket[entry.status]++;
+  bucket.selectedCount += entry.selectedCount;
+  bucket.bytes += entry.bytes ?? 0;
+  bucket.durationTotal += entry.durationMs;
 }
 
 function trendRow(bucket: TrendBucket) {
@@ -270,7 +330,11 @@ function filterExecutionEntries(entries: ExportExecutionHistoryEntry[], query: E
     (query.outcome === null || entry.outcome === query.outcome) &&
     (query.reason === null || entry.reason === query.reason) &&
     (query.minDurationMs === null || entry.durationMs >= query.minDurationMs) &&
-    (query.maxDurationMs === null || entry.durationMs <= query.maxDurationMs)).sort((left, right) => left.id - right.id);
+    (query.maxDurationMs === null || entry.durationMs <= query.maxDurationMs) &&
+    (query.minSelectedCount === undefined || query.minSelectedCount === null || entry.selectedCount >= query.minSelectedCount) &&
+    (query.maxSelectedCount === undefined || query.maxSelectedCount === null || entry.selectedCount <= query.maxSelectedCount) &&
+    (query.minBytes === undefined || query.minBytes === null || entry.bytes !== null && entry.bytes >= query.minBytes) &&
+    (query.maxBytes === undefined || query.maxBytes === null || entry.bytes !== null && entry.bytes <= query.maxBytes)).sort((left, right) => left.id - right.id);
 }
 
 export function exportExecutionHistoryView(input: unknown, query: ExportExecutionHistoryQuery, nowMs = Date.now()) {
@@ -287,6 +351,9 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
   const totals = emptyExecutionTotals();
   const formatBuckets = new Map<ExportCompatibilityFormat, TrendBucket>();
   const dailyBuckets = new Map<string, TrendBucket>();
+  const statusBuckets = new Map<string, StatisticsBucket>();
+  const outcomeBuckets = new Map<string, StatisticsBucket>();
+  const statisticsDayBuckets = new Map<string, StatisticsBucket>();
   for (const format of EXPORT_COMPATIBILITY_FORMATS) {
     formatBuckets.set(format, { day: '', format, attempts: 0, completed: 0, rejected: 0, selectedCount: 0, bytes: 0, durationTotal: 0 });
   }
@@ -307,6 +374,19 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
     totals.selectedCount += entry.selectedCount;
     totals.bytes += entry.bytes ?? 0;
     totals.durationTotal += entry.durationMs;
+    const statusBucket = statusBuckets.get(entry.status) ?? { key: entry.status, attempts: 0, completed: 0,
+      rejected: 0, selectedCount: 0, bytes: 0, durationTotal: 0 };
+    addStatistics(statusBucket, entry);
+    statusBuckets.set(entry.status, statusBucket);
+    const outcomeBucket = outcomeBuckets.get(entry.outcome) ?? { key: entry.outcome, attempts: 0, completed: 0,
+      rejected: 0, selectedCount: 0, bytes: 0, durationTotal: 0 };
+    addStatistics(outcomeBucket, entry);
+    outcomeBuckets.set(entry.outcome, outcomeBucket);
+    const statisticsDay = dayStamp(entry.at);
+    const dayBucket = statisticsDayBuckets.get(statisticsDay) ?? { key: statisticsDay, attempts: 0, completed: 0,
+      rejected: 0, selectedCount: 0, bytes: 0, durationTotal: 0 };
+    addStatistics(dayBucket, entry);
+    statisticsDayBuckets.set(statisticsDay, dayBucket);
     for (const bucket of [formatBucket, dailyBucket]) {
       bucket.attempts++;
       bucket[bucketKey(entry.status)]++;
@@ -316,6 +396,11 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
     }
   }
   const summary = executionSummary(totals);
+  const statistics = {
+    byStatus: [...statusBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow),
+    byOutcome: [...outcomeBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow),
+    byDay: [...statisticsDayBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow),
+  };
   const byFormat = [...formatBuckets.values()].filter(bucket => query.exportFormat === null || bucket.format === query.exportFormat)
     .map(bucket => ({ format: bucket.format, attempts: bucket.attempts, completed: bucket.completed, rejected: bucket.rejected,
       selectedCount: bucket.selectedCount, bytes: bucket.bytes,
@@ -342,10 +427,14 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
     retention: { maxEntries: EXPORT_EXECUTION_HISTORY_LIMITS.entries,
       maxAgeDays: EXPORT_EXECUTION_HISTORY_LIMITS.maxAgeMs / 86_400_000, retainedEntries: read.state.entries.length },
     filters: { exportFormat: query.exportFormat, status: query.status, outcome: query.outcome, reason: query.reason,
-      minDurationMs: query.minDurationMs, maxDurationMs: query.maxDurationMs }, matchingEntries: matching.length,
-    summary, comparison,
-    byFormat: reportScope === 'summary' ? [] : byFormat,
-    daily: reportScope === 'summary' ? [] : daily,
+      minDurationMs: query.minDurationMs, maxDurationMs: query.maxDurationMs,
+      ...(query.minSelectedCount === undefined ? {} : { minSelectedCount: query.minSelectedCount }),
+      ...(query.maxSelectedCount === undefined ? {} : { maxSelectedCount: query.maxSelectedCount }),
+      ...(query.minBytes === undefined ? {} : { minBytes: query.minBytes }),
+      ...(query.maxBytes === undefined ? {} : { maxBytes: query.maxBytes }) }, matchingEntries: matching.length,
+    summary, statistics, comparison,
+    byFormat: reportScope === 'summary' || reportScope === 'statistics' ? [] : byFormat,
+    daily: reportScope === 'summary' || reportScope === 'statistics' ? [] : daily,
     entries: reportScope === 'full' ? entries : [], nextBefore: reportScope === 'full' ? nextBefore : null };
 }
 
@@ -365,22 +454,33 @@ export function exportExecutionHistoryDownload(input: unknown, query: ExportExec
     text: JSON.stringify(view), nextBefore: view.nextBefore };
   if (query.format === 'ndjson') return { format: query.format, filename: `${base}.ndjson`,
     contentType: 'application/x-ndjson; charset=utf-8',
-    text: [JSON.stringify({ type: 'metadata', ...view, entries: undefined, daily: undefined, byFormat: undefined }),
+    text: [JSON.stringify({ type: 'metadata', ...view, entries: undefined, daily: undefined, byFormat: undefined, statistics: undefined }),
       ...view.entries.map(entry => JSON.stringify({ type: 'entry', ...entry })),
       ...view.daily.map(row => JSON.stringify({ type: 'daily', ...row })),
-      ...view.byFormat.map(row => JSON.stringify({ type: 'format', ...row }))].join('\n') + '\n', nextBefore: view.nextBefore };
+      ...view.byFormat.map(row => JSON.stringify({ type: 'format', ...row })),
+      ...view.statistics.byStatus.map(row => JSON.stringify({ type: 'statistic', dimension: 'status', ...row })),
+      ...view.statistics.byOutcome.map(row => JSON.stringify({ type: 'statistic', dimension: 'outcome', ...row })),
+      ...view.statistics.byDay.map(row => JSON.stringify({ type: 'statistic', dimension: 'day', ...row }))].join('\n') + '\n', nextBefore: view.nextBefore };
   const columns = ['record_type', 'id', 'at', 'export_format', 'status', 'outcome', 'selected_count', 'bytes',
-    'duration_ms', 'reason', 'attempts', 'completed', 'rejected', 'average_duration_ms', 'filters', 'report_scope', 'comparison'];
+    'duration_ms', 'reason', 'attempts', 'completed', 'rejected', 'average_duration_ms', 'filters', 'report_scope', 'comparison',
+    'statistic_dimension', 'statistic_key'];
   const row = (values: unknown[]) => `${values.map(csvCell).join(',')}\r\n`;
   const text = '\uFEFF' + row(columns) + row(['metadata', null, view.generatedAt, null, null, null,
     view.summary.selectedCount, view.summary.bytes, null, null, view.summary.attempts,
-    view.summary.completed, view.summary.rejected, view.summary.averageDurationMs, view.filters, view.reportScope, view.comparison]) +
+    view.summary.completed, view.summary.rejected, view.summary.averageDurationMs, view.filters, view.reportScope, view.comparison,
+    null, null]) +
     view.entries.map(entry => row(['entry', entry.id, new Date(entry.at).toISOString(), entry.format, entry.status,
-      entry.outcome, entry.selectedCount, entry.bytes, entry.durationMs, entry.reason, null, null, null, null, null])).join('') +
+      entry.outcome, entry.selectedCount, entry.bytes, entry.durationMs, entry.reason, null, null, null, null, null, null, null, null, null])).join('') +
     view.daily.map(item => row(['daily', null, item.day, item.format, null, null, item.selectedCount, item.bytes,
-      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null])).join('') +
+      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null, null, null, null, null])).join('') +
     view.byFormat.map(item => row(['format', null, null, item.format, null, null, item.selectedCount, item.bytes,
-      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null])).join('');
+      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null, null, null, null, null])).join('') +
+    [...view.statistics.byStatus.map(item => ['status', item]), ...view.statistics.byOutcome.map(item => ['outcome', item]),
+      ...view.statistics.byDay.map(item => ['day', item])].map(([dimension, item]) => row(['statistic', null, null, null, null, null,
+      (item as ReturnType<typeof statisticsRow>).selectedCount, (item as ReturnType<typeof statisticsRow>).bytes, null, null,
+      (item as ReturnType<typeof statisticsRow>).attempts, (item as ReturnType<typeof statisticsRow>).completed,
+      (item as ReturnType<typeof statisticsRow>).rejected, (item as ReturnType<typeof statisticsRow>).averageDurationMs,
+      null, null, null, dimension, (item as ReturnType<typeof statisticsRow>).key])).join('');
   return { format: query.format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text,
     nextBefore: view.nextBefore };
 }

@@ -1,4 +1,4 @@
-import { isAuditedAction } from './audit-log';
+import { auditLogPage, isAuditedAction, normalizeAuditLog } from './audit-log';
 import { PublicError } from './util';
 
 export const AUDIT_FILTER_PRESET_LIMITS = Object.freeze({ presets: 24, idLength: 64, nameLength: 80, lookbackDays: 7,
@@ -344,4 +344,29 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
     applied.searchParams.set('since', since);
   }
   return applied;
+}
+
+export function auditFilterPresetStatistics(presetInput: unknown, auditInput: unknown, nowMs = Date.now()) {
+  const presets = readAuditFilterPresets(presetInput, nowMs);
+  const audit = normalizeAuditLog(auditInput, nowMs);
+  const reports = presets.state.presets.map(preset => {
+    const url = applyAuditFilterPreset(new URL(`https://panel.invalid/api/audit?presetId=${encodeURIComponent(preset.id)}`),
+      presets.state, nowMs);
+    const page = auditLogPage(audit, url, nowMs);
+    const matching = audit.entries.filter(entry =>
+      (page.filters.action === null || entry.action === page.filters.action) &&
+      (page.filters.outcome === null || entry.outcome === page.filters.outcome) &&
+      (page.filters.status === undefined || entry.status === page.filters.status) &&
+      (page.filters.since === undefined || Date.parse(entry.at) >= Date.parse(String(page.filters.since))) &&
+      (page.filters.until === undefined || Date.parse(entry.at) <= Date.parse(String(page.filters.until))));
+    const latest = matching.reduce<typeof matching[number] | null>((current, entry) =>
+      current === null || entry.id > current.id ? entry : current, null);
+    return { id: preset.id, name: preset.name, revision: preset.revision, matchingEntries: page.matchingEntries,
+      byOutcome: page.matchingSummary.byOutcome, byStatus: page.matchingSummary.byStatus,
+      lastMatch: latest ? { id: latest.id, at: latest.at, action: latest.action, status: latest.status,
+        outcome: latest.outcome } : null };
+  });
+  return { scope: 'audit_filter_preset_statistics' as const, generatedAt: new Date(nowMs).toISOString(),
+    degraded: presets.degraded, auditRetainedEntries: audit.entries.length,
+    statistics: reports };
 }

@@ -5,7 +5,7 @@ import test from 'node:test';
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log';
-import { applyAuditFilterPreset, exportAuditFilterPresetBundle, filterAuditFilterPresets, importAuditFilterPresetBundle,
+import { applyAuditFilterPreset, auditFilterPresetStatistics, exportAuditFilterPresetBundle, filterAuditFilterPresets, importAuditFilterPresetBundle,
   readAuditFilterPresets, updateAuditFilterPresets } from '../src/audit-filter-presets';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
@@ -28,6 +28,7 @@ function fixture(role: 'admin' | 'user') {
   const env = { SESSION_SECRET: secret, CLOUD: {
     auditFilterPresets: async (query?: Parameters<typeof filterAuditFilterPresets>[1]) => query
       ? filterAuditFilterPresets(state, query, now) : readAuditFilterPresets(state, now),
+    auditFilterPresetStatistics: async () => auditFilterPresetStatistics(state, log, now),
     updateAuditFilterPresets: async (command: unknown) => {
       const change = updateAuditFilterPresets(state, command, now);
       if (change) state = structuredClone(change.state);
@@ -111,6 +112,14 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.equal(page.entries[0].outcome, 'rejected');
   assert.equal(page.filters.since, new Date(now - 2 * 86_400_000).toISOString());
   assert.equal((await admin.read('/api/audit?presetId=failed-imports&status=500')).status, 400);
+  const statsResponse = await admin.read('/api/audit/filter-presets/statistics');
+  assert.equal(statsResponse.status, 200);
+  const presetStats = (await statsResponse.json() as any).statistics[0];
+  assert.equal(presetStats.id, 'failed-imports');
+  assert.equal(presetStats.matchingEntries, 1);
+  assert.equal(presetStats.lastMatch.status, 422);
+  assert.equal((await user.read('/api/audit/filter-presets/statistics')).status, 403);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?unexpected=1')).status, 400);
 
   const attachment = await admin.read('/api/audit/export?format=json&presetId=failed-imports');
   assert.equal(attachment.status, 200);

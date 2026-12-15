@@ -14,7 +14,7 @@ import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
-import type { AuditFilterPresetListQuery, exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
+import type { AuditFilterPresetListQuery, auditFilterPresetStatistics, exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
@@ -318,6 +318,7 @@ export interface CloudRuntime {
   syncWriteBudget?(): { remaining: number; limit: number };
   recordAdminAudit?(event: { action: string; status: number }): void;
   auditFilterPresets?(query?: AuditFilterPresetListQuery): Promise<ReturnType<typeof readAuditFilterPresets>>;
+  auditFilterPresetStatistics?(): Promise<ReturnType<typeof auditFilterPresetStatistics>>;
   updateAuditFilterPresets?(command: unknown): Promise<ReturnType<typeof updateAuditFilterPresets> | null>;
   exportAuditFilterPresetBundle?(): Promise<ReturnType<typeof exportAuditFilterPresetBundle>>;
   importAuditFilterPresetBundle?(command: unknown): Promise<ReturnType<typeof importAuditFilterPresetBundle>['result']>;
