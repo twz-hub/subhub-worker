@@ -689,42 +689,89 @@
     return { box, render, reset() { field = 'all'; }, get field() { return field; }, get label() { return labels.get(field); } };
   }
 
-  function decisionTrendCsv(chart) {
-    const header = 'field,decision,unit,start_utc,import_count,local_count,total,selected';
+  const decisionChartTemplates = new Map([
+    ['full', {
+      label: '完整堆叠', columns: ['import_count', 'local_count', 'total'],
+      hint: '柱高按总数缩放，分别列出使用文件、保留本机的项数。',
+    }],
+    ['totals', {
+      label: '总量简报', columns: ['total'],
+      hint: '每个时段只显示总数，省略两种取舍的拆分。',
+    }],
+    ['percent', {
+      label: '取舍占比', columns: ['import_percent', 'local_percent', 'total'],
+      hint: '按每个时段的总数计算百分比，保留一位小数。空时段的占比留空。',
+    }],
+  ]);
+
+  function decisionChartValues(period, template) {
+    const total = period.imports + period.retained;
+    if (template === 'totals') return [total];
+    if (template !== 'percent') return [period.imports, period.retained, total];
+    if (!total) return ['', '', total];
+    const tenths = Math.round(1000 * period.imports / total);
+    return [(tenths / 10).toFixed(1), ((1000 - tenths) / 10).toFixed(1), total];
+  }
+
+  function decisionChartBreakdown(period, template) {
+    const total = period.imports + period.retained;
+    if (template === 'totals') return `总数 ${total}`;
+    if (template === 'percent') {
+      if (!total) return '暂无记录';
+      const [imports, retained] = decisionChartValues(period, template);
+      return `使用文件 ${imports}%，保留本机 ${retained}%，共 ${total} 项`;
+    }
+    return `使用文件 ${period.imports}，保留本机 ${period.retained}`;
+  }
+
+  function decisionChartColumns(template) {
+    return ['field', 'decision', 'unit', 'start_utc', ...decisionChartTemplates.get(template).columns, 'selected'];
+  }
+
+  function decisionTrendCsv(chart, template) {
+    const header = decisionChartColumns(template).join(',');
     const lines = chart.periods.map(period => {
       const start = new Date(period.start).toISOString().replace(/^\+/, "'+");
-      return [chart.field, chart.filter, chart.unit, start, period.imports, period.retained,
-        period.imports + period.retained, period.selected].join(',');
+      return [chart.field, chart.filter, chart.unit, start, ...decisionChartValues(period, template), period.selected].join(',');
     });
     return `\ufeff${header}\r\n${lines.join('\r\n')}\r\n`;
   }
 
-  function decisionTrendSvg(chart) {
+  function decisionTrendSvg(chart, template) {
     const { periods, range, peak, total, label, filter, unit } = chart;
     const choice = { all: '全部取舍', import: '使用文件', local: '保留本机' }[filter];
-    const title = `取舍趋势 · ${label} · ${choice}`;
+    const totals = template === 'totals';
+    const percent = template === 'percent';
+    const layout = decisionChartTemplates.get(template);
+    const title = `取舍趋势 · ${label} · ${choice}${template === 'full' ? '' : ` · ${layout.label}`}`;
     const summary = `${range} · 共 ${total} 项 · 峰值 ${peak} 项`;
+    const legend = totals ? '<text x="774" y="74">总数（项）</text>' : `
+        <rect x="618" y="58" width="18" height="18" fill="#1856bd"/><text x="644" y="74">使用文件</text>
+        <rect x="748" y="58" width="18" height="18" fill="url(#retained)"/><text x="774" y="74">保留本机</text>`;
     const span = 840 / periods.length;
     const bars = periods.map((period, index) => {
       const center = 36 + span * (index + .5);
       const count = period.imports + period.retained;
       const base = 288;
-      const stacked = Math.round(150 * count / peak);
-      const solid = Math.round(150 * period.imports / peak);
+      const denominator = percent ? count || 1 : peak;
+      const stacked = Math.round(150 * count / denominator);
+      const solid = totals ? stacked : Math.round(150 * period.imports / denominator);
       const tick = unit === 'hour' ? period.time.slice(-5) : period.time.slice(-5).replace('-', '/');
+      const [imports, retained] = decisionChartValues(period, template);
+      const detail = percent ? (count ? `${imports}% / ${retained}%` : '—') : `${period.imports} / ${period.retained}`;
       return `<g transform="translate(${center} 0)">
-        <title>${period.time} UTC，使用文件 ${period.imports}，保留本机 ${period.retained}</title>
+        <title>${period.time} UTC，${decisionChartBreakdown(period, template)}</title>
         ${period.selected ? '<rect x="-53" y="104" width="106" height="260" rx="10" fill="#eef4ff" stroke="#1856bd" stroke-width="2"/>' : ''}
-        <rect x="-28" y="${base - stacked}" width="56" height="${stacked - solid}" fill="url(#retained)"/>
+        ${totals ? '' : `<rect x="-28" y="${base - stacked}" width="56" height="${stacked - solid}" fill="url(#retained)"/>`}
         <rect x="-28" y="${base - solid}" width="56" height="${solid}" fill="#1856bd"/>
         <text y="${base - stacked - 10}" font-weight="bold">${count || '—'}</text>
         <text y="313" font-weight="bold">${tick}</text>
-        <text y="337" font-size="15">${period.imports} / ${period.retained}</text>
+        ${totals ? '' : `<text y="337" font-size="${percent ? 13 : 15}">${detail}</text>`}
         ${period.selected ? '<text y="356" font-size="14" fill="#1856bd">已选</text>' : ''}
       </g>`;
     });
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 912 388" width="912" height="388" role="img" aria-labelledby="title description">
-      <title id="title">${title}</title><desc id="description">${summary}。各列下方依次为使用文件和保留本机的项数。</desc>
+      <title id="title">${title}</title><desc id="description">${summary}。${layout.hint}</desc>
       <defs><pattern id="retained" patternUnits="userSpaceOnUse" width="8" height="8">
         <rect width="8" height="8" fill="#fff"/><path d="M-2 2L2 -2M0 8L8 0M6 10L10 6" stroke="#1856bd" stroke-width="3"/>
       </pattern></defs>
@@ -732,8 +779,7 @@
       <g font-family="sans-serif" font-size="17" fill="#172e49">
         <text x="36" y="39" font-size="23" font-weight="bold">${title}</text>
         <text x="36" y="75">${summary}</text>
-        <rect x="618" y="58" width="18" height="18" fill="#1856bd"/><text x="644" y="74">使用文件</text>
-        <rect x="748" y="58" width="18" height="18" fill="url(#retained)"/><text x="774" y="74">保留本机</text>
+        ${legend}
         <path d="M36 288H876" stroke="#8e9cad"/><g text-anchor="middle">${bars.join('')}</g>
       </g>
     </svg>`;
@@ -764,21 +810,39 @@
     summary.setAttribute('role', 'status');
     const exports = document.createElement('div');
     exports.className = 'settings-audit-controls settings-decision-exports';
+    const templateLabel = document.createElement('label');
+    templateLabel.textContent = '图表导出模板';
+    const template = document.createElement('select');
+    template.id = templateLabel.htmlFor = 'settingsDecisionChartTemplate';
+    template.className = 'input select';
+    for (const [key, layout] of decisionChartTemplates) template.appendChild(settingsOption(key, layout.label));
+    template.value = 'full';
     const scope = document.createElement('span');
     scope.id = 'settingsDecisionChartScope';
-    scope.textContent = '导出整张趋势图，包含空时段和已选标记。只提供汇总数。';
+    scope.setAttribute('aria-live', 'polite');
+    template.setAttribute('aria-describedby', scope.id);
+    const columns = document.createElement('code');
+    columns.className = 'settings-decision-columns';
+    const preview = document.createElement('details');
+    preview.className = 'settings-decision-preview';
+    const previewTitle = document.createElement('summary');
+    previewTitle.textContent = '预览 SVG 和 CSV 文件内容';
+    const files = document.createElement('div');
+    preview.append(previewTitle, files);
     const result = document.createElement('p');
     result.setAttribute('role', 'status');
-    exports.appendChild(scope);
+    exports.append(templateLabel, template, scope, columns, preview);
     const downloads = ['svg', 'csv'].map(format => {
       const button = settingsButton(format === 'svg' ? '下载趋势图 SVG' : '下载趋势汇总 CSV');
       button.dataset.decisionChart = format;
       button.setAttribute('aria-describedby', scope.id);
       button.addEventListener('click', () => {
-        if (button.disabled || !chart || !canDownload(result)) return;
+        const selectedTemplate = template.value;
+        if (button.disabled || !chart || !decisionChartTemplates.has(selectedTemplate) || !canDownload(result)) return;
         try {
-          const content = format === 'svg' ? decisionTrendSvg(chart) : decisionTrendCsv(chart);
-          downloadAuditFile(`reminder-trend-${chart.unit}`, content, format);
+          const content = format === 'svg' ? decisionTrendSvg(chart, selectedTemplate) : decisionTrendCsv(chart, selectedTemplate);
+          const suffix = selectedTemplate === 'full' ? '' : `-${selectedTemplate}`;
+          downloadAuditFile(`reminder-trend-${chart.unit}${suffix}`, content, format);
           result.textContent = `已请求下载 ${chart.periods.length} 个时段的趋势（${format.toUpperCase()}），共 ${chart.total} 项。`;
         } catch {
           result.textContent = '无法下载趋势，请检查浏览器下载权限后重试。';
@@ -790,6 +854,34 @@
     box.append(heading, controls, hint, bars, summary, exports, result);
     let chart;
     let selected = null;
+
+    function showFiles() {
+      files.replaceChildren();
+      const layout = decisionChartTemplates.get(template.value);
+      if (!preview.open || !chart || !layout) return;
+      const image = document.createElement('img');
+      image.alt = `${layout.label} · ${chart.label} · ${chart.range}，共 ${chart.total} 项。各时段数据见 CSV 预览。`;
+      image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(decisionTrendSvg(chart, template.value))}`;
+      const csv = document.createElement('pre');
+      csv.tabIndex = 0;
+      csv.setAttribute('role', 'region');
+      csv.setAttribute('aria-label', `${layout.label} CSV 预览，共 ${chart.periods.length} 个时段，可横向滚动`);
+      csv.textContent = decisionTrendCsv(chart, template.value).slice(1);
+      files.append(image, csv);
+    }
+    preview.addEventListener('toggle', showFiles);
+
+    function previewTemplate() {
+      const layout = decisionChartTemplates.get(template.value);
+      result.textContent = scope.textContent = columns.textContent = '';
+      showFiles();
+      if (!chart || !layout) return;
+      const sample = chart.periods.find(period => period.selected) || chart.periods.at(-1);
+      scope.textContent = `导出整张趋势图，包含空时段和已选标记。${layout.hint}` +
+        `${sample.selected ? '已选' : '最近'}时段 ${sample.time} UTC，${decisionChartBreakdown(sample, template.value)}。`;
+      columns.textContent = `CSV 列 · ${decisionChartColumns(template.value).join(', ')}`;
+    }
+    template.addEventListener('change', previewTemplate);
 
     function clear() {
       selected = null;
@@ -820,6 +912,7 @@
       if (!rows.length) {
         selected = null;
         summary.textContent = '';
+        previewTemplate();
         return;
       }
       const hourly = axis.value === 'hours';
@@ -844,6 +937,7 @@
         periods: bins.map(bin => ({ start: bin.start, time: bin.time, imports: bin.imports,
           retained: bin.retained, selected: bin === selected })),
       };
+      previewTemplate();
       bars.setAttribute('aria-label', `${label} · ${range}，左右键切换有记录的时段`);
       for (const bin of bins) {
         const bar = document.createElement('button');
@@ -1747,10 +1841,123 @@
     let key, store, items = [], pending, candidate;
     const groupKey = item => item.group ? `group:${item.group}` : 'none';
     const groupLabel = item => item.group ? `组「${item.group}」` : '未分组';
+    const describe = item => `${sources.get(item.source)} · ${groupLabel(item)} · ` +
+      [...item.fields, ...item.delta.map(field => `delta_${field}`)].join(', ');
     const bySource = () => items.filter(item => filter.value === 'all' || item.source === filter.value);
     const visible = () => bySource().filter(item => groupFilter.value === 'all' || groupKey(item) === groupFilter.value);
     const selected = () => visible().find(item => identity(item) === select.value);
     const batch = createGroupBatch();
+    const history = createGroupHistory();
+
+    function createGroupHistory() {
+      const historyLimit = 10;
+      const records = [];
+      const box = document.createElement('details');
+      box.className = 'settings-share-history';
+      const summary = document.createElement('summary');
+      const hint = document.createElement('p');
+      hint.textContent = `仅在本页保留最近 ${historyLimit} 次成功的批量移动。展开批次可查看移动前的分组和字段。刷新、切换账号或清空分享库会清除历史。`;
+      const controls = document.createElement('div');
+      controls.className = 'settings-audit-controls';
+      const target = document.createElement('select');
+      target.className = 'input select';
+      target.setAttribute('aria-label', '按批量移动的目标分组筛选历史');
+      const erase = settingsButton('清空分组历史');
+      const cancel = settingsButton('取消清空');
+      const feedback = document.createElement('p');
+      feedback.id = 'settingsShareHistoryStatus';
+      feedback.setAttribute('role', 'status');
+      erase.setAttribute('aria-describedby', feedback.id);
+      controls.append(target, erase, cancel);
+      const list = document.createElement('div');
+      box.append(summary, hint, controls, feedback, list);
+      shelf.appendChild(box);
+      let owner;
+      let account;
+
+      function renderHistory(message) {
+        const matches = records.filter(row => target.value === 'all' || groupKey(row) === target.value);
+        const moved = matches.reduce((total, row) => total + row.entries.length, 0);
+        const skipped = matches.reduce((total, row) => total + row.skipped, 0);
+        summary.textContent = `批量分组历史 · ${records.length} 批`;
+        erase.textContent = '清空分组历史';
+        cancel.hidden = cancel.disabled = true;
+        target.disabled = erase.disabled = !records.length;
+        feedback.textContent = message || (records.length ? `显示 ${matches.length}/${records.length} 批，移动 ${moved} 项，跳过 ${skipped} 项。` : '本页暂无批量移动。');
+        list.replaceChildren();
+        for (const record of matches) {
+          const row = document.createElement('details');
+          const heading = document.createElement('summary');
+          const time = document.createElement('time');
+          time.dateTime = record.time;
+          time.textContent = `${record.time.slice(0, 19).replace('T', ' ')} UTC`;
+          const description = document.createElement('span');
+          description.textContent = `${record.source} · 移动 ${record.entries.length} 项至${groupLabel(record)}，跳过 ${record.skipped} 项`;
+          heading.append(time, description);
+          const entries = document.createElement('ul');
+          for (const text of record.entries) {
+            const item = document.createElement('li');
+            item.textContent = text;
+            entries.appendChild(item);
+          }
+          row.append(heading, entries);
+          list.appendChild(row);
+        }
+      }
+
+      function refresh(message) {
+        const options = new Map(records.map(row => [groupKey(row), groupLabel(row)]));
+        target.replaceChildren(settingsOption('all', '全部目标分组'),
+          ...Array.from(options, ([value, label]) => settingsOption(value, label)));
+        target.value = 'all';
+        renderHistory(message);
+      }
+
+      function dismiss() {
+        if (cancel.hidden) return;
+        renderHistory();
+        erase.focus();
+      }
+      target.addEventListener('change', () => renderHistory());
+      erase.addEventListener('click', () => {
+        if (!records.length || !current() || account !== storageKey() || owner !== authEpoch) return;
+        if (cancel.hidden) {
+          feedback.textContent = `将清空本页全部 ${records.length} 批历史，包括其他目标分组。分享库保持不变。`;
+          erase.textContent = '确认清空分组历史';
+          cancel.hidden = cancel.disabled = false;
+          cancel.focus();
+          return;
+        }
+        records.length = 0;
+        refresh('已清空本页批量分组历史，分享库保持不变。');
+        summary.focus();
+      });
+      cancel.addEventListener('click', dismiss);
+      box.addEventListener('keydown', event => {
+        if (cancel.hidden || event.key !== 'Escape' || event.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss();
+      });
+      box.addEventListener('toggle', () => { if (!box.open && !cancel.hidden) renderHistory(); });
+      return {
+        sync() {
+          if (!key || account !== key || owner !== authEpoch || !items.length) {
+            account = key;
+            owner = authEpoch;
+            records.length = 0;
+            box.open = false;
+            refresh();
+          } else if (!cancel.hidden) renderHistory();
+        },
+        add(group, source, changes, skipped) {
+          records.unshift({ time: new Date().toISOString(), group, source: sources.get(source) || '全部来源',
+            entries: changes.map(describe), skipped });
+          if (records.length > historyLimit) records.pop();
+          refresh();
+        },
+      };
+    }
 
     function resolveGroup(picker, input, notify) {
       if (picker.value === 'none') return '';
@@ -1804,8 +2011,6 @@
       const picks = new Map();
       let plan;
       const picked = () => visible().filter(item => picks.get(item)?.checked);
-      const describe = item => `${sources.get(item.source)} · ${groupLabel(item)} · ` +
-        [...item.fields, ...item.delta.map(field => `delta_${field}`)].join(', ');
 
       function invalidate(message = '') {
         plan = null;
@@ -1892,8 +2097,10 @@
         const next = items.map(item => changes.includes(item) ? shareInGroup(item, group) : item);
         const moved = next[items.indexOf(changes[0])];
         const message = `已将 ${changes.length} 项收录预设移至${groupLabel(moved)}，跳过 ${checked.length - changes.length} 项。`;
-        if (commit(next, message, { moved })) select.focus();
-        else {
+        if (commit(next, message, { moved })) {
+          history.add(group, source, changes, checked.length - changes.length);
+          select.focus();
+        } else {
           invalidate('移动未写入，已保留勾选，请重新预览后重试。');
           previewMove.focus();
         }
@@ -1964,6 +2171,7 @@
       clear.disabled = !items.length;
       showSelection();
       batch.render(rows, groups);
+      history.sync();
     }
     function load(message) {
       key = storageKey();

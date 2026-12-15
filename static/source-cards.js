@@ -614,6 +614,13 @@
 
   const historyGroup = group => group ? `“${group}”` : '未分组';
 
+  function historyTime(timestamp) {
+    const time = create('time');
+    time.dateTime = new Date(timestamp).toISOString();
+    time.textContent = time.dateTime.replace('T', ' ').replace('Z', ' UTC');
+    return time;
+  }
+
   function bulkHistoryPanel(key, { current, beforeChange, prepareUndo, restore }) {
     const panel = create('details');
     panel.className = 'source-card-template-history';
@@ -621,6 +628,15 @@
     const summary = create('summary');
     const help = create('p');
     help.textContent = `仅在本机为当前账号保留最近 ${BULK_HISTORY_LIMIT} 次成功的批量移动，最新的在前。撤销会核对整条记录，不受当前筛选限制，只恢复移动后未改动的收藏。删除模板后仍保留当时的名称和分组。历史不会写入分享码或报告。`;
+    const undos = new Map();
+    const stats = create('div');
+    stats.className = 'source-card-template-undo-stats';
+    stats.dataset.sourceCardRead = 'share-template-bulk-history-undo-stats';
+    const totals = create('strong');
+    totals.setAttribute('aria-live', 'polite');
+    const scope = create('span');
+    scope.textContent = '仅统计当前账号在本页面板内成功撤销且仍在历史中的批次。跳过项仅计撤销时未恢复的收藏。刷新、切换账号或清空历史后统计重置。';
+    stats.append(totals, scope);
     const list = create('div');
     list.dataset.sourceCardRead = 'share-template-bulk-history-list';
     const status = create('span');
@@ -637,9 +653,29 @@
     }
     const clear = action('clear', '清空批量操作历史');
     const cancel = action('cancel', '取消清空');
-    panel.append(summary, help, list, status, clear, cancel);
+    panel.append(summary, help, stats, list, status, clear, cancel);
     let displayed;
     let pending;
+
+    function updateUndoStats() {
+      if (!displayed) {
+        totals.textContent = '撤销统计暂不可用。';
+        return;
+      }
+      let restored = 0;
+      let skipped = 0;
+      let partial = 0;
+      for (const [id, result] of undos) {
+        if (!displayed.some(record => record.id === id)) {
+          undos.delete(id);
+          continue;
+        }
+        restored += result.restored;
+        skipped += result.skipped;
+        if (result.skipped) partial++;
+      }
+      totals.textContent = `撤销统计 · 共 ${undos.size} 批，完整撤销 ${undos.size - partial} 批，部分撤销 ${partial} 批，实际恢复 ${restored} 项，撤销时跳过 ${skipped} 项。`;
+    }
 
     function reset() {
       if (pending) {
@@ -676,6 +712,16 @@
       const trigger = action('undo', '撤销本次移动', feedback);
       trigger.setAttribute('aria-label', `撤销本次移动 · ${title.textContent}`);
       row.appendChild(trigger);
+      const outcome = create('span');
+      outcome.className = 'source-card-template-undo-result';
+      title.appendChild(outcome);
+
+      function showOutcome({ at, restored, skipped }) {
+        const label = create('span');
+        label.textContent = `${skipped ? '部分' : '完整'}撤销，恢复 ${restored} 项，跳过 ${skipped} 项`;
+        outcome.replaceChildren(historyTime(at), label);
+      }
+      if (undos.has(record.id)) showOutcome(undos.get(record.id));
 
       function undo(confirming) {
         if (!current() || !trigger.isConnected || !unchanged('撤销')) return;
@@ -688,10 +734,17 @@
           trigger.focus();
           return;
         }
-        const counts = `${plan.count} 项收藏，跳过 ${record.items.length - plan.count} 项。`;
+        const skipped = record.items.length - plan.count;
+        const counts = `${plan.count} 项收藏，跳过 ${skipped} 项。`;
         if (confirming) {
           const message = `已恢复 ${counts}`;
-          feedback.textContent = restore(plan.next, message) ? message + plan.details : '无法写入本机模板库，撤销未执行。';
+          if (restore(plan.next, message)) {
+            const result = { at: Date.now(), restored: plan.count, skipped };
+            undos.set(record.id, result);
+            showOutcome(result);
+            updateUndoStats();
+            feedback.textContent = message + plan.details;
+          } else feedback.textContent = '无法写入本机模板库，撤销未执行。';
           trigger.focus();
           return;
         }
@@ -721,6 +774,7 @@
     function render(records, message = '') {
       reset();
       displayed = records;
+      updateUndoStats();
       clear.disabled = !records?.length;
       summary.textContent = `批量操作历史 · ${records ? `${records.length} 条` : '不可用'}`;
       status.textContent = !records ? '无法读取批量操作历史或格式无效，已停止写入以保护原数据。'
@@ -730,12 +784,9 @@
         const row = create('details');
         row.open = record === records[0];
         const title = create('summary');
-        const time = create('time');
-        time.dateTime = new Date(record.at).toISOString();
-        time.textContent = time.dateTime.replace('T', ' ').replace('Z', ' UTC');
         const counts = create('span');
         counts.textContent = `移动 ${record.items.length} 项至${historyGroup(record.to)}，跳过 ${record.skipped} 项`;
-        title.append(time, counts);
+        title.append(historyTime(record.at), counts);
         const items = create('dl');
         for (const item of record.items) {
           const name = create('dt');
@@ -780,7 +831,7 @@
         beforeChange();
         clear.textContent = '确认清空历史';
         cancel.hidden = cancel.disabled = false;
-        status.textContent = `确定清空当前账号的 ${displayed.length} 条历史？此操作无法撤销，不会更改模板或分组。`;
+        status.textContent = `确定清空当前账号的 ${displayed.length} 条历史？本页撤销统计也会清空。此操作无法撤销，不会更改模板或分组。`;
         cancel.focus();
         return;
       }

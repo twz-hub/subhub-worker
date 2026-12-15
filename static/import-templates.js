@@ -1006,15 +1006,22 @@
     sync.setAttribute('aria-live', 'polite');
     const history = add('details', 'BatchTrendPreferenceHistory', '', null, group);
     add('summary', 'BatchTrendPreferenceHistoryTitle', '', null, history);
-    add('p', 'BatchTrendPreferenceHistoryHelp', `仅本页保留当前账号最近 ${trendConflictLimit} 条冲突，按本机时间从新到旧排列。刷新、清空本页全部码或切换账号后清除。清空记录不影响当前选择和计划。`, null, history);
+    add('p', 'BatchTrendPreferenceHistoryHelp', `仅本页保留当前账号最近 ${trendConflictLimit} 条冲突，按本机时间从新到旧排列。导出仅含 UTC 时间、周期、本页与本机提醒及处理结果。刷新、清空本页全部码或切换账号后清除。清空记录不影响当前选择和计划。`, null, history);
     const list = add('ol', 'BatchTrendPreferenceHistoryList', '', null, history);
     list.setAttribute('aria-labelledby', 'templateBatchTrendPreferenceHistoryTitle');
     list.setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
+    const historyActions = add('div', 'BatchTrendPreferenceHistoryActions', '', null, history);
+    historyActions.className = 'template-batch-trend-actions';
+    add('button', 'BatchTrendPreferenceHistoryExportJson', '导出冲突记录 JSON', () => exportTrendConflicts('json'), historyActions)
+      .setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
+    add('button', 'BatchTrendPreferenceHistoryExportCsv', '导出冲突记录 CSV', () => exportTrendConflicts('csv'), historyActions)
+      .setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
     add('button', 'BatchTrendPreferenceHistoryClear', '清空冲突记录', () => {
       trendConflicts.length = 0;
       renderTrendConflicts();
       controls.BatchTrendPreferenceHistoryTitle.focus();
-    }, history).setAttribute('aria-controls', 'templateBatchTrendPreferenceHistoryList');
+    }, historyActions).setAttribute('aria-controls', 'templateBatchTrendPreferenceHistoryList');
+    add('p', 'BatchTrendPreferenceHistoryExportStatus', '', null, history).setAttribute('role', 'status');
   }
 
   function storedTrendReminder(interval) {
@@ -1035,12 +1042,46 @@
   function renderTrendConflicts() {
     controls.BatchTrendPreferenceHistoryTitle.textContent = `同步冲突记录 · ${trendConflicts.length} 条`;
     controls.BatchTrendPreferenceHistoryClear.disabled = !trendConflicts.length;
+    controls.BatchTrendPreferenceHistoryExportJson.disabled = !trendConflicts.length;
+    controls.BatchTrendPreferenceHistoryExportCsv.disabled = !trendConflicts.length;
+    controls.BatchTrendPreferenceHistoryExportStatus.textContent = trendConflicts.length ? '' : '暂无可导出的冲突记录。';
     controls.BatchTrendPreferenceHistoryList.tabIndex = trendConflicts.length ? 0 : -1;
     controls.BatchTrendPreferenceHistoryList.replaceChildren(...trendConflicts.map(({ at, interval, choice, savedValue, result }) => {
       const row = document.createElement('li');
       row.textContent = `${new Date(at).toLocaleString()} · ${trendIntervals.get(interval)} · 本页「${trendReminders.get(choice)}」，本机${trendPreferenceLabel(savedValue, interval)} · ${result}`;
       return row;
     }));
+  }
+
+  function exportTrendConflicts(format) {
+    const status = controls.BatchTrendPreferenceHistoryExportStatus;
+    if (!trendPreferencePrefix || !batchShares.length || !trendConflicts.length || !trendFormats.has(format)) {
+      status.textContent = '暂无可导出的冲突记录。';
+      return;
+    }
+    try {
+      const schema = 'subhub.template-group-trend-reminder-conflicts.v1';
+      const rows = trendConflicts.map(({ at, interval, choice, savedValue, result }) => ({
+        observedAt: new Date(at).toISOString(),
+        intervalMinutes: Number(interval),
+        pageReminder: trendReminders.get(choice),
+        localReminder: trendPreferenceLabel(savedValue, interval),
+        result,
+      }));
+      let content;
+      if (format === 'csv') {
+        const header = 'schema,version,observed_at,interval_minutes,page_reminder,local_reminder,result';
+        const lines = rows.map(row => [schema, 1, row.observedAt, row.intervalMinutes, row.pageReminder,
+          row.localReminder, row.result].map(csvCell).join(','));
+        content = `\ufeff${header}\r\n${lines.join('\r\n')}\r\n`;
+      } else {
+        content = JSON.stringify({ schema, version: 1, count: rows.length, rows }, null, 2);
+      }
+      downloadTrendFile({ key: 'reminder-conflicts', format, content });
+      status.textContent = `已导出 ${rows.length} 条冲突记录（${trendFormats.get(format)}）。`;
+    } catch {
+      status.textContent = '冲突记录导出失败，请检查浏览器下载权限后重试。';
+    }
   }
 
   function finishTrendConflict(result) {

@@ -206,12 +206,12 @@ body.light .template-warning { color: #814200; }
   line-height: 1.6;
 }
 #templateBatchTrendPreferenceSync[data-conflict="true"]:not(:empty) { border-inline-start-color: var(--warn); font-weight: 650; }
-#templateBatchTrendPreferenceActions button { margin: 0; height: auto; overflow-wrap: anywhere; }
-#templateBatchTrendPreferenceActions :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#templateBatchTrendPreferenceActions button, #templateBatchTrendPreferenceHistoryActions button { margin: 0; height: auto; max-width: 100%; overflow-wrap: anywhere; }
+#templateBatchTrendPreferenceActions :focus-visible, #templateBatchTrendPreferenceHistoryActions :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #templateBatchTrendPreferenceHistory { min-width: 0; }
 #templateBatchTrendPreferenceHistoryList { margin-block: .375rem; }
 #templateBatchTrendPreferenceHistoryList li:first-child { font-weight: 600; }
-#templateBatchTrendPreferenceHistoryClear { margin: 0; height: auto; max-width: 100%; overflow-wrap: anywhere; }
+#templateBatchTrendPreferenceHistoryExportStatus:not(:empty) { margin-block-start: .375rem; color: var(--text); }
 #templateBatchTrendPlanStatus, #templateBatchTrendPreferenceStatus { color: var(--text); }
 #templateBatchTrendExportStatus:empty, #templateBatchTrendPlanStatus:empty, #templateBatchTrendPreferenceStatus:empty { display: none; }
 .template-trend-notice:not([hidden]) {

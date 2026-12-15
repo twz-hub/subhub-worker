@@ -2355,6 +2355,86 @@ test('undo commits only the library and remains retryable after failed writes wi
   assert.match(rows[0].textContent, /已恢复 1 项收藏/);
 });
 
+test('bulk undo statistics count committed full and partial restores, excluding original move skips and failed attempts', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true };
+  const weekly = { ...daily, name: '周报' };
+  const skipped = { ...daily, name: '留在原组', group: '目标' };
+  const { control, localStorage } = await templateLibraryFixture([daily, weekly, skipped]);
+  const stats = control('bulk-history-undo-stats');
+  const list = control('bulk-history-list');
+  const undo = () => control('bulk-history-undo').click();
+  moveAllFavorites(control, '目标');
+  const saved = localStorage.getItem(historyKey);
+  undo();
+  control('bulk-history-undo-cancel').click();
+  const write = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('quota'); };
+  undo();
+  control('bulk-history-undo-confirm').click();
+  assert.match(stats.textContent, /共 0 批.*实际恢复 0 项，撤销时跳过 0 项/);
+  assert.equal(list.querySelectorAll('time').length, 1);
+  localStorage.setItem = write;
+  undo();
+  const confirm = control('bulk-history-undo-confirm');
+  const before = Date.now();
+  confirm.click();
+  confirm.click();
+  undo();
+  const outcome = list.querySelector('.source-card-template-undo-result');
+  const at = Date.parse(outcome.querySelector('time').dateTime);
+  assert.ok(at >= before && at <= Date.now());
+  assert.match(outcome.textContent, /UTC.*完整撤销，恢复 2 项，跳过 0 项/);
+  assert.match(stats.textContent, /共 1 批，完整撤销 1 批，部分撤销 0 批，实际恢复 2 项，撤销时跳过 0 项/);
+  assert.equal(localStorage.getItem(historyKey), saved);
+  moveAllFavorites(control, '目标');
+  control('library').value = weekly.name;
+  control('library').dispatch('change');
+  control('library-favorite').click();
+  undo();
+  control('bulk-history-undo-confirm').click();
+  const panel = control('bulk-history');
+  panel.open = true;
+  panel.dispatch('toggle');
+  assert.match(stats.textContent, /共 2 批，完整撤销 1 批，部分撤销 1 批，实际恢复 3 项，撤销时跳过 1 项/);
+  assert.match(list.children[0].textContent, /部分撤销，恢复 1 项，跳过 1 项/);
+  assert.match(list.children[1].textContent, /完整撤销，恢复 2 项，跳过 0 项/);
+});
+
+test('bulk undo statistics follow retained history, successful clearing and the current account panel', async () => {
+  const { control, localStorage, switchUser } = await templateLibraryFixture([{ name: '日报', template: 'full', favorite: true }]);
+  const stats = () => control('bulk-history-undo-stats').textContent;
+  const moveAndUndo = () => {
+    moveAllFavorites(control, '归档');
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  };
+  moveAndUndo();
+  for (let index = 1; index <= 9; index++) moveAllFavorites(control, `第${index}组`);
+  assert.match(stats(), /共 1 批/);
+  moveAllFavorites(control, '第十组');
+  assert.match(stats(), /共 0 批/);
+  moveAndUndo();
+  const clear = control('bulk-history-clear');
+  clear.click();
+  control('bulk-history-cancel').click();
+  const remove = localStorage.removeItem;
+  localStorage.removeItem = () => { throw new Error('denied'); };
+  clear.click();
+  clear.click();
+  assert.match(stats(), /共 1 批/);
+  localStorage.removeItem = remove;
+  clear.click();
+  clear.click();
+  assert.match(stats(), /共 0 批/);
+  moveAndUndo();
+  assert.match(stats(), /共 1 批/);
+  switchUser('bob');
+  assert.match(stats(), /共 0 批/);
+  switchUser('alice');
+  assert.match(stats(), /共 0 批/);
+  assert.equal(control('bulk-history-list').children.length, 1);
+});
+
 test('history clearing requires fresh confirmation and handles cancellation, storage conflicts and removal failures independently', async () => {
   const entry = { name: '日报', template: 'summary', favorite: true };
   const { view, control, localStorage, stored, writes } = await templateLibraryFixture([entry]);

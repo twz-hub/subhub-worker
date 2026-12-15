@@ -1747,6 +1747,138 @@ test('trend files preserve the entire UTC axis, both stacked counts and the sele
   assert.deepEqual(view.calls, []);
 });
 
+test('totals template previews the selected period and omits breakdowns without changing drilldown', async () => {
+  const storage = auditStorage();
+  const key = 'subhub.reminder-decisions.v1.admin%20one';
+  const midnight = Date.UTC(2026, 4, 1);
+  const rows = [
+    { time: midnight + 1, field: 'node', decision: 'import', before: '0', incoming: '10' },
+    { time: midnight, field: 'audit', decision: 'local', before: '0', incoming: '10' },
+    { time: midnight - 1, field: 'node', decision: 'local', before: '0', incoming: '10' },
+  ];
+  storage.setItem(key, JSON.stringify(rows));
+  const view = auditFixture({ storage });
+  const records = reminderDecisions(view);
+  const chart = records.history.querySelector('.settings-decision-trend');
+  const template = chart.querySelector('#settingsDecisionChartTemplate');
+  const scope = chart.querySelector('#settingsDecisionChartScope');
+  const [svg, csv] = chart.querySelectorAll('[data-decision-chart]');
+  assert.equal(template.value, 'full');
+  assert.equal(template.getAttribute('aria-describedby'), scope.id);
+  assert.match(scope.textContent, /最近时段 2026-05-01 UTC，使用文件 1，保留本机 1/);
+  chart.querySelectorAll('[data-decision-time]')[5].dispatch('click');
+  template.value = 'totals';
+  template.dispatch('change');
+  assert.match(scope.textContent, /已选时段 2026-04-30 UTC，总数 1/);
+  assert.equal(chart.querySelector('code').textContent, 'CSV 列 · field, decision, unit, start_utc, total, selected');
+  csv.dispatch('click');
+  svg.dispatch('click');
+  assert.equal(view.downloads[0].name, 'subhub-reminder-trend-day-totals-2026-05-01.csv');
+  const lines = (await view.downloads[0].blob.text()).trim().split('\r\n');
+  assert.equal(lines[0], 'field,decision,unit,start_utc,total,selected');
+  assert.equal(lines[6], 'all,all,day,2026-04-30T00:00:00.000Z,1,true');
+  assert.equal(lines[7], 'all,all,day,2026-05-01T00:00:00.000Z,2,false');
+  const image = await view.downloads[1].blob.text();
+  assert.match(image, /总量简报/);
+  assert.match(image, /2026-05-01 UTC，总数 2/);
+  assert.match(image, /已选/);
+  assert.doesNotMatch(image, /使用文件|保留本机|undefined|NaN|url\(#retained\)/);
+  template.value = 'full';
+  template.dispatch('change');
+  assert.doesNotMatch(chart.textContent, /已请求下载/);
+  assert.equal(records.items().length, 1);
+  assert.equal(chart.querySelectorAll('[data-decision-time]')[5].getAttribute('aria-pressed'), 'true');
+  assert.equal(storage.getItem(key), JSON.stringify(rows));
+  assert.equal(view.blobs.size, 0);
+});
+
+test('percent chart exports distinguish empty hours and zero shares while respecting download guards', async () => {
+  const storage = auditStorage();
+  const key = 'subhub.reminder-decisions.v1.admin%20one';
+  const midnight = Date.UTC(2026, 4, 1);
+  const rows = ['import', 'local', 'local', 'import'].map((decision, index) => ({
+    time: index === 3 ? midnight - 1 : midnight, field: 'node', decision, before: '0', incoming: '10',
+  }));
+  storage.setItem(key, JSON.stringify(rows));
+  const view = auditFixture({ storage });
+  const records = reminderDecisions(view);
+  const chart = records.history.querySelector('.settings-decision-trend');
+  const template = chart.querySelector('#settingsDecisionChartTemplate');
+  const axis = chart.querySelector('select');
+  const [svg, csv] = chart.querySelectorAll('[data-decision-chart]');
+  template.value = 'percent';
+  template.dispatch('change');
+  axis.value = 'hours';
+  axis.dispatch('change');
+  assert.match(chart.querySelector('#settingsDecisionChartScope').textContent, /使用文件 33.3%，保留本机 66.7%，共 3 项/);
+  csv.dispatch('click');
+  svg.dispatch('click');
+  const lines = (await view.downloads[0].blob.text()).trim().split('\r\n');
+  assert.equal(lines[0], 'field,decision,unit,start_utc,import_percent,local_percent,total,selected');
+  assert.equal(lines[1], 'all,all,hour,2026-04-30T19:00:00.000Z,,,0,false');
+  assert.equal(lines[5], 'all,all,hour,2026-04-30T23:00:00.000Z,100.0,0.0,1,false');
+  assert.equal(lines[6], 'all,all,hour,2026-05-01T00:00:00.000Z,33.3,66.7,3,false');
+  assert.equal(view.downloads[1].name, 'subhub-reminder-trend-hour-percent-2026-05-01.svg');
+  const image = await view.downloads[1].blob.text();
+  assert.match(image, /取舍占比/);
+  assert.match(image, /33\.3% \/ 66\.7%/);
+  assert.match(image, /100\.0% \/ 0\.0%/);
+  assert.match(image, /2026-04-30 19:00 UTC，暂无记录/);
+  assert.doesNotMatch(image, /undefined|NaN|Infinity/);
+  records.clear.dispatch('click');
+  template.value = 'totals';
+  template.dispatch('change');
+  assert.equal(csv.disabled, true);
+  csv.dispatch('click');
+  records.cancel.dispatch('click');
+  template.value = 'unknown';
+  svg.dispatch('click');
+  template.value = 'percent';
+  storage.setItem(key, '[]');
+  svg.dispatch('click');
+  assert.match(chart.textContent, /本机存档已变化/);
+  view.windowEvents.get('storage')({ key });
+  assert.equal(chart.querySelector('#settingsDecisionChartScope').textContent, '');
+  assert.equal(view.downloads.length, 2);
+  assert.deepEqual(view.calls, []);
+});
+
+test('opening a trend preview shows the exact SVG and CSV and refreshes while switching templates', async () => {
+  const view = auditFixture({ storage: auditStorage() });
+  const records = reminderDecisions(view);
+  await records.preview('5', '60');
+  records.apply.dispatch('click');
+  const chart = records.history.querySelector('.settings-decision-trend');
+  const preview = chart.querySelector('.settings-decision-preview');
+  const template = chart.querySelector('#settingsDecisionChartTemplate');
+  const [svg, csv] = chart.querySelectorAll('[data-decision-chart]');
+  assert.equal(preview.querySelector('img'), null);
+  preview.open = true;
+  preview.dispatch('toggle');
+  assert.equal(view.downloads.length, 0);
+  for (const [key, label] of [['full', '完整堆叠'], ['percent', '取舍占比'], ['totals', '总量简报']]) {
+    template.value = key;
+    template.dispatch('change');
+    const image = preview.querySelector('img');
+    const table = preview.querySelector('pre');
+    assert.equal(image.alt.startsWith(label), true);
+    assert.match(image.src, /^data:image\/svg\+xml;charset=utf-8,/);
+    assert.equal(table.tabIndex, 0);
+    svg.dispatch('click');
+    csv.dispatch('click');
+    assert.equal(decodeURIComponent(image.src.split(',')[1]), await view.downloads.at(-2).blob.text());
+    assert.equal(table.textContent, await view.downloads.at(-1).blob.text());
+  }
+  chart.querySelectorAll('[data-decision-time]').at(-1).dispatch('click');
+  assert.match(preview.querySelector('pre').textContent, /,true\r\n/);
+  preview.open = false;
+  preview.dispatch('toggle');
+  assert.equal(preview.querySelector('img'), null);
+  assert.equal(preview.querySelector('pre'), null);
+  assert.equal(view.downloads.length, 6);
+  assert.deepEqual(view.calls, []);
+});
+
 test('trend files use the current hourly filters and guard empty, pending, stale or detached downloads', async () => {
   const storage = auditStorage();
   const key = 'subhub.reminder-decisions.v1.admin%20one';
@@ -2395,6 +2527,121 @@ function batchStorage() {
   ]));
   return storage;
 }
+
+test('batch group history snapshots the old fields and groups and filters by the original destination', () => {
+  const storage = batchStorage();
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  const { library } = batch;
+  const box = library.shelf.querySelector('.settings-share-history');
+  const rows = () => box.querySelectorAll('details');
+  const target = box.querySelector('select');
+  assert.equal(target.disabled, true);
+  library.source('received');
+  batch.all.dispatch('click');
+  batch.prepare('group:甲');
+  assert.equal(rows().length, 0);
+  batch.confirm.dispatch('click');
+  assert.equal(target.disabled, false);
+  assert.match(rows()[0].textContent, /2026-05-01 00:00:00 UTC.*收到的分享 · 移动 2 项至组「甲」，跳过 1 项/);
+  assert.deepEqual(rows()[0].querySelectorAll('li').map(item => item.textContent), [
+    '收到的分享 · 组「乙」 · alerts, delta_alerts', '收到的分享 · 未分组 · records',
+  ]);
+  view.advance(1000);
+  batch.all.dispatch('click');
+  batch.prepare('new', '<汇总>');
+  batch.confirm.dispatch('click');
+  assert.equal(rows().length, 2);
+  assert.match(rows()[0].textContent, /00:00:01 UTC.*移动 3 项至组「<汇总>」/);
+  assert.equal(rows()[0].querySelector('span').children.length, 0);
+  assert.match(box.textContent, /显示 2\/2 批，移动 5 项，跳过 1 项/);
+  assert.doesNotMatch(box.textContent, /subhub-alert-fields|admin one|\|alerts/);
+  library.source('generated');
+  library.moveTo('none');
+  assert.doesNotMatch(library.groups.textContent, /组「甲」/);
+  assert.match(target.textContent, /组「甲」/);
+  target.value = 'group:甲';
+  target.dispatch('change');
+  assert.equal(rows().length, 1);
+  assert.match(box.textContent, /显示 1\/2 批，移动 2 项，跳过 1 项/);
+  assert.equal(library.filter.value, 'generated');
+  assert.equal(batch.picks().length, 1);
+  const snapshot = storage.getItem(shareLibraryKey);
+  const [erase, cancel] = box.querySelectorAll('button');
+  erase.dispatch('click');
+  assert.match(box.textContent, /全部 2 批历史，包括其他目标分组/);
+  assert.equal(view.document.activeElement, cancel);
+  cancel.dispatch('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() { this.cancelBubble = true; } });
+  assert.equal(view.document.activeElement, erase);
+  assert.equal(cancel.hidden, true);
+  assert.equal(rows().length, 1);
+  erase.dispatch('click');
+  erase.dispatch('click');
+  assert.equal(view.document.activeElement, box.querySelector('summary'));
+  assert.equal(rows().length, 0);
+  assert.equal(erase.disabled, true);
+  assert.doesNotMatch(box.textContent, /汇总|组「甲」/);
+  assert.equal(storage.getItem(shareLibraryKey), snapshot);
+  assert.deepEqual(view.calls, []);
+});
+
+test('batch group history excludes cancelled, failed, stale, unchanged and single preset moves', () => {
+  const storage = batchStorage();
+  const before = storage.getItem(shareLibraryKey);
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  const history = batch.library.shelf.querySelector('.settings-share-history');
+  batch.pick(0);
+  batch.prepare('group:甲');
+  batch.confirm.dispatch('click');
+  batch.prepare('none');
+  batch.cancel.dispatch('click');
+  batch.preview.dispatch('click');
+  const write = storage.setItem;
+  storage.setItem = () => { throw new Error('quota'); };
+  batch.confirm.dispatch('click');
+  storage.setItem = write;
+  batch.preview.dispatch('click');
+  storage.setItem(shareLibraryKey, JSON.stringify(JSON.parse(before).slice(1)));
+  batch.confirm.dispatch('click');
+  batch.library.moveTo('none');
+  assert.equal(history.querySelectorAll('details').length, 0);
+  assert.match(history.textContent, /本页暂无批量移动/);
+  batch.all.dispatch('click');
+  batch.prepare('none');
+  batch.confirm.dispatch('click');
+  assert.match(history.textContent, /移动 1 项至未分组，跳过 2 项/);
+  batch.library.clear.dispatch('click');
+  batch.library.clear.dispatch('click');
+  assert.equal(history.querySelectorAll('details').length, 0);
+  assert.equal(storage.getItem(shareLibraryKey), null);
+});
+
+test('batch group history keeps ten successful batches in this page and resets on session change', () => {
+  const storage = batchStorage();
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  const history = batch.library.shelf.querySelector('.settings-share-history');
+  for (let index = 1; index <= 11; index++) {
+    batch.all.dispatch('click');
+    batch.prepare('new', `分组 ${index}`);
+    batch.confirm.dispatch('click');
+  }
+  const rows = history.querySelectorAll('details');
+  assert.equal(rows.length, 10);
+  assert.match(rows[0].textContent, /移.*至组「分组 11」/);
+  assert.match(rows.at(-1).textContent, /移.*至组「分组 2」/);
+  assert.doesNotMatch(history.querySelector('select').textContent, /组「分组 1」/);
+  const fresh = libraryBatch(auditFixture({ storage }));
+  assert.equal(fresh.library.shelf.querySelector('.settings-share-history').querySelectorAll('details').length, 0);
+  view.windowEvents.get('storage')({ key: shareLibraryKey });
+  assert.equal(history.querySelectorAll('details').length, 10);
+  view.context.authEpoch++;
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(history.querySelectorAll('details').length, 0);
+  assert.doesNotMatch(history.textContent, /分组 11|period/);
+  assert.equal(history.open, false);
+});
 
 test('batch preset moves preview only filtered shares and write one snapshot with unchanged IDs, fields and times', async () => {
   const storage = batchStorage();

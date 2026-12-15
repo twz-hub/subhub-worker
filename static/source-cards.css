@@ -94,6 +94,9 @@
 .source-card-template-bulk-picks label:has(:checked) { color: var(--text); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
 .source-card-template-bulk [data-source-card-read="share-template-bulk-preview"] { color: var(--text); }
 .source-card-template-history > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-block-end: 8px; }
+.source-card-template-undo-stats { padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.source-card-template-undo-stats strong { color: var(--text); }
+.source-card-template-undo-result:not(:empty) { display: block; margin-block-start: 4px; font-weight: 500; overflow-wrap: anywhere; }
 .source-card-template-history details { padding-inline: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-template-history time { display: inline-block; margin-inline-end: 8px; max-width: 100%; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .source-card-template-history dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 6px 10px; margin: 0 0 10px; }
