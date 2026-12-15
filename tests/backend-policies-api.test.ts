@@ -239,6 +239,15 @@ test('export plan API revalidates current inventory before returning attachment 
   assert.equal(report.summary.rejected, 1);
   assert.equal(report.daily.find((row: any) => row.format === 'singbox').attempts, 2);
   assert.doesNotMatch(JSON.stringify(report), /node-us|node-jp|changed\.example|synthetic-only|password/);
+  const firstAt = new Date(report.entries[1].at).toISOString();
+  const lastAt = new Date(report.entries[0].at).toISOString();
+  const exactWindow = await view.call(`/api/export/plans/history?from=${encodeURIComponent(firstAt)}&through=${encodeURIComponent(lastAt)}&scope=summary`,
+    { account: 'admin' });
+  assert.equal(exactWindow.status, 200);
+  const exactReport = await exactWindow.json() as any;
+  assert.equal(exactReport.matchingEntries, 2);
+  assert.deepEqual(exactReport.window, { from: firstAt.slice(0, 10), through: lastAt.slice(0, 10), days: 1,
+    fromAt: firstAt, throughAt: lastAt });
   const reasonStats = await view.call('/api/export/plans/history?days=1&scope=statistics&groupBy=reason', { account: 'admin' });
   assert.equal(reasonStats.status, 200);
   const reasonReport = await reasonStats.json() as any;

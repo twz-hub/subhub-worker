@@ -385,15 +385,19 @@ export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format:
   const rows: string[] = [];
   const columns = ['record_type', 'generated_at', 'period', 'previous_period', 'from', 'through', 'total', 'success', 'rejected', 'failed',
     'by_status', 'by_action', 'previous_total', 'previous_success', 'previous_rejected', 'previous_failed',
-    'previous_by_status', 'previous_by_action', 'delta', 'filters', 'partial', 'coverage'];
+    'previous_by_status', 'previous_by_action', 'delta', 'filters', 'partial', 'coverage', 'version', 'scope', 'bucket',
+    'periods', 'timezone', 'previous_from', 'previous_through', 'limits'];
   rows.push(columns.map(csvCell).join(','));
   const previous = report.comparison?.previous ?? null;
-  rows.push(['metadata', report.generatedAt, null, report.comparison?.window.from ?? null, report.window.from, report.window.through,
+  const previousWindow = report.comparison?.window ?? null;
+  rows.push(['metadata', report.generatedAt, null, null, report.window.from, report.window.through,
     report.totals.total, report.totals.byOutcome.success, report.totals.byOutcome.rejected, report.totals.byOutcome.failed,
     report.totals.byStatus, report.totals.byAction, previous?.total ?? null, previous?.byOutcome.success ?? null,
     previous?.byOutcome.rejected ?? null, previous?.byOutcome.failed ?? null, previous?.byStatus ?? null,
     previous?.byAction ?? null, report.comparison?.delta ?? null, report.filters,
-    report.comparison?.partial.either ?? report.partial, report.coverage].map(csvCell).join(','));
+    report.comparison?.partial.either ?? report.partial, report.coverage, report.version, report.scope,
+    report.window.bucket, report.window.periods, report.window.timezone, previousWindow?.from ?? null,
+    previousWindow?.through ?? null, report.limits].map(csvCell).join(','));
   const series = report.comparison?.series ?? report.series.map(row => ({ period: row.period, previousPeriod: null, current: row, previous: null, delta: null }));
   for (const row of series) {
     const current = row.current;
@@ -402,7 +406,7 @@ export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format:
       current.byOutcome.success, current.byOutcome.rejected, current.byOutcome.failed, current.byStatus, current.byAction,
       previousRow?.total ?? null, previousRow?.byOutcome.success ?? null, previousRow?.byOutcome.rejected ?? null,
       previousRow?.byOutcome.failed ?? null, previousRow?.byStatus ?? null, previousRow?.byAction ?? null, row.delta,
-      null, report.comparison?.partial.either ?? report.partial, null].map(csvCell).join(','));
+      null, report.comparison?.partial.either ?? report.partial, null, null, null, null, null, null, null, null, null].map(csvCell).join(','));
   }
   return { format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text: '\uFEFF' + rows.join('\r\n') + '\r\n' };
 }

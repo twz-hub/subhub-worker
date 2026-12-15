@@ -49,7 +49,7 @@ import { conflictTrendExport, conflictTrendReport, parseConflictTrendQuery } fro
 import { configRollbackAuditQuery } from './config-rollback-audit';
 import { parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetListQuery,
   parseAuditFilterPresetStatisticsQuery } from './audit-filter-presets';
-import { parseAuditFilterPresetShareListQuery } from './audit-filter-preset-shares';
+import { parseAuditFilterPresetShareListQuery, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import { parseAuditTrendQuery } from './audit-trends';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
@@ -1166,6 +1166,16 @@ const routes: Record<string, Handler> = {
     const query = parseAuditFilterPresetShareListQuery(ctx.url.searchParams);
     return ctx.env.CLOUD?.auditFilterPresetShares
       ? ok({ shares: await ctx.env.CLOUD.auditFilterPresetShares(query) }) : fail('预设分享需要云端协调器', 503);
+  },
+  'GET /api/audit/filter-presets/shares/statistics': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditFilterPresetShareStatisticsQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.downloadAuditFilterPresetShareStatistics) return fail('预设分享统计需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.downloadAuditFilterPresetShareStatistics(query);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Share-Statistics-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Share-Statistics-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
   },
   'POST /api/audit/filter-presets/shares': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);

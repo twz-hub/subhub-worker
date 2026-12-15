@@ -98,7 +98,7 @@ test('preset application resolves relative windows on a cloned URL and preserves
   assert.equal(applied.searchParams.get('since'), new Date(now - 3 * 86_400_000).toISOString());
 });
 
-test('preset application leaves matching explicit filters alone and rejects conflicting or repeated selectors', () => {
+test('preset application leaves matching explicit filters alone and rejects conflicting selectors', () => {
   const state = updateAuditFilterPresets(null, create(), now)!.state;
   const same = applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=failed-imports&status=422'), state, now);
   assert.equal(same.searchParams.get('status'), '422');
@@ -109,6 +109,28 @@ test('preset application leaves matching explicit filters alone and rejects conf
   assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=failed-imports&presetId=failed-imports'), state, now),
     /查询无效/);
   assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=absent'), state, now), /不存在/);
+});
+
+test('multiple presets intersect exact filters and choose the narrowest relative window', () => {
+  let state = updateAuditFilterPresets(null, create(), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'recent-rejections',
+    name: 'Recent rejections', filters: { outcome: 'rejected', lookbackDays: 1 } }, now + 1)!.state;
+  const input = new URL('https://panel.invalid/api/audit?presetId=failed-imports&presetId=recent-rejections&status=422&limit=10');
+  const applied = applyAuditFilterPreset(input, state, now + 2);
+  assert.equal(input.searchParams.getAll('presetId').length, 2);
+  assert.deepEqual([...applied.searchParams.entries()].sort(), [
+    ['action', 'POST /api/nodes/import'], ['limit', '10'], ['outcome', 'rejected'], ['since',
+      new Date(now + 2 - 86_400_000).toISOString()], ['status', '422'],
+  ]);
+  const conflicting = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 2, id: 'other-action',
+    name: 'Other action', filters: { action: 'POST /api/settings' } }, now + 2)!.state;
+  assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=failed-imports&presetId=other-action'),
+    conflicting, now + 2), /显式筛选冲突/);
+  const tooMany = new URL('https://panel.invalid/api/audit');
+  for (let index = 0; index <= AUDIT_FILTER_PRESET_LIMITS.presets; index++) {
+    tooMany.searchParams.append('presetId', `preset-${index}`);
+  }
+  assert.throws(() => applyAuditFilterPreset(tooMany, conflicting, now), /查询无效/);
 });
 
 test('preset listing applies strict text and exact filter criteria without mutating persisted state', () => {

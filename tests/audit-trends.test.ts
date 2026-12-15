@@ -8,6 +8,25 @@ const entry = (id: number, at: number, action = 'POST /api/settings', status = 2
   status, actor: 'admin' as const, outcome: status < 400 ? 'success' as const : status < 500 ? 'rejected' as const : 'failed' as const });
 const state = (entries: ReturnType<typeof entry>[], sequence = entries.at(-1)?.id ?? 0) => ({ version: 1, sequence, entries });
 
+function parseCsvRow(value: string): string[] {
+  const fields: string[] = [];
+  let field = '', quoted = false;
+  for (let index = 0; index < value.length; index++) {
+    const character = value[index];
+    if (quoted && character === '"' && value[index + 1] === '"') {
+      field += '"';
+      index++;
+    } else if (character === '"') quoted = !quoted;
+    else if (character === ',' && !quoted) {
+      fields.push(field);
+      field = '';
+    } else field += character;
+  }
+  fields.push(field);
+  assert.equal(quoted, false);
+  return fields;
+}
+
 test('audit trend query strictly validates dimensions and aligns UTC day windows', () => {
   const query = parseAuditTrendQuery(new URLSearchParams('periods=2&compare=previous&action=POST%20/api/settings&status=200'), now);
   assert.equal(query.bucket, 'day');
@@ -141,6 +160,17 @@ test('trend exports preserve aggregate, aligned comparison, and checksum-ready a
   assert.match(csv.text, /"metadata"/);
   assert.match(csv.text, /"previous_by_action"/);
   assert.match(csv.text, /"period","","2026-12-16","2026-12-15"/);
+  const [header, metadata] = csv.text.slice(1).trimEnd().split('\r\n').slice(0, 2).map(parseCsvRow);
+  const metadataByName = Object.fromEntries(header.map((name, index) => [name, metadata[index]]));
+  assert.equal(metadataByName.bucket, 'day');
+  assert.equal(metadataByName.periods, '1');
+  assert.equal(metadataByName.timezone, 'UTC');
+  assert.equal(metadataByName.previous_from, '2026-12-15T00:00:00.000Z');
+  assert.equal(metadataByName.previous_through, '2026-12-15T23:59:59.999Z');
+  assert.equal(metadataByName.scope, 'retained_admin_audit_trend');
+  assert.equal(metadataByName.version, '1');
+  assert.equal(metadataByName.limits.length > 0, true);
+  assert.equal(metadataByName.previous_period, '');
 });
 
 test('trend supports audited action prefixes and status classes as an intersection', () => {

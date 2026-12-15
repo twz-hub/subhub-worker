@@ -104,7 +104,42 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
     'days=7&days=8', 'outcome=unknown', 'reason=unknown', 'minDurationMs=-1', 'minDurationMs=3600001',
     'maxDurationMs=3600001', 'minDurationMs=20&maxDurationMs=10', 'reason=stale_plan&reason=blocked_plan',
     'groupBy=reason', 'scope=full&groupBy=format', 'scope=statistics&groupBy=unknown',
+    'from=2026-06-19T10:00:00.000Z', 'through=2026-06-19T10:00:00.000Z',
+    'from=2026-02-30T10:00:00.000Z&through=2026-06-19T10:00:00.000Z',
+    'from=2026-06-20T10:00:00.000Z&through=2026-06-19T10:00:00.000Z',
+    'days=1&from=2026-06-19T10:00:00.000Z&through=2026-06-19T11:00:00.000Z',
+    'from=2025-01-01T00:00:00.000Z&through=2026-06-19T10:00:00.000Z',
+    'from=2026-06-19T10:00:00.000Z&from=2026-06-19T11:00:00.000Z&through=2026-06-19T12:00:00.000Z',
   ]) assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(input)), /查询无效/);
+});
+
+test('exact UTC report windows filter inclusively and compare the preceding equal-duration interval', () => {
+  const from = Date.parse('2026-06-19T11:00:00.000Z');
+  const through = Date.parse('2026-06-20T10:00:00.000Z');
+  const duration = through - from + 1;
+  const previousFrom = from - duration;
+  let state: unknown = null;
+  state = append(state, completed, previousFrom - 1);
+  state = append(state, rejected, previousFrom + 10);
+  state = append(state, completed, from - 1);
+  state = append(state, completed, from);
+  state = append(state, rejected, through);
+  state = append(state, completed, through + 1);
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    `from=${new Date(from).toISOString()}&through=${new Date(through).toISOString()}&compare=previous`));
+  assert.equal(query.days, 2);
+  assert.equal(query.fromAt, from);
+  assert.equal(query.throughAt, through);
+  const report = exportExecutionHistoryView(state, query, now);
+  assert.equal(report.matchingEntries, 2);
+  assert.equal(report.summary.attempts, 2);
+  assert.equal(report.comparison?.complete, true);
+  assert.equal(report.comparison?.current.attempts, 2);
+  assert.equal(report.comparison?.previous.attempts, 2);
+  assert.deepEqual(report.window, { from: '2026-06-19', through: '2026-06-20', days: 2,
+    fromAt: '2026-06-19T11:00:00.000Z', throughAt: '2026-06-20T10:00:00.000Z' });
+  assert.equal(report.daily.reduce((total, row) => total + row.attempts, 0), 2);
+  assert.throws(() => exportExecutionHistoryView(state, query, through - 1), /查询无效/);
 });
 
 test('summary scopes and previous-window comparison export complete real aggregates', () => {

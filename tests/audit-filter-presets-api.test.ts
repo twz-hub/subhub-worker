@@ -9,7 +9,8 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, auditFilterPre
   exportAuditFilterPresetBundle, filterAuditFilterPresets, importAuditFilterPresetBundle,
   readAuditFilterPresets, updateAuditFilterPresets } from '../src/audit-filter-presets';
 import { createAuditFilterPresetShare, listAuditFilterPresetShares, parseAuditFilterPresetShareListQuery,
-  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from '../src/audit-filter-preset-shares';
+  auditFilterPresetShareStatisticsDownload, redeemAuditFilterPresetShare,
+  revokeAuditFilterPresetShare } from '../src/audit-filter-preset-shares';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -54,6 +55,8 @@ function fixture(role: 'admin' | 'user') {
     recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event, now); },
     auditFilterPresetShares: async (query?: Parameters<typeof listAuditFilterPresetShares>[2]) =>
       listAuditFilterPresetShares(shareState, now, query),
+    downloadAuditFilterPresetShareStatistics: async (query: Parameters<typeof auditFilterPresetShareStatisticsDownload>[1]) =>
+      auditFilterPresetShareStatisticsDownload(shareState, query, now),
     createAuditFilterPresetShare: async (command: unknown) => {
       const change = await createAuditFilterPresetShare(shareState, command, now);
       shareState = structuredClone(change.state);
@@ -181,5 +184,14 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.equal((await redeemed.json() as any).bundle.presets[0].id, 'failed-imports');
   assert.equal((await admin.read('/api/audit/filter-presets/shares?status=exhausted')).status, 200);
   assert.equal(((await (await admin.read('/api/audit/filter-presets/shares?status=exhausted')).json() as any).shares).length, 1);
+  const shareStatisticsPath = `/api/audit/filter-presets/shares/statistics?days=1&shareId=${shareBody.share.shareId}&format=csv`;
+  assert.equal((await user.read('/api/audit/filter-presets/shares/statistics')).status, 403);
+  const shareStatistics = await admin.read(shareStatisticsPath);
+  assert.equal(shareStatistics.status, 200);
+  assert.match(shareStatistics.headers.get('Content-Disposition') || '', /subhub-audit-filter-preset-share-statistics\.csv/);
+  assert.match(shareStatistics.headers.get('X-Subhub-Share-Statistics-SHA256') || '', /^[0-9a-f]{64}$/);
+  assert.match(shareStatistics.headers.get('X-Subhub-Share-Statistics-Bytes') || '', /^\d+$/);
+  assert.match(await shareStatistics.text(), /"share".*"1","1","0"/);
+  assert.equal((await admin.read('/api/audit/filter-presets/shares/statistics?days=0')).status, 400);
   assert.equal((await admin.request('/api/audit/filter-presets/shares/redeem', { token: shareBody.token })).status, 404);
 });

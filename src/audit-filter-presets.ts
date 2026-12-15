@@ -437,9 +437,10 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
   const applied = new URL(url.toString());
   const presetIds = applied.searchParams.getAll('presetId');
   if (!presetIds.length) return applied;
-  if (presetIds.length !== 1 || !validId(presetIds[0])) throw new PublicError('审计筛选预设查询无效');
-  const preset = resolveAuditFilterPreset(input, presetIds[0], nowMs);
-  if (!preset) throw new PublicError('审计筛选预设不存在');
+  if (presetIds.length > AUDIT_FILTER_PRESET_LIMITS.presets || presetIds.some(id => !validId(id)) ||
+      new Set(presetIds).size !== presetIds.length) throw new PublicError('审计筛选预设查询无效');
+  const presets = presetIds.map(id => resolveAuditFilterPreset(input, id, nowMs));
+  if (presets.some(preset => preset === null)) throw new PublicError('审计筛选预设不存在');
   applied.searchParams.delete('presetId');
   const addFilter = (key: string, value: string | null) => {
     if (value === null) return;
@@ -448,12 +449,19 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
     }
     if (!applied.searchParams.has(key)) applied.searchParams.set(key, value);
   };
-  addFilter('action', preset.filters.action);
-  addFilter('outcome', preset.filters.outcome);
-  addFilter('status', preset.filters.status === null ? null : String(preset.filters.status));
-  if (preset.filters.lookbackDays !== null) {
+  let lookbackDays: number | null = null;
+  for (const preset of presets) {
+    if (!preset) continue;
+    addFilter('action', preset.filters.action);
+    addFilter('outcome', preset.filters.outcome);
+    addFilter('status', preset.filters.status === null ? null : String(preset.filters.status));
+    if (preset.filters.lookbackDays !== null) {
+      lookbackDays = lookbackDays === null ? preset.filters.lookbackDays : Math.min(lookbackDays, preset.filters.lookbackDays);
+    }
+  }
+  if (lookbackDays !== null) {
     if (applied.searchParams.has('since')) throw new PublicError('审计筛选预设与显式筛选冲突');
-    const since = new Date(nowMs - preset.filters.lookbackDays * 86_400_000).toISOString();
+    const since = new Date(nowMs - lookbackDays * 86_400_000).toISOString();
     applied.searchParams.set('since', since);
   }
   return applied;

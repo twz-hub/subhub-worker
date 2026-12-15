@@ -38,6 +38,8 @@ export type ExportExecutionHistoryEvent = Omit<ExportExecutionHistoryEntry, 'id'
 
 export interface ExportExecutionHistoryQuery {
   days: number;
+  fromAt?: number;
+  throughAt?: number;
   limit: number;
   before: number | null;
   exportFormat: ExportCompatibilityFormat | null;
@@ -155,13 +157,26 @@ function rejectQuery(): never {
   throw new PublicError('导出执行记录查询无效');
 }
 
+function parseUtcInstant(value: string | null): number | null {
+  if (value === null || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return null;
+  const at = Date.parse(value);
+  return Number.isSafeInteger(at) && new Date(at).toISOString() === value ? at : null;
+}
+
 export function parseExportExecutionHistoryQuery(params: URLSearchParams): ExportExecutionHistoryQuery {
-  const allowed = new Set(['days', 'limit', 'before', 'exportFormat', 'status', 'outcome', 'reason',
+  const allowed = new Set(['days', 'from', 'through', 'limit', 'before', 'exportFormat', 'status', 'outcome', 'reason',
     'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
     'format', 'scope', 'compare', 'groupBy']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const daysText = params.get('days') ?? '30';
+  const fromText = params.get('from');
+  const throughText = params.get('through');
+  const fromAt = parseUtcInstant(fromText);
+  const throughAt = parseUtcInstant(throughText);
+  const exactWindow = fromText !== null || throughText !== null;
+  const exactDays = exactWindow && fromAt !== null && throughAt !== null
+    ? Math.floor(throughAt / 86_400_000) - Math.floor(fromAt / 86_400_000) + 1 : null;
   const limitText = params.get('limit') ?? '50';
   const beforeText = params.get('before');
   const exportFormat = params.get('exportFormat');
@@ -178,7 +193,10 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
   const scope = params.get('scope');
   const compare = params.get('compare');
   const groupBy = params.get('groupBy');
-  if (invalid || !/^(?:[1-9]|[1-8]\d|90)$/.test(daysText) || !/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) ||
+  if (invalid || exactWindow && (fromAt === null || throughAt === null || params.has('days') || fromAt > throughAt ||
+      throughAt - fromAt + 1 > EXPORT_EXECUTION_HISTORY_LIMITS.maxAgeMs || exactDays === null ||
+      exactDays < 1 || exactDays > EXPORT_EXECUTION_HISTORY_LIMITS.days) ||
+      !exactWindow && !/^(?:[1-9]|[1-8]\d|90)$/.test(daysText) || !/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) ||
       beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText) ||
       beforeText !== null && !Number.isSafeInteger(Number(beforeText)) ||
       exportFormat !== null && !formats.has(exportFormat as ExportCompatibilityFormat) ||
@@ -205,7 +223,9 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
     compare !== null && compare !== 'previous' || compare !== null && beforeText !== null ||
       groupBy !== null && !['status', 'outcome', 'day', 'format', 'reason'].includes(groupBy) ||
       groupBy !== null && scope !== 'statistics') return rejectQuery();
-  return { days: Number(daysText), limit: Number(limitText), before: beforeText === null ? null : Number(beforeText),
+  return { days: exactWindow ? exactDays! : Number(daysText),
+    ...(exactWindow ? { fromAt: fromAt!, throughAt: throughAt! } : {}),
+    limit: Number(limitText), before: beforeText === null ? null : Number(beforeText),
     exportFormat: exportFormat as ExportCompatibilityFormat | null, status: status as 'completed' | 'rejected' | null,
     outcome: outcome as ExportExecutionHistoryOutcome | null, reason: reason as ExportExecutionHistoryReason | null,
     minDurationMs: minDurationText === null ? null : Number(minDurationText),
@@ -222,8 +242,12 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
 
 function validQuery(query: ExportExecutionHistoryQuery) {
   return isRecord(query) && Object.keys(query).every(key => ['days', 'limit', 'before', 'exportFormat', 'status', 'outcome',
-    'reason', 'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
+    'fromAt', 'throughAt', 'reason', 'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
     'format', 'scope', 'compare', 'groupBy'].includes(key)) &&
+    Object.hasOwn(query, 'fromAt') === Object.hasOwn(query, 'throughAt') &&
+    (!Object.hasOwn(query, 'fromAt') || Number.isSafeInteger(query.fromAt) && Number.isSafeInteger(query.throughAt) &&
+      query.fromAt! <= query.throughAt! && query.throughAt! - query.fromAt! + 1 <= EXPORT_EXECUTION_HISTORY_LIMITS.maxAgeMs &&
+      Math.floor(query.throughAt! / 86_400_000) - Math.floor(query.fromAt! / 86_400_000) + 1 === query.days) &&
     Number.isSafeInteger(query.days) && query.days >= 1 && query.days <= EXPORT_EXECUTION_HISTORY_LIMITS.days &&
     Number.isSafeInteger(query.limit) && query.limit >= 1 && query.limit <= EXPORT_EXECUTION_HISTORY_LIMITS.page &&
     (query.before === null || Number.isSafeInteger(query.before) && query.before > 0) &&
@@ -346,12 +370,14 @@ function filterExecutionEntries(entries: ExportExecutionHistoryEntry[], query: E
 
 export function exportExecutionHistoryView(input: unknown, query: ExportExecutionHistoryQuery, nowMs = Date.now()) {
   if (!validQuery(query) || !validNow(nowMs)) rejectQuery();
+  if (query.throughAt !== undefined && query.throughAt > nowMs) rejectQuery();
   const read = readExportExecutionHistory(input, nowMs);
-  const through = dayStamp(nowMs);
-  const throughAt = Date.parse(`${through}T00:00:00.000Z`);
-  const from = dayStamp(throughAt - (query.days - 1) * 86_400_000);
-  const fromAt = Date.parse(`${from}T00:00:00.000Z`);
-  const matching = filterExecutionEntries(read.state.entries, query, fromAt, nowMs);
+  const calendarThroughAt = Date.parse(`${dayStamp(nowMs)}T00:00:00.000Z`);
+  const fromAt = query.fromAt ?? calendarThroughAt - (query.days - 1) * 86_400_000;
+  const throughAt = query.throughAt ?? nowMs;
+  const from = dayStamp(fromAt);
+  const through = dayStamp(throughAt);
+  const matching = filterExecutionEntries(read.state.entries, query, fromAt, throughAt);
   const older = matching.filter(entry => query.before === null || entry.id < query.before);
   const entries = older.slice(-query.limit).reverse();
   const nextBefore = older.length > entries.length && entries.length ? String(entries.at(-1)!.id) : null;
@@ -429,7 +455,8 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
   const daily = [...dailyBuckets.values()].sort((left, right) => left.day.localeCompare(right.day) ||
     EXPORT_COMPATIBILITY_FORMATS.indexOf(left.format) - EXPORT_COMPATIBILITY_FORMATS.indexOf(right.format)).map(trendRow);
   const reportScope = query.scope ?? 'full';
-  const previousFromAt = fromAt - query.days * 86_400_000;
+  const previousDurationMs = query.fromAt === undefined ? query.days * 86_400_000 : throughAt - fromAt + 1;
+  const previousFromAt = fromAt - previousDurationMs;
   const previousThroughAt = fromAt - 1;
   const previousEntries = query.compare === 'previous'
     ? filterExecutionEntries(read.state.entries, query, previousFromAt, previousThroughAt) : [];
@@ -444,7 +471,9 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
   } : null;
   return { version: 1 as const, scope: 'export_execution_history' as const, reportScope,
     generatedAt: new Date(nowMs).toISOString(),
-    window: { from, through, days: query.days }, degraded: read.degraded, partial: read.partial,
+    window: { from, through, days: query.days, ...(query.fromAt === undefined ? {} : {
+      fromAt: new Date(query.fromAt).toISOString(), throughAt: new Date(query.throughAt!).toISOString() }) },
+    degraded: read.degraded, partial: read.partial,
     retention: { maxEntries: EXPORT_EXECUTION_HISTORY_LIMITS.entries,
       maxAgeDays: EXPORT_EXECUTION_HISTORY_LIMITS.maxAgeMs / 86_400_000, retainedEntries: read.state.entries.length },
     filters: { exportFormat: query.exportFormat, status: query.status, outcome: query.outcome, reason: query.reason,
