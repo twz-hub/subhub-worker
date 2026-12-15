@@ -14,6 +14,8 @@ import { canonicalApiRequest } from './api-version';
 import { normalizeSmartGroupsPolicy, type SmartGroupsPolicy } from './smart-groups';
 import { normalizeExportTemplatePolicy, type ExportTemplatePolicy } from './export-templates';
 import { normalizeConfigHistory, recordConfigChange, rollbackConfig, configHistoryView, type ConfigHistory, type ConfigPolicyBundle } from './config-history';
+import { appendConfigRollbackAudit, configRollbackAuditExport, configRollbackAuditView, normalizeConfigRollbackAudit,
+  type ConfigRollbackAuditState } from './config-rollback-audit';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
 import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
@@ -50,7 +52,7 @@ import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redri
 import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, planRedriveMerge, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
-import { sharedTemplateQuery, templateShares, updateTemplateShares } from './cleanup-template-shares';
+import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
   cleanupAlarmAt, cleanupEscalationAt, cleanupFailed, updateCleanupEscalation,
@@ -68,6 +70,7 @@ const BUFFERED_BODY_REQUEST_LIMIT = 1;
 const RETENTION_ROLLBACK_TTL_MS = 24 * 60 * 60_000;
 const AUDIT_CHAIN_MAX_ENTRIES = 4096;
 const CLEANUP_TEMPLATE_SHARES = 'cleanup-template-shares';
+const CLEANUP_TEMPLATE_SHARE_STATS = 'cleanup-template-share-stats';
 
 function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState, nowMs = Date.now()) {
   const offset = chain.length - auditLog.entries.length;
@@ -177,6 +180,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private groupPolicy!: SmartGroupsPolicy;
   private templatePolicy!: ExportTemplatePolicy;
   private policyHistory!: ConfigHistory;
+  private configRollbackAudits!: ConfigRollbackAuditState;
+  private savedConfigRollbackAudits = '';
   private usageHistory!: UsageRollup;
   private savedHistory = '';
   private savedUsageHistory = '';
@@ -197,7 +202,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes',
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
-        'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive']);
+        'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit', CLEANUP_TEMPLATE_SHARE_STATS]);
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
       const reviews = stored.get('probe-recovery-reviews');
@@ -251,6 +256,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.sourceLabelState = normalizeSourceLabels(stored.get('source-labels'));
       this.regionalState = normalizeRegionalProbes(stored.get('regional-probes'));
       this.auditLog = normalizeAuditLog(stored.get('audit-log'));
+      this.configRollbackAudits = normalizeConfigRollbackAudit(stored.get('config-rollback-audit'));
+      this.savedConfigRollbackAudits = JSON.stringify(this.configRollbackAudits);
       const lastRecoveryAuditId = this.recoveryReviews.entries.at(-1)?.auditId ?? 0;
       this.auditLog.sequence = Math.max(this.auditLog.sequence, lastRecoveryAuditId);
       const storedChain = stored.get('audit-chain') as { anchor?: unknown; entries?: unknown } | undefined;
@@ -368,11 +375,27 @@ export class SubHubCoordinator extends DurableObject<Env> {
         exportTemplate: () => structuredClone(this.templatePolicy),
         setExportTemplate: policy => this.changePolicies({ ...this.policyBundle(), exportTemplate: policy }),
         configHistory: () => configHistoryView(this.policyHistory),
-        rollbackConfig: (target, expected) => {
-          const result = rollbackConfig(this.policyHistory, target, expected, this.policyBundle());
-          this.policyHistory = result.state;
-          this.applyPolicies(result.policies);
-          return configHistoryView(this.policyHistory);
+        configRollbackAudit: query => configRollbackAuditView(this.configRollbackAudits, query),
+        exportConfigRollbackAudit: query => configRollbackAuditExport(this.configRollbackAudits, query),
+        rollbackConfig: async (target, expected) => {
+          const targetRevision = Number(target), expectedRevision = Number(expected);
+          try {
+            const result = rollbackConfig(this.policyHistory, target, expected, this.policyBundle());
+            this.policyHistory = result.state;
+            this.applyPolicies(result.policies);
+            this.configRollbackAudits = appendConfigRollbackAudit(this.configRollbackAudits,
+              { targetRevision, expectedRevision, resultingRevision: result.state.revision, status: 'success' });
+            return configHistoryView(this.policyHistory);
+          } catch (error) {
+            const validTarget = Number.isSafeInteger(targetRevision) && targetRevision >= 0;
+            const validExpected = Number.isSafeInteger(expectedRevision) && expectedRevision >= 0;
+            const reason = !validTarget || !validExpected ? 'invalid_request' :
+              this.policyHistory.revision !== expectedRevision ? 'stale_revision' : 'missing_target';
+            this.configRollbackAudits = appendConfigRollbackAudit(this.configRollbackAudits,
+              { targetRevision: validTarget ? targetRevision : 0, expectedRevision: validExpected ? expectedRevision : 0,
+                resultingRevision: null, status: 'rejected', reason });
+            throw error;
+          }
         },
         usageReport: days => usageRollupView(recordUsageSnapshot(this.usageHistory, this.guard.view()), days, Date.now(), capacityLimits(this.capacityState)),
         operationsObservability: windowMs => {
@@ -394,6 +417,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
           this.capacityCleanup, Date.now(), this.escalationRetryAt),
         cleanupTemplateShares: async params => templateShares(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), Date.now(), params),
         sharedCleanupTemplate: async shareId => sharedTemplateQuery(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), shareId),
+        cleanupTemplateShareStats: async params => templateShareStats(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARE_STATS),
+          await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), Date.now(), params),
+        recordCleanupTemplateShareAccess: async (shareId, success) => {
+          const next = recordTemplateShareAccess(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARE_STATS), shareId, success);
+          await this.ctx.storage.put({ [CLEANUP_TEMPLATE_SHARE_STATS]: next });
+        },
         updateCleanupTemplateShare: async input => {
           const change = updateTemplateShares(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), input);
           if (!change) return null;
@@ -950,19 +979,23 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view());
     this.capacityAlertView();
     const history = JSON.stringify(this.policyHistory), usageHistory = JSON.stringify(this.usageHistory);
+    const configRollbackAudits = JSON.stringify(this.configRollbackAudits);
     const extra = { ...this.policyBundle(), nodeTags: this.nodeTagPolicy, auditAlerts: this.auditAlertPolicy, cleanup: this.cleanupState };
     const serializedExtra = JSON.stringify(extra);
-    if (serializedExtra !== this.savedExtra || history !== this.savedHistory || usageHistory !== this.savedUsageHistory) {
+    if (serializedExtra !== this.savedExtra || history !== this.savedHistory || usageHistory !== this.savedUsageHistory ||
+        configRollbackAudits !== this.savedConfigRollbackAudits) {
       const update: Record<string, unknown> = {};
       if (serializedExtra !== this.savedExtra || history !== this.savedHistory) {
         update['backend-policies'] = extra;
         update['config-history'] = this.policyHistory;
       }
       if (usageHistory !== this.savedUsageHistory) update['usage-history'] = this.usageHistory;
+      if (configRollbackAudits !== this.savedConfigRollbackAudits) update['config-rollback-audit'] = this.configRollbackAudits;
       await this.ctx.storage.put(update);
       this.savedExtra = serializedExtra;
       this.savedHistory = history;
       this.savedUsageHistory = usageHistory;
+      this.savedConfigRollbackAudits = configRollbackAudits;
     }
     const serializedLimits = JSON.stringify(this.rateLimits);
     if (serializedLimits !== this.savedRateLimits) {
@@ -990,6 +1023,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
     if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
     if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
+    if (configRollbackAudits !== this.savedConfigRollbackAudits) update['config-rollback-audit'] = this.configRollbackAudits;
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
     if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
     if (syncObservations !== this.savedSyncObservations) update['sync-observations'] = this.syncObservations;
@@ -1025,6 +1059,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedNegotiationAudit = this.negotiationAudit;
     this.savedSignedLinks = signedLinks;
     this.savedHealthAlerts = healthAlerts;
+    this.savedConfigRollbackAudits = configRollbackAudits;
     this.savedAuditAlertSuppression = auditSuppression;
     this.savedSourceLabels = sourceLabels;
     this.savedRegionalProbes = regionalProbes;

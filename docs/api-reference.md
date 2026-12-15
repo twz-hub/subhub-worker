@@ -25,6 +25,9 @@
 - `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源支持 `equal_share`、`weighted_share`、`proportional_demand` 与 `priority_first`；权重优先策略只重排已到期且预算可承受的来源，不绕过同步间隔或写预算。管理员 `POST /api/settings` 的策略变更会记录审计事件。
 - `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
 - `GET /api/audit/export` 可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，并与现有筛选组合；仅改变导出选择，不延长保留期。`scope=full`（默认）返回元数据、统计和记录，`scope=summary` 仅返回元数据与统计，`scope=entries` 仅返回元数据和脱敏记录；JSON 与 NDJSON 均保持对应结构。下载响应带 `X-Subhub-Audit-SHA256`（正文 UTF-8 字节的小写 SHA-256）和 `X-Subhub-Audit-Bytes`，客户端可在落盘后复核完整附件。
+- `GET /api/subs/conflicts/trends?days=7&sourceId=optional` 按 UTC 日聚合保留的来源内容变更，报告冲突、增删改名及关联变化的趋势和来源分布。窗口为 1–30 日，最多处理 100 条通知；历史不足时标记 `partial`，不返回来源正文或节点标识之外的敏感字段。
+- `GET /api/config/rollback/audit` 查询最近 30 日配置回滚成功及拒绝记录，支持状态、UTC 时间范围和排他 `before` 分页；`format=jsonl` 下载脱敏 NDJSON 并带完整性摘要。记录仅保留目标/期望/结果版本与固定拒绝原因，不保存策略正文。
+- `GET /api/ops/capacity-alerts/idempotency/cleanup?shareStats=1` 返回仍有效模板分享的访问次数、最近成功访问时间及失败访问次数；对有效分享携带覆盖或附加参数的拒绝请求也会计为失败。统计与分享状态分开持久化，过期或撤销分享自动从结果中剔除，不记录请求者或报告正文。
 - `POST /api/ops/consistency-repair` 的 `action: "plan"` 创建限时、加密的 dry-run 计划；确认应用必须提交原计划令牌及 `confirmed: true`。仅移除订阅中指向不存在节点的引用，更新前核对原快照，使用数据写锁和条件写，并记录管理员审计；库存变化或计划过期时必须重新生成计划。
 - `POST /api/nodes/failed-cleanup` 的 `action: "plan"` 支持 `minFailStreak`、`minDeadHours`、`maxDeletes`、`includePinned`、`includeManual` 配置并返回有界 dry-run 候选。仅超过失败次数与失效时间阈值、未被订阅引用的 `dead` 节点可列入计划；相同身份组会保留一个稳定节点。`action: "apply"` 必须携带计划 token 和 `confirmed: true`，五分钟内使用写锁、订阅引用摘要与节点快照条件删除；任何变化都要求重新生成计划。返回候选 ID 仅限管理员，计划令牌加密封装快照，不包括节点凭证或指纹。
 - `POST /api/retention` 保留 `{policy:{mode:"standard"|"compact"}}` 更新策略；管理员也可提交 `{action:"plan"}` 获取有界 dry-run 摘要和有效期内 digest，再用 `{action:"apply",confirmed:true,digest}` 执行，或用 `{action:"rollback",confirmed:true,digest}` 在 24 小时内回滚最近一次执行。计划最多扫描 50 个节点，回滚快照上限 96 KiB；响应不包含历史正文。调度器也会先持久化并审计计划，再于下一次 alarm 条件执行；并发数据变化会阻止整个批次提交。
@@ -83,6 +86,7 @@
 | GET | /api/audit/alerts | admin | 查询审计告警及抑制状态 |
 | GET | /api/config/compare | admin | 比较非密钥配置快照策略 |
 | GET | /api/subs/conflicts/preview | admin | 来源共享归属及同步字段策略只读预览 |
+| GET | /api/subs/conflicts/trends | admin | 来源内容变更冲突趋势 |
 | GET | /api/health/report | admin | 有界脱敏健康报告 JSON 或文本 |
 | GET | /api/subs/anomalies | admin | 保留同步观测的异常检测 |
 | GET | /api/nodes/history/replay | admin | 有界测活历史时间点回放 |
@@ -92,6 +96,7 @@
 | GET | /api/nodes/dedup-plan-v2 | admin | 跨来源去重字段冲突只读计划 |
 | GET | /api/export/compatibility | admin | 有界导出格式字段兼容预览与无损格式分配 |
 | GET | /api/export/preflight | admin | 按当前分发策略分页导出并回读校验节点连接字段 |
+| POST | /api/export/validate | admin | 校验导出正文格式、解析结果与连接身份一致性 |
 | POST | /api/export/profiles/migrate | admin | 将受支持的旧版导出档案规范迁移至 v2 |
 | POST | /api/export/profiles/negotiate | admin | 按客户端声明协商协议与传输能力，预览或下载兼容配置 |
 | GET | /api/export/profiles/audit | admin | 分页查询脱敏的导出能力协商结果和降级原因 |
@@ -101,6 +106,7 @@
 | POST | /api/distribution/template | admin | 更新声明式导出模板 |
 | GET | /api/config/history | admin | 非密钥策略版本摘要 |
 | POST | /api/config/rollback | admin | 乐观版本校验回滚策略 |
+| GET | /api/config/rollback/audit | admin | 配置回滚操作审计及导出 |
 | GET | /api/usage | admin | 应用观测的有界每日用量 |
 | GET | /api/ops/observability | admin | 请求慢操作与 D1 容量阈值告警 |
 | POST | /api/ops/observability | admin | 配置有界慢请求和容量预警阈值 |
@@ -336,6 +342,8 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 - `rapid_flip` 表示同一复盘的同一标签在 10 分钟内达到 `sensitivity.rapidFlipThreshold` 次切换，包含时间边界。按窗口结束日和标签只显示峰值，不返回复盘编号。`added_spike`/`removed_spike` 的下限由 `sensitivity.spikeMinimum` 控制，峰值加成由 `sensitivity.spikePeakMargin` 控制。
 
 ## 导出预检
+
+`POST /api/export/validate` 接受 `{format:"clash|mihomo|singbox|links|base64",text:"...",expected:[{id,detail}]}`，正文按 UTF-8 字节限制为 2 MiB，最多校验 5,000 个节点；空正文拒绝。服务端实际使用导入解析器回读并核对格式、解析错误、重复连接身份和兼容性；可选 `expected` 仅按规范化连接身份比较缺失与额外项，不在响应中回显正文、地址或凭证。返回 `valid`、节点数、匹配计数、问题码和兼容性计数；解析失败、格式错配、缺失或阻断节点使 `valid:false`，有损节点保留为警告。
 
 `GET /api/protocols/matrix` 返回基础协议支持、分组、封装和回读能力，并列出 Clash 1.18、Mihomo 1.18/1.19 及 sing-box 1.11–1.13 的保守能力档案。档案具有独立的 v2 `schemaVersion`、稳定 `profileId` 和 `revision`，迁移只接受能力字段与内置档案完全一致的无版本/v1/v2 对象。`POST /api/export/profiles/migrate` 接受 `{profile}` 并返回规范 v2，不写数据库。档案表示后端可表示范围，不替代真实客户端运行验证。`GET /api/export/preflight` 接受可选 `format=clash|mihomo|singbox|links|base64`（默认全部）、`limit=1..50`（默认 20）、`offset=0..4999`，也可成对传入 `client` 与 `version` 选择档案。版本允许补丁号但不接受不完整、重复或冲突格式。`client=auto` 会根据不超过 512 字节的单一受支持 User-Agent 产品签名选择档案，明确返回检测来源且不会回显原始 User-Agent。未能唯一识别时拒绝请求。显式指定客户端版本优先于 User-Agent。按格式应用当前模板、智能分组、停用和失效筛选，最多处理 5000 个库存节点、2 MiB 节点详情。`nextOffset` 按格式分别续页。空页的 `pageVerified` 为 false。
 

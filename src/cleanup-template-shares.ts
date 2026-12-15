@@ -3,6 +3,7 @@ import { PublicError } from './util';
 
 const SHARE_LIMIT = 16;
 const MAX_TTL_MINUTES = 7 * 1440;
+const SHARE_STATS_LIMIT = 64;
 const definitionKeys = ['effectDays', 'template', 'metrics'];
 const createKeys = new Set(['action', 'ttlMinutes', ...definitionKeys]);
 const storedKeys = new Set(['version', 'shareId', 'createdAt', 'expiresAt', ...definitionKeys]);
@@ -227,4 +228,48 @@ export function sharedTemplateQuery(raw: unknown, shareId: string, nowMs = Date.
   if (!validShareId(shareId)) throw new PublicError('模板分享编号无效');
   const share = templateShares(raw, nowMs).find(item => item.shareId === shareId);
   return share ? comparisonQuery(share) : null;
+}
+
+interface TemplateShareStat {
+  shareId: string;
+  views: number;
+  lastViewedAt: number | null;
+  failedViews: number;
+}
+
+function validStat(value: unknown, nowMs: number): value is TemplateShareStat {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return validShareId(row.shareId) && Number.isSafeInteger(row.views) && Number(row.views) >= 0 &&
+    Number.isSafeInteger(row.failedViews) && Number(row.failedViews) >= 0 &&
+    (row.lastViewedAt === null || Number.isSafeInteger(row.lastViewedAt) && Number(row.lastViewedAt) <= nowMs && Number(row.lastViewedAt) >= 0);
+}
+
+function readShareStats(raw: unknown, nowMs: number): TemplateShareStat[] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const state = raw as Record<string, unknown>;
+  if (state.version !== 1 || !Array.isArray(state.entries)) return [];
+  return state.entries.filter(value => validStat(value, nowMs)).slice(-SHARE_STATS_LIMIT).map(value => ({
+    shareId: value.shareId, views: value.views, lastViewedAt: value.lastViewedAt, failedViews: value.failedViews,
+  }));
+}
+
+export function recordTemplateShareAccess(raw: unknown, shareId: string, success: boolean, nowMs = Date.now()) {
+  if (!validShareId(shareId) || !Number.isSafeInteger(nowMs) || nowMs < 0) return raw;
+  const entries = readShareStats(raw, nowMs);
+  const current = entries.find(entry => entry.shareId === shareId) ?? { shareId, views: 0, lastViewedAt: null, failedViews: 0 };
+  if (success) { current.views++; current.lastViewedAt = nowMs; } else current.failedViews++;
+  const next = [current, ...entries.filter(entry => entry.shareId !== shareId)].slice(0, SHARE_STATS_LIMIT);
+  return { version: 1, entries: next };
+}
+
+export function templateShareStats(raw: unknown, sharesRaw: unknown, nowMs = Date.now(), params?: URLSearchParams) {
+  const active = templateShares(sharesRaw, nowMs);
+  const activeIds = new Set(active.map(share => share.shareId));
+  const stats = readShareStats(raw, nowMs).filter(entry => activeIds.has(entry.shareId));
+  if (!params) return stats;
+  if (params.get('shareStats') !== '1' || params.getAll('shareStats').length !== 1 || params.size !== 1) {
+    throw new PublicError('模板分享统计查询参数无效');
+  }
+  return stats.sort((left, right) => (right.lastViewedAt ?? 0) - (left.lastViewedAt ?? 0));
 }

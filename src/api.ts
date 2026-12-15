@@ -45,6 +45,8 @@ import { applyExportTemplate, validateExportTemplatePolicy, type ExportTemplateT
 import { subscriptionAnomalyReport } from './subscription-anomalies';
 import { nodeHistoryReplay } from './node-history-replay';
 import { previewSyncConflicts } from './sync-conflicts';
+import { conflictTrendReport, parseConflictTrendQuery } from './conflict-trends';
+import { configRollbackAuditQuery } from './config-rollback-audit';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
 import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
@@ -58,6 +60,7 @@ import { planSourceFailover, validateSourceFailoverPolicy } from './source-failo
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
   filterExportReadyNodes, planExportFormatAssignments, recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
+import { validateExportText } from './export-validation';
 import { routeAlertChannels } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
@@ -384,6 +387,11 @@ const routes: Record<string, Handler> = {
     return ok(pageExportManifest(manifest, after, Number(limitText)));
   },
   'GET /api/subs/conflicts/preview': async ctx => ok(await previewSyncConflicts(ctx.env, ctx.url)),
+  'GET /api/subs/conflicts/trends': async ctx => {
+    if (!ctx.env.CLOUD?.sourceChanges) return fail('冲突趋势需要云端协调器', 503);
+    const query = parseConflictTrendQuery(ctx.url.searchParams);
+    return ok(conflictTrendReport(ctx.env.CLOUD.sourceChanges(), query));
+  },
   'GET /api/health/report': async ctx => {
     const result = await healthReport(ctx.env, ctx.url);
     if (result.format === 'json') return ok(result.report);
@@ -487,6 +495,14 @@ const routes: Record<string, Handler> = {
     response.headers.set('X-Subhub-Export-Selection', report.outcome);
     response.headers.set('X-Subhub-Export-Excluded', String(report.excluded.length));
     return response;
+  },
+  'POST /api/export/validate': async ctx => {
+    if (ctx.url.search || Object.keys(ctx.data).some(key => !['format', 'text', 'expected'].includes(key)) ||
+        typeof ctx.data.format !== 'string' || typeof ctx.data.text !== 'string' ||
+        (ctx.data.expected !== undefined && !Array.isArray(ctx.data.expected))) {
+      throw new PublicError('导出校验参数无效');
+    }
+    return ok({ ...validateExportText(ctx.data.text, ctx.data.format as ExportCompatibilityFormat, ctx.data.expected) });
   },
   'GET /api/export/profiles/audit': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -592,7 +608,20 @@ const routes: Record<string, Handler> = {
   'POST /api/config/rollback': async ctx => {
     if (!ctx.env.CLOUD?.rollbackConfig) return fail('配置回滚需要云端协调器', 503);
     if (Object.keys(ctx.data).length !== 2 || !Object.hasOwn(ctx.data, 'targetRevision') || !Object.hasOwn(ctx.data, 'expectedRevision')) throw new PublicError('配置回滚参数无效');
-    return ok(ctx.env.CLOUD.rollbackConfig(ctx.data.targetRevision, ctx.data.expectedRevision));
+    return ok(await ctx.env.CLOUD.rollbackConfig(ctx.data.targetRevision, ctx.data.expectedRevision));
+  },
+  'GET /api/config/rollback/audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.configRollbackAudit) return fail('配置回滚审计需要云端协调器', 503);
+    const query = configRollbackAuditQuery(ctx.url.searchParams);
+    if (query.format) {
+      if (!ctx.env.CLOUD.exportConfigRollbackAudit) return fail('配置回滚审计导出需要云端协调器', 503);
+      const result = ctx.env.CLOUD.exportConfigRollbackAudit(query);
+      const response = await auditAttachment(ctx, result.text, result.contentType, result.filename);
+      if (result.nextBefore !== null) response.headers.set('X-Next-Before', result.nextBefore);
+      return response;
+    }
+    return ok(ctx.env.CLOUD.configRollbackAudit(query));
   },
   'GET /api/usage': async ctx => {
     const days = ctx.url.searchParams.get('days') || '7';
@@ -620,15 +649,22 @@ const routes: Record<string, Handler> = {
   'GET /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
     const params = ctx.url.searchParams;
     let query: ReturnType<typeof cleanupEffectQuery>;
-    if (params.has('shares') || params.has('shareId')) {
+    if (params.has('shares') || params.has('shareId') || params.has('shareStats')) {
       if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
       if (params.has('shares')) {
         if (!ctx.env.CLOUD?.cleanupTemplateShares) return fail('模板分享需要云端协调器', 503);
         return ok({ shares: await ctx.env.CLOUD.cleanupTemplateShares(params) });
       }
-      if (params.size !== 1) throw new PublicError('模板分享编号查询不接受附加参数');
+      if (params.has('shareStats')) {
+        if (!ctx.env.CLOUD?.cleanupTemplateShareStats) return fail('模板分享统计需要云端协调器', 503);
+        return ok({ stats: await ctx.env.CLOUD.cleanupTemplateShareStats(params) });
+      }
       if (!ctx.env.CLOUD?.sharedCleanupTemplate) return fail('模板分享需要云端协调器', 503);
-      query = await ctx.env.CLOUD.sharedCleanupTemplate(params.get('shareId')!);
+      const shareId = params.get('shareId')!;
+      query = await ctx.env.CLOUD.sharedCleanupTemplate(shareId);
+      const validRequest = params.size === 1;
+      await ctx.env.CLOUD.recordCleanupTemplateShareAccess?.(shareId, !!query && validRequest);
+      if (!validRequest) throw new PublicError('模板分享编号查询不接受附加参数');
       if (!query) return fail('模板分享不存在、已撤销或已过期', 404);
     } else query = cleanupEffectQuery(params);
     if (!ctx.env.CLOUD?.capacityCleanupMetrics) return fail('幂等清理指标需要云端协调器', 503);
@@ -1561,6 +1597,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
+  'POST /api/export/validate',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',

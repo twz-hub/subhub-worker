@@ -17,6 +17,7 @@ import type { auditExport } from './audit-export';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
+import type { configRollbackAuditExport, configRollbackAuditQuery, configRollbackAuditView } from './config-rollback-audit';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
 import type { ProbeFairness, probeFairnessAudit } from './probe-fairness';
@@ -30,7 +31,7 @@ import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, g
 import type { ResumableSubscriptionSync } from './resumable-subscription-sync';
 import type { CapacityAction } from './capacity-alerts';
 import type { capacityCleanupView, CapacityReport, CapacityRetryIdentity } from './capacity-retries';
-import type { sharedTemplateQuery, templateShares, TemplateShareResult } from './cleanup-template-shares';
+import type { sharedTemplateQuery, templateShares, templateShareStats, TemplateShareResult } from './cleanup-template-shares';
 import type { NegotiationReport, negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView } from './export-negotiation-audit';
 import type { replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 import type { redriveReport } from './redrive-history';
@@ -236,7 +237,9 @@ export interface CloudRuntime {
   exportTemplate?(): ExportTemplatePolicy;
   setExportTemplate?(policy: ExportTemplatePolicy): void;
   configHistory?(): ReturnType<typeof configHistoryView>;
-  rollbackConfig?(target: unknown, expected: unknown): ReturnType<typeof configHistoryView>;
+  rollbackConfig?(target: unknown, expected: unknown): Promise<ReturnType<typeof configHistoryView>>;
+  configRollbackAudit?(query: ReturnType<typeof configRollbackAuditQuery>): ReturnType<typeof configRollbackAuditView>;
+  exportConfigRollbackAudit?(query: ReturnType<typeof configRollbackAuditQuery>): ReturnType<typeof configRollbackAuditExport>;
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
   setOperationsPolicy?(policy: unknown): OperationsPolicy;
@@ -244,6 +247,8 @@ export interface CloudRuntime {
   capacityCleanupMetrics?(): Promise<ReturnType<typeof capacityCleanupView>>;
   cleanupTemplateShares?(params: URLSearchParams): Promise<ReturnType<typeof templateShares>>;
   sharedCleanupTemplate?(shareId: string): Promise<ReturnType<typeof sharedTemplateQuery>>;
+  cleanupTemplateShareStats?(params: URLSearchParams): Promise<ReturnType<typeof templateShareStats>>;
+  recordCleanupTemplateShareAccess?(shareId: string, success: boolean): Promise<void>;
   updateCleanupTemplateShare?(input: Record<string, unknown>): Promise<TemplateShareResult | null>;
   updateCleanupEscalation?(input: Record<string, unknown>): Promise<ReturnType<typeof capacityCleanupView>['escalationPolicy'] | null>;
   capacityAlertAction?(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number,

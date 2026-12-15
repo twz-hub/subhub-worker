@@ -26,7 +26,8 @@ const { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS } = await import('../src/au
 const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
-  '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes',
+  '/distribution/template', '/config/history', '/config/rollback/audit', '/usage', '/ops/consistency-audit', '/export/preflight',
+  '/subs/conflicts/trends', '/analytics/probes', '/subs/changes',
   '/subs/changes/delivery', '/subs/changes/redrive-budget', '/subs/changes/redrive-budget/report', '/export/profiles/audit', '/export/profiles/audit/archive',
   '/export/profiles/audit/archive/export', '/ops/capacity-alerts',
   '/health/probe-decisions', '/health/probe-fairness', '/health/probe-fairness/emergency-recovery/review',
@@ -71,11 +72,16 @@ function fixture(context: TestContext) {
   let rejectCleanup = false;
   let rejectCleanupMetrics = false;
   let rejectShareWrite = false;
+  let rejectRollbackAuditWrite = false;
   let alarm: number | null = null;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) :
       new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => {
+      if (rejectRollbackAuditWrite && values['config-rollback-audit']) {
+        rejectRollbackAuditWrite = false;
+        throw new Error('ROLLBACK_AUDIT_UNAVAILABLE');
+      }
       if (rejectShareWrite && values['cleanup-template-shares']) {
         rejectShareWrite = false;
         throw new Error('TEMPLATE_SHARE_UNAVAILABLE');
@@ -132,6 +138,7 @@ function fixture(context: TestContext) {
     failCleanup() { rejectCleanup = true; },
     failCleanupMetrics() { rejectCleanupMetrics = true; },
     failShareWrite() { rejectShareWrite = true; },
+    failRollbackAuditWrite() { rejectRollbackAuditWrite = true; },
     failFairnessWrite() { rejectFairnessWrite = true; },
     failReviewWrite() { rejectReviewWrite = true; },
     failCapacityWrite() { rejectCapacityWrite = true; },
@@ -156,7 +163,10 @@ test('backend policy APIs authorize legacy and v1 aliases before reading invento
   for (const prefix of ['/api', '/api/v1']) for (const path of paths) {
     for (const account of [undefined, 'reader']) assert.equal((await view.call(prefix + path, account)).status, account ? 403 : 401);
   }
-  for (const path of ['/api/distribution/template', '/api/config/rollback', '/api/alerts/channels/preview']) {
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call('/api/ops/capacity-alerts/idempotency/cleanup?shareStats=1', account)).status, account ? 403 : 401);
+  }
+  for (const path of ['/api/distribution/template', '/api/config/rollback', '/api/export/validate', '/api/alerts/channels/preview']) {
     for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, {})).status, account ? 403 : 401);
   }
   for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/export/profiles/migrate', account, { profile: {} })).status, account ? 403 : 401);
@@ -212,6 +222,29 @@ test('export preflight uses actual template selection, rejects ambiguous paginat
     migratedProfile);
   assert.equal((await view.call('/api/export/profiles/migrate?extra=1', 'admin', { profile: legacyProfile })).status, 400);
   assert.equal((await view.call('/api/export/profiles/migrate', 'admin', { profile: { ...legacyProfile, protocols: ['ss'] } })).status, 400);
+  assert.equal(view.changes(), before);
+});
+
+test('export validation and conflict trend APIs are admin-only, bounded and do not write D1', async context => {
+  const view = fixture(context), before = view.changes();
+  const links = await (await view.call('/api/export/links', 'admin')).text();
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call('/api/export/validate', account, { format: 'links', text: links })).status, account ? 403 : 401);
+  }
+  const validated = await view.call('/api/export/validate', 'admin', { format: 'links', text: links });
+  assert.equal(validated.status, 200);
+  const validation = await validated.json() as any;
+  assert.equal(validation.valid, true);
+  assert.equal(validation.nodeCount, 2);
+  assert.doesNotMatch(JSON.stringify(validation), /PRIVATE|endpoint|\.invalid|password/);
+  assert.equal((await view.call('/api/export/validate?format=links', 'admin', { format: 'links', text: links })).status, 400);
+
+  const trends = await view.call('/api/subs/conflicts/trends?days=2', 'admin');
+  assert.equal(trends.status, 200);
+  const report = await trends.json() as any;
+  assert.deepEqual(report.series.map((row: any) => row.changes), [0, 0]);
+  assert.equal(report.partial, false);
+  assert.equal((await view.call('/api/subs/conflicts/trends?days=31', 'admin')).status, 400);
   assert.equal(view.changes(), before);
 });
 
@@ -866,6 +899,8 @@ test('shared templates recompute current comparison data for admins and cannot b
   const direct = cleanupPath + '?effectDays=1&compare=previous&format=csv&template=custom&metrics=opened,recoveryMs.p95';
   assert.deepEqual(fresh, await readComparisonCsv(await view.call(direct, 'admin')));
   assert.equal(fresh[0].current, '1');
+  const accessStats = await (await view.call(cleanupPath + '?shareStats=1', 'admin')).json() as any;
+  assert.deepEqual(accessStats.stats, [{ shareId: share.shareId, views: 2, lastViewedAt: now, failedViews: 4 }]);
   assert.doesNotMatch(JSON.stringify(view.stored.get('cleanup-template-shares')), /PRIVATE|backlogEvents|current|\.csv/);
   now = share.expiresAt;
   assert.equal((await view.call(cleanupPath + link, 'admin')).status, 404);
@@ -2448,9 +2483,34 @@ test('export template changes invalidate format cache and rollback survives rest
   assert.deepEqual(parse(await restored.text()), originalConfig);
   assert.equal(restored.headers.get('ETag'), original.headers.get('ETag'));
   assert.equal((await (await view.call('/api/config/history', 'admin')).json() as any).revision, 2);
+  const audit = await (await view.call('/api/config/rollback/audit?limit=2', 'admin')).json() as any;
+  assert.deepEqual(audit.entries.map((entry: any) => [entry.status, entry.reason ?? null, entry.resultingRevision]), [
+    ['success', null, 2], ['rejected', 'stale_revision', null],
+  ]);
+  const auditFile = await view.call('/api/config/rollback/audit?format=jsonl', 'admin');
+  assert.match(auditFile.headers.get('Content-Disposition')!, /subhub-config-rollback-audit\.ndjson/);
+  assert.equal((await auditFile.text()).trim().split('\n').length, 2);
   assert.equal((await view.call('/api/distribution/template', 'admin', { policy: { ...policy, namePrefix: '\u0000' } })).status, 400);
   assert.equal((await view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 2, secret: 'PRIVATE' })).status, 400);
   assert.equal(view.changes(), before);
+});
+
+test('configuration rollback and its audit commit together and recover after storage failure', async context => {
+  const view = fixture(context);
+  const policy = { version: 1, enabled: true, target: 'clash', includeCountries: ['US'], includeProtocols: [], namePrefix: 'Changed · ' };
+  assert.equal((await view.call('/api/distribution/template', 'admin', { policy })).status, 200);
+  view.failRollbackAuditWrite();
+  const failed = await view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 1 }).catch(() => null);
+  assert.ok(!failed || failed.status >= 500);
+
+  view.restart();
+  assert.equal((await (await view.call('/api/config/history', 'admin')).json() as any).revision, 1);
+  assert.deepEqual((await (await view.call('/api/config/rollback/audit', 'admin')).json() as any).entries, []);
+  assert.equal((await view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 1 })).status, 200);
+  view.restart();
+  assert.equal((await (await view.call('/api/config/history', 'admin')).json() as any).revision, 2);
+  const audit = await (await view.call('/api/config/rollback/audit', 'admin')).json() as any;
+  assert.deepEqual(audit.entries.map((entry: any) => entry.status), ['success']);
 });
 
 test('summary-only compatibility matches each filtered format, omits node metadata and distinguishes inventory overflow', async context => {

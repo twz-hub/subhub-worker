@@ -3,7 +3,8 @@ import test from 'node:test';
 import { capacityCleanupView, normalizeCapacityCleanup } from '../src/capacity-retries';
 import { cleanupEffectQuery, cleanupEscalationComparison, cleanupEscalationComparisonCsv,
   cleanupEscalationEffect } from '../src/cleanup-effectiveness';
-import { createTemplateShare, revokeTemplateShare, sharedTemplateQuery, templateShares, updateTemplateShares } from '../src/cleanup-template-shares';
+import { createTemplateShare, recordTemplateShareAccess, revokeTemplateShare, sharedTemplateQuery, templateShareStats,
+  templateShares, updateTemplateShares } from '../src/cleanup-template-shares';
 import { DAY_MS } from '../src/free-policy';
 import { PublicError } from '../src/util';
 
@@ -156,4 +157,18 @@ test('extending from the old deadline and rotating cannot exceed the original se
     expectedExpiresAt, extendMinutes: 1 }, expectedExpiresAt - 1), PublicError);
   assert.equal(updateTemplateShares(state, extend, share.expiresAt), null);
   assert.equal(updateTemplateShares(extended.state, rotate, expectedExpiresAt), null);
+});
+
+test('share access statistics persist, distinguish failed lookups and hide expired shares', () => {
+  const { state, share } = createTemplateShare(undefined, { ...base, ttlMinutes: 1 }, now);
+  let stats = recordTemplateShareAccess(undefined, share.shareId, true, now + 1);
+  stats = recordTemplateShareAccess(stats, share.shareId, true, now + 2);
+  stats = recordTemplateShareAccess(stats, share.shareId, false, now + 3);
+  assert.deepEqual(templateShareStats(stats, state, now + 4, new URLSearchParams('shareStats=1')), [{
+    shareId: share.shareId, views: 2, lastViewedAt: now + 2, failedViews: 1,
+  }]);
+  assert.deepEqual(templateShareStats(stats, state, now + 60_000, new URLSearchParams('shareStats=1')), []);
+  assert.deepEqual(templateShareStats(stats, state, now + 4), [{
+    shareId: share.shareId, views: 2, lastViewedAt: now + 2, failedViews: 1,
+  }]);
 });
