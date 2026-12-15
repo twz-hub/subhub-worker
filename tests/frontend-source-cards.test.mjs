@@ -1769,6 +1769,46 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   assert.equal(rows.children.length, 3);
 });
 
+test('saved health trends compare equal UTC periods with weighted rates, coverage and explicit missing groups', () => {
+  const accountKey = user => {
+    let hash = 2166136261;
+    for (let index = 0; index < user.length; index++) {
+      hash ^= user.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  };
+  const samples = [
+    ['2026-10-29T08:00:00.000Z', { status: '已评估', healthy_sources: 4, assessed_sources: 4, unknown_sources: 0, health_percent: 100 }],
+    ['2026-10-31T08:00:00.000Z', { status: '已评估', healthy_sources: 2, assessed_sources: 4, unknown_sources: 0, health_percent: 50 }],
+    ['2026-11-02T08:00:00.000Z', { status: '已评估', healthy_sources: 3, assessed_sources: 4, unknown_sources: 0, health_percent: 75 }],
+    ['2026-11-07T08:00:00.000Z', { status: '已评估', healthy_sources: 1, assessed_sources: 2, unknown_sources: 1, health_percent: 50 }],
+    ['2026-11-07T08:30:00.000Z', null],
+  ];
+  const entries = samples.map(([observed_at_utc, current], index) => {
+    const meta = { window: '分享摘要快照', sample_index: 1, observed_at_utc };
+    return { name: `记录${index + 1}`, saved_at_utc: observed_at_utc, template: 'full', file: { format: 'json', ...meta },
+      current: meta, omitted_groups: 0, groups: [{ group: '运行组', group_type: '自动', status: current?.status || '缺测', current }] };
+  });
+  const historyKey = `subhub.group-health-comparison-history.v1.${accountKey('alice')}`;
+  const localStorage = { getItem: key => key === historyKey ? JSON.stringify({ schema: 'subhub.group-health-comparison-history.v1', entries }) : null };
+  const view = trendDownloads({ localStorage });
+  const box = sourceRows(view, ['private-source']);
+  view.api.update(box, [{ id: 'private-source', group: '当前组' }], { user: 'alice' });
+  const control = kind => view.body.querySelector(`[data-source-card-read="history-trend-period-${kind}"]`);
+  const summary = control('summary');
+  const rows = control('rows');
+  assert.match(summary.textContent, /前一周期 2026-10-25 至 2026-10-31 UTC.*2 份有评估数据.*当前周期 2026-11-01 至 2026-11-07 UTC.*2 份有评估数据.*健康率 -8 个百分点.*覆盖率 -14 个百分点/);
+  assert.match(summary.textContent, /1 份该组缺测\/未包含/);
+  assert.match(rows.textContent, /75% → 67%（-8%）/);
+  assert.match(rows.textContent, /100% → 86%（-14%）/);
+  const window = control('window');
+  window.value = '30';
+  window.dispatch('change');
+  assert.match(summary.textContent, /前后各 30 个 UTC 日/);
+  assert.doesNotMatch(summary.textContent, /NaN|Infinity/);
+});
+
 test('saved template history shows a UTC retention trend and exports only daily template counts', async () => {
   const accountKey = user => {
     let hash = 2166136261;
@@ -2413,12 +2453,32 @@ test('filter preset sharing selects a portable subset and requires a receiver-si
   savePreset('每日检查', 'private daily');
   savePreset('周末检查', 'private weekly');
   const marker = '[data-source-card-read="share-template-filter-preset-share-bundle-choice"]';
-  const choices = sender.view.body.querySelectorAll(marker);
-  assert.equal(choices.length, 2);
-  for (const choice of choices) {
-    choice.checked = true;
-    choice.dispatch('change');
-  }
+  const bundleControl = kind => sender.control(`filter-preset-share-bundle-${kind}`);
+  const choices = () => sender.view.body.querySelectorAll(marker);
+  const shareSearch = bundleControl('search');
+  const selectionStatus = bundleControl('selection-status');
+  shareSearch.value = '每日';
+  shareSearch.dispatch('input');
+  assert.equal(choices().length, 1);
+  assert.match(selectionStatus.textContent, /搜索命中 1\/2 套 · 已选 0 套/);
+  bundleControl('select-visible').click();
+  assert.equal(choices()[0].checked, true);
+  assert.match(selectionStatus.textContent, /已选 1 套 · 分享码约 \d+ \/ 32,768 字符/);
+  shareSearch.value = '没有匹配';
+  shareSearch.dispatch('input');
+  assert.equal(choices().length, 0);
+  assert.match(selectionStatus.textContent, /搜索命中 0\/2 套 · 已选 1 套/);
+  shareSearch.value = '';
+  shareSearch.dispatch('input');
+  bundleControl('clear-selection').click();
+  assert.match(selectionStatus.textContent, /已选 0 套/);
+  assert.equal(bundleControl('generate').disabled, true);
+  shareSearch.value = '检查';
+  shareSearch.dispatch('input');
+  bundleControl('select-visible').click();
+  assert.equal(choices().length, 2);
+  assert.ok(choices().every(choice => choice.checked));
+  assert.match(selectionStatus.textContent, /已选 2 套 · 分享码约 \d+ \/ 32,768 字符/);
   sender.control('filter-preset-share-bundle-generate').click();
   const code = sender.control('filter-preset-share-bundle-output').value;
   const prefix = 'subhub-filter-preset-bundle.v1:';
@@ -4280,8 +4340,8 @@ test('undo export analytics compare adjacent UTC periods, persist named comparis
   assert.equal(presets.entries[1].values.trendMetric, 'skipped_items');
   const presetBase = control('bulk-history-undo-exports-preset-compare-base');
   const presetTarget = control('bulk-history-undo-exports-preset-compare-target');
-  presetBase.value = '仅 JSON';
-  presetTarget.value = '仅 CSV';
+  presetBase.value = `preset:${encodeURIComponent('仅 JSON')}`;
+  presetTarget.value = `preset:${encodeURIComponent('仅 CSV')}`;
   presetBase.dispatch('change');
   presetTarget.dispatch('change');
   const presetRows = control('bulk-history-undo-exports-preset-compare-results');
@@ -4294,11 +4354,41 @@ test('undo export analytics compare adjacent UTC periods, persist named comparis
   assert.doesNotMatch(JSON.stringify(presetReport), /仅 JSON|仅 CSV|alice|日报|周报|归档/);
   control('bulk-history-undo-exports-preset-compare-csv').click();
   const presetCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
-  assert.match(presetCsv, /^\ufeffschema,version,metric,baseline,comparison,delta,baseline_filter_json,comparison_filter_json,retention_limit\r\n/);
+  assert.match(presetCsv, /^\ufeffschema,version,baseline_source,comparison_source,metric,baseline,comparison,delta,baseline_filter_json,comparison_filter_json,retention_limit\r\n/);
   assert.doesNotMatch(presetCsv, /仅 JSON|仅 CSV|alice|日报|周报|归档/);
+
+  historyFilter.value = 'csv';
+  historyFilter.dispatch('change');
+  presetBase.value = 'current-filter';
+  presetTarget.value = `preset:${encodeURIComponent('仅 JSON')}`;
+  presetBase.dispatch('change');
+  control('bulk-history-undo-exports-preset-compare-json').click();
+  const currentPresetReport = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(currentPresetReport.schema, 'subhub.report-template-undo-export-preset-comparison.v2');
+  assert.equal(currentPresetReport.baseline_source, 'current');
+  assert.equal(currentPresetReport.comparison_source, 'preset');
+  assert.equal(currentPresetReport.baseline.records, 1);
+  assert.equal(currentPresetReport.comparison.records, 1);
+  assert.doesNotMatch(JSON.stringify(currentPresetReport), /仅 JSON|仅 CSV|alice|归档/);
+  assert.match(control('bulk-history-undo-exports-preset-compare-status').textContent, /已发起统计条件对照 JSON 下载/);
 
   historyFilter.value = '';
   historyFilter.dispatch('change');
+  control('bulk-history-undo-exports-breakdown-json').click();
+  const breakdown = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(breakdown.schema, 'subhub.report-template-undo-export-breakdown.v1');
+  assert.equal(breakdown.filtered_records, 2);
+  assert.equal(breakdown.retained_records_total, 2);
+  assert.equal(breakdown.rows.length, 4);
+  assert.deepEqual(breakdown.rows.map(row => [row.format, row.result, row.records]), [
+    ['json', 'full', 1], ['json', 'partial', 0], ['csv', 'full', 1], ['csv', 'partial', 0],
+  ]);
+  assert.doesNotMatch(JSON.stringify(breakdown), /alice|日报|周报|归档|batchId|moveId/i);
+  control('bulk-history-undo-exports-breakdown-csv').click();
+  const breakdownCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
+  assert.match(breakdownCsv, /^\ufeffschema,version,format,result,records,total_batches,total_restored_items,total_skipped_items,filters_json,filtered_records,retained_records_total,retention_limit\r\n/);
+  assert.match(breakdownCsv, /"csv","full",1,/);
+  assert.doesNotMatch(breakdownCsv, /alice|日报|周报|归档|batchId|moveId/i);
   trendWindow.value = '7';
   trendWindow.dispatch('change');
   trendMetric.value = 'total';

@@ -104,6 +104,9 @@
 .source-card-filter-preset-share-bundle summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 600; }
 .source-card-filter-preset-share-bundle > p { margin-block: 4px; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-filter-preset-share-bundle fieldset { min-width: 0; margin: 6px 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-filter-preset-share-bundle fieldset > label { display: grid; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-filter-preset-share-bundle fieldset > label input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; font: inherit; }
+.source-card-filter-preset-share-bundle fieldset [role="status"] { display: block; margin-block: 6px; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-filter-preset-share-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 4px; }
 .source-card-filter-preset-share-choices label { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; overflow-wrap: anywhere; }
 .source-card-filter-preset-share-choices input { flex: 0 0 auto; width: 20px; height: 20px; }
@@ -198,9 +201,9 @@
 .source-card-undo-exports li > span { grid-column: 1 / -1; }
 .source-card-undo-export-actions, .source-card-undo-export-trend-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; min-width: 0; margin-block: 8px; }
 .source-card-undo-export-actions :is(button, textarea), .source-card-undo-export-trend-controls :is(button, select) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-.source-card-undo-export-comparison, .source-card-undo-export-saved-comparison, .source-card-undo-export-period-comparison, .source-card-undo-export-preset-comparison { min-width: 0; margin-block: 10px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
-.source-card-undo-export-comparison legend, .source-card-undo-export-saved-comparison legend, .source-card-undo-export-period-comparison legend, .source-card-undo-export-preset-comparison legend { color: var(--text); font-weight: 650; }
-.source-card-undo-export-comparison > p, .source-card-undo-export-comparison [role="status"], .source-card-undo-export-saved-comparison > p, .source-card-undo-export-saved-comparison [role="status"], .source-card-undo-export-period-comparison > p, .source-card-undo-export-period-comparison [role="status"], .source-card-undo-export-preset-comparison > p, .source-card-undo-export-preset-comparison [role="status"] { color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-undo-export-comparison, .source-card-undo-export-saved-comparison, .source-card-undo-export-period-comparison, .source-card-undo-export-preset-comparison, .source-card-undo-export-breakdown { min-width: 0; margin-block: 10px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-undo-export-comparison legend, .source-card-undo-export-saved-comparison legend, .source-card-undo-export-period-comparison legend, .source-card-undo-export-preset-comparison legend, .source-card-undo-export-breakdown legend { color: var(--text); font-weight: 650; }
+.source-card-undo-export-comparison > p, .source-card-undo-export-comparison [role="status"], .source-card-undo-export-saved-comparison > p, .source-card-undo-export-saved-comparison [role="status"], .source-card-undo-export-period-comparison > p, .source-card-undo-export-period-comparison [role="status"], .source-card-undo-export-preset-comparison > p, .source-card-undo-export-preset-comparison [role="status"], .source-card-undo-export-breakdown > p, .source-card-undo-export-breakdown [role="status"] { color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-undo-export-comparison-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
 .source-card-undo-export-comparison-controls label { display: grid; flex: 1 1 220px; gap: 4px; min-width: 0; color: var(--text-dim); }
 .source-card-undo-export-comparison-controls :is(select, button) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
@@ -268,6 +271,10 @@
 .source-card-history-trend :is(th, td) { padding: 6px; border-block-end: 1px solid var(--border); text-align: start; vertical-align: top; overflow-wrap: anywhere; color: var(--text); font-weight: normal; }
 .source-card-history-trend thead th { font-weight: 650; }
 .source-card-history-trend :is(input, select) { min-height: 44px; }
+.source-card-history-period-summary { color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-history-period-results { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 4px 8px; margin: 8px 0; font-variant-numeric: tabular-nums; }
+.source-card-history-period-results dt { color: var(--text-dim); }
+.source-card-history-period-results dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 .source-card-template-trend { min-width: 0; margin-block-start: 10px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-template-trend summary { min-height: 44px; color: var(--text); font-weight: 650; cursor: pointer; }
 .source-card-template-trend > div:not(.source-card-template-trend-rows) { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; min-width: 0; }
@@ -357,6 +364,7 @@
   .source-card-preference-sync-actions .btn, .source-card-share-registry-controls .btn, .source-card-comparison-history-controls .btn { flex: 1 1 100%; min-height: 44px; }
   .source-card-preference-sync :is(input, select, textarea), .source-card-share-registry :is(input, select, textarea), .source-card-comparison-history :is(input, select) { min-height: 44px; }
   .source-card-snapshot-actions .btn, .source-card-history-trend label { flex-basis: 100%; }
+  .source-card-history-period-results { grid-template-columns: minmax(0, 1fr); }
   .source-card-snapshot-sharing input[type="checkbox"] { min-height: 18px; }
   .source-card-report-template { align-items: stretch; }
   .source-card-report-template select { flex-basis: 100%; min-height: 44px; }
