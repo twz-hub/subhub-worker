@@ -5005,3 +5005,174 @@ test('report controls block pending reads and detached sessions, preserve focus 
   current.click();
   assert.equal(view.files.length, 2);
 });
+
+test('share registry filters by template type and inclusive UTC capture dates', async () => {
+  const storage = new Map();
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  const view = trendDownloads({ localStorage });
+  const box = sourceRows(view, ['share-filter-source']);
+  const reader = trendReader(view);
+  view.api.update(box, [{ id: 'share-filter-source', group: '运营' }], { user: 'alice' });
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+  const template = reader.control('report-template');
+  const issue = (kind, nameValue) => {
+    template.value = kind;
+    template.dispatch('change');
+    reader.control('share-template-create').click();
+    const name = reader.control('share-registry-name');
+    name.value = nameValue;
+    name.dispatch('input');
+    reader.control('share-registry-add').click();
+  };
+  issue('summary', '摘要码');
+  issue('risk', '风险码');
+  const key = 'subhub.report-share-registry.v1.11ht1wn';
+  const saved = JSON.parse(storage.get(key));
+  saved.entries[0].saved_at_utc = '2026-12-01T00:00:00.000Z';
+  saved.entries[1].saved_at_utc = '2026-12-05T00:00:00.000Z';
+  storage.set(key, JSON.stringify(saved));
+  reader.control('share-registry-refresh').click();
+  const registry = view.body.querySelector('.source-card-share-registry');
+  const control = kind => registry.querySelector(`[data-source-card-read="share-registry-${kind}"]`);
+  const templateFilter = control('template-filter');
+  templateFilter.value = 'summary';
+  templateFilter.dispatch('change');
+  assert.equal(control('choices').querySelectorAll('input').length, 1);
+  assert.equal(control('choices').querySelector('input').value, '摘要码');
+  control('from-date').value = '2026-12-01';
+  control('to-date').value = '2026-12-01';
+  control('to-date').dispatch('change');
+  assert.equal(control('choices').querySelectorAll('input').length, 1);
+  assert.equal(control('choices').querySelector('input').value, '摘要码');
+  control('to-date').value = '2026-11-30';
+  control('to-date').dispatch('change');
+  assert.match(control('status').textContent, /日期范围无效/);
+  assert.equal(control('choices').querySelectorAll('input').length, 0);
+  assert.equal(control('bulk-delete').disabled, true);
+});
+
+test('history export filters template and status and supports summary granularity metadata', async () => {
+  const userKey = user => {
+    let hash = 2166136261;
+    for (let index = 0; index < user.length; index++) {
+      hash ^= user.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  };
+  const observed = ['2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z'];
+  const evaluated = { status: '已评估', healthy_sources: 1, assessed_sources: 1, unknown_sources: 0, health_percent: 100 };
+  const pending = { status: '待评估', healthy_sources: 0, assessed_sources: 0, unknown_sources: 1, health_percent: null };
+  const entry = (name, template, current, at, group) => ({ name, saved_at_utc: at, template,
+    file: { format: 'json', window: '全部', sample_index: 1, observed_at_utc: at },
+    current: { window: '全部', sample_index: 1, observed_at_utc: at }, omitted_groups: 0,
+    groups: [{ group, group_type: '自动', status: current.status, current }] });
+  const historyKey = `subhub.group-health-comparison-history.v1.${userKey('alice')}`;
+  const storage = new Map([[historyKey, JSON.stringify({ schema: 'subhub.group-health-comparison-history.v1', entries: [
+    entry('日报', 'risk', evaluated, observed[0], '风险组'), entry('周报', 'summary', pending, observed[1], '待评估组'),
+  ] })]]);
+  const view = trendDownloads({ localStorage: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+  } });
+  const box = sourceRows(view, ['history-export-source']);
+  view.api.update(box, [{ id: 'history-export-source', group: '当前组' }], { user: 'alice' });
+  const history = view.body.querySelector('.source-card-comparison-history');
+  const control = kind => history.querySelector(`[data-source-card-read="comparison-history-${kind}"]`);
+  const template = control('export-template');
+  template.value = 'risk';
+  template.dispatch('change');
+  control('export-json').click();
+  let data = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(data.filters.template, 'risk');
+  assert.equal(data.matched_entries, 1);
+  assert.equal(data.rows.length, 1);
+  assert.equal(data.rows[0].group, '风险组');
+  control('export-granularity').value = 'summary';
+  control('export-granularity').dispatch('change');
+  control('export-template').value = 'all';
+  control('export-template').dispatch('change');
+  control('export-status').value = '待评估';
+  control('export-status').dispatch('change');
+  control('export-json').click();
+  data = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(data.granularity, 'summary');
+  assert.equal(data.filters.status, '待评估');
+  assert.deepEqual(data.rows[0], {
+    saved_at_utc: observed[1], observed_at_utc: observed[1], template: 'summary', omitted_groups: 0,
+    group_count: 1, evaluated_groups: 0, pending_groups: 1, missing_groups: 0, average_health_percent: null,
+  });
+});
+
+test('filter preset usage records persist application count and drive recent sorting', async () => {
+  const { control, localStorage, view } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
+  const search = control('search');
+  const name = control('filter-preset-name');
+  const save = control('filter-preset-save');
+  const picker = control('filter-preset');
+  const preview = control('filter-preset-preview');
+  const apply = control('filter-preset-apply');
+  const add = (value, nameValue) => {
+    search.value = value;
+    search.dispatch('input');
+    name.value = nameValue;
+    name.dispatch('input');
+    save.click();
+  };
+  add('日报', '日报常用');
+  add('周报', '周报偶尔');
+  const use = nameValue => {
+    picker.value = nameValue;
+    picker.dispatch('change');
+    preview.click();
+    apply.click();
+  };
+  search.value = '临时';
+  search.dispatch('input');
+  use('日报常用');
+  search.value = '再次临时';
+  search.dispatch('input');
+  use('日报常用');
+  search.value = '第三次';
+  search.dispatch('input');
+  use('周报偶尔');
+  const usageKey = 'subhub.report-filter-presets.v1.11ht1wn.usage.v1';
+  const usage = JSON.parse(localStorage.getItem(usageKey));
+  assert.equal(usage.schema, 'subhub.report-filter-preset-usage.v1');
+  assert.deepEqual(usage.entries.map(entry => [entry.name, entry.count]), [['日报常用', 2], ['周报偶尔', 1]]);
+  const sort = control('filter-preset-sort');
+  sort.value = 'uses';
+  sort.dispatch('change');
+  assert.deepEqual(picker.children.map(option => option.value), ['', '日报常用', '周报偶尔']);
+  assert.match(view.body.querySelector('[data-source-card-read="share-template-filter-preset-usage-summary"]').textContent, /2\/2 套有应用时间/);
+  assert.match(view.body.textContent, /累计应用 3 次/);
+});
+
+test('reminder threshold segments render consecutive UTC ranges and export safely', async () => {
+  let clock = Date.parse('2026-12-14T12:00:00.000Z');
+  class ClockDate extends Date { static now() { return clock; } }
+  const { view, control } = await templateLibraryFixture([
+    { name: '日报', template: 'risk', favorite: true }, { name: '周报', template: 'summary', favorite: true },
+  ], false, webcrypto, ClockDate);
+  const moveAndUndo = () => {
+    moveAllFavorites(control, '归档');
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  };
+  moveAndUndo();
+  clock += 86400000;
+  moveAndUndo();
+  const trend = kind => control(`bulk-history-trend-${kind}`);
+  trend('threshold').value = '1';
+  trend('threshold').dispatch('change');
+  const rows = trend('reminder-segments');
+  assert.match(rows.textContent, /撤销批次.*连续段 2026-12-14 至 2026-12-15 UTC.*2 天/);
+  trend('reminder-segments-json').click();
+  const data = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(data.schema, 'subhub.undo-reminder-threshold-segments.v1');
+  assert.equal(data.window_days, 7);
+  assert.deepEqual(data.rows, [{ metric: 'batches', threshold: 1, segment_index: 1,
+    start_date_utc: '2026-12-14', end_date_utc: '2026-12-15', days: 2, peak: 1 }]);
+  assert.doesNotMatch(JSON.stringify(data), /日报|周报|归档|account|template/i);
+});
