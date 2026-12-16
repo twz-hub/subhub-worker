@@ -322,6 +322,9 @@
 .source-card-history-trend h4 { margin: 0 0 8px; color: var(--text); }
 .source-card-history-trend figure { margin: 8px 0; }
 .source-card-history-trend svg { display: block; width: 100%; max-height: 160px; }
+.source-card-history-trend-actions { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.source-card-history-trend-actions .btn { min-height: 44px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.source-card-history-trend-statistics, .source-card-history-trend [data-source-card-read="history-trend-export-status"] { color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-history-trend details { min-width: 0; }
 .source-card-history-trend summary { min-height: 44px; }
 .source-card-history-trend table { table-layout: fixed; width: 100%; border-collapse: collapse; }
@@ -336,6 +339,11 @@
 .source-card-template-trend summary { min-height: 44px; color: var(--text); font-weight: 650; cursor: pointer; }
 .source-card-template-trend > div:not(.source-card-template-trend-rows) { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; min-width: 0; }
 .source-card-template-trend :is(select, button) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.source-card-health-trend-preset-sharing { min-width: 0; margin-block: 8px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-health-trend-preset-sharing summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 600; }
+.source-card-health-trend-preset-sharing > p, .source-card-health-trend-preset-sharing [role="status"] { color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-health-trend-preset-sharing textarea { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; min-height: 72px; font: inherit; resize: vertical; overflow-wrap: anywhere; }
+.source-card-health-trend-preset-sharing :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-template-trend-rows { display: grid; gap: 6px; max-height: 320px; margin-block-start: 8px; overflow: auto; }
 .source-card-template-trend-rows > div { display: grid; gap: 3px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-template-trend-bar { display: flex; height: 12px; min-width: 0; background: var(--panel); }
@@ -370,7 +378,9 @@
   .source-card-template-history .btn { width: 100%; margin-inline: 0; }
   .source-card-template-library > .btn { width: 100%; min-height: 44px; }
   .source-card-filter-preset-controls .btn, .source-card-undo-reminder .btn, .source-card-reminder-segments-actions .btn { flex-basis: 100%; }
+  .source-card-history-trend-actions .btn { flex: 1 1 100%; }
   .source-card-template-backup-controls label, .source-card-template-backup-controls .btn { flex-basis: 100%; }
+  .source-card-health-trend-preset-sharing .btn, .source-card-health-trend-preset-sharing label { flex-basis: 100%; }
 }
 .source-card-group { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 18px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--panel) 55%, transparent); }
 .source-card-group-heading { display: flex; align-items: center; gap: 8px; min-height: 32px; }

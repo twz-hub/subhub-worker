@@ -36,6 +36,9 @@
   const REPORT_HISTORY_TREND_PRESET_SCHEMA = 'subhub.group-health-history-trend-presets.v1';
   const REPORT_HISTORY_TREND_PRESET_LIMIT = 8;
   const REPORT_HISTORY_TREND_PRESET_SIZE = 8192;
+  const REPORT_HISTORY_TREND_SHARE_SCHEMA = 'subhub.group-health-history-trend-share.v1';
+  const REPORT_HISTORY_TREND_SHARE_PREFIX = 'subhub-health-trend-presets.v1:';
+  const REPORT_HISTORY_TREND_SHARE_LIMIT = 12288;
   const HEALTH_SNAPSHOT_SCHEMA = 'subhub.group-health-snapshot.v1';
   const HEALTH_SNAPSHOT_PREFIX = 'subhub-health-snapshot.v1:';
   const HEALTH_SNAPSHOT_LIMIT = 48 * 1024;
@@ -3901,6 +3904,16 @@
     analyticsDistribution.className = 'source-card-filter-preset-analytics-distribution';
     analyticsDistribution.dataset.sourceCardRead = `${prefix}-analytics-distribution`;
     analyticsDistribution.setAttribute('aria-label', `${label}筛选预设差异字段分布`);
+    const analyticsPatterns = create('details');
+    analyticsPatterns.className = 'source-card-filter-preset-analytics-patterns';
+    const analyticsPatternsTitle = create('summary');
+    analyticsPatternsTitle.textContent = '组合差异模式';
+    const analyticsPatternsHelp = create('p');
+    analyticsPatternsHelp.textContent = '按当前命中、使用情况和字段条件统计各预设的完整差异组合；应用次数仅来自本机留存记录。';
+    const analyticsPatternRows = create('ol');
+    analyticsPatternRows.dataset.sourceCardRead = `${prefix}-analytics-pattern-rows`;
+    analyticsPatternRows.setAttribute('aria-label', `${label}筛选预设组合差异统计`);
+    analyticsPatterns.append(analyticsPatternsTitle, analyticsPatternsHelp, analyticsPatternRows);
     const analyticsRows = create('ol');
     analyticsRows.className = 'source-card-filter-preset-analytics-rows';
     analyticsRows.dataset.sourceCardRead = `${prefix}-analytics-rows`;
@@ -3910,7 +3923,8 @@
     analyticsEmpty.dataset.sourceCardRead = `${prefix}-analytics-empty`;
     analyticsEmpty.setAttribute('role', 'status');
     analyticsEmpty.hidden = true;
-    analytics.append(analyticsTitle, analyticsHelp, analyticsControls, analyticsStatus, usageSummary, analyticsDistribution, analyticsRows, analyticsEmpty);
+    analytics.append(analyticsTitle, analyticsHelp, analyticsControls, analyticsStatus, usageSummary, analyticsDistribution,
+      analyticsPatterns, analyticsRows, analyticsEmpty);
     const transferPanel = create('details');
     transferPanel.className = 'source-card-filter-preset-transfer';
     const transferTitle = create('summary');
@@ -4156,11 +4170,25 @@
           changed_preset_share_percent: rows.length ? Math.round(changed.length / rows.length * 10000) / 100 : 0,
           applications_on_changed_presets: changed.reduce((sum, row) => sum + row.use_count, 0) };
       });
+      const patterns = new Map();
+      for (const row of rows) {
+        const fields = row.changed_field_labels.length ? row.changed_field_labels : ['完全命中'];
+        const key = JSON.stringify(fields);
+        const pattern = patterns.get(key) || { changed_field_labels: fields, preset_count: 0, applications: 0 };
+        pattern.preset_count++;
+        pattern.applications += row.use_count;
+        patterns.set(key, pattern);
+      }
+      const difference_patterns = [...patterns.values()].map(pattern => ({ ...pattern,
+        preset_share_percent: rows.length ? Math.round(pattern.preset_count / rows.length * 10000) / 100 : 0,
+      })).sort((left, right) => right.preset_count - left.preset_count ||
+        Number(right.changed_field_labels[0] === '完全命中') - Number(left.changed_field_labels[0] === '完全命中') ||
+        right.applications - left.applications || left.changed_field_labels.join('|').localeCompare(right.changed_field_labels.join('|'), 'zh-CN')).slice(0, 12);
       return { available_presets: allRows.length, filtered_presets: rows.length,
         exact_matches: rows.filter(row => row.matches_current).length,
         used_presets: rows.filter(row => row.use_count > 0).length,
         total_applications: rows.reduce((sum, row) => sum + row.use_count, 0),
-        field_distribution: fieldDistribution };
+        field_distribution: fieldDistribution, difference_patterns };
     }
 
     function renderAnalytics() {
@@ -4186,6 +4214,14 @@
         return [term, value];
       }).flat());
       analyticsDistribution.hidden = !rows.length || !analyticsSummary.field_distribution.length;
+      analyticsPatternRows.replaceChildren(...analyticsSummary.difference_patterns.map(pattern => {
+        const item = create('li');
+        item.dataset.sourceCardRead = `${prefix}-analytics-pattern-row`;
+        const label = pattern.changed_field_labels[0] === '完全命中' ? '完全命中' : pattern.changed_field_labels.join(' + ');
+        item.textContent = `${label} · ${pattern.preset_count}/${rows.length} 套（${pattern.preset_share_percent}%） · 本机应用 ${pattern.applications} 次`;
+        return item;
+      }));
+      analyticsPatterns.hidden = !analyticsSummary.difference_patterns.length;
       analyticsRows.replaceChildren(...rows.map(row => {
         const item = create('li');
         item.dataset.sourceCardRead = `${prefix}-analytics-row`;
@@ -4222,11 +4258,12 @@
     function analyticsCsvText(data) {
       const columns = ['schema', 'version', 'kind', 'filter_match', 'filter_usage', 'filter_changed_field',
         'generated_at_utc', 'summary_available_presets', 'summary_filtered_presets', 'summary_exact_matches',
-        'summary_used_presets', 'summary_total_applications', 'summary_field_distribution_json',
+        'summary_used_presets', 'summary_total_applications', 'summary_field_distribution_json', 'summary_difference_patterns_json',
         'name', 'order', 'changed_fields', 'field_count', 'matches_current', 'changed_field_labels', 'use_count', 'last_applied_utc'];
       const metadata = [data.schema, data.version, data.kind, data.filters.match, data.filters.usage, data.filters.changed_field,
         data.generated_at_utc, data.summary.available_presets, data.summary.filtered_presets, data.summary.exact_matches,
-        data.summary.used_presets, data.summary.total_applications, JSON.stringify(data.summary.field_distribution)];
+        data.summary.used_presets, data.summary.total_applications, JSON.stringify(data.summary.field_distribution),
+        JSON.stringify(data.summary.difference_patterns)];
       return `\ufeff${columns.join(',')}\r\n${data.rows.map(row => [
         ...metadata, row.name, row.order, row.changed_fields, row.field_count, row.matches_current,
         row.changed_field_labels.join('|'), row.use_count, row.last_applied_utc,
@@ -4240,7 +4277,7 @@
       if (!rows.length) return;
       let fields;
       try { fields = describe(capture()).map(([field]) => field); } catch { return; }
-      const data = { schema: REPORT_FILTER_ANALYTICS_SCHEMA, version: 3,
+      const data = { schema: REPORT_FILTER_ANALYTICS_SCHEMA, version: 4,
         kind: scope ? 'exports' : 'library',
         generated_at_utc: new Date().toISOString(),
         filters: { match: analyticsMatch.value, usage: analyticsUsage.value, changed_field: analyticsField.value },
@@ -6602,10 +6639,44 @@
     }
     healthPeriodWindow.value = '7';
     healthPeriodLabel.appendChild(healthPeriodWindow);
-    healthControls.append(healthGroupLabel, healthWindowLabel, healthPeriodLabel);
+    const healthMetricLabel = create('label');
+    healthMetricLabel.textContent = '趋势指标';
+    const healthMetric = create('select');
+    healthMetric.className = 'input';
+    healthMetric.dataset.sourceCardRead = 'history-trend-metric';
+    for (const [value, text] of [['health', '组健康率'], ['coverage', '来源评估覆盖率']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      healthMetric.appendChild(option);
+    }
+    healthMetric.value = 'health';
+    healthMetricLabel.appendChild(healthMetric);
+    const healthTrendExports = create('div');
+    healthTrendExports.className = 'source-card-history-trend-actions';
+    const healthTrendExportButtons = new Map();
+    for (const format of ['json', 'csv']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.textContent = `导出趋势覆盖 ${format.toUpperCase()}`;
+      button.dataset.sourceCardRead = `history-trend-export-${format}`;
+      button.addEventListener('click', () => exportHealthTrend(format, button));
+      healthTrendExportButtons.set(format, button);
+      healthTrendExports.appendChild(button);
+    }
+    const healthTrendExportStatus = create('span');
+    healthTrendExportStatus.dataset.sourceCardRead = 'history-trend-export-status';
+    healthTrendExportStatus.setAttribute('role', 'status');
+    healthTrendExportStatus.setAttribute('aria-live', 'polite');
+    healthControls.append(healthGroupLabel, healthWindowLabel, healthPeriodLabel, healthMetricLabel, healthTrendExports);
     const healthSummary = create('p');
     healthSummary.dataset.sourceCardRead = 'history-trend-summary';
     healthSummary.setAttribute('role', 'status');
+    const healthTrendStatistics = create('p');
+    healthTrendStatistics.className = 'source-card-history-trend-statistics';
+    healthTrendStatistics.dataset.sourceCardRead = 'history-trend-statistics';
+    healthTrendStatistics.setAttribute('role', 'status');
     const healthPeriodSummary = create('p');
     healthPeriodSummary.className = 'source-card-history-period-summary';
     healthPeriodSummary.dataset.sourceCardRead = 'history-trend-period-summary';
@@ -6622,7 +6693,7 @@
     healthTable.setAttribute('aria-label', '已保存健康快照的逐点计数与评估覆盖');
     const healthTableHead = create('thead');
     const healthTableTitles = create('tr');
-    for (const text of ['历史名称 / UTC 观察时间', '健康汇总', '评估覆盖']) {
+    for (const text of ['样本序号 / UTC 观察时间', '组级结果', '评估覆盖']) {
       const heading = create('th');
       heading.setAttribute('scope', 'col');
       heading.textContent = text;
@@ -6633,7 +6704,8 @@
     healthTableHead.appendChild(healthTableTitles);
     healthTable.append(healthTableHead, healthTableBody);
     healthDetails.append(healthDetailsTitle, healthTable);
-    healthTrend.append(healthTitle, healthControls, healthSummary, healthPeriodSummary, healthPeriodRows, healthChart, healthDetails);
+    healthTrend.append(healthTitle, healthControls, healthSummary, healthTrendStatistics, healthTrendExportStatus,
+      healthPeriodSummary, healthPeriodRows, healthChart, healthDetails);
     const templateTrend = create('details');
     templateTrend.className = 'source-card-template-trend';
     const templateTrendTitle = create('summary');
@@ -6705,6 +6777,90 @@
     trendPresetStatus.setAttribute('role', 'status');
     trendPresetStatus.setAttribute('aria-live', 'polite');
     trendPresetStatus.dataset.sourceCardRead = 'template-trend-preset-status';
+    const trendPresetSharing = create('details');
+    trendPresetSharing.className = 'source-card-health-trend-preset-sharing';
+    const trendPresetSharingTitle = create('summary');
+    trendPresetSharingTitle.textContent = '健康趋势预设分享与迁移';
+    const trendPresetSharingHelp = create('p');
+    trendPresetSharingHelp.textContent = '分享码仅包含趋势预设名称、组键和窗口条件，不包含健康历史、账号或历史名称；组名可能敏感。接收方预览后才写入本机，找不到的分组会在预览和应用时明确提示。';
+    const trendPresetSharingControls = create('div');
+    trendPresetSharingControls.className = 'source-card-template-trend-controls';
+    const trendPresetShareSelected = create('button');
+    trendPresetShareSelected.type = 'button';
+    trendPresetShareSelected.className = 'btn btn-ghost btn-sm';
+    trendPresetShareSelected.textContent = '分享所选趋势预设';
+    trendPresetShareSelected.dataset.sourceCardRead = 'template-trend-share-selected';
+    const trendPresetShareAll = create('button');
+    trendPresetShareAll.type = 'button';
+    trendPresetShareAll.className = 'btn btn-ghost btn-sm';
+    trendPresetShareAll.textContent = '分享全部趋势预设';
+    trendPresetShareAll.dataset.sourceCardRead = 'template-trend-share-all';
+    const trendPresetShareOutputLabel = create('label');
+    trendPresetShareOutputLabel.textContent = '本机生成的趋势预设分享码';
+    const trendPresetShareOutput = create('textarea');
+    trendPresetShareOutput.className = 'input';
+    trendPresetShareOutput.readOnly = true;
+    trendPresetShareOutput.value = '';
+    trendPresetShareOutput.rows = 2;
+    trendPresetShareOutput.maxLength = REPORT_HISTORY_TREND_SHARE_LIMIT;
+    trendPresetShareOutput.spellcheck = false;
+    trendPresetShareOutput.dataset.sourceCardRead = 'template-trend-share-output';
+    trendPresetShareOutputLabel.appendChild(trendPresetShareOutput);
+    const trendPresetShareCopy = create('button');
+    trendPresetShareCopy.type = 'button';
+    trendPresetShareCopy.className = 'btn btn-ghost btn-sm';
+    trendPresetShareCopy.textContent = '复制趋势预设分享码';
+    trendPresetShareCopy.dataset.sourceCardRead = 'template-trend-share-copy';
+    const trendPresetShareInputLabel = create('label');
+    trendPresetShareInputLabel.textContent = '粘贴收到的趋势预设分享码';
+    const trendPresetShareInput = create('textarea');
+    trendPresetShareInput.className = 'input';
+    trendPresetShareInput.rows = 2;
+    trendPresetShareInput.value = '';
+    trendPresetShareInput.maxLength = REPORT_HISTORY_TREND_SHARE_LIMIT;
+    trendPresetShareInput.spellcheck = false;
+    trendPresetShareInput.autocomplete = 'off';
+    trendPresetShareInput.dataset.sourceCardRead = 'template-trend-share-input';
+    trendPresetShareInputLabel.appendChild(trendPresetShareInput);
+    const trendPresetShareModeLabel = create('label');
+    trendPresetShareModeLabel.textContent = '同名预设处理';
+    const trendPresetShareMode = create('select');
+    trendPresetShareMode.className = 'input';
+    trendPresetShareMode.dataset.sourceCardRead = 'template-trend-share-mode';
+    for (const [value, text] of [['keep', '保留本机同名项'], ['replace', '用分享内容替换同名项']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      trendPresetShareMode.appendChild(option);
+    }
+    trendPresetShareMode.value = 'keep';
+    trendPresetShareModeLabel.appendChild(trendPresetShareMode);
+    const trendPresetSharePreviewButton = create('button');
+    trendPresetSharePreviewButton.type = 'button';
+    trendPresetSharePreviewButton.className = 'btn btn-ghost btn-sm';
+    trendPresetSharePreviewButton.textContent = '预览趋势预设导入';
+    trendPresetSharePreviewButton.dataset.sourceCardRead = 'template-trend-share-preview';
+    const trendPresetShareApplyButton = create('button');
+    trendPresetShareApplyButton.type = 'button';
+    trendPresetShareApplyButton.className = 'btn btn-ghost btn-sm';
+    trendPresetShareApplyButton.textContent = '确认导入趋势预设';
+    trendPresetShareApplyButton.dataset.sourceCardRead = 'template-trend-share-apply';
+    trendPresetShareApplyButton.disabled = true;
+    const trendPresetSharePreview = create('div');
+    trendPresetSharePreview.className = 'source-card-filter-preset-transfer-preview';
+    trendPresetSharePreview.dataset.sourceCardRead = 'template-trend-share-preview-result';
+    trendPresetSharePreview.setAttribute('role', 'region');
+    trendPresetSharePreview.setAttribute('aria-label', '健康趋势预设导入差异');
+    trendPresetSharePreview.setAttribute('aria-live', 'polite');
+    const trendPresetShareStatus = create('span');
+    trendPresetShareStatus.dataset.sourceCardRead = 'template-trend-share-status';
+    trendPresetShareStatus.setAttribute('role', 'status');
+    trendPresetShareStatus.setAttribute('aria-live', 'polite');
+    trendPresetSharingControls.append(trendPresetShareSelected, trendPresetShareAll, trendPresetShareOutputLabel,
+      trendPresetShareCopy, trendPresetShareInputLabel, trendPresetShareModeLabel, trendPresetSharePreviewButton,
+      trendPresetShareApplyButton);
+    trendPresetSharing.append(trendPresetSharingTitle, trendPresetSharingHelp, trendPresetSharingControls,
+      trendPresetSharePreview, trendPresetShareStatus);
     const templateTrendStatus = create('p');
     templateTrendStatus.dataset.sourceCardRead = 'template-trend-status';
     templateTrendStatus.setAttribute('aria-live', 'polite');
@@ -6728,6 +6884,7 @@
       templateTrendControls.appendChild(button);
     }
     templateTrend.append(templateTrendTitle, templateTrendHelp, templateTrendControls, trendPresetStatus,
+      trendPresetSharing,
       templateTrendStatus, templateTrendRows);
     panel.append(summary, help, coverageStatus, nameLabel, listLabel, baselineLabel, targetLabel, controls, output,
       status, series, management, sharing, healthTrend, templateTrend);
@@ -6740,6 +6897,8 @@
     let trendPresets = [];
     let trendPresetSnapshot;
     let pendingTrendPreset = '';
+    let trendPresetShareCode = '';
+    let trendPresetSharePreviewData;
     const seriesSelectionState = new Set();
     let receivedSnapshot;
     let generatedSnapshot = '';
@@ -6876,14 +7035,16 @@
     }
 
     function validTrendPresetList(value) {
+      const legacyKeys = ['group', 'name', 'period', 'template', 'templateWindow', 'window'].sort().join(',');
+      const currentKeys = [...legacyKeys.split(','), 'metric'].sort().join(',');
       return Array.isArray(value) && value.length <= REPORT_HISTORY_TREND_PRESET_LIMIT &&
-        value.every(item => item && Object.keys(item).sort().join(',') ===
-          ['group', 'name', 'period', 'template', 'templateWindow', 'window'].sort().join(',') &&
+        value.every(item => item && [legacyKeys, currentKeys].includes(Object.keys(item).sort().join(',')) &&
           typeof item.group === 'string' && item.group.length <= 320 &&
           safeReportTemplateName(item.name) === item.name && item.name.length > 0 &&
           ['0', '7', '30'].includes(item.window) && ['7', '30'].includes(item.period) &&
           ['7', '30'].includes(item.templateWindow) &&
-          (item.template === 'all' || REPORT_TEMPLATES.has(item.template))) &&
+          (item.template === 'all' || REPORT_TEMPLATES.has(item.template)) &&
+          (item.metric === undefined || ['health', 'coverage'].includes(item.metric))) &&
         new Set(value.map(item => item.name.toLocaleLowerCase())).size === value.length;
     }
 
@@ -6897,7 +7058,7 @@
           const data = JSON.parse(stored);
           if (data?.schema !== REPORT_HISTORY_TREND_PRESET_SCHEMA || Object.keys(data).length !== 2 ||
               !validTrendPresetList(data.entries)) throw new Error();
-          trendPresets = data.entries;
+          trendPresets = data.entries.map(item => ({ metric: 'health', ...item }));
         }
         trendPresetSnapshot = stored;
         pendingTrendPreset = '';
@@ -6905,6 +7066,10 @@
         trendPresets = [];
         trendPresetSnapshot = undefined;
       }
+      trendPresetSharePreviewData = null;
+      trendPresetShareCode = '';
+      trendPresetShareOutput.value = '';
+      trendPresetSharePreview.replaceChildren();
       renderTrendPresets(message);
     }
 
@@ -6915,7 +7080,7 @@
     function renderTrendPresets(message = '') {
       const chosen = trendPresetPicker.value;
       trendPresetPicker.replaceChildren(...[['', trendPresets.length ? '选择趋势预设' : '暂无已保存预设'],
-        ...trendPresets.map(item => [item.name, `${item.name} · ${item.window} 日 · ${item.template}`])]
+        ...trendPresets.map(item => [item.name, `${item.name} · ${item.window} 日 · ${item.metric === 'coverage' ? '覆盖率' : '健康率'} · ${item.template}`])]
         .map(([value, text]) => {
           const option = create('option');
           option.value = value;
@@ -6936,21 +7101,28 @@
       trendPresetDelete.disabled = locked || !entry;
       trendPresetDelete.textContent = pendingTrendPreset ? '确认删除趋势预设' : '删除趋势预设';
       trendPresetRefresh.disabled = !trendPresetKey;
+      trendPresetShareSelected.disabled = locked || !entry;
+      trendPresetShareAll.disabled = locked || !trendPresets.length;
+      trendPresetShareCopy.disabled = locked || !trendPresetShareCode || trendPresetShareOutput.value !== trendPresetShareCode;
+      trendPresetSharePreviewButton.disabled = locked || !trendPresetShareInput.value.trim();
+      trendPresetShareApplyButton.disabled = locked || !trendPresetSharePreviewCurrent() ||
+        !trendPresetSharePreviewData?.hasChanges || !trendPresetSharePreviewData?.valid;
       trendPresetStatus.textContent = locked ? '趋势预设不可读取或账号不可用；原存档保留且不覆盖。'
         : message || (pendingTrendPreset ? `再次确认删除“${pendingTrendPreset}”；按 Esc 可取消。`
           : duplicate ? '趋势预设名称已存在；请使用新名称，保存不会覆盖已有条件。'
             : !draft ? '填写有效名称并选择有效分组和趋势窗口后，可保存趋势预设。'
               : full ? `本机趋势预设已满 ${REPORT_HISTORY_TREND_PRESET_LIMIT} 份；删除已有预设后再保存。`
-                : `本机已保存 ${trendPresets.length}/${REPORT_HISTORY_TREND_PRESET_LIMIT} 份趋势条件；仅包含分组与窗口选择，不导出历史名称。`);
+                : `本机已保存 ${trendPresets.length}/${REPORT_HISTORY_TREND_PRESET_LIMIT} 份趋势条件；仅包含分组、指标和窗口选择，不导出历史名称。`);
     }
 
     function captureTrendPreset(nameValue) {
       const name = safeReportTemplateName(nameValue);
       if (!name || name !== nameValue.trim() || !healthGroup.value || !['0', '7', '30'].includes(healthWindow.value) ||
           !['7', '30'].includes(healthPeriodWindow.value) || !['7', '30'].includes(templateTrendWindow.value) ||
-          (templateTrendFilter.value !== 'all' && !REPORT_TEMPLATES.has(templateTrendFilter.value))) return null;
+          (templateTrendFilter.value !== 'all' && !REPORT_TEMPLATES.has(templateTrendFilter.value)) ||
+          !['health', 'coverage'].includes(healthMetric.value)) return null;
       return { name, group: healthGroup.value, window: healthWindow.value, period: healthPeriodWindow.value,
-        templateWindow: templateTrendWindow.value, template: templateTrendFilter.value };
+        templateWindow: templateTrendWindow.value, template: templateTrendFilter.value, metric: healthMetric.value };
     }
 
     function writeTrendPresets(next, message) {
@@ -6969,12 +7141,145 @@
         trendPresetSnapshot = serialized;
         trendPresets = next;
         pendingTrendPreset = '';
+        trendPresetSharePreviewData = null;
+        trendPresetSharePreview.replaceChildren();
+        trendPresetShareCode = '';
+        trendPresetShareOutput.value = '';
         renderTrendPresets(message);
         return true;
       } catch {
         renderTrendPresets('本机保存失败；趋势预设原存档保持不变。');
         return false;
       }
+    }
+
+    function makeTrendPresetShareCode(items) {
+      return REPORT_HISTORY_TREND_SHARE_PREFIX + encodeURIComponent(JSON.stringify({
+        schema: REPORT_HISTORY_TREND_SHARE_SCHEMA, version: 1,
+        entries: items.map(({ name, group, window, period, templateWindow, template, metric }) =>
+          ({ name, group, window, period, templateWindow, template, metric: metric || 'health' })),
+      }));
+    }
+
+    function parseTrendPresetShareCode(code) {
+      if (typeof code !== 'string' || code.length > REPORT_HISTORY_TREND_SHARE_LIMIT ||
+          !code.startsWith(REPORT_HISTORY_TREND_SHARE_PREFIX)) return null;
+      try {
+        const raw = decodeURIComponent(code.slice(REPORT_HISTORY_TREND_SHARE_PREFIX.length));
+        if (raw.length > REPORT_HISTORY_TREND_PRESET_SIZE) return null;
+        const data = JSON.parse(raw);
+        if (!data || Object.keys(data).sort().join(',') !== ['entries', 'schema', 'version'].sort().join(',') ||
+            data.schema !== REPORT_HISTORY_TREND_SHARE_SCHEMA || data.version !== 1 ||
+            !validTrendPresetList(data.entries) || !data.entries.length) return null;
+        return data.entries.map(item => ({ metric: 'health', ...item }));
+      } catch { return null; }
+    }
+
+    function clearTrendPresetSharePreview(message = '') {
+      trendPresetSharePreviewData = null;
+      trendPresetSharePreview.replaceChildren();
+      trendPresetShareApplyButton.disabled = true;
+      if (message) trendPresetShareStatus.textContent = message;
+      renderTrendPresets();
+    }
+
+    function trendPresetSharePreviewCurrent() {
+      return Boolean(trendPresetSharePreviewData && trendPresetSharePreviewData.code === trendPresetShareInput.value.trim() &&
+        trendPresetSharePreviewData.mode === trendPresetShareMode.value &&
+        trendPresetSharePreviewData.snapshot === trendPresetSnapshot && trendPresetSharePreviewData.snapshot !== undefined);
+    }
+
+    function previewTrendPresetShare() {
+      if (!ready(trendPresetSharePreviewButton) || trendPresetSnapshot === undefined) {
+        clearTrendPresetSharePreview('无法核对本机趋势预设；请重新读取后再预览。');
+        return;
+      }
+      try {
+        if (globalThis.localStorage.getItem(trendPresetKey) !== trendPresetSnapshot) {
+          readTrendPresets('检测到其他标签页更改趋势预设；已载入最新内容，请重新预览。');
+          return;
+        }
+      } catch {
+        clearTrendPresetSharePreview('无法读取本机趋势预设；原存档保持不变。');
+        return;
+      }
+      const code = trendPresetShareInput.value.trim();
+      const incoming = parseTrendPresetShareCode(code);
+      clearTrendPresetSharePreview();
+      if (!incoming) {
+        trendPresetShareStatus.textContent = code.length > REPORT_HISTORY_TREND_SHARE_LIMIT
+          ? '趋势预设分享码超过长度限制；本机预设未更改。'
+          : '趋势预设分享码版本或内容无效；本机预设未更改。';
+        return;
+      }
+      const mode = trendPresetShareMode.value;
+      if (!['keep', 'replace'].includes(mode)) {
+        trendPresetShareStatus.textContent = '同名取舍方式无效；本机预设未更改。';
+        return;
+      }
+      const next = trendPresets.map(item => ({ ...item }));
+      let added = 0;
+      let replaced = 0;
+      const availableGroups = new Set(entries.flatMap(entry => entry.groups.map(group => `${group.group_type}:${group.group}`)));
+      const lines = [];
+      for (const item of incoming) {
+        const existing = trendPresets.find(record => record.name.toLocaleLowerCase() === item.name.toLocaleLowerCase());
+        const index = next.findIndex(record => record.name.toLocaleLowerCase() === item.name.toLocaleLowerCase());
+        const outcome = index < 0 ? '新增' : mode === 'keep' ? '保留本机同名项' : '替换本机同名项';
+        if (index < 0) {
+          next.push({ ...item });
+          added++;
+        } else if (mode === 'replace') {
+          next[index] = { ...item };
+          replaced++;
+        }
+        const groupStatus = availableGroups.has(item.group) ? '分组可用' : '分组未在本机历史中；应用时会提示回退';
+        const condition = value => `分组 ${value.group} · 指标 ${value.metric === 'coverage' ? '来源评估覆盖率' : '健康率'} · 历史 ${value.window === '0' ? '全部' : value.window} 日 · 周期 ${value.period} 日 · 模板趋势 ${value.templateWindow} 日 · 模板 ${value.template}`;
+        lines.push(`${item.name} · ${outcome} · 分享条件：${condition(item)}${existing ? ` · 本机条件：${condition(existing)}` : ''} · ${groupStatus}`);
+      }
+      const serialized = JSON.stringify({ schema: REPORT_HISTORY_TREND_PRESET_SCHEMA, entries: next });
+      const valid = validTrendPresetList(next) && serialized.length <= REPORT_HISTORY_TREND_PRESET_SIZE;
+      const heading = create('strong');
+      heading.textContent = `分享 ${incoming.length} 份 · 本机 ${trendPresets.length} 份 · 导入后 ${next.length} 份 · 新增 ${added} · 替换 ${replaced}`;
+      trendPresetSharePreview.replaceChildren(heading, ...lines.map(text => {
+        const item = create('span');
+        item.textContent = text;
+        return item;
+      }));
+      trendPresetSharePreviewData = { code, mode, snapshot: trendPresetSnapshot, incoming, next,
+        imported: added + replaced, hasChanges: added + replaced > 0, valid };
+      if (!valid) trendPresetShareStatus.textContent = `导入后超过 ${REPORT_HISTORY_TREND_PRESET_LIMIT} 份或存储容量；请清理本机预设后重试。`;
+      else if (!added && !replaced) trendPresetShareStatus.textContent = '所选同名取舍不会改变本机预设；可改为替换同名项。';
+      else trendPresetShareStatus.textContent = '请核对名称、分组和同名处理；组键可能敏感，确认前不会写入本机。';
+      renderTrendPresets();
+      trendPresetShareApplyButton.disabled = !valid || !added && !replaced || !trendPresetSharePreviewCurrent();
+      trendPresetShareApplyButton.focus();
+    }
+
+    function shareTrendPresets(items, button) {
+      if (!ready(button) || !items.length || trendPresetSnapshot === undefined) return;
+      try {
+        if (globalThis.localStorage.getItem(trendPresetKey) !== trendPresetSnapshot) {
+          readTrendPresets('检测到其他标签页更改趋势预设；已载入最新内容，请重新生成分享码。');
+          trendPresetShareStatus.textContent = '本机预设已变化，未生成旧版本分享码。';
+          return;
+        }
+      } catch {
+        trendPresetShareStatus.textContent = '无法读取本机趋势预设；未生成分享码。';
+        return;
+      }
+      const code = makeTrendPresetShareCode(items);
+      if (code.length > REPORT_HISTORY_TREND_SHARE_LIMIT ||
+          JSON.stringify({ schema: REPORT_HISTORY_TREND_SHARE_SCHEMA, version: 1, entries: items }).length > REPORT_HISTORY_TREND_PRESET_SIZE) {
+        trendPresetShareStatus.textContent = '分享码超过安全长度；请减少分享预设后重试。';
+        return;
+      }
+      trendPresetShareCode = code;
+      trendPresetShareOutput.value = code;
+      trendPresetShareStatus.textContent = `已生成 ${items.length} 份健康趋势预设分享码；码中包含预设名和组键，不含历史数据。`;
+      renderTrendPresets();
+      trendPresetShareOutput.focus();
+      trendPresetShareOutput.select?.();
     }
 
     function historyExportFilters() {
@@ -7514,6 +7819,7 @@
       healthGroup.value = entry.group;
       healthWindow.value = entry.window;
       healthPeriodWindow.value = entry.period;
+      healthMetric.value = entry.metric || 'health';
       templateTrendWindow.value = entry.templateWindow;
       templateTrendFilter.value = entry.template;
       const hasGroup = [...healthGroup.children].some(option => option.value === entry.group);
@@ -7542,6 +7848,136 @@
       if (!ready(trendPresetRefresh)) return;
       readTrendPresets('已重新读取本机趋势预设。');
     });
+    trendPresetShareSelected.addEventListener('click', () => {
+      const entry = selectedTrendPreset();
+      if (entry) shareTrendPresets([entry], trendPresetShareSelected);
+    });
+    trendPresetShareAll.addEventListener('click', () => shareTrendPresets(trendPresets, trendPresetShareAll));
+    trendPresetShareCopy.addEventListener('click', async () => {
+      if (!ready(trendPresetShareCopy) || !trendPresetShareCode ||
+          trendPresetShareOutput.value !== trendPresetShareCode) return;
+      try {
+        await globalThis.navigator.clipboard.writeText(trendPresetShareCode);
+        if (ready(trendPresetShareCopy) && trendPresetShareOutput.value === trendPresetShareCode) {
+          trendPresetShareStatus.textContent = '已复制趋势预设分享码；接收方需先预览并确认。';
+        }
+      } catch {
+        trendPresetShareOutput.focus();
+        trendPresetShareOutput.select?.();
+        trendPresetShareStatus.textContent = '剪贴板不可用，请手动复制已选中的趋势预设分享码。';
+      }
+    });
+    trendPresetShareInput.addEventListener('input', () => {
+      clearTrendPresetSharePreview(trendPresetShareInput.value ? '分享码已变化，请重新预览。' : '');
+    });
+    trendPresetShareMode.addEventListener('change', () => {
+      clearTrendPresetSharePreview('同名处理方式已变化，请重新预览。');
+    });
+    trendPresetSharePreviewButton.addEventListener('click', previewTrendPresetShare);
+    trendPresetShareApplyButton.addEventListener('click', () => {
+      const pendingImport = trendPresetSharePreviewData;
+      if (!ready(trendPresetShareApplyButton) || !pendingImport || !pendingImport.valid || !pendingImport.hasChanges) return;
+      if (!trendPresetSharePreviewCurrent()) {
+        clearTrendPresetSharePreview('趋势预设或分享预览已变化；导入已取消，请重新读取并预览。');
+        return;
+      }
+      if (writeTrendPresets(pendingImport.next,
+        `已导入 ${pendingImport.imported} 份趋势预设；本机历史和当前趋势筛选保持不变。`)) {
+        trendPresetShareInput.value = '';
+        trendPresetShareStatus.textContent = `已导入 ${pendingImport.imported} 份趋势预设；本机历史和当前趋势筛选保持不变。`;
+        trendPresetShareInput.focus();
+      }
+    });
+
+    function healthTrendData() {
+      const groups = new Map(entries.flatMap(entry => entry.groups.map(group => [`${group.group_type}:${group.group}`, group])));
+      const group = groups.get(healthGroup.value);
+      const groupKey = healthGroup.value;
+      const metric = healthMetric.value;
+      const days = ['0', '7', '30'].includes(healthWindow.value) ? Number(healthWindow.value) : null;
+      if (!group || !groupKey || days === null || !['health', 'coverage'].includes(metric)) return null;
+      const timed = entries.filter(entry => entry.current.observed_at_utc !== null)
+        .sort((left, right) => Date.parse(left.current.observed_at_utc) - Date.parse(right.current.observed_at_utc));
+      const latest = timed.length ? Date.parse(timed.at(-1).current.observed_at_utc) : 0;
+      const visible = timed.filter(entry => !days || Date.parse(entry.current.observed_at_utc) >= latest - days * DAY);
+      const rows = visible.map((entry, index) => {
+        const savedGroup = entry.groups.find(item => `${item.group_type}:${item.group}` === groupKey);
+        const value = savedGroup?.current;
+        const status = savedGroup ? value?.status || savedGroup.status
+          : entry.omitted_groups ? '省略未存档' : '未包含';
+        const countsAvailable = value && value.status !== '缺测';
+        const healthy = countsAvailable ? value.healthy_sources : null;
+        const assessed = countsAvailable ? value.assessed_sources : null;
+        const unknown = countsAvailable ? value.unknown_sources : null;
+        const denominator = assessed !== null && unknown !== null && integer(assessed + unknown) ? assessed + unknown : null;
+        const healthPercent = status === '已评估' ? value.health_percent : null;
+        const coveragePercent = denominator > 0 ? Math.round(assessed * 100 / denominator) : null;
+        return { sample_index: index + 1, observed_at_utc: entry.current.observed_at_utc,
+          coverage_state: status, healthy_sources: healthy, assessed_sources: assessed, unknown_sources: unknown,
+          health_percent: healthPercent, coverage_percent: coveragePercent,
+          metric_value: metric === 'health' ? healthPercent : coveragePercent, history_entry: entry };
+      });
+      const metricValues = rows.map(row => row.metric_value).filter(value => Number.isFinite(value));
+      const sortedValues = [...metricValues].sort((left, right) => left - right);
+      const median = sortedValues.length ? sortedValues.length % 2
+        ? sortedValues[(sortedValues.length - 1) / 2]
+        : Math.round((sortedValues[sortedValues.length / 2 - 1] + sortedValues[sortedValues.length / 2]) / 2 * 100) / 100 : null;
+      const mean = metricValues.length ? Math.round(metricValues.reduce((sum, value) => sum + value, 0) / metricValues.length * 100) / 100 : null;
+      const points = rows.map(row => Date.parse(row.observed_at_utc)).filter(Number.isFinite);
+      const intervals = points.slice(1).map((time, index) => (time - points[index]) / 3600000).filter(value => value >= 0);
+      const first = rows.find(row => row.metric_value !== null)?.metric_value ?? null;
+      const last = [...rows].reverse().find(row => row.metric_value !== null)?.metric_value ?? null;
+      const statuses = rows.reduce((result, row) => {
+        result[row.coverage_state] = (result[row.coverage_state] || 0) + 1;
+        return result;
+      }, {});
+      const summary = { sample_count: rows.length, metric_samples: metricValues.length,
+        evaluated_snapshots: statuses['已评估'] || 0, pending_snapshots: statuses['待评估'] || 0,
+        missing_snapshots: statuses['缺测'] || 0, unobserved_snapshots: (statuses['未包含'] || 0) + (statuses['省略未存档'] || 0),
+        minimum_percent: sortedValues.length ? sortedValues[0] : null,
+        maximum_percent: sortedValues.length ? sortedValues.at(-1) : null, mean_percent: mean, median_percent: median,
+        first_percent: first, last_percent: last, change_percentage_points: first === null || last === null ? null : last - first,
+        mean_interval_hours: intervals.length ? Math.round(intervals.reduce((sum, value) => sum + value, 0) / intervals.length * 100) / 100 : null,
+        maximum_interval_hours: intervals.length ? Math.max(...intervals) : null, status_counts: statuses };
+      return { schema: 'subhub.group-health-history-trend.v1', version: 1,
+        group: { name: group.group, type: group.group_type }, metric, metric_label: metric === 'health' ? '健康率' : '来源评估覆盖率',
+        window_days: days || null, window_definition: days ? `从最新有效 UTC 观察时间回看 ${days} 日` : '全部保留历史',
+        excluded_unknown_time_snapshots: entries.length - timed.length, retained_snapshots: entries.length,
+        coverage_definition: '来源评估覆盖率 = 已评估来源数 /（已评估来源数 + 待评估来源数）；缺测、未包含和省略组为 null，不补零',
+        summary, rows };
+    }
+
+    function healthTrendCsv(data) {
+      const columns = ['schema', 'version', 'group_name', 'group_type', 'metric', 'window_days', 'window_definition',
+        'coverage_definition', 'retained_snapshots', 'excluded_unknown_time_snapshots', 'summary_json', 'sample_index', 'observed_at_utc',
+        'coverage_state', 'healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percent', 'coverage_percent', 'metric_value'];
+      const metadata = [data.schema, data.version, data.group.name, data.group.type, data.metric, data.window_days,
+        data.window_definition, data.coverage_definition, data.retained_snapshots,
+        data.excluded_unknown_time_snapshots, JSON.stringify(data.summary)];
+      return `\ufeff${columns.join(',')}\r\n${data.rows.map(row => [
+        ...metadata, row.sample_index, row.observed_at_utc, row.coverage_state, row.healthy_sources,
+        row.assessed_sources, row.unknown_sources, row.health_percent, row.coverage_percent, row.metric_value,
+      ].map(csvCell).join(',')).join('\r\n')}\r\n`;
+    }
+
+    function exportHealthTrend(format, button) {
+      if (!ready(button)) return;
+      if (!historyUnchanged()) {
+        healthTrendExportStatus.textContent = '本机历史已变化或无法核对；已取消旧趋势下载，请重新读取。';
+        return;
+      }
+      const data = healthTrendData();
+      if (!data?.rows.length) return;
+      const exportData = { ...data, rows: data.rows.map(({ history_entry, ...row }) => row) };
+      try {
+        const started = downloadExport(format, exportData, 'subhub-group-health-history-trend', healthTrendCsv);
+        healthTrendExportStatus.textContent = started
+          ? `已发起趋势覆盖 ${format.toUpperCase()} 下载；数据仅来自本机最多 ${REPORT_COMPARISON_HISTORY_LIMIT} 份留存快照，文件包含组名和健康/覆盖数字。`
+          : '当前浏览器不支持文件下载。';
+      } catch {
+        healthTrendExportStatus.textContent = '趋势覆盖导出失败；本机历史未更改，请检查浏览器下载权限后重试。';
+      }
+    }
 
     function renderHealthTrend() {
       const chosen = healthGroup.value;
@@ -7553,46 +7989,51 @@
         return option;
       }));
       healthGroup.value = groups.has(chosen) ? chosen : groups.keys().next().value || '';
-      healthGroup.disabled = healthWindow.disabled = healthPeriodWindow.disabled = !groups.size;
+      healthGroup.disabled = healthWindow.disabled = healthPeriodWindow.disabled = healthMetric.disabled = !groups.size;
       healthChart.replaceChildren();
       healthTableBody.replaceChildren();
       const timed = entries.filter(entry => entry.current.observed_at_utc !== null)
         .sort((left, right) => Date.parse(left.current.observed_at_utc) - Date.parse(right.current.observed_at_utc));
       renderHealthPeriod(timed);
-      const latest = timed.length ? Date.parse(timed.at(-1).current.observed_at_utc) : 0;
-      const days = ['0', '7', '30'].includes(healthWindow.value) ? Number(healthWindow.value) : 0;
-      const visible = timed.filter(entry => !days || Date.parse(entry.current.observed_at_utc) >= latest - days * DAY);
-      if (!groups.size || !visible.length) {
+      const data = healthTrendData();
+      const locked = !key || snapshot === undefined || !current();
+      for (const button of healthTrendExportButtons.values()) button.disabled = locked || !data?.rows.length;
+      if (!groups.size || !data?.rows.length) {
         healthSummary.textContent = entries.length ? '没有带有效观察时间的快照；未知时间不参与趋势。' : '保存或接收快照后可查看组级趋势。';
+        healthTrendStatistics.textContent = '没有可计算的历史趋势统计；无选组、空历史和未知观察时间均不会补成零值。';
         healthDetails.hidden = true;
         return;
       }
       healthDetails.hidden = false;
-      const points = visible.map(entry => {
-        const group = entry.groups.find(group => `${group.group_type}:${group.group}` === healthGroup.value);
-        const value = group?.current;
+      const label = data.metric_label;
+      const metricRows = data.rows.filter(row => row.metric_value !== null);
+      const change = data.summary.change_percentage_points === null ? '首尾至少一侧无可计算指标，不比较变化'
+        : `首尾${label}变化 ${data.summary.change_percentage_points > 0 ? '+' : ''}${data.summary.change_percentage_points} 个百分点`;
+      const sampleLabel = data.metric === 'health' ? '份有已评估数据' : `份有可计算${label}`;
+      const description = `${groups.get(healthGroup.value).group}组 · ${metricRows.length}/${data.rows.length} ${sampleLabel} · ${change}`;
+      healthSummary.textContent = `${description}。另有 ${data.excluded_unknown_time_snapshots} 份观察时间未知。按 UTC 观察时间排序，同一时刻保留保存顺序；等距绘制不代表等间隔，缺测和待评估处断线，成员可能不同。`;
+      const intervalText = data.summary.mean_interval_hours === null ? '间隔不可计算'
+        : `平均间隔 ${data.summary.mean_interval_hours} 小时，最大间隔 ${data.summary.maximum_interval_hours} 小时`;
+      healthTrendStatistics.textContent = `${label}统计 · 最小 ${data.summary.minimum_percent ?? '不可计算'}% · 最大 ${data.summary.maximum_percent ?? '不可计算'}% · 平均 ${data.summary.mean_percent ?? '不可计算'}% · 中位 ${data.summary.median_percent ?? '不可计算'}% · 已评估 ${data.summary.evaluated_snapshots} 份 · 待评估 ${data.summary.pending_snapshots} 份 · 缺测 ${data.summary.missing_snapshots} 份 · 未包含/省略 ${data.summary.unobserved_snapshots} 份 · ${intervalText}。只计算有效点。`;
+      for (const sample of data.rows) {
+        const entry = sample.history_entry;
         const row = create('tr');
         const heading = create('th');
         heading.setAttribute('scope', 'row');
-        heading.textContent = `${entry.name} · ${entry.current.observed_at_utc.replace('T', ' ').replace('Z', ' UTC')}`;
+        heading.textContent = `${sample.sample_index} · ${sample.observed_at_utc.replace('T', ' ').replace('Z', ' UTC')}`;
         const counts = create('td');
-        counts.textContent = value ? snapshotLabel(value) : group ? group.status : '该快照未包含此组';
+        const value = entry.groups.find(group => `${group.group_type}:${group.group}` === healthGroup.value)?.current;
+        counts.textContent = value ? snapshotLabel(value) : sample.coverage_state;
         const coverage = create('td');
-        const total = value && integer(value.assessed_sources + value.unknown_sources) ? value.assessed_sources + value.unknown_sources : 0;
-        coverage.textContent = total ? `${value.assessed_sources}/${total}（${Math.round(value.assessed_sources / total * 100)}%）` : '无可计算覆盖';
+        const total = sample.assessed_sources !== null && sample.unknown_sources !== null
+          ? sample.assessed_sources + sample.unknown_sources : null;
+        coverage.textContent = total > 0 ? `${sample.assessed_sources}/${total}（${sample.coverage_percent}%）` : '无可计算覆盖';
         row.append(heading, counts, coverage);
         healthTableBody.appendChild(row);
-        return { percent: value?.status === '已评估' ? value.health_percent : null };
-      });
-      const assessed = points.filter(point => point.percent !== null).length;
-      const first = points[0].percent;
-      const last = points.at(-1).percent;
-      const delta = first === null || last === null ? '首尾至少一侧未评估，不计算差值' : `首尾健康率变化 ${last - first > 0 ? '+' : ''}${last - first} 个百分点`;
-      const description = `${groups.get(healthGroup.value).group}组 · ${assessed}/${visible.length} 份有已评估数据 · ${delta}`;
-      healthSummary.textContent = `${description}。另有 ${entries.length - timed.length} 份观察时间未知。按 UTC 观察时间排序，同一时刻保留保存顺序；等距绘制不代表等间隔，缺测和待评估处断线，成员可能不同。`;
-      if (assessed) {
-        const svg = trendPlot(`${description}。完整时间、计数与覆盖见逐快照表格。`);
-        plotSeries(svg, points);
+      }
+      if (metricRows.length) {
+        const svg = trendPlot(`${description}。完整时间、状态、计数与评估覆盖可导出 JSON 或 CSV。`);
+        plotSeries(svg, data.rows.map(row => ({ percent: row.metric_value })));
         healthChart.appendChild(svg);
       }
     }
@@ -7928,16 +8369,24 @@
     });
     healthGroup.addEventListener('change', () => {
       if (!ready(healthGroup)) return;
+      healthTrendExportStatus.textContent = '趋势分组已更新；下载只会包含当前组。';
       renderHealthTrend();
       renderTrendPresets();
     });
     healthWindow.addEventListener('change', () => {
       if (!ready(healthWindow)) return;
+      healthTrendExportStatus.textContent = '趋势时间窗已更新；下载只会包含当前范围。';
       renderHealthTrend();
       renderTrendPresets();
     });
     healthPeriodWindow.addEventListener('change', () => {
       if (!ready(healthPeriodWindow)) return;
+      renderHealthTrend();
+      renderTrendPresets();
+    });
+    healthMetric.addEventListener('change', () => {
+      if (!ready(healthMetric)) return;
+      healthTrendExportStatus.textContent = '趋势指标已更新；导出将只包含当前组和时间窗。';
       renderHealthTrend();
       renderTrendPresets();
     });
