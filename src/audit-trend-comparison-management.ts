@@ -161,6 +161,37 @@ export function manageAuditTrendComparisons(input: unknown, commandInput: unknow
     if (comparisons.length >= AUDIT_TREND_COMPARISON_LIMITS.comparisons) invalid('审计趋势比较数量已达上限');
     result = { id, name, leftId, rightId: rightId as string, revision: 1, createdAt: nowMs, updatedAt: nowMs };
     comparisons.push(result);
+  } else if (action === 'create-many') {
+    commandRecord(command, [...baseCommandKeys, 'confirmed', 'comparisons']);
+    if (command.confirmed !== true || !Array.isArray(command.comparisons) || command.comparisons.length < 1 ||
+        command.comparisons.length > AUDIT_TREND_COMPARISON_LIMITS.comparisons) {
+      invalid('批量创建必须明确确认并包含有效比较');
+    }
+    if (read.state.revision >= Number.MAX_SAFE_INTEGER) invalid('审计趋势比较状态版本已达上限');
+    if (comparisons.length + command.comparisons.length > AUDIT_TREND_COMPARISON_LIMITS.comparisons) {
+      invalid('审计趋势比较数量已达上限');
+    }
+    const targets: AuditTrendComparisonDefinition[] = [];
+    const targetIds = new Set<string>();
+    for (const value of command.comparisons) {
+      if (!isRecord(value) || Object.keys(value).some(key => !['id', 'name', 'leftId', 'rightId'].includes(key)) ||
+          typeof value.id !== 'string' || !idPattern.test(value.id) || !validName(value.name)) {
+        invalid('审计趋势比较批量创建项目无效');
+      }
+      const id = value.id as string;
+      const name = value.name as string;
+      const leftId = value.leftId;
+      const rightId = value.rightId;
+      if (targetIds.has(id)) invalid('审计趋势比较批量创建编号重复');
+      targetIds.add(id);
+      if (comparisons.some(definition => definition.id === id)) invalid('审计趋势比较编号已存在');
+      validatePair(leftId, rightId);
+      targets.push({ id, name, leftId, rightId: rightId as string,
+        revision: 1, createdAt: nowMs, updatedAt: nowMs });
+    }
+    const state: AuditTrendComparisonState = { version: 1, revision: read.state.revision + 1,
+      comparisons: [...read.state.comparisons, ...targets].sort((left, right) => left.id.localeCompare(right.id)) };
+    return { state, changed: true, result: { action, created: targets, stateRevision: state.revision } };
   } else if (action === 'update') {
     commandRecord(command, [...baseCommandKeys, 'id', 'expectedRevision', 'name', 'leftId', 'rightId']);
     const index = definitionFor(command.id);

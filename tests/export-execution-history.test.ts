@@ -129,6 +129,8 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
     'scope=statistics&groupBy=durationBand,byteBand,durationBand',
     'scope=statistics&groupBy=status,status', 'scope=statistics&groupBy=status,unknown',
     'scope=statistics&groupBy=status,outcome,format,reason', 'scope=statistics&groupBy=',
+    'idFrom=1', 'idThrough=2', 'idFrom=0&idThrough=2', 'idFrom=2&idThrough=1',
+    'idFrom=01&idThrough=2', 'idFrom=1&idThrough=9007199254740992', 'idFrom=1&idFrom=2&idThrough=3',
     'from=2026-06-19T10:00:00.000Z', 'through=2026-06-19T10:00:00.000Z',
     'from=2026-02-30T10:00:00.000Z&through=2026-06-19T10:00:00.000Z',
     'from=2026-06-20T10:00:00.000Z&through=2026-06-19T10:00:00.000Z',
@@ -342,6 +344,59 @@ test('history pagination exposes an exclusive cursor and keeps trend totals inde
   assert.deepEqual(next.entries.map(entry => entry.id), [1]);
   assert.equal(next.nextBefore, null);
   assert.equal(next.summary.attempts, 3);
+});
+
+test('inclusive sequence ranges constrain pages, comparisons, aggregates, and all export formats', () => {
+  const previous = Date.UTC(2026, 5, 19, 12);
+  const current = Date.UTC(2026, 5, 20, 12);
+  let state: unknown = null;
+  state = append(state, completed, previous - 1_000);
+  state = append(state, rejected, previous);
+  state = append(state, completed, current - 3_000);
+  state = append(state, { ...rejected, format: 'singbox', selectedCount: 1 }, current - 2_000);
+  state = append(state, completed, current - 1_000);
+
+  const firstQuery = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=2&limit=1&idFrom=2&idThrough=4'));
+  const first = exportExecutionHistoryView(state, firstQuery, now);
+  assert.deepEqual(first.entries.map(entry => entry.id), [4]);
+  assert.equal(first.nextBefore, '4');
+  assert.equal(first.matchingEntries, 3);
+  assert.equal(first.summary.attempts, 3);
+  assert.deepEqual(first.filters, { exportFormat: null, idFrom: 2, idThrough: 4, status: null, outcome: null,
+    reason: null, minDurationMs: null, maxDurationMs: null });
+
+  const next = exportExecutionHistoryView(state, parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=2&limit=2&idFrom=2&idThrough=4&before=4')), now);
+  assert.deepEqual(next.entries.map(entry => entry.id), [3, 2]);
+  assert.equal(next.nextBefore, null);
+  assert.equal(next.summary.attempts, 3);
+
+  const comparisonQuery = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&scope=summary&compare=previous&idFrom=1&idThrough=4'));
+  const compared = exportExecutionHistoryView(state, comparisonQuery, now);
+  assert.equal(compared.comparison?.complete, true);
+  assert.equal(compared.comparison?.current.attempts, 2);
+  assert.equal(compared.comparison?.previous.attempts, 2);
+
+  const attachmentQuery = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=2&scope=statistics&groupBy=format&idFrom=2&idThrough=4&format=json'));
+  const json = JSON.parse(exportExecutionHistoryDownload(state, attachmentQuery, now).text);
+  const ndjson = exportExecutionHistoryDownload(state, { ...attachmentQuery, format: 'ndjson' }, now).text.trimEnd()
+    .split('\n').map(line => JSON.parse(line));
+  const csvRows = exportExecutionHistoryDownload(state, { ...attachmentQuery, format: 'csv' }, now).text.slice(1)
+    .trimEnd().split('\r\n').map(parseCsvRow);
+  assert.deepEqual(json.filters, { exportFormat: null, idFrom: 2, idThrough: 4, status: null, outcome: null,
+    reason: null, minDurationMs: null, maxDurationMs: null });
+  assert.equal(json.summary.attempts, 3);
+  assert.deepEqual(ndjson[0].filters, json.filters);
+  assert.deepEqual(ndjson.filter(row => row.type === 'statistic').map(row => [row.key, row.attempts]),
+    json.statistics.groups.map((row: { key: string; attempts: number }) => [row.key, row.attempts]));
+  const csvHeaders = csvRows[0];
+  assert.deepEqual(JSON.parse(csvRows[1][csvHeaders.indexOf('filters')]), json.filters);
+  assert.deepEqual(csvRows.slice(1).filter(row => row[csvHeaders.indexOf('record_type')] === 'statistic')
+    .map(row => [row[csvHeaders.indexOf('statistic_key')], Number(row[csvHeaders.indexOf('attempts')])]),
+    json.statistics.groups.map((row: { key: string; attempts: number }) => [row.key, row.attempts]));
 });
 
 test('outcome, rejection reason and duration filters consistently constrain entries and trend aggregates', () => {

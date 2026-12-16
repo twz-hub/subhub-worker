@@ -45,6 +45,8 @@ export interface ExportExecutionHistoryQuery {
   days: number;
   fromAt?: number;
   throughAt?: number;
+  idFrom?: number;
+  idThrough?: number;
   limit: number;
   before: number | null;
   exportFormat: ExportCompatibilityFormat | null;
@@ -186,6 +188,7 @@ function parseUtcInstant(value: string | null): number | null {
 export function parseExportExecutionHistoryQuery(params: URLSearchParams): ExportExecutionHistoryQuery {
   const allowed = new Set(['days', 'from', 'through', 'limit', 'before', 'exportFormat', 'status', 'outcome', 'reason',
     'exportFormats',
+    'idFrom', 'idThrough',
     'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
     'format', 'scope', 'compare', 'groupBy']);
   let invalid = false;
@@ -195,6 +198,10 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
   const throughText = params.get('through');
   const fromAt = parseUtcInstant(fromText);
   const throughAt = parseUtcInstant(throughText);
+  const idFromText = params.get('idFrom');
+  const idThroughText = params.get('idThrough');
+  const idFrom = idFromText === null ? null : Number(idFromText);
+  const idThrough = idThroughText === null ? null : Number(idThroughText);
   const exactWindow = fromText !== null || throughText !== null;
   const exactDays = exactWindow && fromAt !== null && throughAt !== null
     ? Math.floor(throughAt / 86_400_000) - Math.floor(fromAt / 86_400_000) + 1 : null;
@@ -248,9 +255,14 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
       scope !== null && scope !== 'full' && scope !== 'summary' && scope !== 'statistics' ||
     compare !== null && compare !== 'previous' || compare !== null && beforeText !== null ||
       groupByValue !== null && groupBy === null ||
-      groupBy !== null && scope !== 'statistics') return rejectQuery();
+      groupBy !== null && scope !== 'statistics' ||
+      (idFromText === null) !== (idThroughText === null) ||
+      idFromText !== null && (!/^[1-9]\d{0,15}$/.test(idFromText) || !Number.isSafeInteger(idFrom)) ||
+      idThroughText !== null && (!/^[1-9]\d{0,15}$/.test(idThroughText) || !Number.isSafeInteger(idThrough)) ||
+      idFrom !== null && idThrough !== null && idFrom > idThrough) return rejectQuery();
   return { days: exactWindow ? exactDays! : Number(daysText),
     ...(exactWindow ? { fromAt: fromAt!, throughAt: throughAt! } : {}),
+    ...(idFrom === null ? {} : { idFrom: idFrom!, idThrough: idThrough! }),
     limit: Number(limitText), before: beforeText === null ? null : Number(beforeText),
     exportFormat: exportFormat as ExportCompatibilityFormat | null, status: status as 'completed' | 'rejected' | null,
     outcome: outcome as ExportExecutionHistoryOutcome | null, reason: reason as ExportExecutionHistoryReason | null,
@@ -283,9 +295,12 @@ function selectedExportFormats(query: ExportExecutionHistoryQuery): readonly Exp
 
 function validQuery(query: ExportExecutionHistoryQuery) {
   return isRecord(query) && Object.keys(query).every(key => ['days', 'limit', 'before', 'exportFormat', 'status', 'outcome',
-    'exportFormats', 'fromAt', 'throughAt', 'reason', 'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
+    'exportFormats', 'fromAt', 'throughAt', 'idFrom', 'idThrough', 'reason', 'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
     'format', 'scope', 'compare', 'groupBy'].includes(key)) &&
     Object.hasOwn(query, 'fromAt') === Object.hasOwn(query, 'throughAt') &&
+    Object.hasOwn(query, 'idFrom') === Object.hasOwn(query, 'idThrough') &&
+    (!Object.hasOwn(query, 'idFrom') || Number.isSafeInteger(query.idFrom) && query.idFrom! > 0 &&
+      Number.isSafeInteger(query.idThrough) && query.idThrough! >= query.idFrom!) &&
     (!Object.hasOwn(query, 'fromAt') || Number.isSafeInteger(query.fromAt) && Number.isSafeInteger(query.throughAt) &&
       query.fromAt! <= query.throughAt! && query.throughAt! - query.fromAt! + 1 <= EXPORT_EXECUTION_HISTORY_LIMITS.maxAgeMs &&
       Math.floor(query.throughAt! / 86_400_000) - Math.floor(query.fromAt! / 86_400_000) + 1 === query.days) &&
@@ -483,6 +498,7 @@ function filterExecutionEntries(entries: ExportExecutionHistoryEntry[], query: E
   fromAt: number, throughAt: number) {
   const selectedFormats = selectedExportFormats(query);
   return entries.filter(entry => entry.at >= fromAt && entry.at <= throughAt &&
+    (query.idFrom === undefined || entry.id >= query.idFrom && entry.id <= query.idThrough!) &&
     selectedFormats.includes(entry.format) &&
     (query.status === null || entry.status === query.status) &&
     (query.outcome === null || entry.outcome === query.outcome) &&
@@ -619,6 +635,7 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
     retention: { maxEntries: EXPORT_EXECUTION_HISTORY_LIMITS.entries,
       maxAgeDays: EXPORT_EXECUTION_HISTORY_LIMITS.maxAgeMs / 86_400_000, retainedEntries: read.state.entries.length },
     filters: { exportFormat: query.exportFormat, ...(query.exportFormats === undefined ? {} : { exportFormats: [...query.exportFormats] }),
+      ...(query.idFrom === undefined ? {} : { idFrom: query.idFrom, idThrough: query.idThrough }),
       status: query.status, outcome: query.outcome, reason: query.reason,
       minDurationMs: query.minDurationMs, maxDurationMs: query.maxDurationMs,
       ...(query.minSelectedCount === undefined ? {} : { minSelectedCount: query.minSelectedCount }),

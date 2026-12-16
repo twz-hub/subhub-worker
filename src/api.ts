@@ -1139,6 +1139,7 @@ const routes: Record<string, Handler> = {
       trendMetric: query.trendMetric, trendMethod: query.trendMethod, sortBy: query.sortBy, order: query.order,
       anomalyDirection: query.anomalyDirection, anomalyOutcome: query.anomalyOutcome,
       anomalyThresholdPercentagePoints: query.anomalyThresholdPercentagePoints, anomalyMinEntries: query.anomalyMinEntries,
+      minAnomalies: query.minAnomalies,
       offset: query.offset, limit: query.limit, view: query.view } };
     if (query.format === null) return ok(result);
     const download = auditTrendProfileStatisticsDownload(result, query.format, query.view ?? 'full');

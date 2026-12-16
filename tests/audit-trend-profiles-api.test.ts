@@ -131,6 +131,7 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
     minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
     trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, trendMethod: 'endpoints',
     anomalyDirection: null, anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
+    minAnomalies: null,
     sortBy: null, order: null,
     offset: 0, limit: 32, view: null });
   const analyzedStatistics = await admin.read('/api/audit/trends/profiles/statistics?minRejectedEntries=1&statusClass=4xx&sortBy=name&order=asc&limit=1');
@@ -192,15 +193,16 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal(splitAverageReport.statistics[0].trendEvaluation.method, 'split-average');
   assert.ok(Object.hasOwn(splitAverageReport.statistics[0].trendEvaluation, 'baselineRatePercentage'));
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?trendMethod=bogus')).status, 400);
-  const anomalyStatistics = await admin.read('/api/audit/trends/profiles/statistics?days=7&anomalyDirection=any&anomalyOutcome=failed&anomalyThresholdPercentagePoints=40&anomalyMinEntries=1');
+  const anomalyStatistics = await admin.read('/api/audit/trends/profiles/statistics?days=7&anomalyDirection=any&anomalyOutcome=failed&anomalyThresholdPercentagePoints=40&anomalyMinEntries=1&minAnomalies=1');
   assert.equal(anomalyStatistics.status, 200);
   const anomalyReport = await anomalyStatistics.json() as any;
   assert.deepEqual({ direction: anomalyReport.filters.anomalyDirection, outcome: anomalyReport.filters.anomalyOutcome,
-    threshold: anomalyReport.filters.anomalyThresholdPercentagePoints, minEntries: anomalyReport.filters.anomalyMinEntries },
-  { direction: 'any', outcome: 'failed', threshold: 40, minEntries: 1 });
-  assert.equal(anomalyReport.statistics[0].anomalyAssessment.direction, 'any');
-  assert.deepEqual(anomalyReport.statistics[0].anomalies, []);
-  assert.equal(anomalyReport.statistics[0].anomalyAssessment.skippedPairs.incompleteEvidence, 1);
+    threshold: anomalyReport.filters.anomalyThresholdPercentagePoints, minEntries: anomalyReport.filters.anomalyMinEntries,
+    minAnomalies: anomalyReport.filters.minAnomalies },
+  { direction: 'any', outcome: 'failed', threshold: 40, minEntries: 1, minAnomalies: 1 });
+  assert.deepEqual(anomalyReport.statistics, []);
+  assert.equal(anomalyReport.total, 0);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minAnomalies=1')).status, 400);
   const statisticsJson = await admin.read('/api/audit/trends/profiles/statistics?format=json');
   assert.equal(statisticsJson.status, 200);
   assert.match(statisticsJson.headers.get('Content-Disposition') || '', /subhub-audit-trend-profile-statistics\.json/);
@@ -548,21 +550,29 @@ test('trend profile comparisons are admin-only, share a window, and export integ
   assert.equal((await admin.read('/api/audit/trends/profiles/compare?leftId=left-profile')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/compare?leftId=left-profile&rightId=missing')).status, 404);
 
-  const secondPair = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'create',
-    expectedStateRevision: 2, id: 'second-pair', name: 'Second pair', leftId: 'left-profile', rightId: 'right-profile' });
-  assert.equal(secondPair.status, 200);
+  const bulkCreatedPairs = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'create-many',
+    expectedStateRevision: 2, confirmed: true, comparisons: [
+      { id: 'second-pair', name: 'Second pair', leftId: 'left-profile', rightId: 'right-profile' },
+      { id: 'third-pair', name: 'Third pair', leftId: 'right-profile', rightId: 'left-profile' },
+    ] });
+  assert.equal(bulkCreatedPairs.status, 200);
+  const bulkCreatedBody = await bulkCreatedPairs.json() as any;
+  assert.equal(bulkCreatedBody.state.revision, 3);
+  assert.deepEqual(bulkCreatedBody.result.created.map((comparison: any) => comparison.id), ['second-pair', 'third-pair']);
   const deleteCommand = { action: 'delete-many', expectedStateRevision: 3, confirmed: true,
-    comparisons: [{ id: 'saved-pair', expectedRevision: 2 }, { id: 'second-pair', expectedRevision: 1 }] };
+    comparisons: [{ id: 'saved-pair', expectedRevision: 2 }, { id: 'second-pair', expectedRevision: 1 },
+      { id: 'third-pair', expectedRevision: 1 }] };
   const rejectedDelete = await admin.request('/api/audit/trends/profiles/comparisons', { ...deleteCommand,
-    comparisons: [{ id: 'saved-pair', expectedRevision: 2 }, { id: 'second-pair', expectedRevision: 2 }] });
+    comparisons: [{ id: 'saved-pair', expectedRevision: 2 }, { id: 'second-pair', expectedRevision: 2 },
+      { id: 'third-pair', expectedRevision: 1 }] });
   assert.equal(rejectedDelete.status, 409);
-  assert.equal(((await (await admin.read('/api/audit/trends/profiles/comparisons')).json() as any).total), 2);
+  assert.equal(((await (await admin.read('/api/audit/trends/profiles/comparisons')).json() as any).total), 3);
   const unconfirmedDelete = await admin.request('/api/audit/trends/profiles/comparisons', { ...deleteCommand, confirmed: false });
   assert.equal(unconfirmedDelete.status, 400);
   const deletedComparisons = await admin.request('/api/audit/trends/profiles/comparisons', deleteCommand);
   assert.equal(deletedComparisons.status, 200);
   const deletedBody = await deletedComparisons.json() as any;
-  assert.deepEqual(deletedBody.result.deleted.map((comparison: any) => comparison.id), ['saved-pair', 'second-pair']);
+  assert.deepEqual(deletedBody.result.deleted.map((comparison: any) => comparison.id), ['saved-pair', 'second-pair', 'third-pair']);
   assert.equal(deletedBody.state.revision, 4);
   assert.equal(((await (await admin.read('/api/audit/trends/profiles/comparisons')).json() as any).total), 0);
 });

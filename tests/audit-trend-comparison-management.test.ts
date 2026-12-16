@@ -67,6 +67,50 @@ test('comparison definitions use optimistic revisions and preserve timestamps', 
   assert.deepEqual(removed.state.comparisons, []);
 });
 
+test('confirmed comparison creation preflights every target and commits one revision', () => {
+  const original = create(null, 'existing', 'imports', 'errors');
+  const created = manageAuditTrendComparisons(original, { action: 'create-many', expectedStateRevision: 1,
+    confirmed: true, comparisons: [
+      { id: 'latency', name: 'Latency trend', leftId: 'latency-p50', rightId: 'latency-p99' },
+      { id: 'traffic', name: 'Traffic trend', leftId: 'requests', rightId: 'errors' },
+    ] }, now + 500);
+
+  assert.equal(created.changed, true);
+  assert.equal(created.state.revision, 2);
+  assert.equal(created.state.comparisons.length, 3);
+  assert.deepEqual(created.state.comparisons.map(item => item.id), ['existing', 'latency', 'traffic']);
+  assert.deepEqual(created.result, { action: 'create-many', created: [
+    { id: 'latency', name: 'Latency trend', leftId: 'latency-p50', rightId: 'latency-p99', revision: 1,
+      createdAt: now + 500, updatedAt: now + 500 },
+    { id: 'traffic', name: 'Traffic trend', leftId: 'requests', rightId: 'errors', revision: 1,
+      createdAt: now + 500, updatedAt: now + 500 },
+  ], stateRevision: 2 });
+  assert.equal(readAuditTrendComparisons(original, now).state.comparisons.length, 1);
+});
+
+test('bulk comparison creation rejects unconfirmed, duplicate, conflicting and invalid items atomically', () => {
+  const original = create(null, 'existing', 'imports', 'errors');
+  const commands = [
+    { confirmed: false, comparisons: [{ id: 'one', name: 'One', leftId: 'left', rightId: 'right' }] },
+    { confirmed: true, comparisons: [{ id: 'one', name: 'One', leftId: 'left', rightId: 'right' },
+      { id: 'one', name: 'Duplicate', leftId: 'left-2', rightId: 'right-2' }] },
+    { confirmed: true, comparisons: [{ id: 'one', name: 'One', leftId: 'left', rightId: 'right' },
+      { id: 'existing', name: 'Existing', leftId: 'left-2', rightId: 'right-2' }] },
+    { confirmed: true, comparisons: [{ id: 'one', name: 'One', leftId: 'left', rightId: 'left' }] },
+    { confirmed: true, comparisons: [{ id: 'one', name: 'One\nTwo', leftId: 'left', rightId: 'right' }] },
+    { confirmed: true, comparisons: [{ id: 'one', name: 'One', leftId: 'left', rightId: 'right', extra: true }] },
+  ];
+  const expectedErrors = [/确认/, /编号重复/, /编号已存在/, /编号无效/, /项目无效/, /项目无效/];
+  for (const [index, command] of commands.entries()) {
+    const snapshot = structuredClone(original);
+    assert.throws(() => manageAuditTrendComparisons(original, { action: 'create-many', expectedStateRevision: 1,
+      ...command }, now + 1), expectedErrors[index]);
+    assert.deepEqual(original, snapshot);
+  }
+  assert.throws(() => manageAuditTrendComparisons(original, { action: 'create-many', expectedStateRevision: 0,
+    confirmed: true, comparisons: [{ id: 'one', name: 'One', leftId: 'left', rightId: 'right' }] }, now + 1), /版本冲突/);
+});
+
 test('confirmed bulk comparison updates preflight all revisions and commit one state revision', () => {
   const original = twoComparisonsState();
   const updated = manageAuditTrendComparisons(original, { action: 'update-many', expectedStateRevision: 2,

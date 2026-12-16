@@ -125,6 +125,7 @@ export interface AuditTrendProfileStatisticsQuery {
   trendMetric: AuditTrendProfileOutcome | null;
   trendMethod: AuditTrendProfileTrendMethod;
   anomalyDirection: AuditTrendProfileAnomalyDirection | null;
+  minAnomalies: number | null;
   anomalyOutcome: AuditTrendProfileOutcome;
   anomalyThresholdPercentagePoints: number;
   anomalyMinEntries: number;
@@ -259,6 +260,7 @@ export function parseAuditTrendProfileStatisticsDays(params: URLSearchParams): n
 export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): AuditTrendProfileStatisticsQuery {
   const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints', 'trendMetric', 'profileId',
     'trendMethod', 'anomalyDirection', 'anomalyOutcome', 'anomalyThresholdPercentagePoints', 'anomalyMinEntries',
+    'minAnomalies',
     'minMatchingEntries', 'maxMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
     'minFailureRatePercentage', 'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
   let invalidParam = false;
@@ -288,12 +290,16 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   const anomalyOutcomeValue = params.get('anomalyOutcome') ?? 'failed';
   const anomalyThresholdValue = params.get('anomalyThresholdPercentagePoints') ?? '20';
   const anomalyMinEntriesValue = params.get('anomalyMinEntries') ?? '5';
+  const minAnomaliesValue = params.get('minAnomalies');
   if (anomalyDirectionValue !== null && !['spike', 'drop', 'any'].includes(anomalyDirectionValue) ||
       anomalyOutcomeValue !== 'success' && anomalyOutcomeValue !== 'rejected' && anomalyOutcomeValue !== 'failed' ||
       !/^(?:[1-9]\d?|100)$/.test(anomalyThresholdValue) ||
       !/^(?:[1-9]\d{0,2})$/.test(anomalyMinEntriesValue) || Number(anomalyMinEntriesValue) > 200 ||
       anomalyDirectionValue === null && (params.has('anomalyOutcome') || params.has('anomalyThresholdPercentagePoints') ||
-        params.has('anomalyMinEntries'))) invalid('审计趋势档案异常筛选无效');
+        params.has('anomalyMinEntries') || minAnomaliesValue !== null) ||
+      minAnomaliesValue !== null && (!/^[1-6]$/.test(minAnomaliesValue) || anomalyDirectionValue === null)) {
+    invalid('审计趋势档案异常筛选无效');
+  }
   const profileIdValues = params.getAll('profileId');
   if (profileIdValues.length > AUDIT_TREND_PROFILE_LIMITS.profiles || profileIdValues.some(value => !idPattern.test(value)) ||
       new Set(profileIdValues).size !== profileIdValues.length) invalid('审计趋势档案统计编号筛选无效');
@@ -355,6 +361,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
     direction: directionValue as AuditTrendProfileStatisticsDirection, thresholdPercentagePoints,
   }, trendMetric: metricValue as AuditTrendProfileOutcome | null, trendMethod: methodValue as AuditTrendProfileTrendMethod,
   anomalyDirection: anomalyDirectionValue as AuditTrendProfileAnomalyDirection | null,
+  minAnomalies: minAnomaliesValue === null ? null : Number(minAnomaliesValue),
   anomalyOutcome: anomalyOutcomeValue as AuditTrendProfileOutcome,
   anomalyThresholdPercentagePoints: Number(anomalyThresholdValue), anomalyMinEntries: Number(anomalyMinEntriesValue),
   profileIds: profileIdValues.length === 0 ? null : profileIdValues,
@@ -1244,11 +1251,17 @@ type SelectableTrendProfileStatistics = {
   partial: boolean;
   byOutcome: { success: number; rejected: number; failed: number };
   byStatus: Array<{ key: string; count: number }>;
+  anomalies?: Array<{ direction: 'spike' | 'drop' }>;
 };
 
 export function selectAuditTrendProfileStatistics<Profile extends SelectableTrendProfileStatistics>(
   profiles: Profile[], query: AuditTrendProfileStatisticsQuery,
 ) {
+  if (query.anomalyDirection !== null && !['spike', 'drop', 'any'].includes(query.anomalyDirection) ||
+      query.minAnomalies !== null && (!Number.isSafeInteger(query.minAnomalies) || query.minAnomalies < 1 ||
+        query.minAnomalies > 6 || query.anomalyDirection === null)) {
+    invalid('审计趋势档案异常筛选无效');
+  }
   const selected = profiles.filter(profile =>
     (query.profileIds === null || query.profileIds.includes(profile.id)) &&
     (query.minMatchingEntries === null || profile.matchingEntries >= query.minMatchingEntries) &&
@@ -1260,7 +1273,9 @@ export function selectAuditTrendProfileStatistics<Profile extends SelectableTren
       profile.byOutcome.failed / profile.matchingEntries * 100 >= query.minFailureRatePercentage) &&
     (query.statusClass === null || profile.byStatus.filter(row => row.key.startsWith(query.statusClass![0]))
       .reduce((total, row) => total + row.count, 0) >= (query.minStatusEntries ?? 1)) &&
-    (query.partial === null || profile.partial === (query.partial === 'partial')));
+    (query.partial === null || profile.partial === (query.partial === 'partial')) &&
+    (query.anomalyDirection === null || (profile.anomalies ?? []).filter(anomaly =>
+      query.anomalyDirection === 'any' || anomaly.direction === query.anomalyDirection).length >= (query.minAnomalies ?? 1)));
   if (query.sortBy !== null) {
     const direction = query.order === 'desc' ? -1 : 1;
     selected.sort((left, right) => {
