@@ -18,6 +18,7 @@ import {
   revokeAuditFilterPresetShare,
   shareAuditFilterPresetBundle,
   updateAuditFilterPresetShare,
+  updateAuditFilterPresetSharesMany,
 } from '../src/audit-filter-preset-shares';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
@@ -232,6 +233,129 @@ test('share updates atomically revise expiry and usage cap without exposing bear
   await assert.rejects(() => redeemAuditFilterPresetShare(redeemedAgain.state, first.token, now + 5), /无效或已失效/);
 });
 
+test('share update-many revises several rows once and emits sanitized per-share events', async () => {
+  const first = await created({ maxUses: 3 });
+  const second = await createAuditFilterPresetShare(first.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 3 }, now + 1);
+  const redeemed = await redeemAuditFilterPresetShare(second.state, first.token, now + 2);
+  const originalState = structuredClone(redeemed.state);
+  const nextExpiry = first.share.expiresAt + 60_000;
+  const result = updateAuditFilterPresetSharesMany(redeemed.state, { action: 'update-many',
+    expectedStateRevision: 3, confirmed: true, shares: [
+      { shareId: first.share.shareId, expectedRevision: 2, expiresAt: nextExpiry, maxUses: 2 },
+      { shareId: second.share.shareId, expectedRevision: 1, maxUses: 4 },
+    ] }, now + 3);
+
+  assert.equal(result.updated, true);
+  assert.equal(result.stateRevision, 4);
+  assert.equal(result.state.revision, 4);
+  assert.deepEqual(result.shares, [
+    { ...redeemed.share, expiresAt: nextExpiry, maxUses: 2, remainingUses: 1, revision: 3 },
+    { ...second.share, maxUses: 4, remainingUses: 4, revision: 2 },
+  ]);
+  assert.deepEqual(result.state.events.slice(-2), [
+    { action: 'updated', shareId: first.share.shareId, at: now + 3, expiresAt: nextExpiry,
+      maxUses: 2, remainingUses: 1 },
+    { action: 'updated', shareId: second.share.shareId, at: now + 3, expiresAt: second.share.expiresAt,
+      maxUses: 4, remainingUses: 4 },
+  ]);
+  assert.deepEqual(redeemed.state, originalState);
+  assert.equal(readAuditFilterPresetShares(result.state, now + 3).degraded, false);
+  assert.doesNotMatch(JSON.stringify({ shares: result.shares, events: result.state.events.slice(-2) }),
+    /tokenHash|"token"|"bundle"|Failed imports|failed-imports/);
+});
+
+test('share update-many rejects stale revisions and malformed or unchanged targets without partial writes', async () => {
+  const first = await created();
+  const second = await createAuditFilterPresetShare(first.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 1);
+  const originalState = structuredClone(second.state);
+  const command = { action: 'update-many', expectedStateRevision: 2, confirmed: true,
+    shares: [{ shareId: first.share.shareId, expectedRevision: 1, expiresAt: first.share.expiresAt + 60_000 },
+      { shareId: second.share.shareId, expectedRevision: 1, expiresAt: second.share.expiresAt + 60_000 }] };
+
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command,
+    shares: [command.shares[0], { ...command.shares[1], expectedRevision: 2 }] }, now + 2), /版本冲突/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command, expectedStateRevision: 1 }, now + 2),
+    /状态版本冲突/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command, confirmed: false }, now + 2), /无效/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command, shares: [] }, now + 2), /无效/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command,
+    shares: [command.shares[0], { ...command.shares[1], shareId: first.share.shareId }] }, now + 2), /无效/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command,
+    shares: [{ shareId: first.share.shareId, expectedRevision: 1 }] }, now + 2), /无效/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command,
+    shares: [{ shareId: first.share.shareId, expiresAt: first.share.expiresAt + 60_000 }] }, now + 2), /无效/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command,
+    shares: [{ shareId: first.share.shareId, expectedRevision: 1, expiresAt: first.share.expiresAt }] }, now + 2),
+  /没有任何变更/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command,
+    shares: [{ shareId: first.share.shareId, expectedRevision: 1, expiresAt: first.share.expiresAt + 1 }] }, now + 2),
+  /期限/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command,
+    shares: [{ shareId: first.share.shareId, expectedRevision: 1, expiresAt: now + 4 * 60_000 }] }, now + 2), /期限/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command,
+    shares: [{ shareId: first.share.shareId, expectedRevision: 1,
+      expiresAt: first.share.createdAt + (AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes + 1) * 60_000 }] }, now + 2),
+  /期限/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(second.state, { ...command,
+    shares: [{ shareId: first.share.shareId, expectedRevision: 1, maxUses: 0 }] }, now + 2), /无效/);
+  assert.deepEqual(second.state, originalState);
+});
+
+test('share update-many rejects exhausted, revoked, expired and overused shares atomically', async () => {
+  const active = await created({ maxUses: 3 });
+  const firstUse = await redeemAuditFilterPresetShare(active.state, active.token, now + 1);
+  const secondUse = await redeemAuditFilterPresetShare(firstUse.state, active.token, now + 2);
+  const exhaustedCreated = await createAuditFilterPresetShare(secondUse.state, { action: 'create', expectedStateRevision: 3,
+    bundle, ttlMinutes: 60, maxUses: 1 }, now + 3);
+  const exhausted = await redeemAuditFilterPresetShare(exhaustedCreated.state, exhaustedCreated.token, now + 4);
+  const revokedCreated = await createAuditFilterPresetShare(exhausted.state, { action: 'create', expectedStateRevision: 5,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 5);
+  const revoked = revokeAuditFilterPresetShare(revokedCreated.state, { action: 'revoke', expectedStateRevision: 6,
+    expectedRevision: 1, shareId: revokedCreated.share.shareId }, now + 6);
+  assert.ok(revoked.state);
+  const expiredCreated = await createAuditFilterPresetShare(revoked.state, { action: 'create', expectedStateRevision: 7,
+    bundle, ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes, maxUses: 2 }, now + 7);
+  const originalState = structuredClone(expiredCreated.state);
+  const expiresAt = now + AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes * 60_000 + 7;
+  const command = (shareId: string, expectedRevision: number, maxUses?: number) => ({ action: 'update-many',
+    expectedStateRevision: 8, confirmed: true,
+    shares: [{ shareId, expectedRevision, ...(maxUses === undefined ? { expiresAt: active.share.expiresAt + 60_000 } : { maxUses }) }] });
+
+  assert.throws(() => updateAuditFilterPresetSharesMany(expiredCreated.state,
+    command(active.share.shareId, 3, 1), now + 8), /使用上限无效/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(expiredCreated.state,
+    command(exhaustedCreated.share.shareId, 2), now + 8), /已撤销或已耗尽/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(expiredCreated.state,
+    command(revokedCreated.share.shareId, 2), now + 8), /已撤销或已耗尽/);
+  assert.throws(() => updateAuditFilterPresetSharesMany(expiredCreated.state,
+    command(expiredCreated.share.shareId, 1), expiresAt), /不存在或已过期/);
+  assert.deepEqual(expiredCreated.state, originalState);
+});
+
+test('share update-many truncates old events safely after appending every update event', async () => {
+  const first = await created({ maxUses: 2 });
+  const second = await createAuditFilterPresetShare(first.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 1);
+  const createdEvent = second.state.events[0];
+  const fullHistory = { ...second.state,
+    events: Array.from({ length: AUDIT_FILTER_PRESET_SHARE_LIMITS.events }, () => ({ ...createdEvent })) };
+  const updated = updateAuditFilterPresetSharesMany(fullHistory, { action: 'update-many', expectedStateRevision: 2,
+    confirmed: true, shares: [
+      { shareId: first.share.shareId, expectedRevision: 1, expiresAt: first.share.expiresAt + 60_000 },
+      { shareId: second.share.shareId, expectedRevision: 1, expiresAt: second.share.expiresAt + 60_000 },
+    ] }, now + 2);
+
+  assert.equal(updated.state.events.length, AUDIT_FILTER_PRESET_SHARE_LIMITS.events);
+  assert.equal(updated.state.historyTruncatedThrough, now);
+  assert.deepEqual(updated.state.events.slice(-2).map(event => [event.action, event.shareId]), [
+    ['updated', first.share.shareId], ['updated', second.share.shareId],
+  ]);
+  assert.equal(readAuditFilterPresetShares(updated.state, now + 2).degraded, false);
+  assert.doesNotMatch(JSON.stringify(updated.state.events), /tokenHash|bundle|password|Failed imports/);
+});
+
 test('share updates require a current state and item revision and reject no-op or malformed commands', async () => {
   const first = await created();
   const originalState = structuredClone(first.state);
@@ -247,6 +371,7 @@ test('share updates require a current state and item revision and reject no-op o
     { ...command, extra: true },
     { ...command, expiresAt: undefined },
     { ...command, expiresAt: first.share.expiresAt },
+    { ...command, expiresAt: first.share.expiresAt + 1 },
     { action: 'update', expectedStateRevision: 1, expectedRevision: 1, shareId: first.share.shareId },
     { ...command, maxUses: 0 },
     { ...command, maxUses: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses + 1 },

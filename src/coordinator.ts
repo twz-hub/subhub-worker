@@ -11,7 +11,7 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFil
   readAuditFilterPresets, readAuditFilterPresetHistory, restoreAuditFilterPresetRevision, updateAuditFilterPresets,
   type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
 import { auditFilterPresetShareListing, auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare,
-  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, updateAuditFilterPresetShare } from './audit-filter-preset-shares';
+  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, updateAuditFilterPresetShareCommand } from './audit-filter-preset-shares';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -771,7 +771,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const result = await ctx.storage.transaction(async transaction => {
             const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
             try {
-              const change = updateAuditFilterPresetShare(current, command);
+              const change = await updateAuditFilterPresetShareCommand(current, command);
               await transaction.put({ [AUDIT_FILTER_PRESET_SHARES]: change.state });
               return { change, error: null };
             } catch (error) {

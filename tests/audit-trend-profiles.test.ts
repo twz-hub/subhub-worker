@@ -106,11 +106,50 @@ test('trend profile list query rejects duplicate, unknown, malformed and reverse
     'actionPrefix=POST%20/api/private',
     'status=099',
     'periods=8&bucket=day',
+    'periodsMin=0',
+    'periodsMax=25',
+    'periodsMin=01',
+    'periodsMin=5&periodsMax=2',
+    'periods=3&periodsMin=2',
+    'periodsMax=8&bucket=day',
     'compare=now',
     'seriesLimit=2',
     'seriesBy=actor',
     'seriesBy=status&seriesLimit=13',
+    'seriesLimitMin=0&seriesBy=status',
+    'seriesLimitMax=13&seriesBy=status',
+    'seriesLimitMin=01&seriesBy=status',
+    'seriesLimitMin=5&seriesLimitMax=2&seriesBy=status',
+    'seriesLimitMin=2',
+    'periodsMin=1&periodsMin=2',
   ]) assert.throws(() => parseAuditTrendProfileListQuery(new URLSearchParams(value)));
+});
+
+test('trend profile list ranges use inclusive normalized query bounds and series defaults', () => {
+  const profiles = [
+    makeProfile('period-short', 'Short', { bucket: 'day', periods: 2 }, now),
+    makeProfile('period-mid', 'Middle', { bucket: 'day', periods: 4 }, now),
+    makeProfile('period-long', 'Long', { bucket: 'day', periods: 7 }, now),
+    makeProfile('series-default', 'Default series limit', { bucket: 'day', periods: 1, seriesBy: 'status' }, now),
+    makeProfile('series-small', 'Small series limit', { bucket: 'day', periods: 1, seriesBy: 'status', seriesLimit: 2 }, now),
+    makeProfile('series-other', 'Other dimension', { bucket: 'day', periods: 1, seriesBy: 'action', seriesLimit: 8 }, now),
+    makeProfile('series-unset', 'No series dimension', { bucket: 'day', periods: 1 }, now),
+  ];
+  delete profiles[3].query.seriesLimit;
+
+  const periodRange = filterAuditTrendProfiles(profiles,
+    parseAuditTrendProfileListQuery(new URLSearchParams('periodsMin=3&periodsMax=4')));
+  assert.deepEqual(periodRange.profiles.map(profile => profile.id), ['period-mid']);
+  const exactPeriod = filterAuditTrendProfiles(profiles,
+    parseAuditTrendProfileListQuery(new URLSearchParams('periods=2')));
+  assert.deepEqual(exactPeriod.profiles.map(profile => profile.id), ['period-short']);
+
+  const defaultSeriesLimit = filterAuditTrendProfiles(profiles,
+    parseAuditTrendProfileListQuery(new URLSearchParams('seriesBy=status&seriesLimitMin=8&seriesLimitMax=8')));
+  assert.deepEqual(defaultSeriesLimit.profiles.map(profile => profile.id), ['series-default']);
+  const seriesRange = filterAuditTrendProfiles(profiles,
+    parseAuditTrendProfileListQuery(new URLSearchParams('seriesBy=status&seriesLimitMin=2&seriesLimitMax=8')));
+  assert.deepEqual(seriesRange.profiles.map(profile => profile.id), ['series-default', 'series-small']);
 });
 
 test('trend profile list matching uses set intersection and compatible action prefixes', () => {
@@ -260,16 +299,32 @@ test('trend profile statistics day query is strict and defaults to retention max
 });
 
 test('trend profile statistics query validates a bounded failure-rate direction filter', () => {
-  assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams()), { days: 7, trendFilter: null });
+  assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams()), { days: 7, trendFilter: null,
+    profileIds: null, minMatchingEntries: null, partial: null, format: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
     'days=3&trendDirection=rising&thresholdPercentagePoints=25')),
-  { days: 3, trendFilter: { direction: 'rising', thresholdPercentagePoints: 25 } });
+  { days: 3, trendFilter: { direction: 'rising', thresholdPercentagePoints: 25 },
+    profileIds: null, minMatchingEntries: null, partial: null, format: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendDirection=unknown')),
-    { days: 7, trendFilter: { direction: 'unknown', thresholdPercentagePoints: 0 } });
+    { days: 7, trendFilter: { direction: 'unknown', thresholdPercentagePoints: 0 },
+      profileIds: null, minMatchingEntries: null, partial: null, format: null });
+  assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
+    'profileId=profile_a&profileId=profile-b&minMatchingEntries=0&partial=partial&format=ndjson&trendDirection=falling&thresholdPercentagePoints=10')),
+  { days: 7, trendFilter: { direction: 'falling', thresholdPercentagePoints: 10 },
+    profileIds: ['profile_a', 'profile-b'], minMatchingEntries: 0, partial: 'partial', format: 'ndjson' });
+  assert.equal(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('minMatchingEntries=200&partial=complete&format=csv'))
+    .minMatchingEntries, 200);
   for (const value of ['trendDirection=up', 'thresholdPercentagePoints=1', 'trendDirection=stable&thresholdPercentagePoints=101',
-    'trendDirection=rising&trendDirection=falling', 'days=2&days=3', 'raw=1']) {
+    'trendDirection=rising&trendDirection=falling', 'days=2&days=3', 'raw=1',
+    'profileId=', 'profileId=bad%20id', 'profileId=profile-a&profileId=profile-a',
+    'minMatchingEntries=-1', 'minMatchingEntries=201', 'minMatchingEntries=01',
+    'partial=unknown', 'format=xml', 'format=json&format=csv']) {
     assert.throws(() => parseAuditTrendProfileStatisticsQuery(new URLSearchParams(value)));
   }
+  const maximumProfileIds = new URLSearchParams(Array.from({ length: 32 }, (_value, index) => ['profileId', `profile-${index}`]));
+  assert.equal(parseAuditTrendProfileStatisticsQuery(maximumProfileIds).profileIds?.length, 32);
+  maximumProfileIds.append('profileId', 'profile-extra');
+  assert.throws(() => parseAuditTrendProfileStatisticsQuery(maximumProfileIds));
 });
 
 test('failure-rate evaluation requires complete sampled endpoints and classifies threshold changes', () => {

@@ -56,6 +56,7 @@ import { auditTrendProfileQueryParams, filterAuditTrendProfiles, limitAuditTrend
   auditTrendProfileBundleExport, parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsQuery,
   type AuditTrendProfileBundleImportOptions,
   previewAuditTrendProfileBundleImport } from './audit-trend-profiles';
+import { auditTrendProfileStatisticsDownload } from './audit-trend-profile-statistics-export';
 import { exportHealthReportProfiles, healthReportProfileQueryParams, parseHealthReportProfileListQuery } from './health-report-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
@@ -1096,9 +1097,23 @@ const routes: Record<string, Handler> = {
   'GET /api/audit/trends/profiles/statistics': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseAuditTrendProfileStatisticsQuery(ctx.url.searchParams);
-    return ctx.env.CLOUD?.auditTrendProfileStatistics
-      ? ok(limitAuditTrendProfileStatisticsDays(await ctx.env.CLOUD.auditTrendProfileStatistics(), query.days, query.trendFilter))
-      : fail('审计趋势档案统计需要云端协调器', 503);
+    if (!ctx.env.CLOUD?.auditTrendProfileStatistics) return fail('审计趋势档案统计需要云端协调器', 503);
+    const limited = limitAuditTrendProfileStatisticsDays(await ctx.env.CLOUD.auditTrendProfileStatistics(), query.days, query.trendFilter);
+    const selectedIds = query.profileIds === null ? null : new Set(query.profileIds);
+    const statistics = { ...limited, statistics: limited.statistics.filter(profile =>
+      (selectedIds === null || selectedIds.has(profile.id)) &&
+      (query.minMatchingEntries === null || profile.matchingEntries >= query.minMatchingEntries) &&
+      (query.partial === null || profile.partial === (query.partial === 'partial'))) };
+    const result = { ...statistics, filters: { days: query.days, profileIds: query.profileIds,
+      minMatchingEntries: query.minMatchingEntries, partial: query.partial,
+      trendDirection: query.trendFilter?.direction ?? null,
+      thresholdPercentagePoints: query.trendFilter?.thresholdPercentagePoints ?? null } };
+    if (query.format === null) return ok(result);
+    const download = auditTrendProfileStatisticsDownload(result, query.format);
+    const response = textResponse(ctx, download.text, download.contentType, download.filename, true);
+    response.headers.set('X-Subhub-Audit-Trend-Profile-Statistics-SHA256', await sha256(download.text));
+    response.headers.set('X-Subhub-Audit-Trend-Profile-Statistics-Bytes', String(textEncoder.encode(download.text).byteLength));
+    return response;
   },
   'POST /api/audit/trends/profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1391,9 +1406,13 @@ const routes: Record<string, Handler> = {
   'POST /api/audit/filter-presets/shares/update': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('预设分享更新不接受查询参数');
+    if (!ctx.data || typeof ctx.data !== 'object' || Array.isArray(ctx.data) ||
+        ctx.data.action !== 'update' && ctx.data.action !== 'update-many') throw new PublicError('预设分享更新命令无效');
     if (!ctx.env.CLOUD?.updateAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
     try {
       const change = await ctx.env.CLOUD.updateAuditFilterPresetShare(ctx.data);
+      if ('shares' in change) return ok({ updated: change.updated, shares: change.shares,
+        stateRevision: change.stateRevision });
       return ok({ updated: change.updated, share: change.share, stateRevision: change.state.revision });
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);

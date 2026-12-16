@@ -11,7 +11,7 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, auditFilterPre
   updateAuditFilterPresets } from '../src/audit-filter-presets';
 import { auditFilterPresetShareListing, createAuditFilterPresetShare, listAuditFilterPresetShares, parseAuditFilterPresetShareListQuery,
   auditFilterPresetShareStatisticsDownload, redeemAuditFilterPresetShare,
-  revokeAuditFilterPresetShare, updateAuditFilterPresetShare } from '../src/audit-filter-preset-shares';
+  revokeAuditFilterPresetShare, updateAuditFilterPresetShares } from '../src/audit-filter-preset-shares';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -73,7 +73,7 @@ function fixture(role: 'admin' | 'user') {
       return change;
     },
     updateAuditFilterPresetShare: async (command: unknown) => {
-      const change = updateAuditFilterPresetShare(shareState, command, now);
+      const change = await updateAuditFilterPresetShares(shareState, command, now);
       shareState = structuredClone(change.state);
       return change;
     },
@@ -230,6 +230,22 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
     action: 'update', expectedStateRevision: 1, expectedRevision: 1, shareId: shareBody.share.shareId,
     maxUses: 3,
   })).status, 409);
+  const updatedShares = await admin.request('/api/audit/filter-presets/shares/update', {
+    action: 'update-many', expectedStateRevision: 2, confirmed: true,
+    shares: [{ shareId: shareBody.share.shareId, expectedRevision: 2, expiresAt: now + 3 * 60 * 60_000 }],
+  });
+  assert.equal(updatedShares.status, 200);
+  const updatedSharesBody = await updatedShares.json() as any;
+  assert.equal(updatedSharesBody.stateRevision, 3);
+  assert.equal(updatedSharesBody.updated, true);
+  assert.equal(updatedSharesBody.shares.length, 1);
+  assert.equal(updatedSharesBody.shares[0].revision, 3);
+  assert.equal(updatedSharesBody.shares[0].expiresAt, now + 3 * 60 * 60_000);
+  assert.doesNotMatch(JSON.stringify(updatedSharesBody), /"(?:token|tokenHash|bundle|filters)"\s*:/);
+  assert.equal((await admin.request('/api/audit/filter-presets/shares/update', {
+    action: 'update-many', expectedStateRevision: 2, confirmed: true,
+    shares: [{ shareId: shareBody.share.shareId, expectedRevision: 2, maxUses: 4 }],
+  })).status, 409);
   const shareList = await admin.read('/api/audit/filter-presets/shares');
   assert.equal((await shareList.json() as any).shares.length, 1);
   const filteredShareList = await admin.read(`/api/audit/filter-presets/shares?q=${shareBody.share.shareId.slice(0, 8)}&status=active&minRemainingUses=1`);
@@ -262,12 +278,12 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.match(shareStatistics.headers.get('Content-Disposition') || '', /subhub-audit-filter-preset-share-statistics\.csv/);
   assert.match(shareStatistics.headers.get('X-Subhub-Share-Statistics-SHA256') || '', /^[0-9a-f]{64}$/);
   assert.match(shareStatistics.headers.get('X-Subhub-Share-Statistics-Bytes') || '', /^\d+$/);
-  assert.match(await shareStatistics.text(), /"share".*"1","2","0","1"/);
+  assert.match(await shareStatistics.text(), /"share".*"1","2","0","2"/);
   assert.equal((await admin.read('/api/audit/filter-presets/shares/statistics?days=0')).status, 400);
   const shareComparisonResponse = await admin.read('/api/audit/filter-presets/shares/statistics?days=1&compare=previous&format=json');
   assert.equal(shareComparisonResponse.status, 200);
   const shareComparison = JSON.parse(await shareComparisonResponse.text());
-  assert.deepEqual(shareComparison.comparison.delta, { created: 1, redeemed: 2, revoked: 0, updated: 1 });
+  assert.deepEqual(shareComparison.comparison.delta, { created: 1, redeemed: 2, revoked: 0, updated: 2 });
   assert.equal(shareComparison.comparison.partial, false);
   assert.equal((await admin.request('/api/audit/filter-presets/shares/redeem', { token: shareBody.token })).status, 404);
   assert.ok(admin.events.some(event => event.action === 'POST /api/audit/filter-presets/shares/update' && event.status === 200));

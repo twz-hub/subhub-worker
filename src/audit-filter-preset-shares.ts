@@ -99,6 +99,8 @@ export type AuditFilterPresetShareCommand =
   | { action: 'create'; expectedStateRevision: number; bundle: unknown; ttlMinutes: number; maxUses: number }
   | { action: 'update'; expectedStateRevision: number; expectedRevision: number; shareId: string;
       expiresAt?: number; maxUses?: number }
+  | { action: 'update-many'; expectedStateRevision: number; confirmed: true;
+      shares: { shareId: string; expectedRevision: number; expiresAt?: number; maxUses?: number }[] }
   | { action: 'revoke'; expectedStateRevision: number; expectedRevision: number; shareId: string }
   | { action: 'revoke-many'; expectedStateRevision: number; confirmed: true;
       shares: { shareId: string; expectedRevision: number }[] };
@@ -114,9 +116,11 @@ const bundlePresetKeys = new Set(['id', 'name', 'filters']);
 const commandKeys: Record<AuditFilterPresetShareCommand['action'], Set<string>> = {
   create: new Set(['action', 'expectedStateRevision', 'bundle', 'ttlMinutes', 'maxUses']),
   update: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'shareId', 'expiresAt', 'maxUses']),
+  'update-many': new Set(['action', 'expectedStateRevision', 'confirmed', 'shares']),
   revoke: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'shareId']),
   'revoke-many': new Set(['action', 'expectedStateRevision', 'confirmed', 'shares']),
 };
+const updateTargetKeys = new Set(['shareId', 'expectedRevision', 'expiresAt', 'maxUses']);
 const revokeTargetKeys = new Set(['shareId', 'expectedRevision']);
 const shareIdPattern = /^[0-9a-f]{32}$/;
 const tokenPattern = /^[0-9a-f]{64}$/;
@@ -881,7 +885,8 @@ function expectedShareRevision(value: unknown): number {
 }
 
 function commandAction(value: unknown): value is AuditFilterPresetShareCommand['action'] {
-  return value === 'create' || value === 'update' || value === 'revoke' || value === 'revoke-many';
+  return value === 'create' || value === 'update' || value === 'update-many' || value === 'revoke' ||
+    value === 'revoke-many';
 }
 
 function makeToken(): string {
@@ -936,8 +941,11 @@ export function updateAuditFilterPresetShare(input: unknown, command: unknown, n
   if (current.revokedAt !== null || current.usedCount >= current.maxUses) invalid('预设分享已撤销或已耗尽');
   const expiresAt = Object.hasOwn(command, 'expiresAt') ? Number(command.expiresAt) : current.expiresAt;
   const maxUses = Object.hasOwn(command, 'maxUses') ? Number(command.maxUses) : current.maxUses;
+  const minimumExpiresAt = current.createdAt + AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes * 60_000;
   const maximumExpiresAt = current.createdAt + AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes * 60_000;
-  if (expiresAt <= nowMs || expiresAt > maximumExpiresAt || maxUses < current.usedCount) {
+  if (expiresAt <= nowMs || expiresAt < minimumExpiresAt || expiresAt > maximumExpiresAt ||
+      (expiresAt - current.createdAt) % 60_000 !== 0 ||
+      maxUses < current.usedCount) {
     invalid('预设分享期限或使用上限无效');
   }
   if (expiresAt === current.expiresAt && maxUses === current.maxUses) invalid('预设分享没有任何变更');
@@ -950,6 +958,71 @@ export function updateAuditFilterPresetShare(input: unknown, command: unknown, n
   const state: AuditFilterPresetShareState = { ...read.state, revision: read.state.revision + 1,
     shares: read.state.shares.map(share => share.shareId === current.shareId ? updated : share), ...eventHistory };
   return { state, updated: true, share: view(updated) };
+}
+
+export function updateAuditFilterPresetSharesMany(input: unknown, command: unknown, nowMs = Date.now()) {
+  if (!validNow(nowMs) || !isRecord(command) || command.action !== 'update-many' ||
+      !exactKeys(command, commandKeys['update-many']) || command.confirmed !== true ||
+      !Array.isArray(command.shares) || command.shares.length < 1 ||
+      command.shares.length > AUDIT_FILTER_PRESET_SHARE_LIMITS.shares) invalid();
+  const targets = new Map<string, { expectedRevision: number; expiresAt?: number; maxUses?: number }>();
+  for (const target of command.shares) {
+    if (!isRecord(target) || !exactKeys(target, updateTargetKeys) || typeof target.shareId !== 'string' ||
+        !shareIdPattern.test(target.shareId) || targets.has(target.shareId) ||
+        !Object.hasOwn(target, 'expiresAt') && !Object.hasOwn(target, 'maxUses') ||
+        Object.hasOwn(target, 'expiresAt') && !isSafeInteger(target.expiresAt) ||
+        Object.hasOwn(target, 'maxUses') && (!isSafeInteger(target.maxUses) || target.maxUses < 1 ||
+          target.maxUses > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses)) invalid();
+    targets.set(target.shareId, { expectedRevision: expectedShareRevision(target.expectedRevision),
+      ...(Object.hasOwn(target, 'expiresAt') ? { expiresAt: Number(target.expiresAt) } : {}),
+      ...(Object.hasOwn(target, 'maxUses') ? { maxUses: Number(target.maxUses) } : {}) });
+  }
+
+  const read = readAuditFilterPresetShares(input, nowMs, true);
+  if (expectedRevision(command.expectedStateRevision) !== read.state.revision) invalid('预设分享状态版本冲突');
+  const selected: { current: AuditFilterPresetShare; expiresAt: number; maxUses: number }[] = [];
+  for (const [shareId, target] of targets) {
+    const current = read.state.shares.find(share => share.shareId === shareId);
+    if (!current) invalid('预设分享不存在或已过期');
+    if (current.revision !== target.expectedRevision) invalid('预设分享版本冲突');
+    if (current.revokedAt !== null || current.usedCount >= current.maxUses) invalid('预设分享已撤销或已耗尽');
+    const expiresAt = target.expiresAt ?? current.expiresAt;
+    const maxUses = target.maxUses ?? current.maxUses;
+    const minimumExpiresAt = current.createdAt + AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes * 60_000;
+    const maximumExpiresAt = current.createdAt + AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes * 60_000;
+    if (expiresAt <= nowMs || expiresAt < minimumExpiresAt || expiresAt > maximumExpiresAt ||
+        (expiresAt - current.createdAt) % 60_000 !== 0 ||
+        maxUses < current.usedCount) invalid('预设分享期限或使用上限无效');
+    if (expiresAt === current.expiresAt && maxUses === current.maxUses) invalid('预设分享没有任何变更');
+    if (current.revision >= Number.MAX_SAFE_INTEGER) invalid('预设分享版本已达上限');
+    selected.push({ current, expiresAt, maxUses });
+  }
+  if (read.state.revision >= Number.MAX_SAFE_INTEGER) invalid('预设分享状态版本已达上限');
+
+  const updated = selected.map(({ current, expiresAt, maxUses }) => ({ ...current, expiresAt, maxUses,
+    revision: current.revision + 1 }));
+  let eventHistory = { events: read.state.events, historyTruncatedThrough: read.state.historyTruncatedThrough };
+  for (const share of updated) {
+    eventHistory = appendEvent({ ...read.state, ...eventHistory }, { action: 'updated', shareId: share.shareId,
+      at: nowMs, expiresAt: share.expiresAt, maxUses: share.maxUses,
+      remainingUses: share.maxUses - share.usedCount });
+  }
+  const updatedById = new Map(updated.map(share => [share.shareId, share]));
+  const state: AuditFilterPresetShareState = { ...read.state, ...eventHistory, revision: read.state.revision + 1,
+    shares: read.state.shares.map(share => updatedById.get(share.shareId) ?? share) };
+  return { state, updated: true, stateRevision: state.revision,
+    shares: updated.map(view) };
+}
+
+export type AuditFilterPresetShareUpdateResult = ReturnType<typeof updateAuditFilterPresetShare> |
+  ReturnType<typeof updateAuditFilterPresetSharesMany>;
+
+export async function updateAuditFilterPresetShareCommand(input: unknown, command: unknown,
+  nowMs = Date.now()): Promise<AuditFilterPresetShareUpdateResult> {
+  if (!isRecord(command)) invalid();
+  if (command.action === 'update') return updateAuditFilterPresetShare(input, command, nowMs);
+  if (command.action === 'update-many') return updateAuditFilterPresetSharesMany(input, command, nowMs);
+  invalid('预设分享更新命令无效');
 }
 
 export function revokeAuditFilterPresetShare(input: unknown, command: unknown, nowMs = Date.now()) {
@@ -1035,6 +1108,7 @@ export async function updateAuditFilterPresetShares(input: unknown, command: unk
   if (!isRecord(command) || !commandAction(command.action)) invalid();
   if (command.action === 'create') return createAuditFilterPresetShare(input, command, nowMs);
   if (command.action === 'update') return updateAuditFilterPresetShare(input, command, nowMs);
+  if (command.action === 'update-many') return updateAuditFilterPresetSharesMany(input, command, nowMs);
   return revokeAuditFilterPresetShare(input, command, nowMs);
 }
 

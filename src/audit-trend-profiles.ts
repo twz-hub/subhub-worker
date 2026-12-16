@@ -70,9 +70,13 @@ export interface AuditTrendProfileListQuery {
   statuses: number[] | null;
   statusClass: AuditTrendProfileQuery['statusClass'] | null;
   periods: number | null;
+  periodsMin: number | null;
+  periodsMax: number | null;
   compare: 'previous' | 'none' | null;
   seriesBy: AuditTrendProfileQuery['seriesBy'] | null;
   seriesLimit: number | null;
+  seriesLimitMin: number | null;
+  seriesLimitMax: number | null;
   createdFrom: number | null;
   createdThrough: number | null;
   updatedFrom: number | null;
@@ -109,6 +113,10 @@ export interface AuditTrendProfileStatisticsTrendFilter {
 export interface AuditTrendProfileStatisticsQuery {
   days: number;
   trendFilter: AuditTrendProfileStatisticsTrendFilter | null;
+  profileIds: string[] | null;
+  minMatchingEntries: number | null;
+  partial: 'partial' | 'complete' | null;
+  format: 'json' | 'ndjson' | 'csv' | null;
 }
 
 export interface AuditTrendProfileTrendEvaluation {
@@ -135,7 +143,8 @@ const updateKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision
 const deleteKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id']);
 const importKeys = new Set(['action', 'expectedStateRevision', 'mode', 'confirmed', 'bundle']);
 const listQueryKeys = new Set(['q', 'bucket', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
-  'statusClass', 'periods', 'compare', 'seriesBy', 'seriesLimit', 'createdFrom', 'createdThrough', 'updatedFrom', 'updatedThrough',
+  'statusClass', 'periods', 'periodsMin', 'periodsMax', 'compare', 'seriesBy', 'seriesLimit', 'seriesLimitMin', 'seriesLimitMax',
+  'createdFrom', 'createdThrough', 'updatedFrom', 'updatedThrough',
   'sortBy', 'order', 'offset', 'limit']);
 const profileSortFields = new Set(['createdAt', 'updatedAt', 'name', 'id']);
 
@@ -175,10 +184,10 @@ export function parseAuditTrendProfileStatisticsDays(params: URLSearchParams): n
 }
 
 export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): AuditTrendProfileStatisticsQuery {
-  const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints']);
+  const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints', 'profileId', 'minMatchingEntries', 'partial', 'format']);
   let invalidParam = false;
   params.forEach((_value, key) => {
-    if (!allowed.has(key) || params.getAll(key).length !== 1) invalidParam = true;
+    if (!allowed.has(key) || key !== 'profileId' && params.getAll(key).length !== 1) invalidParam = true;
   });
   if (invalidParam) invalid('审计趋势档案统计参数无效');
   const dayParams = new URLSearchParams();
@@ -193,10 +202,29 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   if (thresholdValue !== null && !/^(?:0|[1-9]\d?|100)$/.test(thresholdValue)) {
     invalid('审计趋势档案趋势阈值无效');
   }
+  const profileIdValues = params.getAll('profileId');
+  if (profileIdValues.length > AUDIT_TREND_PROFILE_LIMITS.profiles || profileIdValues.some(value => !idPattern.test(value)) ||
+      new Set(profileIdValues).size !== profileIdValues.length) invalid('审计趋势档案统计编号筛选无效');
+  const minMatchingEntriesValue = params.get('minMatchingEntries');
+  if (minMatchingEntriesValue !== null && !/^(?:0|[1-9]\d{0,2})$/.test(minMatchingEntriesValue)) {
+    invalid('审计趋势档案统计匹配数量无效');
+  }
+  const minMatchingEntries = minMatchingEntriesValue === null ? null : Number(minMatchingEntriesValue);
+  if (minMatchingEntries !== null && minMatchingEntries > 200) invalid('审计趋势档案统计匹配数量无效');
+  const partialValue = params.get('partial');
+  if (partialValue !== null && partialValue !== 'partial' && partialValue !== 'complete') {
+    invalid('审计趋势档案统计完整性筛选无效');
+  }
+  const formatValue = params.get('format');
+  if (formatValue !== null && formatValue !== 'json' && formatValue !== 'ndjson' && formatValue !== 'csv') {
+    invalid('审计趋势档案统计格式无效');
+  }
   const thresholdPercentagePoints = thresholdValue === null ? 0 : Number(thresholdValue);
   return { days, trendFilter: directionValue === null ? null : {
     direction: directionValue as AuditTrendProfileStatisticsDirection, thresholdPercentagePoints,
-  } };
+  }, profileIds: profileIdValues.length === 0 ? null : profileIdValues,
+  minMatchingEntries, partial: partialValue as AuditTrendProfileStatisticsQuery['partial'],
+  format: formatValue as AuditTrendProfileStatisticsQuery['format'] };
 }
 
 function parseTimestamp(value: string | null): number | null {
@@ -219,6 +247,14 @@ function parseBoundedInteger(value: string | null, fallback: number, maximum: nu
   return parsed;
 }
 
+function parseInclusiveRangeBound(value: string | null, maximum: number, message: string): number | null {
+  if (value === null) return null;
+  if (!/^[1-9]\d?$/.test(value)) invalid(message);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed > maximum) invalid(message);
+  return parsed;
+}
+
 export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditTrendProfileListQuery {
   let invalidParam = false;
   params.forEach((_value, key) => {
@@ -235,12 +271,29 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
   }
   const periodText = singleParam(params, 'periods');
   const periods = parseBoundedInteger(periodText, 1, 24, 1);
+  const periodsMinText = singleParam(params, 'periodsMin');
+  const periodsMaxText = singleParam(params, 'periodsMax');
+  const periodsMin = parseInclusiveRangeBound(periodsMinText, 24, '审计趋势档案窗口筛选无效');
+  const periodsMax = parseInclusiveRangeBound(periodsMaxText, 24, '审计趋势档案窗口筛选无效');
+  if (periodText !== null && (periodsMinText !== null || periodsMaxText !== null)) {
+    invalid('审计趋势档案精确窗口与范围筛选不能并用');
+  }
+  if (periodsMin !== null && periodsMax !== null && periodsMin > periodsMax) invalid('审计趋势档案窗口范围无效');
   const compare = singleParam(params, 'compare');
   if (compare !== null && compare !== 'previous' && compare !== 'none') invalid('审计趋势档案比较筛选无效');
   const seriesLimitText = singleParam(params, 'seriesLimit');
   const seriesLimit = parseBoundedInteger(seriesLimitText, 1, 12, 1);
+  const seriesLimitMinText = singleParam(params, 'seriesLimitMin');
+  const seriesLimitMaxText = singleParam(params, 'seriesLimitMax');
+  const seriesLimitMin = parseInclusiveRangeBound(seriesLimitMinText, 12, '审计趋势档案分解数量筛选无效');
+  const seriesLimitMax = parseInclusiveRangeBound(seriesLimitMaxText, 12, '审计趋势档案分解数量筛选无效');
+  if (seriesLimitMin !== null && seriesLimitMax !== null && seriesLimitMin > seriesLimitMax) {
+    invalid('审计趋势档案分解数量范围无效');
+  }
   const seriesByValue = singleParam(params, 'seriesBy');
-  if (seriesLimitText !== null && seriesByValue === null) invalid('审计趋势档案分解数量筛选缺少维度');
+  if ((seriesLimitText !== null || seriesLimitMinText !== null || seriesLimitMaxText !== null) && seriesByValue === null) {
+    invalid('审计趋势档案分解数量筛选缺少维度');
+  }
   const filterParams = new URLSearchParams();
   if (bucket !== null) filterParams.set('bucket', bucket);
   for (const key of ['action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
@@ -258,7 +311,8 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
     invalid('审计趋势档案内容筛选无效');
   }
   const maximumPeriods = bucket === null || bucket === 'hour' ? 24 : bucket === 'day' ? 7 : 4;
-  if (periodText !== null && periods > maximumPeriods) invalid('审计趋势档案窗口筛选无效');
+  if (periodText !== null && periods > maximumPeriods || periodsMin !== null && periodsMin > maximumPeriods ||
+      periodsMax !== null && periodsMax > maximumPeriods) invalid('审计趋势档案窗口筛选无效');
   if (seriesLimitText !== null && !/^(?:[1-9]|1[0-2])$/.test(seriesLimitText)) {
     invalid('审计趋势档案分解数量筛选无效');
   }
@@ -283,8 +337,10 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
     actionPrefix: normalizedFilters.actionPrefix, outcome: outcome as AuditTrendProfileListQuery['outcome'],
     outcomes: normalizedFilters.outcomes, status: normalizedFilters.status, statuses: normalizedFilters.statuses,
     statusClass: statusClass as AuditTrendProfileListQuery['statusClass'], periods: periodText === null ? null : periods,
+    periodsMin, periodsMax,
     compare: compare as AuditTrendProfileListQuery['compare'],
     seriesBy: normalizedFilters.seriesBy ?? null, seriesLimit: seriesLimitText === null ? null : seriesLimit,
+    seriesLimitMin, seriesLimitMax,
     createdFrom, createdThrough, updatedFrom, updatedThrough,
     sortBy: sortBy as AuditTrendProfileListQuery['sortBy'], order: order as AuditTrendProfileListQuery['order'], offset, limit };
 }
@@ -355,10 +411,17 @@ export function filterAuditTrendProfiles(profiles: AuditTrendProfile[], query: A
     if (query.statuses !== null && !query.statuses.some(status => profileAllowsStatus(profile, status))) return false;
     if (query.statusClass !== null && !profileMatchesStatusClass(profile, query.statusClass)) return false;
     if (query.periods !== null && profile.query.periods !== query.periods) return false;
+    if (query.periodsMin !== null && profile.query.periods < query.periodsMin ||
+        query.periodsMax !== null && profile.query.periods > query.periodsMax) return false;
     if (query.compare !== null && profile.query.compare !== (query.compare === 'none' ? null : query.compare)) return false;
     if (query.seriesBy !== null && profile.query.seriesBy !== query.seriesBy) return false;
-    if (query.seriesLimit !== null && (profile.query.seriesBy === undefined ||
-        (profile.query.seriesLimit ?? 8) !== query.seriesLimit)) return false;
+    if (query.seriesLimit !== null || query.seriesLimitMin !== null || query.seriesLimitMax !== null) {
+      if (query.seriesBy === null || profile.query.seriesBy === undefined || profile.query.seriesBy !== query.seriesBy) return false;
+      const profileSeriesLimit = profile.query.seriesLimit ?? 8;
+      if (query.seriesLimit !== null && profileSeriesLimit !== query.seriesLimit ||
+          query.seriesLimitMin !== null && profileSeriesLimit < query.seriesLimitMin ||
+          query.seriesLimitMax !== null && profileSeriesLimit > query.seriesLimitMax) return false;
+    }
     if (query.createdFrom !== null && profile.createdAt < query.createdFrom ||
         query.createdThrough !== null && profile.createdAt > query.createdThrough ||
         query.updatedFrom !== null && profile.updatedAt < query.updatedFrom ||
