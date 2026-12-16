@@ -828,7 +828,7 @@
     section.setAttribute('aria-labelledby', heading.id);
     const hint = document.createElement('p');
     hint.className = 'hint';
-    hint.textContent = '截至最近一次成功操作所在的 UTC 时段。各项分别计数，例如生成并成功复制分享码共计 2 次。';
+    hint.textContent = '截至最近一次成功操作所在的 UTC 时段。仅统计本页面打开后的操作；打开前的桶标为未观测，不会伪装成真实零次。';
     const controls = document.createElement('div');
     controls.className = 'settings-audit-controls';
     const axis = document.createElement('select');
@@ -913,6 +913,17 @@
     source.value = 'all';
     sourceLabel.appendChild(source);
     filterFields.appendChild(sourceLabel);
+    const coverageLabel = document.createElement('label');
+    coverageLabel.textContent = '观测覆盖';
+    const coverage = document.createElement('select');
+    coverage.className = 'input select';
+    coverage.dataset.chartShareFilter = 'coverage';
+    coverage.setAttribute('aria-label', '分享趋势观测覆盖筛选');
+    coverage.append(settingsOption('all', '全部覆盖状态'), settingsOption('observed', '完整观测'),
+      settingsOption('partial', '部分观测'), settingsOption('unobserved', '尚未观测'));
+    coverage.value = 'all';
+    coverageLabel.appendChild(coverage);
+    filterFields.appendChild(coverageLabel);
     filters.append(filterTitle, filterHelp, filterFields, hideLabel, resetFilters);
     const exportTemplate = document.createElement('details');
     exportTemplate.className = 'settings-chart-share-template';
@@ -926,14 +937,14 @@
     template.append(settingsOption('full', '完整汇总（兼容原格式）'), settingsOption('compact', '精简计数'), settingsOption('custom', '自定义字段'));
     templateLabel.appendChild(template);
     const templateHelp = document.createElement('p');
-    templateHelp.textContent = '完整汇总保留原格式。精简和自定义模板的 JSON 与 CSV 使用同一列清单；至少保留 UTC 起点和次数。只影响本页下载，不保存到账号设置。';
+    templateHelp.textContent = '完整汇总保留原格式。精简和自定义模板的 JSON 与 CSV 使用同一列清单；UTC 起点、次数和观测覆盖不可省略，避免将未观测误读为零。只影响本页下载，不保存到账号设置。';
     const fieldset = document.createElement('fieldset');
     const legend = document.createElement('legend');
     legend.textContent = '自定义导出字段';
     fieldset.appendChild(legend);
     const exportFields = new Map([
       ['range', '时间范围'], ['metric', '指标编号'], ['metric_label', '指标名称'],
-      ['timezone', '时区'], ['start_utc', 'UTC 起点（必选）'], ['count', '次数（必选）'],
+      ['timezone', '时区'], ['start_utc', 'UTC 起点（必选）'], ['count', '次数（必选）'], ['coverage', '观测覆盖（必选）'],
     ]);
     const fieldChecks = new Map();
     for (const [field, title] of exportFields) {
@@ -942,6 +953,7 @@
       check.type = 'checkbox';
       check.checked = true;
       check.dataset.chartShareField = field;
+      if (field === 'coverage') check.disabled = true;
       const fieldTitle = document.createElement('span');
       fieldTitle.textContent = title;
       label.append(check, fieldTitle);
@@ -979,7 +991,9 @@
       const last = Math.max(...choice.periods.keys());
       return Array.from({ length: choice.size }, (_, index) => {
         const start = last - (choice.size - 1 - index) * choice.unit;
-        return { start, count: choice.periods.has(start) ? chartShareCount(choice.periods.get(start), choice.group) : 0 };
+        const end = start + choice.unit;
+        const coverage = end <= metrics.startedAt ? 'unobserved' : start < metrics.startedAt ? 'partial' : 'observed';
+        return { start, count: choice.periods.has(start) ? chartShareCount(choice.periods.get(start), choice.group) : 0, coverage };
       });
     }
     function filterValues() {
@@ -994,26 +1008,30 @@
       const count = minimum.value === '' ? 0 : Number(minimum.value);
       const validCount = /^(0|[1-9]\d{0,6})$/.test(minimum.value || '0') && Number.isSafeInteger(count) && count <= 1000000;
       const reversed = from !== null && to !== null && from > to;
-      const invalid = Number.isNaN(from) || Number.isNaN(to) || !validCount || reversed || !chartShareSourceLabels.has(source.value);
+      const validCoverage = ['all', 'observed', 'partial', 'unobserved'].includes(coverage.value);
+      const invalid = Number.isNaN(from) || Number.isNaN(to) || !validCount || reversed || !chartShareSourceLabels.has(source.value) || !validCoverage;
       startDate.setAttribute('aria-invalid', String(Number.isNaN(from) || reversed));
       endDate.setAttribute('aria-invalid', String(Number.isNaN(to) || reversed));
       minimum.setAttribute('aria-invalid', String(!validCount));
+      coverage.setAttribute('aria-invalid', String(!validCoverage));
       return {
-        valid: !invalid, from, to, count,
-        active: Boolean(startDate.value || endDate.value || count || hideEmpty.checked || source.value !== 'all'),
+        valid: !invalid, from, to, count, coverage: coverage.value,
+        active: Boolean(startDate.value || endDate.value || count || hideEmpty.checked || source.value !== 'all' || coverage.value !== 'all'),
         export: { start_date_utc: startDate.value || null, end_date_utc: endDate.value || null,
-          minimum_count: count, hide_empty: hideEmpty.checked, ...(source.value === 'all' ? {} : { source: source.value }) },
+          minimum_count: count, hide_empty: hideEmpty.checked, ...(source.value === 'all' ? {} : { source: source.value }),
+          ...(coverage.value === 'all' ? {} : { coverage: coverage.value }) },
       };
     }
     function filteredBins(choice, filter) {
       return filter.valid ? binsFor(choice).filter(bin =>
         (filter.from === null || bin.start >= filter.from) &&
         (filter.to === null || bin.start < filter.to + dayMs) &&
-        bin.count >= filter.count && (!hideEmpty.checked || bin.count > 0)) : [];
+        bin.count >= filter.count && (!hideEmpty.checked || bin.count > 0) &&
+        (filter.coverage === 'all' || bin.coverage === filter.coverage)) : [];
     }
     function templateFields() {
       if (template.value === 'full') return [...exportFields.keys()];
-      if (template.value === 'compact') return ['start_utc', 'count'];
+      if (template.value === 'compact') return ['start_utc', 'count', 'coverage'];
       if (template.value !== 'custom') return [];
       return [...fieldChecks].filter(([, check]) => check.checked).map(([field]) => field);
     }
@@ -1114,12 +1132,14 @@
       }
     }
     function validTemplate(fields) {
-      return ['full', 'compact', 'custom'].includes(template.value) && fields.includes('start_utc') && fields.includes('count');
+      return ['full', 'compact', 'custom'].includes(template.value) && fields.includes('start_utc') &&
+        fields.includes('count') && fields.includes('coverage');
     }
     function renderTemplate() {
-      for (const check of fieldChecks.values()) check.disabled = template.value !== 'custom';
+      for (const [field, check] of fieldChecks) check.disabled = template.value !== 'custom' || field === 'coverage';
       const fields = templateFields();
-      templatePreview.textContent = validTemplate(fields) ? `文件字段 · ${fields.join(', ')}` : '字段无效：必须同时选择 UTC 起点和次数，当前不能导出。';
+      templatePreview.textContent = validTemplate(fields)
+        ? `文件字段 · ${fields.join(', ')}` : '字段无效：必须同时保留 UTC 起点、次数和观测覆盖，当前不能导出。';
     }
     function stateSignature() {
       const choice = selectedRange();
@@ -1127,7 +1147,7 @@
         .map(([start, counts]) => [start, ...chartShareMetricFields.map(field => counts[field])]);
       return JSON.stringify([chartShareMetricState === metrics, metrics.generation, metrics.startedAt,
         Math.floor(Date.now() / choice.unit) * choice.unit, choice.key, metric.value,
-        source.value, startDate.value, endDate.value, minimum.value, hideEmpty.checked, template.value, templateFields(), periods]);
+        source.value, coverage.value, startDate.value, endDate.value, minimum.value, hideEmpty.checked, template.value, templateFields(), periods]);
     }
     function csvValue(value) {
       const text = String(value);
@@ -1144,40 +1164,43 @@
       const filter = filterValues();
       const fields = templateFields();
       const bins = filteredBins(choice, filter);
-      const hasActivity = binsFor(choice).some(bin => bin.count > 0);
+      const hasActivity = bins.some(bin => bin.count > 0);
       if (!filter.valid || !bins.length || !hasActivity || !validTemplate(fields)) {
         exportStatus.textContent = '筛选或字段无效、结果为空，未生成文件；请调整条件后重试。';
         return;
       }
-      const buckets = bins.map(bin => ({ start_utc: new Date(bin.start).toISOString(), count: bin.count }));
+      const observedFrom = new Date(metrics.startedAt).toISOString();
+      const buckets = bins.map(bin => ({ start_utc: new Date(bin.start).toISOString(), count: bin.count, coverage: bin.coverage }));
       const flatRows = buckets.map(bucket => {
         const values = { range: choice.key, metric: metric.value, metric_label: label, timezone: 'UTC', ...bucket };
         return Object.fromEntries(fields.map(field => [field, values[field]]));
       });
       const data = {
-        schema: 'subhub.chart-share-trend.v1', range: choice.key, metric: metric.value,
-        metric_label: label, timezone: 'UTC', exported_at_utc: new Date().toISOString(), buckets,
+        schema: 'subhub.chart-share-trend.v2', version: 2, range: choice.key, metric: metric.value,
+        metric_label: label, timezone: 'UTC', observed_from_utc: observedFrom,
+        coverage_model: 'session-start-bucket-v1',
+        exported_at_utc: new Date().toISOString(), buckets,
       };
       if (filter.active) data.filters = filter.export;
       if (template.value !== 'full') {
-        data.schema = 'subhub.chart-share-trend-template.v1';
+        data.schema = 'subhub.chart-share-trend-template.v2';
         data.template = template.value;
         data.fields = fields;
         data.rows = flatRows;
         delete data.buckets;
       }
       const filterColumns = filter.active
-        ? ['filter_start_date_utc', 'filter_end_date_utc', 'filter_minimum_count', 'filter_hide_empty', 'filter_source'] : [];
+        ? ['filter_start_date_utc', 'filter_end_date_utc', 'filter_minimum_count', 'filter_hide_empty', 'filter_source', 'filter_coverage'] : [];
       const filterMetadata = filter.active
         ? [filter.export.start_date_utc || '', filter.export.end_date_utc || '', filter.export.minimum_count,
-          filter.export.hide_empty, chartShareSourceLabels.get(source.value)] : [];
+          filter.export.hide_empty, chartShareSourceLabels.get(source.value), filter.export.coverage || 'all'] : [];
       const content = format === 'csv'
-        ? `\ufeff${['range', 'metric', 'metric_label', 'timezone', 'start_utc', 'count', ...filterColumns].join(',')}\r\n${buckets.map(bucket => [choice.key, metric.value, label, 'UTC', bucket.start_utc, bucket.count,
+        ? `\ufeff${['range', 'metric', 'metric_label', 'timezone', 'start_utc', 'count', 'coverage', 'observed_from_utc', ...filterColumns].join(',')}\r\n${buckets.map(bucket => [choice.key, metric.value, label, 'UTC', bucket.start_utc, bucket.count, bucket.coverage, observedFrom,
           ...filterMetadata].map(csvValue).join(',')).join('\r\n')}\r\n`
         : JSON.stringify(data, null, 2);
       const output = format === 'csv' && template.value !== 'full'
-        ? `\ufeff${[...filterColumns, ...fields].join(',')}\r\n${flatRows.map(row => [
-          ...filterMetadata, ...fields.map(field => row[field]),
+        ? `\ufeff${['observed_from_utc', ...filterColumns, ...fields].join(',')}\r\n${flatRows.map(row => [
+          observedFrom, ...filterMetadata, ...fields.map(field => row[field]),
         ].map(csvValue).join(',')).join('\r\n')}\r\n` : content;
       let url = '';
       try {
@@ -1203,6 +1226,7 @@
       axis.value = 'hours';
       metric.value = 'all';
       source.value = 'all';
+      coverage.value = 'all';
       startDate.value = endDate.value = minimum.value = '';
       hideEmpty.checked = false;
       template.value = 'full';
@@ -1215,7 +1239,7 @@
       exportStatus.textContent = '';
       const filter = filterValues();
       const selectedBins = filteredBins(choice, filter);
-      const hasActivity = binsFor(choice).some(bin => bin.count > 0);
+      const hasActivity = selectedBins.some(bin => bin.count > 0);
       renderTemplate();
       renderPeriodComparison();
       csvExport.disabled = jsonExport.disabled = !periods.size || chartShareMetricState !== metrics ||
@@ -1228,21 +1252,24 @@
         summary.textContent = '本页暂无成功操作，分享后会自动更新趋势。';
         return;
       }
-      if (!selectedBins.length || !hasActivity) {
+      if (!selectedBins.length || (!hasActivity && filter.coverage === 'all')) {
         summary.textContent = '当前筛选没有匹配时段；没有匹配不代表来源不健康，重置筛选可查看原窗口。';
         return;
       }
       const bins = selectedBins.map(bin => {
         const iso = new Date(bin.start).toISOString();
         const time = key === 'hours' ? iso.slice(0, 16).replace('T', ' ') : iso.slice(0, 10);
-        return { time, count: bin.count };
+        return { time, count: bin.count, coverage: bin.coverage };
       });
       const total = bins.reduce((sum, bin) => sum + bin.count, 0);
       const peak = Math.max(...bins.map(bin => bin.count));
       const range = `${bins[0].time} 至 ${bins.at(-1).time} UTC`;
-      summary.textContent = `${group?.label || '全部分项'} · ${chartShareSourceLabels.get(source.value)} · ${range} · 共 ${total} 次，峰值 ${peak} 次${filter.active ? ` · 筛选后 ${bins.length}/${choice.size} 个时段` : ''}`;
+      const coverageCounts = Object.fromEntries(['observed', 'partial', 'unobserved'].map(value =>
+        [value, bins.filter(bin => bin.coverage === value).length]));
+      summary.textContent = `${group?.label || '全部分项'} · ${chartShareSourceLabels.get(source.value)} · ${range} · 共 ${total} 次，峰值 ${peak} 次 · 完整观测 ${coverageCounts.observed} 段 · 部分观测 ${coverageCounts.partial} 段 · 未观测 ${coverageCounts.unobserved} 段 · 本页观测始于 ${new Date(metrics.startedAt).toISOString()}${filter.active ? ` · 筛选后 ${bins.length}/${choice.size} 个时段` : ''}`;
       for (const bin of bins) {
         const row = document.createElement('div');
+        row.dataset.coverage = bin.coverage;
         const time = document.createElement('dt');
         time.textContent = bin.time;
         const value = document.createElement('dd');
@@ -1251,7 +1278,9 @@
         bar.max = peak || 1;
         bar.value = bin.count;
         const count = document.createElement('strong');
-        count.textContent = `${bin.count} 次`;
+        count.textContent = bin.coverage === 'unobserved'
+          ? '未观测；0 不代表确认零次'
+          : bin.coverage === 'partial' ? `部分观测 · ${bin.count} 次，不能代表完整时段` : `${bin.count} 次 · 完整观测`;
         value.append(bar, count);
         row.append(time, value);
         bars.appendChild(row);
@@ -1259,12 +1288,13 @@
     }
     axis.addEventListener('change', render);
     metric.addEventListener('change', render);
-    for (const input of [startDate, endDate, minimum, hideEmpty, source]) input.addEventListener('change', render);
+    for (const input of [startDate, endDate, minimum, hideEmpty, source, coverage]) input.addEventListener('change', render);
     template.addEventListener('change', render);
     for (const check of fieldChecks.values()) check.addEventListener('change', render);
     resetFilters.addEventListener('click', () => {
       startDate.value = endDate.value = minimum.value = '';
       source.value = 'all';
+      coverage.value = 'all';
       hideEmpty.checked = false;
       render();
       startDate.focus();
@@ -1507,13 +1537,36 @@
     activityRows.setAttribute('role', 'list');
     activityRows.setAttribute('aria-label', '本页分享操作流水');
     activityRows.tabIndex = 0;
+    const activityBreakdown = document.createElement('fieldset');
+    activityBreakdown.className = 'settings-chart-share-activity-breakdown';
+    const activityBreakdownTitle = document.createElement('legend');
+    activityBreakdownTitle.textContent = '操作 × 来源统计';
+    const activityBreakdownHelp = document.createElement('p');
+    activityBreakdownHelp.className = 'hint';
+    activityBreakdownHelp.textContent = '交叉统计复用当前流水筛选，仅聚合本页最近保留的成功事件；不推断用户收到或采用分享。';
+    const activityBreakdownRows = document.createElement('dl');
+    activityBreakdownRows.dataset.chartShareBreakdown = 'rows';
+    activityBreakdownRows.setAttribute('aria-label', '分享操作与来源交叉统计');
+    const activityBreakdownControls = document.createElement('div');
+    activityBreakdownControls.className = 'settings-chart-share-exports';
+    const activityBreakdownJson = settingsButton('导出交叉统计 JSON');
+    const activityBreakdownCsv = settingsButton('导出交叉统计 CSV');
+    activityBreakdownJson.dataset.chartShareBreakdown = 'json';
+    activityBreakdownCsv.dataset.chartShareBreakdown = 'csv';
+    activityBreakdownControls.append(activityBreakdownJson, activityBreakdownCsv);
+    const activityBreakdownStatus = document.createElement('p');
+    activityBreakdownStatus.dataset.chartShareBreakdown = 'status';
+    activityBreakdownStatus.setAttribute('role', 'status');
+    activityBreakdownStatus.setAttribute('aria-live', 'polite');
+    activityBreakdown.append(activityBreakdownTitle, activityBreakdownHelp, activityBreakdownRows,
+      activityBreakdownControls, activityBreakdownStatus);
     const activityStatus = document.createElement('p');
     activityStatus.setAttribute('role', 'status');
     activityStatus.setAttribute('aria-live', 'polite');
     activityStatus.id = `settingsChartShareActivityStatus-${++chartShareActivitySequence}`;
     activityStart.setAttribute('aria-describedby', activityStatus.id);
     activityEnd.setAttribute('aria-describedby', activityStatus.id);
-    activityPanel.append(activityTitle, activityHint, activityControls, activityStatus, activityRows);
+    activityPanel.append(activityTitle, activityHint, activityControls, activityStatus, activityBreakdown, activityRows);
     const clearMetrics = settingsButton('清空本页分享统计');
     const metricsStatus = document.createElement('p');
     metricsStatus.setAttribute('role', 'status');
@@ -1551,6 +1604,73 @@
           (range.start === null || time >= range.start) && (range.end === null || time < range.end);
       });
     }
+    function activityBreakdownData(events) {
+      const total = events.length;
+      const rows = [...chartShareActivityFields].map(([field, descriptor]) => {
+        const count = events.filter(event => event.field === field).length;
+        return { field, operation: descriptor.operation, operation_label: descriptor.action,
+          source: descriptor.source, source_label: descriptor.sourceLabel, count,
+          share_percent: total ? Math.round(count / total * 10000) / 100 : 0 };
+      });
+      return { schema: 'subhub.chart-share-activity-breakdown.v1', version: 1,
+        generated_at_utc: new Date().toISOString(),
+        filters: { operation: activityOperation.value, source: activitySource.value,
+          start_date_utc: activityStart.value || null, end_date_utc: activityEnd.value || null },
+        retained_events: metrics.activity.length, filtered_events: total,
+        sampling: `仅本页最近 ${chartShareActivityLimit} 条成功事件，刷新、登出或切换账号后重置。`, rows };
+    }
+    function renderActivityBreakdown(events, range) {
+      const report = activityBreakdownData(events);
+      activityBreakdownRows.replaceChildren(...report.rows.map(row => {
+        const term = document.createElement('dt');
+        term.textContent = `${row.operation_label} · ${row.source_label}`;
+        const value = document.createElement('dd');
+        value.textContent = `${row.count} 次 · ${row.share_percent}%`;
+        return [term, value];
+      }).flat());
+      activityBreakdownJson.disabled = activityBreakdownCsv.disabled = !range.valid || !events.length || chartShareMetricState !== metrics;
+      activityBreakdownStatus.textContent = !range.valid ? range.message
+        : events.length ? `当前筛选 ${events.length}/${metrics.activity.length} 条；每行占比以筛选内事件为分母，所有计数仅代表本机留存样本。`
+          : '当前筛选没有可统计的分享事件。';
+    }
+    function exportActivityBreakdown(format) {
+      const button = format === 'json' ? activityBreakdownJson : activityBreakdownCsv;
+      const events = filteredActivity();
+      if (!ready() || chartShareMetricState !== metrics || button.disabled || !events?.length) return;
+      const generation = metrics.activityGeneration;
+      const report = activityBreakdownData(events);
+      const signature = JSON.stringify([report.filters, events]);
+      const columns = ['field', 'operation', 'operation_label', 'source', 'source_label', 'count', 'share_percent'];
+      const csvCell = value => /[",\r\n]/.test(String(value)) ? `"${String(value).replaceAll('"', '""')}"` : String(value);
+      const content = format === 'json' ? JSON.stringify(report, null, 2)
+        : `\ufeff${['schema', 'version', 'filter_operation', 'filter_source', 'filter_start_date_utc', 'filter_end_date_utc', 'retained_events', 'filtered_events', 'generated_at_utc', ...columns].join(',')}\r\n${report.rows.map(row => [
+          report.schema, report.version, report.filters.operation, report.filters.source, report.filters.start_date_utc || '',
+          report.filters.end_date_utc || '', report.retained_events, report.filtered_events, report.generated_at_utc,
+          ...columns.map(column => row[column]),
+        ].map(csvCell).join(',')).join('\r\n')}\r\n`;
+      let url = '';
+      try {
+        const type = format === 'json' ? 'application/json;charset=utf-8' : 'text/csv;charset=utf-8';
+        url = URL.createObjectURL(new Blob([content], { type }));
+        const latestEvents = filteredActivity();
+        const latestFilters = { operation: activityOperation.value, source: activitySource.value,
+          start_date_utc: activityStart.value || null, end_date_utc: activityEnd.value || null };
+        if (!ready() || chartShareMetricState !== metrics || metrics.activityGeneration !== generation ||
+            JSON.stringify([latestFilters, latestEvents]) !== signature) {
+          activityBreakdownStatus.textContent = '操作流水或筛选已变化，未下载过期统计；请重新查看后导出。';
+          return;
+        }
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `subhub-chart-share-activity-breakdown.${format}`;
+        link.click();
+        activityBreakdownStatus.textContent = `已导出 ${events.length} 条筛选内事件的操作 × 来源统计（${format.toUpperCase()}），不含分享码或模板值。`;
+      } catch {
+        activityBreakdownStatus.textContent = '交叉统计下载失败，请检查浏览器下载权限后重试。';
+      } finally {
+        if (url) setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+    }
     function renderActivity(message = '') {
       const range = activityDateRange();
       const events = range.valid ? filteredActivity() : [];
@@ -1573,6 +1693,7 @@
         ? events.length ? `显示 ${events.length}/${metrics.activity.length} 条本页操作，最多保留 ${chartShareActivityLimit} 条；日期按 UTC 计算，首尾日期均包含。`
           : '当前操作、来源或 UTC 日期范围没有匹配流水；请调整筛选后再导出。'
         : '暂无成功操作；完成分享、对照、套用或收录后会在这里显示。');
+      renderActivityBreakdown(events, range);
     }
     function exportActivity(format) {
       const button = format === 'json' ? activityJson : activityCsv;
@@ -1631,6 +1752,8 @@
     });
     activityJson.addEventListener('click', () => exportActivity('json'));
     activityCsv.addEventListener('click', () => exportActivity('csv'));
+    activityBreakdownJson.addEventListener('click', () => exportActivityBreakdown('json'));
+    activityBreakdownCsv.addEventListener('click', () => exportActivityBreakdown('csv'));
     function renderMetrics(message = '') {
       const counts = metrics.counts;
       const copied = counts.copiedCurrent + counts.copiedLibrary;
