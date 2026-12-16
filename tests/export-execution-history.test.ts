@@ -517,3 +517,39 @@ test('statistics groups execution duration and output bytes into deterministic b
   assert.ok(statistics.every(row => row[headers.indexOf('statistic_dimension')] === 'durationBand,byteBand'));
   assert.deepEqual(statistics.map(row => JSON.parse(row[headers.indexOf('statistic_dimensions')])), groups.map(row => row.dimensions));
 });
+
+test('statistics group selection load by bounded bands and retain outcome context in exports', () => {
+  const selectedCounts = [0, 1, 9, 10, 49, 50, 99, 100, 499, 500, 999, 1_000, 5_000];
+  let state: unknown = null;
+  selectedCounts.forEach((selectedCount, index) => {
+    const event = selectedCount === 0
+      ? { ...rejected, outcome: 'empty' as const, reason: 'empty_selection' as const, selectedCount }
+      : { ...completed, selectedCount };
+    state = append(state, event, now - (selectedCounts.length - index) * 100);
+  });
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&scope=statistics&groupBy=selectedCountBand,outcome'));
+  assert.equal(query.groupBy, 'outcome,selectedCountBand');
+  const report = exportExecutionHistoryView(state, query, now);
+  const groups = report.statistics.groups!;
+  assert.deepEqual(groups.map(({ dimensions, attempts, selectedCount }) => ({ dimensions, attempts, selectedCount })), [
+    { dimensions: { outcome: 'empty', selectedCountBand: '0' }, attempts: 1, selectedCount: 0 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '1-9' }, attempts: 2, selectedCount: 10 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '10-49' }, attempts: 2, selectedCount: 59 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '100-499' }, attempts: 2, selectedCount: 599 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '1000-5000' }, attempts: 2, selectedCount: 6_000 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '50-99' }, attempts: 2, selectedCount: 149 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '500-999' }, attempts: 2, selectedCount: 1_499 },
+  ]);
+
+  const ndjson = exportExecutionHistoryDownload(state, { ...query, format: 'ndjson' }, now).text.trimEnd()
+    .split('\n').map(line => JSON.parse(line)).filter(row => row.type === 'statistic');
+  assert.deepEqual(ndjson.map(row => [row.dimension, row.dimensions]), groups.map(row => ['outcome,selectedCountBand', row.dimensions]));
+  const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text;
+  const rows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  const headers = rows[0];
+  const csvGroups = rows.slice(1).filter(row => row[headers.indexOf('record_type')] === 'statistic');
+  assert.deepEqual(csvGroups.map(row => JSON.parse(row[headers.indexOf('statistic_dimensions')])), groups.map(row => row.dimensions));
+  assert.equal(parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&scope=statistics&groupBy=selectedCountBand')).groupBy, 'selectedCountBand');
+});

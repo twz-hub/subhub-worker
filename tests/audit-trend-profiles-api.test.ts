@@ -7,6 +7,7 @@ import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
 import { auditTrendProfileBatchStatistics, auditTrendProfileBundleExport, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from '../src/audit-trend-profiles';
 import { auditTrendProfileComparison } from '../src/audit-trend-profile-comparison';
+import { findAuditTrendComparison, listAuditTrendComparisons, manageAuditTrendComparisons } from '../src/audit-trend-comparison-management';
 import { auditTrendDownload, auditTrendReport } from '../src/audit-trends';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
@@ -29,6 +30,7 @@ const now = Date.now() - 60_000;
 
 function fixture(role: 'admin' | 'user') {
   let state: unknown;
+  let comparisonState: unknown;
   let log = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
   const events: AdminAuditEvent[] = [];
   const env = { SESSION_SECRET: secret, CLOUD: {
@@ -36,8 +38,19 @@ function fixture(role: 'admin' | 'user') {
     auditTrendProfileStatistics: async () => auditTrendProfileStatistics(state, log, now),
     auditTrendProfileBatchStatistics: async (profileIds: string[] | null, days: number) =>
       auditTrendProfileBatchStatistics(state, log, { profileIds, days, format: null }, now),
-    auditTrendProfileComparison: async (query: Parameters<typeof auditTrendProfileComparison>[2]) =>
-      auditTrendProfileComparison(state, log, query, now),
+    auditTrendProfileComparison: async (query: Parameters<typeof auditTrendProfileComparison>[2]) => {
+      const comparison = query.comparisonId === undefined ? null : findAuditTrendComparison(comparisonState, query.comparisonId, now);
+      return auditTrendProfileComparison(state, log, comparison === null ? query : {
+        ...query, leftId: comparison.leftId, rightId: comparison.rightId,
+      }, now);
+    },
+    auditTrendProfileComparisons: async (query: Parameters<typeof listAuditTrendComparisons>[1]) =>
+      listAuditTrendComparisons(comparisonState, query, now),
+    manageAuditTrendComparisons: async (command: unknown) => {
+      const change = manageAuditTrendComparisons(comparisonState, command, now);
+      if (change.changed) comparisonState = structuredClone(change.state);
+      return change;
+    },
     updateAuditTrendProfiles: async (command: unknown) => {
       const change = updateAuditTrendProfiles(state, command, now);
       if (change) state = structuredClone(change.state);
@@ -82,6 +95,9 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.deepEqual(admin.events, [{ action: 'POST /api/audit/trends/profiles', status: 200 }]);
   const profileList = await admin.read('/api/audit/trends/profiles');
   assert.equal(((await profileList.json() as any).state.profiles[0].query.periods), 2);
+  const configuredDimensions = await admin.read('/api/audit/trends/profiles?requires=action,outcome&excludes=status');
+  assert.deepEqual(((await configuredDimensions.json() as any).state.profiles.map((profile: any) => profile.id)), ['failed-imports']);
+  assert.equal((await admin.read('/api/audit/trends/profiles?requires=action&excludes=action')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles?unexpected=1')).status, 400);
   assert.equal((await user.read('/api/audit/trends/profiles/statistics')).status, 403);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?raw=1')).status, 400);
@@ -374,6 +390,21 @@ test('trend profile comparisons are admin-only, share a window, and export integ
       expectedStateRevision: index, id, name: id, query: filters });
     assert.equal(response.status, 200);
   }
+  assert.equal((await user.read('/api/audit/trends/profiles/comparisons')).status, 403);
+  const savedPair = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'create',
+    expectedStateRevision: 0, id: 'saved-pair', name: 'Saved pair', leftId: 'left-profile', rightId: 'right-profile' });
+  assert.equal(savedPair.status, 200);
+  assert.equal(((await savedPair.json() as any).result.revision), 1);
+  assert.ok(admin.events.some(event => event.action === 'POST /api/audit/trends/profiles/comparisons' && event.status === 200));
+  const savedListing = await admin.read('/api/audit/trends/profiles/comparisons?q=saved&profileId=left-profile&limit=1');
+  assert.equal(savedListing.status, 200);
+  const savedListingBody = await savedListing.json() as any;
+  assert.equal(savedListingBody.total, 1);
+  assert.equal(savedListingBody.comparisons[0].id, 'saved-pair');
+  assert.equal((await admin.read('/api/audit/trends/profiles/comparisons?unexpected=1')).status, 400);
+  const stalePair = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'update',
+    expectedStateRevision: 0, expectedRevision: 1, id: 'saved-pair', name: 'Stale name' });
+  assert.equal(stalePair.status, 409);
   const path = '/api/audit/trends/profiles/compare?leftId=left-profile&rightId=right-profile&days=2&metric=rejected';
   assert.equal((await admin.read(path, false)).status, 401);
   assert.equal((await user.read(path)).status, 403);
@@ -390,6 +421,13 @@ test('trend profile comparisons are admin-only, share a window, and export integ
   assert.deepEqual(report.sides.left.profile.filters, report.sides.right.profile.filters);
   assert.equal(report.summary.deltaPercentagePoints, 0);
   assert.equal(report.summary.deltaCount, 0);
+  const savedRun = await admin.read('/api/audit/trends/profiles/compare?comparisonId=saved-pair&days=2&metric=rejected&format=json');
+  assert.equal(savedRun.status, 200);
+  const savedRunReport = await savedRun.json() as any;
+  assert.equal(savedRunReport.sides.left.profile.id, 'left-profile');
+  assert.equal(savedRunReport.sides.right.profile.id, 'right-profile');
+  assert.equal((await admin.read('/api/audit/trends/profiles/compare?comparisonId=saved-pair&leftId=left-profile')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/compare?comparisonId=missing')).status, 404);
   const ndjsonResponse = await admin.read(path + '&format=ndjson');
   assert.equal(ndjsonResponse.status, 200);
   const lines = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
@@ -456,7 +494,11 @@ test('trend profiles persist atomically in Durable Object storage and survive co
   const comparisonProfile = await cloud.updateAuditTrendProfiles({ action: 'create', expectedStateRevision: 1,
     id: 'durable-profile-two', name: 'Second durable profile', query: { bucket: 'day', periods: 2 } });
   assert.equal(comparisonProfile.state.revision, 2);
+  const savedPair = await cloud.manageAuditTrendComparisons({ action: 'create', expectedStateRevision: 0,
+    id: 'durable-pair', name: 'Durable pair', leftId: 'durable-profile', rightId: 'durable-profile-two' });
+  assert.equal(savedPair.state.revision, 1);
   assert.equal(values.get('audit-trend-profiles') instanceof Object, true);
+  assert.equal(values.get('audit-trend-comparisons') instanceof Object, true);
   cloud = await open();
   assert.deepEqual((await cloud.auditTrendProfiles()).state.profiles.map((profile: any) => profile.id),
     ['durable-profile', 'durable-profile-two']);
@@ -464,6 +506,11 @@ test('trend profiles persist atomically in Durable Object storage and survive co
     days: 1, metric: 'failed', thresholdPercentagePoints: 0, format: 'json' });
   assert.equal(comparison.scope, 'retained_audit_trend_profile_comparison');
   assert.equal(comparison.summary.deltaPercentagePoints, null);
+  const savedComparisons = await cloud.auditTrendProfileComparisons({ q: 'durable', profileId: null, offset: 0, limit: 32 });
+  assert.equal(savedComparisons.comparisons[0].id, 'durable-pair');
+  const savedComparison = await cloud.auditTrendProfileComparison({ comparisonId: 'durable-pair', days: 1,
+    metric: 'failed', thresholdPercentagePoints: 0, format: 'json' });
+  assert.equal(savedComparison.sides.left.profile.id, 'durable-profile');
   const unchangedBeforeConflict = JSON.stringify(values.get('audit-trend-profiles'));
   await assert.rejects(cloud.updateAuditTrendProfiles({ action: 'delete', expectedStateRevision: 0,
     expectedRevision: 1, id: 'durable-profile' }), /状态版本冲突/);

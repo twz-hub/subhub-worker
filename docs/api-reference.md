@@ -48,7 +48,8 @@
 - 趋势比较支持 `deltaDirection=increase|decrease|unchanged` 与可选 `minDelta=1..200`（仅用于增/减方向），按对齐周期的总事件差筛选系列；完整窗口下分解轨迹也只包含命中周期，但总体计数和 delta 保持全窗口值。比较覆盖不完整时保留全部周期并标记筛选未应用，不会误把不完整证据过滤成零命中。趋势档案可保存和执行相同比较条件，并可在档案列表按方向/阈值筛选。
 - 管理员 `GET /api/audit/trends/profiles` 查询最多 32 个持久化趋势筛选档案及降级状态；支持 `q`、`bucket`、动作单值/集合/前缀、结果单值/集合、状态/状态类别、`periods`、`compare`、`seriesBy`/`seriesLimit` 与创建/更新时间范围交集筛选，集合按与已存查询约束有交集匹配，动作前缀按可能兼容的前缀交集匹配；`compare=previous|none` 分别筛选启用或未启用前期比较。排序及分页保持稳定，按 `sortBy=id|name|createdAt|updatedAt`、`order=asc|desc` 排序并以 `offset`/`limit` 分页。`POST /api/audit/trends/profiles` 以 `{action:"create"|"update"|"delete"|"import",id?,name?,query?,expectedStateRevision,expectedRevision?,mode?,confirmed?,bundle?}` 管理档案；创建/更新会校验趋势查询参数，包括可选的 `seriesBy`/`seriesLimit`，版本冲突返回 409，损坏状态拒绝覆盖。`GET /api/audit/trends/profiles/export?format=json|csv` 下载不含本地 revision/时间戳的规范化 v1 档案定义包，固定排序且附 SHA-256/UTF-8 字节数；包限 32 个档案、64 KiB。`POST /api/audit/trends/profiles/import/preview` 接受 `{mode:"merge"|"replace",expectedStateRevision,bundle,confirmed?}`，返回新增/覆盖/删除/冲突编号、问题及 `canApply`；真正导入使用上述 POST 路由的 `action:"import"`，merge 的编号冲突整批拒绝，replace 必须 `confirmed:true`，全局 revision 通过同一 DO 事务检查后原子提交。档案不持久化计算时间边界或审计记录；`GET /api/audit/trends?profileId=<id>` 按当前时刻重新计算所存筛选，不可同时传手动筛选参数，仍可指定下载格式。`GET /api/audit/trends/profiles/statistics?days=1..7&trendDirection=rising` 为每档附带最近 UTC 日桶 `dailyTrend`（默认七天），每桶含独立 `partial`，并返回窗口、合计和覆盖信息；可选 `trendDirection=rising|falling|stable|unknown` 让统计仅保留对应方向档案，阈值 `thresholdPercentagePoints=0..100` 可与方向同传（缺省为 0）。方向按至少两个完整日桶的 `failed` outcome 比率首尾百分点变化判定；有 partial 桶、无完整样本或首尾分母为零时归为 `unknown`，并在结果中给出可解释判定和原因。`days` 及趋势条件不会改变档案原查询窗口下的顶层匹配数/结果分布。
 - 管理员 `GET /api/audit/trends/profiles/statistics` 将最多 32 个档案的固定筛选实际应用于当前保留审计记录，逐档返回匹配条数、状态/结果分布、失败率 `failureRatePercentage`（无匹配时为 `null`）、最近匹配的脱敏事件元数据及原始保留覆盖的 `partial`、缺口和损坏标记。可用 `minFailureRatePercentage=0..100` 筛选失败率，并通过 `sortBy=failureRate&order=asc|desc` 排序；无样本的 `null` 失败率稳定排在有值项之后。该比率按当前保留的匹配事件计算，数据不完整时须结合 `partial` 解读。只读计算最多检查 200 条审计记录；不持久化快照或更改档案 revision，不返回审计请求正文。
-- 管理员 `GET /api/audit/trends/profiles/compare?leftId=<id>&rightId=<id>&days=7&metric=failed&format=json` 将两个不同的持久档案筛选应用于同一个 1–7 日 UTC 窗口；成对可选的 `fromDay`/`throughDay` 可含首尾收窄近期窗口内的 UTC 日期，范围外日期拒绝；档案本身的时间桶、比较和分解配置不覆盖共同窗口。逐日返回两侧样本数、所选 `success|rejected|failed` 比例及 left-minus-right 百分点差，只有两侧该日审计覆盖完整且都有样本时才给差值；否则保留两侧可用计数、指出哪侧不完整/无样本并将 delta 置空。汇总差值只用完整、非空的两侧窗口，报告列出持久档案 revision、固定筛选和覆盖情况以便重建；档案缺失返回 404，存储损坏返回 503。`format=json|ndjson|csv` 均序列化同一脱敏比较投影，CSV 固定列并安全转义，附件附 SHA-256/UTF-8 字节数。
+- 管理员 `GET /api/audit/trends/profiles/comparisons` 按 `q`、参与档案 `profileId` 过滤并以 `offset`/`limit` 稳定分页，`POST` 同路径以 `{action:"create"|"update"|"delete",expectedStateRevision,id?,name?,leftId?,rightId?,expectedRevision?}` 管理最多 32 个命名比较对；每对绑定两个不同的档案编号，更新与删除同时检查全局及逐项 revision，存储损坏时拒绝覆盖。档案删除后比较定义仍保留，但运行时会按档案缺失返回 404，允许之后重建相同编号继续使用。
+- 管理员 `GET /api/audit/trends/profiles/compare?leftId=<id>&rightId=<id>&days=7&metric=failed&format=json` 将两个不同的持久档案筛选应用于同一个 1–7 日 UTC 窗口；也可将两侧编号替换为 `comparisonId=<已保存比较编号>`。成对可选的 `fromDay`/`throughDay` 可含首尾收窄近期窗口内的 UTC 日期，范围外日期拒绝；档案本身的时间桶、比较和分解配置不覆盖共同窗口。逐日返回两侧样本数、所选 `success|rejected|failed` 比例及 left-minus-right 百分点差，只有两侧该日审计覆盖完整且都有样本时才给差值；否则保留两侧可用计数、指出哪侧不完整/无样本并将 delta 置空。汇总差值只用完整、非空的两侧窗口，报告列出持久档案 revision、固定筛选和覆盖情况以便重建；档案缺失返回 404，存储损坏返回 503。`format=json|ndjson|csv` 均序列化同一脱敏比较投影，CSV 固定列并安全转义，附件附 SHA-256/UTF-8 字节数。
 - 趋势档案列表另支持含首尾的 `periodsMin`/`periodsMax` 与 `seriesLimitMin`/`seriesLimitMax` 范围筛选；周期精确值不能与周期范围混用，seriesLimit 范围须同时指定匹配的 `seriesBy`，未显式保存 limit 的旧档案按默认值 8 比较。档案统计支持重复但唯一的 `profileId`（最多 32 项）、`minMatchingEntries=0..200` 和 `partial=partial|complete` 交集筛选；显式 `format=json|ndjson|csv` 下载已筛选的日桶与统计投影，NDJSON 首行为带筛选条件的元数据，CSV 固定列且防公式注入，响应附 SHA-256 与 UTF-8 字节数。省略 `format` 时仍返回原 JSON API 包装。
 - `GET /api/ops/capacity-alerts/idempotency/cleanup?shareStats=1` 返回仍有效模板分享的访问次数、最近成功访问时间及失败访问次数；对有效分享携带覆盖或附加参数的拒绝请求也会计为失败。统计与分享状态分开持久化，过期或撤销分享自动从结果中剔除，不记录请求者或报告正文。
 - `GET /api/ops/capacity-alerts/idempotency/cleanup?shareTrend=1&days=7` 返回有效分享最近 1–30 个 UTC 日的成功与失败访问次数，保留每个分享及合计日序列。旧版统计、损坏历史或被有界保留淘汰的时间段标记 `partial`；可用 `shareId` 限定单个分享。
@@ -208,6 +209,8 @@
 | POST | /api/audit/trends/profiles | admin | 以乐观版本管理审计趋势筛选档案 |
 | GET | /api/audit/trends/profiles/statistics | admin | 查询档案对保留审计记录的实际匹配统计 |
 | GET | /api/audit/trends/profiles/batch-statistics | admin | 去重聚合多个档案的审计匹配 |
+| GET | /api/audit/trends/profiles/comparisons | admin | 查询命名审计趋势档案比较 |
+| POST | /api/audit/trends/profiles/comparisons | admin | 以乐观版本管理命名趋势比较 |
 | GET | /api/audit/trends/profiles/compare | admin | 比较并导出两个趋势档案的共同窗口 |
 | GET | /api/subs/changes/delivery | admin | 查询来源变更通知投递状态 |
 | GET | /api/subs/changes/redrive-budget | admin | 查询死信重投全局预算、来源配额与熔断状态 |
@@ -448,6 +451,12 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 每项按节点 ID 报告 `blocked`（不可表示或认证字段缺失）、`lossy`（字段丢失或变化）、`unverified`（无法可靠回读）或 `verified`（本页实际导出并回读后连接身份和显式 UDP 选项一致）。发生解析错误或数量不符时整页候选保留未验证状态。Mihomo 复用 Clash YAML。检查范围仅覆盖后端节点转换，不验证客户端运行、路由、名称和策略组的往返一致性。
 
 客户端档案问题会附带 `reports[].issues[]` 的 `severity`、受影响字段和固定修复建议。sing-box 1.11 对 AnyTLS 是阻断错误，XHTTP 等未实机验证的组合是警告；后端不会为了通过预检而丢弃未知字段或自动降级客户端版本。
+
+## 近期补充参数
+
+- 导出执行历史的 `scope=statistics` 分组维度新增 `selectedCountBand`，按零选中、1–9、10–49、50–99、100–499、500–999 和 1000–5000 档划分每次尝试的选择规模；可与格式、结果、时长或字节分组交叉，且所有附件格式采用相同分桶。
+- `GET /api/audit/trends` 可用 `minPeriodTotal`/`maxPeriodTotal` 筛选输出周期的匹配事件数；桶数条件只收窄系列及其分解，不会改变 `totals` 与完整窗口差值。筛选按当前窗口桶执行，比较模式下两侧仍按原时间索引配对；不完整覆盖不会伪造趋势命中。
+- `GET /api/audit/trends/profiles` 的 `requires`/`excludes` 支持 `action,outcome,status,comparison,breakdown` 维度集合，分别只留包含全部必需维度且不含任一排除维度的保存档案；未知、重复或必需/排除冲突维度拒绝。
 
 ## 路由表外的入口
 

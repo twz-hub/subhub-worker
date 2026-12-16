@@ -242,6 +242,35 @@ test('trend profile list matching uses set intersection and compatible action pr
   assert.deepEqual(noComparison.profiles.map(profile => profile.id), ['prefix-profile', 'unfiltered-profile', 'without-compare']);
 });
 
+test('trend profile lists can require and exclude configured filter dimensions', () => {
+  const profiles = [
+    makeProfile('complete', 'Action and outcome', { bucket: 'day', periods: 3,
+      actionPrefix: 'POST /api/nodes', outcomes: ['failed', 'rejected'], statusClass: '5xx',
+      compare: 'previous', seriesBy: 'status' }, now),
+    makeProfile('action-only', 'Action only', { bucket: 'day', periods: 3, action: 'POST /api/nodes/import' }, now),
+    makeProfile('status-only', 'Status only', { bucket: 'day', periods: 3, status: 503 }, now),
+    makeProfile('status-breakdown', 'Status breakdown', { bucket: 'day', periods: 3, status: 503, seriesBy: 'status' }, now),
+    makeProfile('unconstrained', 'No content filters', { bucket: 'day', periods: 3 }, now),
+  ];
+
+  const needsOutcomeAndStatus = filterAuditTrendProfiles(profiles, parseAuditTrendProfileListQuery(new URLSearchParams(
+    'requires=outcome,status')));
+  assert.deepEqual(needsOutcomeAndStatus.profiles.map(profile => profile.id), ['complete']);
+
+  const notActionOrComparison = filterAuditTrendProfiles(profiles, parseAuditTrendProfileListQuery(new URLSearchParams(
+    'excludes=action,comparison')));
+  assert.deepEqual(notActionOrComparison.profiles.map(profile => profile.id), ['status-breakdown', 'status-only', 'unconstrained']);
+
+  const both = filterAuditTrendProfiles(profiles, parseAuditTrendProfileListQuery(new URLSearchParams(
+    'requires=status,breakdown&excludes=action')));
+  assert.deepEqual(both.profiles.map(profile => profile.id), ['status-breakdown']);
+
+  for (const search of [
+    'requires=action,action', 'requires=unknown', 'requires=', 'requires=action,status,comparison,breakdown,outcome,action',
+    'excludes=status&excludes=outcome', 'requires=outcome&excludes=outcome',
+  ]) assert.throws(() => parseAuditTrendProfileListQuery(new URLSearchParams(search)));
+});
+
 test('trend profile list pagination has inclusive time bounds and deterministic tie ordering', () => {
   const profiles = [
     makeProfile('profile-b', 'Same name', { bucket: 'day', periods: 1 }, now),

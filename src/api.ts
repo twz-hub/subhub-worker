@@ -60,6 +60,7 @@ import { auditTrendProfileQueryParams, filterAuditTrendProfiles, limitAuditTrend
 import { auditTrendProfileBatchStatisticsDownload, auditTrendProfileStatisticsDownload } from './audit-trend-profile-statistics-export';
 import { auditTrendProfileComparisonDownload, parseAuditTrendProfileComparisonQuery,
   type AuditTrendProfileComparisonReport } from './audit-trend-profile-comparison';
+import { parseAuditTrendComparisonListQuery } from './audit-trend-comparison-management';
 import { exportHealthReportProfiles, healthReportProfileQueryParams, parseHealthReportProfileListQuery } from './health-report-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
@@ -1152,6 +1153,25 @@ const routes: Record<string, Handler> = {
     response.headers.set('X-Subhub-Audit-Trend-Profile-Batch-Bytes', String(textEncoder.encode(download.text).byteLength));
     return response;
   },
+  'GET /api/audit/trends/profiles/comparisons': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditTrendComparisonListQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.auditTrendProfileComparisons) return fail('审计趋势比较管理需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.auditTrendProfileComparisons(query));
+  },
+  'POST /api/audit/trends/profiles/comparisons': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计趋势比较管理不接受查询参数');
+    if (!ctx.env.CLOUD?.manageAuditTrendComparisons) return fail('审计趋势比较管理需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageAuditTrendComparisons(ctx.data));
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('编号不存在')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'GET /api/audit/trends/profiles/compare': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseAuditTrendProfileComparisonQuery(ctx.url.searchParams);
@@ -2174,7 +2194,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
   'POST /api/nodes/import/statistics/prune',
-  'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/import/preview',
+  'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',
   'POST /api/health/report/profiles',
   'POST /api/audit/filter-presets/restore',
   'POST /api/audit/filter-presets/import', 'POST /api/audit/filter-presets/shares',

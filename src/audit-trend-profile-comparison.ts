@@ -10,8 +10,9 @@ const FORMATS = ['json', 'ndjson', 'csv'] as const;
 export type AuditTrendProfileComparisonMetric = AuditTrendProfileOutcome | 'total';
 
 export interface AuditTrendProfileComparisonQuery {
-  leftId: string;
-  rightId: string;
+  leftId?: string;
+  rightId?: string;
+  comparisonId?: string;
   days: number;
   fromDay?: string;
   throughDay?: string;
@@ -61,12 +62,6 @@ function invalid(message = '审计趋势档案比较参数无效'): never {
   throw new PublicError(message);
 }
 
-function requiredParam(params: URLSearchParams, key: string): string {
-  const values = params.getAll(key);
-  if (values.length !== 1 || !values[0]) invalid();
-  return values[0];
-}
-
 function utcDayTimestamp(value: unknown): number | null {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const timestamp = Date.parse(`${value}T00:00:00.000Z`);
@@ -74,13 +69,24 @@ function utcDayTimestamp(value: unknown): number | null {
 }
 
 export function parseAuditTrendProfileComparisonQuery(params: URLSearchParams): AuditTrendProfileComparisonQuery {
-  const allowed = new Set(['leftId', 'rightId', 'days', 'fromDay', 'throughDay', 'metric', 'thresholdPercentagePoints', 'format']);
+  const allowed = new Set(['leftId', 'rightId', 'comparisonId', 'days', 'fromDay', 'throughDay', 'metric', 'thresholdPercentagePoints', 'format']);
   params.forEach((_value, key) => {
     if (!allowed.delete(key)) invalid();
   });
-  const leftId = requiredParam(params, 'leftId');
-  const rightId = requiredParam(params, 'rightId');
-  if (!PROFILE_ID.test(leftId) || !PROFILE_ID.test(rightId) || leftId === rightId) invalid('比较档案编号无效');
+  const leftValues = params.getAll('leftId');
+  const rightValues = params.getAll('rightId');
+  const comparisonIdValues = params.getAll('comparisonId');
+  const comparisonId = comparisonIdValues[0];
+  let leftId: string | undefined;
+  let rightId: string | undefined;
+  const savedComparison = comparisonIdValues.length === 1 && leftValues.length === 0 && rightValues.length === 0 &&
+    comparisonId !== undefined && PROFILE_ID.test(comparisonId);
+  const directComparison = comparisonIdValues.length === 0 && leftValues.length === 1 && rightValues.length === 1;
+  if (directComparison) {
+    leftId = leftValues[0];
+    rightId = rightValues[0];
+    if (!PROFILE_ID.test(leftId) || !PROFILE_ID.test(rightId) || leftId === rightId) invalid('比较档案编号无效');
+  } else if (!savedComparison) invalid('必须提供已保存的比较编号或两个不同档案编号');
   const daysText = params.get('days') ?? '7';
   if (!/^[1-7]$/.test(daysText)) invalid('比较窗口无效');
   const metricValue = params.get('metric') ?? 'failed';
@@ -96,7 +102,7 @@ export function parseAuditTrendProfileComparisonQuery(params: URLSearchParams): 
       (utcDayTimestamp(fromDay) === null || utcDayTimestamp(throughDay) === null || fromDay > throughDay)) {
     invalid('比较日期范围无效');
   }
-  return { leftId, rightId, days: Number(daysText), metric: metricValue as AuditTrendProfileComparisonMetric,
+  return { ...(leftId === undefined ? { comparisonId } : { leftId, rightId }), days: Number(daysText), metric: metricValue as AuditTrendProfileComparisonMetric,
     ...(fromDay === null ? {} : { fromDay, throughDay: throughDay! }),
     thresholdPercentagePoints: Number(thresholdText), format: formatValue as typeof FORMATS[number] };
 }
@@ -190,6 +196,7 @@ export function auditTrendProfileComparison(
       query.fromDay !== undefined && query.throughDay !== undefined &&
         (utcDayTimestamp(query.fromDay) === null || utcDayTimestamp(query.throughDay) === null ||
         query.fromDay > query.throughDay) ||
+      typeof query.leftId !== 'string' || typeof query.rightId !== 'string' ||
       !PROFILE_ID.test(query.leftId) || !PROFILE_ID.test(query.rightId) || query.leftId === query.rightId ||
       !['success', 'rejected', 'failed', 'total'].includes(query.metric) || !Number.isSafeInteger(query.thresholdPercentagePoints) ||
       query.thresholdPercentagePoints < 0 || query.thresholdPercentagePoints > 100 || !FORMATS.includes(query.format)) invalid();

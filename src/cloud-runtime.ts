@@ -53,6 +53,7 @@ import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './au
 import type { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from './audit-trend-profiles';
 import type { auditTrendProfileComparison, AuditTrendProfileComparisonQuery } from './audit-trend-profile-comparison';
+import type { listAuditTrendComparisons, manageAuditTrendComparisons, AuditTrendComparisonListQuery } from './audit-trend-comparison-management';
 import type { filterHealthReportProfiles, HealthReportProfileListQuery, updateHealthReportProfiles } from './health-report-profiles';
 import type { appendImportStatistic, ImportStatisticsQuery, importStatisticsDownload, importStatisticsView,
   manageImportStatistics } from './import-statistics';
@@ -366,6 +367,9 @@ export interface CloudRuntime {
     Promise<ReturnType<typeof auditTrendProfileBatchStatistics>>;
   auditTrendProfileComparison?(query: AuditTrendProfileComparisonQuery):
     Promise<ReturnType<typeof auditTrendProfileComparison>>;
+  auditTrendProfileComparisons?(query: AuditTrendComparisonListQuery):
+    Promise<ReturnType<typeof listAuditTrendComparisons>>;
+  manageAuditTrendComparisons?(command: unknown): Promise<ReturnType<typeof manageAuditTrendComparisons>>;
   updateAuditTrendProfiles?(command: unknown): Promise<ReturnType<typeof updateAuditTrendProfiles> | null>;
   healthReportProfiles?(query: HealthReportProfileListQuery): Promise<ReturnType<typeof filterHealthReportProfiles>>;
   updateHealthReportProfiles?(command: unknown): Promise<ReturnType<typeof updateHealthReportProfiles> | null>;

@@ -76,6 +76,8 @@ test('comparison query strictly binds two distinct profiles to one bounded metri
     'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-02&throughDay=2026-06-03')),
   { leftId: 'imports', rightId: 'deletes', days: 3, fromDay: '2026-06-02', throughDay: '2026-06-03',
     metric: 'failed', thresholdPercentagePoints: 0, format: 'json' });
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams('comparisonId=weekly-errors&days=2')),
+    { comparisonId: 'weekly-errors', days: 2, metric: 'failed', thresholdPercentagePoints: 0, format: 'json' });
   for (const search of [
     'leftId=imports&rightId=imports', 'leftId=bad%2Fid&rightId=deletes',
     'leftId=imports&rightId=deletes&days=8', 'leftId=imports&rightId=deletes&metric=all',
@@ -87,7 +89,8 @@ test('comparison query strictly binds two distinct profiles to one bounded metri
     'leftId=imports&rightId=deletes&fromDay=2026-6-02&throughDay=2026-06-03',
     'leftId=imports&rightId=deletes&fromDay=2026-02-29&throughDay=2026-03-01',
     'leftId=imports&rightId=deletes&fromDay=2026-06-03&throughDay=2026-06-02',
-    'leftId=imports&rightId=deletes&unexpected=1', 'rightId=deletes',
+    'leftId=imports&rightId=deletes&unexpected=1', 'rightId=deletes', 'comparisonId=weekly-errors&leftId=imports&rightId=deletes',
+    'comparisonId=bad%2Fid', 'comparisonId=one&comparisonId=two',
   ]) assert.throws(() => parseAuditTrendProfileComparisonQuery(new URLSearchParams(search)));
 });
 

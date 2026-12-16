@@ -68,6 +68,8 @@ import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './au
 import { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from './audit-trend-profiles';
 import { auditTrendProfileComparison } from './audit-trend-profile-comparison';
+import { findAuditTrendComparison, listAuditTrendComparisons, manageAuditTrendComparisons,
+  type AuditTrendComparisonListQuery } from './audit-trend-comparison-management';
 import { filterHealthReportProfiles, updateHealthReportProfiles } from './health-report-profiles';
 import { appendImportStatistic, importStatisticsDownload, importStatisticsView, manageImportStatistics } from './import-statistics';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
@@ -94,6 +96,7 @@ const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
 const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
+const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
 const HEALTH_REPORT_PROFILES = 'health-report-profiles';
 const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
 const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
@@ -849,8 +852,30 @@ export class SubHubCoordinator extends DurableObject<Env> {
             { profileIds, days, format: null, view: null });
         },
         auditTrendProfileComparison: async query => {
-          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
-          return auditTrendProfileComparison(stored.get(AUDIT_TREND_PROFILES), this.auditLog, query);
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES, AUDIT_TREND_COMPARISONS]);
+          const comparison = query.comparisonId === undefined ? null :
+            findAuditTrendComparison(stored.get(AUDIT_TREND_COMPARISONS), query.comparisonId);
+          const resolved = comparison === null ? query : { ...query, leftId: comparison.leftId, rightId: comparison.rightId };
+          return auditTrendProfileComparison(stored.get(AUDIT_TREND_PROFILES), this.auditLog, resolved);
+        },
+        auditTrendProfileComparisons: async query => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_COMPARISONS]);
+          return listAuditTrendComparisons(stored.get(AUDIT_TREND_COMPARISONS), query);
+        },
+        manageAuditTrendComparisons: async command => {
+          const change = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_TREND_COMPARISONS);
+            try {
+              const result = manageAuditTrendComparisons(current, command);
+              if (result.changed) await transaction.put({ [AUDIT_TREND_COMPARISONS]: result.state });
+              return { change: result, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (change.error) throw new PublicError(change.error);
+          return change.change!;
         },
         updateAuditTrendProfiles: async command => {
           const result = await ctx.storage.transaction(async transaction => {

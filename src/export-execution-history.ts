@@ -16,7 +16,7 @@ export type ExportExecutionHistoryOutcome = 'ready' | 'review_required' | 'block
 export type ExportExecutionHistoryReason = 'invalid_request' | 'stale_plan' | 'blocked_plan' | 'review_required' |
   'empty_selection' | 'serialization_failed' | 'rate_limited' | 'internal_error';
 export type ExportExecutionHistoryGroupDimension = 'status' | 'outcome' | 'day' | 'format' | 'reason' |
-  'durationBand' | 'byteBand';
+  'durationBand' | 'byteBand' | 'selectedCountBand';
 export type ExportExecutionHistoryGroupBy = ExportExecutionHistoryGroupDimension |
   `${ExportExecutionHistoryGroupDimension},${ExportExecutionHistoryGroupDimension}` |
   `${ExportExecutionHistoryGroupDimension},${ExportExecutionHistoryGroupDimension},${ExportExecutionHistoryGroupDimension}`;
@@ -66,7 +66,7 @@ export interface ExportExecutionHistoryQuery {
 
 const formats = new Set<ExportCompatibilityFormat>(EXPORT_COMPATIBILITY_FORMATS);
 const groupDimensions: ExportExecutionHistoryGroupDimension[] = ['status', 'outcome', 'day', 'format', 'reason',
-  'durationBand', 'byteBand'];
+  'durationBand', 'byteBand', 'selectedCountBand'];
 const outcomes = new Set<ExportExecutionHistoryOutcome>(['ready', 'review_required', 'blocked', 'empty']);
 const reasons = new Set<ExportExecutionHistoryReason>(['invalid_request', 'stale_plan', 'blocked_plan', 'review_required',
   'empty_selection', 'serialization_failed', 'rate_limited', 'internal_error']);
@@ -379,6 +379,16 @@ function byteBand(bytes: number | null): string {
   return '16MiB+';
 }
 
+function selectedCountBand(selectedCount: number): string {
+  if (selectedCount === 0) return '0';
+  if (selectedCount < 10) return '1-9';
+  if (selectedCount < 50) return '10-49';
+  if (selectedCount < 100) return '50-99';
+  if (selectedCount < 500) return '100-499';
+  if (selectedCount < 1_000) return '500-999';
+  return '1000-5000';
+}
+
 function addStatistics(bucket: StatisticsBucket, entry: ExportExecutionHistoryEntry) {
   bucket.attempts++;
   bucket[entry.status]++;
@@ -501,6 +511,7 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
       for (const dimension of selectedGroupDimensions) {
         if (dimension === 'durationBand') dimensionValues[dimension] = durationBand(entry.durationMs);
         if (dimension === 'byteBand') dimensionValues[dimension] = byteBand(entry.bytes);
+        if (dimension === 'selectedCountBand') dimensionValues[dimension] = selectedCountBand(entry.selectedCount);
       }
       const key = selectedGroupDimensions.length === 1 ? dimensionValues[selectedGroupDimensions[0]] :
         JSON.stringify(dimensionValues);

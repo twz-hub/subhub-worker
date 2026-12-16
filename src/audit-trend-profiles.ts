@@ -4,7 +4,7 @@ import { PublicError } from './util';
 
 export const AUDIT_TREND_PROFILE_LIMITS = Object.freeze({ profiles: 32, idLength: 64, nameLength: 80, bundleBytes: 65_536 });
 
-export type AuditTrendProfileQuery = Omit<AuditTrendQuery, 'periodMs' | 'from' | 'through'>;
+export type AuditTrendProfileQuery = Omit<AuditTrendQuery, 'periodMs' | 'from' | 'through' | 'minPeriodTotal' | 'maxPeriodTotal'>;
 
 export interface AuditTrendProfile {
   id: string;
@@ -60,6 +60,8 @@ export interface AuditTrendProfileBundleImportPreview {
 
 export interface AuditTrendProfileListQuery {
   q: string | null;
+  requires: AuditTrendProfileFilterDimension[] | null;
+  excludes: AuditTrendProfileFilterDimension[] | null;
   bucket: AuditTrendProfileQuery['bucket'] | null;
   action: string | null;
   actions: string[] | null;
@@ -88,6 +90,8 @@ export interface AuditTrendProfileListQuery {
   offset: number;
   limit: number;
 }
+
+export type AuditTrendProfileFilterDimension = 'action' | 'outcome' | 'status' | 'comparison' | 'breakdown';
 
 export interface AuditTrendProfileListResult {
   profiles: AuditTrendProfile[];
@@ -184,9 +188,10 @@ const deleteManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 
 const importKeys = new Set(['action', 'expectedStateRevision', 'mode', 'confirmed', 'bundle']);
 const listQueryKeys = new Set(['q', 'bucket', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
   'statusClass', 'periods', 'periodsMin', 'periodsMax', 'compare', 'deltaDirection', 'minDelta', 'seriesBy', 'seriesLimit', 'seriesLimitMin', 'seriesLimitMax',
-  'createdFrom', 'createdThrough', 'updatedFrom', 'updatedThrough',
+  'createdFrom', 'createdThrough', 'updatedFrom', 'updatedThrough', 'requires', 'excludes',
   'sortBy', 'order', 'offset', 'limit']);
 const profileSortFields = new Set(['createdAt', 'updatedAt', 'name', 'id']);
+const profileFilterDimensions: AuditTrendProfileFilterDimension[] = ['action', 'outcome', 'status', 'comparison', 'breakdown'];
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const isRevision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
@@ -401,6 +406,11 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
   if (q !== null && (q.length < 1 || q.length > 128 || q.trim() !== q || /[\u0000-\u001f\u007f]/.test(q))) {
     invalid('审计趋势档案关键词无效');
   }
+  const requires = parseProfileFilterDimensions(singleParam(params, 'requires'), '必需');
+  const excludes = parseProfileFilterDimensions(singleParam(params, 'excludes'), '排除');
+  if (requires !== null && excludes !== null && requires.some(dimension => excludes.includes(dimension))) {
+    invalid('审计趋势档案筛选维度不能同时必需和排除');
+  }
   const bucket = singleParam(params, 'bucket');
   if (bucket !== null && bucket !== 'hour' && bucket !== 'day' && bucket !== 'week') {
     invalid('审计趋势档案时间粒度无效');
@@ -480,7 +490,7 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
   const offset = parseBoundedInteger(singleParam(params, 'offset'), 0, AUDIT_TREND_PROFILE_LIMITS.profiles, 0);
   const limit = parseBoundedInteger(singleParam(params, 'limit'), AUDIT_TREND_PROFILE_LIMITS.profiles,
     AUDIT_TREND_PROFILE_LIMITS.profiles, 1);
-  return { q, bucket: bucket as AuditTrendProfileListQuery['bucket'], action, actions: normalizedFilters.actions,
+  return { q, requires, excludes, bucket: bucket as AuditTrendProfileListQuery['bucket'], action, actions: normalizedFilters.actions,
     actionPrefix: normalizedFilters.actionPrefix, outcome: outcome as AuditTrendProfileListQuery['outcome'],
     outcomes: normalizedFilters.outcomes, status: normalizedFilters.status, statuses: normalizedFilters.statuses,
     statusClass: statusClass as AuditTrendProfileListQuery['statusClass'], periods: periodText === null ? null : periods,
@@ -491,6 +501,27 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
     seriesLimitMin, seriesLimitMax,
     createdFrom, createdThrough, updatedFrom, updatedThrough,
     sortBy: sortBy as AuditTrendProfileListQuery['sortBy'], order: order as AuditTrendProfileListQuery['order'], offset, limit };
+}
+
+function parseProfileFilterDimensions(value: string | null, label: string): AuditTrendProfileFilterDimension[] | null {
+  if (value === null) return null;
+  const requested = value.split(',');
+  if (requested.length < 1 || requested.length > profileFilterDimensions.length ||
+      requested.some(dimension => !profileFilterDimensions.includes(dimension as AuditTrendProfileFilterDimension)) ||
+      new Set(requested).size !== requested.length) {
+    invalid(`审计趋势档案${label}筛选维度无效`);
+  }
+  const selected = new Set(requested as AuditTrendProfileFilterDimension[]);
+  return profileFilterDimensions.filter(dimension => selected.has(dimension));
+}
+
+function profileHasFilterDimension(profile: AuditTrendProfile, dimension: AuditTrendProfileFilterDimension): boolean {
+  const query = profile.query;
+  if (dimension === 'action') return query.action !== null || query.actions !== null || query.actionPrefix !== null;
+  if (dimension === 'outcome') return query.outcome !== null || query.outcomes !== null;
+  if (dimension === 'status') return query.status !== null || query.statuses !== null || query.statusClass !== null;
+  if (dimension === 'comparison') return query.compare === 'previous';
+  return query.seriesBy !== undefined;
 }
 
 function profileHasActionConstraint(query: AuditTrendProfileQuery): boolean {
@@ -549,6 +580,8 @@ export function filterAuditTrendProfiles(profiles: AuditTrendProfile[], query: A
   }
   const needle = query.q?.toLowerCase() ?? null;
   const matching = profiles.filter(profile => {
+    if (query.requires !== null && query.requires.some(dimension => !profileHasFilterDimension(profile, dimension)) ||
+        query.excludes !== null && query.excludes.some(dimension => profileHasFilterDimension(profile, dimension))) return false;
     if (needle !== null && !profile.id.toLowerCase().includes(needle) && !profile.name.toLowerCase().includes(needle)) return false;
     if (query.bucket !== null && profile.query.bucket !== query.bucket) return false;
     if (!profileMatchesAction(profile, query)) return false;
@@ -631,7 +664,8 @@ function profileQueryParams(value: unknown): URLSearchParams {
 
 export function normalizeAuditTrendProfileQuery(value: unknown, nowMs = Date.now()): AuditTrendProfileQuery {
   const query = parseAuditTrendQuery(profileQueryParams(value), nowMs);
-  const { periodMs: _periodMs, from: _from, through: _through, ...stableQuery } = query;
+  const { periodMs: _periodMs, from: _from, through: _through, minPeriodTotal: _minPeriodTotal,
+    maxPeriodTotal: _maxPeriodTotal, ...stableQuery } = query;
   return stableQuery;
 }
 
