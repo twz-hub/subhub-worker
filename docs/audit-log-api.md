@@ -4,9 +4,15 @@
 
 记录只包含递增 `id`、UTC `at`、固定 `action`（方法和静态路径）、HTTP `status`、`outcome: success|rejected|failed` 和固定 `actor: admin`。不保存用户名、账户 ID、IP、查询字符串、节点/来源名称、URL、token、nonce、请求体、响应体或原始错误。所有管理员共享 actor，不能据此追责具体账号；`success` 表示 HTTP 状态小于 400，不等于业务内容必然变化。
 
-当前 coordinator 在 DO 中持久化审计状态，最多保留 200 条且最长 7 天，读取和追加时清理过期记录，无需单独调度。审计不增加 D1 写入，业务备份不包含这些记录。`GET /api/audit` 查询本身不产生记录。`GET /api/audit/export` 与业务备份下载属于白名单操作，管理员导出后会新增一条操作记录，后续查询的匹配数可能因此变化。各 coordinator 的记录彼此独立。
+当前 coordinator 在 DO 中持久化审计状态，最多保留 200 条；缺省最多 7 天，管理员可显式缩短到 3 天或 1 天。读取、追加与维护时清理过期记录，无需单独调度。审计不增加 D1 写入，业务备份不包含这些记录。`GET /api/audit` 查询本身不产生记录。`GET /api/audit/export` 与业务备份下载属于白名单操作，管理员导出后会新增一条操作记录，后续查询的匹配数可能因此变化。各 coordinator 的记录彼此独立。
+
+## 审计保留策略
+
+管理员可用 `GET /api/audit/retention-policy` 查看当前版本、TTL 与保留计数。附加 `maxAgeDays=1|3|7` 只生成 dry-run 预览，返回当前序列号、拟删除数、应用后预计保留数及是否不可逆。通过 `POST /api/audit/retention-policy` 应用预览时，必须提交 `{expectedRevision,maxAgeDays,expectedSequence,expectedPrunedEntries,confirmed:true}`；策略修订、审计序列或拟删除数有变化时返回 409，要求重新预览。更新会在单次 DO 事务中持久化策略与裁剪后的审计状态。缩短保留会立即永久移除过期项，增加 TTL 不会恢复已删除记录；审计链仍校验其保留后缀和全局锚点。策略不改变 200 条容量上限，也独立于监控数据的 `GET/POST /api/retention` 策略。
 
 管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`after=<递增ID>`、`around=<保留审计ID>`、含首尾的 `idFrom`/`idThrough=<正安全整数>` 历史序号范围、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>`、`status=100..599` 和 `outcome=success|rejected|failed`。未知参数、重复参数、零/超出安全整数及逆序范围会被拒绝。历史范围与动作/状态/时间筛选先取交集，再应用游标分页和统计；只作用于当前保留样本，不恢复已经淘汰的记录。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
+
+查询与导出可用 `method=GET|POST|ALARM` 按已记录操作的方法取交集。方法条件作用于完整匹配集，再计算分页、摘要和导出，filters 中回显规范方法名；它不改变固定动作白名单，也不会暴露未记录的请求路径。
 
 查询和导出可加 `failureRunMin=1..200`、`failureRunMax=1..200`，从筛选前的完整保留序列找出相邻审计 ID 的连续 HTTP 5xx 段，再把符合长度条件的记录与其他筛选取交集。只给 `failureRunMax` 时 `failureRunMin` 默认 2；未提供两项时不应用该筛选。HTTP 4xx、其他非失败事件和 ID 缺口会中断一段，缺口两侧不会拼成连续段。随后应用的动作/时间/状态筛选可使返回子集不再连续，这是因为段识别始终按筛选前的证据完成。匹配数、分页及导出 filters 均使用同一筛选结果。
 
@@ -47,11 +53,11 @@
 Phase 12 adds `retention.retainedEntries` and `retention.capacityPercent` to the
 response. They report the current normalized, unfiltered retained entry count
 and its percentage of the fixed 200-entry cap, rounded to one decimal place.
-This is bounded retention-pressure context, not a completeness signal; the
-seven-day expiry and pagination behavior are unchanged.
+This is bounded retention-pressure context, not a completeness signal; expiry
+continues to follow the configured audit TTL and pagination behavior is unchanged.
 
 Phase 13 adds `retention.expiringWithin24Hours`, the count of currently
-retained entries whose seven-day expiry is within the next 24 hours. It is
+retained entries whose configured-TTL expiry is within the next 24 hours. It is
 bounded by the same 200-entry cap and reports retention turnover context only;
 it does not extend, reorder, or otherwise change retention.
 
@@ -61,7 +67,7 @@ the log is empty. It describes retained-window span only and does not change
 retention or pagination.
 
 Phase 15 adds `retention.expiringByOutcome`, a fixed-key breakdown of entries
-within 24 hours of the seven-day expiry by `success`, `rejected`, and `failed`.
+within 24 hours of the configured-TTL expiry by `success`, `rejected`, and `failed`.
 Its counts sum to `expiringWithin24Hours`; it exposes no identities and does
 not change expiry or pagination.
 
@@ -73,13 +79,13 @@ retained entry is due to expire within that window and does not change cleanup.
 
 `retention.expiringByAction` 按固定动作名升序列出 `{ action, count }`，各项数量之和等于 `expiringWithin24Hours`。只列出有记录的动作。`retention.expiringThrough` 是这些记录中最晚的事件时间 `at`，包含恰好在 24 小时后到期的记录。无待到期记录时分别返回 `[]` 和 `null`。
 
-十九期新增 `retention.expiryByAction`，按动作名升序列出所有当前保留动作及 `{ action, retained, expiringWithin24Hours, nextExpiryAt }`。`nextExpiryAt` 是该动作最早单条记录的七天过期时刻，即 `at + 7 * 24h`。未来 24 小时到期计数按保留记录计算，完整覆盖时间乱序及当前游标页之外的记录。它提供到期时刻估算，不冻结后续淘汰顺序。
+十九期新增 `retention.expiryByAction`，按动作名升序列出所有当前保留动作及 `{ action, retained, expiringWithin24Hours, nextExpiryAt }`。`nextExpiryAt` 是该动作最早单条记录按当前策略 TTL 计算的过期时刻，即 `at + maxAgeDays * 24h`。未来 24 小时到期计数按保留记录计算，完整覆盖时间乱序及当前游标页之外的记录。它提供到期时刻估算，不冻结后续淘汰顺序。
 
 二十期新增 `retention.recentActivity`，统计查询时刻往前 24 小时内仍保留的操作。`entries` 为总数，`byOutcome` 固定包含三类结果，`byAction` 按固定动作名升序。统计覆盖最多 200 条保留记录，不受筛选、游标或分页影响。操作频繁时，较早的记录可能已被淘汰。
 
 `recentActivity.since` 和 `recentActivity.until` 为包含两端的 UTC 毫秒时间，可直接用作 `GET /api/audit/export` 的同名参数。保留记录不变时，导出的 `count`、`summary.byOutcome` 和 `summary.byAction` 分别与这三项统计一致。两次请求间仍可能发生容量淘汰，时间范围不会冻结记录。
 
-二十一期新增 `retention.sequenceGaps`，按审计 ID 升序扫描当前规范化保留项，仅统计相邻保留 ID 之间的间隔。`adjacentGapCount` 为存在间隔的相邻对数量；`omittedIdCount` 为这些 ID 差中间的 ID 数量总和；`largestGap` 为最大的相邻 ID 差（没有间隔时为 `null`）。不推断第一个保留 ID 之前或最后一个之后的间隔。该摘要不受查询筛选、游标或分页影响，且只描述最多 200 条当前保留记录。间隔可能由七天留存淘汰、容量截断或非审计操作造成，不能证明日志丢失或完整性。
+二十一期新增 `retention.sequenceGaps`，按审计 ID 升序扫描当前规范化保留项，仅统计相邻保留 ID 之间的间隔。`adjacentGapCount` 为存在间隔的相邻对数量；`omittedIdCount` 为这些 ID 差中间的 ID 数量总和；`largestGap` 为最大的相邻 ID 差（没有间隔时为 `null`）。不推断第一个保留 ID 之前或最后一个之后的间隔。该摘要不受查询筛选、游标或分页影响，且只描述最多 200 条当前保留记录。间隔可能由当前 TTL 淘汰、容量截断或非审计操作造成，不能证明日志丢失或完整性。
 
 审计查询和导出还可用 `gap=before|after|either` 选取内部序号缺口两侧的保留事件。`gapMinMissing` 和 `gapMaxMissing` 可共同形成包含两端的缺失序号数量范围，也可分别使用；只给最大值时最小值默认为 1。两者均要求正十进制安全整数，最大值不能小于最小值，且必须搭配 `gap`。比如 `gap=either&gapMinMissing=2&gapMaxMissing=5` 仅选取恰好缺少 2–5 个 ID 的相邻保留事件。缺口基于筛选前的全部保留样本识别，再与时间、动作、状态、结果及 ID 范围求交集；因此其他条件不会拼造缺口。该筛选不判断缺失原因，也不推断首条或末条记录之外的序号。
 

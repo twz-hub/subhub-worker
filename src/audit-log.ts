@@ -39,6 +39,7 @@ const actions = new Set([
   'POST /api/health/probe-fairness/emergency-recovery/review',
   'ALARM /api/health/probe-fairness/emergency-recovery/review',
   'POST /api/audit/export-templates', 'GET /api/audit/export-templates/execute',
+  'GET /api/audit/alerts/history/export', 'POST /api/audit/retention-policy',
   'POST /api/subs/changes/redrive-budget/subscriptions',
   'GET /api/export/profiles/audit/archive/export',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard',
@@ -56,7 +57,7 @@ export function isAuditedActionPrefix(prefix: string): boolean {
 const validStatus = (status: unknown): status is number => Number.isInteger(status) && Number(status) >= 100 && Number(status) <= 599;
 const outcome = (status: number) => status < 400 ? 'success' as const : status < 500 ? 'rejected' as const : 'failed' as const;
 
-export function normalizeAuditLog(input: unknown, nowMs = Date.now()): AuditLogState {
+export function normalizeAuditLog(input: unknown, nowMs = Date.now(), retentionMs = AUDIT_RETENTION_MS): AuditLogState {
   const raw = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {};
   const entries: AuditEntry[] = [];
   let sequence = Number.isSafeInteger(raw.sequence) && Number(raw.sequence) >= 0 ? Number(raw.sequence) : 0;
@@ -65,7 +66,7 @@ export function normalizeAuditLog(input: unknown, nowMs = Date.now()): AuditLogS
     const entry = value as Record<string, unknown>, at = typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
     if (!Number.isSafeInteger(entry.id) || Number(entry.id) < 1 || entries.some(previous => previous.id === entry.id) ||
         typeof entry.action !== 'string' || !actions.has(entry.action) || !validStatus(entry.status) ||
-        !Number.isFinite(at) || at > nowMs || at <= nowMs - AUDIT_RETENTION_MS) continue;
+        !Number.isFinite(at) || at > nowMs || at <= nowMs - retentionMs) continue;
     entries.push({ id: Number(entry.id), at: new Date(at).toISOString(), action: entry.action, status: entry.status,
       actor: 'admin', outcome: outcome(entry.status) });
     sequence = Math.max(sequence, Number(entry.id));
@@ -74,8 +75,8 @@ export function normalizeAuditLog(input: unknown, nowMs = Date.now()): AuditLogS
   return { version: 1, sequence, entries };
 }
 
-export function appendAuditLog(input: unknown, event: AdminAuditEvent, nowMs = Date.now()): AuditLogState {
-  const state = normalizeAuditLog(input, nowMs);
+export function appendAuditLog(input: unknown, event: AdminAuditEvent, nowMs = Date.now(), retentionMs = AUDIT_RETENTION_MS): AuditLogState {
+  const state = normalizeAuditLog(input, nowMs, retentionMs);
   if (!actions.has(event.action) || !validStatus(event.status) || state.sequence >= Number.MAX_SAFE_INTEGER) return state;
   state.sequence++;
   state.entries.push({ id: state.sequence, at: new Date(nowMs).toISOString(), actor: 'admin',
@@ -184,10 +185,10 @@ export function auditTimeRange(since: string | null, until: string | null, nowMs
   return { sinceMs, untilMs };
 }
 
-export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
+export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export', retentionMs = AUDIT_RETENTION_MS) {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
   const allowed = new Set(['since', 'until', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
-    'statusClass', 'idFrom', 'idThrough', 'gap', 'gapMinMissing', 'gapMaxMissing',
+    'statusClass', 'method', 'idFrom', 'idThrough', 'gap', 'gapMinMissing', 'gapMaxMissing',
     'failureRunMin', 'failureRunMax',
     ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
   url.searchParams.forEach((_value, key) => {
@@ -201,6 +202,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const statusesText = url.searchParams.get('statuses');
   const statusClass = url.searchParams.get('statusClass');
+  const method = url.searchParams.get('method');
   const gap = url.searchParams.get('gap');
   if (gap !== null && !['before', 'after', 'either'].includes(gap)) throw invalid();
   const expiring = mode === 'export' ? url.searchParams.get('expiring') : null;
@@ -256,8 +258,9 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
       outcome !== null && !['success', 'rejected', 'failed'].includes(outcome) ||
       outcomesText !== null && outcome !== null || statusText !== null && status === null ||
       statusesText !== null && status !== null || statusClass !== null && !/^[2-5]xx$/.test(statusClass) ||
+      method !== null && !['GET', 'POST', 'ALARM'].includes(method) ||
       status !== null && statusClass !== null && `${Math.floor(status / 100)}xx` !== statusClass) throw invalid();
-  const retained = normalizeAuditLog(input, nowMs).entries;
+  const retained = normalizeAuditLog(input, nowMs, retentionMs).entries;
   const gapEntries = new Set<number>();
   if (gap !== null) for (let index = 1; index < retained.length; index++) {
     const previous = retained[index - 1];
@@ -292,8 +295,9 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
         actionPrefix !== null && !entry.action.startsWith(actionPrefix) || outcome !== null && entry.outcome !== outcome ||
         selectedOutcomes !== null && !selectedOutcomes.includes(entry.outcome) || status !== null && entry.status !== status ||
         selectedStatuses !== null && !selectedStatuses.includes(entry.status) ||
+        method !== null && !entry.action.startsWith(`${method} `) ||
         statusClass !== null && Math.floor(entry.status / 100) !== Number(statusClass[0])) return false;
-    if (expiring === '24h' && nowMs - Date.parse(entry.at) < AUDIT_RETENTION_MS - 86_400_000) return false;
+    if (expiring === '24h' && nowMs - Date.parse(entry.at) < retentionMs - 86_400_000) return false;
     if (sinceMs === null && untilMs === null) return true;
     const at = Date.parse(entry.at);
     return (sinceMs === null || at >= sinceMs) && (untilMs === null || at <= untilMs);
@@ -304,6 +308,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
     ...(selectedOutcomes === null ? {} : { outcomes: selectedOutcomes }),
     ...(status === null ? {} : { status }), ...(statusClass === null ? {} : { statusClass }),
     ...(selectedStatuses === null ? {} : { statuses: selectedStatuses }),
+    ...(method === null ? {} : { method }),
     ...(gap === null ? {} : { gap }),
     ...(gapMinMissing === null ? {} : { gapMinMissing }),
     ...(gapMaxMissing === null ? {} : { gapMaxMissing }),
@@ -314,7 +319,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   return { retained, entries, filters };
 }
 
-export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
+export function auditLogPage(input: unknown, url: URL, nowMs = Date.now(), retentionMs = AUDIT_RETENTION_MS) {
   const limitText = url.searchParams.get('limit') ?? '50', beforeText = url.searchParams.get('before'),
     afterText = url.searchParams.get('after'), aroundText = url.searchParams.get('around');
   if (!/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) ||
@@ -328,7 +333,7 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   if (before !== null && !Number.isSafeInteger(before) || after !== null && !Number.isSafeInteger(after) ||
       around !== null && !Number.isSafeInteger(around) || before !== null && after !== null && after >= before ||
       around !== null && (before !== null || after !== null)) throw new PublicError('审计查询参数无效');
-  const { retained, entries: matching, filters } = selectAuditEntries(input, url, nowMs, 'page');
+  const { retained, entries: matching, filters } = selectAuditEntries(input, url, nowMs, 'page', retentionMs);
   let selected = matching.filter(entry => (before === null || entry.id < before) && (after === null || entry.id > after)).reverse();
   let entries: AuditEntry[];
   let hasOlderPage = false;
@@ -361,10 +366,10 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
       recentActivityByOutcome[entry.outcome]++;
     }
     if (oldestAt === null || at < oldestAt) oldestAt = at;
-    const expiry = expiryByAction.get(entry.action) || { retained: 0, expiringWithin24Hours: 0, nextExpiryAt: at + AUDIT_RETENTION_MS };
+    const expiry = expiryByAction.get(entry.action) || { retained: 0, expiringWithin24Hours: 0, nextExpiryAt: at + retentionMs };
     expiry.retained++;
-    expiry.nextExpiryAt = Math.min(expiry.nextExpiryAt, at + AUDIT_RETENTION_MS);
-    if (nowMs - at >= AUDIT_RETENTION_MS - 86_400_000) {
+    expiry.nextExpiryAt = Math.min(expiry.nextExpiryAt, at + retentionMs);
+    if (nowMs - at >= retentionMs - 86_400_000) {
       expiring.push(entry);
       expiringByOutcome[entry.outcome]++;
       expiry.expiringWithin24Hours++;
@@ -372,7 +377,7 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
     }
     expiryByAction.set(entry.action, expiry);
   }
-  const nextExpiryAt = oldestAt !== null && expiring.length ? new Date(oldestAt + AUDIT_RETENTION_MS).toJSON() : null;
+  const nextExpiryAt = oldestAt !== null && expiring.length ? new Date(oldestAt + retentionMs).toJSON() : null;
   const expiringThrough = latestExpiringAt === null ? null : new Date(latestExpiringAt).toISOString();
   const oldestEntryAgeMs = oldestAt === null ? null : Math.max(0, nowMs - oldestAt);
   let adjacentGapCount = 0, omittedIdCount = 0, largestGap: number | null = null;
@@ -383,7 +388,7 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
     omittedIdCount += gap - 1;
     largestGap = largestGap === null ? gap : Math.max(largestGap, gap);
   }
-  return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7,
+  return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: retentionMs / 86_400_000,
     retainedEntries, capacityPercent: Math.round(retainedEntries * 1000 / AUDIT_MAX_ENTRIES) / 10,
     sequenceGaps: { adjacentGapCount, omittedIdCount, largestGap },
     expiringWithin24Hours: expiring.length, expiringByOutcome, expiringByAction: auditActionCounts(expiring),

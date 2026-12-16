@@ -1056,7 +1056,7 @@ function auditEntrySignature(entry: Pick<AuditEntry, 'id' | 'at' | 'action' | 's
   return JSON.stringify([entry.id, entry.at, entry.action, entry.status, entry.outcome]);
 }
 
-function verifiedAuditEntrySignatures(input: unknown, nowMs: number): Set<string> {
+function verifiedAuditEntrySignatures(input: unknown, nowMs: number, retentionMs: number): Set<string> {
   const envelope = isRecord(input) && Object.keys(input).every(key => ['version', 'sequence', 'entries'].includes(key)) &&
     input.version === 1 && Number.isSafeInteger(input.sequence) && Number(input.sequence) >= 0 && Array.isArray(input.entries);
   const values = envelope ? (input as { entries: unknown[] }).entries : Array.isArray(input) ? input : [];
@@ -1070,7 +1070,7 @@ function verifiedAuditEntrySignatures(input: unknown, nowMs: number): Set<string
         typeof value.action !== 'string' || !isAuditedAction(value.action) || value.actor !== 'admin') continue;
     const at = Date.parse(value.at);
     const expectedOutcome = Number(value.status) < 400 ? 'success' : Number(value.status) < 500 ? 'rejected' : 'failed';
-    if (!Number.isFinite(at) || at > nowMs || at <= nowMs - AUDIT_RETENTION_MS ||
+    if (!Number.isFinite(at) || at > nowMs || at <= nowMs - retentionMs ||
         new Date(at).toISOString() !== value.at || value.outcome !== expectedOutcome) continue;
     verified.add(auditEntrySignature({ id: Number(value.id), at: value.at, action: value.action,
       status: Number(value.status), outcome: value.outcome as AuditEntry['outcome'] }));
@@ -1078,7 +1078,8 @@ function verifiedAuditEntrySignatures(input: unknown, nowMs: number): Set<string
   return verified;
 }
 
-function profileDailyTrend(profile: AuditTrendProfile, auditInput: unknown, nowMs: number): AuditTrendProfileDailyTrend {
+function profileDailyTrend(profile: AuditTrendProfile, auditInput: unknown, nowMs: number,
+  retentionMs: number): AuditTrendProfileDailyTrend {
   const params = auditTrendProfileQueryParams(profile);
   params.set('bucket', 'day');
   params.set('periods', '7');
@@ -1086,23 +1087,25 @@ function profileDailyTrend(profile: AuditTrendProfile, auditInput: unknown, nowM
   params.delete('deltaDirection');
   params.delete('minDelta');
   const query = parseAuditTrendQuery(params, nowMs);
-  const report = auditTrendReport(auditInput, query, nowMs);
+  const report = auditTrendReport(auditInput, query, nowMs, retentionMs);
   const series = report.series.map(row => {
     const periodQuery = { ...query, periods: 1, from: Date.parse(row.from), through: Date.parse(row.through) };
-    const period = auditTrendReport(auditInput, periodQuery, nowMs);
+    const period = auditTrendReport(auditInput, periodQuery, nowMs, retentionMs);
     return { ...row, partial: period.partial };
   });
   return { window: { ...report.window, bucket: 'day' }, series, totals: report.totals,
     partial: series.some(row => row.partial), coverage: report.coverage };
 }
 
-export function auditTrendProfileStatistics(profileInput: unknown, auditInput: unknown, nowMs = Date.now()) {
+export function auditTrendProfileStatistics(profileInput: unknown, auditInput: unknown, nowMs = Date.now(),
+  retentionMs = AUDIT_RETENTION_MS) {
+  if (!Number.isSafeInteger(retentionMs) || retentionMs <= 0) invalid('审计趋势保留时间无效');
   const profiles = readAuditTrendProfiles(profileInput, nowMs);
-  const audit = normalizeAuditLog(auditInput, nowMs);
-  const verifiedEntries = verifiedAuditEntrySignatures(auditInput, nowMs);
+  const audit = normalizeAuditLog(auditInput, nowMs, retentionMs);
+  const verifiedEntries = verifiedAuditEntrySignatures(auditInput, nowMs, retentionMs);
   const statistics = profiles.state.profiles.map(profile => {
     const query = parseAuditTrendQuery(auditTrendProfileQueryParams(profile), nowMs);
-    const report = auditTrendReport(auditInput, query, nowMs);
+    const report = auditTrendReport(auditInput, query, nowMs, retentionMs);
     const matching = audit.entries.filter(entry => {
       const at = Date.parse(entry.at);
       return verifiedEntries.has(auditEntrySignature(entry)) && at >= query.from && at <= query.through &&
@@ -1111,7 +1114,7 @@ export function auditTrendProfileStatistics(profileInput: unknown, auditInput: u
     const last = matching.reduce<AuditEntry | null>((latest, entry) =>
       latest === null || entry.id > latest.id ? entry : latest, null);
     return { id: profile.id, name: profile.name, revision: profile.revision,
-      dailyTrend: profileDailyTrend(profile, auditInput, nowMs),
+      dailyTrend: profileDailyTrend(profile, auditInput, nowMs, retentionMs),
       window: report.window, matchingEntries: report.coverage.matchedEntries,
       failureRatePercentage: report.coverage.matchedEntries === 0 ? null :
         roundedPercentage(report.totals.byOutcome.failed / report.coverage.matchedEntries * 100),
@@ -1130,7 +1133,9 @@ export function auditTrendProfileStatistics(profileInput: unknown, auditInput: u
 
 export function auditTrendProfileBatchStatistics(
   profileInput: unknown, auditInput: unknown, query: AuditTrendProfileBatchStatisticsQuery, nowMs = Date.now(),
+  retentionMs = AUDIT_RETENTION_MS,
 ) {
+  if (!Number.isSafeInteger(retentionMs) || retentionMs <= 0) invalid('审计趋势保留时间无效');
   validateStatisticsDays(query.days);
   if (!validStatisticsProfileIds(query.profileIds)) invalid('审计趋势档案批量统计编号筛选无效');
   const profilesRead = readAuditTrendProfiles(profileInput, nowMs);
@@ -1141,9 +1146,9 @@ export function auditTrendProfileBatchStatistics(
   const missingProfileIds = query.profileIds?.filter(id => !foundIds.has(id)) ?? [];
   const trendParams = new URLSearchParams({ bucket: 'day', periods: String(query.days) });
   const trendQuery = parseAuditTrendQuery(trendParams, nowMs);
-  const integrity = auditTrendReport(auditInput, trendQuery, nowMs);
-  const audit = normalizeAuditLog(auditInput, nowMs);
-  const verified = verifiedAuditEntrySignatures(auditInput, nowMs);
+  const integrity = auditTrendReport(auditInput, trendQuery, nowMs, retentionMs);
+  const audit = normalizeAuditLog(auditInput, nowMs, retentionMs);
+  const verified = verifiedAuditEntrySignatures(auditInput, nowMs, retentionMs);
   const profileQueries = profiles.map(profile => parseAuditTrendQuery(auditTrendProfileQueryParams(profile), nowMs));
   const matchingEntries = audit.entries.filter(entry => {
     const signature = auditEntrySignature(entry);
@@ -1153,10 +1158,10 @@ export function auditTrendProfileBatchStatistics(
     return profileQueries.some(profileQuery => at >= profileQuery.from && at <= profileQuery.through &&
       auditEntryMatchesProfile(entry, profileQuery));
   });
-  const union = auditTrendReport(matchingEntries, trendQuery, nowMs);
+  const union = auditTrendReport(matchingEntries, trendQuery, nowMs, retentionMs);
   const series = union.series.map(row => {
     const periodQuery = { ...trendQuery, periods: 1, from: Date.parse(row.from), through: Date.parse(row.through) };
-    const integrityPeriod = auditTrendReport(auditInput, periodQuery, nowMs);
+    const integrityPeriod = auditTrendReport(auditInput, periodQuery, nowMs, retentionMs);
     return { ...row, partial: integrityPeriod.partial };
   });
   return { version: 1 as const, scope: 'retained_audit_trend_profile_batch_statistics' as const,

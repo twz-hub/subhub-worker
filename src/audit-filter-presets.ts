@@ -1004,8 +1004,8 @@ function countPresetEntries(entries: ReturnType<typeof normalizeAuditLog>['entri
 }
 
 function comparisonIncompleteReason(audit: ReturnType<typeof normalizeAuditLog>, from: number, through: number,
-  nowMs: number) {
-  if (from <= nowMs - AUDIT_RETENTION_MS) return 'outside_retention' as const;
+  nowMs: number, retentionMs: number) {
+  if (from <= nowMs - retentionMs) return 'outside_retention' as const;
   if (audit.entries.length === 0) return audit.sequence === 0 ? null : 'missing_retained_entries' as const;
   const first = audit.entries[0];
   const last = audit.entries.at(-1)!;
@@ -1029,7 +1029,7 @@ function comparisonIncompleteReason(audit: ReturnType<typeof normalizeAuditLog>,
 }
 
 function previousWindowComparison(audit: ReturnType<typeof normalizeAuditLog>, filters: AuditFilterPresetFilters,
-  from: number, through: number, nowMs: number) {
+  from: number, through: number, nowMs: number, retentionMs: number) {
   if (through < from) return { method: 'previous_window' as const, complete: false as const,
     reason: 'empty_preset_window' as const, currentWindow: null, previousWindow: null, delta: null };
   const duration = through - from + 1;
@@ -1040,7 +1040,7 @@ function previousWindowComparison(audit: ReturnType<typeof normalizeAuditLog>, f
     through: new Date(previousThrough).toISOString() };
   if (previousWindow === null) return { method: 'previous_window' as const, complete: false as const,
     reason: 'outside_retention' as const, currentWindow, previousWindow, delta: null };
-  const incomplete = comparisonIncompleteReason(audit, previousFrom, through, nowMs);
+  const incomplete = comparisonIncompleteReason(audit, previousFrom, through, nowMs, retentionMs);
   if (incomplete !== null) return { method: 'previous_window' as const, complete: false as const,
     reason: incomplete, currentWindow, previousWindow, delta: null };
   const current = countPresetEntries(audit.entries, from, through, filters);
@@ -1054,7 +1054,7 @@ function previousWindowComparison(audit: ReturnType<typeof normalizeAuditLog>, f
         failed: current.byOutcome.failed - previous.byOutcome.failed } } };
 }
 
-function malformedAuditEvidence(input: unknown, nowMs: number): boolean {
+function malformedAuditEvidence(input: unknown, nowMs: number, retentionMs: number): boolean {
   if (input === null || input === undefined) return false;
   if (!isRecord(input) || !onlyKeys(input, new Set(['version', 'sequence', 'entries'])) || input.version !== 1 ||
       !Number.isSafeInteger(input.sequence) || Number(input.sequence) < 0 || !Array.isArray(input.entries)) return true;
@@ -1064,7 +1064,7 @@ function malformedAuditEvidence(input: unknown, nowMs: number): boolean {
         !Number.isSafeInteger(value.id) || Number(value.id) < 1 || typeof value.at !== 'string' ||
         !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.at) ||
         !Number.isFinite(Date.parse(value.at)) || Date.parse(value.at) > nowMs ||
-        Date.parse(value.at) <= nowMs - AUDIT_RETENTION_MS || new Date(Date.parse(value.at)).toISOString() !== value.at ||
+        Date.parse(value.at) <= nowMs - retentionMs || new Date(Date.parse(value.at)).toISOString() !== value.at ||
         value.actor !== 'admin' || typeof value.action !== 'string' || !isAuditedAction(value.action) ||
         !Number.isSafeInteger(value.status) || Number(value.status) < 100 || Number(value.status) > 599 ||
         value.outcome !== (Number(value.status) < 400 ? 'success' : Number(value.status) < 500 ? 'rejected' : 'failed') ||
@@ -1092,13 +1092,13 @@ function presetTrendCounts(entries: ReturnType<typeof normalizeAuditLog>['entrie
 }
 
 function presetDailyTrend(audit: ReturnType<typeof normalizeAuditLog>, rawAudit: unknown, filters: AuditFilterPresetFilters,
-  days: number, outcome: AuditFilterOutcome, thresholdPercentagePoints: number, nowMs: number) {
+  days: number, outcome: AuditFilterOutcome, thresholdPercentagePoints: number, nowMs: number, retentionMs: number) {
   const todayStart = Date.UTC(new Date(nowMs).getUTCFullYear(), new Date(nowMs).getUTCMonth(), new Date(nowMs).getUTCDate());
-  const malformed = malformedAuditEvidence(rawAudit, nowMs);
+  const malformed = malformedAuditEvidence(rawAudit, nowMs, retentionMs);
   const series = Array.from({ length: days }, (_value, index) => {
     const from = todayStart - (days - index) * PRESET_TREND_DAY_MS;
     const through = from + PRESET_TREND_DAY_MS - 1;
-    const reason = malformed ? 'malformed_history' : comparisonIncompleteReason(audit, from, through, nowMs);
+    const reason = malformed ? 'malformed_history' : comparisonIncompleteReason(audit, from, through, nowMs, retentionMs);
     const counts = presetTrendCounts(audit.entries, from, through, filters, outcome);
     return { day: new Date(from).toISOString().slice(0, 10), from: new Date(from).toISOString(),
       through: new Date(through).toISOString(), ...counts, partial: reason !== null, reason };
@@ -1132,10 +1132,12 @@ function presetDailyTrend(audit: ReturnType<typeof normalizeAuditLog>, rawAudit:
 }
 
 export function auditFilterPresetStatistics(presetInput: unknown, auditInput: unknown, nowMs = Date.now(),
-  query?: AuditFilterPresetStatisticsQuery) {
-  if (query !== undefined && !validStatisticsQuery(query)) throw new PublicError('审计筛选预设统计查询参数无效');
+  query?: AuditFilterPresetStatisticsQuery, retentionMs = AUDIT_RETENTION_MS) {
+  if (query !== undefined && !validStatisticsQuery(query) || !Number.isSafeInteger(retentionMs) || retentionMs <= 0) {
+    throw new PublicError('审计筛选预设统计查询参数无效');
+  }
   const presets = readAuditFilterPresets(presetInput, nowMs);
-  const audit = normalizeAuditLog(auditInput, nowMs);
+  const audit = normalizeAuditLog(auditInput, nowMs, retentionMs);
   const needle = query?.q?.toLocaleLowerCase('en-US') ?? null;
   const requestedIds = query?.presetIds === null || query?.presetIds === undefined ? null : new Set(query.presetIds);
   const statusClass = query?.statusClass ?? null;
@@ -1146,7 +1148,7 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
   const timeBounds = query === undefined ? { sinceMs: null, untilMs: null } : auditTimeRange(explicitSince,
     explicitUntil, nowMs, () => new PublicError('审计筛选预设统计查询参数无效'));
   if (query?.compare === 'previous' && (timeBounds.sinceMs === null || timeBounds.untilMs === null ||
-      timeBounds.untilMs - timeBounds.sinceMs + 1 > AUDIT_RETENTION_MS)) {
+      timeBounds.untilMs - timeBounds.sinceMs + 1 > retentionMs)) {
     throw new PublicError('审计筛选预设统计对比窗口无效');
   }
   const trendDays = query?.trendDays;
@@ -1181,10 +1183,10 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
     const retainedStart = audit.entries[0]?.at ?? null;
     const comparison = query?.compare === 'previous'
       ? previousWindowComparison(audit, preset.filters, sinceMs ?? Date.parse(retainedStart ?? new Date(nowMs).toISOString()),
-        untilMs ?? nowMs, nowMs)
+        untilMs ?? nowMs, nowMs, retentionMs)
       : undefined;
     const dailyTrend = trendDays === undefined ? undefined : presetDailyTrend(audit, auditInput, preset.filters,
-      trendDays, trendOutcome, trendThreshold, nowMs);
+      trendDays, trendOutcome, trendThreshold, nowMs, retentionMs);
     return { id: preset.id, name: preset.name, revision: preset.revision, matchingEntries: matching.length,
       window: { from: sinceMs === null ? retainedStart : new Date(sinceMs).toISOString(),
         through: new Date(untilMs ?? nowMs).toISOString() },
@@ -1226,8 +1228,8 @@ function csvCell(value: unknown): string {
 }
 
 export function auditFilterPresetStatisticsDownload(presetInput: unknown, auditInput: unknown,
-  query: AuditFilterPresetStatisticsQuery, nowMs = Date.now()) {
-  const report = auditFilterPresetStatistics(presetInput, auditInput, nowMs, query);
+  query: AuditFilterPresetStatisticsQuery, nowMs = Date.now(), retentionMs = AUDIT_RETENTION_MS) {
+  const report = auditFilterPresetStatistics(presetInput, auditInput, nowMs, query, retentionMs);
   if (query.format === 'json') return { format: query.format, filename: 'subhub-audit-filter-preset-statistics.json',
     contentType: 'application/json; charset=utf-8', text: JSON.stringify(report) };
   if (query.format === 'ndjson') return { format: query.format, filename: 'subhub-audit-filter-preset-statistics.ndjson',

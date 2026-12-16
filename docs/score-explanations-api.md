@@ -4,6 +4,8 @@
 
 健康趋势先将 TCP 成功率百分比四舍五入到一位小数，再取整得到分数。`method.expression` 按此顺序显示 `round(round(successes / samples * 1000) / 10)`。例如 11 次中成功 5 次，`successRatePercent` 为 45.5，分数为 46。十九期修正了公式说明，实际分数不变。
 
+三十一期每节点新增 `scoreDerivation`，显示实际使用的 `numerator=successes`、`denominator=samples`、未舍入成功率、趋势报告中的一位小数成功率、最终整数分数和从一位小数到整数分数的舍入差。`roundingRule` 固定为非负 `Math.round` 半入上取整。样本不足时原始/舍入成功率和分数相应为 `null`，样本数与成功数仍提供可核对分母/分子；不改变现有评分阈值、快照或趋势逻辑。
+
 每节点至多使用最近 40 条保留历史。至少 3 个有效 TCP 样本才评分，解释码为 `RETAINED_TCP_SUCCESS_PERCENTAGE`，否则分数为 `null`，解释码为 `INSUFFICIENT_MEASURED_SAMPLES`。延迟和地区观测不影响分数。UDP 或平台跳过的样本和损坏记录按健康趋势原规则排除。趋势解释为早晚成功率比较，至少需要 6 个样本，否则返回 `INSUFFICIENT_TREND_SAMPLES`。这些分数仅描述保留的测量结果，不能保证协议连通性或未来可靠性。
 
 ## 十九期 选定页的快照对比
@@ -13,6 +15,7 @@
 每个节点只与同一 ID、同一窗口天数的最近一条较早快照比较。按快照的 `observedThrough` 与本次 `generatedAt` 比较，跳过相同或更晚的报告，避免用缓存报告与自身比较。若最近一次样本不足，仍与该次比较，不向前寻找更早的分数。窗口可以重叠，样本会自然移出窗口。
 
 - `previousObservedThrough` 为上次报告的 Unix 毫秒时间，`previousScore` 和 `previousSamples` 是当时的分数和实测样本数。`sampleDelta` 是当前样本数减去上次样本数，可为负数。
+- `observationIntervalMs` 是当前 `generatedAt` 与 `previousObservedThrough` 之间的实际经过毫秒数。采集间隔可能大于一小时；该值只描述两份报告的时间间隔，不插值或年化分数变化。
 - 两次均有分数时，`scoreDelta` 是当前整数分数减去上次整数分数，`state` 为 `higher`、`lower` 或 `unchanged`。它与同一报告内比较早晚样本的 `trend` 分开计算。
 - 任何一次缺少分数时，`scoreDelta` 为 `null`。`newlyScored` 表示本次才有分数，`noLongerScored` 表示本次已无法评分，`bothUnscored` 表示两次都无法评分。缺少评分不计为降分。
 - 没有符合条件的快照时，`snapshotComparison` 为 `null`，该节点计入 `snapshotSummary.noBaseline`。其余节点按 `state` 同名字段计数，七项之和等于当前页节点数。无法读取协调器历史时，`history`、`snapshotSummary` 和各节点的 `snapshotComparison` 均为 `null`。

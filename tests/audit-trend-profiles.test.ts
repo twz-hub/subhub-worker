@@ -390,6 +390,20 @@ test('trend profile statistics apply persisted filters to retained audit evidenc
   assert.doesNotMatch(JSON.stringify(result), /server|password|requestBody/i);
 });
 
+test('profile trend coverage reports the active audit retention window', () => {
+  const state = { version: 1, revision: 1, profiles: [
+    makeProfile('recent-imports', 'Recent imports', { bucket: 'day', periods: 3 }, now - 1_000),
+  ] };
+  const audit = { version: 1, sequence: 1, entries: [
+    { id: 1, at: '2026-12-15T01:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import', status: 200, outcome: 'success' },
+  ] };
+  const result = auditTrendProfileStatistics(state, audit, now, 86_400_000);
+  assert.equal(result.statistics[0].coverage.retentionDays, 1);
+  assert.equal(result.statistics[0].partial, true);
+  assert.equal(result.statistics[0].dailyTrend.partial, true);
+  assert.equal(result.auditRetainedEntries, 0);
+});
+
 test('trend profile statistics mark sequence gaps and malformed audit evidence partial', () => {
   const state = { version: 1, revision: 1, profiles: [
     makeProfile('all-current', 'Current audit', { bucket: 'day', periods: 1 }, now - 1_000),

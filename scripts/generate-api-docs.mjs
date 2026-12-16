@@ -10,7 +10,7 @@ const summaryPath = resolve(root, 'docs/api-generated.md');
 const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup', '/api/register']);
 const sessionPaths = new Set(['/api/logout', '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions', '/api/me/sessions/revoke']);
 const userPaths = new Set(['/api/my/subscription', '/api/my/subscription/request', '/api/my/overview', '/api/my/nodes',
-  '/api/my/subscription/check', '/api/my/subscription/rotate']);
+  '/api/my/subscription/check', '/api/my/subscription/rotate', '/api/audit/export-templates/execute']);
 
 export function parseApiReference(markdown) {
   const routes = [];

@@ -158,9 +158,25 @@ test('audit alert suppression and configuration snapshot comparison persist with
   const first = await (await view.call('/api/audit/alerts', 'admin')).json() as any;
   assert.equal(first.alerts.length, 2);
   assert.equal(Object.values(first.suppression.suppressedUntil).length, 2);
+  const firstHistory = await (await view.call('/api/audit/alerts/history', 'admin')).json() as any;
+  assert.equal(firstHistory.entries.length, 2);
+  assert.equal(firstHistory.total, 2);
+  assert.deepEqual(firstHistory.entries.map((entry: any) => entry.alert.code).sort(),
+    ['REPEATED_ADMIN_FAILURES', 'REPEATED_DESTRUCTIVE_OPERATIONS']);
+  assert.doesNotMatch(JSON.stringify(firstHistory), /PRIVATE|private\.invalid|PRIVATE_PASSWORD/);
+  assert.equal((view.stored.get('audit-alert-history') as any).sequence, 2);
   view.restart();
   const second = await (await view.call('/api/audit/alerts', 'admin')).json() as any;
   assert.equal(second.alerts.length, 0);
+  const restartedHistory = await (await view.call('/api/audit/alerts/history?limit=1', 'admin')).json() as any;
+  assert.equal(restartedHistory.entries.length, 1);
+  assert.equal(restartedHistory.entries[0].id, 2);
+  assert.equal(restartedHistory.nextBefore, 2);
+  assert.equal(restartedHistory.total, 2);
+  const olderHistory = await (await view.call(`/api/audit/alerts/history?limit=1&beforeId=${restartedHistory.nextBefore}`, 'admin')).json() as any;
+  assert.deepEqual(olderHistory.entries.map((entry: any) => entry.id), [1]);
+  assert.equal(olderHistory.nextBefore, null);
+  assert.equal((view.stored.get('audit-alert-history') as any).sequence, 2);
   const template = { version: 1, enabled: true, target: 'clash', includeCountries: [], includeProtocols: [], namePrefix: 'secret-value' };
   assert.equal((await view.call('/api/distribution/template', 'admin', { policy: template })).status, 200);
   const compare = await (await view.call('/api/config/compare?fromRevision=0&toRevision=1', 'admin')).json() as any;
