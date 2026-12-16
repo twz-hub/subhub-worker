@@ -71,16 +71,40 @@ test('legacy templates normalize without history and malformed revision snapshot
 
 test('template revision history stays capped and returned definitions are detached copies', () => {
   let current = updateAuditExportTemplates(null, create(), now)!;
-  for (let revision = 1; revision <= 12; revision++) {
+  for (let revision = 1; revision <= 20; revision++) {
     current = updateAuditExportTemplates(current.state, { action: 'update', expectedStateRevision: revision,
       expectedRevision: revision, id: 'failed-imports', name: `Revision ${revision}` }, now + revision)!;
   }
-  assert.equal(current.result.template.history.length, 8);
-  assert.deepEqual(current.result.template.history.map(item => item.revision), [5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.equal(current.result.template.history.length, 16);
+  assert.deepEqual(current.result.template.history.map(item => item.revision), Array.from({ length: 16 }, (_, index) => index + 5));
   current.result.template.history[0].name = 'mutated response';
   current.result.template.output.groupBy?.push('hour');
   assert.equal(readAuditExportTemplates(current.state, now + 20).state.templates[0].history[0].name, 'Revision 4');
   assert.deepEqual(readAuditExportTemplates(current.state, now + 20).state.templates[0].output.groupBy, ['action']);
+});
+
+test('execution can pin a retained template revision without weakening the current access grant', () => {
+  const created = updateAuditExportTemplates(null, create({ access: 'authenticated-summary',
+    output: { format: 'csv', scope: 'summary', groupBy: null, includeOutcomeRates: false },
+    filters: { statusClass: '5xx' } }), now)!;
+  const updated = updateAuditExportTemplates(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', output: { format: 'json', scope: 'statistics', groupBy: ['action'],
+      includeOutcomeRates: true }, filters: { statusClass: '4xx' } }, now + 1)!;
+  const older = auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&revision=1'),
+    updated.state, now + 1, 'user');
+  assert.equal(older.searchParams.get('format'), 'csv');
+  assert.equal(older.searchParams.get('scope'), 'summary');
+  assert.equal(older.searchParams.get('statusClass'), '5xx');
+  const latest = auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&revision=2'),
+    updated.state, now + 1, 'user');
+  assert.equal(latest.searchParams.get('format'), 'json');
+  assert.equal(latest.searchParams.get('groupBy'), 'action');
+  assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&revision=9'),
+    updated.state, now + 1), /历史版本不存在/);
+  const revoked = updateAuditExportTemplates(updated.state, { action: 'update', expectedStateRevision: 2,
+    expectedRevision: 2, id: 'failed-imports', access: 'admin' }, now + 2)!;
+  assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&revision=1'),
+    revoked.state, now + 2, 'user'), /权限不足/);
 });
 
 test('corrupt template state is visible but cannot be overwritten', () => {

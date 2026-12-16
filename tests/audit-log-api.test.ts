@@ -6,6 +6,7 @@ import type { Env } from '../src/types.ts';
 import { auditExport } from '../src/audit-export.ts';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log.ts';
 import { auditRetentionStatus, DEFAULT_AUDIT_RETENTION_POLICY, previewAuditRetention, updateAuditRetentionPolicy } from '../src/audit-retention.ts';
+import { appendAuditRetentionHistory, queryAuditRetentionHistory } from '../src/audit-retention-history.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -88,12 +89,18 @@ test('audit retention API previews exact pruning and atomically applies only the
   const now = Date.now() - 60_000;
   let policy: unknown = { ...DEFAULT_AUDIT_RETENTION_POLICY };
   let state: unknown = null;
+  let history: unknown = null;
   state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 5 * 86_400_000);
   state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 2 * 86_400_000);
   admin.env.CLOUD!.auditRetentionPolicy = () => auditRetentionStatus(policy, state, now);
   admin.env.CLOUD!.previewAuditRetentionPolicy = days => previewAuditRetention(policy, state, days, now);
+  admin.env.CLOUD!.auditRetentionHistory = query => queryAuditRetentionHistory(history, query, now);
   admin.env.CLOUD!.updateAuditRetentionPolicy = async command => {
     const change = updateAuditRetentionPolicy(policy, state, command, now);
+    history = appendAuditRetentionHistory(history, { policyRevision: change.policy.revision,
+      previousMaxAgeDays: change.result.previousMaxAgeDays, maxAgeDays: change.result.maxAgeDays,
+      expectedSequence: change.result.expectedSequence, entriesBeforeApply: change.result.entriesBeforeApply,
+      prunedEntries: change.result.prunedEntries, retainedEntries: change.result.retainedEntries }, now).state;
     policy = change.policy;
     state = change.auditLog;
     return { ...change.result, policy: change.policy, status: auditRetentionStatus(policy, state, now).status };
@@ -110,6 +117,16 @@ test('audit retention API previews exact pruning and atomically applies only the
   assert.equal(applied.status, 200, await applied.clone().text());
   assert.equal((await applied.json() as any).prunedEntries, 1);
   assert.equal(auditRetentionStatus(policy, state, now).status.retainedEntries, 1);
+  const historyResponse = await admin.read('/api/audit/retention-policy/audit?maxAgeDays=3&limit=1');
+  assert.equal(historyResponse.status, 200, await historyResponse.clone().text());
+  const audit = await historyResponse.json() as any;
+  assert.equal(audit.scope, 'audit_retention_policy_changes');
+  assert.equal(audit.entries.length, 1);
+  assert.deepEqual({ previous: audit.entries[0].previousMaxAgeDays, next: audit.entries[0].maxAgeDays,
+    pruned: audit.entries[0].prunedEntries, retained: audit.entries[0].retainedEntries },
+  { previous: 7, next: 3, pruned: 1, retained: 1 });
+  assert.equal((await admin.read('/api/audit/retention-policy/audit?limit=51')).status, 400);
+  assert.equal((await admin.read('/api/audit/retention-policy/audit', false)).status, 401);
   const stale = await admin.request('/api/audit/retention-policy', { expectedRevision: 0, maxAgeDays: 1,
     expectedSequence: preview.expectedSequence, expectedPrunedEntries: 1, confirmed: true });
   assert.equal(stale.status, 409);

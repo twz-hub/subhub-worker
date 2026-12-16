@@ -70,6 +70,7 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import type { AuditAlertCode } from './audit-alerts';
+import { parseAuditRetentionHistoryQuery } from './audit-retention-history';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -85,7 +86,7 @@ import { parseExportExecutionHistoryQuery } from './export-execution-history';
 import { parseExportHistoryPruneCommand } from './export-history-management';
 import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
-import { routeAlertChannels } from './alert-channels-v2';
+import { ALERT_CHANNEL_CODES, routeAlertChannels } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
 import { buildRecoveryPlan } from './recovery-plan';
@@ -1106,12 +1107,16 @@ const routes: Record<string, Handler> = {
       result = await ctx.env.CLOUD.executeAuditExportTemplate(ctx.url, ctx.session.role);
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('模板不存在')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('模板历史版本不存在')) return fail(error.message, 404);
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
       if (error instanceof PublicError && error.message.includes('权限不足')) return fail(error.message, 403);
       throw error;
     }
     const id = ctx.url.searchParams.get('id') ?? 'template';
-    return auditAttachment(ctx, result.text, result.contentType, `subhub-audit-${id}.${result.format}`);
+    const response = await auditAttachment(ctx, result.text, result.contentType, `subhub-audit-${id}.${result.format}`);
+    response.headers.set('X-Subhub-Audit-Template-Id', result.templateId);
+    response.headers.set('X-Subhub-Audit-Template-Revision', String(result.templateRevision));
+    return response;
   },
   'GET /api/audit/trends/profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1612,6 +1617,12 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'GET /api/audit/retention-policy/audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditRetentionHistoryQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.auditRetentionHistory) return fail('审计保留策略审计需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.auditRetentionHistory(query));
+  },
   'GET /api/audit/chain/verify': async ctx => {
     const allowed = new Set(['fromId', 'throughId']);
     ctx.url.searchParams.forEach((_value, key) => {
@@ -1741,8 +1752,34 @@ const routes: Record<string, Handler> = {
     const available = preview === '1' ? ctx.env.CLOUD?.previewHealthAlerts : ctx.env.CLOUD?.evaluateHealthAlerts;
     if (config.enabled && !available) return fail('健康告警需要云端协调器', 503);
     const trends = await healthTrends(ctx.env, selection);
-    if (preview === '1') return ok(ctx.env.CLOUD?.previewHealthAlerts?.(config, trends) ?? previewHealthAlerts(config, trends));
-    return ok(ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report);
+    const report = preview === '1' ? ctx.env.CLOUD?.previewHealthAlerts?.(config, trends) ?? previewHealthAlerts(config, trends) :
+      ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report;
+    const codes = new Set<string>(ALERT_CHANNEL_CODES);
+    const pending: string[] = 'wouldNotify' in report && Array.isArray(report.wouldNotify)
+      ? report.wouldNotify : report.notifications;
+    const criticalCodes = new Set(['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'BACKUP_LAST_ATTEMPT_FAILED']);
+    const events = pending.filter(code => codes.has(code)).map(code => ({ code: code as typeof ALERT_CHANNEL_CODES[number],
+      severity: criticalCodes.has(code) ? 'critical' as const : 'alert' as const }));
+    const subscriptionRouting = ctx.env.CLOUD?.matchAlertSubscriptions?.(events) ?? null;
+    return ok({ ...report, subscriptionRouting });
+  },
+  'GET /api/health/alert-subscriptions': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('告警订阅查询不接受参数');
+    return ctx.env.CLOUD?.alertSubscriptions ? ok(await ctx.env.CLOUD.alertSubscriptions()) : fail('告警订阅需要云端协调器', 503);
+  },
+  'POST /api/health/alert-subscriptions': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('告警订阅更新不接受参数');
+    if (!ctx.env.CLOUD?.updateAlertSubscriptions) return fail('告警订阅需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.updateAlertSubscriptions(ctx.data);
+      return change ? ok(change) : fail('告警订阅不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号冲突'))) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
   },
   'POST /api/health/alerts/preview': async ctx => {
     if (ctx.url.search) throw new PublicError('健康告警规则预览不接受查询参数');
@@ -2367,6 +2404,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',
   'POST /api/health/alerts/preview',
+  'POST /api/health/alert-subscriptions',
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',

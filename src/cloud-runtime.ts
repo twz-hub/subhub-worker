@@ -25,6 +25,8 @@ import type { AuditFilterPresetShareListQuery, auditFilterPresetShareListing, cr
 import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import type { readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
 import type { AuditRetentionPolicy, auditRetentionStatus, previewAuditRetention } from './audit-retention';
+import type { AuditRetentionHistoryQuery, queryAuditRetentionHistory } from './audit-retention-history';
+import type { AlertSubscriptionEvent, matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from './alert-subscriptions';
 import type { AuditAlertHistoryExportFilters, auditAlertHistoryDownload } from './audit-alert-history-export';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
@@ -328,10 +330,14 @@ export interface CloudRuntime {
   retentionPolicy?(): RetentionPolicy;
   setRetentionPolicy?(policy: RetentionPolicy): void;
   auditRetentionPolicy?(): ReturnType<typeof auditRetentionStatus>;
+  auditRetentionHistory?(query: AuditRetentionHistoryQuery): Promise<ReturnType<typeof queryAuditRetentionHistory>>;
   previewAuditRetentionPolicy?(maxAgeDays: number): ReturnType<typeof previewAuditRetention>;
   updateAuditRetentionPolicy?(command: unknown): Promise<{ policy: AuditRetentionPolicy;
     status: ReturnType<typeof auditRetentionStatus>['status']; previousMaxAgeDays: number; maxAgeDays: number;
-    prunedEntries: number; retainedEntries: number; irreversible: boolean }>;
+    entriesBeforeApply: number; expectedSequence: number; prunedEntries: number; retainedEntries: number; irreversible: boolean }>;
+  alertSubscriptions?(): Promise<ReturnType<typeof readAlertSubscriptions>>;
+  updateAlertSubscriptions?(command: unknown): Promise<ReturnType<typeof updateAlertSubscriptions> | null>;
+  matchAlertSubscriptions?(events: AlertSubscriptionEvent[]): ReturnType<typeof matchAlertSubscriptions>;
   previewRetentionCleanup?(): Promise<{ version: number; policy: RetentionPolicy; createdAt: number; digest: string; affectedNodes: number;
     removedSamples: number; rollbackBytes: number; expiresAt: number; scanned: number; complete: boolean }>;
   applyRetentionCleanup?(digest: string): Promise<{ changed: number; digest: string; expiresAt: number; scanned: number; complete: boolean }>;
@@ -372,7 +378,8 @@ export interface CloudRuntime {
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
   auditExportTemplates?(): Promise<ReturnType<typeof readAuditExportTemplates>>;
   updateAuditExportTemplates?(command: unknown): Promise<ReturnType<typeof updateAuditExportTemplates> | null>;
-  executeAuditExportTemplate?(url: URL, requesterRole?: 'admin' | 'user'): Promise<ReturnType<typeof auditExport>>;
+  executeAuditExportTemplate?(url: URL, requesterRole?: 'admin' | 'user'):
+    Promise<ReturnType<typeof auditExport> & { templateId: string; templateRevision: number }>;
   exportAuditAlertHistory?(filters: AuditAlertHistoryExportFilters, format: 'json' | 'ndjson' | 'csv'):
     ReturnType<typeof auditAlertHistoryDownload>;
   auditTrends?(query: AuditTrendQuery): Promise<ReturnType<typeof auditTrendReport>>;

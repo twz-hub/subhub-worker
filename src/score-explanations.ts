@@ -6,6 +6,8 @@ export interface ScoreSnapshot {
   nodeId: string;
   score: number | null;
   samples: number;
+  successes?: number;
+  failures?: number;
   coverage: 'measured' | 'insufficient';
   at: number;
   observedThrough: number;
@@ -61,6 +63,11 @@ export function explainHealthScores(trends: Trends, history: ReturnType<typeof s
       observationIntervalMs: observedThrough - previous.observedThrough,
       previousScore: previous.score, previousSamples: previous.samples, sampleDelta: node.samples - previous.samples,
       scoreDelta: node.score === null || previous.score === null ? null : node.score - previous.score,
+      evidenceDelta: previous.successes === undefined || previous.failures === undefined ? null : {
+        successes: node.successes - previous.successes, failures: node.failures - previous.failures,
+        successRatePercentagePoints: node.samples === 0 || previous.samples === 0 ? null :
+          Math.round((node.successes * 10_000 / node.samples - previous.successes * 10_000 / previous.samples)) / 100,
+      },
     } as const : null;
     if (snapshotSummary) snapshotSummary[snapshotComparison?.state ?? 'noBaseline']++;
     return { id: node.id, score: node.score, snapshotComparison,
@@ -99,7 +106,18 @@ function snapshot(value: unknown, nowMs: number): ScoreSnapshot | null {
   const measured = Number(value.samples) >= 3;
   if (value.coverage !== (measured ? 'measured' : 'insufficient') || (measured
     ? !Number.isInteger(value.score) || Number(value.score) < 0 || Number(value.score) > 100 : value.score !== null)) return null;
+  const hasSuccesses = Object.hasOwn(value, 'successes');
+  const hasFailures = Object.hasOwn(value, 'failures');
+  if (hasSuccesses !== hasFailures) return null;
+  if (hasSuccesses) {
+    if (!Number.isSafeInteger(value.successes) || Number(value.successes) < 0 || Number(value.successes) > Number(value.samples) ||
+        !Number.isSafeInteger(value.failures) || Number(value.failures) < 0 || Number(value.failures) > Number(value.samples) ||
+        Number(value.successes) + Number(value.failures) !== Number(value.samples)) return null;
+    const expectedScore = measured ? Math.round(Math.round(Number(value.successes) * 1000 / Number(value.samples)) / 10) : null;
+    if (value.score !== expectedScore) return null;
+  }
   return { nodeId: value.nodeId, score: measured ? Number(value.score) : null, samples: Number(value.samples),
+    ...(hasSuccesses ? { successes: Number(value.successes), failures: Number(value.failures) } : {}),
     coverage: measured ? 'measured' : 'insufficient', at: Number(value.at), observedThrough: Number(value.observedThrough), windowDays: value.windowDays };
 }
 
@@ -135,7 +153,8 @@ export function captureScoreSnapshots(input: unknown, trends: Trends, nowMs = Da
     const previous = state.snapshots.find(item => item.nodeId === node.id);
     if (previous && (nowMs - previous.at < SCORE_SNAPSHOT_LIMITS.minimumIntervalMs || previous.observedThrough >= observedThrough)) continue;
     const value = snapshot({ nodeId: node.id, score: node.score, samples: node.samples,
-      coverage: node.coverage.state, at: nowMs, observedThrough, windowDays: trends.window.days }, nowMs);
+      successes: node.successes, failures: node.failures, coverage: node.coverage.state,
+      at: nowMs, observedThrough, windowDays: trends.window.days }, nowMs);
     if (!value) throw new PublicError('评分快照报告无效');
     state.snapshots.unshift(value);
     retainedNodes.add(node.id);

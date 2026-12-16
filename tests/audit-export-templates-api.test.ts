@@ -4,7 +4,8 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
-import { auditExportTemplateExecutionUrl, readAuditExportTemplates, updateAuditExportTemplates } from '../src/audit-export-templates';
+import { auditExportTemplateExecutionUrl, readAuditExportTemplates, resolveAuditExportTemplate,
+  updateAuditExportTemplates } from '../src/audit-export-templates';
 import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
@@ -31,8 +32,12 @@ function fixture(role: 'admin' | 'user') {
       if (change) state = structuredClone(change.state);
       return change;
     },
-    executeAuditExportTemplate: async (url: URL, role: 'admin' | 'user' = 'admin') => auditExport(log,
-      auditExportTemplateExecutionUrl(url, state, now, role), now),
+    executeAuditExportTemplate: async (url: URL, role: 'admin' | 'user' = 'admin') => {
+      const templateId = url.searchParams.get('id') || '';
+      const revisionText = url.searchParams.get('revision');
+      const templateRevision = revisionText === null ? resolveAuditExportTemplate(state, templateId, now)?.revision ?? 0 : Number(revisionText);
+      return { ...auditExport(log, auditExportTemplateExecutionUrl(url, state, now, role), now), templateId, templateRevision };
+    },
     recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event, now); },
   }, DB: { prepare(sql: string) {
     const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
@@ -75,6 +80,8 @@ test('export templates are admin-only and downloaded with immutable settings and
   assert.match(download.headers.get('Content-Disposition') || '', /subhub-audit-failed-imports\.json/);
   assert.equal(download.headers.get('X-Subhub-Audit-Bytes'), String(Buffer.byteLength(await download.clone().text())));
   assert.match(download.headers.get('X-Subhub-Audit-SHA256') || '', /^[a-f0-9]{64}$/);
+  assert.equal(download.headers.get('X-Subhub-Audit-Template-Id'), 'failed-imports');
+  assert.equal(download.headers.get('X-Subhub-Audit-Template-Revision'), '1');
   const report = await download.json() as any;
   assert.equal(report.scope, 'retained_admin_operations');
   assert.deepEqual(report.filters, { action: 'POST /api/nodes/import', outcome: 'rejected', since: new Date(now - 3 * 86_400_000).toISOString(),
@@ -123,6 +130,23 @@ test('template history restore is audited and creates a new optimistic revision'
   assert.equal(result.result.template.revision, 3);
   assert.equal(result.result.template.filters.statusClass, '5xx');
   assert.equal(admin.events.filter(event => event.action === 'POST /api/audit/export-templates').length, 3);
+});
+
+test('historical template downloads pin output and expose the selected revision', async () => {
+  const admin = fixture('admin');
+  const created = await admin.request('/api/audit/export-templates', { action: 'create', expectedStateRevision: 0,
+    id: 'versioned', name: 'Version one', output: { format: 'csv', scope: 'summary', groupBy: null,
+      includeOutcomeRates: false }, filters: { statusClass: '5xx' } });
+  assert.equal(created.status, 200, await created.clone().text());
+  const updated = await admin.request('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'versioned', name: 'Version two', output: { format: 'json', scope: 'summary', groupBy: null,
+      includeOutcomeRates: false }, filters: { statusClass: '4xx' } });
+  assert.equal(updated.status, 200, await updated.clone().text());
+  const download = await admin.read('/api/audit/export-templates/execute?id=versioned&revision=1');
+  assert.equal(download.status, 200, await download.clone().text());
+  assert.equal(download.headers.get('X-Subhub-Audit-Template-Revision'), '1');
+  assert.equal(download.headers.get('Content-Disposition')?.endsWith('.csv"'), true);
+  assert.equal((await admin.read('/api/audit/export-templates/execute?id=versioned&revision=9')).status, 404);
 });
 
 test('authenticated users can execute only explicitly permissioned summary templates', async () => {

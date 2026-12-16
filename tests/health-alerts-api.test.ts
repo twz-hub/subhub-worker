@@ -5,6 +5,7 @@ import test from 'node:test';
 import type { Env } from '../src/types.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 import { evaluateHealthAlerts, previewHealthAlerts, type HealthAlertState } from '../src/health-alerts.ts';
+import { matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from '../src/alert-subscriptions.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -21,7 +22,9 @@ const validConfig = { enabled: true, rules: [{ id: 'low-rate', metric: 'success-
 function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoordinator = true) {
   let healthReads = 0;
   let samples = [0, 0, 0];
+  let latencies: Array<number | null> = [null, null, null];
   let state: HealthAlertState | undefined;
+  let subscriptionState: unknown;
   const statements: string[] = [];
   const env = { SESSION_SECRET: secret, DB: { prepare(sql: string) {
     statements.push(sql);
@@ -38,7 +41,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
         healthReads++;
         if (!samples.length) return { results: [] };
         return { results: [{ id: 'PRIVATE_NODE', history: JSON.stringify(samples.map((ok, index) => ({
-          t: new Date(Date.now() - (index + 1) * 1000).toISOString(), ok, ms: null,
+          t: new Date(Date.now() - (index + 1) * 1000).toISOString(), ok, ms: latencies[index] ?? null,
         }))), history_oversized: 0, password: 'PRIVATE_PASSWORD', server: 'PRIVATE_HOST' }] };
       } };
     return statement;
@@ -51,6 +54,13 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
       state = JSON.parse(JSON.stringify(result.state));
       return result.report;
     },
+    alertSubscriptions: async () => readAlertSubscriptions(subscriptionState),
+    updateAlertSubscriptions: async command => {
+      const change = updateAlertSubscriptions(subscriptionState, command);
+      if (change) subscriptionState = structuredClone(change.state);
+      return change;
+    },
+    matchAlertSubscriptions: events => matchAlertSubscriptions(subscriptionState, events),
   } as Env['CLOUD'];
   const payload = Buffer.from(JSON.stringify({ id: 'account', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
   const signature = createHmac('sha256', secret).update(payload).digest('hex');
@@ -60,7 +70,14 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
       ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }), env);
-  return { request, env, reads: () => healthReads, statements, state: () => state, setSamples(values: number[]) { samples = values; } };
+  const requestPath = (path: string, authorized = true, method = 'GET', body?: unknown) => applicationFetch(new Request(`https://panel.example.invalid${path}`, {
+    method,
+    headers: { ...(authorized ? { Cookie: `__Host-subhub_panel=${payload}.${signature}` } : {}),
+      ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  }), env);
+  return { request, requestPath, env, reads: () => healthReads, statements, state: () => state,
+    setSamples(values: number[]) { samples = values; }, setLatencies(values: Array<number | null>) { latencies = values; } };
 }
 
 test('candidate alert rules preview is admin-only and never consumes incident state', async () => {
@@ -237,4 +254,52 @@ test('enabled configuration requires persistent coordinator and invalid stored r
   assert.equal(body.enabled, false);
   assert.deepEqual(body.notifications, []);
   assert.doesNotMatch(JSON.stringify(body), /PRIVATE/);
+});
+
+test('alert subscriptions are admin-managed and filter live and preview notifications', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  const path = '/api/health/alert-subscriptions';
+  assert.equal((await admin.requestPath(path, false)).status, 401);
+  assert.equal((await user.requestPath(path)).status, 403);
+  const created = await admin.requestPath(path, true, 'POST', { action: 'create', expectedStateRevision: 0,
+    id: 'low-rate', name: 'Low success rate', enabled: true, codes: ['HEALTH_SUCCESS_RATE_LOW'], minimumSeverity: 'alert' });
+  assert.equal(created.status, 200, await created.clone().text());
+  const state = (await created.json() as any).state;
+  assert.equal(state.revision, 1);
+  assert.equal((await admin.requestPath(path)).status, 200);
+  assert.equal((await user.requestPath(path, true, 'POST', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'low-rate', enabled: false })).status, 403);
+
+  const preview = await admin.request(true, '?preview=1&days=7');
+  assert.equal(preview.status, 200);
+  const previewBody = await preview.json() as any;
+  assert.deepEqual(previewBody.notifications, []);
+  assert.deepEqual(previewBody.subscriptionRouting.routes.map((route: any) => [route.subscriptionId, route.code]),
+    [['low-rate', 'HEALTH_SUCCESS_RATE_LOW']]);
+  assert.equal(previewBody.subscriptionRouting.routes[0].severity, 'alert');
+  const conflict = await admin.requestPath(path, true, 'POST', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 9, id: 'low-rate', enabled: false });
+  assert.equal(conflict.status, 409);
+  const muted = await admin.requestPath(path, true, 'POST', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'low-rate', minimumSeverity: 'critical' });
+  assert.equal(muted.status, 200, await muted.clone().text());
+  const quiet = await (await admin.request(true, '?preview=1&days=7')).json() as any;
+  assert.deepEqual(quiet.subscriptionRouting.routes, []);
+  assert.equal(quiet.subscriptionRouting.matched, 0);
+});
+
+test('latency alert subscriptions use the monitor alert severity instead of being silently filtered', async () => {
+  const view = fixture('admin', { enabled: true, rules: [{ id: 'high-latency', metric: 'latency-above', threshold: 1000,
+    minSamples: 3, suppressSeconds: 300 }] });
+  view.setSamples([1, 1, 1]);
+  view.setLatencies([2000, 2500, 3000]);
+  const created = await view.requestPath('/api/health/alert-subscriptions', true, 'POST', { action: 'create', expectedStateRevision: 0,
+    id: 'latency', name: 'Latency alerts', enabled: true, codes: ['HEALTH_LATENCY_HIGH'], minimumSeverity: 'alert' });
+  assert.equal(created.status, 200, await created.clone().text());
+  const preview = await view.request(true, '?preview=1&days=7');
+  assert.equal(preview.status, 200, await preview.clone().text());
+  const report = await preview.json() as any;
+  assert.deepEqual(report.wouldNotify, ['HEALTH_LATENCY_HIGH']);
+  assert.deepEqual(report.subscriptionRouting.routes.map((route: any) => [route.code, route.severity]), [['HEALTH_LATENCY_HIGH', 'alert']]);
 });

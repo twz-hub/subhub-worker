@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
+import { appendAuditLog } from '../src/audit-log.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 import type { Env } from '../src/types.ts';
 
@@ -51,9 +52,25 @@ function fixture(context: TestContext) {
   } };
   const stored = new Map<string, unknown>();
   let alarm: number | null = null;
+  const clone = <Value>(value: Value): Value => structuredClone(value);
+  const put = async (values: Record<string, unknown>) => {
+    for (const [key, value] of Object.entries(values)) stored.set(key, clone(value));
+  };
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
-    get: async (keys: string[]) => new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
-    put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
+    get: async (keys: string[]) => new Map(keys.filter(key => stored.has(key)).map(key => [key, clone(stored.get(key))])),
+    put,
+    transaction: async <Value>(work: (transaction: { get: (key: string) => Promise<unknown>; put: typeof put }) => Promise<Value>) => {
+      const pending = new Map<string, unknown>();
+      const transaction = {
+        get: async (key: string) => clone(pending.has(key) ? pending.get(key) : stored.get(key)),
+        put: async (values: Record<string, unknown>) => {
+          for (const [key, value] of Object.entries(values)) pending.set(key, clone(value));
+        },
+      };
+      const result = await work(transaction);
+      for (const [key, value] of pending) stored.set(key, value);
+      return result;
+    },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
@@ -104,10 +121,50 @@ test('score GET is read-only and explicit snapshots survive DO restart with hour
   const restored = await (await get()).json() as any;
   assert.equal(restored.history.nodes[0].snapshots.length, 1);
   assert.equal(restored.history.nodes[0].snapshots[0].score, 67);
+  assert.deepEqual([restored.history.nodes[0].snapshots[0].successes, restored.history.nodes[0].snapshots[0].failures], [2, 1]);
   assert.equal((await (await capture()).json() as any).captured, 0);
   assert.equal((await coordinator.fetch(view.request('/api/health/scores/snapshot', { unknown: true }, 'admin'))).status, 400);
   assert.doesNotMatch(JSON.stringify(restored), /PRIVATE|password|server/);
   assert.equal(view.changes(), before);
+});
+
+test('retention audit and alert subscriptions persist atomically across Durable Object restarts', async context => {
+  const current = Date.now();
+  const view = fixture(context);
+  const olderAudit = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, current - 2 * 86_400_000);
+  view.stored.set('audit-log', appendAuditLog(olderAudit, { action: 'POST /api/nodes/import', status: 422 }, current - 60_000));
+  let coordinator = view.restart();
+  const call = (path: string, body?: unknown) => coordinator.fetch(view.request(path, body, 'admin'));
+
+  const previewResponse = await call('/api/audit/retention-policy?maxAgeDays=1');
+  assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
+  const preview = await previewResponse.json() as any;
+  assert.deepEqual([preview.expectedSequence, preview.currentEntries, preview.entriesToPrune], [2, 2, 1]);
+  const updated = await call('/api/audit/retention-policy', { expectedRevision: 0, maxAgeDays: 1,
+    expectedSequence: preview.expectedSequence, expectedPrunedEntries: preview.entriesToPrune, confirmed: true });
+  assert.equal(updated.status, 200, await updated.clone().text());
+  assert.equal((await updated.json() as any).prunedEntries, 1);
+  assert.equal((view.stored.get('audit-retention-policy') as any).maxAgeDays, 1);
+  assert.equal((view.stored.get('audit-retention-history') as any).sequence, 1);
+
+  const created = await call('/api/health/alert-subscriptions', { action: 'create', expectedStateRevision: 0,
+    id: 'latency', name: 'Latency alerts', enabled: true, codes: ['HEALTH_LATENCY_HIGH'], minimumSeverity: 'alert' });
+  assert.equal(created.status, 200, await created.clone().text());
+  coordinator = view.restart();
+  const retainedHistory = await coordinator.fetch(view.request('/api/audit/retention-policy/audit?limit=1', undefined, 'admin'));
+  assert.equal(retainedHistory.status, 200, await retainedHistory.clone().text());
+  const entries = await retainedHistory.json() as any;
+  assert.equal(entries.sequence, 1);
+  assert.deepEqual([entries.entries[0].previousMaxAgeDays, entries.entries[0].maxAgeDays,
+    entries.entries[0].expectedSequence, entries.entries[0].prunedEntries, entries.entries[0].retainedEntries], [7, 1, 2, 1, 1]);
+  const subscriptionsResponse = await coordinator.fetch(view.request('/api/health/alert-subscriptions', undefined, 'admin'));
+  assert.equal(subscriptionsResponse.status, 200, await subscriptionsResponse.clone().text());
+  const subscriptions = await subscriptionsResponse.json() as any;
+  assert.equal(subscriptions.state.revision, 1);
+  assert.equal(subscriptions.state.subscriptions[0].id, 'latency');
+  assert.deepEqual((coordinator as any).application.CLOUD.matchAlertSubscriptions([
+    { code: 'HEALTH_LATENCY_HIGH', severity: 'alert' },
+  ]).routes.map((route: any) => route.subscriptionId), ['latency']);
 });
 
 test('administrator score pages compare only selected nodes across restart and reuse cached observations', async context => {
