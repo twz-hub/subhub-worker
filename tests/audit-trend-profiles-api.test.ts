@@ -131,9 +131,19 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
     minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
     trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, trendMethod: 'endpoints',
     anomalyDirection: null, anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
-    minAnomalies: null,
+    minAnomalies: null, minCompleteDays: null,
     sortBy: null, order: null,
     offset: 0, limit: 32, view: null });
+  const coverageFiltered = await admin.read('/api/audit/trends/profiles/statistics?days=2&minCompleteDays=2');
+  assert.equal(coverageFiltered.status, 200);
+  const coverageReport = await coverageFiltered.json() as any;
+  assert.equal(coverageReport.filters.minCompleteDays, 2);
+  assert.deepEqual(coverageReport.statistics.map((item: any) => item.id), ['failed-imports']);
+  const zeroCoverageThreshold = await admin.read('/api/audit/trends/profiles/statistics?days=2&minCompleteDays=0');
+  assert.equal(zeroCoverageThreshold.status, 200);
+  assert.deepEqual(((await zeroCoverageThreshold.json() as any).statistics.map((item: any) => item.id)), ['failed-imports']);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?days=1&minCompleteDays=2')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minCompleteDays=8')).status, 400);
   const analyzedStatistics = await admin.read('/api/audit/trends/profiles/statistics?minRejectedEntries=1&statusClass=4xx&sortBy=name&order=asc&limit=1');
   assert.equal(analyzedStatistics.status, 200);
   const analyzed = await analyzedStatistics.json() as any;

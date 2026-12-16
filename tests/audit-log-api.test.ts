@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types.ts';
+import { auditExport } from '../src/audit-export.ts';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 
@@ -134,6 +135,36 @@ test('audit endpoint applies bounded OR selectors and cross-dimension intersecti
   assert.deepEqual(report.filters.statuses, [200, 403]);
   assert.equal((await view.read('/api/audit?actions=POST%20%2Fapi%2Fprivate')).status, 400);
   assert.equal((await view.read('/api/audit?action=POST%20%2Fapi%2Fsettings&actions=POST%20%2Fapi%2Fsettings')).status, 400);
+});
+
+test('audit query exposes internal sequence-gap sides consistently on page and export APIs', async () => {
+  const view = fixture('admin');
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  const state = { version: 1, sequence: 7, entries: [
+    { id: 3, at: new Date(now - 3).toISOString(), action: 'POST /api/settings', status: 200 },
+    { id: 7, at: new Date(now - 2).toISOString(), action: 'POST /api/restore', status: 500 },
+  ] };
+  view.env.CLOUD!.adminAuditLog = url => auditLogPage(state, url, now);
+  view.env.CLOUD!.exportAdminAudit = async url => auditExport(state, url, now);
+  for (const prefix of ['/api', '/api/v1']) {
+    const response = await view.read(`${prefix}/audit?gap=before&gapMinMissing=3`);
+    const download = await view.read(`${prefix}/audit/export?gap=before&gapMinMissing=3&scope=entries`);
+    assert.equal(response.status, 200);
+    assert.equal(download.status, 200);
+    const page = await response.json() as any;
+    const exportBody = await download.json() as any;
+    assert.deepEqual(page.entries.map((entry: { id: number }) => entry.id), [3]);
+    assert.deepEqual(exportBody.entries.map((entry: { id: number }) => entry.id), [3]);
+    assert.equal(page.filters.gap, 'before');
+    assert.equal(exportBody.filters.gap, 'before');
+    assert.equal(page.filters.gapMinMissing, 3);
+    assert.equal(exportBody.filters.gapMinMissing, 3);
+    const empty = await (await view.read(`${prefix}/audit?gap=after&gapMinMissing=4`)).json() as any;
+    assert.deepEqual(empty.entries, []);
+    assert.equal((await view.read(`${prefix}/audit?gap=before&gap=after`)).status, 400);
+    assert.equal((await view.read(`${prefix}/audit?gapMinMissing=1`)).status, 400);
+    assert.equal((await view.read(`${prefix}/audit/export?gap=unknown`)).status, 400);
+  }
 });
 
 test('only authenticated admin actions are audited, without request bodies or identities', async () => {

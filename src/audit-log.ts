@@ -186,7 +186,7 @@ export function auditTimeRange(since: string | null, until: string | null, nowMs
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
   const allowed = new Set(['since', 'until', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
-    'statusClass', 'idFrom', 'idThrough',
+    'statusClass', 'idFrom', 'idThrough', 'gap', 'gapMinMissing',
     ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
   url.searchParams.forEach((_value, key) => {
     if (!allowed.delete(key)) throw invalid();
@@ -199,6 +199,8 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const statusesText = url.searchParams.get('statuses');
   const statusClass = url.searchParams.get('statusClass');
+  const gap = url.searchParams.get('gap');
+  if (gap !== null && !['before', 'after', 'either'].includes(gap)) throw invalid();
   const expiring = mode === 'export' ? url.searchParams.get('expiring') : null;
   if (expiring !== null && expiring !== '24h') throw invalid();
   const parseIdBound = (value: string | null) => {
@@ -208,6 +210,8 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   };
   const idFrom = parseIdBound(url.searchParams.get('idFrom'));
   const idThrough = parseIdBound(url.searchParams.get('idThrough'));
+  const gapMinMissing = parseIdBound(url.searchParams.get('gapMinMissing'));
+  if (gapMinMissing !== null && gap === null) throw invalid();
   if (idFrom !== null && idThrough !== null && idFrom > idThrough) throw invalid();
   const { sinceMs, untilMs } = auditTimeRange(since, until, nowMs, invalid);
   const parseSet = <T extends string>(text: string | null, maximum: number, allowedValues: readonly T[]): T[] | null => {
@@ -241,7 +245,16 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
       statusesText !== null && status !== null || statusClass !== null && !/^[2-5]xx$/.test(statusClass) ||
       status !== null && statusClass !== null && `${Math.floor(status / 100)}xx` !== statusClass) throw invalid();
   const retained = normalizeAuditLog(input, nowMs).entries;
+  const gapEntries = new Set<number>();
+  if (gap !== null) for (let index = 1; index < retained.length; index++) {
+    const previous = retained[index - 1];
+    const current = retained[index];
+    if (current.id - previous.id - 1 < (gapMinMissing ?? 1)) continue;
+    if (gap !== 'after') gapEntries.add(previous.id);
+    if (gap !== 'before') gapEntries.add(current.id);
+  }
   const entries = retained.filter(entry => {
+    if (gap !== null && !gapEntries.has(entry.id)) return false;
     if (idFrom !== null && entry.id < idFrom || idThrough !== null && entry.id > idThrough) return false;
     if (action !== null && entry.action !== action || selectedActions !== null && !selectedActions.includes(entry.action) ||
         actionPrefix !== null && !entry.action.startsWith(actionPrefix) || outcome !== null && entry.outcome !== outcome ||
@@ -259,6 +272,8 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
     ...(selectedOutcomes === null ? {} : { outcomes: selectedOutcomes }),
     ...(status === null ? {} : { status }), ...(statusClass === null ? {} : { statusClass }),
     ...(selectedStatuses === null ? {} : { statuses: selectedStatuses }),
+    ...(gap === null ? {} : { gap }),
+    ...(gapMinMissing === null ? {} : { gapMinMissing }),
     ...(idFrom === null ? {} : { idFrom }), ...(idThrough === null ? {} : { idThrough }),
     ...(expiring === null ? {} : { expiring }) };
   return { retained, entries, filters };
