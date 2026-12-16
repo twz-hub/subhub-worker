@@ -1,0 +1,432 @@
+import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
+import { register } from 'node:module';
+import test from 'node:test';
+import type { Env } from '../src/types';
+import { appendAuditLog } from '../src/audit-log';
+import { auditTrendProfileComparison, auditTrendProfileComparisonDownload,
+  parseAuditTrendProfileComparisonQuery } from '../src/audit-trend-profile-comparison';
+import { updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+import { FINGERPRINT_VERSION } from '../src/parser';
+
+const now = Date.UTC(2026, 5, 3, 12);
+const apiSecret = 'synthetic-comparison-export-secret-at-least-32-characters';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:workers') return {
+      url: 'data:text/javascript,export class DurableObject{constructor(ctx,env){this.ctx=ctx;this.env=env}}', shortCircuit: true
+    };
+    if (specifier === 'cloudflare:sockets') return {
+      url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true
+    };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { applicationFetch } = await import('../src/application');
+
+function comparisonApiFixture(role: 'admin' | 'user') {
+  const payload = Buffer.from(JSON.stringify({ id: 'synthetic-user', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
+  const cookie = `__Host-subhub_panel=${payload}.${createHmac('sha256', apiSecret).update(payload).digest('hex')}`;
+  const env = { SESSION_SECRET: apiSecret,
+    CLOUD: { auditTrendProfileComparison: async (query: ReturnType<typeof parseAuditTrendProfileComparisonQuery>) =>
+      auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now) },
+    DB: { prepare(sql: string) {
+      const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
+        if (sql.startsWith('SELECT id,username,role,session_version FROM users')) {
+          return { id: 'synthetic-user', username: 'synthetic-user', role, session_version: 'v1' };
+        }
+        if (sql === 'SELECT value FROM settings WHERE key=?') return { value: JSON.stringify(FINGERPRINT_VERSION) };
+        if (sql === 'SELECT 1 FROM users LIMIT 1') return { '1': 1 };
+        throw new Error('UNEXPECTED_D1');
+      } };
+      return statement;
+    } },
+  } as unknown as Env;
+  const read = (path: string, authenticated = true) => applicationFetch(new Request(`https://panel.invalid${path}`, {
+    headers: authenticated ? { Cookie: cookie } : {},
+  }), env);
+  return { read };
+}
+
+function createProfiles(includeEmpty = false) {
+  let state: any = null;
+  const definitions = [
+    { id: 'imports', name: '=Left, "CSV"', query: { bucket: 'hour', periods: 3, compare: 'previous',
+      deltaDirection: 'increase', minDelta: 1, action: 'POST /api/nodes/import' } },
+    { id: 'deletes', name: 'Deletes', query: { bucket: 'week', periods: 2, action: 'POST /api/nodes/delete' } },
+    ...(includeEmpty ? [{ id: 'empty', name: 'No matches', query: { bucket: 'day', periods: 2,
+      action: 'POST /api/nodes/import', status: 418 } }] : []),
+  ];
+  for (const definition of definitions) {
+    state = updateAuditTrendProfiles(state, { action: 'create', expectedStateRevision: state?.revision ?? 0,
+      id: definition.id, name: definition.name, query: definition.query }, now)!.state;
+  }
+  return state;
+}
+
+function createAuditLog() {
+  let audit: any = null;
+  const rows: Array<[number, string, number]> = [
+    [1, 'POST /api/nodes/import', 500],
+    [1, 'POST /api/nodes/delete', 200],
+    [2, 'POST /api/nodes/import', 200],
+    [2, 'POST /api/nodes/delete', 503],
+    [2, 'POST /api/nodes/import', 400],
+    [3, 'POST /api/nodes/import', 500],
+    [3, 'POST /api/nodes/delete', 500],
+  ];
+  const times = [
+    Date.UTC(2026, 5, 1, 23, 59, 59, 999), Date.UTC(2026, 5, 1, 23, 59, 59, 999),
+    Date.UTC(2026, 5, 2, 0, 0, 0), Date.UTC(2026, 5, 2, 0, 0, 0),
+    Date.UTC(2026, 5, 2, 23, 59, 59, 999), Date.UTC(2026, 5, 3, 11, 59, 59, 999),
+    Date.UTC(2026, 5, 3, 11, 59, 59, 999),
+  ];
+  rows.forEach(([day, action, status], index) => {
+    assert.ok(day > 0);
+    audit = appendAuditLog(audit, { action, status }, times[index]);
+  });
+  return audit;
+}
+
+function parseCsvRow(line: string): string[] {
+  const values: string[] = [];
+  let value = '';
+  let quoted = false;
+  for (let index = 0; index < line.length; index++) {
+    const character = line[index];
+    if (quoted && character === '"' && line[index + 1] === '"') {
+      value += '"';
+      index++;
+    } else if (character === '"') quoted = !quoted;
+    else if (character === ',' && !quoted) {
+      values.push(value);
+      value = '';
+    } else value += character;
+  }
+  values.push(value);
+  return values;
+}
+
+test('comparison query strictly binds two distinct profiles to one bounded metric and export format', () => {
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes')),
+    { leftId: 'imports', rightId: 'deletes', days: 7, metric: 'failed', groupBy: null, groupKeys: null, minGroupCount: null,
+      thresholdPercentagePoints: 0, format: 'json', view: 'full' });
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&metric=rejected&thresholdPercentagePoints=12&format=csv')),
+  { leftId: 'imports', rightId: 'deletes', days: 3, metric: 'rejected', groupBy: null, groupKeys: null, minGroupCount: null,
+    thresholdPercentagePoints: 12, format: 'csv', view: 'full' });
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-02&throughDay=2026-06-03&groupBy=outcome')),
+  { leftId: 'imports', rightId: 'deletes', days: 3, fromDay: '2026-06-02', throughDay: '2026-06-03',
+    metric: 'failed', groupBy: 'outcome', groupKeys: null, minGroupCount: null, thresholdPercentagePoints: 0, format: 'json', view: 'full' });
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams('comparisonId=weekly-errors&days=2')),
+    { comparisonId: 'weekly-errors', days: 2, metric: 'failed', groupBy: null, groupKeys: null, minGroupCount: null,
+      thresholdPercentagePoints: 0, format: 'json', view: 'full' });
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&groupBy=status&groupKeys=200,503&minGroupCount=4')).groupKeys, ['200', '503']);
+  for (const search of [
+    'leftId=imports&rightId=imports', 'leftId=bad%2Fid&rightId=deletes',
+    'leftId=imports&rightId=deletes&days=8', 'leftId=imports&rightId=deletes&metric=all',
+    'leftId=imports&rightId=deletes&thresholdPercentagePoints=101',
+    'leftId=imports&rightId=deletes&format=xml', 'leftId=imports&rightId=deletes&days=2&days=3',
+    'leftId=imports&rightId=deletes&fromDay=2026-06-02',
+    'leftId=imports&rightId=deletes&throughDay=2026-06-03',
+    'leftId=imports&rightId=deletes&fromDay=2026-06-02&throughDay=2026-06-02&fromDay=2026-06-03',
+    'leftId=imports&rightId=deletes&fromDay=2026-6-02&throughDay=2026-06-03',
+    'leftId=imports&rightId=deletes&fromDay=2026-02-29&throughDay=2026-03-01',
+    'leftId=imports&rightId=deletes&fromDay=2026-06-03&throughDay=2026-06-02',
+    'leftId=imports&rightId=deletes&unexpected=1', 'rightId=deletes', 'comparisonId=weekly-errors&leftId=imports&rightId=deletes',
+    'comparisonId=bad%2Fid', 'comparisonId=one&comparisonId=two',
+    'leftId=imports&rightId=deletes&groupBy=actor',
+    'leftId=imports&rightId=deletes&groupKeys=success',
+    'leftId=imports&rightId=deletes&groupBy=outcome&groupKeys=success,success',
+    'leftId=imports&rightId=deletes&groupBy=status&groupKeys=099',
+    'leftId=imports&rightId=deletes&groupBy=action&groupKeys=POST%20%2Fapi%2Fprivate',
+    'leftId=imports&rightId=deletes&groupBy=outcome&minGroupCount=0',
+    'leftId=imports&rightId=deletes&minGroupCount=1',
+    'leftId=imports&rightId=deletes&groupBy=outcome&minGroupCount=201',
+    'leftId=imports&rightId=deletes&view=compact',
+    'leftId=imports&rightId=deletes&view=summary&view=periods',
+  ]) assert.throws(() => parseAuditTrendProfileComparisonQuery(new URLSearchParams(search)));
+});
+
+test('profile comparison shares UTC bucket boundaries, metric, and per-day denominator', () => {
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&metric=failed&thresholdPercentagePoints=10'));
+  const report = auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now);
+  assert.equal(report.scope, 'retained_audit_trend_profile_comparison');
+  assert.deepEqual(report.window, { bucket: 'day', days: 3,
+    from: '2026-06-01T00:00:00.000Z', through: '2026-06-03T23:59:59.999Z', timezone: 'UTC' });
+  assert.deepEqual(report.series.map(period => [period.period, period.left.total, period.left.metricCount,
+    period.right.total, period.right.metricCount, period.deltaPercentagePoints]), [
+    ['2026-06-01', 1, 1, 1, 0, 100],
+    ['2026-06-02', 2, 0, 1, 1, -100],
+    ['2026-06-03', 1, 1, 1, 1, 0],
+  ]);
+  assert.equal(report.summary.deltaPercentagePoints, -16.67);
+  assert.equal(report.summary.comparableDays, 3);
+  assert.equal(report.sides.left.profile.filters.action, 'POST /api/nodes/import');
+  assert.equal('bucket' in report.sides.left.profile.filters, false);
+  assert.equal(report.sides.left.trendEvaluation.direction, 'stable');
+  assert.equal(report.sides.right.trendEvaluation.direction, 'rising');
+  assert.equal(report.partial, false);
+});
+
+test('optional comparison statistics group outcome, status, or action counts and gate deltas on completeness', () => {
+  const outcomeQuery = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-01&throughDay=2026-06-01&groupBy=outcome'));
+  const outcomeReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), outcomeQuery, now);
+  assert.deepEqual(outcomeReport.series[0].groups, [
+    { key: 'failed', leftCount: 1, rightCount: 0, deltaCount: 1 },
+    { key: 'rejected', leftCount: 0, rightCount: 0, deltaCount: 0 },
+    { key: 'success', leftCount: 0, rightCount: 1, deltaCount: -1 },
+  ]);
+
+  const statusQuery = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-01&throughDay=2026-06-01&groupBy=status'));
+  const statusReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), statusQuery, now);
+  assert.deepEqual(statusReport.series[0].groups, [
+    { key: '200', leftCount: 0, rightCount: 1, deltaCount: -1 },
+    { key: '500', leftCount: 1, rightCount: 0, deltaCount: 1 },
+  ]);
+
+  const actionQuery = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-01&throughDay=2026-06-01&groupBy=action'));
+  const actionReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), actionQuery, now);
+  assert.deepEqual(actionReport.series[0].groups, [
+    { key: 'POST /api/nodes/delete', leftCount: 0, rightCount: 1, deltaCount: -1 },
+    { key: 'POST /api/nodes/import', leftCount: 1, rightCount: 0, deltaCount: 1 },
+  ]);
+
+  const damagedAudit = createAuditLog();
+  const gap = { ...damagedAudit, entries: damagedAudit.entries.filter((entry: { id: number }) => entry.id !== 1) };
+  const incomplete = auditTrendProfileComparison(createProfiles(), gap, statusQuery, now);
+  assert.equal(incomplete.series[0].comparable, false);
+  assert.ok(incomplete.series[0].groups?.every(group => group.deltaCount === null));
+  assert.ok(incomplete.series[0].groups?.some(group => group.leftCount > 0 || group.rightCount > 0));
+});
+
+test('comparison group filters select exact dimensions and suppress low-volume categories', () => {
+  const selected = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-01&throughDay=2026-06-01&groupBy=outcome&groupKeys=failed,success'));
+  const selectedReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), selected, now);
+  assert.deepEqual(selectedReport.groupFilter, { keys: ['failed', 'success'], minCount: null });
+  assert.deepEqual(selectedReport.series[0].groups?.map(group => group.key), ['failed', 'success']);
+
+  const countFiltered = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-01&throughDay=2026-06-01&groupBy=outcome&minGroupCount=2'));
+  const countReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), countFiltered, now);
+  assert.deepEqual(countReport.series[0].groups, []);
+  assert.deepEqual(countReport.groupFilter, { keys: null, minCount: 2 });
+
+  const statusFiltered = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-01&throughDay=2026-06-01&groupBy=status&groupKeys=500'));
+  const statusReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), statusFiltered, now);
+  assert.deepEqual(statusReport.series[0].groups?.map(group => [group.key, group.leftCount, group.rightCount]), [['500', 1, 0]]);
+});
+
+test('inclusive UTC date filtering narrows both sides and recomputes comparison aggregates', () => {
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-02&throughDay=2026-06-03'));
+  const report = auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now);
+  assert.deepEqual(report.window, { bucket: 'day', days: 2,
+    from: '2026-06-02T00:00:00.000Z', through: '2026-06-03T23:59:59.999Z', timezone: 'UTC' });
+  assert.deepEqual(report.series.map(period => period.period), ['2026-06-02', '2026-06-03']);
+  assert.equal(report.sides.left.totals.total, 3);
+  assert.equal(report.sides.left.totals.byOutcome.failed, 1);
+  assert.equal(report.sides.right.totals.total, 2);
+  assert.equal(report.sides.right.totals.byOutcome.failed, 2);
+  assert.equal(report.sides.left.coverage.sampleDays, 2);
+  assert.equal(report.sides.right.coverage.sampleDays, 2);
+  assert.equal(report.summary.deltaCount, -1);
+  assert.equal(report.summary.deltaPercentagePoints, -66.67);
+
+  const outsideWindow = { ...query, fromDay: '2026-05-31' };
+  assert.throws(() => auditTrendProfileComparison(createProfiles(), createAuditLog(), outsideWindow, now), /超出近期窗口/);
+  const singleDay = { ...query, fromDay: '2026-06-03', throughDay: '2026-06-03' };
+  const singleDayReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), singleDay, now);
+  assert.equal(singleDayReport.window.days, 1);
+  assert.deepEqual(singleDayReport.series.map(period => period.period), ['2026-06-03']);
+});
+
+test('comparison fails closed for missing or corrupt profiles and labels empty samples', () => {
+  const audit = createAuditLog();
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes&days=3'));
+  assert.throws(() => auditTrendProfileComparison(createProfiles(), audit,
+    { ...query, rightId: 'missing' }, now), /编号不存在/);
+  assert.throws(() => auditTrendProfileComparison({ version: 1, revision: 1, profiles: [{ id: 'imports' }] }, audit,
+    query, now), /存储损坏/);
+  const emptyQuery = { ...query, leftId: 'empty' };
+  const result = auditTrendProfileComparison(createProfiles(true), audit, emptyQuery, now);
+  assert.equal(result.series[0].left.total, 0);
+  assert.equal(result.series[0].left.ratePercentage, null);
+  assert.equal(result.series[0].deltaPercentagePoints, null);
+  assert.equal(result.series[0].reason, 'no_samples_left');
+  assert.equal(result.series[0].comparable, false);
+  assert.equal(result.summary.deltaPercentagePoints, null);
+});
+
+test('sequence gaps and malformed audit evidence suppress affected comparison deltas', () => {
+  const state = createProfiles();
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes&days=3'));
+  const audit = createAuditLog();
+  const gap = { ...audit, entries: audit.entries.filter((entry: { id: number }) => entry.id !== 2) };
+  const gapReport = auditTrendProfileComparison(state, gap, query, now);
+  assert.equal(gapReport.series[0].deltaPercentagePoints, null);
+  assert.equal(gapReport.series[0].reason, 'incomplete_both');
+  assert.equal(gapReport.series[2].comparable, true);
+  assert.equal(gapReport.partial, true);
+  const completeDay = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-03&throughDay=2026-06-03'));
+  const completeDayReport = auditTrendProfileComparison(state, gap, completeDay, now);
+  assert.equal(completeDayReport.partial, false);
+  assert.equal(completeDayReport.sides.left.coverage.incompleteDays, 0);
+  assert.equal(completeDayReport.summary.comparableDays, 1);
+
+  const damaged = structuredClone(audit);
+  damaged.entries[0].status = 600;
+  const damagedReport = auditTrendProfileComparison(state, damaged, query, now);
+  assert.ok(damagedReport.series.every(period => period.deltaPercentagePoints === null && period.partial.either));
+  assert.equal(damagedReport.summary.deltaPercentagePoints, null);
+});
+
+test('JSON, NDJSON and fixed-column CSV serialize one comparison projection with safe metadata', () => {
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-02&throughDay=2026-06-03&groupBy=outcome&format=csv'));
+  const report = auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now);
+  assert.equal(report.window.days, 2);
+  assert.deepEqual(report.series.map(row => row.period), ['2026-06-02', '2026-06-03']);
+  const json = auditTrendProfileComparisonDownload(report, 'json');
+  assert.deepEqual(JSON.parse(json.text), report);
+
+  const ndjson = auditTrendProfileComparisonDownload(report, 'ndjson').text.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjson[0].type, 'metadata');
+  assert.equal(ndjson[0].window.from, report.window.from);
+  assert.deepEqual(ndjson.slice(1).map(row => row.period), report.series.map(row => row.period));
+  assert.deepEqual(ndjson.slice(1).map(row => row.groups), report.series.map(row => row.groups));
+
+  const csv = auditTrendProfileComparisonDownload(report, 'csv').text.trimEnd().split('\r\n');
+  const header = parseCsvRow(csv[0]);
+  const metadata = parseCsvRow(csv[1]);
+  assert.equal(header.at(-1), 'metadata');
+  const metadataIndex = header.indexOf('metadata');
+  const restoredMetadata = JSON.parse(metadata[metadataIndex]);
+  assert.equal(restoredMetadata.window.from, report.window.from);
+  assert.deepEqual(restoredMetadata.sides, report.sides);
+  const groupStatisticsIndex = header.indexOf('group_statistics');
+  const csvPeriod = parseCsvRow(csv[2]);
+  assert.deepEqual(JSON.parse(csvPeriod[groupStatisticsIndex]), report.series[0].groups);
+  assert.match(csv[1], /'=Left, ""CSV""/);
+  assert.equal(csv.length, report.series.length + 2);
+  assert.equal(header.length, parseCsvRow(csv.at(-1)!).length);
+});
+
+test('summary and period comparison views preserve shared metadata and omit only their promised projection', () => {
+  const report = auditTrendProfileComparison(createProfiles(), createAuditLog(),
+    parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes&days=3&groupBy=outcome')), now);
+  const full = auditTrendProfileComparisonDownload(report, 'json');
+  assert.deepEqual(JSON.parse(full.text), report);
+
+  for (const format of ['json', 'ndjson', 'csv'] as const) {
+    const summary = auditTrendProfileComparisonDownload(report, format, 'summary');
+    const periods = auditTrendProfileComparisonDownload(report, format, 'periods');
+    if (format === 'json') {
+      const summaryReport = JSON.parse(summary.text);
+      const periodReport = JSON.parse(periods.text);
+      assert.deepEqual(summaryReport.exportManifest, { schemaVersion: 1, view: 'summary', periodRows: 0,
+        grouped: true, omitsDailySeries: true, omitsSideTotals: false, omitsTrendEvaluations: false });
+      assert.equal(Object.hasOwn(summaryReport, 'series'), false);
+      assert.deepEqual(summaryReport.summary, report.summary);
+      assert.deepEqual(summaryReport.sides.left.totals, report.sides.left.totals);
+      assert.deepEqual(periodReport.exportManifest, { schemaVersion: 1, view: 'periods', periodRows: report.series.length,
+        grouped: true, omitsDailySeries: false, omitsSideTotals: true, omitsTrendEvaluations: true });
+      assert.deepEqual(periodReport.series, report.series);
+      assert.deepEqual(periodReport.sides.left.profile, report.sides.left.profile);
+      assert.equal(Object.hasOwn(periodReport.sides.left, 'totals'), false);
+      assert.equal(Object.hasOwn(periodReport.sides.left, 'trendEvaluation'), false);
+    } else if (format === 'ndjson') {
+      const summaryLines = summary.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      const periodLines = periods.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(summaryLines.length, 1);
+      assert.equal(summaryLines[0].exportManifest.view, 'summary');
+      assert.equal(Object.hasOwn(summaryLines[0], 'series'), false);
+      assert.equal(periodLines.length, report.series.length + 1);
+      assert.equal(periodLines[0].exportManifest.periodRows, report.series.length);
+      assert.deepEqual(periodLines.slice(1).map(row => row), report.series.map(period => ({ type: 'period', ...period })));
+    } else {
+      const summaryLines = summary.text.trimEnd().slice(1).split('\r\n').map(parseCsvRow);
+      const periodLines = periods.text.trimEnd().slice(1).split('\r\n').map(parseCsvRow);
+      const header = parseCsvRow(periods.text.split('\r\n')[0]);
+      const metadataIndex = header.indexOf('metadata');
+      assert.equal(summaryLines.length, 2);
+      assert.equal(JSON.parse(summaryLines[1][metadataIndex]).exportManifest.view, 'summary');
+      assert.equal(periodLines.length, report.series.length + 2);
+      assert.equal(JSON.parse(periodLines[1][metadataIndex]).exportManifest.periodRows, report.series.length);
+      assert.equal(periodLines[1][header.indexOf('left_total')], '');
+      assert.equal(periodLines[1][header.indexOf('right_metric_count')], '');
+      assert.deepEqual(periodLines.slice(2).map(row => row[0]), Array(report.series.length).fill('period'));
+    }
+  }
+});
+
+test('period comparison exports preserve incomplete-day observations without inventing deltas', () => {
+  const audit = createAuditLog();
+  const gap = { ...audit, entries: audit.entries.filter((entry: { id: number }) => entry.id !== 1) };
+  const report = auditTrendProfileComparison(createProfiles(), gap,
+    parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes&days=3')), now);
+  assert.equal(report.series[0].comparable, false);
+  assert.equal(report.series[0].deltaCount, null);
+  for (const format of ['json', 'ndjson', 'csv'] as const) {
+    const download = auditTrendProfileComparisonDownload(report, format, 'periods');
+    if (format === 'json') {
+      const exported = JSON.parse(download.text);
+      assert.equal(exported.partial, true);
+      assert.equal(exported.series[0].deltaCount, null);
+      assert.equal(exported.series[0].comparable, false);
+    }
+    if (format === 'ndjson') {
+      const rows = download.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(rows[1].deltaCount, null);
+      assert.equal(rows[1].partial.either, true);
+    }
+    if (format === 'csv') {
+      const [headerLine, , periodLine] = download.text.trimEnd().split('\r\n');
+      const header = parseCsvRow(headerLine);
+      const period = parseCsvRow(periodLine);
+      assert.equal(period[header.indexOf('delta_count')], '');
+      assert.equal(period[header.indexOf('comparable')], 'false');
+      assert.equal(period[header.indexOf('left_partial')], 'true');
+    }
+  }
+});
+
+test('comparison export views stay admin-only and serve checksummed scoped downloads', async () => {
+  const admin = comparisonApiFixture('admin');
+  const user = comparisonApiFixture('user');
+  const base = '/api/audit/trends/profiles/compare?leftId=imports&rightId=deletes&days=3';
+  assert.equal((await admin.read(`${base}&view=summary`, false)).status, 401);
+  assert.equal((await user.read(`${base}&view=summary`)).status, 403);
+  assert.equal((await admin.read(`${base}&view=unknown`)).status, 400);
+
+  const summaryResponse = await admin.read(`${base}&format=ndjson&view=summary`);
+  const summaryText = await summaryResponse.text();
+  assert.equal(summaryResponse.status, 200, summaryText);
+  assert.equal(summaryResponse.headers.get('X-Subhub-Audit-Trend-Profile-Comparison-SHA256'),
+    createHash('sha256').update(summaryText).digest('hex'));
+  assert.equal(summaryResponse.headers.get('X-Subhub-Audit-Trend-Profile-Comparison-Bytes'),
+    String(new TextEncoder().encode(summaryText).byteLength));
+  const summaryRows = summaryText.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(summaryRows.length, 1);
+  assert.equal(summaryRows[0].exportManifest.view, 'summary');
+  assert.equal(Object.hasOwn(summaryRows[0], 'series'), false);
+
+  const periodsResponse = await admin.read(`${base}&format=csv&view=periods`);
+  assert.equal(periodsResponse.status, 200);
+  const csv = (await periodsResponse.text()).trimEnd().split('\r\n');
+  const header = parseCsvRow(csv[0]);
+  const metadata = parseCsvRow(csv[1]);
+  const metadataReport = JSON.parse(metadata[header.indexOf('metadata')]);
+  assert.equal(metadataReport.exportManifest.view, 'periods');
+  assert.equal(csv.length, metadataReport.exportManifest.periodRows + 2);
+});

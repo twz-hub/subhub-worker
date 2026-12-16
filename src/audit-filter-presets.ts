@@ -7,6 +7,7 @@ export const AUDIT_FILTER_PRESET_LIMITS = Object.freeze({ presets: 24, idLength:
 
 export type AuditFilterOutcome = 'success' | 'rejected' | 'failed';
 export type AuditFilterStatusClass = '2xx' | '3xx' | '4xx' | '5xx';
+export type AuditFilterPresetDimension = 'action' | 'outcome' | 'status' | 'window';
 
 export interface AuditFilterPresetFilters {
   action: string | null;
@@ -50,6 +51,8 @@ export interface AuditFilterPresetsRead {
 
 export interface AuditFilterPresetListQuery {
   q: string | null;
+  requires: AuditFilterPresetDimension[] | null;
+  excludes: AuditFilterPresetDimension[] | null;
   action: string | null;
   actionPrefix: string | null;
   outcome: AuditFilterOutcome | null;
@@ -59,6 +62,9 @@ export interface AuditFilterPresetListQuery {
 }
 
 export interface AuditFilterPresetStatisticsQuery {
+  presetIds: string[] | null;
+  requires: AuditFilterPresetDimension[] | null;
+  excludes: AuditFilterPresetDimension[] | null;
   q: string | null;
   minMatchingEntries: number | null;
   minSuccessEntries?: number | null;
@@ -66,6 +72,12 @@ export interface AuditFilterPresetStatisticsQuery {
   minFailedEntries?: number | null;
   outcome: AuditFilterOutcome | null;
   statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
+  status?: number | null;
+  minStatusEntries?: number | null;
+  trendDays?: number;
+  trendOutcome?: AuditFilterOutcome;
+  trendDirection?: 'rising' | 'falling' | 'stable' | 'unknown' | null;
+  trendThresholdPercentagePoints?: number;
   since: string | null;
   until: string | null;
   compare: 'previous' | null;
@@ -74,8 +86,12 @@ export interface AuditFilterPresetStatisticsQuery {
 
 type AuditFilterPresetCommand =
   | { action: 'create'; expectedStateRevision: number; id: string; name: string; filters: unknown }
+  | { action: 'create-many'; expectedStateRevision: number; confirmed: true;
+      presets: { id: string; name: string; filters: unknown }[] }
   | { action: 'update'; expectedStateRevision: number; expectedRevision: number; id: string; name?: string; filters?: unknown }
   | { action: 'delete'; expectedStateRevision: number; expectedRevision: number; id: string }
+  | { action: 'update-many'; expectedStateRevision: number; confirmed: true;
+      presets: { id: string; expectedRevision: number; name?: string; filters?: unknown }[] }
   | { action: 'delete-many'; expectedStateRevision: number; confirmed: true;
       presets: { id: string; expectedRevision: number }[] };
 
@@ -95,10 +111,14 @@ const historyEntryKeys = new Set(['id', 'stateRevision', 'action', 'recordedAt',
 const bundlePresetKeys = new Set(['id', 'name', 'filters']);
 const bundleKeys = new Set(['version', 'presets']);
 const filterKeys = new Set(['action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
+const filterDimensions: AuditFilterPresetDimension[] = ['action', 'outcome', 'status', 'window'];
+const PRESET_TREND_DAY_MS = 86_400_000;
 const commandKeys: Record<AuditFilterPresetCommand['action'], Set<string>> = {
   create: new Set(['action', 'expectedStateRevision', 'id', 'name', 'filters']),
+  'create-many': new Set(['action', 'expectedStateRevision', 'confirmed', 'presets']),
   update: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'filters']),
   delete: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id']),
+  'update-many': new Set(['action', 'expectedStateRevision', 'confirmed', 'presets']),
   'delete-many': new Set(['action', 'expectedStateRevision', 'confirmed', 'presets']),
 };
 
@@ -232,10 +252,12 @@ export function normalizeAuditFilterPresets(input: unknown, nowMs = Date.now()):
 }
 
 export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditFilterPresetListQuery {
-  const allowed = new Set(['q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
+  const allowed = new Set(['q', 'requires', 'excludes', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const q = params.get('q');
+  const requires = parsePresetFilterDimensions(params.get('requires'), '必需');
+  const excludes = parsePresetFilterDimensions(params.get('excludes'), '排除');
   const action = params.get('action');
   const actionPrefix = params.get('actionPrefix');
   const outcome = params.get('outcome');
@@ -244,7 +266,8 @@ export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditF
   const lookbackText = params.get('lookbackDays');
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
-  if (invalid || q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
+  if (invalid || requires !== null && excludes !== null && requires.some(dimension => excludes.includes(dimension)) ||
+      q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
       action !== null && !isAuditedAction(action) || actionPrefix !== null && !validActionPrefix(actionPrefix) || outcome !== null &&
       outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
       statusText !== null && status === null || statusClass !== null && !validStatusClass(statusClass) ||
@@ -253,15 +276,50 @@ export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditF
       lookbackText !== null && lookbackDays === null) {
     throw new PublicError('审计筛选预设查询参数无效');
   }
-  return { q, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null, status,
+  return { q, requires, excludes, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null, status,
     statusClass: statusClass as AuditFilterStatusClass | null, lookbackDays };
 }
 
+function parsePresetFilterDimensions(value: string | null, label: string): AuditFilterPresetDimension[] | null {
+  if (value === null) return null;
+  const requested = value.split(',');
+  if (requested.length < 1 || requested.length > filterDimensions.length ||
+      requested.some(dimension => !filterDimensions.includes(dimension as AuditFilterPresetDimension)) ||
+      new Set(requested).size !== requested.length) {
+    throw new PublicError(`审计筛选预设${label}维度无效`);
+  }
+  const selected = new Set(requested as AuditFilterPresetDimension[]);
+  return filterDimensions.filter(dimension => selected.has(dimension));
+}
+
+function validPresetFilterDimensions(value: unknown): value is AuditFilterPresetDimension[] | null {
+  return value === null || Array.isArray(value) && value.length > 0 && value.length <= filterDimensions.length &&
+    value.every(dimension => filterDimensions.includes(dimension)) && new Set(value).size === value.length;
+}
+
+function presetHasFilterDimension(filters: AuditFilterPresetFilters, dimension: AuditFilterPresetDimension): boolean {
+  if (dimension === 'action') return filters.action !== null || filters.actionPrefix !== null;
+  if (dimension === 'outcome') return filters.outcome !== null;
+  if (dimension === 'status') return filters.status !== null || filters.statusClass !== null;
+  return filters.lookbackDays !== null;
+}
+
+function presetMatchesDimensions(filters: AuditFilterPresetFilters, requires: AuditFilterPresetDimension[] | null,
+  excludes: AuditFilterPresetDimension[] | null): boolean {
+  if (requires !== null && requires.some(dimension => !presetHasFilterDimension(filters, dimension))) return false;
+  if (excludes !== null && excludes.some(dimension => presetHasFilterDimension(filters, dimension))) return false;
+  return true;
+}
+
 export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, nowMs = Date.now()): AuditFilterPresetStatisticsQuery {
-  const allowed = new Set(['q', 'minMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
-    'outcome', 'statusClass', 'since', 'until', 'compare', 'format']);
+  const allowed = new Set(['presetId', 'requires', 'excludes', 'q', 'minMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
+    'outcome', 'statusClass', 'status', 'minStatusEntries', 'since', 'until', 'compare', 'trendDays', 'trendOutcome', 'trendDirection',
+    'trendThresholdPercentagePoints', 'format']);
   let invalid = false;
-  params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
+  params.forEach((_value, key) => { if (key !== 'presetId' && !allowed.delete(key)) invalid = true; });
+  const presetIds = params.getAll('presetId');
+  const requires = parsePresetFilterDimensions(params.get('requires'), '必需');
+  const excludes = parsePresetFilterDimensions(params.get('excludes'), '排除');
   const q = params.get('q');
   const minText = params.get('minMatchingEntries');
   const minSuccessText = params.get('minSuccessEntries');
@@ -269,9 +327,24 @@ export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, n
   const minFailedText = params.get('minFailedEntries');
   const outcome = params.get('outcome');
   const statusClass = params.get('statusClass');
+  const statusText = params.get('status');
+  const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
+  const minStatusText = params.get('minStatusEntries');
+  const minStatusEntries = minStatusText === null ? null : /^(?:[1-9]\d{0,2})$/.test(minStatusText)
+    ? Number(minStatusText) : null;
   const since = params.get('since');
   const until = params.get('until');
   const compare = params.get('compare');
+  const trendDaysText = params.get('trendDays');
+  const trendOutcomeText = params.get('trendOutcome');
+  const trendDirectionText = params.get('trendDirection');
+  const trendThresholdText = params.get('trendThresholdPercentagePoints');
+  const trendRequested = trendDaysText !== null || trendOutcomeText !== null || trendDirectionText !== null || trendThresholdText !== null;
+  const trendDays = trendDaysText === null ? null : /^[1-7]$/.test(trendDaysText) ? Number(trendDaysText) : null;
+  const trendOutcome = trendOutcomeText ?? 'failed';
+  const trendDirection = trendDirectionText as AuditFilterPresetStatisticsQuery['trendDirection'];
+  const trendThresholdPercentagePoints = trendThresholdText === null ? 0 : /^(?:0|[1-9]\d{0,2})$/.test(trendThresholdText)
+    ? Number(trendThresholdText) : null;
   const format = params.get('format') ?? 'json';
   const minMatchingEntries = minText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(minText) ? Number(minText) : null;
   const parseMinimum = (value: string | null) => value === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(value)
@@ -279,13 +352,23 @@ export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, n
   const minSuccessEntries = parseMinimum(minSuccessText);
   const minRejectedEntries = parseMinimum(minRejectedText);
   const minFailedEntries = parseMinimum(minFailedText);
-  if (invalid || q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
+  if (invalid || presetIds.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
+      presetIds.some(id => !validId(id)) || new Set(presetIds).size !== presetIds.length ||
+      requires !== null && excludes !== null && requires.some(dimension => excludes.includes(dimension)) ||
+      q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
       minText !== null && minMatchingEntries === null || minSuccessText !== null && minSuccessEntries === null ||
       minRejectedText !== null && minRejectedEntries === null || minFailedText !== null && minFailedEntries === null || outcome !== null &&
       outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
       statusClass !== null && !/^[2-5]xx$/.test(statusClass) ||
+      statusText !== null && status === null || status !== null && statusClass !== null &&
+        `${Math.floor(status / 100)}xx` !== statusClass || minStatusText !== null &&
+        (minStatusEntries === null || status === null || minStatusEntries > AUDIT_MAX_ENTRIES) ||
       compare !== null && compare !== 'previous' ||
       compare === 'previous' && (since === null || until === null) ||
+      trendDaysText !== null && trendDays === null || trendOutcomeText !== null &&
+        !['success', 'rejected', 'failed'].includes(trendOutcomeText) ||
+      trendDirectionText !== null && !['rising', 'falling', 'stable', 'unknown'].includes(trendDirectionText) ||
+      trendThresholdText !== null && (trendThresholdPercentagePoints === null || trendThresholdPercentagePoints > 100) ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv') {
     throw new PublicError('审计筛选预设统计查询参数无效');
   }
@@ -298,16 +381,22 @@ export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, n
       untilMs - sinceMs + 1 > AUDIT_RETENTION_MS) {
     throw new PublicError('审计筛选预设统计对比窗口不能超过七天');
   }
-  return { q, minMatchingEntries, minSuccessEntries, minRejectedEntries, minFailedEntries,
+  return { presetIds: presetIds.length ? presetIds : null, requires, excludes,
+    q, minMatchingEntries, minSuccessEntries, minRejectedEntries, minFailedEntries,
     outcome: outcome as AuditFilterOutcome | null,
     statusClass: statusClass as AuditFilterPresetStatisticsQuery['statusClass'], since, until,
+    ...(statusText === null ? {} : { status }), ...(minStatusText === null ? {} : { minStatusEntries }),
     compare: compare as AuditFilterPresetStatisticsQuery['compare'],
+    ...(trendRequested ? { trendDays: trendDays ?? 7, trendOutcome: trendOutcome as AuditFilterOutcome,
+      trendDirection: trendDirection ?? null, trendThresholdPercentagePoints: trendThresholdPercentagePoints ?? 0 } : {}),
     format: format as AuditFilterPresetStatisticsQuery['format'] };
 }
 
 export interface AuditFilterPresetBundleExportQuery {
   ids: string[] | null;
   q: string | null;
+  requires: AuditFilterPresetDimension[] | null;
+  excludes: AuditFilterPresetDimension[] | null;
   action: string | null;
   actionPrefix: string | null;
   outcome: AuditFilterOutcome | null;
@@ -320,7 +409,7 @@ export interface AuditFilterPresetBundleExportQuery {
 export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams): AuditFilterPresetBundleExportQuery {
   const ids: string[] = [];
   const formats = params.getAll('format');
-  const singletonKeys = new Set(['q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
+  const singletonKeys = new Set(['q', 'requires', 'excludes', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
   let invalid = formats.length > 1;
   params.forEach((_value, key) => {
     if (key === 'id') return;
@@ -331,6 +420,8 @@ export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams)
     ids.push(id);
   }
   const q = params.get('q');
+  const requires = parsePresetFilterDimensions(params.get('requires'), '必需');
+  const excludes = parsePresetFilterDimensions(params.get('excludes'), '排除');
   const action = params.get('action');
   const actionPrefix = params.get('actionPrefix');
   const outcome = params.get('outcome');
@@ -340,7 +431,8 @@ export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams)
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
   const format = formats[0] ?? 'json';
-  if (invalid || ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
+  if (invalid || requires !== null && excludes !== null && requires.some(dimension => excludes.includes(dimension)) ||
+      ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
       q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
       action !== null && !isAuditedAction(action) || actionPrefix !== null && !validActionPrefix(actionPrefix) || outcome !== null &&
       outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
@@ -351,7 +443,7 @@ export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams)
       format !== 'json' && format !== 'csv') {
     throw new PublicError('审计筛选预设导出查询参数无效');
   }
-  return { ids: ids.length ? ids : null, q, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null,
+  return { ids: ids.length ? ids : null, q, requires, excludes, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null,
     status, statusClass: statusClass as AuditFilterStatusClass | null, lookbackDays, format: format as 'json' | 'csv' };
 }
 
@@ -380,7 +472,9 @@ function presetMatchesStatus(filters: AuditFilterPresetFilters, status: number |
 }
 
 export function filterAuditFilterPresets(input: unknown, query: AuditFilterPresetListQuery, nowMs = Date.now()): AuditFilterPresetsRead {
-  if (!query || Object.keys(query).some(key => !['q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays'].includes(key)) ||
+  if (!query || Object.keys(query).some(key => !['q', 'requires', 'excludes', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays'].includes(key)) ||
+      !validPresetFilterDimensions(query.requires) || !validPresetFilterDimensions(query.excludes) ||
+      query.requires !== null && query.excludes !== null && query.requires.some(dimension => query.excludes!.includes(dimension)) ||
       query.q !== null && (typeof query.q !== 'string' || query.q.trim() !== query.q || !query.q.length || query.q.length > 64 ||
         /[\u0000-\u001f\u007f]/.test(query.q)) ||
       query.action !== null && !isAuditedAction(query.action) || query.actionPrefix !== null && !validActionPrefix(query.actionPrefix) ||
@@ -397,6 +491,7 @@ export function filterAuditFilterPresets(input: unknown, query: AuditFilterPrese
   if (read.degraded) return read;
   const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
   const presets = read.state.presets.filter(preset =>
+    presetMatchesDimensions(preset.filters, query.requires, query.excludes) &&
     (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) ||
       preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
     presetMatchesAction(preset.filters, query.action) &&
@@ -477,8 +572,10 @@ function presetBundleCsvCell(value: unknown): string {
 }
 
 export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilterPresetBundleExportQuery, nowMs = Date.now()) {
-  if (!query || Object.keys(query).some(key => !['ids', 'q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass',
+  if (!query || Object.keys(query).some(key => !['ids', 'q', 'requires', 'excludes', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass',
     'lookbackDays', 'format'].includes(key)) ||
+      !validPresetFilterDimensions(query.requires) || !validPresetFilterDimensions(query.excludes) ||
+      query.requires !== null && query.excludes !== null && query.requires.some(dimension => query.excludes!.includes(dimension)) ||
       query.format !== 'json' && query.format !== 'csv' || query.q !== null &&
       (typeof query.q !== 'string' || query.q.trim() !== query.q || query.q.length < 1 || query.q.length > 64 ||
         /[\u0000-\u001f\u007f]/.test(query.q)) ||
@@ -503,6 +600,7 @@ export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilt
   });
   const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
   const selected = idSelected.filter(preset =>
+    presetMatchesDimensions(preset.filters, query.requires, query.excludes) &&
     (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) || preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
     presetMatchesAction(preset.filters, query.action) &&
     presetMatchesActionPrefix(preset.filters, query.actionPrefix) &&
@@ -592,6 +690,62 @@ export function updateAuditFilterPresets(input: unknown, command: unknown, nowMs
     throw new PublicError('审计筛选预设状态版本冲突');
   }
   if (state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设状态版本已达上限');
+
+  if (action === 'create-many') {
+    if (command.confirmed !== true || !Array.isArray(command.presets) || command.presets.length < 1 ||
+        command.presets.length > AUDIT_FILTER_PRESET_LIMITS.presets) throw invalid();
+    const created = command.presets.map(value => {
+      if (!isRecord(value) || !onlyKeys(value, new Set(['id', 'name', 'filters'])) || !validId(value.id) ||
+          !validName(value.name)) throw invalid();
+      return { id: value.id, name: value.name, filters: normalizeCommandFilters(value.filters),
+        revision: 1, createdAt: nowMs, updatedAt: nowMs };
+    });
+    if (new Set(created.map(preset => preset.id)).size !== created.length) {
+      throw new PublicError('批量创建审计筛选预设编号重复');
+    }
+    if (created.some(preset => state.presets.some(current => current.id === preset.id))) {
+      throw new PublicError('批量创建审计筛选预设编号已存在');
+    }
+    if (state.presets.length + created.length > AUDIT_FILTER_PRESET_LIMITS.presets) {
+      throw new PublicError('审计筛选预设数量已达上限');
+    }
+    const nextState = changedState(state, [...state.presets, ...created],
+      created.map(preset => ({ id: preset.id, action: 'created' as const, preset })), nowMs);
+    return { state: nextState, result: { action, created: created.map(preset => ({ ...preset,
+      filters: { ...preset.filters } })), stateRevision: nextState.revision } };
+  }
+
+  if (action === 'update-many') {
+    if (command.confirmed !== true || !Array.isArray(command.presets) || command.presets.length < 1 ||
+        command.presets.length > AUDIT_FILTER_PRESET_LIMITS.presets) throw invalid();
+    const targets = command.presets.map(value => {
+      if (!isRecord(value) || !onlyKeys(value, new Set(['id', 'expectedRevision', 'name', 'filters'])) ||
+          !validId(value.id) || !isItemRevision(value.expectedRevision) ||
+          !Object.hasOwn(value, 'name') && !Object.hasOwn(value, 'filters')) throw invalid();
+      return { id: value.id, expectedRevision: Number(value.expectedRevision), value };
+    });
+    if (new Set(targets.map(target => target.id)).size !== targets.length) throw invalid();
+
+    const updated = targets.map(target => {
+      const current = state.presets.find(preset => preset.id === target.id);
+      if (!current) throw new PublicError('审计筛选预设编号不存在');
+      if (current.revision !== target.expectedRevision) throw new PublicError('审计筛选预设版本冲突');
+      const name = Object.hasOwn(target.value, 'name') ? target.value.name : current.name;
+      const filters = Object.hasOwn(target.value, 'filters') ? normalizeCommandFilters(target.value.filters) : current.filters;
+      if (!validName(name)) throw invalid();
+      if (name === current.name && JSON.stringify(filters) === JSON.stringify(current.filters)) {
+        throw new PublicError('审计筛选预设没有任何变更');
+      }
+      if (current.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设版本已达上限');
+      return { ...current, name, filters: { ...filters }, revision: current.revision + 1, updatedAt: nowMs };
+    });
+    const replacements = new Map(updated.map(preset => [preset.id, preset]));
+    const nextPresets = state.presets.map(preset => replacements.get(preset.id) ?? preset);
+    const nextState = changedState(state, nextPresets,
+      updated.map(preset => ({ id: preset.id, action: 'updated' as const, preset })), nowMs);
+    return { state: nextState, result: { action, updated: updated.map(preset => ({ ...preset,
+      filters: { ...preset.filters } })), stateRevision: nextState.revision } };
+  }
 
   if (action === 'delete-many') {
     if (command.confirmed !== true || !Array.isArray(command.presets) || command.presets.length < 1 ||
@@ -708,6 +862,11 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
   const applied = new URL(url.toString());
   const presetIds = applied.searchParams.getAll('presetId');
   if (!presetIds.length) return applied;
+  if (applied.searchParams.has('action') && applied.searchParams.has('actions') ||
+      applied.searchParams.has('outcome') && applied.searchParams.has('outcomes') ||
+      applied.searchParams.has('status') && applied.searchParams.has('statuses')) {
+    throw new PublicError('审计筛选预设查询无效');
+  }
   if (presetIds.length > AUDIT_FILTER_PRESET_LIMITS.presets || presetIds.some(id => !validId(id)) ||
       new Set(presetIds).size !== presetIds.length) throw new PublicError('审计筛选预设查询无效');
   const presets = presetIds.map(id => resolveAuditFilterPreset(input, id, nowMs));
@@ -719,6 +878,21 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
       throw new PublicError('审计筛选预设与显式筛选冲突');
     }
     if (!applied.searchParams.has(key)) applied.searchParams.set(key, value);
+  };
+  const constrainSetToExact = (setKey: string, exact: string | null, maximum: number,
+    values: string[] | ((value: string) => boolean)) => {
+    const selected = applied.searchParams.get(setKey);
+    if (selected === null) return;
+    const requested = selected.split(',');
+    if (applied.searchParams.getAll(setKey).length !== 1 || requested.length < 1 || requested.length > maximum ||
+        requested.some(value => typeof values === 'function' ? !values(value) : !values.includes(value)) ||
+        new Set(requested).size !== requested.length) {
+      throw new PublicError('审计筛选预设查询无效');
+    }
+    if (exact !== null) {
+      if (!requested.includes(exact)) throw new PublicError('审计筛选预设与显式筛选冲突');
+      applied.searchParams.delete(setKey);
+    }
   };
   const mergeActionPrefix = (current: string | null, next: string): string => {
     if (current === null || next.startsWith(current)) return next;
@@ -750,6 +924,11 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
     }
   }
   const exactAction = applied.searchParams.get('action');
+  constrainSetToExact('actions', exactAction, 8, isAuditedAction);
+  const exactOutcome = applied.searchParams.get('outcome');
+  constrainSetToExact('outcomes', exactOutcome, 3, ['success', 'rejected', 'failed']);
+  const exactStatusValue = applied.searchParams.get('status');
+  constrainSetToExact('statuses', exactStatusValue, 10, value => /^(?:[1-5]\d\d)$/.test(value));
   if (exactAction !== null && actionPrefix !== null && !exactAction.startsWith(actionPrefix)) {
     throw new PublicError('审计筛选预设与显式筛选冲突');
   }
@@ -770,17 +949,38 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
 function validStatisticsQuery(query: AuditFilterPresetStatisticsQuery): boolean {
   const validMinimum = (value: unknown) => value === undefined || value === null ||
     Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 999;
-  return isRecord(query) && Object.keys(query).every(key => ['q', 'minMatchingEntries', 'minSuccessEntries',
-    'minRejectedEntries', 'minFailedEntries', 'outcome', 'statusClass', 'since', 'until', 'compare', 'format'].includes(key)) &&
+  return isRecord(query) && Object.keys(query).every(key => ['presetIds', 'requires', 'excludes', 'q', 'minMatchingEntries', 'minSuccessEntries',
+    'minRejectedEntries', 'minFailedEntries', 'outcome', 'statusClass', 'status', 'minStatusEntries', 'since', 'until', 'compare',
+    'trendDays', 'trendOutcome', 'trendDirection', 'trendThresholdPercentagePoints', 'format'].includes(key)) &&
+    (query.presetIds === null || Array.isArray(query.presetIds) && query.presetIds.length > 0 &&
+      query.presetIds.length <= AUDIT_FILTER_PRESET_LIMITS.presets && query.presetIds.every(validId) &&
+      new Set(query.presetIds).size === query.presetIds.length) &&
+    validPresetFilterDimensions(query.requires) && validPresetFilterDimensions(query.excludes) &&
+    !(query.requires !== null && query.excludes !== null && query.requires.some(dimension => query.excludes!.includes(dimension))) &&
     (query.q === null || typeof query.q === 'string' && query.q.trim() === query.q && query.q.length >= 1 && query.q.length <= 64 &&
       !/[\u0000-\u001f\u007f]/.test(query.q)) &&
     (query.minMatchingEntries === null || Number.isSafeInteger(query.minMatchingEntries) && query.minMatchingEntries >= 0 && query.minMatchingEntries <= 999) &&
     validMinimum(query.minSuccessEntries) && validMinimum(query.minRejectedEntries) && validMinimum(query.minFailedEntries) &&
     (query.outcome === null || query.outcome === 'success' || query.outcome === 'rejected' || query.outcome === 'failed') &&
     (query.statusClass === null || /^[2-5]xx$/.test(query.statusClass)) &&
+    (query.status === undefined || query.status === null || Number.isSafeInteger(query.status) && query.status >= 100 && query.status <= 599) &&
+    (query.minStatusEntries === undefined || query.minStatusEntries === null ||
+      Number.isSafeInteger(query.minStatusEntries) && query.minStatusEntries >= 1 &&
+        query.minStatusEntries <= AUDIT_MAX_ENTRIES && query.status !== undefined && query.status !== null) &&
+    (query.status === undefined || query.status === null || query.statusClass === null ||
+      `${Math.floor(query.status / 100)}xx` === query.statusClass) &&
     (query.since === null || typeof query.since === 'string') && (query.until === null || typeof query.until === 'string') &&
     (query.compare === null || query.compare === 'previous') &&
     (query.compare !== 'previous' || query.since !== null && query.until !== null) &&
+    (query.trendDays === undefined || Number.isSafeInteger(query.trendDays) && query.trendDays >= 1 && query.trendDays <= 7) &&
+    (query.trendOutcome === undefined || query.trendOutcome === 'success' || query.trendOutcome === 'rejected' ||
+      query.trendOutcome === 'failed') &&
+    (query.trendDirection === undefined || query.trendDirection === null || query.trendDirection === 'rising' ||
+      query.trendDirection === 'falling' || query.trendDirection === 'stable' || query.trendDirection === 'unknown') &&
+    (query.trendThresholdPercentagePoints === undefined || Number.isSafeInteger(query.trendThresholdPercentagePoints) &&
+      query.trendThresholdPercentagePoints >= 0 && query.trendThresholdPercentagePoints <= 100) &&
+    ((query.trendDays === undefined && query.trendOutcome === undefined && query.trendDirection === undefined &&
+      query.trendThresholdPercentagePoints === undefined) || query.trendDays !== undefined) &&
     (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv');
 }
 
@@ -854,13 +1054,93 @@ function previousWindowComparison(audit: ReturnType<typeof normalizeAuditLog>, f
         failed: current.byOutcome.failed - previous.byOutcome.failed } } };
 }
 
+function malformedAuditEvidence(input: unknown, nowMs: number): boolean {
+  if (input === null || input === undefined) return false;
+  if (!isRecord(input) || !onlyKeys(input, new Set(['version', 'sequence', 'entries'])) || input.version !== 1 ||
+      !Number.isSafeInteger(input.sequence) || Number(input.sequence) < 0 || !Array.isArray(input.entries)) return true;
+  const ids = new Set<number>();
+  for (const value of input.entries.slice(-AUDIT_MAX_ENTRIES)) {
+    if (!isRecord(value) || !onlyKeys(value, new Set(['id', 'at', 'actor', 'action', 'status', 'outcome'])) ||
+        !Number.isSafeInteger(value.id) || Number(value.id) < 1 || typeof value.at !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.at) ||
+        !Number.isFinite(Date.parse(value.at)) || Date.parse(value.at) > nowMs ||
+        Date.parse(value.at) <= nowMs - AUDIT_RETENTION_MS || new Date(Date.parse(value.at)).toISOString() !== value.at ||
+        value.actor !== 'admin' || typeof value.action !== 'string' || !isAuditedAction(value.action) ||
+        !Number.isSafeInteger(value.status) || Number(value.status) < 100 || Number(value.status) > 599 ||
+        value.outcome !== (Number(value.status) < 400 ? 'success' : Number(value.status) < 500 ? 'rejected' : 'failed') ||
+        ids.has(Number(value.id))) return true;
+    ids.add(Number(value.id));
+  }
+  return ids.size > 0 && Number(input.sequence) < Math.max(...ids);
+}
+
+function presetTrendCounts(entries: ReturnType<typeof normalizeAuditLog>['entries'], from: number, through: number,
+  filters: AuditFilterPresetFilters, trendOutcome: AuditFilterOutcome) {
+  let sampleEntries = 0;
+  let outcomeEntries = 0;
+  for (const entry of entries) {
+    const at = Date.parse(entry.at);
+    if (at < from || at > through || filters.action !== null && entry.action !== filters.action ||
+        filters.actionPrefix !== null && !entry.action.startsWith(filters.actionPrefix) ||
+        filters.status !== null && entry.status !== filters.status ||
+        filters.statusClass !== null && `${Math.floor(entry.status / 100)}xx` !== filters.statusClass) continue;
+    sampleEntries++;
+    if (entry.outcome === trendOutcome) outcomeEntries++;
+  }
+  return { sampleEntries, outcomeEntries,
+    ratePercentage: sampleEntries === 0 ? null : Math.round(outcomeEntries / sampleEntries * 10_000) / 100 };
+}
+
+function presetDailyTrend(audit: ReturnType<typeof normalizeAuditLog>, rawAudit: unknown, filters: AuditFilterPresetFilters,
+  days: number, outcome: AuditFilterOutcome, thresholdPercentagePoints: number, nowMs: number) {
+  const todayStart = Date.UTC(new Date(nowMs).getUTCFullYear(), new Date(nowMs).getUTCMonth(), new Date(nowMs).getUTCDate());
+  const malformed = malformedAuditEvidence(rawAudit, nowMs);
+  const series = Array.from({ length: days }, (_value, index) => {
+    const from = todayStart - (days - index) * PRESET_TREND_DAY_MS;
+    const through = from + PRESET_TREND_DAY_MS - 1;
+    const reason = malformed ? 'malformed_history' : comparisonIncompleteReason(audit, from, through, nowMs);
+    const counts = presetTrendCounts(audit.entries, from, through, filters, outcome);
+    return { day: new Date(from).toISOString().slice(0, 10), from: new Date(from).toISOString(),
+      through: new Date(through).toISOString(), ...counts, partial: reason !== null, reason };
+  });
+  const complete = series.flatMap((period, index) => period.partial ? [] : [{ period, index }]);
+  let direction: 'rising' | 'falling' | 'stable' | 'unknown' = 'unknown';
+  let deltaPercentagePoints: number | null = null;
+  let baselineRatePercentage: number | null = null;
+  let comparisonRatePercentage: number | null = null;
+  let baselineDay: string | null = null;
+  let comparisonDay: string | null = null;
+  let reason: string | null = null;
+  if (complete.length < 2) reason = 'insufficient_complete_days';
+  else {
+    const first = complete[0];
+    const last = complete.at(-1)!;
+    if (series.slice(first.index, last.index + 1).some(period => period.partial)) reason = 'incomplete_evidence';
+    else if (first.period.ratePercentage === null || last.period.ratePercentage === null) reason = 'no_samples';
+    else {
+      baselineDay = first.period.day;
+      comparisonDay = last.period.day;
+      baselineRatePercentage = first.period.ratePercentage;
+      comparisonRatePercentage = last.period.ratePercentage;
+      deltaPercentagePoints = Math.round((comparisonRatePercentage - baselineRatePercentage) * 100) / 100;
+      direction = deltaPercentagePoints > 0 && deltaPercentagePoints >= thresholdPercentagePoints ? 'rising' :
+        deltaPercentagePoints < 0 && deltaPercentagePoints <= -thresholdPercentagePoints ? 'falling' : 'stable';
+    }
+  }
+  return { outcome, thresholdPercentagePoints, direction, complete: direction !== 'unknown', reason,
+    baselineDay, comparisonDay, baselineRatePercentage, comparisonRatePercentage, deltaPercentagePoints, series };
+}
+
 export function auditFilterPresetStatistics(presetInput: unknown, auditInput: unknown, nowMs = Date.now(),
   query?: AuditFilterPresetStatisticsQuery) {
   if (query !== undefined && !validStatisticsQuery(query)) throw new PublicError('审计筛选预设统计查询参数无效');
   const presets = readAuditFilterPresets(presetInput, nowMs);
   const audit = normalizeAuditLog(auditInput, nowMs);
   const needle = query?.q?.toLocaleLowerCase('en-US') ?? null;
+  const requestedIds = query?.presetIds === null || query?.presetIds === undefined ? null : new Set(query.presetIds);
   const statusClass = query?.statusClass ?? null;
+  const status = query?.status ?? null;
+  const minStatusEntries = query?.minStatusEntries ?? null;
   const explicitSince = query?.since ?? null;
   const explicitUntil = query?.until ?? null;
   const timeBounds = query === undefined ? { sinceMs: null, untilMs: null } : auditTimeRange(explicitSince,
@@ -869,7 +1149,12 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
       timeBounds.untilMs - timeBounds.sinceMs + 1 > AUDIT_RETENTION_MS)) {
     throw new PublicError('审计筛选预设统计对比窗口无效');
   }
-  const reports = presets.state.presets.map(preset => {
+  const trendDays = query?.trendDays;
+  const trendOutcome = query?.trendOutcome ?? 'failed';
+  const trendThreshold = query?.trendThresholdPercentagePoints ?? 0;
+  const reports = presets.state.presets.filter(preset =>
+    (requestedIds === null || requestedIds.has(preset.id)) &&
+    presetMatchesDimensions(preset.filters, query?.requires ?? null, query?.excludes ?? null)).map(preset => {
     const presetSince = preset.filters.lookbackDays !== null
       ? nowMs - preset.filters.lookbackDays * 86_400_000 : null;
     const sinceMs = timeBounds.sinceMs === null ? presetSince : presetSince === null
@@ -898,6 +1183,8 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
       ? previousWindowComparison(audit, preset.filters, sinceMs ?? Date.parse(retainedStart ?? new Date(nowMs).toISOString()),
         untilMs ?? nowMs, nowMs)
       : undefined;
+    const dailyTrend = trendDays === undefined ? undefined : presetDailyTrend(audit, auditInput, preset.filters,
+      trendDays, trendOutcome, trendThreshold, nowMs);
     return { id: preset.id, name: preset.name, revision: preset.revision, matchingEntries: matching.length,
       window: { from: sinceMs === null ? retainedStart : new Date(sinceMs).toISOString(),
         through: new Date(untilMs ?? nowMs).toISOString() },
@@ -905,7 +1192,7 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
         .map(([status, count]) => ({ status, count })),
       lastMatch: latest ? { id: latest.id, at: latest.at, action: latest.action, status: latest.status,
         outcome: latest.outcome } : null,
-      ...(comparison === undefined ? {} : { comparison }) };
+      ...(comparison === undefined ? {} : { comparison }), ...(dailyTrend === undefined ? {} : { dailyTrend }) };
   }).filter(report => (needle === null || report.id.toLocaleLowerCase('en-US').includes(needle) || report.name.toLocaleLowerCase('en-US').includes(needle)) &&
     (query?.minMatchingEntries === null || query?.minMatchingEntries === undefined || report.matchingEntries >= query.minMatchingEntries) &&
     (query?.minSuccessEntries === null || query?.minSuccessEntries === undefined ||
@@ -915,14 +1202,21 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
     (query?.minFailedEntries === null || query?.minFailedEntries === undefined ||
       report.byOutcome.failed >= query.minFailedEntries) &&
     (query?.outcome === null || query?.outcome === undefined || report.byOutcome[query.outcome] > 0) &&
-    (statusClass === null || report.byStatus.some(row => Math.floor(row.status / 100) === Number(statusClass[0]))));
+    (statusClass === null || report.byStatus.some(row => Math.floor(row.status / 100) === Number(statusClass[0]))) &&
+    (status === null || report.byStatus.some(row => row.status === status && row.count >= (minStatusEntries ?? 1))) &&
+    (query?.trendDirection === null || query?.trendDirection === undefined ||
+      report.dailyTrend?.direction === query.trendDirection));
   return { scope: 'audit_filter_preset_statistics' as const, generatedAt: new Date(nowMs).toISOString(),
     degraded: presets.degraded, auditRetainedEntries: audit.entries.length,
-    ...(query === undefined ? {} : { filters: { q: query.q, minMatchingEntries: query.minMatchingEntries,
+    ...(query === undefined ? {} : { filters: { presetIds: query.presetIds, requires: query.requires, excludes: query.excludes,
+      q: query.q, minMatchingEntries: query.minMatchingEntries,
       minSuccessEntries: query.minSuccessEntries ?? null, minRejectedEntries: query.minRejectedEntries ?? null,
       minFailedEntries: query.minFailedEntries ?? null,
       outcome: query.outcome, statusClass: query.statusClass, since: query.since, until: query.until,
-      compare: query.compare },
+      ...(query.status === undefined ? {} : { status: query.status }),
+      ...(query.minStatusEntries === undefined ? {} : { minStatusEntries: query.minStatusEntries }),
+      compare: query.compare, ...(trendDays === undefined ? {} : { trendDays, trendOutcome,
+        trendDirection: query.trendDirection ?? null, trendThresholdPercentagePoints: trendThreshold }) },
       matchedPresets: reports.length }), statistics: reports };
 }
 
@@ -942,14 +1236,15 @@ export function auditFilterPresetStatisticsDownload(presetInput: unknown, auditI
       ...report.statistics.map(statistic => JSON.stringify({ type: 'statistic', ...statistic }))].join('\n') + '\n' };
   const columns = ['record_type', 'generated_at', 'scope', 'filters', 'matched_presets', 'preset_id', 'preset_name',
     'revision', 'matching_entries', 'window_from', 'window_through', 'success', 'rejected', 'failed', 'by_status', 'last_match_id', 'last_match_at',
-    'last_match_action', 'last_match_status', 'last_match_outcome', 'comparison'];
+    'last_match_action', 'last_match_status', 'last_match_outcome', 'comparison', 'daily_trend'];
   const row = (values: unknown[]) => values.map(csvCell).join(',') + '\r\n';
   const text = '\uFEFF' + row(columns) + row(['metadata', report.generatedAt, report.scope, report.filters,
-    report.matchedPresets, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null]) +
+    report.matchedPresets, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null]) +
     report.statistics.map(statistic => row(['statistic', null, null, null, null, statistic.id, statistic.name, statistic.revision,
       statistic.matchingEntries, statistic.window.from, statistic.window.through, statistic.byOutcome.success, statistic.byOutcome.rejected, statistic.byOutcome.failed,
       statistic.byStatus, statistic.lastMatch?.id ?? null, statistic.lastMatch?.at ?? null, statistic.lastMatch?.action ?? null,
-      statistic.lastMatch?.status ?? null, statistic.lastMatch?.outcome ?? null, statistic.comparison ?? null])).join('');
+      statistic.lastMatch?.status ?? null, statistic.lastMatch?.outcome ?? null, statistic.comparison ?? null,
+      statistic.dailyTrend ?? null])).join('');
   return { format: query.format, filename: 'subhub-audit-filter-preset-statistics.csv',
     contentType: 'text/csv; charset=utf-8', text };
 }

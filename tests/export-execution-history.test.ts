@@ -120,12 +120,17 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
     minDurationMs: 5, maxDurationMs: 25, format: 'json' });
   for (const input of [
     'days=0', 'days=91', 'limit=101', 'before=0', 'exportFormat=raw', 'status=success', 'format=xml', 'unknown=1',
+    'exportFormats=', 'exportFormats=raw', 'exportFormats=clash,clash', 'exportFormats=clash, singbox',
+    'exportFormats=clash,mihomo,singbox,links,base64,clash', 'exportFormat=clash&exportFormats=singbox',
+    'exportFormats=clash&exportFormats=singbox',
     'days=7&days=8', 'outcome=unknown', 'reason=unknown', 'minDurationMs=-1', 'minDurationMs=3600001',
     'maxDurationMs=3600001', 'minDurationMs=20&maxDurationMs=10', 'reason=stale_plan&reason=blocked_plan',
     'groupBy=reason', 'scope=full&groupBy=format', 'scope=statistics&groupBy=unknown',
     'scope=statistics&groupBy=durationBand,byteBand,durationBand',
     'scope=statistics&groupBy=status,status', 'scope=statistics&groupBy=status,unknown',
     'scope=statistics&groupBy=status,outcome,format,reason', 'scope=statistics&groupBy=',
+    'idFrom=1', 'idThrough=2', 'idFrom=0&idThrough=2', 'idFrom=2&idThrough=1',
+    'idFrom=01&idThrough=2', 'idFrom=1&idThrough=9007199254740992', 'idFrom=1&idFrom=2&idThrough=3',
     'from=2026-06-19T10:00:00.000Z', 'through=2026-06-19T10:00:00.000Z',
     'from=2026-02-30T10:00:00.000Z&through=2026-06-19T10:00:00.000Z',
     'from=2026-06-20T10:00:00.000Z&through=2026-06-19T10:00:00.000Z',
@@ -133,6 +138,69 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
     'from=2025-01-01T00:00:00.000Z&through=2026-06-19T10:00:00.000Z',
     'from=2026-06-19T10:00:00.000Z&from=2026-06-19T11:00:00.000Z&through=2026-06-19T12:00:00.000Z',
   ]) assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(input)), /查询无效/);
+});
+
+test('export format sets normalize to canonical order and filter comparisons and aggregates', () => {
+  assert.deepEqual(parseExportExecutionHistoryQuery(new URLSearchParams('exportFormats=singbox,clash')).exportFormats,
+    ['clash', 'singbox']);
+
+  const previousFrom = Date.UTC(2026, 5, 19, 0, 0, 0);
+  let state: unknown = null;
+  state = append(state, completed, previousFrom);
+  state = append(state, { ...rejected, format: 'singbox' }, previousFrom + 1_000);
+  state = append(state, { ...completed, format: 'mihomo' }, previousFrom + 2_000);
+  state = append(state, rejected, Date.UTC(2026, 5, 20, 10, 0, 0));
+  state = append(state, { ...completed, format: 'singbox' }, now - 1_000);
+  state = append(state, { ...completed, format: 'mihomo' }, now);
+
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&exportFormats=singbox,clash&compare=previous&scope=statistics&groupBy=format'));
+  const report = exportExecutionHistoryView(state, query, now);
+  assert.deepEqual(report.filters, { exportFormat: null, exportFormats: ['clash', 'singbox'], status: null, outcome: null,
+    reason: null, minDurationMs: null, maxDurationMs: null });
+  assert.equal(report.matchingEntries, 2);
+  assert.deepEqual(report.summary, { attempts: 2, completed: 1, rejected: 1, selectedCount: 6, bytes: 2048,
+    averageDurationMs: 22 });
+  assert.deepEqual(report.comparison?.current, report.summary);
+  assert.deepEqual(report.comparison?.previous, { attempts: 2, completed: 1, rejected: 1, selectedCount: 6,
+    bytes: 2048, averageDurationMs: 22 });
+  assert.deepEqual(report.comparison?.byFormat.map(row => [row.format, row.current.attempts, row.previous.attempts,
+    row.delta?.attempts]), [['clash', 1, 0, 1], ['singbox', 1, 2, -1]]);
+  assert.deepEqual(report.comparison?.daily.map(row => [row.period, row.current.summary.attempts,
+    row.previous.summary.attempts, row.delta?.attempts]), [[1, 2, 2, 0]]);
+  assert.deepEqual(report.statistics.groups?.map(row => [row.key, row.attempts]), [['clash', 1], ['singbox', 1]]);
+  assert.deepEqual(report.entries, []);
+  assert.deepEqual(report.daily, []);
+
+  const downloadQuery = parseExportExecutionHistoryQuery(new URLSearchParams('days=1&exportFormats=singbox,clash'));
+  const view = exportExecutionHistoryView(state, downloadQuery, now);
+  const json = JSON.parse(exportExecutionHistoryDownload(state, downloadQuery, now).text);
+  const ndjsonRows = exportExecutionHistoryDownload(state, { ...downloadQuery, format: 'ndjson' }, now).text.trim()
+    .split('\n').map(line => JSON.parse(line));
+  const csvLines = exportExecutionHistoryDownload(state, { ...downloadQuery, format: 'csv' }, now).text.slice(1)
+    .trimEnd().split('\r\n').map(parseCsvRow);
+  const csvHeaders = csvLines[0];
+  const csvEntries = csvLines.slice(1).filter(row => row[csvHeaders.indexOf('record_type')] === 'entry');
+  const expectedEntries = [[5, 'singbox'], [4, 'clash']];
+  assert.deepEqual(view.entries.map(entry => [entry.id, entry.format]), expectedEntries);
+  assert.deepEqual(json.entries.map((entry: { id: number; format: string }) => [entry.id, entry.format]), expectedEntries);
+  assert.deepEqual(ndjsonRows.filter(row => row.type === 'entry').map(row => [row.id, row.format]), expectedEntries);
+  assert.deepEqual(csvEntries.map(row => [Number(row[csvHeaders.indexOf('id')]), row[csvHeaders.indexOf('export_format')]]),
+    expectedEntries);
+  const expectedFormats = [['clash', 1], ['singbox', 1]];
+  assert.deepEqual(view.daily.map(row => [row.format, row.attempts]), expectedFormats);
+  assert.deepEqual(view.byFormat.map(row => [row.format, row.attempts]), expectedFormats);
+  assert.deepEqual(json.daily.map((row: { format: string; attempts: number }) => [row.format, row.attempts]), expectedFormats);
+  assert.deepEqual(json.byFormat.map((row: { format: string; attempts: number }) => [row.format, row.attempts]),
+    expectedFormats);
+  assert.deepEqual(ndjsonRows.filter(row => row.type === 'daily').map(row => [row.format, row.attempts]), expectedFormats);
+  assert.deepEqual(ndjsonRows.filter(row => row.type === 'format').map(row => [row.format, row.attempts]), expectedFormats);
+  const csvFormats = (type: string) => csvLines.slice(1).filter(row => row[csvHeaders.indexOf('record_type')] === type)
+    .map(row => [row[csvHeaders.indexOf('export_format')], Number(row[csvHeaders.indexOf('attempts')])]);
+  assert.deepEqual(csvFormats('daily'), expectedFormats);
+  assert.deepEqual(csvFormats('format'), expectedFormats);
+  assert.deepEqual(json.filters.exportFormats, ['clash', 'singbox']);
+  assert.deepEqual(ndjsonRows[0].filters.exportFormats, ['clash', 'singbox']);
 });
 
 test('exact UTC report windows filter inclusively and compare the preceding equal-duration interval', () => {
@@ -161,6 +229,10 @@ test('exact UTC report windows filter inclusively and compare the preceding equa
   assert.deepEqual(report.window, { from: '2026-06-19', through: '2026-06-20', days: 2,
     fromAt: '2026-06-19T11:00:00.000Z', throughAt: '2026-06-20T10:00:00.000Z' });
   assert.equal(report.daily.reduce((total, row) => total + row.attempts, 0), 2);
+  assert.equal(report.comparison?.daily.length, 2);
+  assert.ok(report.comparison?.daily.every(row =>
+    Date.parse(row.current.through) - Date.parse(row.current.from) ===
+      Date.parse(row.previous.through) - Date.parse(row.previous.from)));
   assert.throws(() => exportExecutionHistoryView(state, query, through - 1), /查询无效/);
 });
 
@@ -188,6 +260,44 @@ test('summary scopes and previous-window comparison export complete real aggrega
   for (const query of ['compare=last', 'scope=xml', 'compare=previous&before=2', 'scope=full&scope=summary']) {
     assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(query)), /查询无效/);
   }
+});
+
+test('comparison daily and per-format slices agree across formats and suppress incomplete deltas', () => {
+  const previousDay = Date.UTC(2026, 5, 19);
+  let state: unknown = null;
+  state = append(state, completed, previousDay + 60 * 60_000);
+  state = append(state, rejected, previousDay + 2 * 60 * 60_000);
+  state = append(state, { ...completed, format: 'clash', selectedCount: 3 }, Date.UTC(2026, 5, 20) + 60 * 60_000);
+  state = append(state, { ...rejected, format: 'singbox', selectedCount: 1 }, Date.UTC(2026, 5, 20) + 2 * 60 * 60_000);
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&compare=previous&scope=summary&exportFormats=clash,singbox'));
+  const json = JSON.parse(exportExecutionHistoryDownload(state, query, now).text);
+  const ndjson = exportExecutionHistoryDownload(state, { ...query, format: 'ndjson' }, now).text.trimEnd()
+    .split('\n').map(line => JSON.parse(line));
+  const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text.slice(1)
+    .trimEnd().split('\r\n').map(parseCsvRow);
+  const csvHeaders = csv[0];
+  const csvMetadata = csv[1];
+  assert.deepEqual(ndjson[0].comparison, json.comparison);
+  assert.deepEqual(JSON.parse(csvMetadata[csvHeaders.indexOf('comparison')]), json.comparison);
+  assert.deepEqual(json.comparison.byFormat.map((row: any) => [row.format, row.current.attempts, row.previous.attempts,
+    row.delta.attempts]), [['clash', 1, 1, 0], ['singbox', 1, 1, 0]]);
+  assert.equal(json.comparison.daily.length, 1);
+  assert.equal(json.comparison.daily[0].current.summary.attempts, 2);
+  assert.equal(json.comparison.daily[0].previous.summary.attempts, 2);
+
+  const incomplete = { version: 1, sequence: 2, entries: [{ ...completed, id: 2, at: now - 1000 }] };
+  const incompleteJson = JSON.parse(exportExecutionHistoryDownload(incomplete, query, now).text);
+  assert.equal(incompleteJson.comparison.complete, false);
+  assert.equal(incompleteJson.comparison.delta, null);
+  assert.ok(incompleteJson.comparison.byFormat.every((row: any) => row.delta === null));
+  assert.ok(incompleteJson.comparison.daily.every((row: any) => row.delta === null));
+  const incompleteNdjson = exportExecutionHistoryDownload(incomplete, { ...query, format: 'ndjson' }, now).text
+    .trimEnd().split('\n').map(line => JSON.parse(line));
+  const incompleteCsv = exportExecutionHistoryDownload(incomplete, { ...query, format: 'csv' }, now).text.slice(1)
+    .trimEnd().split('\r\n').map(parseCsvRow);
+  assert.deepEqual(incompleteNdjson[0].comparison, incompleteJson.comparison);
+  assert.deepEqual(JSON.parse(incompleteCsv[1][incompleteCsv[0].indexOf('comparison')]), incompleteJson.comparison);
 });
 
 test('comparison accepts a complete log whose first event is in the current window', () => {
@@ -234,6 +344,59 @@ test('history pagination exposes an exclusive cursor and keeps trend totals inde
   assert.deepEqual(next.entries.map(entry => entry.id), [1]);
   assert.equal(next.nextBefore, null);
   assert.equal(next.summary.attempts, 3);
+});
+
+test('inclusive sequence ranges constrain pages, comparisons, aggregates, and all export formats', () => {
+  const previous = Date.UTC(2026, 5, 19, 12);
+  const current = Date.UTC(2026, 5, 20, 12);
+  let state: unknown = null;
+  state = append(state, completed, previous - 1_000);
+  state = append(state, rejected, previous);
+  state = append(state, completed, current - 3_000);
+  state = append(state, { ...rejected, format: 'singbox', selectedCount: 1 }, current - 2_000);
+  state = append(state, completed, current - 1_000);
+
+  const firstQuery = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=2&limit=1&idFrom=2&idThrough=4'));
+  const first = exportExecutionHistoryView(state, firstQuery, now);
+  assert.deepEqual(first.entries.map(entry => entry.id), [4]);
+  assert.equal(first.nextBefore, '4');
+  assert.equal(first.matchingEntries, 3);
+  assert.equal(first.summary.attempts, 3);
+  assert.deepEqual(first.filters, { exportFormat: null, idFrom: 2, idThrough: 4, status: null, outcome: null,
+    reason: null, minDurationMs: null, maxDurationMs: null });
+
+  const next = exportExecutionHistoryView(state, parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=2&limit=2&idFrom=2&idThrough=4&before=4')), now);
+  assert.deepEqual(next.entries.map(entry => entry.id), [3, 2]);
+  assert.equal(next.nextBefore, null);
+  assert.equal(next.summary.attempts, 3);
+
+  const comparisonQuery = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&scope=summary&compare=previous&idFrom=1&idThrough=4'));
+  const compared = exportExecutionHistoryView(state, comparisonQuery, now);
+  assert.equal(compared.comparison?.complete, true);
+  assert.equal(compared.comparison?.current.attempts, 2);
+  assert.equal(compared.comparison?.previous.attempts, 2);
+
+  const attachmentQuery = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=2&scope=statistics&groupBy=format&idFrom=2&idThrough=4&format=json'));
+  const json = JSON.parse(exportExecutionHistoryDownload(state, attachmentQuery, now).text);
+  const ndjson = exportExecutionHistoryDownload(state, { ...attachmentQuery, format: 'ndjson' }, now).text.trimEnd()
+    .split('\n').map(line => JSON.parse(line));
+  const csvRows = exportExecutionHistoryDownload(state, { ...attachmentQuery, format: 'csv' }, now).text.slice(1)
+    .trimEnd().split('\r\n').map(parseCsvRow);
+  assert.deepEqual(json.filters, { exportFormat: null, idFrom: 2, idThrough: 4, status: null, outcome: null,
+    reason: null, minDurationMs: null, maxDurationMs: null });
+  assert.equal(json.summary.attempts, 3);
+  assert.deepEqual(ndjson[0].filters, json.filters);
+  assert.deepEqual(ndjson.filter(row => row.type === 'statistic').map(row => [row.key, row.attempts]),
+    json.statistics.groups.map((row: { key: string; attempts: number }) => [row.key, row.attempts]));
+  const csvHeaders = csvRows[0];
+  assert.deepEqual(JSON.parse(csvRows[1][csvHeaders.indexOf('filters')]), json.filters);
+  assert.deepEqual(csvRows.slice(1).filter(row => row[csvHeaders.indexOf('record_type')] === 'statistic')
+    .map(row => [row[csvHeaders.indexOf('statistic_key')], Number(row[csvHeaders.indexOf('attempts')])]),
+    json.statistics.groups.map((row: { key: string; attempts: number }) => [row.key, row.attempts]));
 });
 
 test('outcome, rejection reason and duration filters consistently constrain entries and trend aggregates', () => {
@@ -454,4 +617,40 @@ test('statistics groups execution duration and output bytes into deterministic b
   assert.equal(statistics.length, groups.length);
   assert.ok(statistics.every(row => row[headers.indexOf('statistic_dimension')] === 'durationBand,byteBand'));
   assert.deepEqual(statistics.map(row => JSON.parse(row[headers.indexOf('statistic_dimensions')])), groups.map(row => row.dimensions));
+});
+
+test('statistics group selection load by bounded bands and retain outcome context in exports', () => {
+  const selectedCounts = [0, 1, 9, 10, 49, 50, 99, 100, 499, 500, 999, 1_000, 5_000];
+  let state: unknown = null;
+  selectedCounts.forEach((selectedCount, index) => {
+    const event = selectedCount === 0
+      ? { ...rejected, outcome: 'empty' as const, reason: 'empty_selection' as const, selectedCount }
+      : { ...completed, selectedCount };
+    state = append(state, event, now - (selectedCounts.length - index) * 100);
+  });
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&scope=statistics&groupBy=selectedCountBand,outcome'));
+  assert.equal(query.groupBy, 'outcome,selectedCountBand');
+  const report = exportExecutionHistoryView(state, query, now);
+  const groups = report.statistics.groups!;
+  assert.deepEqual(groups.map(({ dimensions, attempts, selectedCount }) => ({ dimensions, attempts, selectedCount })), [
+    { dimensions: { outcome: 'empty', selectedCountBand: '0' }, attempts: 1, selectedCount: 0 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '1-9' }, attempts: 2, selectedCount: 10 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '10-49' }, attempts: 2, selectedCount: 59 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '100-499' }, attempts: 2, selectedCount: 599 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '1000-5000' }, attempts: 2, selectedCount: 6_000 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '50-99' }, attempts: 2, selectedCount: 149 },
+    { dimensions: { outcome: 'ready', selectedCountBand: '500-999' }, attempts: 2, selectedCount: 1_499 },
+  ]);
+
+  const ndjson = exportExecutionHistoryDownload(state, { ...query, format: 'ndjson' }, now).text.trimEnd()
+    .split('\n').map(line => JSON.parse(line)).filter(row => row.type === 'statistic');
+  assert.deepEqual(ndjson.map(row => [row.dimension, row.dimensions]), groups.map(row => ['outcome,selectedCountBand', row.dimensions]));
+  const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text;
+  const rows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  const headers = rows[0];
+  const csvGroups = rows.slice(1).filter(row => row[headers.indexOf('record_type')] === 'statistic');
+  assert.deepEqual(csvGroups.map(row => JSON.parse(row[headers.indexOf('statistic_dimensions')])), groups.map(row => row.dimensions));
+  assert.equal(parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&scope=statistics&groupBy=selectedCountBand')).groupBy, 'selectedCountBand');
 });

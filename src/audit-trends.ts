@@ -20,6 +20,10 @@ export interface AuditTrendQuery {
   compare: 'previous' | null;
   deltaDirection: 'increase' | 'decrease' | 'unchanged' | null;
   minDelta: number | null;
+  minPeriodTotal: number | null;
+  maxPeriodTotal: number | null;
+  minFailureRatePercentage?: number | null;
+  maxFailureRatePercentage?: number | null;
   action: string | null;
   actions: string[] | null;
   actionPrefix: string | null;
@@ -90,6 +94,8 @@ export interface AuditTrendReport {
     statusClass: AuditTrendQuery['statusClass']; actions?: string[]; outcomes?: AuditOutcome[]; statuses?: number[] };
   partial: boolean;
   series: AuditTrendBucketRow[];
+  periodFilter: { minTotal: number | null; maxTotal: number | null; minFailureRatePercentage?: number | null;
+    maxFailureRatePercentage?: number | null; matchedPeriods: number; availablePeriods: number } | null;
   totals: AuditTrendCounts;
   coverage: { retainedEntries: number; matchedEntries: number; malformed: boolean; truncated: boolean;
     sequenceGapCount: number; sampleFrom: string | null; sampleThrough: string | null; sampleSpanMs: number | null;
@@ -129,7 +135,8 @@ function invalid(message = '审计趋势查询参数无效'): never {
 }
 
 function validateUniqueParams(params: URLSearchParams): void {
-  const allowed = new Set(['bucket', 'periods', 'compare', 'deltaDirection', 'minDelta', 'action', 'actions', 'actionPrefix',
+  const allowed = new Set(['bucket', 'periods', 'compare', 'deltaDirection', 'minDelta', 'minPeriodTotal', 'maxPeriodTotal',
+    'minFailureRatePercentage', 'maxFailureRatePercentage', 'action', 'actions', 'actionPrefix',
     'outcome', 'outcomes', 'status', 'statuses', 'statusClass', 'seriesBy', 'seriesLimit']);
   params.forEach((_value, key) => {
     if (!allowed.has(key) || params.getAll(key).length !== 1) invalid();
@@ -198,10 +205,29 @@ export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()
   const deltaDirection = params.get('deltaDirection');
   const minDeltaText = params.get('minDelta');
   const minDelta = minDeltaText === null ? null : /^(?:[1-9]\d{0,3})$/.test(minDeltaText) ? Number(minDeltaText) : null;
+  const minPeriodTotalText = params.get('minPeriodTotal');
+  const maxPeriodTotalText = params.get('maxPeriodTotal');
+  const minPeriodTotal = minPeriodTotalText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(minPeriodTotalText)
+    ? Number(minPeriodTotalText) : null;
+  const maxPeriodTotal = maxPeriodTotalText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(maxPeriodTotalText)
+    ? Number(maxPeriodTotalText) : null;
+  const minFailureRateText = params.get('minFailureRatePercentage');
+  const maxFailureRateText = params.get('maxFailureRatePercentage');
+  const minFailureRatePercentage = minFailureRateText === null ? null : /^(?:0|[1-9]\d?|100)$/.test(minFailureRateText)
+    ? Number(minFailureRateText) : null;
+  const maxFailureRatePercentage = maxFailureRateText === null ? null : /^(?:0|[1-9]\d?|100)$/.test(maxFailureRateText)
+    ? Number(maxFailureRateText) : null;
   if (deltaDirection !== null && !['increase', 'decrease', 'unchanged'].includes(deltaDirection) ||
       minDeltaText !== null && (minDelta === null || minDelta > AUDIT_MAX_ENTRIES) ||
       compare !== 'previous' && (deltaDirection !== null || minDeltaText !== null) ||
-      minDelta !== null && (deltaDirection === null || deltaDirection === 'unchanged')) {
+      minDelta !== null && (deltaDirection === null || deltaDirection === 'unchanged') ||
+      minPeriodTotalText !== null && (minPeriodTotal === null || minPeriodTotal > AUDIT_MAX_ENTRIES) ||
+      maxPeriodTotalText !== null && (maxPeriodTotal === null || maxPeriodTotal > AUDIT_MAX_ENTRIES) ||
+      minPeriodTotal !== null && maxPeriodTotal !== null && minPeriodTotal > maxPeriodTotal ||
+      minFailureRateText !== null && minFailureRatePercentage === null ||
+      maxFailureRateText !== null && maxFailureRatePercentage === null ||
+      minFailureRatePercentage !== null && maxFailureRatePercentage !== null &&
+        minFailureRatePercentage > maxFailureRatePercentage) {
     invalid('审计趋势比较筛选无效');
   }
   const action = params.get('action');
@@ -229,6 +255,9 @@ export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()
   const currentStart = periodStart(nowMs, bucket);
   const from = currentStart - (periods - 1) * periodMs;
   return { bucket, periods, compare, deltaDirection: deltaDirection as AuditTrendQuery['deltaDirection'], minDelta,
+    minPeriodTotal, maxPeriodTotal,
+    ...(minFailureRatePercentage === null ? {} : { minFailureRatePercentage }),
+    ...(maxFailureRatePercentage === null ? {} : { maxFailureRatePercentage }),
     action, actions, actionPrefix, outcome: outcomeValue as AuditOutcome | null, outcomes,
     status, statuses, statusClass, periodMs,
     ...(seriesBy === null ? {} : { seriesBy: seriesBy as AuditTrendSeriesDimension,
@@ -411,12 +440,36 @@ function trendBreakdown(query: AuditTrendQuery, current: AuditTrendBucketRow[], 
     }) })) };
 }
 
+function matchesPeriod(row: AuditTrendBucketRow, query: AuditTrendQuery): boolean {
+  const minFailureRate = query.minFailureRatePercentage ?? null;
+  const maxFailureRate = query.maxFailureRatePercentage ?? null;
+  if ((minFailureRate !== null || maxFailureRate !== null) && row.total === 0) return false;
+  const failedRateNumerator = row.byOutcome.failed * 100;
+  return (query.minPeriodTotal === null || row.total >= query.minPeriodTotal) &&
+    (query.maxPeriodTotal === null || row.total <= query.maxPeriodTotal) &&
+    (minFailureRate === null || failedRateNumerator >= minFailureRate * row.total) &&
+    (maxFailureRate === null || failedRateNumerator <= maxFailureRate * row.total);
+}
+
 export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = Date.now()): AuditTrendReport {
   if (!validNow(nowMs) || !validNow(query.from) || !validNow(query.through) ||
       query.from > query.through || query.periods < 1 || query.periodMs <= 0) invalid('审计趋势时间无效');
   if (query.compare !== null && query.compare !== 'previous' ||
       query.deltaDirection !== null && !['increase', 'decrease', 'unchanged'].includes(query.deltaDirection) ||
       query.minDelta !== null && (!Number.isSafeInteger(query.minDelta) || query.minDelta < 1 || query.minDelta > AUDIT_MAX_ENTRIES) ||
+      query.minPeriodTotal !== null && (!Number.isSafeInteger(query.minPeriodTotal) || query.minPeriodTotal < 0 ||
+        query.minPeriodTotal > AUDIT_MAX_ENTRIES) ||
+      query.maxPeriodTotal !== null && (!Number.isSafeInteger(query.maxPeriodTotal) || query.maxPeriodTotal < 0 ||
+        query.maxPeriodTotal > AUDIT_MAX_ENTRIES) ||
+      query.minFailureRatePercentage !== undefined && query.minFailureRatePercentage !== null &&
+        (!Number.isSafeInteger(query.minFailureRatePercentage) || query.minFailureRatePercentage < 0 ||
+          query.minFailureRatePercentage > 100) ||
+      query.maxFailureRatePercentage !== undefined && query.maxFailureRatePercentage !== null &&
+        (!Number.isSafeInteger(query.maxFailureRatePercentage) || query.maxFailureRatePercentage < 0 ||
+          query.maxFailureRatePercentage > 100) ||
+      query.minPeriodTotal !== null && query.maxPeriodTotal !== null && query.minPeriodTotal > query.maxPeriodTotal ||
+      (query.minFailureRatePercentage ?? null) !== null && (query.maxFailureRatePercentage ?? null) !== null &&
+        query.minFailureRatePercentage! > query.maxFailureRatePercentage! ||
       query.compare !== 'previous' && (query.deltaDirection !== null || query.minDelta !== null) ||
       query.minDelta !== null && (query.deltaDirection === null || query.deltaDirection === 'unchanged')) {
     invalid('审计趋势比较筛选无效');
@@ -427,7 +480,17 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
   const clean = cleanEntries(raw, nowMs);
   const selected = matchingEntries(clean.entries, query);
   const currentWindow = { from: query.from, through: query.through };
-  const currentSeries = windowBuckets(currentWindow, query, selected);
+  const allCurrentSeries = windowBuckets(currentWindow, query, selected);
+  const currentSeries = allCurrentSeries.filter(row => matchesPeriod(row, query));
+  const minFailureRatePercentage = query.minFailureRatePercentage ?? null;
+  const maxFailureRatePercentage = query.maxFailureRatePercentage ?? null;
+  const periodFilter = query.minPeriodTotal === null && query.maxPeriodTotal === null &&
+    minFailureRatePercentage === null && maxFailureRatePercentage === null ? null : {
+    minTotal: query.minPeriodTotal, maxTotal: query.maxPeriodTotal,
+    ...(minFailureRatePercentage === null && maxFailureRatePercentage === null ? {} : {
+      minFailureRatePercentage, maxFailureRatePercentage,
+    }),
+    matchedPeriods: currentSeries.length, availablePeriods: allCurrentSeries.length };
   const currentPartial = windowPartial(clean, currentWindow, nowMs);
   const sampleFrom = clean.oldestIdAt === null ? null : new Date(clean.oldestIdAt).toISOString();
   const sampleThrough = clean.latestIdAt === null ? null : new Date(clean.latestIdAt).toISOString();
@@ -438,11 +501,14 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
     window: windowDescriptor(currentWindow, query),
     filters: { action: query.action ?? null, actionPrefix: query.actionPrefix ?? null, outcome: query.outcome ?? null,
       status: query.status ?? null, statusClass: query.statusClass ?? null,
+      ...(minFailureRatePercentage === null ? {} : { minFailureRatePercentage }),
+      ...(maxFailureRatePercentage === null ? {} : { maxFailureRatePercentage }),
       ...(query.actions == null ? {} : { actions: [...query.actions] }),
       ...(query.outcomes == null ? {} : { outcomes: [...query.outcomes] }),
       ...(query.statuses == null ? {} : { statuses: [...query.statuses] }) },
     partial: currentPartial,
     series: currentSeries,
+    periodFilter,
     totals: countEntries(selected.filter(entry => { const at = Date.parse(entry.at); return at >= currentWindow.from && at <= currentWindow.through; })),
     coverage: { retainedEntries: clean.entries.length, matchedEntries: reportCountInWindow(selected, currentWindow), malformed: clean.malformed,
       truncated: clean.truncated, sequenceGapCount: clean.sequenceGapCount, sampleFrom, sampleThrough,
@@ -458,19 +524,20 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
   const currentTotals = report.totals;
   const previousTotals = countEntries(selected.filter(entry => { const at = Date.parse(entry.at); return at >= previousWindow.from && at <= previousWindow.through; }));
   const complete = !currentPartial && !previousPartial;
-  const aligned: AuditTrendComparisonSeriesRow[] = currentSeries.map((current, index) => {
+  const aligned: AuditTrendComparisonSeriesRow[] = allCurrentSeries.map((current, index) => {
     const previous = previousSeries[index];
     return { period: current.period, previousPeriod: previous.period, current, previous, delta: complete ? auditTrendDelta(current, previous) : null };
   });
+  const periodFiltered = aligned.filter(row => matchesPeriod(row.current, query));
   const filterRequested = query.deltaDirection !== null;
-  const filteredSeries = !filterRequested || !complete ? aligned : aligned.filter(row => {
+  const filteredSeries = !filterRequested || !complete ? periodFiltered : periodFiltered.filter(row => {
     const delta = row.delta!.total;
     if (query.deltaDirection === 'increase') return delta >= (query.minDelta ?? 1);
     if (query.deltaDirection === 'decrease') return delta <= -(query.minDelta ?? 1);
     return delta === 0;
   });
   const seriesFilter = filterRequested ? { deltaDirection: query.deltaDirection!, minDelta: query.minDelta,
-    applied: complete, matchedPeriods: filteredSeries.length, availablePeriods: aligned.length } : undefined;
+    applied: complete, matchedPeriods: filteredSeries.length, availablePeriods: periodFiltered.length } : undefined;
   const breakdownCurrent = filteredSeries.map(row => row.current);
   const breakdownPrevious = filteredSeries.map(row => row.previous);
   return { ...report, breakdown: trendBreakdown(query, breakdownCurrent, breakdownPrevious, complete),
@@ -504,7 +571,7 @@ export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format:
     'by_status', 'by_action', 'previous_total', 'previous_success', 'previous_rejected', 'previous_failed',
     'previous_by_status', 'previous_by_action', 'delta', 'filters', 'partial', 'coverage', 'version', 'scope', 'bucket',
     'periods', 'timezone', 'previous_from', 'previous_through', 'limits', 'dimension', 'dimension_key', 'breakdown',
-    'comparison_series_filter'];
+    'comparison_series_filter', 'period_filter'];
   rows.push(columns.map(csvCell).join(','));
   const previous = report.comparison?.previous ?? null;
   const previousWindow = report.comparison?.window ?? null;
@@ -516,7 +583,8 @@ export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format:
     report.comparison?.partial.either ?? report.partial, report.coverage, report.version, report.scope,
     report.window.bucket, report.window.periods, report.window.timezone, previousWindow?.from ?? null,
     previousWindow?.through ?? null, report.limits, report.breakdown?.dimension ?? null, null,
-    report.breakdown ? { ...report.breakdown, series: undefined } : null, report.comparison?.seriesFilter ?? null].map(csvCell).join(','));
+    report.breakdown ? { ...report.breakdown, series: undefined } : null, report.comparison?.seriesFilter ?? null,
+    report.periodFilter].map(csvCell).join(','));
   const series = report.comparison?.series ?? report.series.map(row => ({ period: row.period, previousPeriod: null, current: row, previous: null, delta: null }));
   for (const row of series) {
     const current = row.current;
@@ -526,7 +594,7 @@ export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format:
       previousRow?.total ?? null, previousRow?.byOutcome.success ?? null, previousRow?.byOutcome.rejected ?? null,
       previousRow?.byOutcome.failed ?? null, previousRow?.byStatus ?? null, previousRow?.byAction ?? null, row.delta,
       null, report.comparison?.partial.either ?? report.partial, null, null, null, null, null, null, null, null, null,
-      null, null, null, null].map(csvCell).join(','));
+      null, null, null, null, null].map(csvCell).join(','));
   }
   for (const series of report.breakdown?.series ?? []) {
     for (const period of series.periods) {

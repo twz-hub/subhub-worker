@@ -32,6 +32,7 @@ const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '
   '/api/nodes/dedup-preview', '/api/nodes/dedup-plan-v2', '/api/nodes/pool-plan', '/api/export/compatibility', '/api/subs/failover/preview', '/api/alerts/channels/preview',
   '/api/nodes/history/replay', '/api/analytics/probes', '/api/health/report', '/api/health/trends',
   '/api/audit/trends/profiles/statistics', '/api/audit/trends/profiles/batch-statistics',
+  '/api/audit/trends/profiles/compare',
   '/api/health/alerts', '/api/health/alerts/preview', '/api/subs/conflicts/preview',
   '/api/subs/preflight', '/api/my/subscription/check', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
   '/api/restore', '/api/backup', '/api/backups/download', '/api/backups/refresh', '/api/backups/recovery-plan', '/api/ops/consistency-audit',

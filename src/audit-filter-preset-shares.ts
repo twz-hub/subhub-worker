@@ -85,6 +85,8 @@ export interface AuditFilterPresetShareExportQuery extends AuditFilterPresetShar
 export interface AuditFilterPresetShareStatisticsQuery {
   days: number;
   shareId: string | null;
+  createdFrom?: string | null;
+  createdThrough?: string | null;
   action?: AuditFilterPresetShareEvent['action'] | null;
   format: 'json' | 'ndjson' | 'csv';
   compare?: 'previous';
@@ -531,11 +533,15 @@ export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now(),
 }
 
 export function parseAuditFilterPresetShareStatisticsQuery(params: URLSearchParams): AuditFilterPresetShareStatisticsQuery {
-  const allowed = new Set(['days', 'shareId', 'action', 'format', 'compare', 'groupBy', 'cohort']);
+  const allowed = new Set(['days', 'shareId', 'createdFrom', 'createdThrough', 'action', 'format', 'compare', 'groupBy', 'cohort']);
   let invalidQuery = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalidQuery = true; });
   const daysText = params.get('days') ?? '7';
   const shareId = params.get('shareId');
+  const createdFrom = params.get('createdFrom');
+  const createdThrough = params.get('createdThrough');
+  const createdFromAt = parseShareStatisticsUtcInstant(createdFrom);
+  const createdThroughAt = parseShareStatisticsUtcInstant(createdThrough);
   const action = params.get('action');
   const format = params.get('format') ?? 'json';
   const compare = params.get('compare');
@@ -544,6 +550,9 @@ export function parseAuditFilterPresetShareStatisticsQuery(params: URLSearchPara
   const groupBy = parseShareStatisticsGroupBy(groupByText);
   if (invalidQuery || !/^(?:[1-9]|[12]\d|30)$/.test(daysText) ||
       shareId !== null && !shareIdPattern.test(shareId) ||
+      createdFrom !== null && createdFromAt === null ||
+      createdThrough !== null && createdThroughAt === null ||
+      createdFromAt !== null && createdThroughAt !== null && createdFromAt > createdThroughAt ||
       action !== null && action !== 'created' && action !== 'redeemed' && action !== 'revoked' && action !== 'updated' ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv' ||
       compare !== null && compare !== 'previous' || groupByText !== null && groupBy === null ||
@@ -551,10 +560,17 @@ export function parseAuditFilterPresetShareStatisticsQuery(params: URLSearchPara
         (action !== null || groupByText !== null)) {
     invalid('预设分享统计查询参数无效');
   }
-  return { days: Number(daysText), shareId, action: action as AuditFilterPresetShareStatisticsQuery['action'],
+  return { days: Number(daysText), shareId, createdFrom, createdThrough,
+    action: action as AuditFilterPresetShareStatisticsQuery['action'],
     format: format as AuditFilterPresetShareStatisticsQuery['format'],
     ...(compare === null ? {} : { compare: compare as 'previous' }), ...(groupBy === null ? {} : { groupBy }),
     ...(cohort === null ? {} : { cohort: cohort as 'created' }) };
+}
+
+function parseShareStatisticsUtcInstant(value: string | null): number | null {
+  if (value === null || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return null;
+  const at = Date.parse(value);
+  return Number.isSafeInteger(at) && new Date(at).toISOString() === value ? at : null;
 }
 
 const shareStatisticsDimensions = ['day', 'action', 'shareId'] as const;
@@ -570,17 +586,25 @@ function parseShareStatisticsGroupBy(value: string | null): AuditFilterPresetSha
 }
 
 function validStatisticsQuery(query: AuditFilterPresetShareStatisticsQuery): boolean {
-  return isRecord(query) && exactKeys(query, new Set(['days', 'shareId', 'action', 'format', 'compare', 'groupBy', 'cohort'])) &&
-    isSafeInteger(query.days) && query.days >= 1 && query.days <= AUDIT_FILTER_PRESET_SHARE_LIMITS.statisticsDays &&
-    (query.shareId === null || typeof query.shareId === 'string' && shareIdPattern.test(query.shareId)) &&
-    (query.action === undefined || query.action === null || query.action === 'created' || query.action === 'redeemed' ||
-      query.action === 'revoked' || query.action === 'updated') &&
-    (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv') &&
-    (query.compare === undefined || query.compare === 'previous') &&
-    (query.groupBy === undefined || typeof query.groupBy === 'string' && parseShareStatisticsGroupBy(query.groupBy) === query.groupBy) &&
-    (query.cohort === undefined || query.cohort === 'created') &&
-    (query.cohort !== 'created' || (query.action === undefined || query.action === null) &&
-      query.groupBy === undefined);
+  if (!isRecord(query) || !exactKeys(query, new Set(['days', 'shareId', 'createdFrom', 'createdThrough',
+    'action', 'format', 'compare', 'groupBy', 'cohort'])) || !isSafeInteger(query.days) || query.days < 1 ||
+      query.days > AUDIT_FILTER_PRESET_SHARE_LIMITS.statisticsDays ||
+      query.shareId !== null && (typeof query.shareId !== 'string' || !shareIdPattern.test(query.shareId)) ||
+      query.action !== undefined && query.action !== null && query.action !== 'created' && query.action !== 'redeemed' &&
+        query.action !== 'revoked' && query.action !== 'updated' ||
+      query.format !== 'json' && query.format !== 'ndjson' && query.format !== 'csv' ||
+      query.compare !== undefined && query.compare !== 'previous' ||
+      query.groupBy !== undefined && (typeof query.groupBy !== 'string' || parseShareStatisticsGroupBy(query.groupBy) !== query.groupBy) ||
+      query.cohort !== undefined && query.cohort !== 'created' ||
+      query.cohort === 'created' && (query.action !== undefined && query.action !== null || query.groupBy !== undefined)) return false;
+  const createdFromAt = query.createdFrom === undefined || query.createdFrom === null ? null :
+    typeof query.createdFrom === 'string' ? parseShareStatisticsUtcInstant(query.createdFrom) : null;
+  const createdThroughAt = query.createdThrough === undefined || query.createdThrough === null ? null :
+    typeof query.createdThrough === 'string' ? parseShareStatisticsUtcInstant(query.createdThrough) : null;
+  if (query.createdFrom !== undefined && query.createdFrom !== null && createdFromAt === null ||
+      query.createdThrough !== undefined && query.createdThrough !== null && createdThroughAt === null ||
+      createdFromAt !== null && createdThroughAt !== null && createdFromAt > createdThroughAt) return false;
+  return true;
 }
 
 interface AuditFilterPresetShareCohortRow {
@@ -646,7 +670,15 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
     }
     return { day, row };
   };
-  const selectedShare = (shareId: string) => query.shareId === null || query.shareId === shareId;
+  const selectedShare = (shareId: string) => {
+    if (query.shareId !== null && query.shareId !== shareId) return false;
+    if (query.createdFrom == null && query.createdThrough == null) return true;
+    const share = state.shares.find(candidate => candidate.shareId === shareId);
+    if (!share) return false;
+    const from = query.createdFrom === undefined || query.createdFrom === null ? null : Date.parse(query.createdFrom);
+    const through = query.createdThrough === undefined || query.createdThrough === null ? null : Date.parse(query.createdThrough);
+    return (from === null || share.createdAt >= from) && (through === null || share.createdAt <= through);
+  };
   for (const event of state.events) {
     if (!selectedShare(event.shareId)) continue;
     const shareEvents = eventsByShare.get(event.shareId) ?? [];
@@ -743,6 +775,11 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
     }
   }
 
+  const unknownFilteredHistory = (query.createdFrom != null || query.createdThrough != null) && state.events.some(event =>
+    event.at >= fromAt && event.at <= throughAt &&
+    (query.shareId === null || event.shareId === query.shareId) &&
+    !state.shares.some(share => share.shareId === event.shareId));
+  if (unknownFilteredHistory) for (const row of rows.values()) row.partial = true;
   const historyTruncated = state.historyTruncatedThrough !== null && state.historyTruncatedThrough >= fromAt;
   const orphanedRedemption = state.events.some(event => event.action === 'redeemed' && selectedShare(event.shareId) &&
     !(eventsByShare.get(event.shareId) ?? []).some(candidate => candidate.action === 'created')) &&
@@ -765,7 +802,7 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
         firstRedemptionLatencyMs: latencySummary, mature, partial };
     });
   const matureCohorts = cohorts.filter(cohort => cohort.mature);
-  const comparablePartial = degraded || historyTruncated || matureCohorts.some(cohort => cohort.partial);
+  const comparablePartial = degraded || historyTruncated || unknownFilteredHistory || matureCohorts.some(cohort => cohort.partial);
   const comparableCreated = matureCohorts.reduce((total, cohort) => total + (cohort.createdShares ?? 0), 0);
   const comparableRedeemed = matureCohorts.reduce((total, cohort) => total + (cohort.redeemedShares ?? 0), 0);
   const hasMatureCohorts = matureCohorts.length > 0;
@@ -779,7 +816,8 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
     partial: comparablePartial,
   };
   return { maturityDays: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes / (24 * 60),
-    partial: degraded || historyTruncated || orphanedRedemption || cohorts.some(cohort => cohort.partial), cohorts, comparable };
+    partial: degraded || historyTruncated || unknownFilteredHistory || orphanedRedemption || cohorts.some(cohort => cohort.partial),
+    cohorts, comparable };
 }
 
 export function auditFilterPresetShareStatistics(input: unknown, query: AuditFilterPresetShareStatisticsQuery,
@@ -792,6 +830,17 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
   const currentDurationMs = nowMs - fromAt + 1;
   const previousFromAt = fromAt - currentDurationMs;
   const previousThroughAt = fromAt - 1;
+  const createdFromAt = query.createdFrom == null ? null : Date.parse(query.createdFrom);
+  const createdThroughAt = query.createdThrough == null ? null : Date.parse(query.createdThrough);
+  const creationFiltered = createdFromAt !== null || createdThroughAt !== null;
+  const sharesById = new Map(read.state.shares.map(share => [share.shareId, share]));
+  const matchesShareSelection = (shareId: string) => {
+    if (query.shareId !== null && query.shareId !== shareId) return false;
+    if (!creationFiltered) return true;
+    const share = sharesById.get(shareId);
+    return share !== undefined && (createdFromAt === null || share.createdAt >= createdFromAt) &&
+      (createdThroughAt === null || share.createdAt <= createdThroughAt);
+  };
   const daily = new Map<string, { day: string; created: number; redeemed: number; revoked: number; updated: number }>();
   for (let offset = 0; offset < query.days; offset++) {
     const day = new Date(fromAt + offset * DAY_MS).toISOString().slice(0, 10);
@@ -803,7 +852,7 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
     revoked: number; updated: number; lastEventAt: number }>();
   const groupDimensions = query.groupBy?.split(',') as Array<'day' | 'action' | 'shareId'> | undefined;
   const events = read.state.events.filter(event => event.at >= fromAt && event.at <= nowMs &&
-    (query.shareId === null || event.shareId === query.shareId) && (action === null || event.action === action));
+    matchesShareSelection(event.shareId) && (action === null || event.action === action));
   const totals = { created: 0, redeemed: 0, revoked: 0, updated: 0 };
   for (const event of events) {
     const day = new Date(event.at).toISOString().slice(0, 10);
@@ -829,10 +878,17 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
   }
   const previousEvents = query.compare === 'previous' ? read.state.events.filter(event =>
     event.at >= previousFromAt && event.at <= previousThroughAt &&
-    (query.shareId === null || event.shareId === query.shareId) && (action === null || event.action === action)) : [];
+    matchesShareSelection(event.shareId) && (action === null || event.action === action)) : [];
   const previousTotals = { created: 0, redeemed: 0, revoked: 0, updated: 0 };
   for (const event of previousEvents) previousTotals[event.action]++;
-  const currentPartial = read.degraded || read.state.historyTruncatedThrough !== null &&
+  const unknownCurrentFilteredShares = creationFiltered && read.state.events.some(event => event.at >= fromAt &&
+    event.at <= nowMs && (query.shareId === null || event.shareId === query.shareId) &&
+    (action === null || event.action === action) && !sharesById.has(event.shareId));
+  const unknownPreviousFilteredShares = creationFiltered && query.compare === 'previous' && read.state.events.some(event =>
+    event.at >= previousFromAt && event.at <= previousThroughAt &&
+    (query.shareId === null || event.shareId === query.shareId) &&
+    (action === null || event.action === action) && !sharesById.has(event.shareId));
+  const currentPartial = read.degraded || unknownCurrentFilteredShares || read.state.historyTruncatedThrough !== null &&
     fromAt <= read.state.historyTruncatedThrough;
   let cohortReport = query.cohort === 'created'
     ? auditFilterPresetShareCreatedCohorts(read.state, query, fromAt, nowMs, nowMs, read.degraded) : null;
@@ -862,7 +918,7 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
       } : null,
     };
   }
-  const previousPartial = read.degraded || read.state.historyTruncatedThrough !== null &&
+  const previousPartial = read.degraded || unknownPreviousFilteredShares || read.state.historyTruncatedThrough !== null &&
     previousFromAt <= read.state.historyTruncatedThrough;
   const comparison = query.compare === 'previous' ? {
     window: { from: new Date(previousFromAt).toISOString().slice(0, 10),
@@ -882,7 +938,8 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
     generatedAt: new Date(nowMs).toISOString(), window: { from: new Date(fromAt).toISOString().slice(0, 10),
       through: new Date(nowMs).toISOString().slice(0, 10), days: query.days,
       fromAt: new Date(fromAt).toISOString(), throughAt: new Date(nowMs).toISOString(), durationMs: currentDurationMs },
-    filters: { shareId: query.shareId, action, ...(query.groupBy === undefined ? {} : { groupBy: query.groupBy }),
+    filters: { shareId: query.shareId, createdFrom: query.createdFrom ?? null, createdThrough: query.createdThrough ?? null,
+      action, ...(query.groupBy === undefined ? {} : { groupBy: query.groupBy }),
       ...(query.cohort === undefined ? {} : { cohort: query.cohort }) },
     degraded: read.degraded, partial: currentPartial || (cohortReport?.partial ?? false),
     matchingEvents: events.length, totals, comparison,

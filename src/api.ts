@@ -58,6 +58,9 @@ import { auditTrendProfileQueryParams, filterAuditTrendProfiles, limitAuditTrend
   type AuditTrendProfileBundleImportOptions,
   previewAuditTrendProfileBundleImport } from './audit-trend-profiles';
 import { auditTrendProfileBatchStatisticsDownload, auditTrendProfileStatisticsDownload } from './audit-trend-profile-statistics-export';
+import { auditTrendProfileComparisonDownload, parseAuditTrendProfileComparisonQuery,
+  type AuditTrendProfileComparisonReport } from './audit-trend-profile-comparison';
+import { parseAuditTrendComparisonListQuery } from './audit-trend-comparison-management';
 import { exportHealthReportProfiles, healthReportProfileQueryParams, parseHealthReportProfileListQuery } from './health-report-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
@@ -460,7 +463,7 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/nodes/import/statistics': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    const query = parseImportStatisticsQuery(ctx.url.searchParams);
+    const query = parseImportStatisticsQuery(ctx.url.searchParams, Date.now());
     if (ctx.url.searchParams.has('format') || query.download) {
       if (!ctx.env.CLOUD?.downloadImportStatistics) return fail('导入统计需要云端协调器', 503);
       const result = await ctx.env.CLOUD.downloadImportStatistics(query);
@@ -1118,17 +1121,25 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseAuditTrendProfileStatisticsQuery(ctx.url.searchParams);
     if (!ctx.env.CLOUD?.auditTrendProfileStatistics) return fail('审计趋势档案统计需要云端协调器', 503);
-    const limited = limitAuditTrendProfileStatisticsDays(await ctx.env.CLOUD.auditTrendProfileStatistics(),
-      query.days, query.trendFilter, query.trendMetric);
+    const statistics = await ctx.env.CLOUD.auditTrendProfileStatistics();
+    const anomaly = query.anomalyDirection === null ? null : { direction: query.anomalyDirection,
+      outcome: query.anomalyOutcome, thresholdPercentagePoints: query.anomalyThresholdPercentagePoints,
+      minEntries: query.anomalyMinEntries };
+    const limited = limitAuditTrendProfileStatisticsDays(statistics,
+      query.days, query.trendFilter, query.trendMetric, query.trendMethod, anomaly, Date.parse(statistics.generatedAt));
     const selection = selectAuditTrendProfileStatistics(limited.statistics, query);
     const result = { ...limited, ...selection, filters: { days: query.days, profileIds: query.profileIds,
       minMatchingEntries: query.minMatchingEntries, maxMatchingEntries: query.maxMatchingEntries,
       minSuccessEntries: query.minSuccessEntries, minRejectedEntries: query.minRejectedEntries,
-      minFailedEntries: query.minFailedEntries, statusClass: query.statusClass,
+      minFailedEntries: query.minFailedEntries, minFailureRatePercentage: query.minFailureRatePercentage,
+      statusClass: query.statusClass,
       minStatusEntries: query.minStatusEntries, partial: query.partial,
       trendDirection: query.trendFilter?.direction ?? null,
       thresholdPercentagePoints: query.trendFilter?.thresholdPercentagePoints ?? null,
-      trendMetric: query.trendMetric, sortBy: query.sortBy, order: query.order,
+      trendMetric: query.trendMetric, trendMethod: query.trendMethod, sortBy: query.sortBy, order: query.order,
+      anomalyDirection: query.anomalyDirection, anomalyOutcome: query.anomalyOutcome,
+      anomalyThresholdPercentagePoints: query.anomalyThresholdPercentagePoints, anomalyMinEntries: query.anomalyMinEntries,
+      minAnomalies: query.minAnomalies,
       offset: query.offset, limit: query.limit, view: query.view } };
     if (query.format === null) return ok(result);
     const download = auditTrendProfileStatisticsDownload(result, query.format, query.view ?? 'full');
@@ -1147,6 +1158,43 @@ const routes: Record<string, Handler> = {
     const response = textResponse(ctx, download.text, download.contentType, download.filename, true);
     response.headers.set('X-Subhub-Audit-Trend-Profile-Batch-SHA256', await sha256(download.text));
     response.headers.set('X-Subhub-Audit-Trend-Profile-Batch-Bytes', String(textEncoder.encode(download.text).byteLength));
+    return response;
+  },
+  'GET /api/audit/trends/profiles/comparisons': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditTrendComparisonListQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.auditTrendProfileComparisons) return fail('审计趋势比较管理需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.auditTrendProfileComparisons(query));
+  },
+  'POST /api/audit/trends/profiles/comparisons': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计趋势比较管理不接受查询参数');
+    if (!ctx.env.CLOUD?.manageAuditTrendComparisons) return fail('审计趋势比较管理需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageAuditTrendComparisons(ctx.data));
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('编号不存在')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/audit/trends/profiles/compare': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditTrendProfileComparisonQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.auditTrendProfileComparison) return fail('审计趋势档案比较需要云端协调器', 503);
+    let report: AuditTrendProfileComparisonReport;
+    try {
+      report = await ctx.env.CLOUD.auditTrendProfileComparison(query);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('编号不存在')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+    const download = auditTrendProfileComparisonDownload(report, query.format, query.view);
+    const response = textResponse(ctx, download.text, download.contentType, download.filename, true);
+    response.headers.set('X-Subhub-Audit-Trend-Profile-Comparison-SHA256', await sha256(download.text));
+    response.headers.set('X-Subhub-Audit-Trend-Profile-Comparison-Bytes', String(textEncoder.encode(download.text).byteLength));
     return response;
   },
   'POST /api/audit/trends/profiles': async ctx => {
@@ -1492,8 +1540,24 @@ const routes: Record<string, Handler> = {
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
     ? ok(await ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
   'GET /api/audit/chain/verify': async ctx => {
-    if (ctx.url.search) throw new PublicError('审计链校验不接受查询参数');
-    return ctx.env.CLOUD?.verifyAuditChain ? ok(await ctx.env.CLOUD.verifyAuditChain()) : fail('审计链校验需要云端协调器', 503);
+    const allowed = new Set(['fromId', 'throughId']);
+    ctx.url.searchParams.forEach((_value, key) => {
+      if (!allowed.delete(key)) throw new PublicError('审计链校验参数无效');
+    });
+    const fromText = ctx.url.searchParams.get('fromId');
+    const throughText = ctx.url.searchParams.get('throughId');
+    const parseBoundary = (value: string | null) => value !== null && /^[1-9]\d{0,15}$/.test(value) &&
+      Number.isSafeInteger(Number(value)) ? Number(value) : null;
+    const fromId = parseBoundary(fromText);
+    const throughId = parseBoundary(throughText);
+    if ((fromText === null) !== (throughText === null) ||
+        fromText !== null && fromId === null || throughText !== null && throughId === null ||
+        fromId !== null && throughId !== null && fromId > throughId) {
+      throw new PublicError('审计链校验范围无效');
+    }
+    const range = fromId === null || throughId === null ? undefined : { fromId, throughId };
+    return ctx.env.CLOUD?.verifyAuditChain ? ok({ ...(await ctx.env.CLOUD.verifyAuditChain(range)) }) :
+      fail('审计链校验需要云端协调器', 503);
   },
   'GET /api/audit/alerts/policy': async ctx => ctx.env.CLOUD?.auditAlertPolicy
     ? ok({ policy: ctx.env.CLOUD.auditAlertPolicy() }) : fail('审计告警需要云端协调器', 503),
@@ -2153,7 +2217,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
   'POST /api/nodes/import/statistics/prune',
-  'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/import/preview',
+  'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',
   'POST /api/health/report/profiles',
   'POST /api/audit/filter-presets/restore',
   'POST /api/audit/filter-presets/import', 'POST /api/audit/filter-presets/shares',

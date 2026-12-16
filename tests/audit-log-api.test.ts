@@ -117,6 +117,25 @@ test('audit endpoint applies action prefix and status class before pagination', 
   assert.equal((await view.read('/api/audit?statusClass=6xx')).status, 400);
 });
 
+test('audit endpoint applies bounded OR selectors and cross-dimension intersections', async () => {
+  const view = fixture('admin');
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 3);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 403 }, now - 2);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 500 }, now - 1);
+  view.env.CLOUD!.adminAuditLog = url => auditLogPage(state, url, now);
+  const response = await view.read('/api/audit?actions=POST%20%2Fapi%2Fsettings,POST%20%2Fapi%2Frestore&outcomes=rejected,success&statuses=200,403&limit=1');
+  assert.equal(response.status, 200);
+  const report = await response.json() as any;
+  assert.equal(report.matchingEntries, 2);
+  assert.deepEqual(report.entries.map((entry: { id: number }) => entry.id), [2]);
+  assert.deepEqual(report.filters.actions, ['POST /api/restore', 'POST /api/settings']);
+  assert.deepEqual(report.filters.outcomes, ['success', 'rejected']);
+  assert.deepEqual(report.filters.statuses, [200, 403]);
+  assert.equal((await view.read('/api/audit?actions=POST%20%2Fapi%2Fprivate')).status, 400);
+  assert.equal((await view.read('/api/audit?action=POST%20%2Fapi%2Fsettings&actions=POST%20%2Fapi%2Fsettings')).status, 400);
+});
+
 test('only authenticated admin actions are audited, without request bodies or identities', async () => {
   const view = fixture('admin');
   assert.equal((await view.request('/api/users/wipe', { password: 'PRIVATE_PASSWORD' })).status, 409);

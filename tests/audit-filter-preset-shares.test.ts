@@ -730,7 +730,8 @@ test('share statistics filter lifecycle actions and export bounded group breakdo
   const report = auditFilterPresetShareStatistics(second.state, query, now + 3);
   assert.equal(report.matchingEvents, 1);
   assert.deepEqual(report.totals, { created: 0, redeemed: 1, revoked: 0, updated: 0 });
-  assert.deepEqual(report.filters, { shareId: first.share.shareId, action: 'redeemed', groupBy: 'action,shareId' });
+  assert.deepEqual(report.filters, { shareId: first.share.shareId, createdFrom: null, createdThrough: null,
+    action: 'redeemed', groupBy: 'action,shareId' });
   assert.deepEqual(report.groups, [{ key: JSON.stringify({ action: 'redeemed', shareId: first.share.shareId }),
     dimensions: { action: 'redeemed', shareId: first.share.shareId }, created: 0, redeemed: 1, revoked: 0, updated: 0,
     lastEventAt: now + 1 }]);
@@ -742,6 +743,31 @@ test('share statistics filter lifecycle actions and export bounded group breakdo
   assert.match(csv.text, /"group".*"redeemed".*"shareId"/);
   const json = JSON.parse(auditFilterPresetShareStatisticsDownload(second.state, { ...query, format: 'json' }, now + 3).text);
   assert.deepEqual(json.groups, report.groups);
+});
+
+test('share statistics filter event windows by an inclusive creation-time range in every format', async () => {
+  const previous = await createAuditFilterPresetShare(null, { action: 'create', expectedStateRevision: 0,
+    bundle, ttlMinutes: 2 * 24 * 60, maxUses: 2 }, now - 86_400_000 + 10);
+  const current = await redeemAuditFilterPresetShare(previous.state, previous.token, now);
+  const createdAt = new Date(previous.share.createdAt).toISOString();
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams(
+    `days=1&compare=previous&createdFrom=${encodeURIComponent(createdAt)}&createdThrough=${encodeURIComponent(createdAt)}`));
+  const report = auditFilterPresetShareStatistics(current.state, query, now);
+  assert.equal(report.partial, false);
+  assert.deepEqual(report.filters, { shareId: null, createdFrom: createdAt, createdThrough: createdAt, action: null });
+  assert.deepEqual(report.totals, { created: 0, redeemed: 1, revoked: 0, updated: 0 });
+  assert.deepEqual(report.comparison?.totals, { created: 1, redeemed: 0, revoked: 0, updated: 0 });
+  assert.deepEqual(report.comparison?.delta, { created: -1, redeemed: 1, revoked: 0, updated: 0 });
+
+  const json = JSON.parse(auditFilterPresetShareStatisticsDownload(current.state, { ...query, format: 'json' }, now).text);
+  assert.deepEqual(json.filters, report.filters);
+  const ndjson = auditFilterPresetShareStatisticsDownload(current.state, { ...query, format: 'ndjson' }, now)
+    .text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson[0].filters, report.filters);
+  const csv = auditFilterPresetShareStatisticsDownload(current.state, { ...query, format: 'csv' }, now).text;
+  const [columns, ...rows] = shareStatisticsCsvRows(csv);
+  const metadata = Object.fromEntries(columns.map((column, index) => [column, rows[0][index]]));
+  assert.deepEqual(JSON.parse(metadata.filters), report.filters);
 });
 
 test('share statistics preserve legacy direct queries and use identical action filters across windows', async () => {
@@ -1068,7 +1094,10 @@ test('share statistics mark legacy or truncated history partial and reject unsaf
 
   for (const value of ['days=0', 'days=31', 'shareId=ABC', 'format=xml', 'days=1&days=2',
     'compare=current', 'compare=previous&compare=previous', 'action=expired', 'action=created&action=created',
-    'groupBy=unknown', 'groupBy=action,action', 'groupBy=action,shareId,day,day']) {
+    'groupBy=unknown', 'groupBy=action,action', 'groupBy=action,shareId,day,day',
+    'createdFrom=2026-12-16', 'createdThrough=2026-12-16T00:00:00Z',
+    'createdFrom=2026-12-16T12:00:00.000Z&createdFrom=2026-12-16T12:00:00.000Z',
+    'createdFrom=2026-12-16T12:00:00.001Z&createdThrough=2026-12-16T12:00:00.000Z']) {
     assert.throws(() => parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams(value)), /查询参数无效/);
   }
   const corrupt = { ...createdShare.state, events: [{ ...createdShare.state.events[0], tokenHash: 'secret' }] };

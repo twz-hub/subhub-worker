@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, AUDIT_CHAIN_VERIFY_SEGMENT_SIZE, verifyAuditChain, type ChainedAuditEntry } from '../src/audit-chain.ts';
+import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, AUDIT_CHAIN_VERIFY_SEGMENT_SIZE, verifyAuditChain,
+  verifyAuditChainRange, type ChainedAuditEntry } from '../src/audit-chain.ts';
 import { appendAuditLog } from '../src/audit-log.ts';
 
 test('audit chain binds ordered sanitized audit events and detects event edits or deletion', async () => {
@@ -70,4 +71,34 @@ test('large audit chains verify in segments and detect segment-boundary edits an
   const boundaryTampered = structuredClone(chain);
   boundaryTampered[AUDIT_CHAIN_VERIFY_SEGMENT_SIZE].outcome = 'failed';
   assert.equal(await verifyAuditChain(boundaryTampered, head), false);
+});
+
+test('range verification anchors the prefix and distinguishes a verified range from the unchecked global tail', async () => {
+  const chain: ChainedAuditEntry[] = [];
+  for (let id = 1; id <= 4; id++) chain.push(await appendChainedAuditEntry(chain, {
+    id, at: new Date(id * 1000).toISOString(), action: 'POST /api/settings', status: 200,
+    actor: 'admin', outcome: 'success',
+  }));
+
+  const selected = await verifyAuditChainRange(chain, chain.at(-1)!.hash, AUDIT_CHAIN_GENESIS, 2, 3, 4);
+  assert.deepEqual(selected, { fromIndex: 1, throughIndex: 2, prefixVerified: true,
+    globalHeadChecked: false, globalHeadMatches: false, selectedEntries: 2, verifiedPrefixEntries: 3 });
+
+  const tailTampered = structuredClone(chain);
+  tailTampered[3].status = 500;
+  const partial = await verifyAuditChainRange(tailTampered, chain.at(-1)!.hash, AUDIT_CHAIN_GENESIS, 2, 3, 4);
+  assert.equal(partial?.prefixVerified, true);
+  assert.equal(partial?.globalHeadChecked, false);
+
+  tailTampered[0].status = 500;
+  const invalidPrefix = await verifyAuditChainRange(tailTampered, chain.at(-1)!.hash, AUDIT_CHAIN_GENESIS, 3, 3, 4);
+  assert.equal(invalidPrefix?.prefixVerified, false);
+
+  const checkedHead = await verifyAuditChainRange(chain, 'f'.repeat(64), AUDIT_CHAIN_GENESIS, 4, 4, 4);
+  assert.equal(checkedHead?.prefixVerified, true);
+  assert.equal(checkedHead?.globalHeadChecked, true);
+  assert.equal(checkedHead?.globalHeadMatches, false);
+  assert.equal(await verifyAuditChainRange(chain, chain.at(-1)!.hash, AUDIT_CHAIN_GENESIS, 5, 5, 4), null);
+  assert.equal(await verifyAuditChainRange(chain, chain.at(-1)!.hash, AUDIT_CHAIN_GENESIS, 3, 2, 4), null);
+  assert.equal((await verifyAuditChainRange(chain, chain.at(-1)!.hash, AUDIT_CHAIN_GENESIS, 1, 4, 3))?.prefixVerified, false);
 });

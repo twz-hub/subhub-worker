@@ -35,6 +35,8 @@ test('matrix classifies every composed route with a bounded default for future r
   assert.equal(apiRateLimitClass('GET', '/api/v1/my/subscription/check'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/health/trends'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/v1/health/trends'), 'heavy');
+  assert.equal(apiRateLimitClass('GET', '/api/audit/trends/profiles/compare'), 'heavy');
+  assert.equal(apiRateLimitClass('GET', '/api/v1/audit/trends/profiles/compare'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/nodes/import/statistics'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/v1/nodes/import/statistics'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/health/alerts'), 'heavy');

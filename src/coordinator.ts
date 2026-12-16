@@ -55,7 +55,8 @@ import { forgetSourceGovernance, normalizeSourceGovernance, recordSourceGovernan
   type SourceGovernanceState } from './source-governance';
 import { normalizeTokenTier } from './token-permissions';
 import { admitSecurityPrincipal, normalizeApiSecurityState, recordApiSecurityOutcome, type ApiSecurityState } from './api-security-anomalies';
-import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, hashAuditEntry, verifyAuditChain, type ChainedAuditEntry } from './audit-chain';
+import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, hashAuditEntry, verifyAuditChain, verifyAuditChainRange,
+  type ChainedAuditEntry } from './audit-chain';
 import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservabilityView, recordOperationObservation,
   type OperationsState } from './operations-observability';
 import { deliverSourceChanges, replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
@@ -67,6 +68,9 @@ import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAudi
 import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './audit-trends';
 import { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from './audit-trend-profiles';
+import { auditTrendProfileComparison } from './audit-trend-profile-comparison';
+import { findAuditTrendComparison, listAuditTrendComparisons, manageAuditTrendComparisons,
+  type AuditTrendComparisonListQuery } from './audit-trend-comparison-management';
 import { filterHealthReportProfiles, updateHealthReportProfiles } from './health-report-profiles';
 import { appendImportStatistic, importStatisticsDownload, importStatisticsView, manageImportStatistics } from './import-statistics';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
@@ -93,6 +97,7 @@ const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
 const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
+const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
 const HEALTH_REPORT_PROFILES = 'health-report-profiles';
 const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
 const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
@@ -131,6 +136,26 @@ function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLo
     return chained && chained.id === entry.id && chained.action === entry.action && chained.status === entry.status &&
       chained.at === entry.at && chained.actor === entry.actor && chained.outcome === entry.outcome;
   });
+}
+
+function retainedAuditChainRangeMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState,
+  fromIndex: number, throughIndex: number, nowMs = Date.now()) {
+  const offset = chain.length - auditLog.entries.length;
+  if (offset < 0) return false;
+  const expiredBefore = nowMs - AUDIT_RETENTION_MS;
+  for (let index = fromIndex; index <= throughIndex; index++) {
+    const auditIndex = index - offset;
+    if (auditIndex < 0) {
+      const at = Date.parse(chain[index]?.at);
+      if (auditLog.entries.length < AUDIT_MAX_ENTRIES && (!Number.isFinite(at) || at > expiredBefore)) return false;
+      continue;
+    }
+    const entry = auditLog.entries[auditIndex];
+    const chained = chain[index];
+    if (!entry || !chained || chained.id !== entry.id || chained.action !== entry.action || chained.status !== entry.status ||
+        chained.at !== entry.at || chained.actor !== entry.actor || chained.outcome !== entry.outcome) return false;
+  }
+  return true;
 }
 
 interface StoredRetentionPlan {
@@ -809,7 +834,26 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const urlWithPreset = applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS));
           return { ...auditLogPage(this.auditLog, urlWithPreset), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' };
         },
-        verifyAuditChain: async () => {
+        verifyAuditChain: async range => {
+          if (range) {
+            const verification = await verifyAuditChainRange(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor,
+              range.fromId, range.throughId, AUDIT_CHAIN_MAX_ENTRIES);
+            if (!verification) throw new PublicError('审计链校验范围无效');
+            const retainedMatches = retainedAuditChainRangeMatches(this.auditChainEntries, this.auditLog,
+              verification.fromIndex, verification.throughIndex);
+            const rangeIntegrity = verification.prefixVerified && retainedMatches ? 'verified' : 'invalid';
+            const globalHeadChecked = verification.globalHeadChecked;
+            const fullIntegrity = globalHeadChecked && rangeIntegrity === 'verified' && verification.globalHeadMatches &&
+              this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
+              (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
+              retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+            return { integrity: globalHeadChecked ? (fullIntegrity ? 'verified' : 'invalid') :
+              rangeIntegrity === 'verified' ? 'partial' : 'invalid',
+            rangeIntegrity, globalHeadChecked, range: { fromId: range.fromId, throughId: range.throughId,
+              entries: verification.selectedEntries }, verifiedPrefixEntries: verification.verifiedPrefixEntries,
+            retainedMatches, chainEntries: this.auditChainEntries.length, retainedEntries: this.auditLog.entries.length,
+            head: this.auditChainHead };
+          }
           const consistent = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
             this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
             (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
@@ -846,6 +890,32 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
           return auditTrendProfileBatchStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog,
             { profileIds, days, format: null, view: null });
+        },
+        auditTrendProfileComparison: async query => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES, AUDIT_TREND_COMPARISONS]);
+          const comparison = query.comparisonId === undefined ? null :
+            findAuditTrendComparison(stored.get(AUDIT_TREND_COMPARISONS), query.comparisonId);
+          const resolved = comparison === null ? query : { ...query, leftId: comparison.leftId, rightId: comparison.rightId };
+          return auditTrendProfileComparison(stored.get(AUDIT_TREND_PROFILES), this.auditLog, resolved);
+        },
+        auditTrendProfileComparisons: async query => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_COMPARISONS]);
+          return listAuditTrendComparisons(stored.get(AUDIT_TREND_COMPARISONS), query);
+        },
+        manageAuditTrendComparisons: async command => {
+          const change = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_TREND_COMPARISONS);
+            try {
+              const result = manageAuditTrendComparisons(current, command);
+              if (result.changed) await transaction.put({ [AUDIT_TREND_COMPARISONS]: result.state });
+              return { change: result, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (change.error) throw new PublicError(change.error);
+          return change.change!;
         },
         updateAuditTrendProfiles: async command => {
           const result = await ctx.storage.transaction(async transaction => {

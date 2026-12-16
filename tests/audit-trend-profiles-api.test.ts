@@ -6,6 +6,8 @@ import type { Env } from '../src/types';
 import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
 import { auditTrendProfileBatchStatistics, auditTrendProfileBundleExport, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+import { auditTrendProfileComparison } from '../src/audit-trend-profile-comparison';
+import { findAuditTrendComparison, listAuditTrendComparisons, manageAuditTrendComparisons } from '../src/audit-trend-comparison-management';
 import { auditTrendDownload, auditTrendReport } from '../src/audit-trends';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
@@ -28,6 +30,7 @@ const now = Date.now() - 60_000;
 
 function fixture(role: 'admin' | 'user') {
   let state: unknown;
+  let comparisonState: unknown;
   let log = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
   const events: AdminAuditEvent[] = [];
   const env = { SESSION_SECRET: secret, CLOUD: {
@@ -35,6 +38,19 @@ function fixture(role: 'admin' | 'user') {
     auditTrendProfileStatistics: async () => auditTrendProfileStatistics(state, log, now),
     auditTrendProfileBatchStatistics: async (profileIds: string[] | null, days: number) =>
       auditTrendProfileBatchStatistics(state, log, { profileIds, days, format: null }, now),
+    auditTrendProfileComparison: async (query: Parameters<typeof auditTrendProfileComparison>[2]) => {
+      const comparison = query.comparisonId === undefined ? null : findAuditTrendComparison(comparisonState, query.comparisonId, now);
+      return auditTrendProfileComparison(state, log, comparison === null ? query : {
+        ...query, leftId: comparison.leftId, rightId: comparison.rightId,
+      }, now);
+    },
+    auditTrendProfileComparisons: async (query: Parameters<typeof listAuditTrendComparisons>[1]) =>
+      listAuditTrendComparisons(comparisonState, query, now),
+    manageAuditTrendComparisons: async (command: unknown) => {
+      const change = manageAuditTrendComparisons(comparisonState, command, now);
+      if (change.changed) comparisonState = structuredClone(change.state);
+      return change;
+    },
     updateAuditTrendProfiles: async (command: unknown) => {
       const change = updateAuditTrendProfiles(state, command, now);
       if (change) state = structuredClone(change.state);
@@ -79,6 +95,9 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.deepEqual(admin.events, [{ action: 'POST /api/audit/trends/profiles', status: 200 }]);
   const profileList = await admin.read('/api/audit/trends/profiles');
   assert.equal(((await profileList.json() as any).state.profiles[0].query.periods), 2);
+  const configuredDimensions = await admin.read('/api/audit/trends/profiles?requires=action,outcome&excludes=status');
+  assert.deepEqual(((await configuredDimensions.json() as any).state.profiles.map((profile: any) => profile.id)), ['failed-imports']);
+  assert.equal((await admin.read('/api/audit/trends/profiles?requires=action&excludes=action')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles?unexpected=1')).status, 400);
   assert.equal((await user.read('/api/audit/trends/profiles/statistics')).status, 403);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?raw=1')).status, 400);
@@ -88,6 +107,7 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal(statistics.statistics[0].id, 'failed-imports');
   assert.equal(statistics.statistics[0].matchingEntries, 1);
   assert.deepEqual(statistics.statistics[0].byOutcome, { success: 0, rejected: 1, failed: 0 });
+  assert.equal(statistics.statistics[0].failureRatePercentage, 0);
   assert.equal(statistics.statistics[0].dailyTrend.window.periods, 7);
   assert.equal(statistics.statistics[0].dailyTrend.series.length, 7);
   assert.equal(statistics.statistics[0].dailyTrend.totals.total, 1);
@@ -108,14 +128,23 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.deepEqual([selectedStatistics.offset, selectedStatistics.limit, selectedStatistics.nextOffset], [0, 32, null]);
   assert.deepEqual(selectedStatistics.filters, { days: 2, profileIds: ['failed-imports', 'missing'],
     minMatchingEntries: 1, maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null,
-    minFailedEntries: null, statusClass: null, minStatusEntries: null, partial: null,
-    trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, sortBy: null, order: null,
+    minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
+    trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, trendMethod: 'endpoints',
+    anomalyDirection: null, anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
+    minAnomalies: null,
+    sortBy: null, order: null,
     offset: 0, limit: 32, view: null });
   const analyzedStatistics = await admin.read('/api/audit/trends/profiles/statistics?minRejectedEntries=1&statusClass=4xx&sortBy=name&order=asc&limit=1');
   assert.equal(analyzedStatistics.status, 200);
   const analyzed = await analyzedStatistics.json() as any;
   assert.equal(analyzed.total, 1);
   assert.deepEqual(analyzed.statistics.map((item: any) => item.id), ['failed-imports']);
+  const rateStatisticsResponse = await admin.read(
+    '/api/audit/trends/profiles/statistics?minFailureRatePercentage=0&sortBy=failureRate&order=desc');
+  assert.equal(rateStatisticsResponse.status, 200);
+  const rateStatistics = await rateStatisticsResponse.json() as any;
+  assert.deepEqual(rateStatistics.statistics.map((item: any) => [item.id, item.failureRatePercentage]), [['failed-imports', 0]]);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minFailureRatePercentage=101')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minStatusEntries=1')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?sortBy=name&offset=32')).status, 200);
   const emptyPage = await (await admin.read('/api/audit/trends/profiles/statistics?sortBy=name&offset=32')).json() as any;
@@ -138,17 +167,42 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
     String(statisticsCsvBytes.byteLength));
   assert.equal(statisticsCsv.headers.get('X-Subhub-Audit-Trend-Profile-Statistics-SHA256'),
     createHash('sha256').update(Buffer.from(statisticsCsvBytes)).digest('hex'));
+  assert.match(Buffer.from(statisticsCsvBytes).toString('utf8'), /failure_rate_percentage/);
   assert.match(Buffer.from(statisticsCsvBytes).toString('utf8'), /failed-imports/);
   const compactCsv = await admin.read('/api/audit/trends/profiles/statistics?profileId=failed-imports&format=csv&view=summary');
   assert.equal(compactCsv.status, 200);
   const compactCsvText = await compactCsv.text();
   assert.match(compactCsvText, /""dailyRows"":0/);
   assert.doesNotMatch(compactCsvText, /\r\ndaily,/);
+  const changesNdjson = await admin.read('/api/audit/trends/profiles/statistics?format=ndjson&view=changes');
+  assert.equal(changesNdjson.status, 200);
+  const changesLines = (await changesNdjson.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(changesLines[0].exportManifest.view, 'changes');
+  assert.ok(changesLines.some((line: any) => line.type === 'profile' && line.id === 'failed-imports'));
+  assert.equal(changesLines.at(-1).type, 'change');
+  assert.match(changesNdjson.headers.get('X-Subhub-Audit-Trend-Profile-Statistics-SHA256') || '', /^[0-9a-f]{64}$/);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?view=summary')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?format=csv&view=compact')).status, 400);
   const metricStatistics = await admin.read('/api/audit/trends/profiles/statistics?trendMetric=success');
   assert.equal(metricStatistics.status, 200);
   assert.equal(((await metricStatistics.json() as any).statistics[0].trendEvaluation.outcome), 'success');
+  const splitAverageStatistics = await admin.read('/api/audit/trends/profiles/statistics?trendMetric=failed&trendMethod=split-average');
+  assert.equal(splitAverageStatistics.status, 200);
+  const splitAverageReport = await splitAverageStatistics.json() as any;
+  assert.equal(splitAverageReport.filters.trendMethod, 'split-average');
+  assert.equal(splitAverageReport.statistics[0].trendEvaluation.method, 'split-average');
+  assert.ok(Object.hasOwn(splitAverageReport.statistics[0].trendEvaluation, 'baselineRatePercentage'));
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?trendMethod=bogus')).status, 400);
+  const anomalyStatistics = await admin.read('/api/audit/trends/profiles/statistics?days=7&anomalyDirection=any&anomalyOutcome=failed&anomalyThresholdPercentagePoints=40&anomalyMinEntries=1&minAnomalies=1');
+  assert.equal(anomalyStatistics.status, 200);
+  const anomalyReport = await anomalyStatistics.json() as any;
+  assert.deepEqual({ direction: anomalyReport.filters.anomalyDirection, outcome: anomalyReport.filters.anomalyOutcome,
+    threshold: anomalyReport.filters.anomalyThresholdPercentagePoints, minEntries: anomalyReport.filters.anomalyMinEntries,
+    minAnomalies: anomalyReport.filters.minAnomalies },
+  { direction: 'any', outcome: 'failed', threshold: 40, minEntries: 1, minAnomalies: 1 });
+  assert.deepEqual(anomalyReport.statistics, []);
+  assert.equal(anomalyReport.total, 0);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minAnomalies=1')).status, 400);
   const statisticsJson = await admin.read('/api/audit/trends/profiles/statistics?format=json');
   assert.equal(statisticsJson.status, 200);
   assert.match(statisticsJson.headers.get('Content-Disposition') || '', /subhub-audit-trend-profile-statistics\.json/);
@@ -262,6 +316,34 @@ test('trend profile bulk edits and deletions require confirmation and commit all
   assert.equal(((await (await admin.read('/api/audit/trends/profiles')).json() as any).state.profiles.length), 0);
 });
 
+test('trend profile bulk creation is admin-only, confirmed, and atomically preflights identifiers and capacity', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  const profiles = [
+    { id: 'alpha', name: 'Alpha', query: { bucket: 'day', periods: 2 } },
+    { id: 'beta', name: 'Beta', query: { bucket: 'hour', periods: 3, statusClass: '5xx' } },
+  ];
+  assert.equal((await user.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 0,
+    confirmed: true, profiles })).status, 403);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 0,
+    confirmed: false, profiles })).status, 400);
+  const created = await admin.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 0,
+    confirmed: true, profiles });
+  assert.equal(created.status, 200);
+  const createdBody = await created.json() as any;
+  assert.equal(createdBody.state.revision, 1);
+  assert.deepEqual(createdBody.result.created.map((profile: any) => [profile.id, profile.revision]), [['alpha', 1], ['beta', 1]]);
+
+  const collision = await admin.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 1,
+    confirmed: true, profiles: [{ ...profiles[0], id: 'gamma' }, profiles[1]] });
+  assert.equal(collision.status, 409);
+  const afterCollision = await (await admin.read('/api/audit/trends/profiles?sortBy=id&order=asc')).json() as any;
+  assert.equal(afterCollision.state.revision, 1);
+  assert.deepEqual(afterCollision.state.profiles.map((profile: any) => profile.id), ['alpha', 'beta']);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 0,
+    confirmed: true, profiles: [profiles[0]] })).status, 409);
+});
+
 test('profile listing combines stored query constraints and stable pagination without changing the saved state', async () => {
   const admin = fixture('admin');
   for (const [index, id] of ['alpha', 'beta', 'gamma'].entries()) {
@@ -283,6 +365,13 @@ test('profile listing combines stored query constraints and stable pagination wi
   assert.equal((await admin.read('/api/audit/trends/profiles?periods=2&periodsMin=2')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles?seriesLimitMin=2')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles?periodsMin=3&periodsMax=2')).status, 400);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'update', expectedStateRevision: 3,
+    expectedRevision: 1, id: 'gamma', name: 'Updated gamma' })).status, 200);
+  const selected = await (await admin.read('/api/audit/trends/profiles?profileId=beta&profileId=gamma&revisionMin=2&revisionMax=2&sortBy=id&order=asc')).json() as any;
+  assert.equal(selected.total, 1);
+  assert.deepEqual(selected.state.profiles.map((profile: any) => [profile.id, profile.revision]), [['gamma', 2]]);
+  assert.equal((await admin.read('/api/audit/trends/profiles?profileId=alpha&profileId=alpha')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles?revisionMin=3&revisionMax=2')).status, 400);
   const all = await (await admin.read('/api/audit/trends/profiles?sortBy=id&order=asc')).json() as any;
   assert.equal(all.state.profiles.length, 3);
   assert.equal((await admin.read('/api/audit/trends/profiles?limit=1&limit=2')).status, 400);
@@ -335,16 +424,157 @@ test('profile definitions export portably and import preview/merge/replace use o
   assert.deepEqual(((await replaced.json() as any).result.removedIds), ['portable-two']);
 
   const csv = await admin.read('/api/audit/trends/profiles/export?format=csv');
+  const csvText = await csv.clone().text();
   assert.equal(csv.status, 200);
   assert.match(csv.headers.get('Content-Disposition') || '', /subhub-audit-trend-profiles\.csv/);
-  assert.match(await csv.text(), /portable-one/);
+  assert.match(csvText, /portable-one/);
   assert.ok(csv.headers.get('X-Subhub-Audit-Profile-Bundle-Bytes'));
+  const ndjsonResponse = await admin.read('/api/audit/trends/profiles/export?format=ndjson');
+  assert.equal(ndjsonResponse.status, 200);
+  assert.match(ndjsonResponse.headers.get('Content-Disposition') || '', /subhub-audit-trend-profiles\.ndjson/);
+  assert.equal(ndjsonResponse.headers.get('Content-Type'), 'application/x-ndjson; charset=utf-8');
+  const ndjsonRecords = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjsonRecords.map((record: any) => record.type), ['metadata', 'profile']);
+  assert.equal(ndjsonRecords[0].scope, 'audit_trend_profile_definitions');
+  assert.equal(ndjsonRecords[1].id, 'portable-one');
   const selectedBundle = await admin.read('/api/audit/trends/profiles/export?profileId=portable-one&format=json');
   assert.equal(selectedBundle.status, 200);
   assert.equal(selectedBundle.headers.get('X-Subhub-Audit-Profile-Bundle-Selected'), '1');
   assert.deepEqual(((await selectedBundle.json() as any).profiles.map((profile: any) => profile.id)), ['portable-one']);
   assert.equal((await admin.read('/api/audit/trends/profiles/export?profileId=missing')).status, 404);
   assert.equal((await admin.read('/api/audit/trends/profiles/export?profileId=portable-one&profileId=portable-one')).status, 400);
+
+  const csvImport = fixture('admin');
+  const csvPreview = await csvImport.request('/api/audit/trends/profiles/import/preview', { mode: 'merge',
+    expectedStateRevision: 0, bundle: csvText });
+  assert.equal(csvPreview.status, 200);
+  assert.equal(((await csvPreview.json() as any).canApply), true);
+  const csvApplied = await csvImport.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
+    expectedStateRevision: 0, bundle: csvText });
+  assert.equal(csvApplied.status, 200);
+  assert.deepEqual(((await csvApplied.json() as any).state.profiles.map((profile: any) => profile.id)), ['portable-one']);
+});
+
+test('trend profile comparisons are admin-only, share a window, and export integrity-checked formats', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  const filters = { bucket: 'day', periods: 2, outcome: 'rejected', action: 'POST /api/nodes/import' };
+  for (const [index, id] of ['left-profile', 'right-profile'].entries()) {
+    const response = await admin.request('/api/audit/trends/profiles', { action: 'create',
+      expectedStateRevision: index, id, name: id, query: filters });
+    assert.equal(response.status, 200);
+  }
+  assert.equal((await user.read('/api/audit/trends/profiles/comparisons')).status, 403);
+  const savedPair = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'create',
+    expectedStateRevision: 0, id: 'saved-pair', name: 'Saved pair', leftId: 'left-profile', rightId: 'right-profile' });
+  assert.equal(savedPair.status, 200);
+  assert.equal(((await savedPair.json() as any).result.revision), 1);
+  assert.ok(admin.events.some(event => event.action === 'POST /api/audit/trends/profiles/comparisons' && event.status === 200));
+  const savedListing = await admin.read('/api/audit/trends/profiles/comparisons?q=saved&profileId=left-profile&limit=1');
+  assert.equal(savedListing.status, 200);
+  const savedListingBody = await savedListing.json() as any;
+  assert.equal(savedListingBody.total, 1);
+  assert.equal(savedListingBody.comparisons[0].id, 'saved-pair');
+  assert.equal((await admin.read('/api/audit/trends/profiles/comparisons?unexpected=1')).status, 400);
+  const updatedPair = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'update-many',
+    expectedStateRevision: 1, confirmed: true,
+    comparisons: [{ id: 'saved-pair', expectedRevision: 1, name: 'Revised saved pair' }] });
+  assert.equal(updatedPair.status, 200);
+  const updatedPairBody = await updatedPair.json() as any;
+  assert.equal(updatedPairBody.state.revision, 2);
+  assert.deepEqual(updatedPairBody.result.updated.map((comparison: any) => [comparison.id, comparison.revision]), [
+    ['saved-pair', 2],
+  ]);
+  const stalePair = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'update',
+    expectedStateRevision: 0, expectedRevision: 1, id: 'saved-pair', name: 'Stale name' });
+  assert.equal(stalePair.status, 409);
+  const path = '/api/audit/trends/profiles/compare?leftId=left-profile&rightId=right-profile&days=2&metric=rejected';
+  assert.equal((await admin.read(path, false)).status, 401);
+  assert.equal((await user.read(path)).status, 403);
+  const jsonResponse = await admin.read(path + '&format=json');
+  assert.equal(jsonResponse.status, 200);
+  assert.match(jsonResponse.headers.get('Content-Disposition') || '', /subhub-audit-trend-profile-comparison\.json/);
+  const jsonBytes = await jsonResponse.arrayBuffer();
+  assert.equal(jsonResponse.headers.get('X-Subhub-Audit-Trend-Profile-Comparison-Bytes'), String(jsonBytes.byteLength));
+  assert.equal(jsonResponse.headers.get('X-Subhub-Audit-Trend-Profile-Comparison-SHA256'),
+    createHash('sha256').update(Buffer.from(jsonBytes)).digest('hex'));
+  const report = JSON.parse(Buffer.from(jsonBytes).toString('utf8'));
+  assert.equal(report.scope, 'retained_audit_trend_profile_comparison');
+  assert.equal(report.window.days, 2);
+  assert.deepEqual(report.sides.left.profile.filters, report.sides.right.profile.filters);
+  assert.equal(report.summary.deltaPercentagePoints, 0);
+  assert.equal(report.summary.deltaCount, 0);
+  const groupedResponse = await admin.read(path + '&groupBy=action&format=json');
+  assert.equal(groupedResponse.status, 200);
+  const groupedReport = await groupedResponse.json() as any;
+  assert.equal(groupedReport.groupBy, 'action');
+  assert.ok(groupedReport.series.every((period: any) => Array.isArray(period.groups)));
+  const savedRun = await admin.read('/api/audit/trends/profiles/compare?comparisonId=saved-pair&days=2&metric=rejected&format=json');
+  assert.equal(savedRun.status, 200);
+  const savedRunReport = await savedRun.json() as any;
+  assert.equal(savedRunReport.sides.left.profile.id, 'left-profile');
+  assert.equal(savedRunReport.sides.right.profile.id, 'right-profile');
+  assert.equal((await admin.read('/api/audit/trends/profiles/compare?comparisonId=saved-pair&leftId=left-profile')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/compare?comparisonId=missing')).status, 404);
+  const ndjsonResponse = await admin.read(path + '&format=ndjson');
+  assert.equal(ndjsonResponse.status, 200);
+  const lines = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(lines[0].type, 'metadata');
+  assert.equal(lines[0].window.from, report.window.from);
+  assert.equal(lines.at(-1).type, 'period');
+  const csvResponse = await admin.read(path + '&format=csv');
+  assert.equal(csvResponse.status, 200);
+  assert.match(csvResponse.headers.get('Content-Disposition') || '', /subhub-audit-trend-profile-comparison\.csv/);
+  assert.match(await csvResponse.text(), /left_profile_id.*right_profile_id.*delta_percentage_points/);
+
+  for (const [index, id] of ['empty-left', 'empty-right'].entries()) {
+    const response = await admin.request('/api/audit/trends/profiles', { action: 'create', expectedStateRevision: index + 2,
+      id, name: id, query: { bucket: 'day', periods: 2, status: 599 } });
+    assert.equal(response.status, 200);
+  }
+  const emptyComparisonResponse = await admin.read(
+    '/api/audit/trends/profiles/compare?leftId=empty-left&rightId=empty-right&days=2&metric=total');
+  assert.equal(emptyComparisonResponse.status, 200);
+  const emptyComparison = await emptyComparisonResponse.json() as any;
+  assert.equal(emptyComparison.metric, 'total');
+  assert.equal(emptyComparison.summary.reason, null);
+  assert.equal(emptyComparison.summary.deltaCount, 0);
+  assert.equal(emptyComparison.summary.deltaPercentagePoints, null);
+  assert.ok(emptyComparison.series.every((period: any) => period.comparable && period.deltaCount === 0 &&
+    period.deltaPercentagePoints === null));
+  assert.equal(emptyComparison.sides.left.trendEvaluation, null);
+  const emptyComparisonCsv = await admin.read(
+    '/api/audit/trends/profiles/compare?leftId=empty-left&rightId=empty-right&days=2&metric=total&format=csv');
+  assert.equal(emptyComparisonCsv.status, 200);
+  assert.match(await emptyComparisonCsv.text(), /delta_count.*delta_percentage_points/);
+  assert.equal((await admin.read('/api/audit/trends/profiles/compare?leftId=left-profile')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/compare?leftId=left-profile&rightId=missing')).status, 404);
+
+  const bulkCreatedPairs = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'create-many',
+    expectedStateRevision: 2, confirmed: true, comparisons: [
+      { id: 'second-pair', name: 'Second pair', leftId: 'left-profile', rightId: 'right-profile' },
+      { id: 'third-pair', name: 'Third pair', leftId: 'right-profile', rightId: 'left-profile' },
+    ] });
+  assert.equal(bulkCreatedPairs.status, 200);
+  const bulkCreatedBody = await bulkCreatedPairs.json() as any;
+  assert.equal(bulkCreatedBody.state.revision, 3);
+  assert.deepEqual(bulkCreatedBody.result.created.map((comparison: any) => comparison.id), ['second-pair', 'third-pair']);
+  const deleteCommand = { action: 'delete-many', expectedStateRevision: 3, confirmed: true,
+    comparisons: [{ id: 'saved-pair', expectedRevision: 2 }, { id: 'second-pair', expectedRevision: 1 },
+      { id: 'third-pair', expectedRevision: 1 }] };
+  const rejectedDelete = await admin.request('/api/audit/trends/profiles/comparisons', { ...deleteCommand,
+    comparisons: [{ id: 'saved-pair', expectedRevision: 2 }, { id: 'second-pair', expectedRevision: 2 },
+      { id: 'third-pair', expectedRevision: 1 }] });
+  assert.equal(rejectedDelete.status, 409);
+  assert.equal(((await (await admin.read('/api/audit/trends/profiles/comparisons')).json() as any).total), 3);
+  const unconfirmedDelete = await admin.request('/api/audit/trends/profiles/comparisons', { ...deleteCommand, confirmed: false });
+  assert.equal(unconfirmedDelete.status, 400);
+  const deletedComparisons = await admin.request('/api/audit/trends/profiles/comparisons', deleteCommand);
+  assert.equal(deletedComparisons.status, 200);
+  const deletedBody = await deletedComparisons.json() as any;
+  assert.deepEqual(deletedBody.result.deleted.map((comparison: any) => comparison.id), ['saved-pair', 'second-pair', 'third-pair']);
+  assert.equal(deletedBody.state.revision, 4);
+  assert.equal(((await (await admin.read('/api/audit/trends/profiles/comparisons')).json() as any).total), 0);
 });
 
 test('trend profiles persist atomically in Durable Object storage and survive coordinator restart', async () => {
@@ -375,9 +605,26 @@ test('trend profiles persist atomically in Durable Object storage and survive co
   const created = await cloud.updateAuditTrendProfiles({ action: 'create', expectedStateRevision: 0,
     id: 'durable-profile', name: 'Durable profile', query: { bucket: 'week', periods: 2 } });
   assert.equal(created.state.revision, 1);
+  const comparisonProfile = await cloud.updateAuditTrendProfiles({ action: 'create', expectedStateRevision: 1,
+    id: 'durable-profile-two', name: 'Second durable profile', query: { bucket: 'day', periods: 2 } });
+  assert.equal(comparisonProfile.state.revision, 2);
+  const savedPair = await cloud.manageAuditTrendComparisons({ action: 'create', expectedStateRevision: 0,
+    id: 'durable-pair', name: 'Durable pair', leftId: 'durable-profile', rightId: 'durable-profile-two' });
+  assert.equal(savedPair.state.revision, 1);
   assert.equal(values.get('audit-trend-profiles') instanceof Object, true);
+  assert.equal(values.get('audit-trend-comparisons') instanceof Object, true);
   cloud = await open();
-  assert.deepEqual((await cloud.auditTrendProfiles()).state.profiles.map((profile: any) => profile.id), ['durable-profile']);
+  assert.deepEqual((await cloud.auditTrendProfiles()).state.profiles.map((profile: any) => profile.id),
+    ['durable-profile', 'durable-profile-two']);
+  const comparison = await cloud.auditTrendProfileComparison({ leftId: 'durable-profile', rightId: 'durable-profile-two',
+    days: 1, metric: 'failed', groupBy: null, thresholdPercentagePoints: 0, format: 'json' });
+  assert.equal(comparison.scope, 'retained_audit_trend_profile_comparison');
+  assert.equal(comparison.summary.deltaPercentagePoints, null);
+  const savedComparisons = await cloud.auditTrendProfileComparisons({ q: 'durable', profileId: null, offset: 0, limit: 32 });
+  assert.equal(savedComparisons.comparisons[0].id, 'durable-pair');
+  const savedComparison = await cloud.auditTrendProfileComparison({ comparisonId: 'durable-pair', days: 1,
+    metric: 'failed', groupBy: null, thresholdPercentagePoints: 0, format: 'json' });
+  assert.equal(savedComparison.sides.left.profile.id, 'durable-profile');
   const unchangedBeforeConflict = JSON.stringify(values.get('audit-trend-profiles'));
   await assert.rejects(cloud.updateAuditTrendProfiles({ action: 'delete', expectedStateRevision: 0,
     expectedRevision: 1, id: 'durable-profile' }), /状态版本冲突/);

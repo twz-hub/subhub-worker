@@ -125,7 +125,10 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.deepEqual(admin.events, [{ action: 'POST /api/audit/filter-presets', status: 200 }]);
   const filteredPresets = await admin.read('/api/audit/filter-presets?q=FAILED%20IMPORTS&status=422');
   assert.deepEqual((await filteredPresets.json() as any).state.presets.map((preset: any) => preset.id), ['failed-imports']);
+  const byDimensions = await admin.read('/api/audit/filter-presets?requires=action,status');
+  assert.deepEqual((await byDimensions.json() as any).state.presets.map((preset: any) => preset.id), ['failed-imports']);
   assert.equal((await admin.read('/api/audit/filter-presets?status=422&status=422')).status, 400);
+  assert.equal((await admin.read('/api/audit/filter-presets?requires=action&excludes=action')).status, 400);
 
   assert.equal((await admin.read('/api/audit/filter-presets/export', false)).status, 401);
   const bundleResponse = await admin.read('/api/audit/filter-presets/export');
@@ -140,6 +143,8 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.match(await selectedCsv.text(), /^"preset_id","preset_name","action"/);
   assert.match(selectedCsv.headers.get('Content-Disposition') || '', /subhub-audit-filter-presets\.csv/);
   assert.equal((await admin.read('/api/audit/filter-presets/export?id=failed-imports&id=failed-imports')).status, 400);
+  const dimensionExport = await admin.read('/api/audit/filter-presets/export?requires=action,status');
+  assert.deepEqual((await dimensionExport.json() as any).presets.map((preset: any) => preset.id), ['failed-imports']);
 
   const imported = await admin.request('/api/v1/audit/filter-presets/import', { mode: 'merge', expectedStateRevision: 1,
     bundle: { version: 1, presets: [{ id: 'service-errors', name: 'Service errors', filters: { status: 503 } }] } });
@@ -165,6 +170,15 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.equal(presetStats.matchingEntries, 1);
   assert.equal(presetStats.lastMatch.status, 422);
   assert.deepEqual(presetStats.window, { from: new Date(now - 2 * 86_400_000).toISOString(), through: new Date(now).toISOString() });
+  const exactStatusStatistics = await admin.read('/api/audit/filter-presets/statistics?status=422&minStatusEntries=1');
+  assert.equal(exactStatusStatistics.status, 200);
+  const exactStatusReport = await exactStatusStatistics.json() as any;
+  assert.deepEqual(exactStatusReport.statistics.map((row: any) => row.id), ['failed-imports']);
+  assert.equal(exactStatusReport.filters.minStatusEntries, 1);
+  const minStatusEmpty = await admin.read('/api/audit/filter-presets/statistics?status=422&minStatusEntries=2');
+  assert.equal(((await minStatusEmpty.json() as any).matchedPresets), 0);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?minStatusEntries=1')).status, 400);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?status=422&statusClass=5xx')).status, 400);
   const statisticsDownload = await admin.read('/api/audit/filter-presets/statistics?format=ndjson');
   assert.equal(statisticsDownload.status, 200);
   assert.match(statisticsDownload.headers.get('Content-Disposition') || '', /subhub-audit-filter-preset-statistics\.ndjson/);
@@ -311,21 +325,70 @@ test('preset batch deletion requires admin confirmation and uses one optimistic 
       id, name: `Delete ${id}`, filters: { statusClass: '5xx' } });
     assert.equal(created.status, 200);
   }
-  const command = { action: 'delete-many', expectedStateRevision: 2, confirmed: true,
-    presets: [{ id: 'delete-beta', expectedRevision: 1 }, { id: 'delete-alpha', expectedRevision: 1 }] };
+  const updated = await admin.request('/api/audit/filter-presets', { action: 'update-many', expectedStateRevision: 2,
+    confirmed: true, presets: [{ id: 'delete-beta', expectedRevision: 1, name: 'Updated beta' },
+      { id: 'delete-alpha', expectedRevision: 1, filters: { status: 503 } }] });
+  assert.equal(updated.status, 200);
+  const updatedBody = await updated.json() as any;
+  assert.equal(updatedBody.state.revision, 3);
+  assert.deepEqual(updatedBody.result.updated.map((preset: any) => [preset.id, preset.revision]), [
+    ['delete-beta', 2], ['delete-alpha', 2],
+  ]);
+  const command = { action: 'delete-many', expectedStateRevision: 3, confirmed: true,
+    presets: [{ id: 'delete-beta', expectedRevision: 2 }, { id: 'delete-alpha', expectedRevision: 2 }] };
   assert.equal((await user.request('/api/audit/filter-presets', command)).status, 403);
   const deleted = await admin.request('/api/v1/audit/filter-presets', command);
   assert.equal(deleted.status, 200);
   const body = await deleted.json() as any;
-  assert.equal(body.state.revision, 3);
-  assert.equal(body.result.stateRevision, 3);
+  assert.equal(body.state.revision, 4);
+  assert.equal(body.result.stateRevision, 4);
   assert.deepEqual(body.result.deleted.map((preset: any) => preset.id), ['delete-beta', 'delete-alpha']);
   assert.deepEqual((await (await admin.read('/api/audit/filter-presets')).json() as any).state.presets, []);
   assert.equal((await admin.request('/api/audit/filter-presets', command)).status, 409);
-  assert.equal((await admin.request('/api/audit/filter-presets', { action: 'delete-many', expectedStateRevision: 3,
+  assert.equal((await admin.request('/api/audit/filter-presets', { action: 'delete-many', expectedStateRevision: 4,
     confirmed: true, presets: [{ id: 'missing', expectedRevision: 1 }] })).status, 404);
-  assert.equal((await admin.request('/api/audit/filter-presets', { ...command, expectedStateRevision: 3,
+  assert.equal((await admin.request('/api/audit/filter-presets', { ...command, expectedStateRevision: 4,
     confirmed: false })).status, 400);
+});
+
+test('preset batch creation is confirmed, admin-only and filters statistics by selected IDs and dimensions', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  const presets = [
+    { id: 'server-errors', name: 'Server errors', filters: { statusClass: '5xx' } },
+    { id: 'window-errors', name: 'Window errors', filters: { outcome: 'failed', lookbackDays: 2 } },
+  ];
+  const command = { action: 'create-many', expectedStateRevision: 0, confirmed: true, presets };
+  assert.equal((await user.request('/api/audit/filter-presets', command)).status, 403);
+  assert.equal((await admin.request('/api/audit/filter-presets', { ...command, confirmed: false })).status, 400);
+  const created = await admin.request('/api/audit/filter-presets', command);
+  assert.equal(created.status, 200);
+  const createdBody = await created.json() as any;
+  assert.equal(createdBody.state.revision, 1);
+  assert.deepEqual(createdBody.result.created.map((preset: any) => [preset.id, preset.revision]), [
+    ['server-errors', 1], ['window-errors', 1],
+  ]);
+  const duplicate = await admin.request('/api/audit/filter-presets', { action: 'create-many',
+    expectedStateRevision: 1, confirmed: true, presets: [presets[0], { ...presets[1], id: 'server-errors' }] });
+  assert.equal(duplicate.status, 400);
+  const afterDuplicate = await (await admin.read('/api/audit/filter-presets')).json() as any;
+  assert.equal(afterDuplicate.state.revision, 1);
+  assert.deepEqual(afterDuplicate.state.presets.map((preset: any) => preset.id), ['server-errors', 'window-errors']);
+
+  const selected = await admin.read('/api/audit/filter-presets/statistics?presetId=server-errors&presetId=window-errors&requires=status&excludes=window');
+  assert.equal(selected.status, 200);
+  const report = await selected.json() as any;
+  assert.deepEqual(report.statistics.map((item: any) => item.id), ['server-errors']);
+  assert.deepEqual(report.filters.presetIds, ['server-errors', 'window-errors']);
+  assert.deepEqual(report.filters.requires, ['status']);
+  assert.deepEqual(report.filters.excludes, ['window']);
+  const selectedCsv = await admin.read('/api/audit/filter-presets/statistics?presetId=server-errors&presetId=window-errors&requires=status&excludes=window&format=csv');
+  assert.equal(selectedCsv.status, 200);
+  const selectedCsvText = await selectedCsv.text();
+  assert.match(selectedCsvText, /server-errors/);
+  assert.doesNotMatch(selectedCsvText, /failed-imports/);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?presetId=server-errors&presetId=server-errors')).status, 400);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?requires=action&excludes=action')).status, 400);
 });
 
 test('share management enforces confirmed all-target revisions, returns sanitized metadata and audits batch changes', async () => {

@@ -14,6 +14,7 @@ import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
+import type { AuditChainVerificationRange, AuditChainVerificationReport } from './audit-chain';
 import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, AuditFilterPresetStatisticsQuery,
   auditFilterPresetBundleDownload, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
   exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, readAuditFilterPresetHistory,
@@ -52,6 +53,8 @@ import type { redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAud
 import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './audit-trends';
 import type { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from './audit-trend-profiles';
+import type { auditTrendProfileComparison, AuditTrendProfileComparisonQuery } from './audit-trend-profile-comparison';
+import type { listAuditTrendComparisons, manageAuditTrendComparisons, AuditTrendComparisonListQuery } from './audit-trend-comparison-management';
 import type { filterHealthReportProfiles, HealthReportProfileListQuery, updateHealthReportProfiles } from './health-report-profiles';
 import type { appendImportStatistic, ImportStatisticsQuery, importStatisticsDownload, importStatisticsView,
   manageImportStatistics } from './import-statistics';
@@ -355,7 +358,7 @@ export interface CloudRuntime {
   resetTokenPermissionTiers?(tokenIds: string[]): void;
   recordApiSecurityOutcome?(owner: string, status: number): void;
   adminAuditLog?(url: URL): Promise<Record<string, unknown>> | Record<string, unknown>;
-  verifyAuditChain?(): Promise<{ integrity: 'verified' | 'invalid'; chainEntries: number; retainedEntries: number; head: string }>;
+  verifyAuditChain?(range?: AuditChainVerificationRange): Promise<AuditChainVerificationReport>;
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
   auditTrends?(query: AuditTrendQuery): Promise<ReturnType<typeof auditTrendReport>>;
   downloadAuditTrends?(query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv'): Promise<ReturnType<typeof auditTrendDownload>>;
@@ -363,6 +366,11 @@ export interface CloudRuntime {
   auditTrendProfileStatistics?(): Promise<ReturnType<typeof auditTrendProfileStatistics>>;
   auditTrendProfileBatchStatistics?(profileIds: string[] | null, days: number):
     Promise<ReturnType<typeof auditTrendProfileBatchStatistics>>;
+  auditTrendProfileComparison?(query: AuditTrendProfileComparisonQuery):
+    Promise<ReturnType<typeof auditTrendProfileComparison>>;
+  auditTrendProfileComparisons?(query: AuditTrendComparisonListQuery):
+    Promise<ReturnType<typeof listAuditTrendComparisons>>;
+  manageAuditTrendComparisons?(command: unknown): Promise<ReturnType<typeof manageAuditTrendComparisons>>;
   updateAuditTrendProfiles?(command: unknown): Promise<ReturnType<typeof updateAuditTrendProfiles> | null>;
   healthReportProfiles?(query: HealthReportProfileListQuery): Promise<ReturnType<typeof filterHealthReportProfiles>>;
   updateHealthReportProfiles?(command: unknown): Promise<ReturnType<typeof updateHealthReportProfiles> | null>;

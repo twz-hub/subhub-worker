@@ -238,6 +238,86 @@ test('comparison filters preserve all periods while incomplete and project filte
   assert.deepEqual(csv.slice(2).filter(row => row[0] === 'period').map(row => row[2]), ['2026-12-16']);
 });
 
+test('period-count filters select current buckets without changing complete-window totals or aligned evidence', () => {
+  const input = state([
+    entry(1, Date.parse('2026-12-11T01:00:00.000Z'), 'POST /api/settings', 200),
+    entry(2, Date.parse('2026-12-13T01:00:00.000Z'), 'POST /api/restore', 503),
+    entry(3, Date.parse('2026-12-13T02:00:00.000Z'), 'POST /api/restore', 403),
+    entry(4, Date.parse('2026-12-14T01:00:00.000Z'), 'POST /api/settings', 200),
+    entry(5, Date.parse('2026-12-15T01:00:00.000Z'), 'POST /api/restore', 503),
+    entry(6, Date.parse('2026-12-15T02:00:00.000Z'), 'POST /api/restore', 403),
+    entry(7, Date.parse('2026-12-15T03:00:00.000Z'), 'POST /api/settings', 200),
+  ]);
+  const query = parseAuditTrendQuery(new URLSearchParams(
+    'periods=3&compare=previous&seriesBy=status&minPeriodTotal=1&maxPeriodTotal=2'), now);
+  const report = auditTrendReport(input, query, now);
+  assert.deepEqual(report.periodFilter, { minTotal: 1, maxTotal: 2, matchedPeriods: 1, availablePeriods: 3 });
+  assert.deepEqual(report.series.map(row => [row.period, row.total]), [['2026-12-14', 1]]);
+  assert.equal(report.totals.total, 4);
+  assert.equal(report.comparison!.current.total, 4);
+  assert.equal(report.comparison!.previous.total, 3);
+  assert.equal(report.comparison!.delta!.total, 1);
+  assert.deepEqual(report.comparison!.series.map(row => [row.period, row.current.total, row.previous.total]), [
+    ['2026-12-14', 1, 1],
+  ]);
+  assert.deepEqual(report.breakdown!.series.map(series => series.key), ['200']);
+  const zeroBuckets = parseAuditTrendQuery(new URLSearchParams('periods=3&minPeriodTotal=0&maxPeriodTotal=0'), now);
+  assert.deepEqual(auditTrendReport(input, zeroBuckets, now).series.map(row => [row.period, row.total]), [['2026-12-16', 0]]);
+
+  const json = JSON.parse(auditTrendDownload(input, query, 'json', now).text);
+  assert.deepEqual(json.periodFilter, report.periodFilter);
+  const ndjson = auditTrendDownload(input, query, 'ndjson', now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson[0].periodFilter, report.periodFilter);
+  assert.deepEqual(ndjson.filter(row => row.type === 'period').map(row => row.period), ['2026-12-14']);
+  const csv = auditTrendDownload(input, query, 'csv', now).text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.equal(csv[0].length, csv[1].length);
+  assert.equal(JSON.parse(csv[1][csv[0].indexOf('breakdown')]).series, undefined);
+  assert.deepEqual(JSON.parse(csv[1][csv[0].indexOf('period_filter')]), report.periodFilter);
+  for (const invalid of ['minPeriodTotal=201', 'maxPeriodTotal=-1', 'minPeriodTotal=3&maxPeriodTotal=2',
+    'minPeriodTotal=01', 'minPeriodTotal=2&minPeriodTotal=3']) {
+    assert.throws(() => parseAuditTrendQuery(new URLSearchParams(invalid), now), /无效/);
+  }
+});
+
+test('failure-rate period filters use inclusive exact ratios and preserve window aggregates across downloads', () => {
+  const input = state([
+    entry(1, Date.parse('2026-12-15T01:00:00.000Z'), 'POST /api/settings', 500),
+    entry(2, Date.parse('2026-12-15T02:00:00.000Z'), 'POST /api/settings', 503),
+    entry(3, Date.parse('2026-12-15T03:00:00.000Z'), 'POST /api/settings', 200),
+    entry(4, Date.parse('2026-12-15T04:00:00.000Z'), 'POST /api/settings', 200),
+    entry(5, Date.parse('2026-12-16T01:00:00.000Z'), 'POST /api/settings', 500),
+    entry(6, Date.parse('2026-12-16T02:00:00.000Z'), 'POST /api/settings', 200),
+    entry(7, Date.parse('2026-12-16T03:00:00.000Z'), 'POST /api/settings', 200),
+    entry(8, Date.parse('2026-12-16T04:00:00.000Z'), 'POST /api/settings', 200),
+  ]);
+  const query = parseAuditTrendQuery(new URLSearchParams('periods=2&minFailureRatePercentage=40&maxFailureRatePercentage=60'), now);
+  const report = auditTrendReport(input, query, now);
+  assert.equal(report.totals.total, 8);
+  assert.equal(report.coverage.matchedEntries, 8);
+  assert.deepEqual(report.series.map(row => [row.period, row.total, row.byOutcome.failed]), [['2026-12-15', 4, 2]]);
+  assert.deepEqual(report.periodFilter, { minTotal: null, maxTotal: null, minFailureRatePercentage: 40,
+    maxFailureRatePercentage: 60, matchedPeriods: 1, availablePeriods: 2 });
+  assert.deepEqual(report.filters, { action: null, actionPrefix: null, outcome: null, status: null, statusClass: null,
+    minFailureRatePercentage: 40, maxFailureRatePercentage: 60 });
+
+  const json = JSON.parse(auditTrendDownload(input, query, 'json', now).text);
+  assert.deepEqual(json.series, report.series);
+  const ndjson = auditTrendDownload(input, query, 'ndjson', now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson[0].periodFilter, report.periodFilter);
+  assert.deepEqual(ndjson.filter(row => row.type === 'period').map(row => row.period), ['2026-12-15']);
+  const csv = auditTrendDownload(input, query, 'csv', now).text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.deepEqual(JSON.parse(csv[1][csv[0].indexOf('period_filter')]), report.periodFilter);
+  assert.deepEqual(JSON.parse(csv[1][csv[0].indexOf('filters')]), report.filters);
+
+  const zeroSample = parseAuditTrendQuery(new URLSearchParams('periods=2&maxFailureRatePercentage=100'), now);
+  assert.deepEqual(auditTrendReport(state([]), zeroSample, now).series, []);
+  for (const invalid of ['minFailureRatePercentage=-1', 'minFailureRatePercentage=101', 'maxFailureRatePercentage=01',
+    'minFailureRatePercentage=60&maxFailureRatePercentage=40', 'minFailureRatePercentage=50&minFailureRatePercentage=60']) {
+    assert.throws(() => parseAuditTrendQuery(new URLSearchParams(invalid), now), /无效/);
+  }
+  assert.throws(() => auditTrendReport(input, { ...query, minFailureRatePercentage: 101 }, now), /无效/);
+});
+
 test('malformed, duplicate, oversized and retention-expired samples are marked partial', () => {
   const query = parseAuditTrendQuery(new URLSearchParams('periods=1'), now);
   assert.equal(auditTrendReport([null], query, now).coverage.malformed, true);

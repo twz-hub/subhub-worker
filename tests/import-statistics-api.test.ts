@@ -109,11 +109,60 @@ test('successful imports feed admin-only, filtered import statistics without per
   assert.equal(report.entries[0].sourceType, 'manual');
   assert.doesNotMatch(JSON.stringify({ report, state: view.state() }), /synthetic-password|private-node|example\.invalid|Private-node/);
 
+  const day = new Date().toISOString().slice(0, 10);
+  const exactWindow = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&outcome=clean`);
+  assert.equal(exactWindow.status, 200);
+  const exactReport = await exactWindow.json() as any;
+  assert.deepEqual(exactReport.window, { from: day, through: day, days: 1, timezone: 'UTC' });
+  assert.equal(exactReport.summary.batches, 1);
+  assert.deepEqual(exactReport.summary.byOutcome.map((row: any) => [row.outcome, row.batches]), [
+    ['clean', 1], ['skipped', 0], ['errors', 0],
+  ]);
+  const comparedResponse = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&compare=previous`);
+  assert.equal(comparedResponse.status, 200);
+  const comparedReport = await comparedResponse.json() as any;
+  assert.equal(comparedReport.comparison.mode, 'previous');
+  assert.equal(comparedReport.comparison.complete, true);
+  assert.equal(comparedReport.comparison.current.batches, 1);
+  assert.equal(comparedReport.comparison.previous.batches, 0);
+  assert.equal(comparedReport.comparison.delta.batches, 1);
+  assert.equal(comparedReport.comparison.trend.length, 1);
+  assert.equal(comparedReport.comparison.trend[0].relativeDay, 1);
+  assert.equal((await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&days=1`)).status, 400);
+  assert.equal((await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&compare=unsupported`)).status, 400);
+
   const csv = await view.request('/api/nodes/import/statistics?format=csv&kind=links');
   assert.equal(csv.status, 200, await csv.clone().text());
   assert.match(csv.headers.get('Content-Type') ?? '', /text\/csv/);
   assert.ok(csv.headers.has('X-Subhub-Import-Statistics-SHA256'));
   assert.match(await csv.text(), /"links","manual","1","0","1","0"/);
+});
+
+test('import statistics API cursor pages exclude batches committed after the first page', async t => {
+  const view = fixture(t);
+  for (const value of ['trojan://first@first.example.invalid:443', 'trojan://second@second.example.invalid:443']) {
+    const imported = await view.request('/api/nodes/import', { method: 'POST', body: { mode: 'text', value } });
+    assert.equal(imported.status, 200);
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  const firstResponse = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&limit=1`);
+  assert.equal(firstResponse.status, 200);
+  const firstPage = await firstResponse.json() as any;
+  assert.equal(firstPage.totalEntries, 2);
+  assert.equal(firstPage.entries[0].id, 1);
+  assert.equal(typeof firstPage.nextCursor, 'string');
+
+  const laterImport = await view.request('/api/nodes/import', { method: 'POST', body: { mode: 'text',
+    value: 'trojan://later@later.example.invalid:443' } });
+  assert.equal(laterImport.status, 200);
+  const secondResponse = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&limit=1&cursor=${encodeURIComponent(firstPage.nextCursor)}`);
+  assert.equal(secondResponse.status, 200);
+  const secondPage = await secondResponse.json() as any;
+  assert.equal(secondPage.totalEntries, 2);
+  assert.equal(secondPage.summary.batches, 2);
+  assert.deepEqual(secondPage.entries.map((entry: any) => entry.id), [2]);
+  assert.equal(secondPage.nextOffset, null);
+  assert.equal(secondPage.nextCursor, null);
 });
 
 test('import statistics write failure does not disguise a committed node import', async t => {
