@@ -128,6 +128,73 @@ test('anomaly assessments remain visible in JSON, NDJSON and CSV statistics view
   }
 });
 
+test('changes view exports only adjacent complete UTC-day deltas in every format', () => {
+  const base = report();
+  const dailyRow = (period: string, partial: boolean, total: number, byOutcome: Record<string, number>,
+    byStatus: Array<{ key: string; count: number }>, byAction: Array<{ key: string; count: number }>) => ({
+    period, from: `${period}T00:00:00.000Z`, through: `${period}T23:59:59.999Z`, partial, total,
+    byOutcome, byStatus, byAction,
+  });
+  const statistics = base.statistics.map(profile => ({ ...profile, dailyTrend: { ...profile.dailyTrend,
+    series: [
+      dailyRow('2026-12-13', false, 5, { success: 4, rejected: 1, failed: 0 },
+        [{ key: '200', count: 4 }, { key: '422', count: 1 }],
+        [{ key: 'GET /api/nodes', count: 4 }, { key: 'POST /api/nodes/import', count: 1 }]),
+      dailyRow('2026-12-14', false, 6, { success: 3, rejected: 1, failed: 2 },
+        [{ key: '200', count: 3 }, { key: '422', count: 1 }, { key: '503', count: 2 }],
+        [{ key: 'DELETE /api/nodes', count: 2 }, { key: 'GET /api/nodes', count: 3 },
+          { key: 'POST /api/nodes/import', count: 1 }]),
+      dailyRow('2026-12-15', true, 9, { success: 9, rejected: 0, failed: 0 },
+        [{ key: '200', count: 9 }], [{ key: 'GET /api/nodes', count: 9 }]),
+      dailyRow('2026-12-17', false, 2, { success: 0, rejected: 0, failed: 2 },
+        [{ key: '503', count: 2 }], [{ key: 'DELETE /api/nodes', count: 2 }]),
+    ] } }));
+  const input = { ...base, statistics };
+  const json = JSON.parse(auditTrendProfileStatisticsDownload(input, 'json', 'changes').text);
+  assert.deepEqual(json.exportManifest, { schemaVersion: 1, view: 'changes', profileCount: 1,
+    matchingProfiles: 1, offset: 0, limit: 1, dailyRows: 1, records: 2, omitsEventDetails: true });
+  const profile = json.statistics[0];
+  assert.deepEqual(Object.keys(profile).sort(), ['changes', 'id', 'name', 'revision']);
+  assert.deepEqual(profile.changes, [{ previousPeriod: '2026-12-13', currentPeriod: '2026-12-14',
+    previousTotal: 5, currentTotal: 6, deltaTotal: 1,
+    deltaByOutcome: { success: -1, rejected: 0, failed: 2 },
+    deltaByStatus: [{ key: '200', delta: -1 }, { key: '503', delta: 2 }],
+    deltaByAction: [{ key: 'DELETE /api/nodes', delta: 2 }, { key: 'GET /api/nodes', delta: -1 }] }]);
+
+  const ndjson = auditTrendProfileStatisticsDownload(input, 'ndjson', 'changes').text.trimEnd().split('\n')
+    .map(line => JSON.parse(line));
+  assert.deepEqual(ndjson.map(row => row.type), ['metadata', 'profile', 'change']);
+  assert.deepEqual(Object.keys(ndjson[1]).sort(), ['id', 'name', 'revision', 'type']);
+  assert.equal(ndjson[2].profileId, profile.id);
+  assert.deepEqual(ndjson[2].deltaByStatus, profile.changes[0].deltaByStatus);
+
+  const csv = parseCsv(auditTrendProfileStatisticsDownload(input, 'csv', 'changes').text);
+  assert.deepEqual(csv.slice(1).map(row => row[0]), ['metadata', 'profile', 'change']);
+  const columns = csv[0];
+  const changeRow = csv.find(row => row[0] === 'change')!;
+  assert.equal(changeRow[columns.indexOf('delta_total')], '1');
+  assert.deepEqual(JSON.parse(changeRow[columns.indexOf('delta_by_outcome')]), profile.changes[0].deltaByOutcome);
+  assert.deepEqual(JSON.parse(changeRow[columns.indexOf('delta_by_action')]), profile.changes[0].deltaByAction);
+});
+
+test('statistics export rejects malformed daily evidence before producing a changes projection', () => {
+  const input = report();
+  const profile = input.statistics[0];
+  const first = profile.dailyTrend.series[0];
+  const malformed = { ...input, statistics: [{ ...profile, dailyTrend: { ...profile.dailyTrend,
+    series: [{ ...first, total: -1 }] } }] };
+  assert.throws(() => auditTrendProfileStatisticsDownload(malformed, 'json', 'changes'), /导出内容无效/);
+  assert.throws(() => auditTrendBatchView('changes'), /批量统计导出内容无效/);
+});
+
+function auditTrendBatchView(view: 'changes') {
+  const state = updateAuditTrendProfiles(null, { action: 'create', expectedStateRevision: 0,
+    id: 'batch-view', name: 'Batch view', query: { bucket: 'day', periods: 2 } }, now - 1000)!.state;
+  const audit = { version: 1, sequence: 0, entries: [] };
+  return auditTrendProfileBatchStatisticsDownload(auditTrendProfileBatchStatistics(state, audit,
+    { days: 2, profileIds: ['batch-view'], format: null }, now), 'json', view as never);
+}
+
 test('batch statistics exports preserve the distinct-event union and integrity projection', () => {
   const state = updateAuditTrendProfiles(null, { action: 'create', expectedStateRevision: 0,
     id: 'batch-profile', name: 'Batch profile', query: { bucket: 'day', periods: 2 } }, now - 1000)!.state;

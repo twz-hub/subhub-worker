@@ -459,6 +459,7 @@ test('trend profile statistics query validates a bounded failure-rate direction 
       maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null, minFailedEntries: null,
       minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null, sortBy: null, order: null, offset: 0, limit: 32,
       format: 'csv', view: 'summary' });
+  assert.equal(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('format=ndjson&view=changes')).view, 'changes');
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendMetric=failed&trendMethod=split-average')),
     { days: 7, trendFilter: null, trendMetric: 'failed', trendMethod: 'split-average', anomalyDirection: null,
       anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, profileIds: null,
@@ -480,7 +481,7 @@ test('trend profile statistics query validates a bounded failure-rate direction 
     'anomalyDirection=rise', 'anomalyOutcome=unexpected', 'anomalyThresholdPercentagePoints=0',
     'anomalyThresholdPercentagePoints=101', 'anomalyMinEntries=0', 'anomalyMinEntries=201',
     'anomalyOutcome=success', 'anomalyMinEntries=2', 'anomalyDirection=spike&anomalyDirection=drop',
-    'trendMethod=endpoints&trendMethod=split-average', 'view=summary', 'format=csv&view=compact']) {
+    'trendMethod=endpoints&trendMethod=split-average', 'view=summary', 'view=changes', 'format=csv&view=compact']) {
     assert.throws(() => parseAuditTrendProfileStatisticsQuery(new URLSearchParams(value)));
   }
   const maximumProfileIds = new URLSearchParams(Array.from({ length: 32 }, (_value, index) => ['profileId', `profile-${index}`]));

@@ -170,6 +170,15 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.equal(presetStats.matchingEntries, 1);
   assert.equal(presetStats.lastMatch.status, 422);
   assert.deepEqual(presetStats.window, { from: new Date(now - 2 * 86_400_000).toISOString(), through: new Date(now).toISOString() });
+  const exactStatusStatistics = await admin.read('/api/audit/filter-presets/statistics?status=422&minStatusEntries=1');
+  assert.equal(exactStatusStatistics.status, 200);
+  const exactStatusReport = await exactStatusStatistics.json() as any;
+  assert.deepEqual(exactStatusReport.statistics.map((row: any) => row.id), ['failed-imports']);
+  assert.equal(exactStatusReport.filters.minStatusEntries, 1);
+  const minStatusEmpty = await admin.read('/api/audit/filter-presets/statistics?status=422&minStatusEntries=2');
+  assert.equal(((await minStatusEmpty.json() as any).matchedPresets), 0);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?minStatusEntries=1')).status, 400);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?status=422&statusClass=5xx')).status, 400);
   const statisticsDownload = await admin.read('/api/audit/filter-presets/statistics?format=ndjson');
   assert.equal(statisticsDownload.status, 200);
   assert.match(statisticsDownload.headers.get('Content-Disposition') || '', /subhub-audit-filter-preset-statistics\.ndjson/);

@@ -208,6 +208,43 @@ test('audit query and export apply an exact HTTP status filter before pagination
     /^PublicError: 审计导出参数无效$/);
 });
 
+test('audit query and export intersect bounded OR filters before pagination', () => {
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 6);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 403 }, now - 5);
+  state = appendAuditLog(state, { action: 'POST /api/nodes/import', status: 500 }, now - 4);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 503 }, now - 3);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 200 }, now - 2);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 404 }, now - 1);
+
+  const query = new URLSearchParams({ actions: 'POST /api/restore,POST /api/settings',
+    outcomes: 'rejected,success', statuses: '404,200,403' });
+  const page = auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}&limit=2`), now);
+  assert.equal(page.matchingEntries, 4);
+  assert.deepEqual(page.entries.map(entry => entry.id), [6, 5]);
+  assert.deepEqual(page.filters, { action: null, actions: ['POST /api/restore', 'POST /api/settings'], outcome: null,
+    outcomes: ['success', 'rejected'], statuses: [200, 403, 404] });
+
+  const exported = JSON.parse(auditExport(state, new URL(`https://panel.invalid/api/audit/export?${query}`), now).text);
+  assert.equal(exported.count, 4);
+  assert.deepEqual(exported.entries.map((entry: { id: number }) => entry.id), [1, 2, 5, 6]);
+  assert.deepEqual(exported.filters, { since: null, ...page.filters });
+
+  const intersected = auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}&statusClass=2xx`), now);
+  assert.deepEqual(intersected.entries.map(entry => entry.id), [5, 1]);
+  for (const invalidQuery of [
+    'actions=', 'actions=POST%20%2Fapi%2Fsettings,POST%20%2Fapi%2Fsettings', 'actions=POST%20%2Fapi%2Fprivate',
+    'actions=POST%20%2Fapi%2Fsettings&actions=POST%20%2Fapi%2Frestore',
+    'action=POST%20%2Fapi%2Fsettings&actions=POST%20%2Fapi%2Fsettings',
+    'outcomes=success,success', 'outcomes=unknown', 'outcome=success&outcomes=success,rejected',
+    'statuses=200,200', 'statuses=99', 'statuses=200&status=200', 'statuses=200,',
+  ]) {
+    assert.throws(() => auditLogPage(state, new URL(`https://panel.invalid/api/audit?${invalidQuery}`), now),
+      /^PublicError: 审计查询参数无效$/);
+    assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?${invalidQuery}`), now),
+      /^PublicError: 审计导出参数无效$/);
+  }
+});
+
 test('inclusive history ID bounds intersect audit filters before pagination and neighborhood selection', () => {
   const state = { version: 1, sequence: 6, entries: [200, 500, 500, 503, 500, 500].map((status, index) => ({
     id: index + 1, at: new Date(now - 6 + index).toISOString(), status,

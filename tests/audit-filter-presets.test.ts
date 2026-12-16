@@ -410,6 +410,21 @@ test('multiple presets intersect exact filters and choose the narrowest relative
   assert.throws(() => applyAuditFilterPreset(tooMany, conflicting, now), /查询无效/);
 });
 
+test('preset application intersects collection selectors with exact preset constraints', () => {
+  const state = updateAuditFilterPresets(null, create({ filters: {
+    action: 'POST /api/settings', outcome: 'success', status: 200,
+  } }), now)!.state;
+  const query = new URL('https://panel.invalid/api/audit?presetId=failed-imports&actions=POST%20%2Fapi%2Fsettings,POST%20%2Fapi%2Frestore&outcomes=success,rejected&statuses=200,403');
+  const applied = applyAuditFilterPreset(query, state, now);
+  assert.deepEqual([...applied.searchParams.entries()].sort(), [
+    ['action', 'POST /api/settings'], ['outcome', 'success'], ['status', '200'],
+  ]);
+  assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=failed-imports&actions=POST%20%2Fapi%2Frestore'),
+    state, now), /筛选预设与显式筛选冲突/);
+  assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=failed-imports&action=POST%20%2Fapi%2Fsettings&actions=POST%20%2Fapi%2Fsettings'),
+    state, now), /查询无效/);
+});
+
 test('preset listing applies strict text and exact filter criteria without mutating persisted state', () => {
   let state = updateAuditFilterPresets(null, create(), now)!.state;
   state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'server-errors',
@@ -546,6 +561,42 @@ test('preset statistics filter by bounded per-outcome minimums in every output f
   const empty = auditFilterPresetStatistics(state, audit, current,
     parseAuditFilterPresetStatisticsQuery(new URLSearchParams('minSuccessEntries=999')));
   assert.equal(empty.matchedPresets, 0);
+});
+
+test('preset statistics filter by exact status frequency in every output format', () => {
+  const allStatuses = { action: null, actionPrefix: null, outcome: null, status: null, statusClass: null, lookbackDays: 7 };
+  let state = updateAuditFilterPresets(null, create({ id: 'all-actions', name: 'All actions', filters: allStatuses }), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: state.revision,
+    id: 'server-errors', name: 'Server errors', filters: { ...allStatuses, statusClass: '5xx' } }, now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: state.revision,
+    id: 'bad-gateway', name: 'Bad gateway', filters: { ...allStatuses, status: 502 } }, now)!.state;
+  let audit = appendAuditLog(null, { action: 'POST /api/settings', status: 503 }, now - 5);
+  audit = appendAuditLog(audit, { action: 'POST /api/settings', status: 503 }, now - 4);
+  audit = appendAuditLog(audit, { action: 'POST /api/settings', status: 503 }, now - 3);
+  audit = appendAuditLog(audit, { action: 'POST /api/settings', status: 500 }, now - 2);
+  audit = appendAuditLog(audit, { action: 'POST /api/settings', status: 200 }, now - 1);
+
+  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams('status=503&minStatusEntries=3'));
+  const report = auditFilterPresetStatistics(state, audit, now, query);
+  assert.deepEqual(report.statistics.map(item => item.id), ['all-actions', 'server-errors']);
+  assert.deepEqual(report.statistics[0].byStatus, [{ status: 200, count: 1 }, { status: 500, count: 1 }, { status: 503, count: 3 }]);
+  assert.deepEqual(report.filters, { presetIds: null, requires: null, excludes: null, q: null, minMatchingEntries: null,
+    minSuccessEntries: null, minRejectedEntries: null, minFailedEntries: null, outcome: null, statusClass: null,
+    since: null, until: null, status: 503, minStatusEntries: 3, compare: null });
+  assert.equal(auditFilterPresetStatistics(state, audit, now,
+    parseAuditFilterPresetStatisticsQuery(new URLSearchParams('status=503'))).matchedPresets, 2);
+
+  for (const format of ['json', 'ndjson', 'csv'] as const) {
+    const download = auditFilterPresetStatisticsDownload(state, audit, { ...query, format }, now);
+    if (format === 'json') assert.deepEqual(JSON.parse(download.text).filters, report.filters);
+    if (format === 'ndjson') assert.deepEqual(JSON.parse(download.text.trimEnd().split('\n')[0]).filters, report.filters);
+    if (format === 'csv') assert.match(download.text, /minStatusEntries/);
+  }
+  for (const value of ['minStatusEntries=2', 'status=503&minStatusEntries=0', 'status=503&minStatusEntries=201',
+    'status=503&statusClass=4xx', 'status=503&status=503', 'status=600']) {
+    assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams(value)), /查询参数无效/);
+  }
+  assert.throws(() => auditFilterPresetStatistics(state, audit, now, { ...query, minStatusEntries: 201 }), /查询参数无效/);
 });
 
 test('preset statistics intersect exact IDs and configured dimensions in every export format', () => {

@@ -140,7 +140,7 @@ export interface AuditTrendProfileStatisticsQuery {
   offset: number;
   limit: number;
   format: 'json' | 'ndjson' | 'csv' | null;
-  view: 'full' | 'summary' | 'daily' | null;
+  view: 'full' | 'summary' | 'daily' | 'changes' | null;
 }
 
 export type AuditTrendProfileOutcome = 'success' | 'rejected' | 'failed';
@@ -344,7 +344,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
     invalid('审计趋势档案统计格式无效');
   }
   const viewValue = params.get('view');
-  if (viewValue !== null && (!['full', 'summary', 'daily'].includes(viewValue) || formatValue === null)) {
+  if (viewValue !== null && (!['full', 'summary', 'daily', 'changes'].includes(viewValue) || formatValue === null)) {
     invalid('审计趋势档案统计导出视图无效');
   }
   const thresholdPercentagePoints = thresholdValue === null ? 0 : Number(thresholdValue);

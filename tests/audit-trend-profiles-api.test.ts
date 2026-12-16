@@ -173,6 +173,13 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   const compactCsvText = await compactCsv.text();
   assert.match(compactCsvText, /""dailyRows"":0/);
   assert.doesNotMatch(compactCsvText, /\r\ndaily,/);
+  const changesNdjson = await admin.read('/api/audit/trends/profiles/statistics?format=ndjson&view=changes');
+  assert.equal(changesNdjson.status, 200);
+  const changesLines = (await changesNdjson.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(changesLines[0].exportManifest.view, 'changes');
+  assert.ok(changesLines.some((line: any) => line.type === 'profile' && line.id === 'failed-imports'));
+  assert.equal(changesLines.at(-1).type, 'change');
+  assert.match(changesNdjson.headers.get('X-Subhub-Audit-Trend-Profile-Statistics-SHA256') || '', /^[0-9a-f]{64}$/);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?view=summary')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?format=csv&view=compact')).status, 400);
   const metricStatistics = await admin.read('/api/audit/trends/profiles/statistics?trendMetric=success');
@@ -533,6 +540,24 @@ test('trend profile comparisons are admin-only, share a window, and export integ
   assert.match(await emptyComparisonCsv.text(), /delta_count.*delta_percentage_points/);
   assert.equal((await admin.read('/api/audit/trends/profiles/compare?leftId=left-profile')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/compare?leftId=left-profile&rightId=missing')).status, 404);
+
+  const secondPair = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'create',
+    expectedStateRevision: 2, id: 'second-pair', name: 'Second pair', leftId: 'left-profile', rightId: 'right-profile' });
+  assert.equal(secondPair.status, 200);
+  const deleteCommand = { action: 'delete-many', expectedStateRevision: 3, confirmed: true,
+    comparisons: [{ id: 'saved-pair', expectedRevision: 2 }, { id: 'second-pair', expectedRevision: 1 }] };
+  const rejectedDelete = await admin.request('/api/audit/trends/profiles/comparisons', { ...deleteCommand,
+    comparisons: [{ id: 'saved-pair', expectedRevision: 2 }, { id: 'second-pair', expectedRevision: 2 }] });
+  assert.equal(rejectedDelete.status, 409);
+  assert.equal(((await (await admin.read('/api/audit/trends/profiles/comparisons')).json() as any).total), 2);
+  const unconfirmedDelete = await admin.request('/api/audit/trends/profiles/comparisons', { ...deleteCommand, confirmed: false });
+  assert.equal(unconfirmedDelete.status, 400);
+  const deletedComparisons = await admin.request('/api/audit/trends/profiles/comparisons', deleteCommand);
+  assert.equal(deletedComparisons.status, 200);
+  const deletedBody = await deletedComparisons.json() as any;
+  assert.deepEqual(deletedBody.result.deleted.map((comparison: any) => comparison.id), ['saved-pair', 'second-pair']);
+  assert.equal(deletedBody.state.revision, 4);
+  assert.equal(((await (await admin.read('/api/audit/trends/profiles/comparisons')).json() as any).total), 0);
 });
 
 test('trend profiles persist atomically in Durable Object storage and survive coordinator restart', async () => {

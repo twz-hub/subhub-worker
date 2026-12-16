@@ -220,7 +220,33 @@ export function manageAuditTrendComparisons(input: unknown, commandInput: unknow
     const state: AuditTrendComparisonState = { version: 1, revision: read.state.revision + 1,
       comparisons: read.state.comparisons.map(definition => updates.get(definition.id) ?? definition) };
     return { state, changed: true, result: { action, updated: targets.map(target => target.updated), stateRevision: state.revision } };
+  } else if (action === 'delete-many') {
+    commandRecord(command, [...baseCommandKeys, 'confirmed', 'comparisons']);
+    if (command.confirmed !== true || !Array.isArray(command.comparisons) || command.comparisons.length < 1 ||
+        command.comparisons.length > AUDIT_TREND_COMPARISON_LIMITS.comparisons) {
+      invalid('批量删除必须明确确认并包含有效比较');
+    }
+    if (read.state.revision >= Number.MAX_SAFE_INTEGER) invalid('审计趋势比较状态版本已达上限');
+    const targets: AuditTrendComparisonDefinition[] = [];
+    const targetIds = new Set<string>();
+    for (const value of command.comparisons) {
+      if (!isRecord(value) || Object.keys(value).some(key => !['id', 'expectedRevision'].includes(key)) ||
+          typeof value.id !== 'string' || !idPattern.test(value.id) || !isInteger(value.expectedRevision, 1)) {
+        invalid('审计趋势比较批量删除项目无效');
+      }
+      if (targetIds.has(value.id)) invalid('审计趋势比较批量删除编号重复');
+      targetIds.add(value.id);
+      const current = read.state.comparisons.find(definition => definition.id === value.id);
+      if (!current) invalid('审计趋势比较编号不存在');
+      if (current.revision !== value.expectedRevision) invalid('审计趋势比较版本冲突，请刷新后重试');
+      targets.push(current);
+    }
+    const deletedIds = new Set(targets.map(target => target.id));
+    const state: AuditTrendComparisonState = { version: 1, revision: read.state.revision + 1,
+      comparisons: read.state.comparisons.filter(definition => !deletedIds.has(definition.id)) };
+    return { state, changed: true, result: { action, deleted: targets, stateRevision: state.revision } };
   } else invalid('审计趋势比较操作无效');
+  if (read.state.revision >= Number.MAX_SAFE_INTEGER) invalid('审计趋势比较状态版本已达上限');
   const state: AuditTrendComparisonState = { version: 1, revision: read.state.revision + 1, comparisons };
   return { state, changed: true, result };
 }

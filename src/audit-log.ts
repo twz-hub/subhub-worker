@@ -185,15 +185,19 @@ export function auditTimeRange(since: string | null, until: string | null, nowMs
 
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
-  const allowed = new Set(['since', 'until', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'idFrom', 'idThrough',
+  const allowed = new Set(['since', 'until', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
+    'statusClass', 'idFrom', 'idThrough',
     ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
   url.searchParams.forEach((_value, key) => {
     if (!allowed.delete(key)) throw invalid();
   });
   const since = url.searchParams.get('since'), until = url.searchParams.get('until');
-  const action = url.searchParams.get('action'), actionPrefix = url.searchParams.get('actionPrefix'), outcome = url.searchParams.get('outcome');
+  const action = url.searchParams.get('action'), actionsText = url.searchParams.get('actions');
+  const actionPrefix = url.searchParams.get('actionPrefix'), outcome = url.searchParams.get('outcome');
+  const outcomesText = url.searchParams.get('outcomes');
   const statusText = url.searchParams.get('status');
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
+  const statusesText = url.searchParams.get('statuses');
   const statusClass = url.searchParams.get('statusClass');
   const expiring = mode === 'export' ? url.searchParams.get('expiring') : null;
   if (expiring !== null && expiring !== '24h') throw invalid();
@@ -206,16 +210,43 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   const idThrough = parseIdBound(url.searchParams.get('idThrough'));
   if (idFrom !== null && idThrough !== null && idFrom > idThrough) throw invalid();
   const { sinceMs, untilMs } = auditTimeRange(since, until, nowMs, invalid);
+  const parseSet = <T extends string>(text: string | null, maximum: number, allowedValues: readonly T[]): T[] | null => {
+    if (text === null) return null;
+    const requested = text.split(',');
+    if (requested.length < 1 || requested.length > maximum || requested.some(value => !allowedValues.includes(value as T)) ||
+        new Set(requested).size !== requested.length) throw invalid();
+    const selected = new Set(requested as T[]);
+    return allowedValues.filter(value => selected.has(value));
+  };
+  const selectedActions = actionsText === null ? null : actionsText.split(',');
+  if (selectedActions !== null && (selectedActions.length < 1 || selectedActions.length > 8 ||
+      selectedActions.some(action => !isAuditedAction(action)) || new Set(selectedActions).size !== selectedActions.length)) {
+    throw invalid();
+  }
+  selectedActions?.sort();
+  const selectedOutcomes = parseSet(outcomesText, 3, ['success', 'rejected', 'failed'] as const);
+  const statusValues = statusesText === null ? null : statusesText.split(',');
+  const selectedStatuses = statusValues === null ? null : statusValues.map(value => {
+    if (!/^(?:[1-5]\d\d)$/.test(value)) throw invalid();
+    return Number(value);
+  }).sort((first, second) => first - second);
+  if (selectedStatuses !== null && (selectedStatuses.length < 1 || selectedStatuses.length > 10 ||
+      new Set(selectedStatuses).size !== selectedStatuses.length)) throw invalid();
   const validActionPrefix = actionPrefix === null ||
     /^(?:GET|POST|ALARM) \/api\/[A-Za-z0-9/_-]{0,120}$/.test(actionPrefix) &&
     [...actions].some(candidate => candidate.startsWith(actionPrefix));
-  if (action !== null && !actions.has(action) || !validActionPrefix || outcome !== null && !['success', 'rejected', 'failed'].includes(outcome) ||
-      statusText !== null && status === null || statusClass !== null && !/^[2-5]xx$/.test(statusClass)) throw invalid();
+  if (action !== null && !actions.has(action) || actionsText !== null && action !== null || !validActionPrefix ||
+      outcome !== null && !['success', 'rejected', 'failed'].includes(outcome) ||
+      outcomesText !== null && outcome !== null || statusText !== null && status === null ||
+      statusesText !== null && status !== null || statusClass !== null && !/^[2-5]xx$/.test(statusClass) ||
+      status !== null && statusClass !== null && `${Math.floor(status / 100)}xx` !== statusClass) throw invalid();
   const retained = normalizeAuditLog(input, nowMs).entries;
   const entries = retained.filter(entry => {
     if (idFrom !== null && entry.id < idFrom || idThrough !== null && entry.id > idThrough) return false;
-    if (action !== null && entry.action !== action || actionPrefix !== null && !entry.action.startsWith(actionPrefix) ||
-        outcome !== null && entry.outcome !== outcome || status !== null && entry.status !== status ||
+    if (action !== null && entry.action !== action || selectedActions !== null && !selectedActions.includes(entry.action) ||
+        actionPrefix !== null && !entry.action.startsWith(actionPrefix) || outcome !== null && entry.outcome !== outcome ||
+        selectedOutcomes !== null && !selectedOutcomes.includes(entry.outcome) || status !== null && entry.status !== status ||
+        selectedStatuses !== null && !selectedStatuses.includes(entry.status) ||
         statusClass !== null && Math.floor(entry.status / 100) !== Number(statusClass[0])) return false;
     if (expiring === '24h' && nowMs - Date.parse(entry.at) < AUDIT_RETENTION_MS - 86_400_000) return false;
     if (sinceMs === null && untilMs === null) return true;
@@ -223,8 +254,11 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
     return (sinceMs === null || at >= sinceMs) && (untilMs === null || at <= untilMs);
   });
   const filters = { ...(mode === 'export' || since !== null ? { since } : {}), ...(until === null ? {} : { until }), action,
+    ...(selectedActions === null ? {} : { actions: selectedActions }),
     ...(actionPrefix === null ? {} : { actionPrefix }), outcome,
+    ...(selectedOutcomes === null ? {} : { outcomes: selectedOutcomes }),
     ...(status === null ? {} : { status }), ...(statusClass === null ? {} : { statusClass }),
+    ...(selectedStatuses === null ? {} : { statuses: selectedStatuses }),
     ...(idFrom === null ? {} : { idFrom }), ...(idThrough === null ? {} : { idThrough }),
     ...(expiring === null ? {} : { expiring }) };
   return { retained, entries, filters };

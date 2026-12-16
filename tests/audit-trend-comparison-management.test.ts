@@ -115,6 +115,41 @@ test('bulk updates reject invalid or stale targets without partially changing th
   /版本冲突/);
 });
 
+test('confirmed bulk comparison deletion preflights every item and commits one state revision', () => {
+  const original = twoComparisonsState();
+  const deleted = manageAuditTrendComparisons(original, { action: 'delete-many', expectedStateRevision: 2,
+    confirmed: true, comparisons: [
+      { id: 'one', expectedRevision: 1 },
+      { id: 'two', expectedRevision: 1 },
+    ] }, now + 1_000);
+
+  assert.equal(deleted.changed, true);
+  assert.equal(deleted.state.revision, 3);
+  assert.deepEqual(deleted.state.comparisons, []);
+  assert.deepEqual(deleted.result, { action: 'delete-many', deleted: original.comparisons, stateRevision: 3 });
+  assert.equal(readAuditTrendComparisons(original, now).state.comparisons.length, 2);
+});
+
+test('bulk comparison deletion rejects stale, duplicate, missing, or unconfirmed targets atomically', () => {
+  const commands = [
+    { confirmed: false, comparisons: [{ id: 'one', expectedRevision: 1 }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1 }, { id: 'one', expectedRevision: 1 }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1 }, { id: 'missing', expectedRevision: 1 }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1 }, { id: 'two', expectedRevision: 2 }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1, name: 'extra' }] },
+  ];
+  const expectedErrors = [/确认/, /重复/, /编号不存在/, /版本冲突/, /项目无效/];
+  for (const [index, command] of commands.entries()) {
+    const state = twoComparisonsState();
+    const snapshot = structuredClone(state);
+    assert.throws(() => manageAuditTrendComparisons(state, { action: 'delete-many', expectedStateRevision: 2,
+      ...command }, now + 1), expectedErrors[index]);
+    assert.deepEqual(state, snapshot);
+  }
+  assert.throws(() => manageAuditTrendComparisons(twoComparisonsState(), { action: 'delete-many',
+    expectedStateRevision: 1, confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1 }] }, now + 1), /版本冲突/);
+});
+
 test('compare management rejects malformed writes and refuses to overwrite corrupt state', () => {
   assert.throws(() => manageAuditTrendComparisons(null,
     { action: 'create', expectedStateRevision: 0, id: 'same', name: 'Bad', leftId: 'same', rightId: 'same' }, now), /编号无效/);
