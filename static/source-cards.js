@@ -41,6 +41,9 @@
   const REPORT_FILTER_PRESET_SIZE = 4096;
   const REPORT_FILTER_USAGE_SCHEMA = 'subhub.report-filter-preset-usage.v1';
   const REPORT_FILTER_USAGE_LIMIT = REPORT_FILTER_PRESET_LIMIT;
+  const REPORT_FILTER_ANALYTICS_SCHEMA = 'subhub.report-filter-preset-analytics.v1';
+  const UNDO_REMINDER_ACTIVITY_SCHEMA = 'subhub.report-template-undo-reminder-activity.v1';
+  const UNDO_REMINDER_ACTIVITY_LIMIT = 30;
   const REPORT_FILTER_PRESET_TRANSFER_SCHEMA = 'subhub.report-filter-presets-transfer.v1';
   const REPORT_FILTER_PRESET_TRANSFER_SIZE = 8192;
   const FILTER_SHARE_PREFIX = 'subhub-filter-preset.v1:';
@@ -60,6 +63,7 @@
   const UNDO_EXPORT_SAVED_COMPARISONS_LIMIT = 8;
   const UNDO_EXPORT_SAVED_COMPARISONS_SIZE = 24 * 1024;
   const UNDO_REMINDER_SCHEMA = 'subhub.report-template-undo-reminders.v1';
+  const UNDO_REMINDER_SEGMENTS_SCHEMA = 'subhub.undo-reminder-threshold-segments.v1';
   const UNDO_REMINDER_SHARE_PREFIX = 'subhub-undo-reminder.v1:';
   const UNDO_EXPORT_HISTORY_LIMIT = 10;
   const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
@@ -727,11 +731,15 @@
     return `共 ${counts.total_batches} 批，完整撤销 ${counts.full_batches} 批，部分撤销 ${counts.partial_batches} 批，实际恢复 ${counts.total_restored_items} 项，撤销时跳过 ${counts.total_skipped_items} 项。`;
   }
 
-  function undoExportHistoryCsv({ filters, records }) {
-    const columns = ['schema', 'version', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches', 'exported_at_utc', 'format', 'result', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
-    const rows = records.map(record => [UNDO_EXPORT_HISTORY_SCHEMA, 2, filters.format, filters.result, filters.from_utc, filters.to_utc,
+  function undoExportHistoryCsv({ filters, filtered_totals, generated_at_utc, records }) {
+    const columns = ['schema', 'version', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches', 'filtered_records', 'filtered_total_batches', 'filtered_full_batches', 'filtered_partial_batches', 'filtered_restored_items', 'filtered_skipped_items', 'generated_at_utc', 'format', 'result', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+    const metadata = [UNDO_EXPORT_HISTORY_SCHEMA, 2, filters.format, filters.result, filters.from_utc, filters.to_utc,
       filters.min_restored, filters.max_restored, filters.min_skipped, filters.max_skipped,
-      filters.min_batches, filters.max_batches, ...columns.slice(12).map(column => record[column])].map(csvCell).join(','));
+      filters.min_batches, filters.max_batches, filtered_totals.records, filtered_totals.total_batches,
+      filtered_totals.full_batches, filtered_totals.partial_batches, filtered_totals.restored_items,
+      filtered_totals.skipped_items, generated_at_utc];
+    const rows = records.map(record => [...metadata, ...columns.slice(metadata.length).map(column => record[column])]
+      .map(csvCell).join(','));
     return `\ufeff${columns.join(',')}\r\n${rows.join('\r\n')}\r\n`;
   }
 
@@ -1688,6 +1696,9 @@
           min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
           min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches },
         filtered_totals: { records: visible.length,
+          total_batches: visible.reduce((sum, record) => sum + record.counts.total_batches, 0),
+          full_batches: visible.reduce((sum, record) => sum + record.counts.full_batches, 0),
+          partial_batches: visible.reduce((sum, record) => sum + record.counts.partial_batches, 0),
           restored_items: visible.reduce((sum, record) => sum + record.counts.total_restored_items, 0),
           skipped_items: visible.reduce((sum, record) => sum + record.counts.total_skipped_items, 0) },
         records: retainedRows(visible),
@@ -2108,9 +2119,9 @@
     const reminderStatistics = create('details');
     reminderStatistics.className = 'source-card-reminder-statistics';
     const reminderStatisticsTitle = create('summary');
-    reminderStatisticsTitle.textContent = '本页提醒统计';
+    reminderStatisticsTitle.textContent = '本机提醒历史与统计';
     const reminderStatisticsHelp = create('p');
-    reminderStatisticsHelp.textContent = '按当前范围核对三项阈值和达标日数。新提醒按连续的范围、指标、阈值和达标数据去重，重复重绘不计数；切换后再次达标可重新计数。最近 30 条仅在本页内存，不代表系统通知或实际送达。';
+    reminderStatisticsHelp.textContent = `按当前范围核对三项阈值和达标日数。新提醒按连续的范围、指标、阈值和达标数据去重，重复重绘不计数；切换后再次达标可重新计数。最近 ${UNDO_REMINDER_ACTIVITY_LIMIT} 条按账号保存在本机浏览器，并记录生成时的周期、窗口和阈值；存储不可用时仅本页保留。它们不代表系统通知或实际送达。`;
     const reminderFilters = create('fieldset');
     reminderFilters.className = 'source-card-reminder-statistics-filters';
     const reminderFiltersLegend = create('legend');
@@ -2137,10 +2148,12 @@
       ['all', '全部操作'], ['presented', '新提醒'], ['acknowledged', '已读'], ['snoozed', '暂缓'], ['resumed', '手动恢复'],
     ]);
     const reminderMetricFilter = reminderFilter('指标', 'metric', [['all', '全部指标'], ...metrics]);
+    const reminderPeriodFilter = reminderFilter('提醒周期', 'period', [['all', '全部周期'], ['window', '趋势窗口'], ['today', '仅今日 UTC']]);
     const reminderFromFilter = reminderFilter('开始 UTC 日期（含）', 'from');
     const reminderToFilter = reminderFilter('结束 UTC 日期（含）', 'to');
     reminderOperationFilter.value = 'all';
     reminderMetricFilter.value = 'all';
+    reminderPeriodFilter.value = 'all';
     const reminderFilterStatus = create('span');
     reminderFilterStatus.setAttribute('role', 'status');
     reminderFilterStatus.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-filter-status';
@@ -2197,7 +2210,7 @@
     reminderDailyTrend.append(reminderDailyLegend, reminderDailyControls, reminderDailyStatus, reminderDailyRows);
     const reminderStatisticsLog = create('ol');
     reminderStatisticsLog.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-log';
-    reminderStatisticsLog.setAttribute('aria-label', '最近提醒状态及手动操作');
+    reminderStatisticsLog.setAttribute('aria-label', '本机最近提醒状态及手动操作，按时间倒序');
     reminderStatisticsLog.tabIndex = 0;
     const reminderStatisticsStatus = create('span');
     reminderStatisticsStatus.id = `source-card-reminder-statistics-${++groupSequence}`;
@@ -2205,9 +2218,10 @@
     reminderStatisticsStatus.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-status';
     const reminderStatisticsExport = action('trend-reminder-statistics-export', '导出提醒统计 JSON', reminderStatisticsStatus);
     const reminderStatisticsCsv = action('trend-reminder-statistics-export-csv', '导出提醒统计 CSV', reminderStatisticsStatus);
-    const reminderStatisticsClear = action('trend-reminder-statistics-clear', '清空本页提醒统计', reminderStatisticsStatus);
+    const reminderStatisticsReload = action('trend-reminder-statistics-reload', '重新读取本机提醒历史', reminderStatisticsStatus);
+    const reminderStatisticsClear = action('trend-reminder-statistics-clear', '清空本机提醒历史', reminderStatisticsStatus);
     const reminderStatisticsActions = create('div');
-    reminderStatisticsActions.append(reminderStatisticsExport, reminderStatisticsCsv, reminderStatisticsClear);
+    reminderStatisticsActions.append(reminderStatisticsExport, reminderStatisticsCsv, reminderStatisticsReload, reminderStatisticsClear);
     reminderStatistics.append(reminderStatisticsTitle, reminderStatisticsHelp, reminderStatisticsTotals,
       reminderFilters, reminderStatisticsRows, reminderDailyTrend, reminderStatisticsLog, reminderStatisticsActions, reminderStatisticsStatus);
     const preferences = create('details');
@@ -2317,6 +2331,92 @@
     let checkedReminderMetrics = [];
     const reminderEvents = [];
     const reminderCounts = { presented: 0, acknowledged: 0, snoozed: 0, resumed: 0 };
+    const reminderActivityKey = preferenceKey
+      ? `${UNDO_REMINDER_ACTIVITY_SCHEMA}.${preferenceKey.slice(UNDO_REMINDER_SCHEMA.length + 1)}` : '';
+    let reminderActivitySnapshot;
+    let reminderActivityConflict = false;
+    let reminderActivityUnavailable = false;
+
+    function clearReminderCounts() {
+      for (const operation of reminderActionLabels.keys()) reminderCounts[operation] = 0;
+    }
+
+    function validReminderActivity(data) {
+      return data && Object.keys(data).length === 2 && data.schema === UNDO_REMINDER_ACTIVITY_SCHEMA &&
+        Array.isArray(data.entries) && data.entries.length <= UNDO_REMINDER_ACTIVITY_LIMIT &&
+        data.entries.every(event => event && Object.keys(event).length === 11 &&
+          typeof event.at_utc === 'string' && Number.isFinite(Date.parse(event.at_utc)) &&
+          new Date(event.at_utc).toISOString() === event.at_utc && reminderActionLabels.has(event.operation) &&
+          metrics.has(event.metric) && thresholdOptions.has(String(event.threshold)) &&
+          ['window', 'today'].includes(event.period) && [7, 30].includes(event.window_days) &&
+          [1, 2, 3, 5].includes(event.required_streak) && integer(event.consecutive_days) &&
+          integer(event.matched_days) && Array.isArray(event.streak_dates) && event.streak_dates.length <= 30 &&
+          event.streak_dates.every(date => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+            Number.isFinite(Date.parse(`${date}T00:00:00.000Z`)) && new Date(`${date}T00:00:00.000Z`).toISOString().slice(0, 10) === date) &&
+          event.limits && Object.keys(event.limits).length === metrics.size && [...metrics.keys()].every(metric => thresholdOptions.has(event.limits[metric]))) &&
+        data.entries.every((event, index, entries) => index === 0 || Date.parse(entries[index - 1].at_utc) >= Date.parse(event.at_utc));
+    }
+
+    function readReminderActivity(message = '') {
+      reminderEvents.length = 0;
+      clearReminderCounts();
+      reminderActivitySnapshot = undefined;
+      reminderActivityConflict = false;
+      reminderActivityUnavailable = false;
+      try {
+        if (!reminderActivityKey) throw new Error();
+        const raw = globalThis.localStorage.getItem(reminderActivityKey);
+        reminderActivitySnapshot = raw;
+        if (raw !== null) {
+          if (typeof raw !== 'string' || raw.length > 16 * 1024) throw new Error();
+          const data = JSON.parse(raw);
+          if (!validReminderActivity(data)) throw new Error();
+          reminderEvents.push(...data.entries);
+          for (const event of reminderEvents) reminderCounts[event.operation]++;
+        }
+        reminderStatisticsStatus.textContent = message || (reminderEvents.length
+          ? `已读取本机最近 ${reminderEvents.length} 条提醒历史。` : '暂无本机提醒历史。');
+        return true;
+      } catch {
+        reminderActivityUnavailable = true;
+        reminderActivitySnapshot = undefined;
+        reminderStatisticsStatus.textContent = reminderActivityKey
+          ? '本机提醒历史不可读或格式无效；原数据保留，本页新事件不会覆盖它。'
+          : '未设置账号隔离的历史存储位置；提醒流水只保留在本页。';
+        return false;
+      }
+    }
+
+    function persistReminderActivity() {
+      if (!reminderActivityKey || reminderActivitySnapshot === undefined || reminderActivityConflict || reminderActivityUnavailable) {
+        reminderStatisticsStatus.textContent = reminderActivityConflict
+          ? '其他标签页已更改本机提醒历史；本页没有覆盖它，请重新读取后继续。'
+          : '本机提醒历史不可用；新事件仅保留在本页。';
+        return false;
+      }
+      const data = { schema: UNDO_REMINDER_ACTIVITY_SCHEMA, entries: reminderEvents };
+      const raw = JSON.stringify(data);
+      if (raw.length > 16 * 1024 || !validReminderActivity(data)) {
+        reminderStatisticsStatus.textContent = '提醒历史超出本机保存限制；现有本机历史未更改。';
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(reminderActivityKey) !== reminderActivitySnapshot) {
+          reminderActivityConflict = true;
+          reminderStatisticsStatus.textContent = '其他标签页已更改本机提醒历史；本页没有覆盖它，请重新读取后继续。';
+          return false;
+        }
+        globalThis.localStorage.setItem(reminderActivityKey, raw);
+        reminderActivitySnapshot = raw;
+        reminderActivityUnavailable = false;
+        reminderStatisticsStatus.textContent = `已保存最近 ${reminderEvents.length} 条提醒历史到本机浏览器。`;
+        return true;
+      } catch {
+        reminderActivityUnavailable = true;
+        reminderStatisticsStatus.textContent = '无法保存本机提醒历史；新事件仅保留在本页。';
+        return false;
+      }
+    }
 
     function recordReminderActivity(operation) {
       const metric = trendMetric.value;
@@ -2326,10 +2426,14 @@
       reminderEvents.unshift({ at_utc: new Date(Date.now()).toISOString(), operation, metric,
         threshold: checked.threshold, required_streak: checked.required_streak,
         consecutive_days: checked.consecutive_days, matched_days: checked.matched_days,
-        streak_dates: [...checked.streak_dates] });
-      reminderEvents.splice(30);
+        streak_dates: [...checked.streak_dates], period: draft.period, window_days: Number(trendDays.value),
+        limits: { ...draft.limits } });
+      reminderEvents.splice(UNDO_REMINDER_ACTIVITY_LIMIT);
       clearingReminderStatistics = false;
+      persistReminderActivity();
     }
+
+    readReminderActivity();
 
     function reminderDateValue(input) {
       if (input.validity?.badInput) return NaN;
@@ -2345,10 +2449,12 @@
       const reversed = from !== null && to !== null && from > to;
       const valid = !Number.isNaN(from) && !Number.isNaN(to) && !reversed &&
         (reminderOperationFilter.value === 'all' || reminderActionLabels.has(reminderOperationFilter.value)) &&
-        (reminderMetricFilter.value === 'all' || metrics.has(reminderMetricFilter.value));
+        (reminderMetricFilter.value === 'all' || metrics.has(reminderMetricFilter.value)) &&
+        ['all', 'window', 'today'].includes(reminderPeriodFilter.value);
       reminderFromFilter.setAttribute('aria-invalid', String(Number.isNaN(from) || reversed));
       reminderToFilter.setAttribute('aria-invalid', String(Number.isNaN(to) || reversed));
       return valid ? { operation: reminderOperationFilter.value, metric: reminderMetricFilter.value,
+        period: reminderPeriodFilter.value,
         from, to: to === null ? null : to + DAY, start: reminderFromFilter.value || null, end: reminderToFilter.value || null } : null;
     }
 
@@ -2357,7 +2463,8 @@
       return reminderEvents.filter(event => {
         const timestamp = Date.parse(event.at_utc);
         return (criteria.operation === 'all' || event.operation === criteria.operation) &&
-          (criteria.metric === 'all' || event.metric === criteria.metric) && Number.isFinite(timestamp) &&
+          (criteria.metric === 'all' || event.metric === criteria.metric) &&
+          (criteria.period === 'all' || event.period === criteria.period) && Number.isFinite(timestamp) &&
           (criteria.from === null || timestamp >= criteria.from) && (criteria.to === null || timestamp < criteria.to);
       });
     }
@@ -2411,14 +2518,14 @@
     }
 
     function renderReminderStatistics() {
-      reminderStatistics.hidden = trend.hidden;
+      reminderStatistics.hidden = trend.hidden && !reminderEvents.length;
       const criteria = reminderEventFilter();
       const events = filteredReminderEvents(criteria);
       const counts = Object.fromEntries([...reminderActionLabels.keys()].map(operation =>
         [operation, events.filter(event => event.operation === operation).length]));
       reminderStatisticsTotals.textContent = [...reminderActionLabels].map(([operation, label]) => `${label} ${counts[operation]}`).join(' · ');
       reminderFilterStatus.textContent = criteria
-        ? `显示 ${events.length}/${reminderEvents.length} 条最近流水（最多保留 30 条），日期按 UTC 首尾含日。`
+        ? `显示 ${events.length}/${reminderEvents.length} 条最近流水（最多保留 ${UNDO_REMINDER_ACTIVITY_LIMIT} 条），按操作、指标、周期和 UTC 首尾含日筛选。`
         : '日期无效或范围倒置；修正日期后才能查看和导出。';
       reminderStatisticsRows.replaceChildren(...checkedReminderMetrics.filter(row =>
         reminderMetricFilter.value === 'all' || row.metric === reminderMetricFilter.value).map(row => {
@@ -2429,14 +2536,15 @@
       }));
       reminderStatisticsLog.replaceChildren(...events.map(event => {
         const item = create('li');
-        item.textContent = `${event.at_utc.replace('T', ' ').replace('Z', ' UTC')} · ${reminderActionLabels.get(event.operation)} · ${metrics.get(event.metric)} ≥ ${event.threshold} · 连续 ${event.required_streak} 日条件 · 范围内最长 ${event.consecutive_days} 日连续达标 · ${event.streak_dates.join('、')} · 共 ${event.matched_days} 日达标`;
+        const period = event.period === 'today' ? '仅今日 UTC' : `近 ${event.window_days} 日窗口`;
+        item.textContent = `${event.at_utc.replace('T', ' ').replace('Z', ' UTC')} · ${reminderActionLabels.get(event.operation)} · ${period} · ${metrics.get(event.metric)} ≥ ${event.threshold} · 连续 ${event.required_streak} 日条件 · 范围内最长 ${event.consecutive_days} 日连续达标 · ${event.streak_dates.join('、')} · 共 ${event.matched_days} 日达标`;
         return item;
       }));
       renderReminderDailyTrend(events, criteria);
       reminderStatisticsExport.disabled = reminderStatisticsCsv.disabled = !current() || !criteria || !events.length;
       reminderFilterReset.disabled = !current();
       reminderStatisticsClear.disabled = !current() || !reminderEvents.length;
-      reminderStatisticsClear.textContent = clearingReminderStatistics ? '再次确认清空提醒统计' : '清空本页提醒统计';
+      reminderStatisticsClear.textContent = clearingReminderStatistics ? '再次确认清空提醒历史' : '清空本机提醒历史';
     }
 
     function exportReminderDailyTrend(format) {
@@ -2449,7 +2557,7 @@
         window_days: Number(reminderDailyWindow.value), anchor_date_utc: rows.at(-1).date_utc,
         metric: reminderDailyMetric.value,
         filters: { operation: criteria.operation, metric: criteria.metric,
-          start_date_utc: criteria.start, end_date_utc: criteria.end }, rows };
+          period: criteria.period, start_date_utc: criteria.start, end_date_utc: criteria.end }, rows };
       const toCsv = report => {
         const columns = ['date_utc', 'events', 'presented', 'acknowledged', 'snoozed', 'resumed'];
         const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
@@ -2466,10 +2574,29 @@
     }
 
     function resetReminderStatistics() {
+      if (reminderActivityKey && !reminderActivityUnavailable) {
+        if (reminderActivitySnapshot === undefined) return false;
+        try {
+          if (globalThis.localStorage.getItem(reminderActivityKey) !== reminderActivitySnapshot) {
+            reminderActivityConflict = true;
+            reminderStatisticsStatus.textContent = '本机提醒历史已由其他标签页更改；没有清空，请重新读取后再试。';
+            return false;
+          }
+          globalThis.localStorage.removeItem(reminderActivityKey);
+          reminderActivitySnapshot = null;
+        } catch {
+          reminderStatisticsStatus.textContent = '无法清空本机提醒历史；当前统计保持不变。';
+          return false;
+        }
+      }
       reminderEvents.length = 0;
-      for (const operation of reminderActionLabels.keys()) reminderCounts[operation] = 0;
+      clearReminderCounts();
       clearingReminderStatistics = false;
-      reminderStatisticsStatus.textContent = '';
+      reminderActivityConflict = false;
+      reminderStatisticsStatus.textContent = reminderActivityUnavailable
+        ? '已清空本页提醒流水；浏览器存储不可用，外部历史未更改。'
+        : '已清空本机提醒历史；阈值偏好、已读与暂缓状态保持不变。';
+      return true;
     }
 
     function exportReminderStatistics(format) {
@@ -2479,21 +2606,25 @@
       if (!current() || button.disabled || !button.isConnected || !criteria || !events.length || !unchanged('导出提醒统计')) return;
       const counts = Object.fromEntries([...reminderActionLabels.keys()].map(operation =>
         [operation, events.filter(event => event.operation === operation).length]));
-      const data = { schema: 'subhub.undo-reminder-statistics.v1', version: 1,
+      const data = { schema: 'subhub.undo-reminder-statistics.v1', version: 2,
         period: draft.period, window_days: Number(trendDays.value),
-        filters: { operation: criteria.operation, metric: criteria.metric, start_date_utc: criteria.start, end_date_utc: criteria.end },
-        counts, metrics: checkedReminderMetrics.filter(row => criteria.metric === 'all' || row.metric === criteria.metric).map(row => ({ ...row })),
+        activity_retention: { scope: '当前账号本机浏览器', limit: UNDO_REMINDER_ACTIVITY_LIMIT,
+          persisted: Boolean(reminderActivityKey && !reminderActivityUnavailable && !reminderActivityConflict) },
+        filters: { operation: criteria.operation, metric: criteria.metric, period: criteria.period,
+          start_date_utc: criteria.start, end_date_utc: criteria.end },
+        counts, current_metrics: checkedReminderMetrics.filter(row => criteria.metric === 'all' || row.metric === criteria.metric).map(row => ({ ...row })),
         recent_events: events.map(event => ({ ...event })) };
       try {
         const toCsv = report => {
-          const columns = ['at_utc', 'operation', 'metric', 'threshold', 'required_streak', 'consecutive_days', 'matched_days', 'streak_dates'];
+          const columns = ['at_utc', 'operation', 'metric', 'threshold', 'required_streak', 'consecutive_days', 'matched_days',
+            'period', 'window_days', 'limits', 'streak_dates'];
           const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
           return `\ufeff${columns.join(',')}\r\n${report.recent_events.map(event => columns.map(column =>
-            cell(Array.isArray(event[column]) ? event[column].join('|') : event[column])).join(',')).join('\r\n')}\r\n`;
+            cell(Array.isArray(event[column]) ? event[column].join('|') : typeof event[column] === 'object' ? JSON.stringify(event[column]) : event[column])).join(',')).join('\r\n')}\r\n`;
         };
         const started = downloadExport(format, data, 'subhub-undo-reminder-statistics', toCsv);
         reminderStatisticsStatus.textContent = started
-          ? `已发起筛选内 ${events.length} 条提醒流水 ${format.toUpperCase()} 下载，不含账号、模板名、分组或撤销标识。`
+          ? `已发起筛选内 ${events.length} 条提醒流水 ${format.toUpperCase()} 下载，含每条事件的条件快照，不含账号、模板名、分组或撤销标识。`
           : '当前浏览器不支持下载。';
       } catch {
         reminderStatisticsStatus.textContent = '提醒统计导出失败，请检查下载权限后重试。';
@@ -2501,13 +2632,19 @@
     }
     reminderStatisticsExport.addEventListener('click', () => exportReminderStatistics('json'));
     reminderStatisticsCsv.addEventListener('click', () => exportReminderStatistics('csv'));
+    reminderStatisticsReload.addEventListener('click', () => {
+      if (!current() || reminderStatisticsReload.disabled) return;
+      readReminderActivity('已重新读取本机提醒历史。');
+      renderReminderStatistics();
+      reminderStatisticsTitle.focus();
+    });
     reminderDailyJson.addEventListener('click', () => exportReminderDailyTrend('json'));
     reminderDailyCsv.addEventListener('click', () => exportReminderDailyTrend('csv'));
     reminderSegmentsJson.addEventListener('click', () => exportReminderSegments('json'));
     reminderSegmentsCsv.addEventListener('click', () => exportReminderSegments('csv'));
     reminderDailyWindow.addEventListener('change', renderReminderStatistics);
     reminderDailyMetric.addEventListener('change', renderReminderStatistics);
-    for (const input of [reminderOperationFilter, reminderMetricFilter, reminderFromFilter, reminderToFilter]) {
+    for (const input of [reminderOperationFilter, reminderMetricFilter, reminderPeriodFilter, reminderFromFilter, reminderToFilter]) {
       input.addEventListener('change', () => {
         clearingReminderStatistics = false;
         renderReminderStatistics();
@@ -2517,6 +2654,7 @@
     reminderFilterReset.addEventListener('click', () => {
       reminderOperationFilter.value = 'all';
       reminderMetricFilter.value = 'all';
+      reminderPeriodFilter.value = 'all';
       reminderFromFilter.value = reminderToFilter.value = '';
       renderReminderStatistics();
       reminderOperationFilter.focus();
@@ -2525,13 +2663,19 @@
       if (!current() || reminderStatisticsClear.disabled || !reminderStatisticsClear.isConnected || !unchanged('清空提醒统计')) return;
       if (!clearingReminderStatistics) {
         clearingReminderStatistics = true;
-        reminderStatisticsStatus.textContent = '再次点击清空本页提醒计数和操作流水，阈值偏好、已读与暂缓状态保持不变。';
+        reminderStatisticsStatus.textContent = '再次点击清空本机提醒历史；阈值偏好、已读与暂缓状态保持不变。';
         renderReminderStatistics();
         return;
       }
-      resetReminderStatistics();
+      if (!resetReminderStatistics()) {
+        clearingReminderStatistics = false;
+        renderReminderStatistics();
+        return;
+      }
       renderReminderStatistics();
-      reminderStatisticsStatus.textContent = '已清空提醒统计；当前提醒状态和偏好未改变。';
+      reminderStatisticsStatus.textContent = reminderActivityUnavailable
+        ? '已清空本页提醒流水；当前提醒状态和偏好未改变。'
+        : '已清空本机提醒历史；当前提醒状态和偏好未改变。';
       reminderStatisticsTitle.focus();
     });
     reminderStatistics.addEventListener('keydown', event => {
@@ -2540,7 +2684,7 @@
       event.stopPropagation();
       clearingReminderStatistics = false;
       renderReminderStatistics();
-      reminderStatisticsStatus.textContent = '已取消清空提醒统计。';
+      reminderStatisticsStatus.textContent = '已取消清空提醒历史。';
       reminderStatisticsClear.focus();
     });
     reminderStatistics.addEventListener('toggle', () => {
@@ -2734,6 +2878,7 @@
     loadSettings();
 
     function reminderSegmentData(rows) {
+      const requiredStreak = draft.period === 'today' ? 1 : Number(draft.streak);
       return [...metrics].map(([metric, label]) => {
         const thresholdValue = Number(draft.limits[metric] || 0);
         const segments = [];
@@ -2742,6 +2887,7 @@
           if (currentSegment) {
             currentSegment.days = currentSegment.values.length;
             currentSegment.peak = Math.max(...currentSegment.values);
+            currentSegment.qualifies = currentSegment.days >= requiredStreak;
             delete currentSegment.values;
             segments.push(currentSegment);
             currentSegment = null;
@@ -2756,7 +2902,9 @@
         }
         finish();
         const longest = segments.reduce((best, segment) => segment.days > (best?.days || 0) ? segment : best, null);
-        return { metric, label, threshold: thresholdValue, matched_days: segments.reduce((sum, segment) => sum + segment.days, 0),
+        return { metric, label, threshold: thresholdValue, required_streak: requiredStreak,
+          qualifying_segments: segments.filter(segment => segment.qualifies).length,
+          matched_days: segments.reduce((sum, segment) => sum + segment.days, 0),
           first_match_date_utc: segments[0]?.start_date_utc || null, last_match_date_utc: segments.at(-1)?.end_date_utc || null,
           longest_streak: longest?.days || 0, segments };
       });
@@ -2778,14 +2926,15 @@
         row.append(title, summary);
         for (const segment of item.segments) {
           const detail = create('span');
-          detail.textContent = `连续段 ${segment.start_date_utc} 至 ${segment.end_date_utc} UTC · ${segment.days} 天 · 峰值 ${segment.peak}`;
+          detail.textContent = `连续段 ${segment.start_date_utc} 至 ${segment.end_date_utc} UTC · ${segment.days} 天 · 峰值 ${segment.peak} · ${segment.qualifies ? '满足提醒连续条件' : `短于 ${item.required_streak} 日提醒条件`}`;
           row.appendChild(detail);
         }
         return row;
       }));
       const active = data.filter(item => item.segments.length);
+      const qualifying = data.reduce((sum, item) => sum + item.qualifying_segments, 0);
       reminderSegmentsStatus.textContent = !hasRows ? '' : active.length
-        ? `${active.length} 项指标存在达标段；最近达标段按 UTC 日期排序，缺失日期会断开连续段。`
+        ? `${active.length} 项指标存在阈值段，其中 ${qualifying} 段满足提醒连续条件（${draft.period === 'today' ? 1 : draft.streak} 日）；缺失日期会断开连续段。`
         : '当前趋势范围没有超过已配置阈值的连续日期段。';
       reminderSegmentsJson.disabled = reminderSegmentsCsv.disabled = !current() || !hasRows || !active.length;
       return data;
@@ -2794,18 +2943,22 @@
     function exportReminderSegments(format) {
       const trendRowsForExport = undoTrendRows();
       const rows = draft.period === 'today' ? trendRowsForExport.slice(-1) : trendRowsForExport;
-      const dataRows = reminderSegmentData(rows).flatMap(item => item.segments.map((segment, index) => ({
-        metric: item.metric, threshold: item.threshold, segment_index: index + 1,
+      const segmentMetrics = reminderSegmentData(rows);
+      const dataRows = segmentMetrics.flatMap(item => item.segments.map((segment, index) => ({
+        metric: item.metric, threshold: item.threshold, required_streak: item.required_streak,
+        qualifies: segment.qualifies, segment_index: index + 1,
         start_date_utc: segment.start_date_utc, end_date_utc: segment.end_date_utc,
         days: segment.days, peak: segment.peak,
       })));
       const button = format === 'json' ? reminderSegmentsJson : reminderSegmentsCsv;
       if (!current() || button.disabled || !dataRows.length || !unchanged('导出达标段')) return;
-      const data = { schema: 'subhub.undo-reminder-threshold-segments.v1', version: 1,
-        window_days: Number(trendDays.value), rows: dataRows };
+      const data = { schema: UNDO_REMINDER_SEGMENTS_SCHEMA, version: 2,
+        period: draft.period, streak: draft.period === 'today' ? 1 : Number(draft.streak),
+        window_days: Number(trendDays.value), anchor_date_utc: rows.at(-1)?.date || null,
+        thresholds: { ...draft.limits }, sampling: '按 UTC 零填充趋势的连续日期统计；缺失日为零并中断连续段。', rows: dataRows };
       try {
         const started = downloadExport(format, data, 'subhub-undo-reminder-threshold-segments', report => {
-          const columns = ['metric', 'threshold', 'segment_index', 'start_date_utc', 'end_date_utc', 'days', 'peak'];
+          const columns = ['metric', 'threshold', 'required_streak', 'qualifies', 'segment_index', 'start_date_utc', 'end_date_utc', 'days', 'peak'];
           return `\ufeff${columns.join(',')}\r\n${report.rows.map(row => columns.map(column => csvCell(row[column])).join(',')).join('\r\n')}\r\n`;
         });
         reminderSegmentsStatus.textContent = started ? `已发起 ${format.toUpperCase()} 达标段下载；文件不含模板、分组或账号。` : '当前浏览器不支持下载。';
@@ -3540,6 +3693,19 @@
     }
     analyticsMatch.value = 'all';
     analyticsMatchLabel.appendChild(analyticsMatch);
+    const analyticsUsageLabel = create('label');
+    analyticsUsageLabel.textContent = '应用记录';
+    const analyticsUsage = create('select');
+    analyticsUsage.className = 'input';
+    analyticsUsage.dataset.sourceCardRead = `${prefix}-analytics-usage`;
+    for (const [value, text] of [['all', '全部使用情况'], ['used', '已应用过'], ['unused', '从未应用']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      analyticsUsage.appendChild(option);
+    }
+    analyticsUsage.value = 'all';
+    analyticsUsageLabel.appendChild(analyticsUsage);
     const analyticsFieldLabel = create('label');
     analyticsFieldLabel.textContent = '变化字段';
     const analyticsField = create('select');
@@ -3557,7 +3723,7 @@
     analyticsCsv.className = 'btn btn-ghost btn-sm';
     analyticsCsv.dataset.sourceCardRead = `${prefix}-analytics-export-csv`;
     analyticsCsv.textContent = '导出统计 CSV';
-    analyticsControls.append(analyticsSortLabel, analyticsMatchLabel, analyticsFieldLabel, analyticsJson, analyticsCsv);
+    analyticsControls.append(analyticsSortLabel, analyticsMatchLabel, analyticsUsageLabel, analyticsFieldLabel, analyticsJson, analyticsCsv);
     const analyticsStatus = create('span');
     analyticsStatus.dataset.sourceCardRead = `${prefix}-analytics-status`;
     analyticsStatus.setAttribute('role', 'status');
@@ -3571,7 +3737,12 @@
     analyticsRows.className = 'source-card-filter-preset-analytics-rows';
     analyticsRows.dataset.sourceCardRead = `${prefix}-analytics-rows`;
     analyticsRows.setAttribute('aria-label', `${label}筛选预设命中统计`);
-    analytics.append(analyticsTitle, analyticsHelp, analyticsControls, analyticsStatus, usageSummary, analyticsRows);
+    const analyticsEmpty = create('p');
+    analyticsEmpty.className = 'source-card-filter-preset-analytics-empty';
+    analyticsEmpty.dataset.sourceCardRead = `${prefix}-analytics-empty`;
+    analyticsEmpty.setAttribute('role', 'status');
+    analyticsEmpty.hidden = true;
+    analytics.append(analyticsTitle, analyticsHelp, analyticsControls, analyticsStatus, usageSummary, analyticsRows, analyticsEmpty);
     const transferPanel = create('details');
     transferPanel.className = 'source-card-filter-preset-transfer';
     const transferTitle = create('summary');
@@ -3630,6 +3801,9 @@
     shareBundleSelectionControls.className = 'source-card-filter-preset-controls';
     const shareBundleSelectVisible = field('button', '选择搜索结果', '-share-bundle-select-visible', shareBundleSelectionControls, transferStatus);
     const shareBundleClearSelection = field('button', '清空分享选择', '-share-bundle-clear-selection', shareBundleSelectionControls, transferStatus);
+    const shareBundleDeleteSelected = field('button', '删除所选预设', '-share-bundle-delete-selected', shareBundleSelectionControls, transferStatus);
+    const shareBundleConfirmDelete = field('button', '确认删除所选预设', '-share-bundle-delete-confirm', shareBundleSelectionControls, transferStatus);
+    shareBundleConfirmDelete.hidden = true;
     const shareBundleSelectionStatus = create('span');
     shareBundleSelectionStatus.dataset.sourceCardRead = `${prefix}-share-bundle-selection-status`;
     shareBundleSelectionStatus.setAttribute('aria-live', 'polite');
@@ -3679,9 +3853,11 @@
     let shareBundleCode = '';
     let shareBundlePreviewData;
     let shareBundleSelectionState = new Set();
+    let pendingShareBundleDeletion;
     let lastAppliedFilters;
     let usage = new Map();
     let usageSnapshot;
+    let usageConflict = false;
     const selected = () => records.find(record => record.name === picker.value);
     const ready = control => current() && !control.disabled && control.isConnected && panel.contains(control);
     const cleanName = value => {
@@ -3713,6 +3889,7 @@
     function readUsage() {
       usage = new Map();
       usageSnapshot = null;
+      usageConflict = false;
       try {
         if (!usageKey) return;
         const raw = globalThis.localStorage.getItem(usageKey);
@@ -3730,31 +3907,42 @@
 
     function writeUsage(next) {
       if (!usageKey || usageSnapshot === undefined && usageSnapshot !== null) return false;
-      const entries = [...next.entries()].map(([name, value]) => ({ name, count: value.count, last_applied_utc: value.last_applied_utc }))
-        .filter(entry => records.some(record => record.name === entry.name)).slice(0, REPORT_FILTER_USAGE_LIMIT);
+      const entries = records.map(record => {
+        const match = [...next.entries()].find(([name]) => name.toLocaleLowerCase() === record.name.toLocaleLowerCase());
+        return match ? { name: record.name, count: match[1].count, last_applied_utc: match[1].last_applied_utc } : null;
+      }).filter(Boolean).slice(0, REPORT_FILTER_USAGE_LIMIT);
       const data = { schema: REPORT_FILTER_USAGE_SCHEMA, entries };
       if (!validUsageData(data)) return false;
       const raw = JSON.stringify(data);
       try {
         const latest = globalThis.localStorage.getItem(usageKey);
-        if (latest !== usageSnapshot && latest !== null && latest !== undefined) return false;
+        if (latest !== usageSnapshot) {
+          usageConflict = true;
+          return false;
+        }
         globalThis.localStorage.setItem(usageKey, raw);
         usageSnapshot = raw;
         usage = new Map(entries.map(entry => [entry.name, { count: entry.count, last_applied_utc: entry.last_applied_utc }]));
+        usageConflict = false;
         return true;
       } catch { return false; }
     }
 
     function reconcileUsage(nextRecords) {
-      const names = new Set(nextRecords.map(record => record.name));
-      const next = new Map([...usage].filter(([name]) => names.has(name)));
+      const next = new Map();
+      for (const record of nextRecords) {
+        const prior = [...usage.entries()].find(([name]) => name.toLocaleLowerCase() === record.name.toLocaleLowerCase());
+        if (prior) next.set(record.name, prior[1]);
+      }
       writeUsage(next);
     }
 
     function markApplied(nameValue) {
       if (!nameValue || !usageKey) return;
       const next = new Map(usage);
-      const previous = next.get(nameValue) || { count: 0, last_applied_utc: null };
+      const existing = [...next.entries()].find(([name]) => name.toLocaleLowerCase() === nameValue.toLocaleLowerCase());
+      const previous = existing?.[1] || { count: 0, last_applied_utc: null };
+      if (existing && existing[0] !== nameValue) next.delete(existing[0]);
       next.set(nameValue, { count: Math.min(1000000, previous.count + 1), last_applied_utc: new Date().toISOString() });
       writeUsage(next);
     }
@@ -3787,6 +3975,8 @@
       let visible = rows;
       if (analyticsMatch.value === 'match') visible = visible.filter(row => row.matches_current);
       else if (analyticsMatch.value === 'changed') visible = visible.filter(row => !row.matches_current);
+      if (analyticsUsage.value === 'used') visible = visible.filter(row => row.use_count > 0);
+      else if (analyticsUsage.value === 'unused') visible = visible.filter(row => row.use_count === 0);
       if (analyticsField.value !== 'all') visible = visible.filter(row => row.changed_field_labels.includes(analyticsField.value));
       return visible;
     }
@@ -3817,30 +4007,39 @@
         return item;
       }));
       const matches = allRows.filter(row => row.matches_current).length;
+      const used = allRows.filter(row => row.use_count > 0).length;
       const totalUses = allRows.reduce((sum, row) => sum + row.use_count, 0);
       analyticsStatus.textContent = allRows.length
-        ? `显示 ${rows.length}/${allRows.length} 套 · 完全命中 ${matches} 套 · 累计应用 ${totalUses} 次 · 统计筛选不修改当前筛选或预设。${rows.length ? '' : '当前条件无匹配项。'}`
+        ? `显示 ${rows.length}/${allRows.length} 套 · 完全命中 ${matches} 套 · 已应用 ${used} 套 · 累计应用 ${totalUses} 次 · 统计筛选不修改当前筛选或预设。${rows.length ? '' : '当前条件无匹配项。'}`
         : '暂无可统计的筛选预设。';
       usageSummary.textContent = allRows.length
-        ? `最近使用记录按本机保存：${allRows.filter(row => row.last_applied_utc).length}/${allRows.length} 套有应用时间；排序可切换“最近使用”或“使用次数”。`
+        ? `${usageConflict ? '检测到其他标签页删除或更新了使用记录；本页不会覆盖它，请重新读取预设。 · ' : ''}最近使用记录按本机保存：${allRows.filter(row => row.last_applied_utc).length}/${allRows.length} 套有应用时间；排序可切换“最近使用”或“使用次数”。`
         : '暂无本机使用记录。';
+      analyticsEmpty.hidden = rows.length > 0;
+      analyticsEmpty.textContent = allRows.length ? '没有预设符合当前命中、使用情况和变化字段条件。' : '';
       let locked = snapshot === undefined;
       try { locked ||= !current(); } catch { locked = true; }
-      analyticsSort.disabled = analyticsMatch.disabled = analyticsField.disabled = locked || !allRows.length;
+      analyticsSort.disabled = analyticsMatch.disabled = analyticsUsage.disabled = analyticsField.disabled = locked || !allRows.length;
       analyticsJson.disabled = analyticsCsv.disabled = locked || !rows.length;
     }
 
     function analyticsCsvText(data) {
-      const columns = ['name', 'order', 'changed_fields', 'field_count', 'matches_current'];
-      return `\ufeff${columns.join(',')}\r\n${data.rows.map(row => columns.map(column => csvCell(row[column])).join(',')).join('\r\n')}\r\n`;
+      const columns = ['schema', 'version', 'kind', 'filter_match', 'filter_usage', 'filter_changed_field',
+        'name', 'order', 'changed_fields', 'field_count', 'matches_current', 'changed_field_labels', 'use_count', 'last_applied_utc'];
+      const metadata = [data.schema, data.version, data.kind, data.filters.match, data.filters.usage, data.filters.changed_field];
+      return `\ufeff${columns.join(',')}\r\n${data.rows.map(row => [
+        ...metadata, row.name, row.order, row.changed_fields, row.field_count, row.matches_current,
+        row.changed_field_labels.join('|'), row.use_count, row.last_applied_utc,
+      ].map(csvCell).join(',')).join('\r\n')}\r\n`;
     }
 
     function exportAnalytics(format, button) {
       if (!ready(button) || !unchanged()) return;
       const rows = filteredAnalyticsRows();
       if (!rows.length) return;
-      const data = { schema: 'subhub.report-filter-preset-analytics.v1', version: 1,
-        kind: scope ? 'exports' : 'library', rows };
+      const data = { schema: REPORT_FILTER_ANALYTICS_SCHEMA, version: 2,
+        kind: scope ? 'exports' : 'library',
+        filters: { match: analyticsMatch.value, usage: analyticsUsage.value, changed_field: analyticsField.value }, rows };
       try {
         const started = downloadExport(format, data, `subhub-${data.kind}-filter-preset-analytics`, report =>
           analyticsCsvText(report));
@@ -3911,6 +4110,11 @@
         : '暂无可分享的筛选预设。';
       shareBundleSelectVisible.disabled = locked || !visible.length || visible.every(record => shareBundleSelectionState.has(record.name));
       shareBundleClearSelection.disabled = locked || !selectedCount;
+      shareBundleDeleteSelected.disabled = locked || !selectedCount || Boolean(pendingShareBundleDeletion);
+      shareBundleConfirmDelete.hidden = !pendingShareBundleDeletion;
+      shareBundleConfirmDelete.disabled = locked || !pendingShareBundleDeletion ||
+        pendingShareBundleDeletion.snapshot !== snapshot || pendingShareBundleDeletion.names.length !== selectedCount ||
+        pendingShareBundleDeletion.names.some(name => !shareBundleSelectionState.has(name));
       shareBundleGenerate.disabled = locked || !shareBundleSelectionFits();
     }
 
@@ -3931,6 +4135,7 @@
         row.append(checkbox, name);
         checkbox.addEventListener('change', () => {
           if (!current() || snapshot === undefined || !checkbox.isConnected) return;
+          pendingShareBundleDeletion = null;
           if (checkbox.checked) shareBundleSelectionState.add(record.name);
           else shareBundleSelectionState.delete(record.name);
           shareBundleCode = '';
@@ -4222,6 +4427,7 @@
     });
     shareBundleSelectVisible.addEventListener('click', () => {
       if (!ready(shareBundleSelectVisible) || !unchanged()) return;
+      pendingShareBundleDeletion = null;
       const query = shareBundleSearch.value.trim().toLocaleLowerCase();
       let changed = false;
       for (const record of records) {
@@ -4239,12 +4445,41 @@
     });
     shareBundleClearSelection.addEventListener('click', () => {
       if (!ready(shareBundleClearSelection) || !unchanged()) return;
+      pendingShareBundleDeletion = null;
       shareBundleSelectionState.clear();
       shareBundleCode = '';
       shareBundleOutput.value = '';
       clearShareBundlePreview('已清空分享选择。');
       renderShareBundleChoices();
       sync();
+    });
+    shareBundleDeleteSelected.addEventListener('click', () => {
+      if (!ready(shareBundleDeleteSelected) || !unchanged()) return;
+      const names = selectedShareBundleEntries().map(entry => entry.name);
+      if (!names.length) return;
+      pendingShareBundleDeletion = { names, snapshot };
+      transferStatus.textContent = `将从本机删除 ${names.length} 套预设（${names.join('、')}）。此操作不影响已导出的分享副本；按 Esc 可取消。`;
+      updateShareBundleSelectionStatus();
+      shareBundleConfirmDelete.focus();
+    });
+    shareBundleConfirmDelete.addEventListener('click', () => {
+      const deletion = pendingShareBundleDeletion;
+      if (!ready(shareBundleConfirmDelete) || !deletion) return;
+      if (deletion.snapshot !== snapshot || deletion.names.length !== shareBundleSelectionState.size ||
+          deletion.names.some(name => !shareBundleSelectionState.has(name)) || !unchanged()) {
+        pendingShareBundleDeletion = null;
+        updateShareBundleSelectionStatus();
+        transferStatus.textContent = '预设库或删除选择已变化，批量删除已取消。';
+        return;
+      }
+      const removeNames = new Set(deletion.names);
+      const next = records.filter(record => !removeNames.has(record.name));
+      const selection = next.some(record => record.name === picker.value) ? picker.value : '';
+      pendingShareBundleDeletion = null;
+      if (write(next, selection, `已删除 ${removeNames.size} 套所选预设；当前筛选保持不变。`)) {
+        transferStatus.textContent = `已从本机删除 ${removeNames.size} 套预设；分享副本和当前筛选未更改。`;
+        shareBundleSearch.focus();
+      } else updateShareBundleSelectionStatus();
     });
     shareBundleCopy.addEventListener('click', async () => {
       if (!ready(shareBundleCopy) || !shareBundleCode || shareBundleOutput.value !== shareBundleCode || !unchanged()) return;
@@ -4394,6 +4629,7 @@
     });
     analyticsSort.addEventListener('change', () => { if (!analyticsSort.disabled) renderAnalytics(); });
     analyticsMatch.addEventListener('change', () => { if (!analyticsMatch.disabled) renderAnalytics(); });
+    analyticsUsage.addEventListener('change', () => { if (!analyticsUsage.disabled) renderAnalytics(); });
     analyticsField.addEventListener('change', () => { if (!analyticsField.disabled) renderAnalytics(); });
     analyticsJson.addEventListener('click', () => exportAnalytics('json', analyticsJson));
     analyticsCsv.addEventListener('click', () => exportAnalytics('csv', analyticsCsv));
@@ -4461,10 +4697,15 @@
       write(records.filter(item => item !== record), '', '已删除预设，当前筛选保持不变。');
     });
     panel.addEventListener('keydown', event => {
-      if ((!pending && !preview) || event.key !== 'Escape' || event.isComposing) return;
+      if ((!pending && !preview && !pendingShareBundleDeletion) || event.key !== 'Escape' || event.isComposing) return;
       event.preventDefault();
       event.stopPropagation();
-      if (pending) {
+      if (pendingShareBundleDeletion) {
+        pendingShareBundleDeletion = null;
+        updateShareBundleSelectionStatus();
+        transferStatus.textContent = '已取消批量删除；所选预设保持不变。';
+        shareBundleDeleteSelected.focus();
+      } else if (pending) {
         cancelDeletion();
         remove.focus();
       } else {
@@ -4475,6 +4716,10 @@
     panel.addEventListener('toggle', () => {
       if (!panel.open) {
         cancelDeletion();
+        if (pendingShareBundleDeletion) {
+          pendingShareBundleDeletion = null;
+          updateShareBundleSelectionStatus();
+        }
         if (preview) clearPreview('已取消预览，当前筛选保持不变。');
       }
     });
