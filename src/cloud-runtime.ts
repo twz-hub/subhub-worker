@@ -16,7 +16,8 @@ import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
 import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, AuditFilterPresetStatisticsQuery,
   auditFilterPresetBundleDownload, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
-  exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
+  exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, readAuditFilterPresetHistory,
+  restoreAuditFilterPresetRevision, updateAuditFilterPresets } from './audit-filter-presets';
 import type { AuditFilterPresetShareListQuery, createAuditFilterPresetShare, listAuditFilterPresetShares,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
 import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
@@ -325,7 +326,9 @@ export interface CloudRuntime {
   auditFilterPresets?(query?: AuditFilterPresetListQuery): Promise<ReturnType<typeof readAuditFilterPresets>>;
   auditFilterPresetStatistics?(query?: AuditFilterPresetStatisticsQuery): Promise<ReturnType<typeof auditFilterPresetStatistics>>;
   downloadAuditFilterPresetStatistics?(query: AuditFilterPresetStatisticsQuery): Promise<ReturnType<typeof auditFilterPresetStatisticsDownload>>;
+  auditFilterPresetHistory?(id: string): Promise<ReturnType<typeof readAuditFilterPresetHistory>>;
   updateAuditFilterPresets?(command: unknown): Promise<ReturnType<typeof updateAuditFilterPresets> | null>;
+  restoreAuditFilterPresetRevision?(command: unknown): Promise<ReturnType<typeof restoreAuditFilterPresetRevision> | null>;
   exportAuditFilterPresetBundle?(): Promise<ReturnType<typeof exportAuditFilterPresetBundle>>;
   downloadAuditFilterPresetBundle?(query: AuditFilterPresetBundleExportQuery): Promise<ReturnType<typeof auditFilterPresetBundleDownload>>;
   importAuditFilterPresetBundle?(command: unknown): Promise<ReturnType<typeof importAuditFilterPresetBundle>['result']>;

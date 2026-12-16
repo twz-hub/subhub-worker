@@ -4,7 +4,8 @@ import { appendAuditLog } from '../src/audit-log';
 import { applyAuditFilterPreset, AUDIT_FILTER_PRESET_LIMITS, filterAuditFilterPresets, parseAuditFilterPresetListQuery,
   parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetStatisticsQuery, readAuditFilterPresets,
   auditFilterPresetBundleDownload, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
-  exportAuditFilterPresetBundle, importAuditFilterPresetBundle, resolveAuditFilterPreset, updateAuditFilterPresets }
+  exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresetHistory,
+  resolveAuditFilterPreset, restoreAuditFilterPresetRevision, updateAuditFilterPresets }
   from '../src/audit-filter-presets';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
@@ -14,7 +15,8 @@ const create = (overrides: Record<string, unknown> = {}) => ({ action: 'create',
 
 test('missing preset state defaults empty and valid persisted state reads without degradation', () => {
   assert.deepEqual(readAuditFilterPresets(null, now), {
-    state: { version: 1, revision: 0, presets: [] }, degraded: false, migrated: false,
+    state: { version: 2, revision: 0, presets: [], history: [], historyTruncatedBefore: null },
+    degraded: false, migrated: false,
   });
   const created = updateAuditFilterPresets(null, create(), now)!;
   const read = readAuditFilterPresets(created.state, now);
@@ -22,6 +24,73 @@ test('missing preset state defaults empty and valid persisted state reads withou
   assert.equal(read.migrated, false);
   assert.equal(read.state.revision, 1);
   assert.deepEqual(resolveAuditFilterPreset(read.state, 'failed-imports', now), created.result.preset);
+});
+
+test('preset history migrates legacy state, retains revisions and returns newest revisions first', () => {
+  const created = updateAuditFilterPresets(null, create(), now)!;
+  const updated = updateAuditFilterPresets(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', name: 'Recent failed imports',
+    filters: { outcome: 'failed', lookbackDays: 1 } }, now + 1)!;
+  const history = readAuditFilterPresetHistory(updated.state, 'failed-imports', now + 1);
+  assert.equal(history.stateRevision, 2);
+  assert.equal(history.currentRevision, 2);
+  assert.equal(history.partial, false);
+  assert.deepEqual(history.history.map(entry => [entry.stateRevision, entry.action, entry.preset?.revision]), [
+    [2, 'updated', 2], [1, 'created', 1],
+  ]);
+
+  const legacy = { version: 1, revision: created.state.revision, presets: created.state.presets };
+  const migrated = readAuditFilterPresets(legacy, now + 1);
+  assert.equal(migrated.degraded, false);
+  assert.equal(migrated.migrated, true);
+  assert.equal(migrated.state.historyTruncatedBefore, 1);
+  assert.deepEqual(migrated.state.history.map(entry => [entry.action, entry.stateRevision]), [['baseline', 1]]);
+  assert.equal(readAuditFilterPresetHistory(legacy, 'failed-imports', now + 1).partial, true);
+});
+
+test('preset history restores an old revision with a new item revision and optimistic guards', () => {
+  const created = updateAuditFilterPresets(null, create(), now)!;
+  const updated = updateAuditFilterPresets(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', name: 'Recent failed imports',
+    filters: { outcome: 'failed', lookbackDays: 1 } }, now + 1)!;
+  const command = { action: 'restore', expectedStateRevision: 2, expectedRevision: 2,
+    targetStateRevision: 1, id: 'failed-imports' };
+  assert.throws(() => restoreAuditFilterPresetRevision(updated.state, { ...command,
+    expectedStateRevision: 1 }, now + 2), /状态版本冲突/);
+  assert.throws(() => restoreAuditFilterPresetRevision(updated.state, { ...command,
+    expectedRevision: 1 }, now + 2), /版本冲突/);
+  const restored = restoreAuditFilterPresetRevision(updated.state, command, now + 2);
+  assert.equal(restored.state.revision, 3);
+  assert.equal(restored.result.restoredFromStateRevision, 1);
+  assert.deepEqual(restored.result.preset, { ...created.result.preset, revision: 3, updatedAt: now + 2 });
+  const history = readAuditFilterPresetHistory(restored.state, 'failed-imports', now + 2);
+  assert.deepEqual(history.history.map(entry => entry.action), ['restored', 'updated', 'created']);
+});
+
+test('deleted presets can be restored and evicted history cannot be restored', () => {
+  const created = updateAuditFilterPresets(null, create(), now)!;
+  const deleted = updateAuditFilterPresets(created.state, { action: 'delete', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports' }, now + 1)!;
+  const deletedHistory = readAuditFilterPresetHistory(deleted.state, 'failed-imports', now + 1);
+  assert.equal(deletedHistory.currentRevision, null);
+  assert.deepEqual(deletedHistory.history.map(entry => entry.action), ['deleted', 'created']);
+  const restored = restoreAuditFilterPresetRevision(deleted.state, { action: 'restore', expectedStateRevision: 2,
+    expectedRevision: null, targetStateRevision: 1, id: 'failed-imports' }, now + 2);
+  assert.equal(restored.result.preset.revision, 2);
+  assert.equal(restored.state.presets.length, 1);
+
+  let state = created.state;
+  for (let index = 0; index < AUDIT_FILTER_PRESET_LIMITS.historyEntries; index++) {
+    const current = state.presets[0];
+    state = updateAuditFilterPresets(state, { action: 'update', expectedStateRevision: state.revision,
+      expectedRevision: current.revision, id: current.id, name: `Revision ${index}` }, now + index + 1)!.state;
+  }
+  const truncated = readAuditFilterPresetHistory(state, 'failed-imports', now + 300);
+  assert.equal(truncated.partial, true);
+  assert.equal(truncated.history.length, AUDIT_FILTER_PRESET_LIMITS.historyEntries);
+  assert.throws(() => restoreAuditFilterPresetRevision(state, { action: 'restore',
+    expectedStateRevision: state.revision, expectedRevision: state.presets[0].revision,
+    targetStateRevision: 1, id: 'failed-imports' }, now + 300), /不存在或已淘汰/);
 });
 
 test('create, update and delete use global and preset revisions and preserve creation time', () => {
@@ -40,7 +109,7 @@ test('create, update and delete use global and preset revisions and preserve cre
   assert.equal(deleted.state.revision, 3);
   assert.deepEqual(deleted.state.presets, []);
   assert.equal(updateAuditFilterPresets(deleted.state, { action: 'delete', expectedStateRevision: 3,
-    expectedRevision: 1, id: 'missing' }, now), null);
+    expectedRevision: 1, id: 'missing' }, now + 3), null);
 });
 
 test('stale global or item revisions and no-op updates reject without changing state', () => {

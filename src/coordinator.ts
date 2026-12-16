@@ -8,7 +8,8 @@ import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, t
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFilterPresetBundle as exportPresetsBundle,
   auditFilterPresetStatistics, auditFilterPresetStatisticsDownload, filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle,
-  readAuditFilterPresets, updateAuditFilterPresets, type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
+  readAuditFilterPresets, readAuditFilterPresetHistory, restoreAuditFilterPresetRevision, updateAuditFilterPresets,
+  type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
 import { auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare, listAuditFilterPresetShares,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
@@ -639,6 +640,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
           return query ? filterAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS), query) : readAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS));
         },
+        auditFilterPresetHistory: async id => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return readAuditFilterPresetHistory(stored.get(AUDIT_FILTER_PRESETS), id);
+        },
         auditFilterPresetStatistics: async (query?: AuditFilterPresetStatisticsQuery) => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
           return auditFilterPresetStatistics(stored.get(AUDIT_FILTER_PRESETS), this.auditLog, Date.now(), query);
@@ -654,6 +659,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
               const change = updateAuditFilterPresets(current, command);
               if (!change) return { change: null, error: null };
               await transaction.put({ [AUDIT_FILTER_PRESETS]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change;
+        },
+        restoreAuditFilterPresetRevision: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESETS);
+            try {
+              const change = restoreAuditFilterPresetRevision(current, command);
+              if (change) await transaction.put({ [AUDIT_FILTER_PRESETS]: change.state });
               return { change, error: null };
             } catch (error) {
               if (!(error instanceof PublicError)) throw error;

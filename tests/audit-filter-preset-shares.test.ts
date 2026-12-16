@@ -202,6 +202,50 @@ test('share statistics persist bounded lifecycle events and export daily and per
   assert.equal(ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line).type).join(','), 'metadata,daily,daily,share');
 });
 
+test('share statistics compare equal adjacent windows and export previous-window deltas', async () => {
+  const previous = await createAuditFilterPresetShare(null, { action: 'create', expectedStateRevision: 0,
+    bundle, ttlMinutes: 2 * 24 * 60, maxUses: 2 }, now - 86_400_000);
+  const current = await redeemAuditFilterPresetShare(previous.state, previous.token, now);
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=1&compare=previous'));
+  const report = auditFilterPresetShareStatistics(current.state, query, now);
+  assert.equal(report.partial, false);
+  assert.deepEqual(report.totals, { created: 0, redeemed: 1, revoked: 0 });
+  assert.deepEqual(report.comparison, {
+    window: { from: '2026-12-15', through: '2026-12-15', days: 1,
+      fromAt: '2026-12-15T11:59:59.999Z', throughAt: '2026-12-15T23:59:59.999Z', durationMs: 43_200_001 },
+    degraded: false, partial: false, matchingEvents: 1,
+    totals: { created: 1, redeemed: 0, revoked: 0 },
+    delta: { created: -1, redeemed: 1, revoked: 0 },
+  });
+
+  const json = JSON.parse(auditFilterPresetShareStatisticsDownload(current.state,
+    { ...query, format: 'json' }, now).text);
+  assert.deepEqual(json.comparison, report.comparison);
+  const ndjson = auditFilterPresetShareStatisticsDownload(current.state,
+    { ...query, format: 'ndjson' }, now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson[0].comparison, report.comparison);
+  const csv = auditFilterPresetShareStatisticsDownload(current.state,
+    { ...query, format: 'csv' }, now).text;
+  assert.match(csv.split('\r\n')[0], /"comparison"/);
+  assert.match(csv, /"metadata".*""delta"":\{""created"":-1,""redeemed"":1,""revoked"":0\}/);
+});
+
+test('share comparison suppresses deltas if either event window is truncated', async () => {
+  const result = await created();
+  const todayStart = Math.floor(now / 86_400_000) * 86_400_000;
+  const previousWindowTruncated = { ...result.state, historyTruncatedThrough: todayStart - 1 };
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=1&compare=previous'));
+  const report = auditFilterPresetShareStatistics(previousWindowTruncated, query, now);
+  assert.equal(report.partial, false);
+  assert.equal(report.comparison?.partial, true);
+  assert.equal(report.comparison?.delta, null);
+
+  const currentWindowTruncated = { ...result.state, historyTruncatedThrough: now };
+  const incompleteCurrent = auditFilterPresetShareStatistics(currentWindowTruncated, query, now);
+  assert.equal(incompleteCurrent.partial, true);
+  assert.equal(incompleteCurrent.comparison?.delta, null);
+});
+
 test('share statistics mark legacy or truncated history partial and reject unsafe queries', async () => {
   const createdShare = await created();
   const legacy = { version: 1, revision: createdShare.state.revision, shares: createdShare.state.shares };
@@ -212,10 +256,15 @@ test('share statistics mark legacy or truncated history partial and reject unsaf
   const report = auditFilterPresetShareStatistics(legacy, parsed, now + 1);
   assert.equal(report.partial, true);
 
-  for (const value of ['days=0', 'days=31', 'shareId=ABC', 'format=xml', 'days=1&days=2']) {
+  for (const value of ['days=0', 'days=31', 'shareId=ABC', 'format=xml', 'days=1&days=2',
+    'compare=current', 'compare=previous&compare=previous']) {
     assert.throws(() => parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams(value)), /查询参数无效/);
   }
   const corrupt = { ...createdShare.state, events: [{ ...createdShare.state.events[0], tokenHash: 'secret' }] };
   assert.equal(readAuditFilterPresetShares(corrupt, now).degraded, true);
   assert.equal(auditFilterPresetShareStatistics(corrupt, parsed, now).partial, true);
+  const comparison = auditFilterPresetShareStatistics(corrupt,
+    parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=1&compare=previous')), now).comparison;
+  assert.equal(comparison?.degraded, true);
+  assert.equal(comparison?.delta, null);
 });

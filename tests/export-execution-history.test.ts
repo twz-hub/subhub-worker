@@ -18,6 +18,25 @@ const completed: ExportExecutionHistoryEvent = { format: 'singbox', status: 'com
 const rejected: ExportExecutionHistoryEvent = { format: 'clash', status: 'rejected', outcome: 'blocked',
   selectedCount: 2, bytes: null, durationMs: 9, reason: 'blocked_plan' };
 
+function parseCsvRow(value: string): string[] {
+  const fields: string[] = [];
+  let field = '', quoted = false;
+  for (let index = 0; index < value.length; index++) {
+    const character = value[index];
+    if (quoted && character === '"' && value[index + 1] === '"') {
+      field += '"';
+      index++;
+    } else if (character === '"') quoted = !quoted;
+    else if (character === ',' && !quoted) {
+      fields.push(field);
+      field = '';
+    } else field += character;
+  }
+  assert.equal(quoted, false);
+  fields.push(field);
+  return fields;
+}
+
 function append(state: unknown, event: ExportExecutionHistoryEvent, at: number) {
   const result = appendExportExecutionHistory(state, event, at);
   assert.equal(result.appended, true);
@@ -104,6 +123,8 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
     'days=7&days=8', 'outcome=unknown', 'reason=unknown', 'minDurationMs=-1', 'minDurationMs=3600001',
     'maxDurationMs=3600001', 'minDurationMs=20&maxDurationMs=10', 'reason=stale_plan&reason=blocked_plan',
     'groupBy=reason', 'scope=full&groupBy=format', 'scope=statistics&groupBy=unknown',
+    'scope=statistics&groupBy=status,status', 'scope=statistics&groupBy=status,unknown',
+    'scope=statistics&groupBy=status,outcome,format,reason', 'scope=statistics&groupBy=',
     'from=2026-06-19T10:00:00.000Z', 'through=2026-06-19T10:00:00.000Z',
     'from=2026-02-30T10:00:00.000Z&through=2026-06-19T10:00:00.000Z',
     'from=2026-06-20T10:00:00.000Z&through=2026-06-19T10:00:00.000Z',
@@ -353,4 +374,48 @@ test('statistics scope can isolate a reason or format breakdown across JSON and 
   const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text;
   assert.match(csv, /"statistic".*"reason","blocked_plan"/);
   assert.doesNotMatch(csv, /"entry","/);
+});
+
+test('statistics supports canonical bounded composite groups consistently across JSON, NDJSON, and CSV', () => {
+  let state: unknown = null;
+  state = append(state, completed, now - 3_000);
+  state = append(state, rejected, now - 2_000);
+  state = append(state, { ...rejected, format: 'singbox', outcome: 'review_required', reason: 'review_required',
+    selectedCount: 1, durationMs: 22 }, now - 1_000);
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&scope=statistics&groupBy=reason,outcome'));
+  assert.equal(query.groupBy, 'outcome,reason');
+  const report = exportExecutionHistoryView(state, query, now);
+  const expected = [
+    { key: '{"outcome":"blocked","reason":"blocked_plan"}', dimensions: { outcome: 'blocked', reason: 'blocked_plan' },
+      attempts: 1, completed: 0, rejected: 1, selectedCount: 2, bytes: 0, averageDurationMs: 9 },
+    { key: '{"outcome":"ready","reason":"completed"}', dimensions: { outcome: 'ready', reason: 'completed' },
+      attempts: 1, completed: 1, rejected: 0, selectedCount: 4, bytes: 2048, averageDurationMs: 35 },
+    { key: '{"outcome":"review_required","reason":"review_required"}',
+      dimensions: { outcome: 'review_required', reason: 'review_required' }, attempts: 1, completed: 0, rejected: 1,
+      selectedCount: 1, bytes: 0, averageDurationMs: 22 },
+  ];
+  assert.deepEqual(report.statistics, { byStatus: [], byOutcome: [], byDay: [], groupBy: 'outcome,reason', groups: expected });
+
+  const json = JSON.parse(exportExecutionHistoryDownload(state, query, now).text);
+  assert.deepEqual(json.statistics.groups, expected);
+  const ndjson = exportExecutionHistoryDownload(state, { ...query, format: 'ndjson' }, now).text.trimEnd()
+    .split('\n').map(line => JSON.parse(line)).filter(row => row.type === 'statistic');
+  assert.deepEqual(ndjson.map(({ dimension, key, dimensions, attempts }) => ({ dimension, key, dimensions, attempts })),
+    expected.map(({ key, dimensions, attempts }) => ({ dimension: 'outcome,reason', key, dimensions, attempts })));
+
+  const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text;
+  const rows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  const headers = rows[0];
+  const statistics = rows.slice(1).filter(row => row[headers.indexOf('record_type')] === 'statistic');
+  assert.equal(statistics.length, expected.length);
+  assert.ok(statistics.every(row => row[headers.indexOf('statistic_dimension')] === 'outcome,reason'));
+  assert.deepEqual(statistics.map(row => ({ key: row[headers.indexOf('statistic_key')],
+    dimensions: JSON.parse(row[headers.indexOf('statistic_dimensions')]),
+    attempts: Number(row[headers.indexOf('attempts')]) })), expected.map(({ key, dimensions, attempts }) => ({ key, dimensions, attempts })));
+
+  const filtered = exportExecutionHistoryView(state, { ...query, outcome: 'blocked' }, now);
+  assert.equal(filtered.summary.attempts, 1);
+  assert.equal(filtered.statistics.groups?.length, 1);
+  assert.equal(filtered.statistics.groups?.[0].key, expected[0].key);
 });

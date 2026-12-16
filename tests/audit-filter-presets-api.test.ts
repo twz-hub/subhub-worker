@@ -7,7 +7,8 @@ import { auditExport } from '../src/audit-export';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log';
 import { applyAuditFilterPreset, auditFilterPresetBundleDownload, auditFilterPresetStatistics,
   exportAuditFilterPresetBundle, filterAuditFilterPresets, importAuditFilterPresetBundle,
-  readAuditFilterPresets, updateAuditFilterPresets } from '../src/audit-filter-presets';
+  readAuditFilterPresetHistory, readAuditFilterPresets, restoreAuditFilterPresetRevision,
+  updateAuditFilterPresets } from '../src/audit-filter-presets';
 import { createAuditFilterPresetShare, listAuditFilterPresetShares, parseAuditFilterPresetShareListQuery,
   auditFilterPresetShareStatisticsDownload, redeemAuditFilterPresetShare,
   revokeAuditFilterPresetShare } from '../src/audit-filter-preset-shares';
@@ -33,9 +34,15 @@ function fixture(role: 'admin' | 'user') {
   const env = { SESSION_SECRET: secret, CLOUD: {
     auditFilterPresets: async (query?: Parameters<typeof filterAuditFilterPresets>[1]) => query
       ? filterAuditFilterPresets(state, query, now) : readAuditFilterPresets(state, now),
+    auditFilterPresetHistory: async (id: string) => readAuditFilterPresetHistory(state, id, now),
     auditFilterPresetStatistics: async () => auditFilterPresetStatistics(state, log, now),
     updateAuditFilterPresets: async (command: unknown) => {
       const change = updateAuditFilterPresets(state, command, now);
+      if (change) state = structuredClone(change.state);
+      return change;
+    },
+    restoreAuditFilterPresetRevision: async (command: unknown) => {
+      const change = restoreAuditFilterPresetRevision(state, command, now);
       if (change) state = structuredClone(change.state);
       return change;
     },
@@ -164,6 +171,23 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
     expectedRevision: 1, id: 'failed-imports', name: 'Recent rejected imports',
     filters: { action: 'POST /api/nodes/import', outcome: 'rejected', lookbackDays: 1 } });
   assert.equal(updated.status, 200);
+  assert.equal((await user.read('/api/audit/filter-presets/history?id=failed-imports')).status, 403);
+  assert.equal((await admin.read('/api/audit/filter-presets/history')).status, 400);
+  assert.equal((await admin.read('/api/audit/filter-presets/history?id=failed-imports&id=failed-imports')).status, 400);
+  const historyResponse = await admin.read('/api/audit/filter-presets/history?id=failed-imports');
+  assert.equal(historyResponse.status, 200);
+  const history = await historyResponse.json() as any;
+  const earlierRevision = history.history.find((entry: any) => entry.preset?.filters.lookbackDays === 2);
+  assert.ok(earlierRevision);
+  const restoreCommand = { action: 'restore', id: 'failed-imports', expectedStateRevision: history.stateRevision,
+    expectedRevision: history.currentRevision, targetStateRevision: earlierRevision.stateRevision };
+  const restored = await admin.request('/api/audit/filter-presets/restore', restoreCommand);
+  assert.equal(restored.status, 200);
+  const restoredBody = await restored.json() as any;
+  assert.equal(restoredBody.result.action, 'restore');
+  assert.equal(restoredBody.result.restoredFromStateRevision, earlierRevision.stateRevision);
+  assert.equal(restoredBody.result.preset.filters.lookbackDays, 2);
+  assert.equal((await admin.request('/api/audit/filter-presets/restore', restoreCommand)).status, 409);
   assert.equal((await admin.read('/api/audit?presetId=failed-imports')).status, 200);
 
   const shareCreated = await admin.request('/api/audit/filter-presets/shares', {
@@ -193,5 +217,10 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.match(shareStatistics.headers.get('X-Subhub-Share-Statistics-Bytes') || '', /^\d+$/);
   assert.match(await shareStatistics.text(), /"share".*"1","1","0"/);
   assert.equal((await admin.read('/api/audit/filter-presets/shares/statistics?days=0')).status, 400);
+  const shareComparisonResponse = await admin.read('/api/audit/filter-presets/shares/statistics?days=1&compare=previous&format=json');
+  assert.equal(shareComparisonResponse.status, 200);
+  const shareComparison = JSON.parse(await shareComparisonResponse.text());
+  assert.deepEqual(shareComparison.comparison.delta, { created: 1, redeemed: 1, revoked: 0 });
+  assert.equal(shareComparison.comparison.partial, false);
   assert.equal((await admin.request('/api/audit/filter-presets/shares/redeem', { token: shareBody.token })).status, 404);
 });

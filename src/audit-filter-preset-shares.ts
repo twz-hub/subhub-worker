@@ -74,6 +74,7 @@ export interface AuditFilterPresetShareStatisticsQuery {
   days: number;
   shareId: string | null;
   format: 'json' | 'ndjson' | 'csv';
+  compare?: 'previous';
 }
 
 export type AuditFilterPresetShareCommand =
@@ -309,25 +310,29 @@ export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now(),
 }
 
 export function parseAuditFilterPresetShareStatisticsQuery(params: URLSearchParams): AuditFilterPresetShareStatisticsQuery {
-  const allowed = new Set(['days', 'shareId', 'format']);
+  const allowed = new Set(['days', 'shareId', 'format', 'compare']);
   let invalidQuery = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalidQuery = true; });
   const daysText = params.get('days') ?? '7';
   const shareId = params.get('shareId');
   const format = params.get('format') ?? 'json';
+  const compare = params.get('compare');
   if (invalidQuery || !/^(?:[1-9]|[12]\d|30)$/.test(daysText) ||
       shareId !== null && !shareIdPattern.test(shareId) ||
-      format !== 'json' && format !== 'ndjson' && format !== 'csv') {
+      format !== 'json' && format !== 'ndjson' && format !== 'csv' ||
+      compare !== null && compare !== 'previous') {
     invalid('预设分享统计查询参数无效');
   }
-  return { days: Number(daysText), shareId, format: format as AuditFilterPresetShareStatisticsQuery['format'] };
+  return { days: Number(daysText), shareId, format: format as AuditFilterPresetShareStatisticsQuery['format'],
+    ...(compare === null ? {} : { compare: compare as 'previous' }) };
 }
 
 function validStatisticsQuery(query: AuditFilterPresetShareStatisticsQuery): boolean {
-  return isRecord(query) && exactKeys(query, new Set(['days', 'shareId', 'format'])) &&
+  return isRecord(query) && exactKeys(query, new Set(['days', 'shareId', 'format', 'compare'])) &&
     isSafeInteger(query.days) && query.days >= 1 && query.days <= AUDIT_FILTER_PRESET_SHARE_LIMITS.statisticsDays &&
     (query.shareId === null || typeof query.shareId === 'string' && shareIdPattern.test(query.shareId)) &&
-    (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv');
+    (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv') &&
+    (query.compare === undefined || query.compare === 'previous');
 }
 
 export function auditFilterPresetShareStatistics(input: unknown, query: AuditFilterPresetShareStatisticsQuery,
@@ -336,17 +341,18 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
   const read = readAuditFilterPresetShares(input, nowMs);
   const todayStart = Math.floor(nowMs / DAY_MS) * DAY_MS;
   const fromAt = todayStart - (query.days - 1) * DAY_MS;
+  const currentDurationMs = nowMs - fromAt + 1;
+  const previousFromAt = fromAt - currentDurationMs;
+  const previousThroughAt = fromAt - 1;
   const daily = new Map<string, { day: string; created: number; redeemed: number; revoked: number }>();
   for (let offset = 0; offset < query.days; offset++) {
     const day = new Date(fromAt + offset * DAY_MS).toISOString().slice(0, 10);
     daily.set(day, { day, created: 0, redeemed: 0, revoked: 0 });
   }
   const shares = new Map<string, { shareId: string; created: number; redeemed: number; revoked: number; lastEventAt: number }>();
-  let created = 0;
-  let redeemed = 0;
-  let revoked = 0;
   const events = read.state.events.filter(event => event.at >= fromAt && event.at <= nowMs &&
     (query.shareId === null || event.shareId === query.shareId));
+  const totals = { created: 0, redeemed: 0, revoked: 0 };
   for (const event of events) {
     const day = new Date(event.at).toISOString().slice(0, 10);
     const dayRow = daily.get(day);
@@ -357,17 +363,36 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
     shareRow[event.action]++;
     shareRow.lastEventAt = Math.max(shareRow.lastEventAt, event.at);
     shares.set(event.shareId, shareRow);
-    if (event.action === 'created') created++;
-    else if (event.action === 'redeemed') redeemed++;
-    else revoked++;
+    totals[event.action]++;
   }
-  const historyTruncated = read.degraded || read.state.historyTruncatedThrough !== null &&
+  const previousEvents = query.compare === 'previous' ? read.state.events.filter(event =>
+    event.at >= previousFromAt && event.at <= previousThroughAt &&
+    (query.shareId === null || event.shareId === query.shareId)) : [];
+  const previousTotals = { created: 0, redeemed: 0, revoked: 0 };
+  for (const event of previousEvents) previousTotals[event.action]++;
+  const currentPartial = read.degraded || read.state.historyTruncatedThrough !== null &&
     fromAt <= read.state.historyTruncatedThrough;
+  const previousPartial = read.degraded || read.state.historyTruncatedThrough !== null &&
+    previousFromAt <= read.state.historyTruncatedThrough;
+  const comparison = query.compare === 'previous' ? {
+    window: { from: new Date(previousFromAt).toISOString().slice(0, 10),
+      through: new Date(previousThroughAt).toISOString().slice(0, 10), days: query.days,
+      fromAt: new Date(previousFromAt).toISOString(), throughAt: new Date(previousThroughAt).toISOString(),
+      durationMs: currentDurationMs },
+    degraded: read.degraded, partial: previousPartial,
+    matchingEvents: previousEvents.length, totals: previousTotals,
+    delta: currentPartial || previousPartial ? null : {
+      created: totals.created - previousTotals.created,
+      redeemed: totals.redeemed - previousTotals.redeemed,
+      revoked: totals.revoked - previousTotals.revoked,
+    },
+  } : null;
   return { version: 1 as const, scope: 'audit_filter_preset_share_statistics' as const,
     generatedAt: new Date(nowMs).toISOString(), window: { from: new Date(fromAt).toISOString().slice(0, 10),
-      through: new Date(nowMs).toISOString().slice(0, 10), days: query.days },
-    filters: { shareId: query.shareId }, degraded: read.degraded, partial: historyTruncated,
-    matchingEvents: events.length, totals: { created, redeemed, revoked },
+      through: new Date(nowMs).toISOString().slice(0, 10), days: query.days,
+      fromAt: new Date(fromAt).toISOString(), throughAt: new Date(nowMs).toISOString(), durationMs: currentDurationMs },
+    filters: { shareId: query.shareId }, degraded: read.degraded, partial: currentPartial,
+    matchingEvents: events.length, totals, comparison,
     daily: [...daily.values()], shares: [...shares.values()].sort((left, right) => left.shareId.localeCompare(right.shareId)) };
 }
 
@@ -381,14 +406,17 @@ export function auditFilterPresetShareStatisticsDownload(input: unknown, query: 
     contentType: 'application/x-ndjson; charset=utf-8', text: [JSON.stringify({ type: 'metadata', ...report,
       daily: undefined, shares: undefined }), ...report.daily.map(row => JSON.stringify({ type: 'daily', ...row })),
       ...report.shares.map(row => JSON.stringify({ type: 'share', ...row }))].join('\n') + '\n' };
-  const columns = ['record_type', 'day', 'share_id', 'created', 'redeemed', 'revoked', 'last_event_at', 'partial'];
-  const cell = (value: unknown) => `"${(value === null || value === undefined ? '' : String(value)).replaceAll('"', '""')}"`;
+  const columns = ['record_type', 'day', 'share_id', 'created', 'redeemed', 'revoked', 'last_event_at', 'partial',
+    'comparison'];
+  const cell = (value: unknown) => `"${(value === null || value === undefined ? '' :
+    typeof value === 'string' ? value : JSON.stringify(value)).replaceAll('"', '""')}"`;
   const row = (values: unknown[]) => `${values.map(cell).join(',')}\r\n`;
   const text = '\uFEFF' + row(columns) + row(['metadata', report.generatedAt, null, report.totals.created,
-    report.totals.redeemed, report.totals.revoked, null, report.partial]) +
-    report.daily.map(item => row(['daily', item.day, null, item.created, item.redeemed, item.revoked, null, report.partial])).join('') +
+    report.totals.redeemed, report.totals.revoked, null, report.partial, report.comparison]) +
+    report.daily.map(item => row(['daily', item.day, null, item.created, item.redeemed, item.revoked, null,
+      report.partial, null])).join('') +
     report.shares.map(item => row(['share', null, item.shareId, item.created, item.redeemed, item.revoked,
-      new Date(item.lastEventAt).toISOString(), report.partial])).join('');
+      new Date(item.lastEventAt).toISOString(), report.partial, null])).join('');
   return { format: query.format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text };
 }
 

@@ -15,6 +15,10 @@ export const EXPORT_EXECUTION_HISTORY_LIMITS = Object.freeze({
 export type ExportExecutionHistoryOutcome = 'ready' | 'review_required' | 'blocked' | 'empty';
 export type ExportExecutionHistoryReason = 'invalid_request' | 'stale_plan' | 'blocked_plan' | 'review_required' |
   'empty_selection' | 'serialization_failed' | 'rate_limited' | 'internal_error';
+export type ExportExecutionHistoryGroupDimension = 'status' | 'outcome' | 'day' | 'format' | 'reason';
+export type ExportExecutionHistoryGroupBy = ExportExecutionHistoryGroupDimension |
+  `${ExportExecutionHistoryGroupDimension},${ExportExecutionHistoryGroupDimension}` |
+  `${ExportExecutionHistoryGroupDimension},${ExportExecutionHistoryGroupDimension},${ExportExecutionHistoryGroupDimension}`;
 
 export interface ExportExecutionHistoryEntry {
   id: number;
@@ -55,10 +59,11 @@ export interface ExportExecutionHistoryQuery {
   format: 'json' | 'ndjson' | 'csv';
   scope?: 'full' | 'summary' | 'statistics';
   compare?: 'previous';
-  groupBy?: 'status' | 'outcome' | 'day' | 'format' | 'reason';
+  groupBy?: ExportExecutionHistoryGroupBy;
 }
 
 const formats = new Set<ExportCompatibilityFormat>(EXPORT_COMPATIBILITY_FORMATS);
+const groupDimensions: ExportExecutionHistoryGroupDimension[] = ['status', 'outcome', 'day', 'format', 'reason'];
 const outcomes = new Set<ExportExecutionHistoryOutcome>(['ready', 'review_required', 'blocked', 'empty']);
 const reasons = new Set<ExportExecutionHistoryReason>(['invalid_request', 'stale_plan', 'blocked_plan', 'review_required',
   'empty_selection', 'serialization_failed', 'rate_limited', 'internal_error']);
@@ -157,6 +162,18 @@ function rejectQuery(): never {
   throw new PublicError('导出执行记录查询无效');
 }
 
+function normalizeGroupBy(value: string | null): ExportExecutionHistoryGroupBy | null {
+  if (value === null) return null;
+  const requested = value.split(',');
+  if (requested.length < 1 || requested.length > 3 || requested.some(dimension => !groupDimensions.includes(
+    dimension as ExportExecutionHistoryGroupDimension)) || new Set(requested).size !== requested.length) return null;
+  return groupDimensions.filter(dimension => requested.includes(dimension)).join(',') as ExportExecutionHistoryGroupBy;
+}
+
+function validGroupBy(value: string): value is ExportExecutionHistoryGroupBy {
+  return normalizeGroupBy(value) === value;
+}
+
 function parseUtcInstant(value: string | null): number | null {
   if (value === null || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return null;
   const at = Date.parse(value);
@@ -192,7 +209,8 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
   const format = params.get('format') ?? 'json';
   const scope = params.get('scope');
   const compare = params.get('compare');
-  const groupBy = params.get('groupBy');
+  const groupByValue = params.get('groupBy');
+  const groupBy = normalizeGroupBy(groupByValue);
   if (invalid || exactWindow && (fromAt === null || throughAt === null || params.has('days') || fromAt > throughAt ||
       throughAt - fromAt + 1 > EXPORT_EXECUTION_HISTORY_LIMITS.maxAgeMs || exactDays === null ||
       exactDays < 1 || exactDays > EXPORT_EXECUTION_HISTORY_LIMITS.days) ||
@@ -221,7 +239,7 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
       format !== 'json' && format !== 'ndjson' && format !== 'csv' ||
       scope !== null && scope !== 'full' && scope !== 'summary' && scope !== 'statistics' ||
     compare !== null && compare !== 'previous' || compare !== null && beforeText !== null ||
-      groupBy !== null && !['status', 'outcome', 'day', 'format', 'reason'].includes(groupBy) ||
+      groupByValue !== null && groupBy === null ||
       groupBy !== null && scope !== 'statistics') return rejectQuery();
   return { days: exactWindow ? exactDays! : Number(daysText),
     ...(exactWindow ? { fromAt: fromAt!, throughAt: throughAt! } : {}),
@@ -237,7 +255,7 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
     ...(maxBytesText === null ? {} : { maxBytes: Number(maxBytesText) }),
     ...(scope === null ? {} : { scope: scope as ExportExecutionHistoryQuery['scope'] }),
     ...(compare === null ? {} : { compare: compare as 'previous' }),
-    ...(groupBy === null ? {} : { groupBy: groupBy as ExportExecutionHistoryQuery['groupBy'] }) };
+    ...(groupBy === null ? {} : { groupBy }) };
 }
 
 function validQuery(query: ExportExecutionHistoryQuery) {
@@ -275,8 +293,7 @@ function validQuery(query: ExportExecutionHistoryQuery) {
     (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv') &&
     (query.scope === undefined || query.scope === 'full' || query.scope === 'summary' || query.scope === 'statistics') &&
     (query.compare === undefined || query.compare === 'previous') &&
-    (query.groupBy === undefined || query.scope === 'statistics' &&
-      ['status', 'outcome', 'day', 'format', 'reason'].includes(query.groupBy));
+    (query.groupBy === undefined || query.scope === 'statistics' && validGroupBy(query.groupBy));
 }
 
 function dayStamp(time: number) {
@@ -296,6 +313,7 @@ interface TrendBucket {
 
 interface StatisticsBucket {
   key: string;
+  dimensions?: Record<string, string>;
   attempts: number;
   completed: number;
   rejected: number;
@@ -305,7 +323,8 @@ interface StatisticsBucket {
 }
 
 function statisticsRow(bucket: StatisticsBucket) {
-  return { key: bucket.key, attempts: bucket.attempts, completed: bucket.completed,
+  return { key: bucket.key, ...(bucket.dimensions === undefined ? {} : { dimensions: { ...bucket.dimensions } }),
+    attempts: bucket.attempts, completed: bucket.completed,
     rejected: bucket.rejected, selectedCount: bucket.selectedCount, bytes: bucket.bytes,
     averageDurationMs: bucket.attempts ? Math.round(bucket.durationTotal / bucket.attempts) : 0 };
 }
@@ -388,6 +407,7 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
   const outcomeBuckets = new Map<string, StatisticsBucket>();
   const statisticsDayBuckets = new Map<string, StatisticsBucket>();
   const groupedBuckets = new Map<string, StatisticsBucket>();
+  const selectedGroupDimensions = query.groupBy?.split(',') as ExportExecutionHistoryGroupDimension[] | undefined;
   for (const format of EXPORT_COMPATIBILITY_FORMATS) {
     formatBuckets.set(format, { day: '', format, attempts: 0, completed: 0, rejected: 0, selectedCount: 0, bytes: 0, durationTotal: 0 });
   }
@@ -421,11 +441,16 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
       rejected: 0, selectedCount: 0, bytes: 0, durationTotal: 0 };
     addStatistics(dayBucket, entry);
     statisticsDayBuckets.set(statisticsDay, dayBucket);
-    if (query.groupBy !== undefined) {
-      const key = query.groupBy === 'status' ? entry.status : query.groupBy === 'outcome' ? entry.outcome :
-        query.groupBy === 'day' ? statisticsDay : query.groupBy === 'format' ? entry.format : entry.reason ?? 'completed';
-      const grouped = groupedBuckets.get(key) ?? { key, attempts: 0, completed: 0, rejected: 0,
-        selectedCount: 0, bytes: 0, durationTotal: 0 };
+    if (selectedGroupDimensions !== undefined) {
+      const dimensionValues = Object.fromEntries(selectedGroupDimensions.map(dimension => [dimension,
+        dimension === 'status' ? entry.status : dimension === 'outcome' ? entry.outcome :
+          dimension === 'day' ? statisticsDay : dimension === 'format' ? entry.format : entry.reason ?? 'completed'])) as
+        Record<string, string>;
+      const key = selectedGroupDimensions.length === 1 ? dimensionValues[selectedGroupDimensions[0]] :
+        JSON.stringify(dimensionValues);
+      const grouped = groupedBuckets.get(key) ?? { key,
+        ...(selectedGroupDimensions.length === 1 ? {} : { dimensions: dimensionValues }), attempts: 0,
+        completed: 0, rejected: 0, selectedCount: 0, bytes: 0, durationTotal: 0 };
       addStatistics(grouped, entry);
       groupedBuckets.set(key, grouped);
     }
@@ -516,23 +541,24 @@ export function exportExecutionHistoryDownload(input: unknown, query: ExportExec
       ...statisticsRows.map(({ dimension, row }) => JSON.stringify({ type: 'statistic', dimension, ...row }))].join('\n') + '\n', nextBefore: view.nextBefore };
   const columns = ['record_type', 'id', 'at', 'export_format', 'status', 'outcome', 'selected_count', 'bytes',
     'duration_ms', 'reason', 'attempts', 'completed', 'rejected', 'average_duration_ms', 'filters', 'report_scope', 'comparison',
-    'statistic_dimension', 'statistic_key'];
+    'statistic_dimension', 'statistic_key', 'statistic_dimensions'];
   const row = (values: unknown[]) => `${values.map(csvCell).join(',')}\r\n`;
   const text = '\uFEFF' + row(columns) + row(['metadata', null, view.generatedAt, null, null, null,
     view.summary.selectedCount, view.summary.bytes, null, null, view.summary.attempts,
     view.summary.completed, view.summary.rejected, view.summary.averageDurationMs, view.filters, view.reportScope, view.comparison,
-    null, null]) +
+    null, null, null]) +
     view.entries.map(entry => row(['entry', entry.id, new Date(entry.at).toISOString(), entry.format, entry.status,
-      entry.outcome, entry.selectedCount, entry.bytes, entry.durationMs, entry.reason, null, null, null, null, null, null, null, null, null])).join('') +
+      entry.outcome, entry.selectedCount, entry.bytes, entry.durationMs, entry.reason, null, null, null, null, null, null, null, null, null, null])).join('') +
     view.daily.map(item => row(['daily', null, item.day, item.format, null, null, item.selectedCount, item.bytes,
-      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null, null, null, null, null])).join('') +
+      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null, null, null, null, null, null])).join('') +
     view.byFormat.map(item => row(['format', null, null, item.format, null, null, item.selectedCount, item.bytes,
-      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null, null, null, null, null])).join('') +
+      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null, null, null, null, null, null])).join('') +
     statisticsRows.map(({ dimension, row: item }) => row(['statistic', null, null, null, null, null,
       (item as ReturnType<typeof statisticsRow>).selectedCount, (item as ReturnType<typeof statisticsRow>).bytes, null, null,
       (item as ReturnType<typeof statisticsRow>).attempts, (item as ReturnType<typeof statisticsRow>).completed,
       (item as ReturnType<typeof statisticsRow>).rejected, (item as ReturnType<typeof statisticsRow>).averageDurationMs,
-      null, null, null, dimension, (item as ReturnType<typeof statisticsRow>).key])).join('');
+      null, null, null, dimension, (item as ReturnType<typeof statisticsRow>).key,
+      (item as ReturnType<typeof statisticsRow>).dimensions ?? null])).join('');
   return { format: query.format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text,
     nextBefore: view.nextBefore };
 }

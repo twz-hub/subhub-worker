@@ -2,7 +2,7 @@ import { auditLogPage, isAuditedAction, normalizeAuditLog } from './audit-log';
 import { PublicError } from './util';
 
 export const AUDIT_FILTER_PRESET_LIMITS = Object.freeze({ presets: 24, idLength: 64, nameLength: 80, lookbackDays: 7,
-  bundleBytes: 16 * 1024 });
+  bundleBytes: 16 * 1024, historyEntries: 256 });
 
 export type AuditFilterOutcome = 'success' | 'rejected' | 'failed';
 
@@ -23,15 +23,25 @@ export interface AuditFilterPreset {
 }
 
 export interface AuditFilterPresetsState {
-  version: 1;
+  version: 2;
   revision: number;
   presets: AuditFilterPreset[];
+  history: AuditFilterPresetHistoryEntry[];
+  historyTruncatedBefore: number | null;
+}
+
+export interface AuditFilterPresetHistoryEntry {
+  id: string;
+  stateRevision: number;
+  action: 'baseline' | 'created' | 'updated' | 'deleted' | 'imported' | 'restored';
+  recordedAt: number;
+  preset: AuditFilterPreset | null;
 }
 
 export interface AuditFilterPresetsRead {
   state: AuditFilterPresetsState;
   degraded: boolean;
-  migrated: false;
+  migrated: boolean;
 }
 
 export interface AuditFilterPresetListQuery {
@@ -55,9 +65,19 @@ type AuditFilterPresetCommand =
   | { action: 'update'; expectedStateRevision: number; expectedRevision: number; id: string; name?: string; filters?: unknown }
   | { action: 'delete'; expectedStateRevision: number; expectedRevision: number; id: string };
 
+export interface AuditFilterPresetRestoreCommand {
+  action: 'restore';
+  expectedStateRevision: number;
+  expectedRevision: number | null;
+  targetStateRevision: number;
+  id: string;
+}
+
 const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
-const stateKeys = new Set(['version', 'revision', 'presets']);
+const legacyStateKeys = new Set(['version', 'revision', 'presets']);
+const stateKeys = new Set(['version', 'revision', 'presets', 'history', 'historyTruncatedBefore']);
 const presetKeys = new Set(['id', 'name', 'filters', 'revision', 'createdAt', 'updatedAt']);
+const historyEntryKeys = new Set(['id', 'stateRevision', 'action', 'recordedAt', 'preset']);
 const bundlePresetKeys = new Set(['id', 'name', 'filters']);
 const bundleKeys = new Set(['version', 'presets']);
 const filterKeys = new Set(['action', 'outcome', 'status', 'lookbackDays']);
@@ -70,7 +90,8 @@ const commandKeys: Record<AuditFilterPresetCommand['action'], Set<string>> = {
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const isRevision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 const isItemRevision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 1;
-const emptyState = (): AuditFilterPresetsState => ({ version: 1, revision: 0, presets: [] });
+const emptyState = (): AuditFilterPresetsState => ({ version: 2, revision: 0, presets: [], history: [],
+  historyTruncatedBefore: null });
 
 function onlyKeys(value: Record<string, unknown>, allowed: Set<string>) {
   return Object.keys(value).every(key => allowed.has(key));
@@ -112,10 +133,30 @@ function parseStoredPreset(value: unknown, nowMs: number): AuditFilterPreset | n
     createdAt: Number(value.createdAt), updatedAt: Number(value.updatedAt) };
 }
 
+function parseHistoryEntry(value: unknown, stateRevision: number, nowMs: number): AuditFilterPresetHistoryEntry | null {
+  if (!isRecord(value) || !onlyKeys(value, historyEntryKeys) || !validId(value.id) ||
+      !Number.isSafeInteger(value.stateRevision) || Number(value.stateRevision) < 1 ||
+      Number(value.stateRevision) > stateRevision || !Number.isSafeInteger(value.recordedAt) ||
+      Number(value.recordedAt) < 0 || Number(value.recordedAt) > nowMs ||
+      !['baseline', 'created', 'updated', 'deleted', 'imported', 'restored'].includes(String(value.action))) return null;
+  const preset = value.preset === null ? null : parseStoredPreset(value.preset, nowMs);
+  if (value.preset !== null && (!preset || preset.id !== value.id ||
+      Number(value.stateRevision) < preset.revision || preset.updatedAt > Number(value.recordedAt))) return null;
+  if (value.action === 'deleted' ? preset !== null : preset === null) return null;
+  return { id: value.id, stateRevision: Number(value.stateRevision),
+    action: value.action as AuditFilterPresetHistoryEntry['action'], recordedAt: Number(value.recordedAt),
+    preset: preset ? { ...preset, filters: { ...preset.filters } } : null };
+}
+
 export function readAuditFilterPresets(input: unknown, nowMs = Date.now()): AuditFilterPresetsRead {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) return { state: emptyState(), degraded: true, migrated: false };
   if (input === null || input === undefined) return { state: emptyState(), degraded: false, migrated: false };
-  if (!isRecord(input) || !onlyKeys(input, stateKeys) || input.version !== 1 || !isRevision(input.revision) ||
+  const legacy = isRecord(input) && input.version === 1 && onlyKeys(input, legacyStateKeys);
+  const current = isRecord(input) && input.version === 2 && onlyKeys(input, stateKeys) &&
+    Array.isArray(input.history) && input.history.length <= AUDIT_FILTER_PRESET_LIMITS.historyEntries &&
+    (input.historyTruncatedBefore === null || isRevision(input.historyTruncatedBefore) &&
+      Number(input.historyTruncatedBefore) <= Number(input.revision));
+  if (!isRecord(input) || (!legacy && !current) || !isRevision(input.revision) ||
       !Array.isArray(input.presets) || input.presets.length > AUDIT_FILTER_PRESET_LIMITS.presets) {
     return { state: emptyState(), degraded: true, migrated: false };
   }
@@ -127,7 +168,27 @@ export function readAuditFilterPresets(input: unknown, nowMs = Date.now()): Audi
     }
     presets.push(preset);
   }
-  return { state: { version: 1, revision: Number(input.revision), presets }, degraded: false, migrated: false };
+  const revision = Number(input.revision);
+  const history: AuditFilterPresetHistoryEntry[] = [];
+  let previousStateRevision = 0;
+  const seenHistory = new Set<string>();
+  if (current && Array.isArray(input.history)) {
+    for (const candidate of input.history) {
+      const entry = parseHistoryEntry(candidate, revision, nowMs);
+      if (!entry || entry.stateRevision < previousStateRevision || seenHistory.has(`${entry.stateRevision}:${entry.id}`)) {
+        return { state: emptyState(), degraded: true, migrated: false };
+      }
+      history.push(entry);
+      seenHistory.add(`${entry.stateRevision}:${entry.id}`);
+      previousStateRevision = entry.stateRevision;
+    }
+  } else {
+    history.push(...presets.map(preset => ({ id: preset.id, stateRevision: revision, action: 'baseline' as const,
+      recordedAt: preset.updatedAt, preset: { ...preset, filters: { ...preset.filters } } })));
+  }
+  return { state: { version: 2, revision, presets, history,
+    historyTruncatedBefore: current ? input.historyTruncatedBefore as number | null : revision > 0 ? revision : null },
+    degraded: false, migrated: legacy };
 }
 
 export function normalizeAuditFilterPresets(input: unknown, nowMs = Date.now()): AuditFilterPresetsState {
@@ -345,6 +406,22 @@ export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilt
   return { format: query.format, filename: 'subhub-audit-filter-presets.csv', contentType: 'text/csv; charset=utf-8', text };
 }
 
+type PendingHistoryEntry = Pick<AuditFilterPresetHistoryEntry, 'id' | 'action' | 'preset'>;
+
+function changedState(state: AuditFilterPresetsState, presets: AuditFilterPreset[], entries: PendingHistoryEntry[],
+  nowMs: number): AuditFilterPresetsState {
+  const revision = state.revision + 1;
+  const history = [...state.history, ...entries.map(entry => ({ id: entry.id, stateRevision: revision,
+    action: entry.action, recordedAt: nowMs,
+    preset: entry.preset ? { ...entry.preset, filters: { ...entry.preset.filters } } : null }))];
+  let historyTruncatedBefore = state.historyTruncatedBefore;
+  while (history.length > AUDIT_FILTER_PRESET_LIMITS.historyEntries) {
+    const removed = history.shift()!;
+    historyTruncatedBefore = Math.max(historyTruncatedBefore ?? 0, removed.stateRevision);
+  }
+  return { version: 2, revision, presets, history, historyTruncatedBefore };
+}
+
 export function importAuditFilterPresetBundle(input: unknown, command: unknown, nowMs = Date.now()) {
   const read = readAuditFilterPresets(input, nowMs);
   if (read.degraded) throw new PublicError('审计筛选预设存储损坏，拒绝写入');
@@ -367,7 +444,8 @@ export function importAuditFilterPresetBundle(input: unknown, command: unknown, 
     }
     if (!incoming.length) throw new PublicError('审计筛选预设导入包没有任何变更');
     const imported = incoming.map(preset => ({ ...preset, revision: 1, createdAt: nowMs, updatedAt: nowMs }));
-    return { state: { version: 1 as const, revision: state.revision + 1, presets: [...state.presets, ...imported] },
+    const nextPresets = [...state.presets, ...imported];
+    return { state: changedState(state, nextPresets, imported.map(preset => ({ id: preset.id, action: 'imported', preset })), nowMs),
       result: { action: 'import' as const, mode: 'merge' as const, imported: imported.length } };
   }
 
@@ -378,7 +456,13 @@ export function importAuditFilterPresetBundle(input: unknown, command: unknown, 
       JSON.stringify(current.filters) === JSON.stringify(preset.filters);
   });
   if (unchanged) throw new PublicError('审计筛选预设导入包没有任何变更');
-  return { state: { version: 1 as const, revision: state.revision + 1, presets: replacement },
+  const replacementIds = new Set(replacement.map(preset => preset.id));
+  const removed = state.presets.filter(preset => !replacementIds.has(preset.id));
+  const historyEntries: PendingHistoryEntry[] = [
+    ...removed.map(preset => ({ id: preset.id, action: 'deleted' as const, preset: null })),
+    ...replacement.map(preset => ({ id: preset.id, action: 'imported' as const, preset })),
+  ];
+  return { state: changedState(state, replacement, historyEntries, nowMs),
     result: { action: 'import' as const, mode: 'replace' as const, imported: replacement.length } };
 }
 
@@ -401,7 +485,7 @@ export function updateAuditFilterPresets(input: unknown, command: unknown, nowMs
     if (state.presets.length >= AUDIT_FILTER_PRESET_LIMITS.presets) throw new PublicError('审计筛选预设数量已达上限');
     const preset: AuditFilterPreset = { id, name: command.name, filters: normalizeCommandFilters(command.filters),
       revision: 1, createdAt: nowMs, updatedAt: nowMs };
-    return { state: { version: 1 as const, revision: state.revision + 1, presets: [...state.presets, preset] },
+    return { state: changedState(state, [...state.presets, preset], [{ id, action: 'created', preset }], nowMs),
       result: { action, preset } };
   }
 
@@ -411,8 +495,8 @@ export function updateAuditFilterPresets(input: unknown, command: unknown, nowMs
   if (current.revision !== expectedItemRevision(command.expectedRevision)) {
     throw new PublicError('审计筛选预设版本冲突');
   }
-  if (action === 'delete') return { state: { version: 1 as const, revision: state.revision + 1,
-    presets: state.presets.filter(preset => preset.id !== current.id) }, result: { action, preset: current } };
+  if (action === 'delete') return { state: changedState(state, state.presets.filter(preset => preset.id !== current.id),
+    [{ id, action: 'deleted', preset: null }], nowMs), result: { action, preset: current } };
 
   const name = Object.hasOwn(command, 'name') ? command.name : current.name;
   const filters = Object.hasOwn(command, 'filters') ? normalizeCommandFilters(command.filters) : current.filters;
@@ -422,8 +506,57 @@ export function updateAuditFilterPresets(input: unknown, command: unknown, nowMs
   }
   if (current.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设版本已达上限');
   const updated: AuditFilterPreset = { ...current, name, filters, revision: current.revision + 1, updatedAt: nowMs };
-  return { state: { version: 1 as const, revision: state.revision + 1,
-    presets: state.presets.map(preset => preset.id === id ? updated : preset) }, result: { action, preset: updated } };
+  return { state: changedState(state, state.presets.map(preset => preset.id === id ? updated : preset),
+    [{ id, action: 'updated', preset: updated }], nowMs), result: { action, preset: updated } };
+}
+
+export function readAuditFilterPresetHistory(input: unknown, id: string, nowMs = Date.now()) {
+  if (!validId(id)) throw new PublicError('审计筛选预设编号无效');
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏');
+  const current = read.state.presets.find(preset => preset.id === id) ?? null;
+  const history = read.state.history.filter(entry => entry.id === id).slice().reverse().map(entry => ({
+    ...entry, preset: entry.preset ? { ...entry.preset, filters: { ...entry.preset.filters } } : null,
+  }));
+  return { id, stateRevision: read.state.revision, currentRevision: current?.revision ?? null,
+    partial: read.state.historyTruncatedBefore !== null, historyTruncatedBefore: read.state.historyTruncatedBefore, history };
+}
+
+export function restoreAuditFilterPresetRevision(input: unknown, command: unknown, nowMs = Date.now()) {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 || !isRecord(command) ||
+      !onlyKeys(command, new Set(['action', 'expectedStateRevision', 'expectedRevision', 'targetStateRevision', 'id'])) ||
+      command.action !== 'restore' || !validId(command.id) || !isRevision(command.expectedStateRevision) ||
+      command.expectedRevision !== null && !isItemRevision(command.expectedRevision) ||
+      !isItemRevision(command.targetStateRevision)) throw invalid();
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏，拒绝恢复');
+  const state = read.state;
+  if (state.revision !== command.expectedStateRevision) throw new PublicError('审计筛选预设状态版本冲突');
+  if (state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设状态版本已达上限');
+  if (command.targetStateRevision > state.revision) throw new PublicError('审计筛选预设历史版本无效');
+  const current = state.presets.find(preset => preset.id === command.id) ?? null;
+  if (current ? current.revision !== command.expectedRevision : command.expectedRevision !== null) {
+    throw new PublicError('审计筛选预设版本冲突');
+  }
+  const target = state.history.find(entry => entry.id === command.id &&
+    entry.stateRevision === command.targetStateRevision && entry.preset !== null)?.preset;
+  if (!target) throw new PublicError('审计筛选预设历史版本不存在或已淘汰');
+  if (current && current.name === target.name && JSON.stringify(current.filters) === JSON.stringify(target.filters)) {
+    throw new PublicError('审计筛选预设没有任何变更');
+  }
+  if (!current && state.presets.length >= AUDIT_FILTER_PRESET_LIMITS.presets) {
+    throw new PublicError('审计筛选预设数量已达上限');
+  }
+  const previousItemRevision = Math.max(current?.revision ?? 0, ...state.history
+    .filter(entry => entry.id === command.id && entry.preset !== null).map(entry => entry.preset!.revision));
+  if (previousItemRevision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设版本已达上限');
+  const restored: AuditFilterPreset = { id: target.id, name: target.name, filters: { ...target.filters },
+    revision: previousItemRevision + 1, createdAt: target.createdAt, updatedAt: nowMs };
+  const presets = current
+    ? state.presets.map(preset => preset.id === command.id ? restored : preset)
+    : [...state.presets, restored];
+  return { state: changedState(state, presets, [{ id: command.id, action: 'restored', preset: restored }], nowMs),
+    result: { action: 'restore' as const, preset: restored, restoredFromStateRevision: command.targetStateRevision } };
 }
 
 export function resolveAuditFilterPreset(input: unknown, id: string, nowMs = Date.now()): AuditFilterPreset | null {

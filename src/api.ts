@@ -48,7 +48,7 @@ import { previewSyncConflicts } from './sync-conflicts';
 import { conflictTrendExport, conflictTrendReport, parseConflictTrendQuery } from './conflict-trends';
 import { configRollbackAuditQuery } from './config-rollback-audit';
 import { parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetListQuery,
-  parseAuditFilterPresetStatisticsQuery } from './audit-filter-presets';
+  parseAuditFilterPresetStatisticsQuery, readAuditFilterPresetHistory } from './audit-filter-presets';
 import { parseAuditFilterPresetShareListQuery, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import { parseAuditTrendQuery } from './audit-trends';
 import { healthReport, healthReportText } from './health-report';
@@ -1112,6 +1112,15 @@ const routes: Record<string, Handler> = {
     return ctx.env.CLOUD?.auditFilterPresets
       ? ok({ ...await ctx.env.CLOUD.auditFilterPresets(query) }) : fail('审计筛选预设需要云端协调器', 503);
   },
+  'GET /api/audit/filter-presets/history': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const ids = ctx.url.searchParams.getAll('id');
+    let invalid = ids.length !== 1;
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'id') invalid = true; });
+    if (invalid) throw new PublicError('预设版本历史查询无效');
+    return ctx.env.CLOUD?.auditFilterPresetHistory
+      ? ok(await ctx.env.CLOUD.auditFilterPresetHistory(ids[0])) : fail('预设版本历史需要云端协调器', 503);
+  },
   'GET /api/audit/filter-presets/statistics': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseAuditFilterPresetStatisticsQuery(ctx.url.searchParams);
@@ -1131,6 +1140,19 @@ const routes: Record<string, Handler> = {
     try {
       const change = await ctx.env.CLOUD.updateAuditFilterPresets(ctx.data);
       return change ? ok(change) : fail('审计筛选预设不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/audit/filter-presets/restore': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('预设版本恢复不接受查询参数');
+    if (!ctx.env.CLOUD?.restoreAuditFilterPresetRevision) return fail('预设版本恢复需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.restoreAuditFilterPresetRevision(ctx.data);
+      return change ? ok(change) : fail('预设目标版本不存在，请刷新后重试', 404);
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
@@ -1874,6 +1896,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
+  'POST /api/audit/filter-presets/restore',
   'POST /api/audit/filter-presets/import', 'POST /api/audit/filter-presets/shares',
   'POST /api/audit/filter-presets/shares/revoke', 'POST /api/audit/filter-presets/shares/redeem',
   'POST /api/distribution/template', 'POST /api/config/rollback',
