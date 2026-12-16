@@ -17,9 +17,12 @@ export interface AuditTrendQuery {
   periods: number;
   compare: 'previous' | null;
   action: string | null;
+  actions: string[] | null;
   actionPrefix: string | null;
   outcome: AuditOutcome | null;
+  outcomes: AuditOutcome[] | null;
   status: number | null;
+  statuses: number[] | null;
   statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
   periodMs: number;
   from: number;
@@ -68,7 +71,7 @@ export interface AuditTrendReport {
   generatedAt: string;
   window: ReturnType<typeof windowDescriptor>;
   filters: { action: string | null; actionPrefix: string | null; outcome: AuditOutcome | null; status: number | null;
-    statusClass: AuditTrendQuery['statusClass'] };
+    statusClass: AuditTrendQuery['statusClass']; actions?: string[]; outcomes?: AuditOutcome[]; statuses?: number[] };
   partial: boolean;
   series: AuditTrendBucketRow[];
   totals: AuditTrendCounts;
@@ -109,7 +112,8 @@ function invalid(message = '审计趋势查询参数无效'): never {
 }
 
 function validateUniqueParams(params: URLSearchParams): void {
-  const allowed = new Set(['bucket', 'periods', 'compare', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass']);
+  const allowed = new Set(['bucket', 'periods', 'compare', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes',
+    'status', 'statuses', 'statusClass']);
   params.forEach((_value, key) => {
     if (!allowed.has(key) || params.getAll(key).length !== 1) invalid();
     allowed.delete(key);
@@ -151,6 +155,15 @@ function parseStatusClass(value: string | null): AuditTrendQuery['statusClass'] 
   return value as AuditTrendQuery['statusClass'];
 }
 
+function parseFilterSet(value: string | null, maximum: number, valid: (item: string) => boolean): string[] | null {
+  if (value === null) return null;
+  const items = value.split(',', maximum + 1);
+  if (items.length > maximum || new Set(items).size !== items.length || items.some(item => !valid(item))) {
+    invalid('审计趋势集合筛选无效');
+  }
+  return items;
+}
+
 export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()): AuditTrendQuery {
   if (!validNow(nowMs)) invalid('审计趋势时间无效');
   validateUniqueParams(params);
@@ -167,15 +180,24 @@ export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()
   if (compare !== null && compare !== 'previous') invalid('审计趋势对比方式无效');
   const action = params.get('action');
   if (action !== null && !isAuditedAction(action)) invalid('审计趋势动作无效');
+  const actions = parseFilterSet(params.get('actions'), 8, isAuditedAction)?.sort((left, right) => left.localeCompare(right)) ?? null;
   const actionPrefix = parseActionPrefix(params.get('actionPrefix'));
   const outcomeValue = params.get('outcome');
   if (outcomeValue !== null && !OUTCOMES.includes(outcomeValue as AuditOutcome)) invalid('审计趋势结果无效');
+  const outcomeSet = parseFilterSet(params.get('outcomes'), OUTCOMES.length, item => OUTCOMES.includes(item as AuditOutcome));
+  const outcomes = outcomeSet === null ? null : OUTCOMES.filter(item => outcomeSet.includes(item));
   const status = parseStatus(params.get('status'));
+  const statuses = parseFilterSet(params.get('statuses'), 10, item => /^[1-5]\d\d$/.test(item))
+    ?.map(Number).sort((left, right) => left - right) ?? null;
   const statusClass = parseStatusClass(params.get('statusClass'));
+  if (action !== null && actions !== null || outcomeValue !== null && outcomes !== null || status !== null && statuses !== null) {
+    invalid('审计趋势单值与集合筛选不能并用');
+  }
   const periodMs = bucket === 'hour' ? HOUR_MS : bucket === 'day' ? DAY_MS : WEEK_MS;
   const currentStart = periodStart(nowMs, bucket);
   const from = currentStart - (periods - 1) * periodMs;
-  return { bucket, periods, compare, action, actionPrefix, outcome: outcomeValue as AuditOutcome | null, status, statusClass, periodMs,
+  return { bucket, periods, compare, action, actions, actionPrefix, outcome: outcomeValue as AuditOutcome | null, outcomes,
+    status, statuses, statusClass, periodMs,
     from, through: currentStart + periodMs - 1 };
 }
 
@@ -298,8 +320,12 @@ function windowBuckets(window: TrendWindow, query: AuditTrendQuery, entries: Aud
 
 function matchingEntries(entries: AuditEntry[], query: AuditTrendQuery): AuditEntry[] {
   return entries.filter(entry => (query.action === null || entry.action === query.action) &&
+    (query.actions == null || query.actions.includes(entry.action)) &&
     (query.actionPrefix == null || entry.action.startsWith(query.actionPrefix)) &&
-    (query.outcome === null || entry.outcome === query.outcome) && (query.status === null || entry.status === query.status) &&
+    (query.outcome === null || entry.outcome === query.outcome) &&
+    (query.outcomes == null || query.outcomes.includes(entry.outcome)) &&
+    (query.status === null || entry.status === query.status) &&
+    (query.statuses == null || query.statuses.includes(entry.status)) &&
     (query.statusClass == null || `${Math.floor(entry.status / 100)}xx` === query.statusClass));
 }
 
@@ -340,7 +366,10 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
     generatedAt: new Date(nowMs).toISOString(),
     window: windowDescriptor(currentWindow, query),
     filters: { action: query.action ?? null, actionPrefix: query.actionPrefix ?? null, outcome: query.outcome ?? null,
-      status: query.status ?? null, statusClass: query.statusClass ?? null },
+      status: query.status ?? null, statusClass: query.statusClass ?? null,
+      ...(query.actions == null ? {} : { actions: [...query.actions] }),
+      ...(query.outcomes == null ? {} : { outcomes: [...query.outcomes] }),
+      ...(query.statuses == null ? {} : { statuses: [...query.statuses] }) },
     partial: currentPartial,
     series: currentSeries,
     totals: countEntries(selected.filter(entry => { const at = Date.parse(entry.at); return at >= currentWindow.from && at <= currentWindow.through; })),

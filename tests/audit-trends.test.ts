@@ -188,3 +188,122 @@ test('trend supports audited action prefixes and status classes as an intersecti
     assert.throws(() => parseAuditTrendQuery(new URLSearchParams(value)), /无效/);
   }
 });
+
+test('trend filter sets normalize action, numeric status and fixed outcome order', () => {
+  const query = parseAuditTrendQuery(new URLSearchParams({
+    actions: 'POST /api/settings,GET /api/backup,POST /api/nodes/import',
+    statuses: '503,100,403,200', outcomes: 'failed,rejected,success',
+  }), now);
+  assert.deepEqual(query.actions, ['GET /api/backup', 'POST /api/nodes/import', 'POST /api/settings']);
+  assert.deepEqual(query.statuses, [100, 200, 403, 503]);
+  assert.deepEqual(query.outcomes, ['success', 'rejected', 'failed']);
+  const report = auditTrendReport(state([]), query, now);
+  assert.deepEqual(report.filters, { action: null, actionPrefix: null, outcome: null, status: null, statusClass: null,
+    actions: query.actions, statuses: query.statuses, outcomes: query.outcomes });
+  query.actions![0] = 'POST /api/restore';
+  query.statuses![0] = 599;
+  query.outcomes!.pop();
+  assert.deepEqual(report.filters.actions, ['GET /api/backup', 'POST /api/nodes/import', 'POST /api/settings']);
+  assert.deepEqual(report.filters.statuses, [100, 200, 403, 503]);
+  assert.deepEqual(report.filters.outcomes, ['success', 'rejected', 'failed']);
+});
+
+test('trend filter sets strictly reject invalid, duplicate, empty and oversized declarations', () => {
+  const allowedActions = ['POST /api/settings', 'GET /api/backup', 'POST /api/nodes/import', 'POST /api/nodes/delete',
+    'POST /api/nodes/clear', 'POST /api/nodes/test', 'POST /api/nodes/rename', 'POST /api/nodes/set-group'];
+  const boundary = parseAuditTrendQuery(new URLSearchParams({ actions: allowedActions.join(','),
+    statuses: '100,199,200,299,300,399,400,499,500,599', outcomes: 'success,rejected,failed' }), now);
+  assert.equal(boundary.actions!.length, 8);
+  assert.equal(boundary.statuses!.length, 10);
+  assert.equal(boundary.outcomes!.length, 3);
+  const invalidCases = [
+    ['actions', ''], ['actions', 'POST /api/settings,'], ['actions', ',POST /api/settings'],
+    ['actions', 'POST /api/settings, POST /api/restore'], ['actions', 'POST /api/settings,PRIVATE'],
+    ['actions', 'POST /api/settings,POST /api/settings'], ['actions', [...allowedActions, 'POST /api/restore'].join(',')],
+    ['actions', [...allowedActions, 'POST /api/restore', ''].join(',')],
+    ['statuses', ''], ['statuses', '200,'], ['statuses', '200,,503'], ['statuses', '200, 503'],
+    ['statuses', '200,200'], ['statuses', '099,200'], ['statuses', '200,600'], ['statuses', '200,0200'],
+    ['statuses', '200,+201'], ['statuses', '200,2e2'], ['statuses', '200,201.0'],
+    ['statuses', '100,101,102,103,104,105,106,107,108,109,110'],
+    ['outcomes', ''], ['outcomes', 'success,'], ['outcomes', 'success,Success'], ['outcomes', 'success,failed,success'],
+    ['outcomes', 'success,rejected,failed,unknown'], ['outcomes', 'failed, rejected'],
+  ];
+  for (const [key, value] of invalidCases) {
+    assert.throws(() => parseAuditTrendQuery(new URLSearchParams({ [key]: value }), now), /无效/, `${key}=${value}`);
+  }
+  for (const [key, value] of [['actions', 'POST /api/settings'], ['statuses', '200'], ['outcomes', 'success']]) {
+    const params = new URLSearchParams({ [key]: value });
+    params.append(key, value);
+    assert.throws(() => parseAuditTrendQuery(params, now), /无效/);
+  }
+});
+
+test('trend rejects simultaneous single and set values even when they agree', () => {
+  for (const values of [{ action: 'POST /api/settings', actions: 'POST /api/settings' },
+    { status: '200', statuses: '200,503' }, { outcome: 'success', outcomes: 'success' }]) {
+    assert.throws(() => parseAuditTrendQuery(new URLSearchParams(values as Record<string, string>), now), /不能并用/);
+  }
+});
+
+test('trend set values use OR internally and intersect prefixes, classes and comparison windows', () => {
+  const query = parseAuditTrendQuery(new URLSearchParams({ periods: '1', compare: 'previous',
+    actions: 'POST /api/nodes/import,POST /api/nodes/delete,POST /api/settings', actionPrefix: 'POST /api/nodes',
+    statuses: '200,403,422,503', statusClass: '4xx', outcomes: 'success,rejected' }), now);
+  const input = state([
+    entry(1, Date.parse('2026-12-15T01:00:00.000Z'), 'POST /api/nodes/import', 422),
+    entry(2, Date.parse('2026-12-15T02:00:00.000Z'), 'POST /api/nodes/delete', 403),
+    entry(3, Date.parse('2026-12-15T03:00:00.000Z'), 'POST /api/settings', 403),
+    entry(4, Date.parse('2026-12-16T01:00:00.000Z'), 'POST /api/nodes/import', 422),
+    entry(5, Date.parse('2026-12-16T02:00:00.000Z'), 'POST /api/nodes/import', 503),
+    entry(6, Date.parse('2026-12-16T03:00:00.000Z'), 'POST /api/nodes/delete', 200),
+    entry(7, Date.parse('2026-12-16T04:00:00.000Z'), 'POST /api/settings', 422),
+    entry(8, Date.parse('2026-12-16T05:00:00.000Z'), 'POST /api/nodes/rename', 403),
+  ]);
+  const report = auditTrendReport(input, query, now);
+  assert.equal(report.partial, false);
+  assert.equal(report.coverage.retainedEntries, 8);
+  assert.equal(report.coverage.matchedEntries, 1);
+  assert.equal(report.totals.total, 1);
+  assert.deepEqual(report.totals.byStatus, [{ key: '422', count: 1 }]);
+  assert.equal(report.comparison!.previous.total, 2);
+  assert.equal(report.comparison!.delta!.total, -1);
+  assert.deepEqual(report.comparison!.previous.byAction,
+    [{ key: 'POST /api/nodes/delete', count: 1 }, { key: 'POST /api/nodes/import', count: 1 }]);
+  assert.deepEqual(report.comparison!.delta!.byOutcome, { success: 0, rejected: -1, failed: 0 });
+  assert.equal(report.series[0].total, 1);
+
+  const json = JSON.parse(auditTrendDownload(input, query, 'json', now).text);
+  const records = auditTrendDownload(input, query, 'ndjson', now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  const csvRows = auditTrendDownload(input, query, 'csv', now).text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.deepEqual(json.filters, report.filters);
+  assert.deepEqual(records[0].filters, report.filters);
+  assert.equal(records[1].current.total, 1);
+  assert.equal(records[1].previous.total, 2);
+  assert.ok(csvRows.every(row => row.length === csvRows[0].length));
+  const metadata = Object.fromEntries(csvRows[0].map((name, index) => [name, csvRows[1][index]]));
+  assert.deepEqual(JSON.parse(metadata.filters), report.filters);
+  assert.equal(metadata.total, '1');
+  assert.equal(metadata.previous_total, '2');
+  const period = Object.fromEntries(csvRows[0].map((name, index) => [name, csvRows[2][index]]));
+  assert.equal(period.total, '1');
+  assert.equal(period.previous_total, '2');
+});
+
+test('contradictory trend filter sets return zero without hiding incomplete evidence', () => {
+  const query = parseAuditTrendQuery(new URLSearchParams({ periods: '1', compare: 'previous',
+    actions: 'POST /api/nodes/import', statuses: '200', outcomes: 'failed', statusClass: '4xx' }), now);
+  const input = state([entry(1, now - 1000, 'POST /api/nodes/import', 200)]);
+  const complete = auditTrendReport(input, query, now);
+  assert.equal(complete.totals.total, 0);
+  assert.equal(complete.comparison!.previous.total, 0);
+  assert.equal(complete.comparison!.delta!.total, 0);
+  assert.equal(complete.partial, false);
+  const malformed = auditTrendReport({ ...input, entries: [...input.entries, { unrelated: 'invalid' }] }, query, now);
+  assert.equal(malformed.totals.total, 0);
+  assert.equal(malformed.partial, true);
+  assert.equal(malformed.comparison!.delta, null);
+  const missingTail = auditTrendReport({ ...input, sequence: 2 }, query, now);
+  assert.equal(missingTail.totals.total, 0);
+  assert.equal(missingTail.partial, true);
+  assert.equal(missingTail.comparison!.delta, null);
+});

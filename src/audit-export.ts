@@ -45,7 +45,7 @@ function auditTimeStatistics(entries: AuditEntry[], nowMs: number) {
 }
 
 interface AuditStatisticsRow {
-  dimension: 'action' | 'action_outcome' | 'status' | 'outcome' | 'utc_day';
+  dimension: string;
   action?: string;
   status?: number;
   outcome?: string;
@@ -55,6 +55,41 @@ interface AuditStatisticsRow {
   rejected?: number;
   failed?: number;
   total?: number;
+}
+
+const auditStatisticsDimensions = ['action', 'status', 'outcome', 'day'] as const;
+type AuditStatisticsDimension = typeof auditStatisticsDimensions[number];
+
+function parseAuditStatisticsGrouping(url: URL, scope: string): AuditStatisticsDimension[] | null {
+  const values = url.searchParams.getAll('groupBy');
+  if (!values.length) return null;
+  const requested = values[0].split(',');
+  if (scope !== 'statistics' || values.length !== 1 || requested.length < 1 || requested.length > 3 ||
+      new Set(requested).size !== requested.length || requested.some(value =>
+        !auditStatisticsDimensions.includes(value as AuditStatisticsDimension))) {
+    throw new PublicError('审计导出分组参数无效');
+  }
+  return auditStatisticsDimensions.filter(dimension => requested.includes(dimension));
+}
+
+function groupedAuditStatisticsRows(entries: AuditEntry[], groupBy: AuditStatisticsDimension[]): AuditStatisticsRow[] {
+  const groups = new Map<string, AuditStatisticsRow>();
+  for (const entry of entries) {
+    const dimensions = { action: entry.action, status: entry.status, outcome: entry.outcome, day: entry.at.slice(0, 10) };
+    const key = JSON.stringify(groupBy.map(dimension => dimensions[dimension]));
+    const group = groups.get(key);
+    if (group) group.count = (group.count ?? 0) + 1;
+    else groups.set(key, { dimension: groupBy.join('_'), ...Object.fromEntries(groupBy.map(dimension =>
+      [dimension, dimensions[dimension]])), count: 1 });
+  }
+  return [...groups.values()].sort((first, second) => {
+    for (const dimension of groupBy) {
+      const firstValue = first[dimension]!, secondValue = second[dimension]!;
+      if (firstValue < secondValue) return -1;
+      if (firstValue > secondValue) return 1;
+    }
+    return 0;
+  });
 }
 
 export interface AuditChainProofExport {
@@ -129,7 +164,9 @@ function decodeAuditExportCursor(value: string): AuditExportCursor {
 
 function exportSelectorUrl(url: URL): URL {
   const selector = new URL(url.origin + url.pathname);
-  url.searchParams.forEach((value, key) => { if (key !== 'cursor' && key !== 'pageSize') selector.searchParams.append(key, value); });
+  url.searchParams.forEach((value, key) => {
+    if (key !== 'cursor' && key !== 'pageSize' && key !== 'groupBy') selector.searchParams.append(key, value);
+  });
   return selector;
 }
 
@@ -251,6 +288,7 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
     }
     return auditChainProofExport(format, proof, nowMs);
   }
+  const groupBy = parseAuditStatisticsGrouping(url, scope);
   const pageSizeText = pageSizeValues[0] ?? null;
   if (pageSizeText !== null && !/^(?:[1-9]|[1-9]\d|100)$/.test(pageSizeText)) {
     throw new PublicError('审计导出分页参数无效');
@@ -277,7 +315,8 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
   }
   const computedSummary = summarizeAuditEntries(entries);
   const summary = scope === 'entries' || scope === 'statistics' ? undefined : computedSummary;
-  const statistics = scope === 'statistics' ? auditStatisticsRows(computedSummary) : undefined;
+  const statistics = scope === 'statistics' ? groupBy === null
+    ? auditStatisticsRows(computedSummary) : groupedAuditStatisticsRows(entries, groupBy) : undefined;
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: AUDIT_MAX_ENTRIES, retentionDays: AUDIT_RETENTION_MS / 86_400_000, count: entries.length, completeHistory: false,
     ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters: selected.filters, summary,

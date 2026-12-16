@@ -10,7 +10,7 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFil
   auditFilterPresetStatistics, auditFilterPresetStatisticsDownload, filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle,
   readAuditFilterPresets, readAuditFilterPresetHistory, restoreAuditFilterPresetRevision, updateAuditFilterPresets,
   type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
-import { auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare, listAuditFilterPresetShares,
+import { auditFilterPresetShareListing, auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
@@ -708,7 +708,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         auditFilterPresetShares: async query => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESET_SHARES]);
-          return listAuditFilterPresetShares(stored.get(AUDIT_FILTER_PRESET_SHARES), Date.now(), query);
+          return auditFilterPresetShareListing(stored.get(AUDIT_FILTER_PRESET_SHARES), Date.now(), query);
         },
         downloadAuditFilterPresetShareStatistics: async query => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESET_SHARES]);

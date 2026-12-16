@@ -181,7 +181,7 @@ export function auditTimeRange(since: string | null, until: string | null, nowMs
 
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
-  const allowed = new Set(['since', 'until', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass',
+  const allowed = new Set(['since', 'until', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'idFrom', 'idThrough',
     ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
   url.searchParams.forEach((_value, key) => {
     if (!allowed.delete(key)) throw invalid();
@@ -193,6 +193,14 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   const statusClass = url.searchParams.get('statusClass');
   const expiring = mode === 'export' ? url.searchParams.get('expiring') : null;
   if (expiring !== null && expiring !== '24h') throw invalid();
+  const parseIdBound = (value: string | null) => {
+    if (value === null) return null;
+    if (!/^[1-9]\d{0,15}$/.test(value) || !Number.isSafeInteger(Number(value))) throw invalid();
+    return Number(value);
+  };
+  const idFrom = parseIdBound(url.searchParams.get('idFrom'));
+  const idThrough = parseIdBound(url.searchParams.get('idThrough'));
+  if (idFrom !== null && idThrough !== null && idFrom > idThrough) throw invalid();
   const { sinceMs, untilMs } = auditTimeRange(since, until, nowMs, invalid);
   const validActionPrefix = actionPrefix === null ||
     /^(?:GET|POST|ALARM) \/api\/[A-Za-z0-9/_-]{0,120}$/.test(actionPrefix) &&
@@ -201,6 +209,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
       statusText !== null && status === null || statusClass !== null && !/^[2-5]xx$/.test(statusClass)) throw invalid();
   const retained = normalizeAuditLog(input, nowMs).entries;
   const entries = retained.filter(entry => {
+    if (idFrom !== null && entry.id < idFrom || idThrough !== null && entry.id > idThrough) return false;
     if (action !== null && entry.action !== action || actionPrefix !== null && !entry.action.startsWith(actionPrefix) ||
         outcome !== null && entry.outcome !== outcome || status !== null && entry.status !== status ||
         statusClass !== null && Math.floor(entry.status / 100) !== Number(statusClass[0])) return false;
@@ -212,6 +221,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   const filters = { ...(mode === 'export' || since !== null ? { since } : {}), ...(until === null ? {} : { until }), action,
     ...(actionPrefix === null ? {} : { actionPrefix }), outcome,
     ...(status === null ? {} : { status }), ...(statusClass === null ? {} : { statusClass }),
+    ...(idFrom === null ? {} : { idFrom }), ...(idThrough === null ? {} : { idThrough }),
     ...(expiring === null ? {} : { expiring }) };
   return { retained, entries, filters };
 }

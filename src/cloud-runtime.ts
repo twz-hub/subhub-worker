@@ -18,7 +18,7 @@ import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, Au
   auditFilterPresetBundleDownload, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
   exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, readAuditFilterPresetHistory,
   restoreAuditFilterPresetRevision, updateAuditFilterPresets } from './audit-filter-presets';
-import type { AuditFilterPresetShareListQuery, createAuditFilterPresetShare, listAuditFilterPresetShares,
+import type { AuditFilterPresetShareListQuery, auditFilterPresetShareListing, createAuditFilterPresetShare,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
 import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import type { SmartGroupsPolicy } from './smart-groups';
@@ -332,7 +332,7 @@ export interface CloudRuntime {
   exportAuditFilterPresetBundle?(): Promise<ReturnType<typeof exportAuditFilterPresetBundle>>;
   downloadAuditFilterPresetBundle?(query: AuditFilterPresetBundleExportQuery): Promise<ReturnType<typeof auditFilterPresetBundleDownload>>;
   importAuditFilterPresetBundle?(command: unknown): Promise<ReturnType<typeof importAuditFilterPresetBundle>['result']>;
-  auditFilterPresetShares?(query?: AuditFilterPresetShareListQuery): Promise<ReturnType<typeof listAuditFilterPresetShares>>;
+  auditFilterPresetShares?(query?: AuditFilterPresetShareListQuery): Promise<ReturnType<typeof auditFilterPresetShareListing>>;
   downloadAuditFilterPresetShareStatistics?(query: AuditFilterPresetShareStatisticsQuery): Promise<ReturnType<typeof auditFilterPresetShareStatisticsDownload>>;
   createAuditFilterPresetShare?(command: unknown): Promise<Awaited<ReturnType<typeof createAuditFilterPresetShare>>>;
   revokeAuditFilterPresetShare?(command: unknown): Promise<ReturnType<typeof revokeAuditFilterPresetShare>>;

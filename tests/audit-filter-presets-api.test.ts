@@ -9,7 +9,7 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, auditFilterPre
   exportAuditFilterPresetBundle, filterAuditFilterPresets, importAuditFilterPresetBundle,
   readAuditFilterPresetHistory, readAuditFilterPresets, restoreAuditFilterPresetRevision,
   updateAuditFilterPresets } from '../src/audit-filter-presets';
-import { createAuditFilterPresetShare, listAuditFilterPresetShares, parseAuditFilterPresetShareListQuery,
+import { auditFilterPresetShareListing, createAuditFilterPresetShare, listAuditFilterPresetShares, parseAuditFilterPresetShareListQuery,
   auditFilterPresetShareStatisticsDownload, redeemAuditFilterPresetShare,
   revokeAuditFilterPresetShare } from '../src/audit-filter-preset-shares';
 import { FINGERPRINT_VERSION } from '../src/parser';
@@ -61,7 +61,7 @@ function fixture(role: 'admin' | 'user') {
     exportAdminAudit: async (url: URL) => auditExport(log, applyAuditFilterPreset(url, state, now), now),
     recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event, now); },
     auditFilterPresetShares: async (query?: Parameters<typeof listAuditFilterPresetShares>[2]) =>
-      listAuditFilterPresetShares(shareState, now, query),
+      auditFilterPresetShareListing(shareState, now, query),
     downloadAuditFilterPresetShareStatistics: async (query: Parameters<typeof auditFilterPresetShareStatisticsDownload>[1]) =>
       auditFilterPresetShareStatisticsDownload(shareState, query, now),
     createAuditFilterPresetShare: async (command: unknown) => {
@@ -223,4 +223,66 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.deepEqual(shareComparison.comparison.delta, { created: 1, redeemed: 1, revoked: 0 });
   assert.equal(shareComparison.comparison.partial, false);
   assert.equal((await admin.request('/api/audit/filter-presets/shares/redeem', { token: shareBody.token })).status, 404);
+});
+
+test('share management enforces confirmed all-target revisions, returns sanitized metadata and audits batch changes', async () => {
+  const admin = fixture('admin');
+  const path = '/api/audit/filter-presets/shares';
+  const bundle = { version: 1, presets: [{ id: 'errors', name: 'Errors', filters: { status: 500 } }] };
+  const first = await (await admin.request(path, { action: 'create', expectedStateRevision: 0,
+    bundle, ttlMinutes: 60, maxUses: 2 })).json() as any;
+  const second = await (await admin.request(path, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 2 })).json() as any;
+  assert.equal(first.stateRevision, 1);
+  assert.equal(second.stateRevision, 2);
+  const snapshot = await (await admin.read(path)).json() as any;
+  assert.equal(snapshot.stateRevision, 2);
+  assert.equal(snapshot.degraded, false);
+  assert.doesNotMatch(JSON.stringify(snapshot), /token|"bundle"|"filters"/);
+  const command = { action: 'revoke-many', expectedStateRevision: snapshot.stateRevision, confirmed: true,
+    shares: snapshot.shares.map((share: any) => ({ shareId: share.shareId, expectedRevision: share.revision })) };
+  assert.equal((await admin.request(path + '/revoke', command, false)).status, 401);
+  assert.equal((await fixture('user').request(path + '/revoke', command)).status, 403);
+  assert.equal((await admin.request(path + '/revoke', { ...command, confirmed: false })).status, 400);
+  assert.equal((await admin.request(path + '/revoke?unsafe=1', command)).status, 400);
+  assert.equal((await admin.request(path + '/revoke', { ...command, shares: [command.shares[0],
+    { ...command.shares[1], expectedRevision: 99 }] })).status, 409);
+  assert.equal((await admin.request(path + '/revoke', { ...command, shares: [command.shares[0],
+    { ...command.shares[1], shareId: '0'.repeat(32) }] })).status, 404);
+  const unchanged = await (await admin.read(path)).json() as any;
+  assert.equal(unchanged.stateRevision, 2);
+  assert.equal(unchanged.shares.every((share: any) => !share.revoked), true);
+  const response = await admin.request('/api/v1/audit/filter-presets/shares/revoke', command);
+  assert.equal(response.status, 200);
+  const change = await response.json() as any;
+  assert.equal(change.stateRevision, 3);
+  assert.equal(change.revoked, true);
+  assert.equal(change.shares.every((share: any) => share.revoked && share.revision === 2), true);
+  assert.doesNotMatch(JSON.stringify(change), /token|"bundle"|"filters"|"state"/);
+  assert.equal((await admin.request(path + '/revoke', command)).status, 409);
+  const acknowledged = { ...command, expectedStateRevision: 3,
+    shares: change.shares.map((share: any) => ({ shareId: share.shareId, expectedRevision: share.revision })) };
+  const replay = await admin.request(path + '/revoke', acknowledged);
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json() as any).revoked, false);
+  for (const token of [first.token, second.token]) {
+    assert.equal((await admin.request(path + '/redeem', { token })).status, 404);
+  }
+  assert.ok(admin.events.some(event => event.action === 'POST /api/audit/filter-presets/shares/revoke' && event.status === 200));
+  assert.doesNotMatch(JSON.stringify(admin.events), /token|shareId|bundle/);
+});
+
+test('single-share revocation does not return the persisted bundle or token hashes', async () => {
+  const admin = fixture('admin');
+  const path = '/api/audit/filter-presets/shares';
+  const created = await (await admin.request(path, { action: 'create', expectedStateRevision: 0,
+    bundle: { version: 1, presets: [{ id: 'errors', name: 'Errors', filters: { status: 500 } }] },
+    ttlMinutes: 60, maxUses: 2 })).json() as any;
+  const revoked = await admin.request(path + '/revoke', { action: 'revoke', expectedStateRevision: 1,
+    expectedRevision: 1, shareId: created.share.shareId });
+  assert.equal(revoked.status, 200);
+  const body = await revoked.json() as any;
+  assert.equal(body.stateRevision, 2);
+  assert.equal(body.share.revoked, true);
+  assert.doesNotMatch(JSON.stringify(body), /token|"bundle"|"filters"|"state"/);
 });

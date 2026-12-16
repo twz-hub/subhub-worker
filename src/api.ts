@@ -1187,7 +1187,7 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseAuditFilterPresetShareListQuery(ctx.url.searchParams);
     return ctx.env.CLOUD?.auditFilterPresetShares
-      ? ok({ shares: await ctx.env.CLOUD.auditFilterPresetShares(query) }) : fail('预设分享需要云端协调器', 503);
+      ? ok(await ctx.env.CLOUD.auditFilterPresetShares(query)) : fail('预设分享需要云端协调器', 503);
   },
   'GET /api/audit/filter-presets/shares/statistics': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1205,7 +1205,7 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.createAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
     try {
       const result = await ctx.env.CLOUD.createAuditFilterPresetShare(ctx.data);
-      return ok({ token: result.token, share: result.share });
+      return ok({ token: result.token, share: result.share, stateRevision: result.state.revision });
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
       if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
@@ -1218,9 +1218,13 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.revokeAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
     try {
       const change = await ctx.env.CLOUD.revokeAuditFilterPresetShare(ctx.data);
-      return change.revoked ? ok(change) : fail('预设分享不存在或已撤销', 404);
+      if ('shares' in change) return ok({ revoked: change.revoked, shares: change.shares,
+        stateRevision: change.stateRevision });
+      return change.revoked ? ok({ revoked: true, share: change.share, stateRevision: change.state!.revision })
+        : fail('预设分享不存在或已撤销', 404);
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('不存在或已过期')) return fail(error.message, 404);
       if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
       throw error;
     }
@@ -1233,7 +1237,7 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.redeemAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
     try {
       const result = await ctx.env.CLOUD.redeemAuditFilterPresetShare(ctx.data.token);
-      return ok({ bundle: result.bundle, share: result.share });
+      return ok({ bundle: result.bundle, share: result.share, stateRevision: result.state.revision });
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('令牌')) return fail(error.message, 404);
       if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);

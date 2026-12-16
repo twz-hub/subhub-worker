@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   AUDIT_FILTER_PRESET_SHARE_LIMITS,
+  auditFilterPresetShareListing,
   auditFilterPresetShareStatistics,
   auditFilterPresetShareStatisticsDownload,
   createAuditFilterPresetShare,
@@ -117,6 +118,98 @@ test('create enforces bounded ttl, use count, bundle size and optimistic state r
   ]) await assert.rejects(() => created(overrides), /无效|版本冲突|导入包/);
   const huge = { version: 1 as const, presets: [{ id: 'x', name: 'x'.repeat(AUDIT_FILTER_PRESET_SHARE_LIMITS.bundleBytes), filters: { status: 500 } }] };
   await assert.rejects(() => created({ bundle: huge }), /导入包无效/);
+});
+
+async function twoShares() {
+  const first = await created();
+  const second = await createAuditFilterPresetShare(first.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 1);
+  const command = { action: 'revoke-many', expectedStateRevision: 2, confirmed: true,
+    shares: [first.share, second.share].map(share => ({ shareId: share.shareId, expectedRevision: share.revision })) };
+  return { first, second, command };
+}
+
+test('share management listing exposes the global revision even when filters match nothing', async () => {
+  const result = await created();
+  const listing = auditFilterPresetShareListing(result.state, now,
+    parseAuditFilterPresetShareListQuery(new URLSearchParams('status=revoked')));
+  assert.deepEqual(listing, { stateRevision: 1, degraded: false, expired: 0, shares: [] });
+  assert.doesNotMatch(JSON.stringify(auditFilterPresetShareListing(result.state, now)), /token|"bundle"|"filters"/);
+  const expired = auditFilterPresetShareListing(result.state, now + 60 * 60_000);
+  assert.deepEqual(expired, { stateRevision: 1, degraded: false, expired: 1, shares: [] });
+  assert.equal(auditFilterPresetShareListing({ version: 99 }, now).degraded, true);
+});
+
+test('batch revocation atomically updates targets and lifecycle events without mutating input', async () => {
+  const { first, second, command } = await twoShares();
+  const original = structuredClone(second.state);
+  const change = revokeAuditFilterPresetShare(second.state, command, now + 2);
+  assert.ok(change.state);
+  assert.equal(change.state.revision, 3);
+  assert.deepEqual(second.state, original);
+  assert.deepEqual(change.state.shares.map(share => [share.revokedAt, share.revision]), [[now + 2, 2], [now + 2, 2]]);
+  assert.deepEqual(change.state.events.filter(event => event.action === 'revoked').map(event => event.shareId).sort(),
+    [first.share.shareId, second.share.shareId].sort());
+  assert.equal(readAuditFilterPresetShares(change.state, now + 2).degraded, false);
+  assert.doesNotMatch(JSON.stringify('shares' in change ? change.shares : null), /token|"bundle"|"filters"/);
+  for (const token of [first.token, second.token]) {
+    await assert.rejects(() => redeemAuditFilterPresetShare(change.state, token, now + 3), /无效或已失效/);
+  }
+});
+
+test('batch revocation validates every target before changing any share', async () => {
+  const { second, command } = await twoShares();
+  const original = structuredClone(second.state);
+  const invalidCommands = [
+    { ...command, expectedStateRevision: 1 },
+    { ...command, confirmed: false },
+    { ...command, confirmed: undefined },
+    { ...command, shares: [] },
+    { ...command, shares: Array(33).fill(command.shares[0]) },
+    { ...command, shares: [command.shares[0], command.shares[0]] },
+    { ...command, shares: [command.shares[0], { ...command.shares[1], expectedRevision: 2 }] },
+    { ...command, shares: [command.shares[0], { ...command.shares[1], shareId: 'f'.repeat(32) }] },
+    { ...command, shares: [{ ...command.shares[0], expectedRevision: 0 }] },
+    { ...command, shares: [{ ...command.shares[0], expectedRevision: Number.MAX_SAFE_INTEGER + 1 }] },
+    { ...command, shares: [{ ...command.shares[0], token: 'private' }] },
+    { ...command, extra: true },
+  ];
+  for (const candidate of invalidCommands) {
+    assert.throws(() => revokeAuditFilterPresetShare(second.state, candidate, now + 2), /无效|冲突|不存在/);
+    assert.deepEqual(second.state, original);
+  }
+});
+
+test('confirmed batch retries with current revisions are no-ops and mixed targets audit only new revocations', async () => {
+  const { first, second, command } = await twoShares();
+  const single = revokeAuditFilterPresetShare(second.state, { action: 'revoke', expectedStateRevision: 2,
+    expectedRevision: 1, shareId: first.share.shareId }, now + 2);
+  const batch = revokeAuditFilterPresetShare(single.state, { ...command, expectedStateRevision: 3,
+    shares: command.shares.map(target => ({ ...target, expectedRevision: target.shareId === first.share.shareId ? 2 : 1 })) }, now + 3);
+  assert.ok(batch.state);
+  assert.deepEqual(batch.state.shares.map(share => share.revision), [2, 2]);
+  assert.equal(batch.state.events.filter(event => event.action === 'revoked').length, 2);
+  const replay = revokeAuditFilterPresetShare(batch.state, { ...command, expectedStateRevision: 4,
+    shares: command.shares.map(target => ({ ...target, expectedRevision: 2 })) }, now + 4);
+  assert.equal(replay.state, null);
+  assert.equal(replay.revoked, false);
+  assert.equal('stateRevision' in replay && replay.stateRevision, 4);
+  assert.throws(() => revokeAuditFilterPresetShare(batch.state, command, now + 4), /状态版本冲突/);
+});
+
+test('batch revocation fails closed for corrupt, expired or overflowing state', async () => {
+  const { first, second, command } = await twoShares();
+  const corrupt = structuredClone(second.state);
+  corrupt.shares[0].tokenHash = 'corrupt';
+  assert.throws(() => revokeAuditFilterPresetShare(corrupt, command, now + 2), /存储/);
+  const overflow = structuredClone(second.state);
+  overflow.revision = Number.MAX_SAFE_INTEGER;
+  overflow.shares[0].revision = Number.MAX_SAFE_INTEGER;
+  assert.throws(() => revokeAuditFilterPresetShare(overflow, { ...command, expectedStateRevision: overflow.revision,
+    shares: overflow.shares.map(share => ({ shareId: share.shareId, expectedRevision: share.revision })) }, now + 2), /上限/);
+  assert.throws(() => revokeAuditFilterPresetShare(second.state, command, now + 60 * 60_000 + 1), /不存在或已过期/);
+  assert.throws(() => revokeAuditFilterPresetShare(second.state, { ...command,
+    shares: [{ shareId: first.share.shareId, expectedRevision: 1 }] }, Number.NaN), /无效/);
 });
 
 test('corrupted state is degraded for reads and cannot be overwritten', async () => {

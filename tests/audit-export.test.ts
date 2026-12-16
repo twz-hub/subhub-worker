@@ -234,6 +234,120 @@ test('statistics scope exports deterministic action, status, outcome and UTC-day
   ]);
 });
 
+test('grouped audit statistics aggregate selected evidence consistently across JSON, NDJSON and CSV', () => {
+  const now = Date.parse('2026-12-13T01:00:00.000Z');
+  const state = { version: 1, entries: [
+    { id: 1, at: '2026-12-12T23:58:00.000Z', action: 'POST /api/settings', status: 200 },
+    { id: 2, at: '2026-12-12T23:59:00.000Z', action: 'POST /api/settings', status: 500 },
+    { id: 3, at: '2026-12-12T23:59:30.000Z', action: 'POST /api/settings', status: 500 },
+    { id: 4, at: '2026-12-13T00:00:00.000Z', action: 'POST /api/restore', status: 403 },
+    { id: 5, at: '2026-12-13T00:01:00.000Z', action: 'POST /api/settings', status: 503 },
+    { id: 6, at: '2026-12-13T00:02:00.000Z', action: 'POST /api/restore', status: 200 },
+  ].map(entry => ({ ...entry, password: 'PRIVATE' })) };
+  const url = new URL('https://panel.invalid/api/audit/export?scope=statistics&groupBy=day,status,action&idFrom=2&idThrough=5&statusClass=5xx');
+  const json = JSON.parse(auditExport(state, url, now).text);
+  const statistics = [
+    { dimension: 'action_status_day', action: 'POST /api/settings', status: 500, day: '2026-12-12', count: 2 },
+    { dimension: 'action_status_day', action: 'POST /api/settings', status: 503, day: '2026-12-13', count: 1 },
+  ];
+  assert.equal(json.count, 3);
+  assert.deepEqual(json.statistics, statistics);
+  assert.deepEqual(json.filters, { since: null, action: null, outcome: null, statusClass: '5xx', idFrom: 2, idThrough: 5 });
+  assert.equal('summary' in json, false);
+  assert.equal('entries' in json, false);
+  assert.doesNotMatch(JSON.stringify(json), /PRIVATE|password|"actor"|"id"/);
+  url.searchParams.set('groupBy', 'action,day,status');
+  assert.deepEqual(JSON.parse(auditExport(state, url, now).text), json);
+  url.searchParams.set('format', 'ndjson');
+  const lines = auditExport(state, url, now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(lines[0].count, 3);
+  assert.deepEqual(lines.slice(1), statistics.map(statistic => ({ type: 'statistic', ...statistic })));
+  url.searchParams.set('format', 'csv');
+  const csv = auditExport(state, url, now).text;
+  const csvRows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.ok(csvRows.every(row => row.length === 24));
+  assert.deepEqual(JSON.parse(csvRows[1][6]), json.filters);
+  assert.deepEqual(csvRows.slice(2).map(row => ({ dimension: row[14], action: row[15], status: Number(row[16]),
+    day: row[18], count: Number(row[19]) })), statistics);
+});
+
+test('audit statistics support each single dimension and stable multi-dimension ordering including empty results', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z');
+  const state = { version: 1, entries: [
+    { id: 4, at: '2026-12-13T00:00:00.000Z', action: 'POST /api/settings', status: 500 },
+    { id: 3, at: '2026-12-12T23:59:00.000Z', action: 'POST /api/restore', status: 200 },
+    { id: 2, at: '2026-12-12T23:58:00.000Z', action: 'POST /api/settings', status: 500 },
+    { id: 1, at: '2026-12-12T23:57:00.000Z', action: 'POST /api/restore', status: 403 },
+  ] };
+  const expected = {
+    action: [{ dimension: 'action', action: 'POST /api/restore', count: 2 },
+      { dimension: 'action', action: 'POST /api/settings', count: 2 }],
+    status: [{ dimension: 'status', status: 200, count: 1 }, { dimension: 'status', status: 403, count: 1 },
+      { dimension: 'status', status: 500, count: 2 }],
+    outcome: [{ dimension: 'outcome', outcome: 'failed', count: 2 }, { dimension: 'outcome', outcome: 'rejected', count: 1 },
+      { dimension: 'outcome', outcome: 'success', count: 1 }],
+    day: [{ dimension: 'day', day: '2026-12-12', count: 3 }, { dimension: 'day', day: '2026-12-13', count: 1 }],
+    'outcome,action': [
+      { dimension: 'action_outcome', action: 'POST /api/restore', outcome: 'rejected', count: 1 },
+      { dimension: 'action_outcome', action: 'POST /api/restore', outcome: 'success', count: 1 },
+      { dimension: 'action_outcome', action: 'POST /api/settings', outcome: 'failed', count: 2 },
+    ],
+  };
+  for (const [groupBy, statistics] of Object.entries(expected)) {
+    const url = new URL('https://panel.invalid/api/audit/export?scope=statistics');
+    url.searchParams.set('groupBy', groupBy);
+    const report = JSON.parse(auditExport(state, url, now).text);
+    assert.deepEqual(report.statistics, statistics);
+    assert.equal(report.statistics.reduce((total: number, row: { count: number }) => total + row.count, 0), 4);
+    url.searchParams.set('idFrom', '5');
+    const empty = JSON.parse(auditExport(state, url, now).text);
+    assert.deepEqual(empty.statistics, []);
+    assert.equal(empty.count, 0);
+    assert.deepEqual(empty.timeRange, { from: null, through: null });
+  }
+});
+
+test('audit statistic grouping rejects unsupported, repeated and out-of-scope dimensions', () => {
+  for (const groupBy of ['', 'action,', ',action', 'action,action', 'action,status,outcome,day',
+    'Action', 'utc_day', 'action, status', 'PRIVATE', 'action|status']) {
+    const query = new URLSearchParams({ scope: 'statistics', groupBy });
+    assert.throws(() => auditExport(null, new URL(`https://panel.invalid/api/audit/export?${query}`)),
+      /^PublicError: 审计导出分组参数无效$/);
+  }
+  for (const scope of ['full', 'summary', 'entries']) {
+    assert.throws(() => auditExport(null, new URL(`https://panel.invalid/api/audit/export?scope=${scope}&groupBy=action`)),
+      /^PublicError: 审计导出分组参数无效$/);
+  }
+  assert.throws(() => auditExport(null,
+    new URL('https://panel.invalid/api/audit/export?scope=statistics&groupBy=action&groupBy=status')),
+  /^PublicError: 审计导出分组参数无效$/);
+  assert.throws(() => auditLogPage(null, new URL('https://panel.invalid/api/audit?groupBy=action')),
+    /^PublicError: 审计查询参数无效$/);
+});
+
+test('paged grouped statistics bind their history range and grouping to the continuation cursor', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 3);
+  for (const status of [500, 500, 503]) state = appendAuditLog(state, { action: 'POST /api/settings', status }, now - 2);
+  const url = new URL('https://panel.invalid/api/audit/export?scope=statistics&groupBy=status&idFrom=2&idThrough=4&pageSize=2');
+  const first = JSON.parse(auditExport(state, url, now).text);
+  assert.equal(first.count, 2);
+  assert.deepEqual(first.statistics, [{ dimension: 'status', status: 500, count: 2 }]);
+  assert.equal(first.pagination.hasMore, true);
+  const resumedUrl = new URL(url);
+  resumedUrl.searchParams.set('cursor', first.pagination.nextCursor);
+  const second = JSON.parse(auditExport(state, resumedUrl, now).text);
+  assert.equal(second.count, 1);
+  assert.deepEqual(second.statistics, [{ dimension: 'status', status: 503, count: 1 }]);
+  assert.equal(second.pagination.hasMore, false);
+  assert.equal(second.pagination.nextCursor, null);
+  for (const [key, value] of [['idFrom', '1'], ['idThrough', '3'], ['groupBy', 'day']]) {
+    const changed = new URL(resumedUrl);
+    changed.searchParams.set(key, value);
+    assert.throws(() => auditExport(state, changed, now), /^PublicError: 审计导出续页游标与查询不匹配$/);
+  }
+});
+
 test('CSV audit export preserves scoped projections and redacts fixed entry rows', () => {
   const now = Date.parse('2026-12-12T12:00:00.000Z');
   let state = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 200 }, now - 1000);

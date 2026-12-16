@@ -11,6 +11,14 @@ be in the future. Equal bounds select one millisecond. Reversed bounds return
 400. Export metadata retains `since: null` when no lower bound is supplied and
 includes `until` only when supplied.
 
+`idFrom` and `idThrough` optionally constrain the inclusive audit sequence
+range with positive safe-integer IDs. They compose with time, action, status,
+outcome, and expiry filters before the export is paged or summarized. The
+matching `GET /api/audit` endpoint applies the same bounds before computing
+`matchingEntries` and selecting a page. Reversed, zero, unsafe, repeated, or
+malformed IDs are rejected. These bounds only select currently retained rows;
+they do not recover expired or evicted history.
+
 `scope=full` (the default) includes metadata, bounded statistics and entries;
 `scope=summary` omits entry rows; `scope=entries` omits summaries;
 `scope=statistics` emits aggregate rows without entry rows or an embedded
@@ -23,6 +31,15 @@ fixed `stat_*` columns. CSV exports use a UTF-8 BOM, stable fixed columns, CRLF
 rows, and JSON-encoded `filters`/`summary` cells where present. Entry columns
 contain only the fixed redacted audit fields. Download checksum headers cover
 the exact bytes, including CSV BOM/line endings.
+
+For `scope=statistics`, optional `groupBy` accepts one to three unique values
+from `action,status,outcome,day`. Dimensions are normalized to that canonical
+order and grouped together (for example `groupBy=action,status,day`); each row
+contains only its selected dimensions and `count`. The `day` dimension is the
+UTC calendar date. JSON, NDJSON and CSV represent the same groups, and the
+download cursor binds the grouping and ID/time filters so a later page cannot
+change its projection. Without `groupBy`, the existing statistics projection
+is unchanged. The option is invalid for other scopes.
 
 `scope=proof` is a separate chain-evidence projection for offline verification.
 The coordinator verifies the persisted SHA-256 chain, its retention anchor, and

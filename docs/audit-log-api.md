@@ -6,7 +6,7 @@
 
 当前 coordinator 在 DO 中持久化审计状态，最多保留 200 条且最长 7 天，读取和追加时清理过期记录，无需单独调度。审计不增加 D1 写入，业务备份不包含这些记录。`GET /api/audit` 查询本身不产生记录。`GET /api/audit/export` 与业务备份下载属于白名单操作，管理员导出后会新增一条操作记录，后续查询的匹配数可能因此变化。各 coordinator 的记录彼此独立。
 
-管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`after=<递增ID>`、`around=<保留审计ID>`、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>`、`status=100..599` 和 `outcome=success|rejected|failed`。未知参数、重复参数和白名单外的值会被拒绝。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
+管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`after=<递增ID>`、`around=<保留审计ID>`、含首尾的 `idFrom`/`idThrough=<正安全整数>` 历史序号范围、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>`、`status=100..599` 和 `outcome=success|rejected|failed`。未知参数、重复参数、零/超出安全整数及逆序范围会被拒绝。历史范围与动作/状态/时间筛选先取交集，再应用游标分页和统计；只作用于当前保留样本，不恢复已经淘汰的记录。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
 
 管理员可用 `GET /api/audit/filter-presets` 读取有界预设状态；首次读取返回空 v1 状态。`POST /api/audit/filter-presets` 直接接收变更命令。例如：
 
