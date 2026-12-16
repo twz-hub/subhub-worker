@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const readinessSource = readFileSync(new URL('../static/auth-readiness.js', import.meta.url), 'utf8');
+const loadMe = section(app, 'async function loadMe() {', '\nfunction applyRole() {');
+const init = section(app, 'async function init() {', '\nwindow.SubHubSubscriptionAccess?.bind');
+
+function section(source, startMarker, endMarker) {
+  const start = source.indexOf(startMarker), end = source.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, `expected ${startMarker}`);
+  return source.slice(start, end);
+}
+
+function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000, setTimeout, clearTimeout } = {}) {
+  const listeners = new Map();
+  const document = { body: { dataset: {}, attributes: {}, setAttribute(name, value) { this.attributes[name] = value; } }, activeElement: null };
+  const appendedScripts = [];
+  const makeElement = id => ({
+    id, hidden: false, disabled: false, textContent: '', attributes: {}, dataset: {}, handlers: {}, isConnected: true,
+    setAttribute(name, value) { this.attributes[name] = value; },
+    addEventListener(type, handler) { this.handlers[type] = handler; },
+    removeEventListener(type) { delete this.handlers[type]; },
+    focus() { document.activeElement = this; },
+  });
+  const elements = new Map(['panelTopbar', 'panelShell', 'authBootPanel', 'authBootTitle', 'authBootMessage', 'authBootElapsed',
+    'authBootNetwork', 'authBootRetry'].map(id => [id, makeElement(id)]));
+  document.getElementById = id => elements.get(id) || null;
+  document.createElement = tag => ({ tagName: tag.toUpperCase(), src: '', onload: null, onerror: null });
+  document.head = { appendChild(script) { appendedScripts.push(script.src); script.onload?.(); } };
+  const browser = {
+    addEventListener(type, handler) { listeners.set(type, handler); },
+    removeEventListener(type) { listeners.delete(type); },
+  };
+  const context = { document, window: browser, navigator: { onLine: online }, setTimeout, clearTimeout, Date: { now },
+    SubHubPanelApp: { init: onRetry } };
+  runInNewContext(readinessSource, context);
+  const controller = context.SubHubAuth;
+  return { controller, document, elements, listeners, appendedScripts };
+}
+
+function appFixture(response) {
+  let appActions;
+  const view = readinessFixture({ onRetry: () => appActions?.init() });
+  const authMask = { hidden: true };
+  const state = { me: { id: '', authenticated: false, username: '', role: 'user' } };
+  const controls = new Map([['#authMask', authMask]]);
+  const context = {
+    state, document: view.document, SubHubAuth: view.controller,
+    $: selector => controls.get(selector) || { hidden: false },
+    $$: () => [], api: async () => response(), applyTheme() {}, flagSVG() { return ''; },
+    applyRole() {}, goto() {}, pageFromLocation: () => 'my-subscription', isAdmin: () => false,
+    closeDialogFocus(mask) { mask.hidden = true; },
+  };
+  const actions = runInNewContext(`(() => {
+    let authEpoch = 0;
+    function showAuthMask() { authEpoch++; SubHubAuth.unauthenticated(); authMask.hidden = false; }
+    const authMask = $('#authMask');
+    ${loadMe}
+    ${init}
+    return { init, state, getAuthEpoch: () => authEpoch };
+  })()`, context);
+  appActions = actions;
+  return { ...view, ...actions, authMask };
+}
+
+test('the static first paint keeps the protected shell hidden behind a neutral status', () => {
+  assert.match(html, /<body data-auth-state="checking">/);
+  assert.match(html, /<header class="topbar" id="panelTopbar" hidden>/);
+  assert.match(html, /<main class="container" id="panelShell" hidden>/);
+  assert.match(html, /<section class="auth-boot-panel" id="authBootPanel"/);
+  assert.match(html, /id="authBootMessage" role="status" aria-live="polite"/);
+  assert.match(html, /id="authBootElapsed" aria-live="off" hidden/);
+  assert.match(html, /<button class="btn btn-primary auth-boot-retry" id="authBootRetry" type="button" hidden>/);
+  assert.match(html, /<script defer src="\/auth-readiness\.js"><\/script>/);
+  assert.doesNotMatch(html, /<script defer src="\/mobile-ux\.js"><\/script>/);
+  const style = readFileSync(new URL('../static/style.css', import.meta.url), 'utf8');
+  assert.match(style, /body\[data-auth-state="unauthenticated"\] > :not\(#authMask\)/);
+  assert.match(style, /\.auth-boot-panel\[data-phase="checking"\] \.auth-boot-mark/);
+});
+
+test('the readiness gate exposes the shell only in the authenticated phase', async () => {
+  const view = readinessFixture();
+  const { controller, elements, document } = view;
+  assert.equal(document.body.dataset.authState, 'checking');
+  assert.equal(elements.get('authBootPanel').dataset.phase, 'checking');
+  assert.equal(elements.get('panelTopbar').hidden, true);
+  assert.equal(elements.get('panelShell').hidden, true);
+  assert.equal(elements.get('authBootPanel').hidden, false);
+  assert.equal(elements.get('authBootPanel').attributes['aria-busy'], 'true');
+
+  controller.unavailable();
+  assert.equal(document.body.dataset.authState, 'unavailable');
+  assert.equal(elements.get('authBootPanel').dataset.phase, 'unavailable');
+  assert.equal(elements.get('authBootTitle').textContent, '暂时无法连接');
+  assert.equal(elements.get('authBootRetry').hidden, false);
+  assert.equal(elements.get('panelShell').hidden, true);
+
+  controller.unauthenticated();
+  assert.equal(document.body.dataset.authState, 'unauthenticated');
+  assert.equal(elements.get('authBootPanel').hidden, true);
+  assert.equal(elements.get('panelTopbar').hidden, true);
+  assert.equal(elements.get('panelShell').hidden, true);
+
+  await controller.authenticated();
+  assert.equal(document.body.dataset.authState, 'authenticated');
+  assert.equal(elements.get('authBootPanel').hidden, true);
+  assert.equal(elements.get('panelTopbar').hidden, false);
+  assert.equal(elements.get('panelShell').hidden, false);
+  assert.deepEqual(view.appendedScripts, ['/mobile-ux.js']);
+});
+
+test('retry is single-flight and preserves the authorized result', async () => {
+  let completeRetry, attempts = 0, controller;
+  const view = readinessFixture({ onRetry: () => {
+    attempts++;
+    return new Promise(resolve => { completeRetry = () => { controller.authenticated().then(resolve); }; });
+  } });
+  controller = view.controller;
+  controller.unavailable();
+
+  const pending = controller.retry();
+  assert.equal(attempts, 1);
+  assert.equal(controller.snapshot().phase, 'checking');
+  assert.equal(view.document.activeElement, view.elements.get('authBootTitle'));
+  assert.equal(await controller.retry(), false);
+  completeRetry();
+  assert.equal(await pending, true);
+  assert.equal(controller.snapshot().phase, 'authenticated');
+  assert.equal(view.elements.get('panelShell').hidden, false);
+  assert.equal(view.elements.get('authBootRetry').disabled, true);
+});
+
+test('offline state blocks retry until connectivity returns without auto-submitting', async () => {
+  let attempts = 0;
+  const view = readinessFixture({ online: false, onRetry: async () => { attempts++; } });
+  const retry = view.elements.get('authBootRetry');
+  view.controller.unavailable();
+  assert.equal(retry.disabled, true);
+  assert.match(view.elements.get('authBootNetwork').textContent, /离线/);
+  assert.equal(await view.controller.retry(), false);
+  assert.equal(attempts, 0);
+
+  view.listeners.get('online')();
+  assert.equal(retry.disabled, false);
+  assert.match(view.elements.get('authBootNetwork').textContent, /网络已连接/);
+  assert.equal(attempts, 0, 'online only enables an explicit retry');
+  view.listeners.get('offline')();
+  assert.equal(retry.disabled, true);
+});
+
+test('failed retry returns focus to its control and keeps the shell concealed', async () => {
+  const view = readinessFixture({ onRetry: async () => { throw new Error('private transport detail'); } });
+  view.controller.unavailable();
+  assert.equal(await view.controller.retry(), false);
+  assert.equal(view.controller.snapshot().phase, 'unavailable');
+  assert.equal(view.document.activeElement, view.elements.get('authBootRetry'));
+  assert.equal(view.elements.get('authBootMessage').textContent.includes('private'), false);
+  assert.equal(view.elements.get('panelShell').hidden, true);
+});
+
+test('slow checks explain the wait without revealing the protected shell', () => {
+  let currentTime = 0, delayedCheck;
+  const view = readinessFixture({
+    now: () => currentTime,
+    setTimeout(callback, delay) { assert.equal(delay, 8000); delayedCheck = callback; return 1; },
+    clearTimeout() {},
+  });
+  currentTime = 9000;
+  delayedCheck();
+  assert.match(view.elements.get('authBootMessage').textContent, /已等待 9 秒/);
+  assert.equal(view.elements.get('panelShell').hidden, true);
+});
+
+test('failed retries preserve a bounded, non-sensitive attempt count and elapsed hint', async () => {
+  let currentTime = 1000;
+  const view = readinessFixture({ now: () => currentTime, onRetry: async () => { currentTime += 2400; throw new Error('secret'); } });
+  view.controller.unavailable();
+  await view.controller.retry();
+  assert.equal(view.elements.get('authBootRetry').textContent, '重新检查（已尝试 1 次）');
+  assert.match(view.elements.get('authBootElapsed').textContent, /本次检查耗时 2 秒/);
+  assert.doesNotMatch(view.elements.get('authBootElapsed').textContent, /secret/);
+  assert.equal(view.elements.get('panelShell').hidden, true);
+});
+
+test('startup reveals the shell only after /api/me confirms an authenticated session', async () => {
+  const authorized = appFixture(async () => ({ id: 'owner', authenticated: true, username: 'owner', role: 'user' }));
+  await authorized.init();
+  assert.equal(authorized.controller.snapshot().phase, 'authenticated');
+  assert.equal(authorized.elements.get('panelTopbar').hidden, false);
+  assert.equal(authorized.elements.get('panelShell').hidden, false);
+
+  const unauthenticated = appFixture(async () => ({ id: '', authenticated: false, role: 'user', setup_required: false }));
+  await unauthenticated.init();
+  assert.equal(unauthenticated.controller.snapshot().phase, 'unauthenticated');
+  assert.equal(unauthenticated.authMask.hidden, false);
+  assert.equal(unauthenticated.elements.get('panelTopbar').hidden, true);
+  assert.equal(unauthenticated.elements.get('panelShell').hidden, true);
+});
+
+test('startup network errors offer explicit recheck instead of revealing a skeleton', async () => {
+  const view = appFixture(async () => { throw new Error('offline'); });
+  await view.init();
+  assert.equal(view.controller.snapshot().phase, 'unavailable');
+  assert.equal(view.elements.get('authBootRetry').hidden, false);
+  assert.equal(view.elements.get('panelTopbar').hidden, true);
+  assert.equal(view.elements.get('panelShell').hidden, true);
+});

@@ -1,0 +1,204 @@
+(function (root) {
+  'use strict';
+
+  const phases = Object.freeze({
+    checking: Object.freeze({
+      title: '正在检查登录状态',
+      message: '正在安全检查登录状态…',
+      panelVisible: true,
+    }),
+    unavailable: Object.freeze({
+      title: '暂时无法连接',
+      message: '目前无法确认登录状态。请检查连接后重新检查。',
+      panelVisible: true,
+    }),
+    unauthenticated: Object.freeze({
+      title: '',
+      message: '',
+      panelVisible: false,
+    }),
+    authenticated: Object.freeze({
+      title: '',
+      message: '',
+      panelVisible: false,
+    }),
+  });
+
+  function mount(options = {}) {
+    const document = options.document || root.document;
+    const eventTarget = options.window || root.window || root;
+    const onRetry = typeof options.onRetry === 'function' ? options.onRetry : () => {};
+    const body = document?.body;
+    const topbar = document?.getElementById('panelTopbar');
+    const shell = document?.getElementById('panelShell');
+    const panel = document?.getElementById('authBootPanel');
+    const title = document?.getElementById('authBootTitle');
+    const message = document?.getElementById('authBootMessage');
+    const elapsed = document?.getElementById('authBootElapsed');
+    const network = document?.getElementById('authBootNetwork');
+    const retryButton = document?.getElementById('authBootRetry');
+
+    if (!body || !topbar || !shell || !panel || !title || !message || !elapsed || !network || !retryButton) return null;
+
+    const now = typeof options.now === 'function' ? options.now : Date.now;
+    const schedule = options.setTimeout || root.setTimeout?.bind(root);
+    const cancel = options.clearTimeout || root.clearTimeout?.bind(root);
+    title.setAttribute('tabindex', '-1');
+    let phase = null;
+    let online = root.navigator?.onLine !== false;
+    let retryPending = false;
+    let retryGeneration = 0;
+    let retryCount = 0;
+    let checkStartedAt = 0;
+    let slowCheckTimer = null;
+    let mobileAssetRequest = null;
+    let disposed = false;
+
+    function durationLabel(milliseconds) {
+      const seconds = Math.max(0, Math.round(milliseconds / 1000));
+      return seconds === 0 ? '不到 1 秒' : `${seconds} 秒`;
+    }
+
+    function clearSlowCheck() {
+      if (slowCheckTimer !== null && typeof cancel === 'function') cancel(slowCheckTimer);
+      slowCheckTimer = null;
+    }
+
+    function beginCheck() {
+      clearSlowCheck();
+      checkStartedAt = now();
+      elapsed.hidden = false;
+      elapsed.textContent = '状态检查刚刚开始。';
+      message.textContent = phases.checking.message;
+      if (typeof schedule === 'function') {
+        slowCheckTimer = schedule(() => {
+          slowCheckTimer = null;
+          if (disposed || phase !== 'checking') return;
+          const waited = durationLabel(now() - checkStartedAt);
+          message.textContent = `仍在安全检查（已等待 ${waited}）；不会显示未验证的面板。`;
+          elapsed.textContent = '请求仍在等待响应；网络恢复后可在失败提示中手动重试。';
+        }, 8000);
+      }
+    }
+
+    function finishCheck(next) {
+      clearSlowCheck();
+      if (!checkStartedAt) return;
+      elapsed.textContent = `本次检查耗时 ${durationLabel(now() - checkStartedAt)}。`;
+      elapsed.hidden = next !== 'unavailable';
+      checkStartedAt = 0;
+    }
+
+    function loadMobileEnhancements() {
+      if (root.SubHubMobileUX?.sync) return Promise.resolve(true);
+      if (mobileAssetRequest) return mobileAssetRequest;
+      if (typeof document.createElement !== 'function' || !document.head?.appendChild) return Promise.resolve(false);
+      mobileAssetRequest = new Promise(resolve => {
+        const script = document.createElement('script');
+        script.src = '/mobile-ux.js';
+        script.onload = () => { mobileAssetRequest = null; resolve(true); };
+        script.onerror = () => { mobileAssetRequest = null; resolve(false); };
+        document.head.appendChild(script);
+      });
+      return mobileAssetRequest;
+    }
+
+    function updateNetwork() {
+      network.hidden = phase !== 'unavailable';
+      network.textContent = online
+        ? '网络已连接；状态检查失败不会自动重试。'
+        : '设备目前处于离线状态。恢复连接后可重新检查。';
+      retryButton.disabled = phase !== 'unavailable' || retryPending || !online;
+    }
+
+    function setPhase(next) {
+      if (disposed || !Object.hasOwn(phases, next)) return false;
+      if (phase === 'checking' && next !== 'checking') finishCheck(next);
+      if (next === 'checking' && phase !== 'checking') beginCheck();
+      phase = next;
+      const copy = phases[phase];
+      const ready = phase === 'authenticated';
+      body.dataset.authState = phase;
+      topbar.hidden = !ready;
+      shell.hidden = !ready;
+      panel.hidden = !copy.panelVisible;
+      title.textContent = copy.title;
+      message.textContent = copy.message;
+      panel.dataset.phase = phase;
+      panel.setAttribute('aria-busy', String(phase === 'checking'));
+      retryButton.hidden = phase !== 'unavailable';
+      retryButton.textContent = retryCount ? `重新检查（已尝试 ${retryCount} 次）` : '重新检查';
+      retryButton.disabled = phase !== 'unavailable' || retryPending || !online;
+      updateNetwork();
+      return true;
+    }
+
+    async function retry() {
+      if (disposed || phase !== 'unavailable' || retryPending || !online) return false;
+      retryPending = true;
+      retryCount++;
+      const generation = ++retryGeneration;
+      setPhase('checking');
+      title.focus?.({ preventScroll: true });
+      retryButton.disabled = true;
+      try {
+        await onRetry();
+        if (generation === retryGeneration && phase === 'checking') setPhase('unavailable');
+        return phase === 'authenticated';
+      } catch {
+        if (generation === retryGeneration && phase === 'checking') setPhase('unavailable');
+        return false;
+      } finally {
+        if (generation === retryGeneration) {
+          retryPending = false;
+          updateNetwork();
+          if (phase === 'unavailable' && retryButton.isConnected !== false) retryButton.focus();
+        }
+      }
+    }
+
+    function handleOnline() {
+      online = true;
+      updateNetwork();
+    }
+
+    function handleOffline() {
+      online = false;
+      updateNetwork();
+    }
+
+    const handleRetry = () => { void retry(); };
+    retryButton.addEventListener('click', handleRetry);
+    eventTarget.addEventListener?.('online', handleOnline);
+    eventTarget.addEventListener?.('offline', handleOffline);
+    setPhase('checking');
+
+    return Object.freeze({
+      checking: () => setPhase('checking'),
+      unavailable: () => setPhase('unavailable'),
+      failed: () => { setPhase('unavailable'); return false; },
+      unauthenticated: () => setPhase('unauthenticated'),
+      async authenticated() {
+        topbar.hidden = false;
+        shell.hidden = false;
+        await loadMobileEnhancements();
+        return setPhase('authenticated');
+      },
+      ready() { return this.authenticated(); },
+      retry,
+      snapshot: () => Object.freeze({ phase, online, retryPending }),
+      dispose() {
+        disposed = true;
+        clearSlowCheck();
+        retryButton.removeEventListener?.('click', handleRetry);
+        eventTarget.removeEventListener?.('online', handleOnline);
+        eventTarget.removeEventListener?.('offline', handleOffline);
+      },
+    });
+  }
+
+  root.SubHubAuthReadiness = Object.freeze({ mount });
+  if (root.document?.getElementById?.('authBootPanel')) {
+    root.SubHubAuth = mount({ onRetry: () => root.SubHubPanelApp?.init?.() ?? root.init?.() });
+  }
+})(globalThis);

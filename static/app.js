@@ -90,6 +90,7 @@ async function api(path, opts) {
 /* ---------------- 面板登录 ---------------- */
 let setupRequired = false;
 function showAuthMask(setup = false) {
+  globalThis.SubHubAuth?.unauthenticated();
   globalThis.SubHubNodeBatch?.clearUndo();
   globalThis.SubHubPanelSubTemplates?.clear();
   globalThis.SubHubPanelPerformanceBudget?.clear();
@@ -197,7 +198,7 @@ function showAuthMask(setup = false) {
   const mask = $('#authMask');
   mask.hidden = false;
   if (typeof openDialogFocus === 'function') {
-    openDialogFocus(mask, setup ? $('#authSetupToken') : $('#authPassword'), authOrigin, () => {});
+    openDialogFocus(mask, setup ? $('#authSetupToken') : $('#authUsername'), authOrigin, () => {});
   }
 }
 
@@ -280,6 +281,7 @@ async function tryLogin() {
       authEpoch++;
       err.hidden = true;
       $('#authNotice').hidden = true;
+      globalThis.SubHubAuth?.checking();
       const authMask = $('#authMask');
       if (typeof closeDialogFocus === 'function') closeDialogFocus(authMask);
       else authMask.hidden = true;
@@ -3282,17 +3284,17 @@ function isAdmin() { return state.me.authenticated && state.me.role === 'admin';
 
 async function loadMe() {
   const epoch = authEpoch;
-  let loaded = false;
-  try {
-    const d = await api('/api/me');
-    if (epoch !== authEpoch) return false;
-    state.me = { id: typeof d.id === 'string' ? d.id : '', authenticated: !!d.authenticated, username: d.username || '',
-      role: d.role || 'user', protected: !!d.protected };
-    loaded = true;
-  } catch (e) { /* 401 时由 api() 弹登录 */ }
+  const data = await api('/api/me').catch(() => {});
   if (epoch !== authEpoch) return false;
+  if (!data) return globalThis.SubHubAuth?.failed();
+  state.me = { id: typeof data.id === 'string' ? data.id : '', authenticated: !!data.authenticated, username: data.username || '',
+    role: data.role || 'user', protected: !!data.protected };
+  if (!state.me.authenticated) {
+    showAuthMask(!!data.setup_required);
+    return false;
+  }
   applyRole();
-  return loaded;
+  return globalThis.SubHubAuth?.ready() || true;
 }
 
 function applyRole() {

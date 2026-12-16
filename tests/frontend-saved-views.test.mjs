@@ -249,7 +249,7 @@ test('authentication lifecycle keeps the stable user ID for saved views and defe
   const views = html.indexOf('src="/node-saved-views.js"');
   assert.ok(views >= 0 && views < html.indexOf('src="/app.js"'));
   assert.doesNotMatch(html, /src="\/subscription-tools\.js"/);
-  assert.match(app, /state\.me = \{ id: typeof d\.id === 'string' \? d\.id : ''/);
+  assert.match(app, /state\.me = \{ id: typeof data\.id === 'string' \? data\.id : ''/);
   const mask = app.slice(app.indexOf('function showAuthMask('), app.indexOf('function renderAuthMode('));
   assert.match(mask, /SubHubSubscriptionTools\?\.clear\(\)/);
   assert.match(mask, /SubHubNodeSavedViews\?\.clear\(\)/);
