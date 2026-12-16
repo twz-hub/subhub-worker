@@ -3,7 +3,8 @@ import { PublicError } from './util';
 
 type TrendRow = { id: string; history: unknown; history_oversized?: number };
 type Sample = { at: number; ok: boolean; latency: number | null };
-type Options = { days: number; fromAt: number | null; throughAt: number | null; limit: number; ids: string[]; after: string };
+type Options = { days: number; fromAt: number | null; throughAt: number | null; limit: number; ids: string[]; after: string;
+  country: string | null; group: string | null; disabled: boolean | null };
 export type HealthPrediction = {
   state: 'unknown' | 'stable' | 'improving' | 'declining';
   confidence: 'none' | 'low' | 'medium' | 'high';
@@ -21,7 +22,7 @@ const PREDICTION_MAX_AGE_MS = DAY_MS;
 const SKIPPED_REASONS = new Set(['udp_unsupported', 'platform_restricted']);
 
 function options(url: URL, nowMs: number): Options {
-  const allowed = new Set(['days', 'from', 'through', 'limit', 'ids', 'after']);
+  const allowed = new Set(['days', 'from', 'through', 'limit', 'ids', 'after', 'country', 'group', 'disabled']);
   url.searchParams.forEach((value, key) => {
     if (!allowed.has(key) || url.searchParams.getAll(key).length !== 1) throw new PublicError('健康趋势查询参数无效');
   });
@@ -40,11 +41,19 @@ function options(url: URL, nowMs: number): Options {
   }
   const ids = url.searchParams.has('ids') ? url.searchParams.get('ids')!.split(',') : [];
   const after = url.searchParams.get('after') ?? '';
+  const country = url.searchParams.get('country');
+  const group = url.searchParams.get('group');
+  const disabledText = url.searchParams.get('disabled');
+  const disabled = disabledText === null ? null : disabledText === 'true' ? true : disabledText === 'false' ? false : undefined;
   if (ids.length > 100 || ids.some(value => !/^[\w-]{1,128}$/.test(value)) || new Set(ids).size !== ids.length ||
-      (url.searchParams.has('after') && !/^[\w-]{1,128}$/.test(after)) || (ids.length && (after || url.searchParams.has('limit')))) {
+      (url.searchParams.has('after') && !/^[\w-]{1,128}$/.test(after)) || (ids.length && (after || url.searchParams.has('limit'))) ||
+      country !== null && !/^(?:[A-Z]{2}|OTHER)$/.test(country) ||
+      group !== null && (group.length > 40 || group.trim() !== group || /[\u0000-\u001f\u007f]/.test(group)) ||
+      disabled === undefined) {
     throw new PublicError('健康趋势节点选择无效');
   }
-  return { days: exactWindow ? rangeDays : Number(days), fromAt, throughAt, limit: Number(limit), ids: ids.sort(), after };
+  return { days: exactWindow ? rangeDays : Number(days), fromAt, throughAt, limit: Number(limit), ids: ids.sort(), after,
+    country, group, disabled };
 }
 
 function parseUtcDate(value: string): number | null {
@@ -163,9 +172,14 @@ export async function healthTrends(env: Env, url: URL, nowMs = Date.now()) {
   const selected = options(url, nowMs);
   const load = async () => {
     const projection = "SELECT id,CASE WHEN length(history)<=65536 THEN history ELSE '[]' END AS history,CASE WHEN length(history)>65536 THEN 1 ELSE 0 END AS history_oversized FROM nodes";
-    const query = selected.ids.length
-      ? env.DB.prepare(projection + ' WHERE id IN(SELECT value FROM json_each(?)) ORDER BY id LIMIT 100').bind(JSON.stringify(selected.ids))
-      : env.DB.prepare(projection + ' WHERE id>? ORDER BY id LIMIT ?').bind(selected.after, selected.limit + 1);
+    const predicates: string[] = [], bindings: unknown[] = [];
+    if (selected.ids.length) { predicates.push('id IN(SELECT value FROM json_each(?))'); bindings.push(JSON.stringify(selected.ids)); }
+    else { predicates.push('id>?'); bindings.push(selected.after); }
+    if (selected.country !== null) { predicates.push('country=?'); bindings.push(selected.country); }
+    if (selected.group !== null) { predicates.push('node_group=?'); bindings.push(selected.group); }
+    if (selected.disabled !== null) { predicates.push('disabled=?'); bindings.push(selected.disabled ? 1 : 0); }
+    const limit = selected.ids.length ? 100 : selected.limit + 1;
+    const query = env.DB.prepare(`${projection} WHERE ${predicates.join(' AND ')} ORDER BY id LIMIT ?`).bind(...bindings, limit);
     const rows = (await query.all<TrendRow>()).results;
     const hasMore = !selected.ids.length && rows.length > selected.limit;
     const page = hasMore ? rows.slice(0, selected.limit) : rows;

@@ -49,13 +49,14 @@ import { conflictTrendExport, conflictTrendReport, parseConflictTrendQuery } fro
 import { configRollbackAuditQuery } from './config-rollback-audit';
 import { parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetListQuery,
   parseAuditFilterPresetStatisticsQuery, readAuditFilterPresetHistory } from './audit-filter-presets';
-import { parseAuditFilterPresetShareListQuery, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
+import { parseAuditFilterPresetShareExportQuery, parseAuditFilterPresetShareListQuery,
+  auditFilterPresetShareListingDownload, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import { parseAuditTrendQuery } from './audit-trends';
 import { auditTrendProfileQueryParams, filterAuditTrendProfiles, limitAuditTrendProfileStatisticsDays,
   auditTrendProfileBundleExport, parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsDays,
   type AuditTrendProfileBundleImportOptions,
   previewAuditTrendProfileBundleImport } from './audit-trend-profiles';
-import { healthReportProfileQueryParams, parseHealthReportProfileListQuery } from './health-report-profiles';
+import { exportHealthReportProfiles, healthReportProfileQueryParams, parseHealthReportProfileListQuery } from './health-report-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
 import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
@@ -72,6 +73,7 @@ import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBIL
 import { validateExportText } from './export-validation';
 import { evaluateExportValidationRule, findExportValidationRule } from './export-validation-rules';
 import { parseExportValidationStatisticsQuery } from './export-validation-statistics';
+import { parseImportStatisticsQuery, type ImportKind } from './import-statistics';
 import { parseExportExecutionHistoryQuery } from './export-execution-history';
 import { parseExportHistoryPruneCommand } from './export-history-management';
 import { exportRuleAuditQuery } from './export-rule-audit';
@@ -441,6 +443,32 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.healthReportProfiles) return fail('健康报告档案需要云端协调器', 503);
     return ok(await ctx.env.CLOUD.healthReportProfiles(query));
   },
+  'GET /api/health/report/profiles/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('健康报告档案导出不接受查询参数');
+    if (!ctx.env.CLOUD?.healthReportProfiles) return fail('健康报告档案需要云端协调器', 503);
+    const profiles = await ctx.env.CLOUD.healthReportProfiles(parseHealthReportProfileListQuery(new URLSearchParams()));
+    if (profiles.degraded) return fail('健康报告档案存储损坏', 503);
+    const latestProfileTime = Math.max(Date.now(), ...profiles.state.profiles.flatMap(profile => [profile.createdAt, profile.updatedAt]));
+    const body = JSON.stringify(exportHealthReportProfiles(profiles.state, latestProfileTime));
+    const response = textResponse(ctx, body, 'application/json; charset=utf-8', 'subhub-health-report-profiles.json', true);
+    response.headers.set('X-Subhub-Health-Report-Profiles-SHA256', await sha256(body));
+    response.headers.set('X-Subhub-Health-Report-Profiles-Bytes', String(textEncoder.encode(body).byteLength));
+    return response;
+  },
+  'GET /api/nodes/import/statistics': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseImportStatisticsQuery(ctx.url.searchParams);
+    if (ctx.url.searchParams.has('format') || query.download) {
+      if (!ctx.env.CLOUD?.downloadImportStatistics) return fail('导入统计需要云端协调器', 503);
+      const result = await ctx.env.CLOUD.downloadImportStatistics(query);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Import-Statistics-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Import-Statistics-Bytes', String(textEncoder.encode(result.text).byteLength));
+      return response;
+    }
+    return ctx.env.CLOUD?.importStatistics ? ok(await ctx.env.CLOUD.importStatistics(query)) : fail('导入统计需要云端协调器', 503);
+  },
   'POST /api/health/report/profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('健康报告档案不接受查询参数');
@@ -449,7 +477,8 @@ const routes: Record<string, Handler> = {
       const change = await ctx.env.CLOUD.updateHealthReportProfiles(ctx.data);
       return change ? ok(change) : fail('健康报告档案不存在，请刷新后重试', 404);
     } catch (error) {
-      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号已存在'))) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号已存在') ||
+          error.message.includes('编号冲突'))) {
         return fail(error.message, 409);
       }
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
@@ -1324,6 +1353,18 @@ const routes: Record<string, Handler> = {
     return ctx.env.CLOUD?.auditFilterPresetShares
       ? ok(await ctx.env.CLOUD.auditFilterPresetShares(query)) : fail('预设分享需要云端协调器', 503);
   },
+  'GET /api/audit/filter-presets/shares/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditFilterPresetShareExportQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.auditFilterPresetShares) return fail('预设分享需要云端协调器', 503);
+    const { format, ...filters } = query;
+    const listing = await ctx.env.CLOUD.auditFilterPresetShares(filters);
+    const result = auditFilterPresetShareListingDownload(listing, { ...filters, format });
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Share-Export-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Share-Export-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
+  },
   'GET /api/audit/filter-presets/shares/statistics': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseAuditFilterPresetShareStatisticsQuery(ctx.url.searchParams);
@@ -1536,7 +1577,14 @@ const routes: Record<string, Handler> = {
       sub = { id: subId, name };
     }
     if (statements.length) await ctx.env.DB.batch(statements);
-    return ok({ added: result.added, skipped: result.skipped, kind: parsed.kind, errors: parsed.errors, node_ids: result.nodes.map(n => n.id),
+    let statisticsRecorded = false;
+    try {
+      statisticsRecorded = await ctx.env.CLOUD?.recordImportStatistic?.({ kind: parsed.kind as ImportKind,
+        sourceType: parsed.url ? 'subscription' : 'manual', added: result.added, skipped: result.skipped,
+        total: parsed.nodes.length, errorCount: parsed.errors.length }) ?? false;
+    } catch { statisticsRecorded = false; }
+    return ok({ added: result.added, skipped: result.skipped, kind: parsed.kind, errors: parsed.errors,
+      statistics_recorded: statisticsRecorded, node_ids: result.nodes.map(n => n.id),
       sub_id: sub?.id, sub_name: sub?.name, group: str(ctx.data.group).trim() || (sub ? '订阅 · ' + sub.name : importSourceLabel(source)) });
   },
   'POST /api/nodes/delete': async ctx => {

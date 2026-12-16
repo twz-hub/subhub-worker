@@ -113,11 +113,18 @@ test('real SQLite trend selection is bounded, paginated, credential-free and rea
   assert.equal(second.nodes[0].coverage.historyOversized, true);
   const selected = await healthTrends(env, new URL('https://panel.invalid/api/health/trends?ids=c,a'), now);
   assert.deepEqual(selected.nodes.map(node => node.id), ['a', 'c']);
+  database.prepare("UPDATE nodes SET country='JP',node_group='edge-east',disabled=1 WHERE id='c'").run();
+  const changesAfterFixtureUpdate = database.prepare('SELECT total_changes() AS n').get()!.n;
+  const dimensions = await healthTrends(env, new URL('https://panel.invalid/api/health/trends?country=JP&group=edge-east&disabled=true'), now);
+  assert.deepEqual(dimensions.nodes.map(node => node.id), ['c']);
+  assert.equal(dimensions.summary.nodeCount, 1);
+  const intersected = await healthTrends(env, new URL('https://panel.invalid/api/health/trends?ids=a,c&country=JP'), now);
+  assert.deepEqual(intersected.nodes.map(node => node.id), ['c']);
   const ranged = await healthTrends(env, new URL('https://panel.invalid/api/health/trends?from=2026-12-12&through=2026-12-12'), now);
   assert.equal(ranged.window.days, 1);
   assert.equal(ranged.window.through, '2026-12-12T23:59:59.999Z');
-  assert.equal(database.prepare('SELECT total_changes() AS n').get()!.n, before);
-  assert.doesNotMatch(JSON.stringify([first, second, selected]), /PRIVATE|password|server/);
+  assert.equal(database.prepare('SELECT total_changes() AS n').get()!.n, changesAfterFixtureUpdate);
+  assert.doesNotMatch(JSON.stringify([first, second, selected, dimensions, intersected]), /PRIVATE|password|server/);
   assert.ok(sql.every(query => !/detail|name|server|SELECT \*/.test(query)));
 });
 
@@ -127,6 +134,7 @@ test('invalid or unbounded selection is rejected before D1', async () => {
     'days=7&days=1', 'from=2026-12-12', 'from=2026-12-12&through=2026-12-10',
     'from=2026-11-01&through=2026-12-12', 'from=2026-12-13&through=2026-12-14',
     'days=7&from=2026-12-10&through=2026-12-11', 'from=2026-12-10&through=2026-12-11&from=2026-12-10',
+    'country=jp', 'group=%20edge', 'disabled=1',
     'unknown=x', 'ids=' + Array.from({ length: 101 }, (_, index) => 'id-' + index).join(',')]) {
     await assert.rejects(healthTrends(env, new URL('https://panel.invalid/api/health/trends?' + query), now), /健康趋势/);
   }

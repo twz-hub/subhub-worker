@@ -67,6 +67,7 @@ import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAudi
 import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './audit-trends';
 import { auditTrendProfileStatistics, readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
 import { filterHealthReportProfiles, updateHealthReportProfiles } from './health-report-profiles';
+import { appendImportStatistic, importStatisticsDownload, importStatisticsView } from './import-statistics';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -94,6 +95,7 @@ const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
 const HEALTH_REPORT_PROFILES = 'health-report-profiles';
 const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
 const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
+const IMPORT_STATISTICS = 'import-statistics';
 
 function exportRuleAuditFailure(error: PublicError): ExportRuleAuditReason {
   if (error.message.includes('版本冲突')) return 'revision_conflict';
@@ -470,6 +472,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const next = appendExportValidationStatistic(current, event);
           if (next.degraded || !next.appended) return false;
           await transaction.put({ [EXPORT_VALIDATION_STATISTICS]: next.state });
+          return true;
+        }),
+        importStatistics: async query => importStatisticsView(await ctx.storage.get(IMPORT_STATISTICS), query),
+        downloadImportStatistics: async query => importStatisticsDownload(await ctx.storage.get(IMPORT_STATISTICS), query),
+        recordImportStatistic: async event => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(IMPORT_STATISTICS);
+          const next = appendImportStatistic(current, event);
+          if (next.degraded || !next.appended) return false;
+          await transaction.put({ [IMPORT_STATISTICS]: next.state });
           return true;
         }),
         exportExecutionHistory: async query => {

@@ -14,7 +14,7 @@
 
 ## 监控方案预览
 
-- `GET /api/health/trends` 与 `GET /api/health/report` 可用 `from=YYYY-MM-DD&through=YYYY-MM-DD` 精确选择首尾包含的 UTC 日期窗口，需同时提供且最多 30 天、不能超过当前 UTC 日；它与 `days` 互斥。报告窗口、趋势桶和汇总只使用所选日期内的保留 TCP 测活样本，旧日期窗口会按完整日参与周期比较，当前日仍按部分日处理。缺省的 `days=1|7|14|30`、节点选择和游标分页行为不变。管理员可通过 `GET /api/health/report/profiles` 按 `q`、`sortBy=id|name|createdAt|updatedAt`、`order=asc|desc`、`offset`、`limit` 查询最多 24 个健康报告档案；`POST /api/health/report/profiles` 使用 `create|update|delete` 和全局/条目乐观版本管理档案。档案仅保存稳定的 `days` 或 UTC `from`/`through`、可选节点 `ids` 或 `limit`，`GET /api/health/report?profileId=<id>` 每次按当前保留数据重算，不能再叠加手动选择条件；可保留单个 `format=json|text`。档案变更进入管理员审计日志，版本冲突返回 409，损坏存储拒绝覆盖。
+- `GET /api/health/trends` 与 `GET /api/health/report` 可用 `from=YYYY-MM-DD&through=YYYY-MM-DD` 精确选择首尾包含的 UTC 日期窗口，需同时提供且最多 30 天、不能超过当前 UTC 日；它与 `days` 互斥。可选 `country=AA|OTHER`（两位大写国家码或未分类节点）、精确 `group=<节点分组>`（0–40 字符，空值选择未分组节点）和 `disabled=true|false` 先在库存查询阶段取交集，再计算趋势与报告；三者可与 `ids` 组合。窗口内统计仅使用这些选中节点的保留 TCP 测活样本，旧日期窗口会按完整日参与周期比较，当前日仍按部分日处理。缺省的 `days=1|7|14|30`、节点选择和游标分页行为不变。管理员可通过 `GET /api/health/report/profiles` 按名称/ID 的 `q`、查询条件 `days`/`country`/`group`/`disabled`、`sortBy=id|name|createdAt|updatedAt`、`order=asc|desc`、`offset`、`limit` 查询最多 24 个档案。`POST /api/health/report/profiles` 使用 `create|update|delete|import` 和全局/条目乐观版本管理；`import` 需带 `mode=merge|replace` 与严格 v1 bundle，merge 遇编号冲突整批拒绝，replace 显式替换全部档案。`GET /api/health/report/profiles/export` 下载不含内部 revision/时间戳的规范化 JSON 档案包，附 SHA-256 和 UTF-8 字节数。档案仅保存稳定的日期窗口、可选节点 IDs/分页大小和 country/group/disabled 筛选，`GET /api/health/report?profileId=<id>` 每次按当前保留数据重算，不能再叠加手动选择条件；可保留单个 `format=json|text`。档案变更进入管理员审计日志，版本冲突返回 409，损坏存储拒绝覆盖。
 - `GET /api/ops/consistency-audit` 有界读取最多 100 个订阅和 5,000 个节点，关联 SLA 观测、订阅节点引用、24 小时测活、备份清单/调度器状态和最多 100 个节点的告警证据。超出库存不会静默截断；告警范围为趋势 API 选出的首批节点。只返回固定问题码、数量、修复说明和固定请求建议，不返回节点/来源标识。快照时间使用应用统一的上海本地时间解析；没有可读时间与没有快照分别报告。建议只读请求可复核数据，恢复演练建议指向合成数据 dry-run，不自动执行修复。
 - `POST /api/subs/sla/preview` 接受完整版本 1 候选 SLA 策略，在同一观测快照比较当前默认和候选门槛。按来源仅列出状态、未知原因或固定违约码发生改变的差异，不保存策略或同步来源。
 - `GET /api/nodes/pool-plan` 可选 `maxAgeMinutes`（1–43200）筛选超过测活年龄的库存，或配合更大的 `maxStaleMinutes`（不高于 43200）将结果限制在有界陈旧窗口内；`pinned=only|exclude` 只选或排除固定节点。筛选可与优先级及游标组合。缺省筛选保持原有行为；以请求时刻计算年龄边界，恰在下限仍视为新鲜，恰在陈旧上限仍符合。
@@ -30,6 +30,7 @@
 - 管理员 `GET /api/audit/filter-presets/history?id=<id>` 查询单个预设保留的有界修订快照和当前状态版本；历史不包含审计正文。`POST /api/audit/filter-presets/restore` 接受 `{action:"restore",id,expectedStateRevision,expectedRevision,targetStateRevision}`，将选定历史快照恢复为新修订；恢复不存在的预设时 `expectedRevision` 必须为 `null`。全局/条目版本不匹配返回 409，历史不可用或损坏时拒绝覆盖。
 - `GET /api/audit/filter-presets/statistics` 逐预设实际应用当前固定筛选和相对时间窗到保留审计记录，返回匹配数量、HTTP 状态/结果分布、实际统计窗口及最近匹配的脱敏动作元数据。可组合 `q`、`minMatchingEntries`、`minSuccessEntries`、`minRejectedEntries`、`minFailedEntries`、`outcome`、`statusClass` 筛选预设；三个结果类别阈值分别对成功、拒绝和失败记录数做 AND 下限筛选，均为 0–999 整数，且会在结果的 `filters` 中回显。`since`/`until` 提供含首尾的 UTC 毫秒 ISO 时间边界，并与各预设时间窗取交集。显式 `format=json|ndjson|csv` 下载同一结果（NDJSON 首行为元数据，后续逐预设一行），附 SHA-256/字节数。不会把统计持久化或更改预设 revision。
 - `GET /api/audit/filter-presets/shares` 返回限时、限次的预设分享管理快照 `{stateRevision,degraded,expired,historyPartial,shares}`；条目仅含分享编号、时间、使用次数、撤销状态、包内预设数及条目 revision，不返回令牌或预设包。支持 `q`（分享 ID 十六进制前缀）、`status=active|revoked|exhausted`、`minRemainingUses`、`expiresWithinMinutes`、`createdFrom`/`createdThrough` 含首尾创建时间、`usedCountMin`/`usedCountMax` 使用次数范围、`lastAction=created|redeemed|revoked|updated` 和 `lastActivityFrom`/`lastActivityThrough` 含首尾最后活动时间，所有条件取交集；最后动作时间相同或相关历史已被截断时无法确认最后动作，匹配请求 fail-closed 并通过 `historyPartial` 标记事件历史不完整；过期分享从条目列表省略但以 `expired` 计数提示。管理员 `POST /api/audit/filter-presets/shares` 创建分享，仅在创建响应返回一次明文令牌和新 `stateRevision`。`POST /api/audit/filter-presets/shares/update` 可用 `{action:"update",expectedStateRevision,expectedRevision,shareId,expiresAt?,maxUses?}` 更新有效分享的截止时间或使用上限，至少指定一项；`expiresAt` 为 Unix 毫秒且不超过创建后七天，`maxUses` 不小于已兑换数。双 revision 冲突返回 409；过期、撤销、耗尽或无变化的分享不能更新。状态及 `updated` 生命周期事件通过同一 DO transaction 保存，响应仅返回脱敏视图。`POST /api/audit/filter-presets/shares/revoke` 可执行单项撤销，或提交 `{action:"revoke-many",expectedStateRevision,confirmed:true,shares:[{shareId,expectedRevision}]}` 批量撤销；批量命令限制 1–32 项、编号唯一且必须确认，所有状态/条目 revision 和目标都先校验，再在一个 DO transaction 中更新。任一目标缺失、过期或版本冲突会整批拒绝，不会部分撤销；重复提交需使用新快照 revision，所有目标已撤销时返回无变更结果。创建、兑换和撤销响应提供当前 `stateRevision`，方便后续乐观并发。`POST /api/audit/filter-presets/shares/redeem` 以令牌原子兑换可移植预设包并递增使用次数。令牌只存 SHA-256，兑换过期、撤销、耗尽或重复请求均拒绝；分享状态与生命周期审计在同一 Durable Object 事务中提交。
+- 管理员 `GET /api/audit/filter-presets/shares/export` 沿用分享列表的全部交集筛选，默认下载 JSON，或指定 `format=csv`；CSV 只含固定脱敏管理列并防公式注入。两种格式最多导出 32 条，不包含明文令牌、令牌哈希或预设包，响应附 SHA-256 与 UTF-8 字节数。
 - 管理员 `GET /api/audit/filter-presets/shares/statistics?days=7&shareId=optional&format=json` 汇总已持久化的分享创建、兑换、撤销和更新事件，返回零填充 UTC 日序列及按分享分组结果；可选 `shareId` 精确筛选，`action=created|redeemed|revoked|updated` 只统计指定生命周期事件，`groupBy=day|action|shareId` 可组合最多三个维度输出可解释分组。`days` 为 1–30。`compare=previous` 比较当前窗口之前、精确等长的 UTC 时间区间；当前窗口及对比窗口均返回日期和 ISO 时间边界。动作筛选同样应用于前窗比较，任一窗口历史不完整时省略差值。额外的 `cohort=created` 按 UTC 创建日统计分享数、至少兑换过一次的去重分享数和转化率；仅当 cohort 日结束后已超过最大七天 TTL 且相关事件历史完整时计算转化率，未成熟、账本截断、缺失或不一致历史以 `partial` 和空值保守标示。cohort 与 `action`、`compare`、`groupBy` 互斥，`shareId` 仍可用于精确筛选。事件仅含随机分享 ID、动作、时间、剩余次数和更新后期限，不保存令牌、预设包或兑换者。账本有界保留 1024 项，历史截断或从 v1 升级时的未知历史会标记 `partial`；`format=json|ndjson|csv` 下载附件并附 SHA-256 与 UTF-8 字节数，CSV metadata 保留查询筛选、分组和窗口，cohort 明细也按对应格式导出。
 - `GET /api/audit/filter-presets/export` 下载不含本地 revision/时间戳的有界 v1 预设包；可用重复 `id=<preset-id>` 选择子集，并叠加名称/ID 子串 `q`、动作、`actionPrefix`、结果、HTTP 状态/`statusClass` 与相对窗口筛选，所有筛选取交集；也可指定 `format=json|csv`。未知/重复 ID、非法动作前缀、互相矛盾的动作/状态条件和重复筛选均拒绝。CSV 使用固定列、BOM、CRLF 与标准引号转义；所有格式响应提供正文 SHA-256 与 UTF-8 字节数。`POST /api/audit/filter-presets/import` 以 `{mode:"merge"|"replace",expectedStateRevision,bundle}` 原子导入。导入包最多 24 项、16 KiB，只允许固定筛选字段；merge 遇编号冲突或 replace 遇版本冲突均拒绝，不会部分写入。
 - `GET /api/audit/export?scope=proof` 下载保留管理员审计链证明，支持 JSON、NDJSON 与 CSV；证明只包含固定链字段、锚点、全局头和完整性标记，不包含请求正文或凭证。协调器先校验持久化链、保留日志对应关系和截断边界；损坏链仍以 `integrity:"invalid"` 明确导出，结构非法或叠加筛选直接拒绝。`completeRetainedSet` 仅表示当前保留样本已完整覆盖，不代表历史无缺失。
@@ -107,6 +108,7 @@
 | GET | /api/audit/filter-presets/history | admin | 查询指定预设的有界修订历史 |
 | GET | /api/audit/filter-presets/statistics | admin | 查询预设对保留审计记录的匹配统计 |
 | GET | /api/audit/filter-presets/shares | admin | 查询预设分享状态（不含令牌） |
+| GET | /api/audit/filter-presets/shares/export | admin | 下载脱敏分享管理列表 JSON/CSV |
 | GET | /api/audit/filter-presets/shares/statistics | admin | 查询预设分享生命周期趋势（不含令牌或预设包） |
 | POST | /api/audit/filter-presets/shares | admin | 创建限时限次预设分享 |
 | POST | /api/audit/filter-presets/shares/update | admin | 以乐观版本调整预设分享期限或使用上限 |
@@ -121,6 +123,7 @@
 | GET | /api/subs/conflicts/trends | admin | 来源内容变更冲突趋势 |
 | GET | /api/health/report | admin | 有界脱敏健康报告 JSON 或文本 |
 | GET | /api/health/report/profiles | admin | 查询持久化健康报告档案 |
+| GET | /api/health/report/profiles/export | admin | 下载脱敏健康报告档案 JSON 包 |
 | POST | /api/health/report/profiles | admin | 以乐观版本管理健康报告档案 |
 | GET | /api/subs/anomalies | admin | 保留同步观测的异常检测 |
 | GET | /api/nodes/history/replay | admin | 有界测活历史时间点回放 |
@@ -214,6 +217,7 @@
 | GET | /api/countries | admin | 国家统计 |
 | POST | /api/nodes/preview-import | admin | 预览解析/重复项 |
 | POST | /api/nodes/import | admin | 导入正文或受开关保护的来源 |
+| GET | /api/nodes/import/statistics | admin | 查询或下载脱敏导入批次统计 |
 | POST | /api/nodes/delete | admin | 删除节点 |
 | POST | /api/nodes/clear | admin | 清空节点 |
 | POST | /api/nodes/test | admin | 创建测活任务 |
@@ -275,6 +279,10 @@
 | GET | /api/clash/status | admin | 受出站开关保护的控制器状态 |
 | POST | /api/clash/sync | admin | 受出站开关保护的延迟同步 |
 | POST | /api/sample/load | admin | 加载合成示例 |
+
+## 导入批次统计
+
+管理员 `GET /api/nodes/import/statistics` 查询最近 1–90 个 UTC 日内成功提交的导入批次，可用 `kind`、`sourceType=manual|subscription` 组合筛选；`offset`/`limit=1..100` 对明细分页。返回按批次、协议种类、来源类别和 UTC 日期聚合的 added/skipped/total/errorCount，统计状态最多保留 512 条或 90 日。`format=json|ndjson|csv` 或 `download=1` 下载完整筛选窗口，格式默认 JSON；附件提供 SHA-256 和 UTF-8 字节数。批次记录只含导入时间、格式、来源类别和数量，不含节点名、端点、订阅 URL、令牌或导入正文。若节点事务已提交但协调器统计记录失败，导入成功响应会明确返回 `statistics_recorded:false`，不会把持久化统计失败伪装为导入失败。
 
 ## 同步变更通知
 

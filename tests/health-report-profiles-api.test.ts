@@ -26,8 +26,8 @@ const sampleAt = new Date(Math.max(Date.now() - 1000, Math.floor(Date.now() / 86
 function fixture(role: 'admin' | 'user') {
   let state: unknown;
   const rows = [
-    { id: 'health-a', history: JSON.stringify([{ t: sampleAt, ok: 1, ms: 14 }]) },
-    { id: 'health-b', history: JSON.stringify([{ t: sampleAt, ok: 0, ms: 20 }]) },
+    { id: 'health-a', history: JSON.stringify([{ t: sampleAt, ok: 1, ms: 14 }]), country: 'JP', node_group: 'edge-east', disabled: 1 },
+    { id: 'health-b', history: JSON.stringify([{ t: sampleAt, ok: 0, ms: 20 }]), country: 'US', node_group: 'edge-west', disabled: 0 },
   ];
   const env = { SESSION_SECRET: secret, CLOUD: {
     healthReportProfiles: async (query: Parameters<typeof filterHealthReportProfiles>[1]) =>
@@ -52,11 +52,18 @@ function fixture(role: 'admin' | 'user') {
       },
       async all() {
         if (sql.startsWith('SELECT id,CASE WHEN length(history)')) {
+          let selectedRows = rows;
           if (sql.includes('json_each')) {
             const ids = JSON.parse(String(values[0])) as string[];
-            return { results: rows.filter(row => ids.includes(row.id)) };
+            selectedRows = selectedRows.filter(row => ids.includes(row.id));
           }
-          return { results: rows };
+          let valueIndex = 1;
+          for (const [column, key] of [['country', 'country'], ['node_group', 'node_group'], ['disabled', 'disabled']] as const) {
+            if (!sql.includes(`${column}=?`)) continue;
+            selectedRows = selectedRows.filter(row => row[key] === values[valueIndex]);
+            valueIndex++;
+          }
+          return { results: selectedRows };
         }
         throw new Error('UNEXPECTED_D1_ALL');
       },
@@ -92,6 +99,13 @@ test('health report definitions are admin-managed and run against live selected 
   const listed = await admin.read('/api/health/report/profiles?q=selected&sortBy=id&order=asc');
   assert.equal(listed.status, 200);
   assert.equal(((await listed.json() as any).state.profiles[0].id), 'selected');
+  assert.equal((await admin.read('/api/health/report/profiles?country=bad')).status, 400);
+  const exported = await admin.read('/api/health/report/profiles/export');
+  assert.equal(exported.status, 200, await exported.clone().text());
+  const bundle = await exported.json() as any;
+  assert.equal(bundle.schema, 'subhub.health-report-profiles.v1');
+  assert.equal(bundle.profiles[0].id, 'selected');
+  assert.equal(exported.headers.get('X-Subhub-Health-Report-Profiles-SHA256')?.length, 64);
 
   const reportResponse = await admin.read('/api/health/report?profileId=selected');
   assert.equal(reportResponse.status, 200);
@@ -110,6 +124,16 @@ test('health report definitions are admin-managed and run against live selected 
   assert.equal((await admin.request('/api/health/report/profiles', { action: 'delete', expectedStateRevision: 2,
     expectedRevision: 2, id: 'selected' })).status, 200);
   assert.equal((await admin.read('/api/health/report?profileId=selected')).status, 404);
+
+  const managed = await admin.request('/api/health/report/profiles', { action: 'import', expectedStateRevision: 3,
+    mode: 'replace', bundle: { ...bundle, profiles: [{ id: 'japan', name: 'Japan',
+      query: { days: 1, country: 'JP', group: 'edge-east', disabled: true } }] } });
+  assert.equal(managed.status, 200);
+  const filteredReportResponse = await admin.read('/api/health/report?profileId=japan');
+  assert.equal(filteredReportResponse.status, 200);
+  const filteredReport = await filteredReportResponse.json() as any;
+  assert.equal(filteredReport.coverage.selectedNodes, 1, JSON.stringify(filteredReport));
+  assert.equal(filteredReport.statistics.successes, 1);
 });
 
 test('health report definition mutations reject stale revisions and invalid query state', async () => {

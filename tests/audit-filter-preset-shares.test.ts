@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   AUDIT_FILTER_PRESET_SHARE_LIMITS,
+  auditFilterPresetShareCsv,
+  auditFilterPresetShareListDownload,
   auditFilterPresetShareListing,
   auditFilterPresetShareStatistics,
   auditFilterPresetShareStatisticsDownload,
@@ -9,6 +11,7 @@ import {
   isAuditFilterPresetShareBundle,
   listAuditFilterPresetShares,
   parseAuditFilterPresetShareListQuery,
+  parseAuditFilterPresetShareExportQuery,
   parseAuditFilterPresetShareStatisticsQuery,
   readAuditFilterPresetShares,
   redeemAuditFilterPresetShare,
@@ -38,6 +41,54 @@ test('missing share state defaults empty and list exposes metadata only', () => 
   assert.deepEqual(readAuditFilterPresetShares(null, now), { state: { version: 2, revision: 0, shares: [], events: [],
     historyTruncatedThrough: null }, degraded: false, expired: 0 });
   assert.deepEqual(listAuditFilterPresetShares(null, now), []);
+});
+
+test('share list export applies existing filters and contains only deterministic sanitized metadata', async () => {
+  const first = await created();
+  const second = await createAuditFilterPresetShare(first.state, { action: 'create', expectedStateRevision: 1, bundle,
+    ttlMinutes: 60, maxUses: 2 }, now + 1);
+  const third = await createAuditFilterPresetShare(second.state, { action: 'create', expectedStateRevision: 2, bundle,
+    ttlMinutes: 60, maxUses: 2 }, now + 2);
+  const redeemedOnce = await redeemAuditFilterPresetShare(third.state, first.token, now + 3);
+  const exhausted = await redeemAuditFilterPresetShare(redeemedOnce.state, first.token, now + 4);
+  const revoked = revokeAuditFilterPresetShare(exhausted.state, { action: 'revoke', expectedStateRevision: 5,
+    expectedRevision: 1, shareId: second.share.shareId }, now + 5);
+  const query = parseAuditFilterPresetShareExportQuery(new URLSearchParams('status=active&minRemainingUses=2&format=json'), now + 5);
+  const download = auditFilterPresetShareListDownload(revoked.state, query, now + 5);
+  assert.equal(download.filename, 'subhub-audit-filter-preset-shares.json');
+  assert.equal(download.contentType, 'application/json; charset=utf-8');
+  assert.equal(download.text, auditFilterPresetShareListDownload(revoked.state, query, now + 5).text);
+  const report = JSON.parse(download.text);
+  assert.equal(report.schema, 'subhub.audit-filter-preset-shares.v1');
+  assert.deepEqual(report.shares.map((share: any) => share.shareId), [third.share.shareId]);
+  assert.equal(report.shares[0].status, 'active');
+  assert.deepEqual(Object.keys(report.shares[0]), ['shareId', 'status', 'createdAt', 'expiresAt', 'maxUses', 'usedCount',
+    'remainingUses', 'bundlePresetCount', 'revision']);
+  assert.doesNotMatch(download.text, /tokenHash|"token"|"bundle"|Failed imports|failed-imports/);
+
+  const csvQuery = parseAuditFilterPresetShareExportQuery(new URLSearchParams('status=exhausted&format=csv'), now + 5);
+  const csv = auditFilterPresetShareListDownload(revoked.state, csvQuery, now + 5);
+  assert.equal(csv.filename, 'subhub-audit-filter-preset-shares.csv');
+  assert.equal(csv.contentType, 'text/csv; charset=utf-8');
+  const records = shareStatisticsCsvRows(csv.text);
+  assert.equal(records.length, 2);
+  assert.equal(records[1][0], first.share.shareId);
+  assert.equal(records[1][1], 'exhausted');
+  assert.ok(records.every(row => row.length === records[0].length));
+  const empty = auditFilterPresetShareListDownload(revoked.state,
+    parseAuditFilterPresetShareExportQuery(new URLSearchParams('q=ffffffffffffffffffffffffffffffff&format=csv'), now + 5), now + 5);
+  assert.equal(shareStatisticsCsvRows(empty.text).length, 1);
+});
+
+test('share CSV quotes fields and neutralizes formula-leading cells; export query rejects invalid formats', () => {
+  const malicious = { shareId: '=HYPERLINK("https://invalid")', createdAt: now, expiresAt: now + 60_000,
+    maxUses: 1, usedCount: 0, remainingUses: 1, revoked: false, bundlePresetCount: 1, revision: 1 } as any;
+  const rows = shareStatisticsCsvRows(auditFilterPresetShareCsv([malicious]));
+  assert.equal(rows[1][0], "'=HYPERLINK(\"https://invalid\")");
+  assert.equal(rows[1][1], 'active');
+  for (const value of ['format=xml', 'format=csv&format=json', 'unknown=1']) {
+    assert.throws(() => parseAuditFilterPresetShareExportQuery(new URLSearchParams(value), now), /查询参数无效|导出格式无效/);
+  }
 });
 
 test('create stores only a token hash and returns one-time bearer token separately', async () => {

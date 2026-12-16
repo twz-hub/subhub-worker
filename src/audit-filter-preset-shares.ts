@@ -78,6 +78,10 @@ export interface AuditFilterPresetShareListQuery {
   lastActivityThrough: string | null;
 }
 
+export interface AuditFilterPresetShareExportQuery extends AuditFilterPresetShareListQuery {
+  format: 'json' | 'csv';
+}
+
 export interface AuditFilterPresetShareStatisticsQuery {
   days: number;
   shareId: string | null;
@@ -344,6 +348,17 @@ export function parseAuditFilterPresetShareListQuery(params: URLSearchParams, no
   return parseAuditFilterPresetShareListQueryAt(params, nowMs);
 }
 
+export function parseAuditFilterPresetShareExportQuery(params: URLSearchParams,
+  nowMs = Date.now()): AuditFilterPresetShareExportQuery {
+  const formats = params.getAll('format');
+  if (formats.length > 1 || formats.length === 1 && formats[0] !== 'json' && formats[0] !== 'csv') {
+    invalid('预设分享导出格式无效');
+  }
+  const filters = new URLSearchParams(params);
+  filters.delete('format');
+  return { ...parseAuditFilterPresetShareListQueryAt(filters, nowMs), format: (formats[0] ?? 'json') as 'json' | 'csv' };
+}
+
 function validListQuery(query: AuditFilterPresetShareListQuery, nowMs: number): boolean {
   if (!isRecord(query)) return false;
   const createdFrom = query.createdFrom === null ? null : parseShareListTimestamp(query.createdFrom, nowMs);
@@ -424,6 +439,80 @@ function listSharesFromState(state: AuditFilterPresetShareState, nowMs: number,
           activity.at > Date.parse(query.lastActivityThrough)) return false;
     return true;
   }).map(view);
+}
+
+function validShareExportQuery(query: AuditFilterPresetShareExportQuery, nowMs: number): boolean {
+  return isRecord(query) && exactKeys(query, new Set(['q', 'status', 'minRemainingUses', 'expiresWithinMinutes',
+    'createdFrom', 'createdThrough', 'usedCountMin', 'usedCountMax', 'lastAction', 'lastActivityFrom',
+    'lastActivityThrough', 'format'])) && (query.format === 'json' || query.format === 'csv') &&
+    validListQuery({ q: query.q, status: query.status, minRemainingUses: query.minRemainingUses,
+      expiresWithinMinutes: query.expiresWithinMinutes, createdFrom: query.createdFrom,
+      createdThrough: query.createdThrough, usedCountMin: query.usedCountMin, usedCountMax: query.usedCountMax,
+      lastAction: query.lastAction, lastActivityFrom: query.lastActivityFrom,
+      lastActivityThrough: query.lastActivityThrough }, nowMs);
+}
+
+function exportedShare(share: AuditFilterPresetShareView) {
+  const status = share.revoked ? 'revoked' : share.remainingUses === 0 ? 'exhausted' : 'active';
+  return { shareId: share.shareId, status, createdAt: new Date(share.createdAt).toISOString(),
+    expiresAt: new Date(share.expiresAt).toISOString(), maxUses: share.maxUses, usedCount: share.usedCount,
+    remainingUses: share.remainingUses, bundlePresetCount: share.bundlePresetCount, revision: share.revision };
+}
+
+function csvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : typeof value === 'string' ? value : String(value);
+  const safe = /^[\u0000-\u0020\uFEFF]*[=+@-]/.test(text) ? `'${text}` : text;
+  return `"${safe.replaceAll('"', '""')}"`;
+}
+
+export function auditFilterPresetShareCsv(shares: readonly AuditFilterPresetShareView[]): string {
+  const columns = ['share_id', 'status', 'created_at_utc', 'expires_at_utc', 'max_uses', 'used_count',
+    'remaining_uses', 'bundle_preset_count', 'revision'];
+  const row = (values: unknown[]) => `${values.map(csvCell).join(',')}\r\n`;
+  return '\uFEFF' + row(columns) + shares.map(share => {
+    const exported = exportedShare(share);
+    return row([exported.shareId, exported.status, exported.createdAt, exported.expiresAt, exported.maxUses,
+      exported.usedCount, exported.remainingUses, exported.bundlePresetCount, exported.revision]);
+  }).join('');
+}
+
+export function auditFilterPresetShareListDownload(input: unknown, query: AuditFilterPresetShareExportQuery,
+  nowMs = Date.now()) {
+  if (!validNow(nowMs) || !validShareExportQuery(query, nowMs)) invalid('预设分享导出查询参数无效');
+  const read = readAuditFilterPresetShares(input, nowMs);
+  const filters: AuditFilterPresetShareListQuery = { q: query.q, status: query.status,
+    minRemainingUses: query.minRemainingUses, expiresWithinMinutes: query.expiresWithinMinutes,
+    createdFrom: query.createdFrom, createdThrough: query.createdThrough, usedCountMin: query.usedCountMin,
+    usedCountMax: query.usedCountMax, lastAction: query.lastAction,
+    lastActivityFrom: query.lastActivityFrom, lastActivityThrough: query.lastActivityThrough };
+  const selected = listSharesFromState(read.state, nowMs, filters);
+  return auditFilterPresetShareListingDownload({ stateRevision: read.state.revision, degraded: read.degraded,
+    expired: read.expired, historyPartial: read.degraded || read.state.historyTruncatedThrough !== null, shares: selected }, query, nowMs);
+}
+
+export function auditFilterPresetShareListingDownload(input: ReturnType<typeof auditFilterPresetShareListing>,
+  query: AuditFilterPresetShareExportQuery, nowMs = Date.now()) {
+  if (!validNow(nowMs) || !validShareExportQuery(query, nowMs) || !isRecord(input) || !Array.isArray(input.shares) ||
+      input.shares.length > AUDIT_FILTER_PRESET_SHARE_LIMITS.shares || !isSafeInteger(input.stateRevision) ||
+      typeof input.degraded !== 'boolean' || typeof input.expired !== 'number' || typeof input.historyPartial !== 'boolean') {
+    invalid('预设分享导出查询参数无效');
+  }
+  const rows = input.shares.map(share => exportedShare(share));
+  const base = 'subhub-audit-filter-preset-shares';
+  if (query.format === 'json') {
+    const report = { schema: 'subhub.audit-filter-preset-shares.v1', version: 1,
+      stateRevision: input.stateRevision, degraded: input.degraded, expired: input.expired,
+      historyPartial: input.historyPartial,
+      filters: { q: query.q, status: query.status, minRemainingUses: query.minRemainingUses,
+        expiresWithinMinutes: query.expiresWithinMinutes, createdFrom: query.createdFrom,
+        createdThrough: query.createdThrough, usedCountMin: query.usedCountMin, usedCountMax: query.usedCountMax,
+        lastAction: query.lastAction, lastActivityFrom: query.lastActivityFrom,
+        lastActivityThrough: query.lastActivityThrough }, shares: rows };
+    return { format: query.format, filename: `${base}.json`, contentType: 'application/json; charset=utf-8',
+      text: JSON.stringify(report) };
+  }
+  return { format: query.format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8',
+    text: auditFilterPresetShareCsv(input.shares) };
 }
 
 export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now(),
