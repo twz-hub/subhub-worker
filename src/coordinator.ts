@@ -55,7 +55,8 @@ import { forgetSourceGovernance, normalizeSourceGovernance, recordSourceGovernan
   type SourceGovernanceState } from './source-governance';
 import { normalizeTokenTier } from './token-permissions';
 import { admitSecurityPrincipal, normalizeApiSecurityState, recordApiSecurityOutcome, type ApiSecurityState } from './api-security-anomalies';
-import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, hashAuditEntry, verifyAuditChain, type ChainedAuditEntry } from './audit-chain';
+import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, hashAuditEntry, verifyAuditChain, verifyAuditChainRange,
+  type ChainedAuditEntry } from './audit-chain';
 import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservabilityView, recordOperationObservation,
   type OperationsState } from './operations-observability';
 import { deliverSourceChanges, replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
@@ -135,6 +136,26 @@ function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLo
     return chained && chained.id === entry.id && chained.action === entry.action && chained.status === entry.status &&
       chained.at === entry.at && chained.actor === entry.actor && chained.outcome === entry.outcome;
   });
+}
+
+function retainedAuditChainRangeMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState,
+  fromIndex: number, throughIndex: number, nowMs = Date.now()) {
+  const offset = chain.length - auditLog.entries.length;
+  if (offset < 0) return false;
+  const expiredBefore = nowMs - AUDIT_RETENTION_MS;
+  for (let index = fromIndex; index <= throughIndex; index++) {
+    const auditIndex = index - offset;
+    if (auditIndex < 0) {
+      const at = Date.parse(chain[index]?.at);
+      if (auditLog.entries.length < AUDIT_MAX_ENTRIES && (!Number.isFinite(at) || at > expiredBefore)) return false;
+      continue;
+    }
+    const entry = auditLog.entries[auditIndex];
+    const chained = chain[index];
+    if (!entry || !chained || chained.id !== entry.id || chained.action !== entry.action || chained.status !== entry.status ||
+        chained.at !== entry.at || chained.actor !== entry.actor || chained.outcome !== entry.outcome) return false;
+  }
+  return true;
 }
 
 interface StoredRetentionPlan {
@@ -813,7 +834,26 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const urlWithPreset = applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS));
           return { ...auditLogPage(this.auditLog, urlWithPreset), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' };
         },
-        verifyAuditChain: async () => {
+        verifyAuditChain: async range => {
+          if (range) {
+            const verification = await verifyAuditChainRange(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor,
+              range.fromId, range.throughId, AUDIT_CHAIN_MAX_ENTRIES);
+            if (!verification) throw new PublicError('审计链校验范围无效');
+            const retainedMatches = retainedAuditChainRangeMatches(this.auditChainEntries, this.auditLog,
+              verification.fromIndex, verification.throughIndex);
+            const rangeIntegrity = verification.prefixVerified && retainedMatches ? 'verified' : 'invalid';
+            const globalHeadChecked = verification.globalHeadChecked;
+            const fullIntegrity = globalHeadChecked && rangeIntegrity === 'verified' && verification.globalHeadMatches &&
+              this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
+              (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
+              retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+            return { integrity: globalHeadChecked ? (fullIntegrity ? 'verified' : 'invalid') :
+              rangeIntegrity === 'verified' ? 'partial' : 'invalid',
+            rangeIntegrity, globalHeadChecked, range: { fromId: range.fromId, throughId: range.throughId,
+              entries: verification.selectedEntries }, verifiedPrefixEntries: verification.verifiedPrefixEntries,
+            retainedMatches, chainEntries: this.auditChainEntries.length, retainedEntries: this.auditLog.entries.length,
+            head: this.auditChainHead };
+          }
           const consistent = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
             this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
             (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&

@@ -5,6 +5,30 @@ export const AUDIT_CHAIN_VERIFY_SEGMENT_SIZE = 64;
 
 export interface ChainedAuditEntry extends AuditEntry { previousHash: string; hash: string }
 
+export interface AuditChainRangeVerification {
+  fromIndex: number;
+  throughIndex: number;
+  prefixVerified: boolean;
+  globalHeadChecked: boolean;
+  globalHeadMatches: boolean;
+  selectedEntries: number;
+  verifiedPrefixEntries: number;
+}
+
+export interface AuditChainVerificationRange { fromId: number; throughId: number }
+
+export interface AuditChainVerificationReport {
+  integrity: 'verified' | 'partial' | 'invalid';
+  chainEntries: number;
+  retainedEntries: number;
+  head: string;
+  rangeIntegrity?: 'verified' | 'invalid';
+  globalHeadChecked?: boolean;
+  range?: AuditChainVerificationRange & { entries: number };
+  verifiedPrefixEntries?: number;
+  retainedMatches?: boolean;
+}
+
 function canonical(entry: AuditEntry) {
   return JSON.stringify([entry.id, entry.at, entry.action, entry.status, entry.actor, entry.outcome]);
 }
@@ -51,4 +75,23 @@ export async function verifyAuditChain(entries: ChainedAuditEntry[], expectedHea
     return false;
   }
   return expectedHead === undefined || expectedHead === previousHash;
+}
+
+export async function verifyAuditChainRange(entries: ChainedAuditEntry[], expectedHead: string,
+  anchorHash: string, fromId: number, throughId: number, maximumEntries: number): Promise<AuditChainRangeVerification | null> {
+  if (!Array.isArray(entries) || !Number.isSafeInteger(fromId) || fromId < 1 ||
+      !Number.isSafeInteger(throughId) || throughId < fromId || !Number.isSafeInteger(maximumEntries) || maximumEntries < 1) {
+    return null;
+  }
+  const fromIndex = entries.findIndex(entry => Boolean(entry && typeof entry === 'object' && entry.id === fromId));
+  const throughIndex = entries.findIndex(entry => Boolean(entry && typeof entry === 'object' && entry.id === throughId));
+  if (fromIndex < 0 || throughIndex < fromIndex) return null;
+  const prefix = entries.slice(0, throughIndex + 1);
+  const prefixHead = prefix.at(-1)?.hash;
+  const prefixVerified = entries.length <= maximumEntries && typeof prefixHead === 'string' &&
+    await verifyAuditChain(prefix, prefixHead, anchorHash);
+  const globalHeadChecked = throughIndex === entries.length - 1;
+  return { fromIndex, throughIndex, prefixVerified,
+    globalHeadChecked, globalHeadMatches: globalHeadChecked && prefixHead === expectedHead,
+    selectedEntries: throughIndex - fromIndex + 1, verifiedPrefixEntries: throughIndex + 1 };
 }

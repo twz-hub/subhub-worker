@@ -74,6 +74,10 @@ export interface AuditFilterPresetStatisticsQuery {
   statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
   status?: number | null;
   minStatusEntries?: number | null;
+  trendDays?: number;
+  trendOutcome?: AuditFilterOutcome;
+  trendDirection?: 'rising' | 'falling' | 'stable' | 'unknown' | null;
+  trendThresholdPercentagePoints?: number;
   since: string | null;
   until: string | null;
   compare: 'previous' | null;
@@ -108,6 +112,7 @@ const bundlePresetKeys = new Set(['id', 'name', 'filters']);
 const bundleKeys = new Set(['version', 'presets']);
 const filterKeys = new Set(['action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
 const filterDimensions: AuditFilterPresetDimension[] = ['action', 'outcome', 'status', 'window'];
+const PRESET_TREND_DAY_MS = 86_400_000;
 const commandKeys: Record<AuditFilterPresetCommand['action'], Set<string>> = {
   create: new Set(['action', 'expectedStateRevision', 'id', 'name', 'filters']),
   'create-many': new Set(['action', 'expectedStateRevision', 'confirmed', 'presets']),
@@ -308,7 +313,8 @@ function presetMatchesDimensions(filters: AuditFilterPresetFilters, requires: Au
 
 export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, nowMs = Date.now()): AuditFilterPresetStatisticsQuery {
   const allowed = new Set(['presetId', 'requires', 'excludes', 'q', 'minMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
-    'outcome', 'statusClass', 'status', 'minStatusEntries', 'since', 'until', 'compare', 'format']);
+    'outcome', 'statusClass', 'status', 'minStatusEntries', 'since', 'until', 'compare', 'trendDays', 'trendOutcome', 'trendDirection',
+    'trendThresholdPercentagePoints', 'format']);
   let invalid = false;
   params.forEach((_value, key) => { if (key !== 'presetId' && !allowed.delete(key)) invalid = true; });
   const presetIds = params.getAll('presetId');
@@ -329,6 +335,16 @@ export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, n
   const since = params.get('since');
   const until = params.get('until');
   const compare = params.get('compare');
+  const trendDaysText = params.get('trendDays');
+  const trendOutcomeText = params.get('trendOutcome');
+  const trendDirectionText = params.get('trendDirection');
+  const trendThresholdText = params.get('trendThresholdPercentagePoints');
+  const trendRequested = trendDaysText !== null || trendOutcomeText !== null || trendDirectionText !== null || trendThresholdText !== null;
+  const trendDays = trendDaysText === null ? null : /^[1-7]$/.test(trendDaysText) ? Number(trendDaysText) : null;
+  const trendOutcome = trendOutcomeText ?? 'failed';
+  const trendDirection = trendDirectionText as AuditFilterPresetStatisticsQuery['trendDirection'];
+  const trendThresholdPercentagePoints = trendThresholdText === null ? 0 : /^(?:0|[1-9]\d{0,2})$/.test(trendThresholdText)
+    ? Number(trendThresholdText) : null;
   const format = params.get('format') ?? 'json';
   const minMatchingEntries = minText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(minText) ? Number(minText) : null;
   const parseMinimum = (value: string | null) => value === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(value)
@@ -349,6 +365,10 @@ export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, n
         (minStatusEntries === null || status === null || minStatusEntries > AUDIT_MAX_ENTRIES) ||
       compare !== null && compare !== 'previous' ||
       compare === 'previous' && (since === null || until === null) ||
+      trendDaysText !== null && trendDays === null || trendOutcomeText !== null &&
+        !['success', 'rejected', 'failed'].includes(trendOutcomeText) ||
+      trendDirectionText !== null && !['rising', 'falling', 'stable', 'unknown'].includes(trendDirectionText) ||
+      trendThresholdText !== null && (trendThresholdPercentagePoints === null || trendThresholdPercentagePoints > 100) ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv') {
     throw new PublicError('审计筛选预设统计查询参数无效');
   }
@@ -367,6 +387,8 @@ export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, n
     statusClass: statusClass as AuditFilterPresetStatisticsQuery['statusClass'], since, until,
     ...(statusText === null ? {} : { status }), ...(minStatusText === null ? {} : { minStatusEntries }),
     compare: compare as AuditFilterPresetStatisticsQuery['compare'],
+    ...(trendRequested ? { trendDays: trendDays ?? 7, trendOutcome: trendOutcome as AuditFilterOutcome,
+      trendDirection: trendDirection ?? null, trendThresholdPercentagePoints: trendThresholdPercentagePoints ?? 0 } : {}),
     format: format as AuditFilterPresetStatisticsQuery['format'] };
 }
 
@@ -928,7 +950,8 @@ function validStatisticsQuery(query: AuditFilterPresetStatisticsQuery): boolean 
   const validMinimum = (value: unknown) => value === undefined || value === null ||
     Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 999;
   return isRecord(query) && Object.keys(query).every(key => ['presetIds', 'requires', 'excludes', 'q', 'minMatchingEntries', 'minSuccessEntries',
-    'minRejectedEntries', 'minFailedEntries', 'outcome', 'statusClass', 'status', 'minStatusEntries', 'since', 'until', 'compare', 'format'].includes(key)) &&
+    'minRejectedEntries', 'minFailedEntries', 'outcome', 'statusClass', 'status', 'minStatusEntries', 'since', 'until', 'compare',
+    'trendDays', 'trendOutcome', 'trendDirection', 'trendThresholdPercentagePoints', 'format'].includes(key)) &&
     (query.presetIds === null || Array.isArray(query.presetIds) && query.presetIds.length > 0 &&
       query.presetIds.length <= AUDIT_FILTER_PRESET_LIMITS.presets && query.presetIds.every(validId) &&
       new Set(query.presetIds).size === query.presetIds.length) &&
@@ -949,6 +972,15 @@ function validStatisticsQuery(query: AuditFilterPresetStatisticsQuery): boolean 
     (query.since === null || typeof query.since === 'string') && (query.until === null || typeof query.until === 'string') &&
     (query.compare === null || query.compare === 'previous') &&
     (query.compare !== 'previous' || query.since !== null && query.until !== null) &&
+    (query.trendDays === undefined || Number.isSafeInteger(query.trendDays) && query.trendDays >= 1 && query.trendDays <= 7) &&
+    (query.trendOutcome === undefined || query.trendOutcome === 'success' || query.trendOutcome === 'rejected' ||
+      query.trendOutcome === 'failed') &&
+    (query.trendDirection === undefined || query.trendDirection === null || query.trendDirection === 'rising' ||
+      query.trendDirection === 'falling' || query.trendDirection === 'stable' || query.trendDirection === 'unknown') &&
+    (query.trendThresholdPercentagePoints === undefined || Number.isSafeInteger(query.trendThresholdPercentagePoints) &&
+      query.trendThresholdPercentagePoints >= 0 && query.trendThresholdPercentagePoints <= 100) &&
+    ((query.trendDays === undefined && query.trendOutcome === undefined && query.trendDirection === undefined &&
+      query.trendThresholdPercentagePoints === undefined) || query.trendDays !== undefined) &&
     (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv');
 }
 
@@ -1022,6 +1054,83 @@ function previousWindowComparison(audit: ReturnType<typeof normalizeAuditLog>, f
         failed: current.byOutcome.failed - previous.byOutcome.failed } } };
 }
 
+function malformedAuditEvidence(input: unknown, nowMs: number): boolean {
+  if (input === null || input === undefined) return false;
+  if (!isRecord(input) || !onlyKeys(input, new Set(['version', 'sequence', 'entries'])) || input.version !== 1 ||
+      !Number.isSafeInteger(input.sequence) || Number(input.sequence) < 0 || !Array.isArray(input.entries)) return true;
+  const ids = new Set<number>();
+  for (const value of input.entries.slice(-AUDIT_MAX_ENTRIES)) {
+    if (!isRecord(value) || !onlyKeys(value, new Set(['id', 'at', 'actor', 'action', 'status', 'outcome'])) ||
+        !Number.isSafeInteger(value.id) || Number(value.id) < 1 || typeof value.at !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.at) ||
+        !Number.isFinite(Date.parse(value.at)) || Date.parse(value.at) > nowMs ||
+        Date.parse(value.at) <= nowMs - AUDIT_RETENTION_MS || new Date(Date.parse(value.at)).toISOString() !== value.at ||
+        value.actor !== 'admin' || typeof value.action !== 'string' || !isAuditedAction(value.action) ||
+        !Number.isSafeInteger(value.status) || Number(value.status) < 100 || Number(value.status) > 599 ||
+        value.outcome !== (Number(value.status) < 400 ? 'success' : Number(value.status) < 500 ? 'rejected' : 'failed') ||
+        ids.has(Number(value.id))) return true;
+    ids.add(Number(value.id));
+  }
+  return ids.size > 0 && Number(input.sequence) < Math.max(...ids);
+}
+
+function presetTrendCounts(entries: ReturnType<typeof normalizeAuditLog>['entries'], from: number, through: number,
+  filters: AuditFilterPresetFilters, trendOutcome: AuditFilterOutcome) {
+  let sampleEntries = 0;
+  let outcomeEntries = 0;
+  for (const entry of entries) {
+    const at = Date.parse(entry.at);
+    if (at < from || at > through || filters.action !== null && entry.action !== filters.action ||
+        filters.actionPrefix !== null && !entry.action.startsWith(filters.actionPrefix) ||
+        filters.status !== null && entry.status !== filters.status ||
+        filters.statusClass !== null && `${Math.floor(entry.status / 100)}xx` !== filters.statusClass) continue;
+    sampleEntries++;
+    if (entry.outcome === trendOutcome) outcomeEntries++;
+  }
+  return { sampleEntries, outcomeEntries,
+    ratePercentage: sampleEntries === 0 ? null : Math.round(outcomeEntries / sampleEntries * 10_000) / 100 };
+}
+
+function presetDailyTrend(audit: ReturnType<typeof normalizeAuditLog>, rawAudit: unknown, filters: AuditFilterPresetFilters,
+  days: number, outcome: AuditFilterOutcome, thresholdPercentagePoints: number, nowMs: number) {
+  const todayStart = Date.UTC(new Date(nowMs).getUTCFullYear(), new Date(nowMs).getUTCMonth(), new Date(nowMs).getUTCDate());
+  const malformed = malformedAuditEvidence(rawAudit, nowMs);
+  const series = Array.from({ length: days }, (_value, index) => {
+    const from = todayStart - (days - index) * PRESET_TREND_DAY_MS;
+    const through = from + PRESET_TREND_DAY_MS - 1;
+    const reason = malformed ? 'malformed_history' : comparisonIncompleteReason(audit, from, through, nowMs);
+    const counts = presetTrendCounts(audit.entries, from, through, filters, outcome);
+    return { day: new Date(from).toISOString().slice(0, 10), from: new Date(from).toISOString(),
+      through: new Date(through).toISOString(), ...counts, partial: reason !== null, reason };
+  });
+  const complete = series.flatMap((period, index) => period.partial ? [] : [{ period, index }]);
+  let direction: 'rising' | 'falling' | 'stable' | 'unknown' = 'unknown';
+  let deltaPercentagePoints: number | null = null;
+  let baselineRatePercentage: number | null = null;
+  let comparisonRatePercentage: number | null = null;
+  let baselineDay: string | null = null;
+  let comparisonDay: string | null = null;
+  let reason: string | null = null;
+  if (complete.length < 2) reason = 'insufficient_complete_days';
+  else {
+    const first = complete[0];
+    const last = complete.at(-1)!;
+    if (series.slice(first.index, last.index + 1).some(period => period.partial)) reason = 'incomplete_evidence';
+    else if (first.period.ratePercentage === null || last.period.ratePercentage === null) reason = 'no_samples';
+    else {
+      baselineDay = first.period.day;
+      comparisonDay = last.period.day;
+      baselineRatePercentage = first.period.ratePercentage;
+      comparisonRatePercentage = last.period.ratePercentage;
+      deltaPercentagePoints = Math.round((comparisonRatePercentage - baselineRatePercentage) * 100) / 100;
+      direction = deltaPercentagePoints > 0 && deltaPercentagePoints >= thresholdPercentagePoints ? 'rising' :
+        deltaPercentagePoints < 0 && deltaPercentagePoints <= -thresholdPercentagePoints ? 'falling' : 'stable';
+    }
+  }
+  return { outcome, thresholdPercentagePoints, direction, complete: direction !== 'unknown', reason,
+    baselineDay, comparisonDay, baselineRatePercentage, comparisonRatePercentage, deltaPercentagePoints, series };
+}
+
 export function auditFilterPresetStatistics(presetInput: unknown, auditInput: unknown, nowMs = Date.now(),
   query?: AuditFilterPresetStatisticsQuery) {
   if (query !== undefined && !validStatisticsQuery(query)) throw new PublicError('审计筛选预设统计查询参数无效');
@@ -1040,6 +1149,9 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
       timeBounds.untilMs - timeBounds.sinceMs + 1 > AUDIT_RETENTION_MS)) {
     throw new PublicError('审计筛选预设统计对比窗口无效');
   }
+  const trendDays = query?.trendDays;
+  const trendOutcome = query?.trendOutcome ?? 'failed';
+  const trendThreshold = query?.trendThresholdPercentagePoints ?? 0;
   const reports = presets.state.presets.filter(preset =>
     (requestedIds === null || requestedIds.has(preset.id)) &&
     presetMatchesDimensions(preset.filters, query?.requires ?? null, query?.excludes ?? null)).map(preset => {
@@ -1071,6 +1183,8 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
       ? previousWindowComparison(audit, preset.filters, sinceMs ?? Date.parse(retainedStart ?? new Date(nowMs).toISOString()),
         untilMs ?? nowMs, nowMs)
       : undefined;
+    const dailyTrend = trendDays === undefined ? undefined : presetDailyTrend(audit, auditInput, preset.filters,
+      trendDays, trendOutcome, trendThreshold, nowMs);
     return { id: preset.id, name: preset.name, revision: preset.revision, matchingEntries: matching.length,
       window: { from: sinceMs === null ? retainedStart : new Date(sinceMs).toISOString(),
         through: new Date(untilMs ?? nowMs).toISOString() },
@@ -1078,7 +1192,7 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
         .map(([status, count]) => ({ status, count })),
       lastMatch: latest ? { id: latest.id, at: latest.at, action: latest.action, status: latest.status,
         outcome: latest.outcome } : null,
-      ...(comparison === undefined ? {} : { comparison }) };
+      ...(comparison === undefined ? {} : { comparison }), ...(dailyTrend === undefined ? {} : { dailyTrend }) };
   }).filter(report => (needle === null || report.id.toLocaleLowerCase('en-US').includes(needle) || report.name.toLocaleLowerCase('en-US').includes(needle)) &&
     (query?.minMatchingEntries === null || query?.minMatchingEntries === undefined || report.matchingEntries >= query.minMatchingEntries) &&
     (query?.minSuccessEntries === null || query?.minSuccessEntries === undefined ||
@@ -1089,7 +1203,9 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
       report.byOutcome.failed >= query.minFailedEntries) &&
     (query?.outcome === null || query?.outcome === undefined || report.byOutcome[query.outcome] > 0) &&
     (statusClass === null || report.byStatus.some(row => Math.floor(row.status / 100) === Number(statusClass[0]))) &&
-    (status === null || report.byStatus.some(row => row.status === status && row.count >= (minStatusEntries ?? 1))));
+    (status === null || report.byStatus.some(row => row.status === status && row.count >= (minStatusEntries ?? 1))) &&
+    (query?.trendDirection === null || query?.trendDirection === undefined ||
+      report.dailyTrend?.direction === query.trendDirection));
   return { scope: 'audit_filter_preset_statistics' as const, generatedAt: new Date(nowMs).toISOString(),
     degraded: presets.degraded, auditRetainedEntries: audit.entries.length,
     ...(query === undefined ? {} : { filters: { presetIds: query.presetIds, requires: query.requires, excludes: query.excludes,
@@ -1099,7 +1215,8 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
       outcome: query.outcome, statusClass: query.statusClass, since: query.since, until: query.until,
       ...(query.status === undefined ? {} : { status: query.status }),
       ...(query.minStatusEntries === undefined ? {} : { minStatusEntries: query.minStatusEntries }),
-      compare: query.compare },
+      compare: query.compare, ...(trendDays === undefined ? {} : { trendDays, trendOutcome,
+        trendDirection: query.trendDirection ?? null, trendThresholdPercentagePoints: trendThreshold }) },
       matchedPresets: reports.length }), statistics: reports };
 }
 
@@ -1119,14 +1236,15 @@ export function auditFilterPresetStatisticsDownload(presetInput: unknown, auditI
       ...report.statistics.map(statistic => JSON.stringify({ type: 'statistic', ...statistic }))].join('\n') + '\n' };
   const columns = ['record_type', 'generated_at', 'scope', 'filters', 'matched_presets', 'preset_id', 'preset_name',
     'revision', 'matching_entries', 'window_from', 'window_through', 'success', 'rejected', 'failed', 'by_status', 'last_match_id', 'last_match_at',
-    'last_match_action', 'last_match_status', 'last_match_outcome', 'comparison'];
+    'last_match_action', 'last_match_status', 'last_match_outcome', 'comparison', 'daily_trend'];
   const row = (values: unknown[]) => values.map(csvCell).join(',') + '\r\n';
   const text = '\uFEFF' + row(columns) + row(['metadata', report.generatedAt, report.scope, report.filters,
-    report.matchedPresets, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null]) +
+    report.matchedPresets, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null]) +
     report.statistics.map(statistic => row(['statistic', null, null, null, null, statistic.id, statistic.name, statistic.revision,
       statistic.matchingEntries, statistic.window.from, statistic.window.through, statistic.byOutcome.success, statistic.byOutcome.rejected, statistic.byOutcome.failed,
       statistic.byStatus, statistic.lastMatch?.id ?? null, statistic.lastMatch?.at ?? null, statistic.lastMatch?.action ?? null,
-      statistic.lastMatch?.status ?? null, statistic.lastMatch?.outcome ?? null, statistic.comparison ?? null])).join('');
+      statistic.lastMatch?.status ?? null, statistic.lastMatch?.outcome ?? null, statistic.comparison ?? null,
+      statistic.dailyTrend ?? null])).join('');
   return { format: query.format, filename: 'subhub-audit-filter-preset-statistics.csv',
     contentType: 'text/csv; charset=utf-8', text };
 }

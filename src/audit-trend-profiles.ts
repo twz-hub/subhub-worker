@@ -60,6 +60,7 @@ export interface AuditTrendProfileBundleImportPreview {
 
 export interface AuditTrendProfileListQuery {
   q: string | null;
+  profileIds?: string[] | null;
   requires: AuditTrendProfileFilterDimension[] | null;
   excludes: AuditTrendProfileFilterDimension[] | null;
   bucket: AuditTrendProfileQuery['bucket'] | null;
@@ -85,6 +86,8 @@ export interface AuditTrendProfileListQuery {
   createdThrough: number | null;
   updatedFrom: number | null;
   updatedThrough: number | null;
+  revisionMin?: number | null;
+  revisionMax?: number | null;
   sortBy: 'createdAt' | 'updatedAt' | 'name' | 'id';
   order: 'asc' | 'desc';
   offset: number;
@@ -213,7 +216,7 @@ const deleteManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 
 const importKeys = new Set(['action', 'expectedStateRevision', 'mode', 'confirmed', 'bundle']);
 const listQueryKeys = new Set(['q', 'bucket', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
   'statusClass', 'periods', 'periodsMin', 'periodsMax', 'compare', 'deltaDirection', 'minDelta', 'seriesBy', 'seriesLimit', 'seriesLimitMin', 'seriesLimitMax',
-  'createdFrom', 'createdThrough', 'updatedFrom', 'updatedThrough', 'requires', 'excludes',
+  'createdFrom', 'createdThrough', 'updatedFrom', 'updatedThrough', 'revisionMin', 'revisionMax', 'profileId', 'requires', 'excludes',
   'sortBy', 'order', 'offset', 'limit']);
 const profileSortFields = new Set(['createdAt', 'updatedAt', 'name', 'id']);
 const profileFilterDimensions: AuditTrendProfileFilterDimension[] = ['action', 'outcome', 'status', 'comparison', 'breakdown'];
@@ -437,13 +440,26 @@ function parseInclusiveRangeBound(value: string | null, maximum: number, message
 export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditTrendProfileListQuery {
   let invalidParam = false;
   params.forEach((_value, key) => {
-    if (!listQueryKeys.has(key) || params.getAll(key).length !== 1) invalidParam = true;
+    if (!listQueryKeys.has(key) || key !== 'profileId' && params.getAll(key).length !== 1) invalidParam = true;
   });
   if (invalidParam) invalid('审计趋势档案列表筛选参数无效');
   const q = singleParam(params, 'q');
   if (q !== null && (q.length < 1 || q.length > 128 || q.trim() !== q || /[\u0000-\u001f\u007f]/.test(q))) {
     invalid('审计趋势档案关键词无效');
   }
+  const profileIds = params.getAll('profileId');
+  if (profileIds.length > AUDIT_TREND_PROFILE_LIMITS.profiles || profileIds.some(id => !idPattern.test(id)) ||
+      new Set(profileIds).size !== profileIds.length) invalid('审计趋势档案编号筛选无效');
+  const parseRevisionBound = (value: string | null) => {
+    if (value === null) return null;
+    if (!/^[1-9]\d{0,15}$/.test(value)) invalid('审计趋势档案版本范围无效');
+    const revision = Number(value);
+    if (!Number.isSafeInteger(revision)) invalid('审计趋势档案版本范围无效');
+    return revision;
+  };
+  const revisionMin = parseRevisionBound(singleParam(params, 'revisionMin'));
+  const revisionMax = parseRevisionBound(singleParam(params, 'revisionMax'));
+  if (revisionMin !== null && revisionMax !== null && revisionMin > revisionMax) invalid('审计趋势档案版本范围无效');
   const requires = parseProfileFilterDimensions(singleParam(params, 'requires'), '必需');
   const excludes = parseProfileFilterDimensions(singleParam(params, 'excludes'), '排除');
   if (requires !== null && excludes !== null && requires.some(dimension => excludes.includes(dimension))) {
@@ -538,6 +554,8 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
     seriesBy: normalizedFilters.seriesBy ?? null, seriesLimit: seriesLimitText === null ? null : seriesLimit,
     seriesLimitMin, seriesLimitMax,
     createdFrom, createdThrough, updatedFrom, updatedThrough,
+    ...(profileIds.length === 0 ? {} : { profileIds }),
+    ...(revisionMin === null ? {} : { revisionMin }), ...(revisionMax === null ? {} : { revisionMax }),
     sortBy: sortBy as AuditTrendProfileListQuery['sortBy'], order: order as AuditTrendProfileListQuery['order'], offset, limit };
 }
 
@@ -618,6 +636,9 @@ export function filterAuditTrendProfiles(profiles: AuditTrendProfile[], query: A
   }
   const needle = query.q?.toLowerCase() ?? null;
   const matching = profiles.filter(profile => {
+    if (query.profileIds !== undefined && query.profileIds !== null && !query.profileIds.includes(profile.id)) return false;
+    if (query.revisionMin !== undefined && query.revisionMin !== null && profile.revision < query.revisionMin ||
+        query.revisionMax !== undefined && query.revisionMax !== null && profile.revision > query.revisionMax) return false;
     if (query.requires !== null && query.requires.some(dimension => !profileHasFilterDimension(profile, dimension)) ||
         query.excludes !== null && query.excludes.some(dimension => profileHasFilterDimension(profile, dimension))) return false;
     if (needle !== null && !profile.id.toLowerCase().includes(needle) && !profile.name.toLowerCase().includes(needle)) return false;

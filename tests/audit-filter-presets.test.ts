@@ -14,6 +14,30 @@ const filters = { action: 'POST /api/nodes/import', actionPrefix: null, outcome:
 const create = (overrides: Record<string, unknown> = {}) => ({ action: 'create', expectedStateRevision: 0,
   id: 'failed-imports', name: 'Failed imports', filters, ...overrides });
 
+function parseCsvRow(line: string): string[] {
+  const cells: string[] = [];
+  let cell = '';
+  let quoted = false;
+  for (let index = 0; index < line.length; index++) {
+    const character = line[index];
+    if (character === '"' && quoted && line[index + 1] === '"') {
+      cell += '"';
+      index++;
+    } else if (character === '"') quoted = !quoted;
+    else if (character === ',' && !quoted) {
+      cells.push(cell);
+      cell = '';
+    } else cell += character;
+  }
+  cells.push(cell);
+  return cells;
+}
+
+function parseCsvValue(value: string): unknown {
+  if (value === '') return null;
+  try { return JSON.parse(value); } catch { return value; }
+}
+
 test('missing preset state defaults empty and valid persisted state reads without degradation', () => {
   assert.deepEqual(readAuditFilterPresets(null, now), {
     state: { version: 2, revision: 0, presets: [], history: [], historyTruncatedBefore: null },
@@ -651,7 +675,7 @@ test('preset statistics constrain retained matches to inclusive UTC instants and
   assert.equal(lines[1].window.through, new Date(now).toISOString());
   const csv = auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'csv' }, now);
   const rows = csv.text.slice(1).trimEnd().split('\r\n').map(row => row.match(/"(?:[^"]|"")*"/g)?.length);
-  assert.deepEqual(rows, [21, 21, 21]);
+  assert.deepEqual(rows, [22, 22, 22]);
   const boundaryQuery = { ...query, since: new Date(now - 3).toISOString(), until: new Date(now - 3).toISOString() };
   assert.equal(auditFilterPresetStatistics(state, audit, now, boundaryQuery)
     .statistics[0].matchingEntries, 1);
@@ -732,6 +756,98 @@ test('preset statistics withhold deltas when either comparison window is incompl
       `since=${encodeURIComponent(new Date(now - 2_500).toISOString())}&until=${encodeURIComponent(new Date(now - 2_000).toISOString())}&compare=previous`), now));
   assert.equal(saturated.statistics[0].comparison.reason, 'audit_capacity');
   assert.equal(saturated.statistics[0].comparison.delta, null);
+});
+
+test('preset statistics evaluate recent complete UTC outcome-rate trends and serialize them consistently', () => {
+  const utcToday = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
+  const state = updateAuditFilterPresets(null, create({ filters: { action: 'POST /api/nodes/import', actionPrefix: null,
+    outcome: 'failed', status: null, statusClass: null, lookbackDays: null } }), now)!.state;
+  let audit: ReturnType<typeof appendAuditLog> = null as never;
+  for (const [dayOffset, statuses] of [[3, [200, 200]], [2, [500, 200]], [1, [500, 500]]] as const) {
+    for (const [index, status] of statuses.entries()) {
+      audit = appendAuditLog(audit, { action: 'POST /api/nodes/import', status }, utcToday - dayOffset * 86_400_000 + index * 60_000);
+    }
+  }
+  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
+    'trendDays=3&trendOutcome=failed&trendDirection=rising&trendThresholdPercentagePoints=20'), now);
+  assert.deepEqual(query, { presetIds: null, requires: null, excludes: null, q: null, minMatchingEntries: null,
+    minSuccessEntries: null, minRejectedEntries: null, minFailedEntries: null, outcome: null, statusClass: null,
+    since: null, until: null, compare: null, trendDays: 3, trendOutcome: 'failed', trendDirection: 'rising',
+    trendThresholdPercentagePoints: 20, format: 'json' });
+  const report = auditFilterPresetStatistics(state, audit, now, query);
+  assert.equal(report.matchedPresets, 1);
+  const statistic = report.statistics[0];
+  assert.equal(statistic.matchingEntries, 3);
+  assert.deepEqual(statistic.dailyTrend.series.map(({ day, sampleEntries, outcomeEntries, ratePercentage, partial }) =>
+    [day, sampleEntries, outcomeEntries, ratePercentage, partial]), [
+    ['2026-12-13', 2, 0, 0, false], ['2026-12-14', 2, 1, 50, false], ['2026-12-15', 2, 2, 100, false],
+  ]);
+  assert.deepEqual({ direction: statistic.dailyTrend.direction, complete: statistic.dailyTrend.complete,
+    baselineDay: statistic.dailyTrend.baselineDay, comparisonDay: statistic.dailyTrend.comparisonDay,
+    baselineRatePercentage: statistic.dailyTrend.baselineRatePercentage,
+    comparisonRatePercentage: statistic.dailyTrend.comparisonRatePercentage,
+    deltaPercentagePoints: statistic.dailyTrend.deltaPercentagePoints }, {
+    direction: 'rising', complete: true, baselineDay: '2026-12-13', comparisonDay: '2026-12-15',
+    baselineRatePercentage: 0, comparisonRatePercentage: 100, deltaPercentagePoints: 100,
+  });
+
+  const selectedStable = auditFilterPresetStatistics(state, audit, now,
+    { ...query, trendDirection: 'stable' });
+  assert.equal(selectedStable.matchedPresets, 0);
+  for (const format of ['json', 'ndjson', 'csv'] as const) {
+    const download = auditFilterPresetStatisticsDownload(state, audit, { ...query, format }, now);
+    if (format === 'json') assert.deepEqual(JSON.parse(download.text).statistics[0].dailyTrend, statistic.dailyTrend);
+    if (format === 'ndjson') {
+      const rows = download.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(rows[0].filters, report.filters);
+      assert.deepEqual(rows[1].dailyTrend, statistic.dailyTrend);
+    }
+    if (format === 'csv') {
+      const [headerLine, metadataLine, statisticLine] = download.text.slice(1).trimEnd().split('\r\n');
+      const header = parseCsvRow(headerLine);
+      const metadata = parseCsvRow(metadataLine).map(parseCsvValue);
+      const row = parseCsvRow(statisticLine).map(parseCsvValue);
+      assert.equal((metadata[header.indexOf('filters')] as { trendDays: number }).trendDays, 3);
+      assert.deepEqual(row[header.indexOf('daily_trend')], statistic.dailyTrend);
+    }
+  }
+
+  for (const value of ['trendDays=0', 'trendDays=8', 'trendOutcome=unknown', 'trendDirection=up',
+    'trendThresholdPercentagePoints=101', 'trendDays=2&trendDays=3']) {
+    assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams(value), now), /查询参数无效/);
+  }
+});
+
+test('preset trend direction fails closed on sequence gaps, malformed evidence and empty samples', () => {
+  const utcToday = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
+  const state = updateAuditFilterPresets(null, create({ filters: { action: 'POST /api/nodes/import', actionPrefix: null,
+    outcome: null, status: null, statusClass: null, lookbackDays: null } }), now)!.state;
+  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams('trendDays=3&trendDirection=unknown'), now);
+  const entry = (id: number, at: number, status = 500) => ({ id, at: new Date(at).toISOString(), actor: 'admin',
+    action: 'POST /api/nodes/import', status, outcome: status < 400 ? 'success' : status < 500 ? 'rejected' : 'failed' });
+  const gap = { version: 1, sequence: 3, entries: [
+    entry(1, utcToday - 3 * 86_400_000 + 1000), entry(3, utcToday - 2 * 86_400_000 + 1000),
+  ] };
+  const gapReport = auditFilterPresetStatistics(state, gap, now, query);
+  assert.equal(gapReport.statistics[0].dailyTrend.direction, 'unknown');
+  assert.equal(gapReport.statistics[0].dailyTrend.complete, false);
+  assert.equal(gapReport.statistics[0].dailyTrend.reason, 'insufficient_complete_days');
+  assert.equal(gapReport.statistics[0].dailyTrend.series[1].partial, true);
+  assert.equal(gapReport.statistics[0].dailyTrend.series[1].reason, 'sequence_gap');
+
+  const malformed = { version: 1, sequence: 2, entries: [entry(1, utcToday - 3 * 86_400_000 + 1000),
+    { ...entry(2, utcToday - 86_400_000 + 1000), actor: 'secret' }] };
+  const malformedReport = auditFilterPresetStatistics(state, malformed, now, query);
+  assert.equal(malformedReport.statistics[0].dailyTrend.direction, 'unknown');
+  assert.ok(malformedReport.statistics[0].dailyTrend.series.every(period => period.reason === 'malformed_history'));
+  assert.equal(JSON.stringify(malformedReport).includes('secret'), false);
+
+  const empty = { version: 1, sequence: 0, entries: [] };
+  const emptyReport = auditFilterPresetStatistics(state, empty, now,
+    parseAuditFilterPresetStatisticsQuery(new URLSearchParams('trendDays=2'), now));
+  assert.equal(emptyReport.statistics[0].dailyTrend.reason, 'no_samples');
+  assert.equal(emptyReport.statistics[0].dailyTrend.direction, 'unknown');
+  assert.equal(emptyReport.statistics[0].dailyTrend.series.every(period => period.partial), false);
 });
 
 test('preset bundles export only portable filters and never source revisions or timestamps', () => {

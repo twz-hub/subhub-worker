@@ -295,7 +295,7 @@
     "/api/audit/chain/verify": {
       "get": {
         "operationId": "getApiAuditChainVerify",
-        "summary": "现场校验持久化审计链与保留记录的一致性",
+        "summary": "现场校验全链或指定上界的审计链与保留记录",
         "security": [
           {
             "PanelSession": []

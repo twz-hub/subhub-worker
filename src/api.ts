@@ -1190,7 +1190,7 @@ const routes: Record<string, Handler> = {
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
       throw error;
     }
-    const download = auditTrendProfileComparisonDownload(report, query.format);
+    const download = auditTrendProfileComparisonDownload(report, query.format, query.view);
     const response = textResponse(ctx, download.text, download.contentType, download.filename, true);
     response.headers.set('X-Subhub-Audit-Trend-Profile-Comparison-SHA256', await sha256(download.text));
     response.headers.set('X-Subhub-Audit-Trend-Profile-Comparison-Bytes', String(textEncoder.encode(download.text).byteLength));
@@ -1539,8 +1539,24 @@ const routes: Record<string, Handler> = {
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
     ? ok(await ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
   'GET /api/audit/chain/verify': async ctx => {
-    if (ctx.url.search) throw new PublicError('审计链校验不接受查询参数');
-    return ctx.env.CLOUD?.verifyAuditChain ? ok(await ctx.env.CLOUD.verifyAuditChain()) : fail('审计链校验需要云端协调器', 503);
+    const allowed = new Set(['fromId', 'throughId']);
+    ctx.url.searchParams.forEach((_value, key) => {
+      if (!allowed.delete(key)) throw new PublicError('审计链校验参数无效');
+    });
+    const fromText = ctx.url.searchParams.get('fromId');
+    const throughText = ctx.url.searchParams.get('throughId');
+    const parseBoundary = (value: string | null) => value !== null && /^[1-9]\d{0,15}$/.test(value) &&
+      Number.isSafeInteger(Number(value)) ? Number(value) : null;
+    const fromId = parseBoundary(fromText);
+    const throughId = parseBoundary(throughText);
+    if ((fromText === null) !== (throughText === null) ||
+        fromText !== null && fromId === null || throughText !== null && throughId === null ||
+        fromId !== null && throughId !== null && fromId > throughId) {
+      throw new PublicError('审计链校验范围无效');
+    }
+    const range = fromId === null || throughId === null ? undefined : { fromId, throughId };
+    return ctx.env.CLOUD?.verifyAuditChain ? ok({ ...(await ctx.env.CLOUD.verifyAuditChain(range)) }) :
+      fail('审计链校验需要云端协调器', 503);
   },
   'GET /api/audit/alerts/policy': async ctx => ctx.env.CLOUD?.auditAlertPolicy
     ? ok({ policy: ctx.env.CLOUD.auditAlertPolicy() }) : fail('审计告警需要云端协调器', 503),

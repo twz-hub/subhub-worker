@@ -14,6 +14,7 @@ import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
+import type { AuditChainVerificationRange, AuditChainVerificationReport } from './audit-chain';
 import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, AuditFilterPresetStatisticsQuery,
   auditFilterPresetBundleDownload, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
   exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, readAuditFilterPresetHistory,
@@ -357,7 +358,7 @@ export interface CloudRuntime {
   resetTokenPermissionTiers?(tokenIds: string[]): void;
   recordApiSecurityOutcome?(owner: string, status: number): void;
   adminAuditLog?(url: URL): Promise<Record<string, unknown>> | Record<string, unknown>;
-  verifyAuditChain?(): Promise<{ integrity: 'verified' | 'invalid'; chainEntries: number; retainedEntries: number; head: string }>;
+  verifyAuditChain?(range?: AuditChainVerificationRange): Promise<AuditChainVerificationReport>;
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
   auditTrends?(query: AuditTrendQuery): Promise<ReturnType<typeof auditTrendReport>>;
   downloadAuditTrends?(query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv'): Promise<ReturnType<typeof auditTrendDownload>>;

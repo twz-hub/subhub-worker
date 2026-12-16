@@ -1,11 +1,53 @@
 import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
+import { register } from 'node:module';
 import test from 'node:test';
+import type { Env } from '../src/types';
 import { appendAuditLog } from '../src/audit-log';
 import { auditTrendProfileComparison, auditTrendProfileComparisonDownload,
   parseAuditTrendProfileComparisonQuery } from '../src/audit-trend-profile-comparison';
 import { updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+import { FINGERPRINT_VERSION } from '../src/parser';
 
 const now = Date.UTC(2026, 5, 3, 12);
+const apiSecret = 'synthetic-comparison-export-secret-at-least-32-characters';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:workers') return {
+      url: 'data:text/javascript,export class DurableObject{constructor(ctx,env){this.ctx=ctx;this.env=env}}', shortCircuit: true
+    };
+    if (specifier === 'cloudflare:sockets') return {
+      url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true
+    };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { applicationFetch } = await import('../src/application');
+
+function comparisonApiFixture(role: 'admin' | 'user') {
+  const payload = Buffer.from(JSON.stringify({ id: 'synthetic-user', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
+  const cookie = `__Host-subhub_panel=${payload}.${createHmac('sha256', apiSecret).update(payload).digest('hex')}`;
+  const env = { SESSION_SECRET: apiSecret,
+    CLOUD: { auditTrendProfileComparison: async (query: ReturnType<typeof parseAuditTrendProfileComparisonQuery>) =>
+      auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now) },
+    DB: { prepare(sql: string) {
+      const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
+        if (sql.startsWith('SELECT id,username,role,session_version FROM users')) {
+          return { id: 'synthetic-user', username: 'synthetic-user', role, session_version: 'v1' };
+        }
+        if (sql === 'SELECT value FROM settings WHERE key=?') return { value: JSON.stringify(FINGERPRINT_VERSION) };
+        if (sql === 'SELECT 1 FROM users LIMIT 1') return { '1': 1 };
+        throw new Error('UNEXPECTED_D1');
+      } };
+      return statement;
+    } },
+  } as unknown as Env;
+  const read = (path: string, authenticated = true) => applicationFetch(new Request(`https://panel.invalid${path}`, {
+    headers: authenticated ? { Cookie: cookie } : {},
+  }), env);
+  return { read };
+}
 
 function createProfiles(includeEmpty = false) {
   let state: any = null;
@@ -69,18 +111,18 @@ function parseCsvRow(line: string): string[] {
 test('comparison query strictly binds two distinct profiles to one bounded metric and export format', () => {
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes')),
     { leftId: 'imports', rightId: 'deletes', days: 7, metric: 'failed', groupBy: null, groupKeys: null, minGroupCount: null,
-      thresholdPercentagePoints: 0, format: 'json' });
+      thresholdPercentagePoints: 0, format: 'json', view: 'full' });
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
     'leftId=imports&rightId=deletes&days=3&metric=rejected&thresholdPercentagePoints=12&format=csv')),
   { leftId: 'imports', rightId: 'deletes', days: 3, metric: 'rejected', groupBy: null, groupKeys: null, minGroupCount: null,
-    thresholdPercentagePoints: 12, format: 'csv' });
+    thresholdPercentagePoints: 12, format: 'csv', view: 'full' });
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
     'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-02&throughDay=2026-06-03&groupBy=outcome')),
   { leftId: 'imports', rightId: 'deletes', days: 3, fromDay: '2026-06-02', throughDay: '2026-06-03',
-    metric: 'failed', groupBy: 'outcome', groupKeys: null, minGroupCount: null, thresholdPercentagePoints: 0, format: 'json' });
+    metric: 'failed', groupBy: 'outcome', groupKeys: null, minGroupCount: null, thresholdPercentagePoints: 0, format: 'json', view: 'full' });
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams('comparisonId=weekly-errors&days=2')),
     { comparisonId: 'weekly-errors', days: 2, metric: 'failed', groupBy: null, groupKeys: null, minGroupCount: null,
-      thresholdPercentagePoints: 0, format: 'json' });
+      thresholdPercentagePoints: 0, format: 'json', view: 'full' });
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
     'leftId=imports&rightId=deletes&groupBy=status&groupKeys=200,503&minGroupCount=4')).groupKeys, ['200', '503']);
   for (const search of [
@@ -104,6 +146,8 @@ test('comparison query strictly binds two distinct profiles to one bounded metri
     'leftId=imports&rightId=deletes&groupBy=outcome&minGroupCount=0',
     'leftId=imports&rightId=deletes&minGroupCount=1',
     'leftId=imports&rightId=deletes&groupBy=outcome&minGroupCount=201',
+    'leftId=imports&rightId=deletes&view=compact',
+    'leftId=imports&rightId=deletes&view=summary&view=periods',
   ]) assert.throws(() => parseAuditTrendProfileComparisonQuery(new URLSearchParams(search)));
 });
 
@@ -276,4 +320,113 @@ test('JSON, NDJSON and fixed-column CSV serialize one comparison projection with
   assert.match(csv[1], /'=Left, ""CSV""/);
   assert.equal(csv.length, report.series.length + 2);
   assert.equal(header.length, parseCsvRow(csv.at(-1)!).length);
+});
+
+test('summary and period comparison views preserve shared metadata and omit only their promised projection', () => {
+  const report = auditTrendProfileComparison(createProfiles(), createAuditLog(),
+    parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes&days=3&groupBy=outcome')), now);
+  const full = auditTrendProfileComparisonDownload(report, 'json');
+  assert.deepEqual(JSON.parse(full.text), report);
+
+  for (const format of ['json', 'ndjson', 'csv'] as const) {
+    const summary = auditTrendProfileComparisonDownload(report, format, 'summary');
+    const periods = auditTrendProfileComparisonDownload(report, format, 'periods');
+    if (format === 'json') {
+      const summaryReport = JSON.parse(summary.text);
+      const periodReport = JSON.parse(periods.text);
+      assert.deepEqual(summaryReport.exportManifest, { schemaVersion: 1, view: 'summary', periodRows: 0,
+        grouped: true, omitsDailySeries: true, omitsSideTotals: false, omitsTrendEvaluations: false });
+      assert.equal(Object.hasOwn(summaryReport, 'series'), false);
+      assert.deepEqual(summaryReport.summary, report.summary);
+      assert.deepEqual(summaryReport.sides.left.totals, report.sides.left.totals);
+      assert.deepEqual(periodReport.exportManifest, { schemaVersion: 1, view: 'periods', periodRows: report.series.length,
+        grouped: true, omitsDailySeries: false, omitsSideTotals: true, omitsTrendEvaluations: true });
+      assert.deepEqual(periodReport.series, report.series);
+      assert.deepEqual(periodReport.sides.left.profile, report.sides.left.profile);
+      assert.equal(Object.hasOwn(periodReport.sides.left, 'totals'), false);
+      assert.equal(Object.hasOwn(periodReport.sides.left, 'trendEvaluation'), false);
+    } else if (format === 'ndjson') {
+      const summaryLines = summary.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      const periodLines = periods.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(summaryLines.length, 1);
+      assert.equal(summaryLines[0].exportManifest.view, 'summary');
+      assert.equal(Object.hasOwn(summaryLines[0], 'series'), false);
+      assert.equal(periodLines.length, report.series.length + 1);
+      assert.equal(periodLines[0].exportManifest.periodRows, report.series.length);
+      assert.deepEqual(periodLines.slice(1).map(row => row), report.series.map(period => ({ type: 'period', ...period })));
+    } else {
+      const summaryLines = summary.text.trimEnd().slice(1).split('\r\n').map(parseCsvRow);
+      const periodLines = periods.text.trimEnd().slice(1).split('\r\n').map(parseCsvRow);
+      const header = parseCsvRow(periods.text.split('\r\n')[0]);
+      const metadataIndex = header.indexOf('metadata');
+      assert.equal(summaryLines.length, 2);
+      assert.equal(JSON.parse(summaryLines[1][metadataIndex]).exportManifest.view, 'summary');
+      assert.equal(periodLines.length, report.series.length + 2);
+      assert.equal(JSON.parse(periodLines[1][metadataIndex]).exportManifest.periodRows, report.series.length);
+      assert.equal(periodLines[1][header.indexOf('left_total')], '');
+      assert.equal(periodLines[1][header.indexOf('right_metric_count')], '');
+      assert.deepEqual(periodLines.slice(2).map(row => row[0]), Array(report.series.length).fill('period'));
+    }
+  }
+});
+
+test('period comparison exports preserve incomplete-day observations without inventing deltas', () => {
+  const audit = createAuditLog();
+  const gap = { ...audit, entries: audit.entries.filter((entry: { id: number }) => entry.id !== 1) };
+  const report = auditTrendProfileComparison(createProfiles(), gap,
+    parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes&days=3')), now);
+  assert.equal(report.series[0].comparable, false);
+  assert.equal(report.series[0].deltaCount, null);
+  for (const format of ['json', 'ndjson', 'csv'] as const) {
+    const download = auditTrendProfileComparisonDownload(report, format, 'periods');
+    if (format === 'json') {
+      const exported = JSON.parse(download.text);
+      assert.equal(exported.partial, true);
+      assert.equal(exported.series[0].deltaCount, null);
+      assert.equal(exported.series[0].comparable, false);
+    }
+    if (format === 'ndjson') {
+      const rows = download.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(rows[1].deltaCount, null);
+      assert.equal(rows[1].partial.either, true);
+    }
+    if (format === 'csv') {
+      const [headerLine, , periodLine] = download.text.trimEnd().split('\r\n');
+      const header = parseCsvRow(headerLine);
+      const period = parseCsvRow(periodLine);
+      assert.equal(period[header.indexOf('delta_count')], '');
+      assert.equal(period[header.indexOf('comparable')], 'false');
+      assert.equal(period[header.indexOf('left_partial')], 'true');
+    }
+  }
+});
+
+test('comparison export views stay admin-only and serve checksummed scoped downloads', async () => {
+  const admin = comparisonApiFixture('admin');
+  const user = comparisonApiFixture('user');
+  const base = '/api/audit/trends/profiles/compare?leftId=imports&rightId=deletes&days=3';
+  assert.equal((await admin.read(`${base}&view=summary`, false)).status, 401);
+  assert.equal((await user.read(`${base}&view=summary`)).status, 403);
+  assert.equal((await admin.read(`${base}&view=unknown`)).status, 400);
+
+  const summaryResponse = await admin.read(`${base}&format=ndjson&view=summary`);
+  const summaryText = await summaryResponse.text();
+  assert.equal(summaryResponse.status, 200, summaryText);
+  assert.equal(summaryResponse.headers.get('X-Subhub-Audit-Trend-Profile-Comparison-SHA256'),
+    createHash('sha256').update(summaryText).digest('hex'));
+  assert.equal(summaryResponse.headers.get('X-Subhub-Audit-Trend-Profile-Comparison-Bytes'),
+    String(new TextEncoder().encode(summaryText).byteLength));
+  const summaryRows = summaryText.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(summaryRows.length, 1);
+  assert.equal(summaryRows[0].exportManifest.view, 'summary');
+  assert.equal(Object.hasOwn(summaryRows[0], 'series'), false);
+
+  const periodsResponse = await admin.read(`${base}&format=csv&view=periods`);
+  assert.equal(periodsResponse.status, 200);
+  const csv = (await periodsResponse.text()).trimEnd().split('\r\n');
+  const header = parseCsvRow(csv[0]);
+  const metadata = parseCsvRow(csv[1]);
+  const metadataReport = JSON.parse(metadata[header.indexOf('metadata')]);
+  assert.equal(metadataReport.exportManifest.view, 'periods');
+  assert.equal(csv.length, metadataReport.exportManifest.periodRows + 2);
 });

@@ -363,6 +363,13 @@ test('profile listing combines stored query constraints and stable pagination wi
   assert.equal((await admin.read('/api/audit/trends/profiles?periods=2&periodsMin=2')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles?seriesLimitMin=2')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles?periodsMin=3&periodsMax=2')).status, 400);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'update', expectedStateRevision: 3,
+    expectedRevision: 1, id: 'gamma', name: 'Updated gamma' })).status, 200);
+  const selected = await (await admin.read('/api/audit/trends/profiles?profileId=beta&profileId=gamma&revisionMin=2&revisionMax=2&sortBy=id&order=asc')).json() as any;
+  assert.equal(selected.total, 1);
+  assert.deepEqual(selected.state.profiles.map((profile: any) => [profile.id, profile.revision]), [['gamma', 2]]);
+  assert.equal((await admin.read('/api/audit/trends/profiles?profileId=alpha&profileId=alpha')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles?revisionMin=3&revisionMax=2')).status, 400);
   const all = await (await admin.read('/api/audit/trends/profiles?sortBy=id&order=asc')).json() as any;
   assert.equal(all.state.profiles.length, 3);
   assert.equal((await admin.read('/api/audit/trends/profiles?limit=1&limit=2')).status, 400);

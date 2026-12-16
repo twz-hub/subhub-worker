@@ -328,6 +328,35 @@ test('trend profile list pagination has inclusive time bounds and deterministic 
     `createdFrom=${encodeURIComponent(new Date(now).toISOString())}&createdThrough=${encodeURIComponent(new Date(now).toISOString())}&sortBy=name&order=asc`))).total, 2);
 });
 
+test('profile list selects exact IDs and revision ranges with deterministic ordering', () => {
+  let state: any = updateAuditTrendProfiles(null, create({ id: 'profile-a', name: 'Alpha' }), now)!.state;
+  state = updateAuditTrendProfiles(state, create({ action: 'create', expectedStateRevision: 1,
+    id: 'profile-b', name: 'Beta' }), now + 1)!.state;
+  state = updateAuditTrendProfiles(state, { action: 'update', expectedStateRevision: 2,
+    expectedRevision: 1, id: 'profile-b', name: 'Beta revised' }, now + 2)!.state;
+  const selected = parseAuditTrendProfileListQuery(new URLSearchParams(
+    'profileId=profile-b&profileId=missing&revisionMin=2&revisionMax=2&sortBy=id&order=asc'));
+  const selectedPage = filterAuditTrendProfiles(state.profiles, selected);
+  assert.equal(selectedPage.total, 1);
+  assert.deepEqual(selectedPage.profiles.map(profile => [profile.id, profile.revision]), [['profile-b', 2]]);
+
+  const range = filterAuditTrendProfiles(state.profiles, parseAuditTrendProfileListQuery(new URLSearchParams(
+    'revisionMin=1&revisionMax=2&sortBy=id&order=asc')));
+  assert.deepEqual(range.profiles.map(profile => [profile.id, profile.revision]), [['profile-a', 1], ['profile-b', 2]]);
+  assert.deepEqual(filterAuditTrendProfiles(state.profiles, parseAuditTrendProfileListQuery(
+    new URLSearchParams('profileId=missing'))).profiles, []);
+
+  const maximumIds = new URLSearchParams(Array.from({ length: 32 }, (_value, index) => ['profileId', `profile-${index}`]));
+  assert.equal(parseAuditTrendProfileListQuery(maximumIds).profileIds?.length, 32);
+  maximumIds.append('profileId', 'profile-extra');
+  for (const value of [maximumIds, new URLSearchParams('profileId=bad%20id'),
+    new URLSearchParams('profileId=profile-a&profileId=profile-a'), new URLSearchParams('revisionMin=0'),
+    new URLSearchParams('revisionMax=9007199254740992'), new URLSearchParams('revisionMin=3&revisionMax=2'),
+    new URLSearchParams('revisionMin=1&revisionMin=2')]) {
+    assert.throws(() => parseAuditTrendProfileListQuery(value));
+  }
+});
+
 test('trend profile statistics apply persisted filters to retained audit evidence', () => {
   const profiles = [
     makeProfile('rejected-imports', 'Rejected imports', { bucket: 'day', periods: 3,
