@@ -1948,6 +1948,27 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   assert.match(select('export-status').textContent, /本机历史已变化.*取消旧趋势下载/);
 });
 
+test('health trend chart scales UTC spacing and preserves null gaps without changing exported samples', () => {
+  const evaluated = (percent, assessed = 100) => ({ status: '已评估', healthy_sources: Math.round(percent * assessed / 100),
+    assessed_sources: assessed, unknown_sources: 0, health_percent: percent });
+  const pending = { status: '待评估', healthy_sources: 0, assessed_sources: 0, unknown_sources: 4, health_percent: null };
+  const times = ['2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z',
+    '2026-12-06T00:00:00.000Z', '2026-12-11T00:00:00.000Z'];
+  const values = [evaluated(20), evaluated(80), pending, evaluated(40)];
+  const entries = times.map((time, index) => savedHealthEntry(`私有历史${index}`, time,
+    [{ group: '时间轴组', group_type: '自动', status: values[index].status, current: values[index] }]));
+  const { view, control } = healthManagementFixture(entries);
+  const group = control('history-trend-group');
+  group.value = '自动:时间轴组';
+  group.dispatch('change');
+  const chart = view.body.querySelector('.source-card-history-trend').querySelector('figure');
+  const svg = chart.querySelector('svg');
+  assert.match(chart.querySelector('figcaption').textContent, /UTC 观察时刻线性缩放/);
+  assert.match(svg.getAttribute('aria-label'), /2026-12-01.*2026-12-11/);
+  assert.equal(svg.querySelector('.source-card-trend-line').getAttribute('d'), 'M 30.0 45.2 L 51.8 18.8 M 248.0 36.4');
+  assert.equal(control('history-trend-rows').children.length, 4);
+});
+
 test('health trend UTC date and template filters apply identically to chart rows, statistics and downloads', async () => {
   const evaluated = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
     unknown_sources: 0, health_percent: percent });
@@ -2199,8 +2220,8 @@ test('comparison history exports a bounded UTC range without names or account id
   jsonButton.click();
   assert.match(control('status').textContent, /已发起历史 JSON 下载/);
   const data = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v5');
-  assert.equal(data.version, 5);
+  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v6');
+  assert.equal(data.version, 6);
   assert.equal(data.retained_entries, 2);
   assert.equal(data.rows.length, 2);
   assert.doesNotMatch(JSON.stringify(data), /私有一|私有二|alice|private-id|private-name|private\.example/);
@@ -5720,6 +5741,15 @@ test('share registry filters by template type and inclusive UTC capture dates', 
   control('to-date').dispatch('change');
   assert.equal(control('choices').querySelectorAll('input').length, 1);
   assert.equal(control('choices').querySelector('input').value, '摘要码');
+  const dateWindow = control('date-window');
+  dateWindow.value = '7d';
+  dateWindow.dispatch('change');
+  assert.equal(control('from-date').value, '2026-11-29');
+  assert.equal(control('to-date').value, '2026-12-05');
+  assert.equal(control('choices').querySelectorAll('input').length, 1);
+  assert.equal(control('choices').querySelector('input').value, '摘要码');
+  assert.match(control('filter-summary').textContent, /最新收录日起 7 个 UTC 日/);
+  control('from-date').value = '2026-12-01';
   control('to-date').value = '2026-11-30';
   control('to-date').dispatch('change');
   assert.match(control('status').textContent, /日期范围无效/);
@@ -5769,6 +5799,41 @@ test('share registry stores structural filter views per account and omits search
     from_date_utc: '2026-12-01', to_date_utc: '2026-12-02',
   } }]);
   assert.doesNotMatch(JSON.stringify(stored), /private-summary-code|private-risk-code|subhub-report-template\.v1:/);
+  control('filter-view-picker').value = '本机来源视图';
+  control('filter-view-picker').dispatch('change');
+  control('filter-view-transfer-export').click();
+  const transfer = control('filter-view-transfer');
+  const portable = JSON.parse(transfer.value);
+  assert.equal(portable.schema, 'subhub.report-share-filter-view.v1');
+  assert.equal(portable.name, '本机来源视图');
+  assert.deepEqual(Object.keys(portable).sort(), ['filters', 'name', 'schema']);
+  assert.doesNotMatch(transfer.value, /sensitive-term|private-summary-code|private-risk-code|alice/);
+  transfer.value = JSON.stringify({ ...portable, name: '接收的视图' });
+  transfer.dispatch('input');
+  control('filter-view-transfer-preview').click();
+  assert.match(control('filter-view-transfer-status').textContent, /添加为新的本机视图/);
+  const transfersBeforeImport = JSON.parse(storage.get(viewKey)).entries.length;
+  assert.equal(transfersBeforeImport, 1);
+  assert.equal(control('filter-view-transfer-apply').disabled, false);
+  control('filter-view-transfer-apply').click();
+  assert.equal(JSON.parse(storage.get(viewKey)).entries.length, transfersBeforeImport + 1);
+  assert.match(control('filter-view-transfer-status').textContent, /已导入“接收的视图”/);
+  transfer.value = JSON.stringify({ ...portable, name: '接收的视图', filters: { ...portable.filters, sort: 'newest' } });
+  transfer.dispatch('input');
+  control('filter-view-transfer-preview').click();
+  assert.equal(control('filter-view-transfer-apply').disabled, true);
+  assert.equal(JSON.parse(storage.get(viewKey)).entries.find(entry => entry.name === '接收的视图').filters.sort, 'saved');
+  const mode = control('filter-view-transfer-mode');
+  mode.value = 'replace';
+  mode.dispatch('change');
+  control('filter-view-transfer-preview').click();
+  assert.equal(control('filter-view-transfer-apply').disabled, false);
+  registry.dispatch('keydown', { key: 'Escape' });
+  assert.match(control('filter-view-transfer-status').textContent, /已取消筛选视图导入预览/);
+  assert.equal(JSON.parse(storage.get(viewKey)).entries.find(entry => entry.name === '接收的视图').filters.sort, 'saved');
+  control('filter-view-transfer-preview').click();
+  control('filter-view-transfer-apply').click();
+  assert.equal(JSON.parse(storage.get(viewKey)).entries.find(entry => entry.name === '接收的视图').filters.sort, 'newest');
 
   control('search').value = 'sensitive-term';
   control('search').dispatch('input');
@@ -5786,6 +5851,23 @@ test('share registry stores structural filter views per account and omits search
   assert.equal(control('from-date').value, '2026-12-01');
   assert.equal(control('to-date').value, '2026-12-02');
   assert.match(control('filter-view-status').textContent, /隐藏的批量选择仍保留/);
+  const sort = control('sort');
+  const updateView = control('filter-view-update');
+  sort.value = 'name';
+  sort.dispatch('change');
+  updateView.click();
+  assert.match(updateView.textContent, /确认更新/);
+  assert.match(control('filter-view-preview').textContent, /更新预览“本机来源视图”.*收录顺序 → 备注名称/);
+  sort.value = 'saved';
+  sort.dispatch('change');
+  assert.match(control('filter-view-status').textContent, /更新预览已取消/);
+  assert.equal(JSON.parse(storage.get(viewKey)).entries[0].filters.sort, 'saved');
+  sort.value = 'newest';
+  sort.dispatch('change');
+  updateView.click();
+  updateView.click();
+  assert.equal(JSON.parse(storage.get(viewKey)).entries[0].filters.sort, 'newest');
+  assert.match(control('filter-view-status').textContent, /已更新“本机来源视图”/);
 
   const accountKey = user => {
     let hash = 2166136261;
@@ -5800,7 +5882,7 @@ test('share registry stores structural filter views per account and omits search
   assert.equal(control('filter-view-picker').children.length, 1);
   view.api.update(box, [{ id: 'saved-view-source', group: '运营' }], { user: 'alice' });
   registry = view.body.querySelector('.source-card-share-registry');
-  assert.equal(control('filter-view-picker').children.length, 2);
+  assert.equal(control('filter-view-picker').children.length, 3);
 
   control('filter-view-picker').value = '本机来源视图';
   control('filter-view-picker').dispatch('change');
@@ -5808,7 +5890,7 @@ test('share registry stores structural filter views per account and omits search
   assert.match(control('filter-view-delete').textContent, /再次确认/);
   registry.dispatch('keydown', { key: 'Escape' });
   assert.match(control('filter-view-status').textContent, /已取消删除/);
-  assert.equal(JSON.parse(storage.get(viewKey)).entries.length, 1);
+  assert.equal(JSON.parse(storage.get(viewKey)).entries.length, 2);
 
   storage.set(viewKey, JSON.stringify({ schema: stored.schema, entries: [] }));
   control('filter-view-apply').click();
@@ -5838,6 +5920,11 @@ test('share registry stores structural filter views per account and omits search
   control('filter-view-refresh').click();
   assert.match(control('filter-view-status').textContent, /存档无效.*锁定写入/);
   assert.equal(storage.get(bobViewKey), invalidGroup);
+  control('filter-view-transfer').value = '{"schema":"invalid"}';
+  control('filter-view-transfer').dispatch('input');
+  assert.equal(control('filter-view-transfer').disabled, true);
+  assert.equal(control('filter-view-transfer-mode').disabled, true);
+  assert.equal(control('filter-view-transfer-preview').disabled, true);
 
   const corrupt = '{"schema":"subhub.report-share-registry-filter-views.v1","entries":[{"name":"坏视图","filters":{"search":"敏感词"}}]}';
   storage.set(bobViewKey, corrupt);
@@ -5899,7 +5986,7 @@ test('history export filters template and status and supports summary granularit
   control('export-maximum-health').dispatch('input');
   control('export-json').click();
   data = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v5');
+  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v6');
   assert.deepEqual(data.filters, { template: 'all', status: 'all', coverage: 'all', group: null,
     minimum_health_percent: 90, maximum_health_percent: 100 });
   assert.equal(data.matched_entries, 1);
@@ -5975,12 +6062,12 @@ test('history coverage filters, batch deletion and account-local trend presets s
   control('export-granularity').dispatch('change');
   control('export-json').click();
   const filtered = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(filtered.schema, 'subhub.group-health-comparison-history-export.v5');
+  assert.equal(filtered.schema, 'subhub.group-health-comparison-history-export.v6');
   assert.deepEqual(filtered.filters, { template: 'all', status: 'all', coverage: 'partial', group: null,
     minimum_health_percent: null, maximum_health_percent: null });
   assert.deepEqual(filtered.coverage_definition, {
-    group_assessment: '已评估组数 / 存档组总数（含省略组）',
-    group_source_assessment: '组级已评估来源之和 /（组级已评估来源 + 待评估来源）之和；不跨组或跨快照去重',
+    group_assessment: '已评估留存组数 / 存档组总数（含省略组）',
+    group_source_assessment: '已留存组中已评估来源之和 /（已留存组中已评估来源 + 待评估来源）之和；不跨组或跨快照去重；省略组无来源明细，不计入来源覆盖',
   });
   assert.match(filtered.daily_definition, /日期省略，不代表零活动/);
   assert.deepEqual(filtered.coverage_summary, {
@@ -5994,7 +6081,7 @@ test('history coverage filters, batch deletion and account-local trend presets s
   control('export-csv').click();
   const csv = await view.files.at(-1).blob.text();
   assert.match(csv, /snapshot_coverage_state,snapshot_group_coverage_percent,snapshot_source_coverage_percent/);
-  assert.match(csv, /coverage_definition_json,daily_definition,coverage_summary_json/);
+  assert.match(csv, /coverage_definition_json,group_scope_definition,daily_definition,coverage_summary_json/);
   assert.match(csv, /"partial",50,100/);
   assert.doesNotMatch(csv, /完整私有名|部分私有名|未知私有名|private-source/);
 
@@ -6335,7 +6422,7 @@ test('share registry multiword matching and removable filters retain hidden sele
   firstPick.checked = true;
   firstPick.dispatch('change');
   assert.equal(control('choices').querySelectorAll('input').length, 2);
-  assert.match(control('filter-summary').textContent, /仅看未选.*全部分组（总选择 1）/);
+  assert.match(control('filter-summary').textContent, /仅看未选.*全部分组 · 全部收录日期（总选择 1）/);
   selectionFilter.value = 'selected';
   selectionFilter.dispatch('change');
   assert.deepEqual(control('choices').querySelectorAll('input').map(input => input.value), ['日常 风险']);
@@ -6434,26 +6521,70 @@ test('daily history export aggregates only filtered UTC dates and omits private 
   exportControl('export-granularity').dispatch('change');
   exportControl('export-json').click();
   const data = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v5');
-  assert.equal(data.version, 5);
+  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v6');
+  assert.equal(data.version, 6);
   assert.equal(data.granularity, 'daily');
   assert.deepEqual(data.rows, [
     { date_utc: '2026-12-01', snapshot_count: 2, complete_snapshots: 1, partial_snapshots: 0,
       pending_snapshots: 1, unobserved_snapshots: 0, total_groups: 2, observed_groups: 2,
       evaluated_groups: 1, pending_groups: 1, missing_groups: 0, assessed_sources: 1, unknown_sources: 3,
-      group_coverage_percent: 50, source_coverage_percent: 25, average_health_percent: 60 },
+      group_coverage_percent: 50, source_coverage_percent: 25, filtered_group_count: 2,
+      filtered_evaluated_group_count: 1, filtered_pending_group_count: 1, filtered_missing_group_count: 0,
+      filtered_other_status_group_count: 0, filtered_assessed_sources: 1, filtered_unknown_sources: 3,
+      filtered_group_coverage_percent: 50, filtered_source_coverage_percent: 25,
+      filtered_coverage_overflowed: false, average_health_percent: 60 },
     { date_utc: '2026-12-03', snapshot_count: 1, complete_snapshots: 0, partial_snapshots: 0,
       pending_snapshots: 0, unobserved_snapshots: 1, total_groups: 1, observed_groups: 0,
       evaluated_groups: 0, pending_groups: 0, missing_groups: 1, assessed_sources: 0, unknown_sources: 0,
-      group_coverage_percent: 0, source_coverage_percent: null, average_health_percent: null },
+      group_coverage_percent: 0, source_coverage_percent: null, filtered_group_count: 1,
+      filtered_evaluated_group_count: 0, filtered_pending_group_count: 0, filtered_missing_group_count: 1,
+      filtered_other_status_group_count: 0, filtered_assessed_sources: 0, filtered_unknown_sources: 0,
+      filtered_group_coverage_percent: 0, filtered_source_coverage_percent: null,
+      filtered_coverage_overflowed: false, average_health_percent: null },
   ]);
   assert.match(data.daily_definition, /日期省略，不代表零活动/);
   assert.doesNotMatch(JSON.stringify(data), /敏感历史|不导出|运营|alice/);
   exportControl('export-csv').click();
   const csv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
   assert.match(csv, /^window_days,from_date_utc,to_date_utc,retained_entries,date_utc,snapshot_count,complete_snapshots,/);
-  assert.match(csv, /"2026-12-01",2,1,0,1,0,2,2,1,1,0,1,3,50,25,60/);
+  assert.match(csv, /"2026-12-01",2,1,0,1,0,2,2,1,1,0,1,3,50,25,2,1,1,0,0,1,3,50,25,false,60/);
   assert.doesNotMatch(csv, /敏感历史|不导出|alice/);
+});
+
+test('daily history export separates full-snapshot coverage from filtered retained-group coverage', async () => {
+  const evaluated = { group: '运营', group_type: '自动', status: '已评估',
+    current: { status: '已评估', healthy_sources: 1, assessed_sources: 1, unknown_sources: 1, health_percent: 100 } };
+  const pending = { group: '待评估私有组', group_type: '自定义', status: '待评估',
+    current: { status: '待评估', healthy_sources: 0, assessed_sources: 0, unknown_sources: 2, health_percent: null } };
+  const entry = savedHealthEntry('私有历史名', '2026-12-01T08:00:00.000Z', [evaluated, pending], 1);
+  const { view, control } = healthManagementFixture([entry]);
+  control('comparison-history-export-granularity').value = 'daily';
+  control('comparison-history-export-granularity').dispatch('change');
+  const groupFilter = control('comparison-history-export-group');
+  groupFilter.value = '运营';
+  groupFilter.dispatch('input');
+  control('comparison-history-export-json').click();
+  const report = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(report.schema, 'subhub.group-health-comparison-history-export.v6');
+  assert.equal(report.matched_entries, 1);
+  assert.match(report.group_scope_definition, /完整快照范围（含省略组）.*原 assessed_sources.*只能汇总.*已留存组.*只统计.*已留存组/);
+  assert.deepEqual(report.rows[0], {
+    date_utc: '2026-12-01', snapshot_count: 1, complete_snapshots: 0, partial_snapshots: 1,
+    pending_snapshots: 0, unobserved_snapshots: 0, total_groups: 3, observed_groups: 2,
+    evaluated_groups: 1, pending_groups: 1, missing_groups: 1, assessed_sources: 1, unknown_sources: 3,
+    group_coverage_percent: 33, source_coverage_percent: 25, filtered_group_count: 1,
+    filtered_evaluated_group_count: 1, filtered_pending_group_count: 0, filtered_missing_group_count: 0,
+    filtered_other_status_group_count: 0, filtered_assessed_sources: 1, filtered_unknown_sources: 1,
+    filtered_group_coverage_percent: 100, filtered_source_coverage_percent: 50,
+    filtered_coverage_overflowed: false, average_health_percent: 100,
+  });
+  assert.doesNotMatch(JSON.stringify(report), /私有历史名|待评估私有组/);
+  control('comparison-history-export-csv').click();
+  const csv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
+  assert.match(csv, /filtered_group_count,filtered_evaluated_group_count,filtered_pending_group_count/);
+  assert.match(csv, /,33,25,1,1,0,0,0,1,1,100,50,false,100,/);
+  assert.match(csv, /完整快照范围/);
+  assert.doesNotMatch(csv, /私有历史名|待评估私有组/);
 });
 
 test('history exports and longitudinal group statistics use inclusive UTC dates and selected date basis', async () => {
@@ -6485,8 +6616,8 @@ test('history exports and longitudinal group statistics use inclusive UTC dates 
   exportControl('to').dispatch('change');
   exportControl('json').click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(report.schema, 'subhub.group-health-comparison-history-export.v5');
-  assert.equal(report.version, 5);
+  assert.equal(report.schema, 'subhub.group-health-comparison-history-export.v6');
+  assert.equal(report.version, 6);
   assert.equal(report.date_basis, 'observed_at_utc');
   assert.deepEqual([report.from_date_utc, report.to_date_utc], ['2026-12-15', '2026-12-16']);
   assert.equal(report.retained_entries, 2);
