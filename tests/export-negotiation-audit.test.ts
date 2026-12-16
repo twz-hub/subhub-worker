@@ -259,7 +259,7 @@ test('archive rejects invalid timestamps, resolves duplicates and keeps aggregat
   assert.deepEqual(older.summary, page.summary);
 });
 
-test('JSON and NDJSON downloads include the full retained archive by default and omit active records', () => {
+test('JSON, NDJSON and CSV downloads include the full retained archive by default and omit active records', () => {
   const entry = recordNegotiation(null, report({ outcome: 'accepted', excluded: [], rejected: [] }), now).entries[0];
   const archive = Array.from({ length: 160 }, (_, index) => ({ ...entry, id: index + 1, archivedAt: now }));
   const state = { version: 1, entries: [{ ...entry, id: 161 }], archive };
@@ -279,6 +279,14 @@ test('JSON and NDJSON downloads include the full retained archive by default and
   const [header, ...rows] = ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(header, { type: 'metadata', ...manifest });
   assert.deepEqual(rows, archive.slice().reverse().map(item => ({ type: 'entry', ...item })));
+  const csv = negotiationAuditArchiveExport(state, new URLSearchParams('format=csv'), now);
+  assert.equal(csv.contentType, 'text/csv');
+  assert.equal(csv.filename, 'subhub-negotiation-archive.csv');
+  assert.ok(csv.text.startsWith('\uFEFF"record_type"'));
+  const csvLines = csv.text.slice(1).trimEnd().split('\r\n');
+  assert.equal(csvLines.length, archive.length + 2);
+  assert.match(csvLines[1], /^"metadata"/);
+  assert.match(csvLines[2], /^"entry"/);
 });
 
 test('archive export applies both filters before the exclusive cursor and emits metadata for an empty page', () => {
@@ -315,7 +323,7 @@ test('archive export enforces expiry at the negotiation timestamp and rebuilds r
 });
 
 test('archive export rejects duplicate, unknown and malformed format or selection parameters', () => {
-  for (const query of ['format=', 'format=csv', 'format=JSON', 'format=json&format=json', 'format=json&format=ndjson',
+  for (const query of ['format=', 'format=xml', 'format=JSON', 'format=json&format=json', 'format=json&format=ndjson',
     'limit=101', 'before=1e2', 'profileId=unknown', 'outcome=unknown', 'outcome=accepted&outcome=blocked', 'raw=1']) {
     assert.throws(() => negotiationAuditArchiveExport(null, new URLSearchParams(query), now), /无效/);
   }

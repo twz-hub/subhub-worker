@@ -2297,7 +2297,7 @@
     "/api/export/profiles/audit/archive/export": {
       "get": {
         "operationId": "getApiExportProfilesAuditArchiveExport",
-        "summary": "下载脱敏的协商审计归档，支持 JSON 和 NDJSON",
+        "summary": "下载脱敏的协商审计归档，支持 JSON、NDJSON 和 CSV",
         "security": [
           {
             "PanelSession": []
@@ -4182,6 +4182,42 @@
         "x-subhub-access-class": "admin",
         "x-subhub-api-aliases": [
           "/api/v1/nodes/import/statistics"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/nodes/import/statistics/prune": {
+      "post": {
+        "operationId": "postApiNodesImportStatisticsPrune",
+        "summary": "预览并确认事务化清理导入批次统计",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/nodes/import/statistics/prune"
         ],
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }

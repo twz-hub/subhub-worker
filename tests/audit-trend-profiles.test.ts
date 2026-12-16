@@ -24,6 +24,27 @@ test('trend profiles canonicalize stable filters and round-trip into executable 
   assert.equal(readAuditTrendProfiles(change.state, now).degraded, false);
 });
 
+test('trend profiles preserve comparison delta filters through bundles, execution params and profile search', () => {
+  const query = { bucket: 'day', periods: 3, compare: 'previous', deltaDirection: 'increase', minDelta: 2 };
+  const profile = updateAuditTrendProfiles(null, create({ id: 'delta-increases', name: 'Delta increases', query }), now)!;
+  const stored = profile.result.profile;
+  const params = auditTrendProfileQueryParams(stored);
+  assert.equal(params.get('deltaDirection'), 'increase');
+  assert.equal(params.get('minDelta'), '2');
+  assert.deepEqual(normalizeAuditTrendProfileQuery(stored.query, now), stored.query);
+  const portable = parseAuditTrendProfileBundle({ version: 1, scope: 'audit_trend_profile_definitions',
+    profiles: [{ id: stored.id, name: stored.name, query: stored.query }] }, now);
+  assert.deepEqual(portable.profiles[0].query, stored.query);
+
+  const listQuery = parseAuditTrendProfileListQuery(new URLSearchParams(
+    'compare=previous&deltaDirection=increase&minDelta=2'));
+  assert.deepEqual(filterAuditTrendProfiles([stored], listQuery).profiles.map(item => item.id), ['delta-increases']);
+  assert.deepEqual(filterAuditTrendProfiles([stored], parseAuditTrendProfileListQuery(new URLSearchParams(
+    'compare=previous&deltaDirection=decrease'))).profiles, []);
+  assert.throws(() => parseAuditTrendProfileListQuery(new URLSearchParams('deltaDirection=increase')), /比较筛选无效/);
+  assert.throws(() => parseAuditTrendProfileListQuery(new URLSearchParams('compare=previous&minDelta=2')), /比较筛选无效/);
+});
+
 test('trend profile mutations require current state and item revisions and reject no-ops', () => {
   const first = updateAuditTrendProfiles(null, create(), now)!;
   const update = updateAuditTrendProfiles(first.state, { action: 'update', expectedStateRevision: 1,

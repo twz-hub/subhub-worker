@@ -471,6 +471,20 @@ const routes: Record<string, Handler> = {
     }
     return ctx.env.CLOUD?.importStatistics ? ok(await ctx.env.CLOUD.importStatistics(query)) : fail('导入统计需要云端协调器', 503);
   },
+  'POST /api/nodes/import/statistics/prune': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导入统计清理不接受查询参数');
+    if (!ctx.env.CLOUD?.manageImportStatistics) return fail('导入统计清理需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageImportStatistics(ctx.data));
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('预览已变更'))) {
+        return fail(error.message, 409);
+      }
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'POST /api/health/report/profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('健康报告档案不接受查询参数');
@@ -753,6 +767,7 @@ const routes: Record<string, Handler> = {
     const result = ctx.env.CLOUD.exportNegotiationArchive(ctx.url.searchParams);
     const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
     response.headers.set('X-Subhub-Archive-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Archive-Bytes', String(textEncoder.encode(result.text).byteLength));
     return response;
   },
   'GET /api/export/compatibility': async ctx => {
@@ -2137,6 +2152,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
+  'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/import/preview',
   'POST /api/health/report/profiles',
   'POST /api/audit/filter-presets/restore',

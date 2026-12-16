@@ -466,6 +466,40 @@ test('archive downloads are private, audited attachments across aliases and only
   const lines = ndjson.trimEnd().split('\n').map(line => JSON.parse(line));
   assert.equal(lines.length, 2);
   assert.deepEqual(lines[1], { type: 'entry', ...report.entries[0] });
+
+  const csvResponse = await view.call(path + '?format=csv&profileId=clash-1-18&outcome=accepted', 'admin');
+  assert.equal(csvResponse.status, 200);
+  assert.match(csvResponse.headers.get('Content-Type')!, /^text\/csv/);
+  const csvBytes = Buffer.from(await csvResponse.arrayBuffer());
+  const csv = csvBytes.toString('utf8');
+  assert.equal(csvResponse.headers.get('X-Subhub-Archive-SHA256'), createHash('sha256').update(csvBytes).digest('hex'));
+  assert.equal(csvResponse.headers.get('X-Subhub-Archive-Bytes'), String(csvBytes.byteLength));
+  const parseCsv = (line: string) => {
+    const values: string[] = [];
+    let value = '', quoted = false;
+    for (let index = 0; index < line.length; index++) {
+      const character = line[index];
+      if (quoted && character === '"' && line[index + 1] === '"') { value += '"'; index++; }
+      else if (character === '"') quoted = !quoted;
+      else if (character === ',' && !quoted) { values.push(value); value = ''; }
+      else value += character;
+    }
+    assert.equal(quoted, false);
+    values.push(value);
+    return values;
+  };
+  const csvRows = csv.slice(1).trimEnd().split('\r\n').map(parseCsv);
+  assert.ok(csvRows.every(row => row.length === csvRows[0].length));
+  assert.deepEqual(csvRows[0], ['record_type', 'version', 'scope', 'generated_at', 'count', 'next_before', 'retention_ms',
+    'filters_json', 'id', 'at', 'archived_at', 'profile_id', 'revision', 'format', 'source', 'download', 'strategy',
+    'outcome', 'node_count', 'excluded_count', 'node_reason_counts_json', 'capability_reason_counts_json']);
+  const csvMetadata = Object.fromEntries(csvRows[0].map((column, index) => [column, csvRows[1][index]]));
+  const csvEntry = Object.fromEntries(csvRows[0].map((column, index) => [column, csvRows[2][index]]));
+  assert.equal(csvMetadata.count, '1');
+  assert.deepEqual(JSON.parse(csvMetadata.filters_json), report.filters);
+  assert.equal(csvEntry.id, '1');
+  assert.equal(csvEntry.outcome, 'accepted');
+  assert.deepEqual(JSON.parse(csvEntry.node_reason_counts_json), report.entries[0].nodeReasonCounts);
   assert.doesNotMatch(JSON.stringify([report, lines]), /PRIVATE|node-us|node-jp|\.invalid|password/i);
   const invalid = await view.call(path + '?format=json&format=ndjson', 'admin');
   assert.equal(invalid.status, 400);
@@ -473,7 +507,7 @@ test('archive downloads are private, audited attachments across aliases and only
   assert.equal(view.changes(), before);
   await view.waitForAudit();
   const audited = (view.stored.get('audit-log') as any).entries.filter((row: any) => row.action === 'GET ' + path);
-  assert.deepEqual(audited.map((row: any) => row.status), [200, 200, 400]);
+  assert.deepEqual(audited.map((row: any) => row.status), [200, 200, 200, 400]);
   assert.doesNotMatch(JSON.stringify(audited), /clash-1-18|format=|PRIVATE/);
 });
 

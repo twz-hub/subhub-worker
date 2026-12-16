@@ -307,16 +307,37 @@ export function negotiationAuditArchivePage(input: unknown, query: URLSearchPara
 
 export function negotiationAuditArchiveExport(input: unknown, params: URLSearchParams, nowMs = Date.now()) {
   const format = params.get('format') ?? 'json';
-  if (params.getAll('format').length > 1 || format !== 'json' && format !== 'ndjson') {
+  if (params.getAll('format').length > 1 || format !== 'json' && format !== 'ndjson' && format !== 'csv') {
     throw new PublicError('协商归档导出格式无效');
   }
   const query = new URLSearchParams(params);
   query.delete('format');
   const { entries, ...manifest } = negotiationAuditArchivePage(input, query, nowMs);
-  const text = format === 'json' ? JSON.stringify({ ...manifest, entries }) : [
+  const text = format === 'json' ? JSON.stringify({ ...manifest, entries }) : format === 'ndjson' ? [
     JSON.stringify({ type: 'metadata', ...manifest }),
     ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry })),
-  ].join('\n') + '\n';
+  ].join('\n') + '\n' : negotiationArchiveCsv(manifest, entries);
   return { text, filename: `subhub-negotiation-archive.${format}`,
-    contentType: format === 'json' ? 'application/json' : 'application/x-ndjson' };
+    contentType: format === 'json' ? 'application/json' : format === 'ndjson' ? 'application/x-ndjson' : 'text/csv' };
+}
+
+function negotiationArchiveCsv(manifest: Record<string, unknown>, entries: NegotiationAuditArchiveEntry[]) {
+  const columns = ['record_type', 'version', 'scope', 'generated_at', 'count', 'next_before', 'retention_ms',
+    'filters_json', 'id', 'at', 'archived_at', 'profile_id', 'revision', 'format', 'source', 'download', 'strategy',
+    'outcome', 'node_count', 'excluded_count', 'node_reason_counts_json', 'capability_reason_counts_json'];
+  const cell = (value: unknown) => {
+    const text = value === null || value === undefined ? '' : typeof value === 'string' ? value :
+      typeof value === 'object' ? JSON.stringify(value) : String(value);
+    const safe = /^[\u0000-\u0020\uFEFF]*[=+@-]/.test(text) ? `'${text}` : text;
+    return `"${safe.replaceAll('"', '""')}"`;
+  };
+  const row = (value: Record<string, unknown>) => `${columns.map(column => cell(value[column])).join(',')}\r\n`;
+  return '\uFEFF' + `${columns.map(cell).join(',')}\r\n` + row({ record_type: 'metadata', version: manifest.version,
+    scope: manifest.scope, generated_at: manifest.generatedAt, count: manifest.count, next_before: manifest.nextBefore,
+    retention_ms: manifest.retentionMs, filters_json: manifest.filters }) + entries.map(entry => row({ record_type: 'entry',
+    id: entry.id, at: new Date(entry.at).toISOString(), archived_at: new Date(entry.archivedAt).toISOString(),
+    profile_id: entry.profileId, revision: entry.revision, format: entry.format, source: entry.source,
+    download: entry.download, strategy: entry.strategy, outcome: entry.outcome, node_count: entry.nodeCount,
+    excluded_count: entry.excludedCount, node_reason_counts_json: entry.nodeReasonCounts,
+    capability_reason_counts_json: entry.capabilityReasonCounts })).join('');
 }

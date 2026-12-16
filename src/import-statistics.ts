@@ -1,4 +1,4 @@
-import { PublicError } from './util';
+import { PublicError, sha256 } from './util';
 
 export const IMPORT_STATISTICS_LIMITS = Object.freeze({ entries: 512, days: 90, maxAgeMs: 90 * 86_400_000 });
 
@@ -30,6 +30,19 @@ export interface ImportStatisticsQuery {
   limit: number;
   format: 'json' | 'ndjson' | 'csv';
   download: boolean;
+}
+
+export type ImportStatisticsPruneCommand = { action: 'preview'; throughId: number } |
+  { action: 'apply'; throughId: number; expectedSequence: number; fingerprint: string; confirmed: true };
+
+export interface ImportStatisticsPrunePlan {
+  version: 1;
+  scope: 'import_statistics_prune';
+  throughId: number;
+  expectedSequence: number;
+  removeCount: number;
+  retainedCount: number;
+  fingerprint: string;
 }
 
 const kinds = new Set<ImportKind>(['base64', 'clash', 'clash-base64', 'empty', 'html', 'links', 'singbox', 'unknown']);
@@ -184,4 +197,41 @@ export function importStatisticsDownload(input: unknown, query: ImportStatistics
     return { text, contentType: 'application/x-ndjson', filename: 'subhub-import-statistics.ndjson' };
   }
   return { text: JSON.stringify(report, null, 2) + '\n', contentType: 'application/json', filename: 'subhub-import-statistics.json' };
+}
+
+function parseImportStatisticsPruneCommand(input: unknown): ImportStatisticsPruneCommand {
+  if (!isRecord(input) || input.action !== 'preview' && input.action !== 'apply') invalid('导入统计清理参数无效');
+  const allowed = input.action === 'preview' ? ['action', 'throughId'] :
+    ['action', 'throughId', 'expectedSequence', 'fingerprint', 'confirmed'];
+  if (Object.keys(input).some(key => !allowed.includes(key)) || !isSafeNonNegativeInteger(input.throughId) || input.throughId < 1 ||
+      input.action === 'apply' && (!isSafeNonNegativeInteger(input.expectedSequence) || input.confirmed !== true ||
+        typeof input.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(input.fingerprint))) {
+    invalid('导入统计清理需要有效边界、最新预览和显式确认');
+  }
+  return input as ImportStatisticsPruneCommand;
+}
+
+async function importStatisticsPrunePlan(state: ImportStatisticsState, throughId: number): Promise<ImportStatisticsPrunePlan> {
+  if (throughId > state.sequence) invalid('导入统计清理边界超出当前版本');
+  const removeCount = state.entries.filter(entry => entry.id <= throughId).length;
+  if (!removeCount) invalid('导入统计清理范围内没有保留记录');
+  return { version: 1, scope: 'import_statistics_prune', throughId, expectedSequence: state.sequence,
+    removeCount, retainedCount: state.entries.length - removeCount,
+    fingerprint: await sha256(JSON.stringify({ operation: 'import_statistics_prune_v1', throughId, state })) };
+}
+
+export async function manageImportStatistics(input: unknown, command: unknown, nowMs = Date.now()) {
+  const request = parseImportStatisticsPruneCommand(command);
+  const read = readImportStatistics(input, nowMs);
+  if (read.degraded) invalid('导入统计存储损坏，拒绝清理');
+  if (request.action === 'apply' && request.expectedSequence !== read.state.sequence) {
+    invalid('导入统计版本冲突，请重新预览');
+  }
+  const plan = await importStatisticsPrunePlan(read.state, request.throughId);
+  if (request.action === 'preview') return { state: read.state, changed: false,
+    result: { action: request.action, plan, removedCount: 0 } };
+  if (request.fingerprint !== plan.fingerprint) invalid('导入统计预览已变更，请重新预览');
+  const state: ImportStatisticsState = { ...read.state,
+    entries: read.state.entries.filter(entry => entry.id > request.throughId) };
+  return { state, changed: true, result: { action: request.action, plan, removedCount: plan.removeCount } };
 }

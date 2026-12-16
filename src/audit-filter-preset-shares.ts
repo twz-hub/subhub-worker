@@ -548,7 +548,7 @@ export function parseAuditFilterPresetShareStatisticsQuery(params: URLSearchPara
       format !== 'json' && format !== 'ndjson' && format !== 'csv' ||
       compare !== null && compare !== 'previous' || groupByText !== null && groupBy === null ||
       cohort !== null && cohort !== 'created' || cohort !== null &&
-        (action !== null || compare !== null || groupByText !== null)) {
+        (action !== null || groupByText !== null)) {
     invalid('预设分享统计查询参数无效');
   }
   return { days: Number(daysText), shareId, action: action as AuditFilterPresetShareStatisticsQuery['action'],
@@ -580,7 +580,7 @@ function validStatisticsQuery(query: AuditFilterPresetShareStatisticsQuery): boo
     (query.groupBy === undefined || typeof query.groupBy === 'string' && parseShareStatisticsGroupBy(query.groupBy) === query.groupBy) &&
     (query.cohort === undefined || query.cohort === 'created') &&
     (query.cohort !== 'created' || (query.action === undefined || query.action === null) &&
-      query.compare === undefined && query.groupBy === undefined);
+      query.groupBy === undefined);
 }
 
 interface AuditFilterPresetShareCohortRow {
@@ -593,6 +593,34 @@ interface AuditFilterPresetShareCohortRow {
   partial: boolean;
 }
 
+interface AuditFilterPresetShareCohortComparable {
+  matureCohorts: number;
+  completeCohorts: number;
+  createdShares: number | null;
+  redeemedShares: number | null;
+  conversionRate: number | null;
+  partial: boolean;
+}
+
+interface AuditFilterPresetShareCohortComparison {
+  window: {
+    current: { from: string; through: string; days: number };
+    previous: { from: string; through: string; days: number };
+  };
+  current: AuditFilterPresetShareCohortComparable;
+  previous: AuditFilterPresetShareCohortComparable;
+  partial: boolean;
+  delta: { createdShares: number; redeemedShares: number; conversionRate: number } | null;
+}
+
+interface AuditFilterPresetShareCohortReport {
+  maturityDays: number;
+  partial: boolean;
+  cohorts: AuditFilterPresetShareCohortRow[];
+  comparable: AuditFilterPresetShareCohortComparable;
+  comparison?: AuditFilterPresetShareCohortComparison;
+}
+
 function firstRedemptionLatencySummary(latencies: number[] | null) {
   if (latencies === null) return { sampleCount: null, p50: null, p90: null };
   if (!latencies.length) return { sampleCount: 0, p50: null, p90: null };
@@ -602,7 +630,8 @@ function firstRedemptionLatencySummary(latencies: number[] | null) {
 }
 
 function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState,
-  query: AuditFilterPresetShareStatisticsQuery, fromAt: number, nowMs: number, degraded: boolean) {
+  query: AuditFilterPresetShareStatisticsQuery, fromAt: number, throughAt: number, nowMs: number,
+  degraded: boolean): AuditFilterPresetShareCohortReport {
   const rows = new Map<string, { dayStart: number; created: Set<string>; redeemed: Set<string>;
     firstRedemptionLatencyMs: Map<string, number>; partial: boolean }>();
   const createdByShare = new Map<string, { at: number; day: string }>();
@@ -625,7 +654,7 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
     eventsByShare.set(event.shareId, shareEvents);
   }
   for (const event of state.events) {
-    if (event.action !== 'created' || event.at < fromAt || event.at > nowMs || !selectedShare(event.shareId)) continue;
+    if (event.action !== 'created' || event.at < fromAt || event.at > throughAt || !selectedShare(event.shareId)) continue;
     const { day, row } = ensureRow(event.at);
     const previous = createdByShare.get(event.shareId);
     if (previous) {
@@ -678,7 +707,7 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
   }
 
   for (const share of state.shares) {
-    if (share.createdAt < fromAt || share.createdAt > nowMs || !selectedShare(share.shareId)) continue;
+    if (share.createdAt < fromAt || share.createdAt > throughAt || !selectedShare(share.shareId)) continue;
     const { row } = ensureRow(share.createdAt);
     const created = createdByShare.get(share.shareId);
     if (!created || created.at !== share.createdAt) {
@@ -740,7 +769,7 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
   const comparableCreated = matureCohorts.reduce((total, cohort) => total + (cohort.createdShares ?? 0), 0);
   const comparableRedeemed = matureCohorts.reduce((total, cohort) => total + (cohort.redeemedShares ?? 0), 0);
   const hasMatureCohorts = matureCohorts.length > 0;
-  const comparable = {
+  const comparable: AuditFilterPresetShareCohortComparable = {
     matureCohorts: matureCohorts.length,
     completeCohorts: matureCohorts.filter(cohort => !cohort.partial).length,
     createdShares: hasMatureCohorts && !comparablePartial ? comparableCreated : null,
@@ -805,8 +834,34 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
   for (const event of previousEvents) previousTotals[event.action]++;
   const currentPartial = read.degraded || read.state.historyTruncatedThrough !== null &&
     fromAt <= read.state.historyTruncatedThrough;
-  const cohortReport = query.cohort === 'created'
-    ? auditFilterPresetShareCreatedCohorts(read.state, query, fromAt, nowMs, read.degraded) : null;
+  let cohortReport = query.cohort === 'created'
+    ? auditFilterPresetShareCreatedCohorts(read.state, query, fromAt, nowMs, nowMs, read.degraded) : null;
+  if (cohortReport && query.compare === 'previous') {
+    const previousCohortFromAt = fromAt - query.days * DAY_MS;
+    const previousCohortThroughAt = fromAt - 1;
+    const previousCohortReport = auditFilterPresetShareCreatedCohorts(read.state, query, previousCohortFromAt,
+      previousCohortThroughAt, nowMs, read.degraded);
+    const current = { ...cohortReport.comparable, partial: cohortReport.partial };
+    const previous = { ...previousCohortReport.comparable, partial: previousCohortReport.partial };
+    const comparable = !current.partial && !previous.partial && current.matureCohorts > 0 &&
+      previous.matureCohorts > 0 && current.conversionRate !== null && previous.conversionRate !== null;
+    cohortReport.comparison = {
+      window: {
+        current: { from: new Date(fromAt).toISOString().slice(0, 10),
+          through: new Date(nowMs).toISOString().slice(0, 10), days: query.days },
+        previous: { from: new Date(previousCohortFromAt).toISOString().slice(0, 10),
+          through: new Date(previousCohortThroughAt).toISOString().slice(0, 10), days: query.days },
+      },
+      current,
+      previous,
+      partial: !comparable,
+      delta: comparable ? {
+        createdShares: current.createdShares! - previous.createdShares!,
+        redeemedShares: current.redeemedShares! - previous.redeemedShares!,
+        conversionRate: current.conversionRate! - previous.conversionRate!,
+      } : null,
+    };
+  }
   const previousPartial = read.degraded || read.state.historyTruncatedThrough !== null &&
     previousFromAt <= read.state.historyTruncatedThrough;
   const comparison = query.compare === 'previous' ? {
@@ -860,7 +915,8 @@ export function auditFilterPresetShareStatisticsDownload(input: unknown, query: 
   const text = '\uFEFF' + row(columns) + row(['metadata', report.generatedAt, null, report.totals.created,
     report.totals.redeemed, report.totals.revoked, report.totals.updated, null, report.partial, report.comparison, null, null,
     report.filters, query.groupBy, report.window, report.cohort ? { maturityDays: report.cohort.maturityDays,
-      partial: report.cohort.partial, comparable: report.cohort.comparable } : null, null, null, null, null, null]) +
+      partial: report.cohort.partial, comparable: report.cohort.comparable,
+      ...(report.cohort.comparison ? { comparison: report.cohort.comparison } : {}) } : null, null, null, null, null, null]) +
     report.daily.map(item => row(['daily', item.day, null, item.created, item.redeemed, item.revoked, item.updated, null,
       report.partial, null, null, null, null, null, null, null, null, null, null, null, null])).join('') +
     report.shares.map(item => row(['share', null, item.shareId, item.created, item.redeemed, item.revoked, item.updated,

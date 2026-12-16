@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendImportStatistic, importStatisticsDownload, importStatisticsView, IMPORT_STATISTICS_LIMITS,
-  parseImportStatisticsQuery, readImportStatistics } from '../src/import-statistics';
+  manageImportStatistics, parseImportStatisticsQuery, readImportStatistics } from '../src/import-statistics';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
 const event = (overrides: Record<string, unknown> = {}) => ({ kind: 'links' as const, sourceType: 'manual' as const,
@@ -72,4 +72,31 @@ test('import statistics query parameters reject duplicates, invalid filters, bou
     assert.throws(() => parseImportStatisticsQuery(new URLSearchParams(value)), /参数无效/);
   }
   assert.equal(parseImportStatisticsQuery(new URLSearchParams('kind=clash&sourceType=manual&format=csv&download=1')).download, true);
+});
+
+test('import statistics pruning previews an exact prefix and commits only with current sequence and fingerprint', async () => {
+  let state: unknown;
+  for (let index = 0; index < 4; index++) state = appendImportStatistic(state, event(), now + index).state;
+  const preview = await manageImportStatistics(state, { action: 'preview', throughId: 2 }, now + 4);
+  assert.equal(preview.changed, false);
+  assert.deepEqual(preview.result.plan && { ...preview.result.plan, fingerprint: undefined }, {
+    version: 1, scope: 'import_statistics_prune', throughId: 2, expectedSequence: 4, removeCount: 2,
+    retainedCount: 2, fingerprint: undefined,
+  });
+  const command = { action: 'apply', throughId: 2, expectedSequence: preview.result.plan.expectedSequence,
+    fingerprint: preview.result.plan.fingerprint, confirmed: true };
+  const applied = await manageImportStatistics(state, command, now + 4);
+  assert.equal(applied.changed, true);
+  assert.equal(applied.result.removedCount, 2);
+  assert.equal(applied.state.sequence, 4);
+  assert.deepEqual(applied.state.entries.map(entry => entry.id), [3, 4]);
+  assert.equal(appendImportStatistic(applied.state, event(), now + 5).state.sequence, 5);
+
+  const appended = appendImportStatistic(state, event(), now + 5).state;
+  await assert.rejects(manageImportStatistics(appended, command, now + 5), /版本冲突/);
+  await assert.rejects(manageImportStatistics(state, { ...command, fingerprint: '0'.repeat(64) }, now + 4), /预览已变更/);
+  await assert.rejects(manageImportStatistics(state, { ...command, throughId: 3 }, now + 4), /预览已变更/);
+  await assert.rejects(manageImportStatistics(state, { action: 'preview', throughId: 5 }, now + 4), /边界/);
+  await assert.rejects(manageImportStatistics({ version: 1, sequence: 4, entries: [], extra: true },
+    { action: 'preview', throughId: 1 }, now + 4), /存储损坏/);
 });

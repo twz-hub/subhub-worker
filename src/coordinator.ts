@@ -68,7 +68,7 @@ import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './au
 import { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from './audit-trend-profiles';
 import { filterHealthReportProfiles, updateHealthReportProfiles } from './health-report-profiles';
-import { appendImportStatistic, importStatisticsDownload, importStatisticsView } from './import-statistics';
+import { appendImportStatistic, importStatisticsDownload, importStatisticsView, manageImportStatistics } from './import-statistics';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -483,6 +483,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (next.degraded || !next.appended) return false;
           await transaction.put({ [IMPORT_STATISTICS]: next.state });
           return true;
+        }),
+        manageImportStatistics: async command => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(IMPORT_STATISTICS);
+          const change = await manageImportStatistics(current, command);
+          if (change.changed) await transaction.put({ [IMPORT_STATISTICS]: change.state });
+          return change.result;
         }),
         exportExecutionHistory: async query => {
           const stored = await ctx.storage.get<unknown>([EXPORT_EXECUTION_HISTORY]);

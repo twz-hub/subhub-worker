@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
-import { appendImportStatistic, importStatisticsDownload, importStatisticsView } from '../src/import-statistics';
+import { appendImportStatistic, importStatisticsDownload, importStatisticsView, manageImportStatistics } from '../src/import-statistics';
 import type { Env } from '../src/types';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -67,6 +67,11 @@ function fixture(t: TestContext) {
     },
     importStatistics: async (query: Parameters<typeof importStatisticsView>[1]) => importStatisticsView(state, query),
     downloadImportStatistics: async (query: Parameters<typeof importStatisticsDownload>[1]) => importStatisticsDownload(state, query),
+    manageImportStatistics: async (command: unknown) => {
+      const change = await manageImportStatistics(state, command);
+      if (change.changed) state = change.state;
+      return change.result;
+    },
   };
   const env = { DB: database, SESSION_SECRET: secret, CLOUD: cloud } as unknown as Env;
   const cookie = (id: string) => {
@@ -121,4 +126,36 @@ test('import statistics write failure does not disguise a committed node import'
   assert.equal(body.ok, true);
   assert.equal(body.statistics_recorded, false);
   assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 1);
+});
+
+test('import statistics prune requires admin and a fresh confirmed preview before deleting batches', async t => {
+  const view = fixture(t);
+  for (const value of ['trojan://first@first.example.invalid:443', 'trojan://second@second.example.invalid:443']) {
+    const response = await view.request('/api/nodes/import', { method: 'POST', body: { mode: 'text', value } });
+    assert.equal(response.status, 200);
+  }
+  const forbidden = await view.request('/api/nodes/import/statistics/prune', { role: 'user', method: 'POST', body: {
+    action: 'preview', throughId: 1,
+  } });
+  assert.equal(forbidden.status, 403);
+  const previewResponse = await view.request('/api/nodes/import/statistics/prune', { method: 'POST', body: {
+    action: 'preview', throughId: 1,
+  } });
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.plan.removeCount, 1);
+  const stale = await view.request('/api/nodes/import/statistics/prune', { method: 'POST', body: {
+    action: 'apply', throughId: 1, expectedSequence: preview.plan.expectedSequence + 1,
+    fingerprint: preview.plan.fingerprint, confirmed: true,
+  } });
+  assert.equal(stale.status, 409);
+  const applied = await view.request('/api/nodes/import/statistics/prune', { method: 'POST', body: {
+    action: 'apply', throughId: 1, expectedSequence: preview.plan.expectedSequence,
+    fingerprint: preview.plan.fingerprint, confirmed: true,
+  } });
+  assert.equal(applied.status, 200);
+  const statistics = await view.request('/api/nodes/import/statistics?days=1');
+  const report = await statistics.json() as any;
+  assert.equal(report.totalEntries, 1);
+  assert.equal(report.entries[0].id, 2);
 });

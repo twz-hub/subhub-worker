@@ -1,4 +1,4 @@
-import { AUDIT_RETENTION_MS, isAuditedAction, normalizeAuditLog, type AuditEntry } from './audit-log';
+import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, normalizeAuditLog, type AuditEntry } from './audit-log';
 import { auditTrendReport, parseAuditTrendQuery, type AuditTrendBucketRow, type AuditTrendCounts, type AuditTrendQuery } from './audit-trends';
 import { PublicError } from './util';
 
@@ -73,6 +73,8 @@ export interface AuditTrendProfileListQuery {
   periodsMin: number | null;
   periodsMax: number | null;
   compare: 'previous' | 'none' | null;
+  deltaDirection: AuditTrendProfileQuery['deltaDirection'];
+  minDelta: number | null;
   seriesBy: AuditTrendProfileQuery['seriesBy'] | null;
   seriesLimit: number | null;
   seriesLimitMin: number | null;
@@ -165,7 +167,7 @@ const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const stateKeys = new Set(['version', 'revision', 'profiles']);
 const profileKeys = new Set(['id', 'name', 'query', 'revision', 'createdAt', 'updatedAt']);
 const queryKeys = new Set(['bucket', 'periods', 'compare', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes',
-  'status', 'statuses', 'statusClass', 'seriesBy', 'seriesLimit']);
+  'status', 'statuses', 'statusClass', 'seriesBy', 'seriesLimit', 'deltaDirection', 'minDelta']);
 const bundleKeys = new Set(['version', 'scope', 'profiles']);
 const portableProfileKeys = new Set(['id', 'name', 'query']);
 const createKeys = new Set(['action', 'expectedStateRevision', 'id', 'name', 'query']);
@@ -175,7 +177,7 @@ const updateManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 
 const deleteManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 'profiles']);
 const importKeys = new Set(['action', 'expectedStateRevision', 'mode', 'confirmed', 'bundle']);
 const listQueryKeys = new Set(['q', 'bucket', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
-  'statusClass', 'periods', 'periodsMin', 'periodsMax', 'compare', 'seriesBy', 'seriesLimit', 'seriesLimitMin', 'seriesLimitMax',
+  'statusClass', 'periods', 'periodsMin', 'periodsMax', 'compare', 'deltaDirection', 'minDelta', 'seriesBy', 'seriesLimit', 'seriesLimitMin', 'seriesLimitMax',
   'createdFrom', 'createdThrough', 'updatedFrom', 'updatedThrough',
   'sortBy', 'order', 'offset', 'limit']);
 const profileSortFields = new Set(['createdAt', 'updatedAt', 'name', 'id']);
@@ -400,6 +402,15 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
   if (periodsMin !== null && periodsMax !== null && periodsMin > periodsMax) invalid('审计趋势档案窗口范围无效');
   const compare = singleParam(params, 'compare');
   if (compare !== null && compare !== 'previous' && compare !== 'none') invalid('审计趋势档案比较筛选无效');
+  const deltaDirection = singleParam(params, 'deltaDirection');
+  const minDeltaText = singleParam(params, 'minDelta');
+  const minDelta = minDeltaText === null ? null : /^(?:[1-9]\d{0,3})$/.test(minDeltaText) ? Number(minDeltaText) : null;
+  if (deltaDirection !== null && !['increase', 'decrease', 'unchanged'].includes(deltaDirection) ||
+      minDeltaText !== null && (minDelta === null || minDelta > AUDIT_MAX_ENTRIES) ||
+      compare !== 'previous' && (deltaDirection !== null || minDeltaText !== null) ||
+      minDelta !== null && (deltaDirection === null || deltaDirection === 'unchanged')) {
+    invalid('审计趋势档案比较筛选无效');
+  }
   const seriesLimitText = singleParam(params, 'seriesLimit');
   const seriesLimit = parseBoundedInteger(seriesLimitText, 1, 12, 1);
   const seriesLimitMinText = singleParam(params, 'seriesLimitMin');
@@ -422,6 +433,8 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
   }
   if (seriesByValue !== null) filterParams.set('seriesBy', seriesByValue);
   if (compare === 'previous') filterParams.set('compare', compare);
+  if (deltaDirection !== null) filterParams.set('deltaDirection', deltaDirection);
+  if (minDeltaText !== null) filterParams.set('minDelta', minDeltaText);
   if (seriesLimitText !== null && filterParams.has('seriesBy')) filterParams.set('seriesLimit', seriesLimitText);
   let normalizedFilters: AuditTrendQuery;
   try {
@@ -458,6 +471,7 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
     statusClass: statusClass as AuditTrendProfileListQuery['statusClass'], periods: periodText === null ? null : periods,
     periodsMin, periodsMax,
     compare: compare as AuditTrendProfileListQuery['compare'],
+    deltaDirection: normalizedFilters.deltaDirection, minDelta: normalizedFilters.minDelta,
     seriesBy: normalizedFilters.seriesBy ?? null, seriesLimit: seriesLimitText === null ? null : seriesLimit,
     seriesLimitMin, seriesLimitMax,
     createdFrom, createdThrough, updatedFrom, updatedThrough,
@@ -533,6 +547,8 @@ export function filterAuditTrendProfiles(profiles: AuditTrendProfile[], query: A
     if (query.periodsMin !== null && profile.query.periods < query.periodsMin ||
         query.periodsMax !== null && profile.query.periods > query.periodsMax) return false;
     if (query.compare !== null && profile.query.compare !== (query.compare === 'none' ? null : query.compare)) return false;
+    if (query.deltaDirection !== null && profile.query.deltaDirection !== query.deltaDirection ||
+        query.minDelta !== null && profile.query.minDelta !== query.minDelta) return false;
     if (query.seriesBy !== null && profile.query.seriesBy !== query.seriesBy) return false;
     if (query.seriesLimit !== null || query.seriesLimitMin !== null || query.seriesLimitMax !== null) {
       if (query.seriesBy === null || profile.query.seriesBy === undefined || profile.query.seriesBy !== query.seriesBy) return false;
@@ -568,17 +584,17 @@ function validName(value: unknown): value is string {
 function profileQueryParams(value: unknown): URLSearchParams {
   if (!isRecord(value) || !onlyKeys(value, queryKeys)) invalid('审计趋势档案筛选参数无效');
   const params = new URLSearchParams();
-  const stringKeys = ['bucket', 'compare', 'action', 'actionPrefix', 'outcome', 'statusClass', 'seriesBy'] as const;
+  const stringKeys = ['bucket', 'compare', 'action', 'actionPrefix', 'outcome', 'statusClass', 'seriesBy', 'deltaDirection'] as const;
   for (const key of stringKeys) {
     const item = value[key];
     if (item === undefined || item === null && key !== 'bucket') continue;
     if (typeof item !== 'string') invalid('审计趋势档案筛选参数无效');
     params.set(key, item);
   }
-  const numberKeys = ['periods', 'status', 'seriesLimit'] as const;
+  const numberKeys = ['periods', 'status', 'seriesLimit', 'minDelta'] as const;
   for (const key of numberKeys) {
     const item = value[key];
-    if (item === undefined || item === null && key === 'status') continue;
+    if (item === undefined || item === null) continue;
     if (!Number.isSafeInteger(item)) invalid('审计趋势档案筛选参数无效');
     params.set(key, String(item));
   }
@@ -744,6 +760,8 @@ export function auditTrendProfileQueryParams(profile: AuditTrendProfile): URLSea
   params.set('bucket', query.bucket);
   params.set('periods', String(query.periods));
   if (query.compare) params.set('compare', query.compare);
+  if (query.deltaDirection) params.set('deltaDirection', query.deltaDirection);
+  if (query.minDelta !== null) params.set('minDelta', String(query.minDelta));
   if (query.action) params.set('action', query.action);
   if (query.actions) params.set('actions', query.actions.join(','));
   if (query.actionPrefix) params.set('actionPrefix', query.actionPrefix);
@@ -799,6 +817,8 @@ function profileDailyTrend(profile: AuditTrendProfile, auditInput: unknown, nowM
   params.set('bucket', 'day');
   params.set('periods', '7');
   params.delete('compare');
+  params.delete('deltaDirection');
+  params.delete('minDelta');
   const query = parseAuditTrendQuery(params, nowMs);
   const report = auditTrendReport(auditInput, query, nowMs);
   const series = report.series.map(row => {

@@ -53,7 +53,8 @@ import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './au
 import type { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from './audit-trend-profiles';
 import type { filterHealthReportProfiles, HealthReportProfileListQuery, updateHealthReportProfiles } from './health-report-profiles';
-import type { appendImportStatistic, ImportStatisticsQuery, importStatisticsDownload, importStatisticsView } from './import-statistics';
+import type { appendImportStatistic, ImportStatisticsQuery, importStatisticsDownload, importStatisticsView,
+  manageImportStatistics } from './import-statistics';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -266,6 +267,7 @@ export interface CloudRuntime {
   importStatistics?(query: ImportStatisticsQuery): Promise<ReturnType<typeof importStatisticsView>>;
   downloadImportStatistics?(query: ImportStatisticsQuery): Promise<ReturnType<typeof importStatisticsDownload>>;
   recordImportStatistic?(event: Parameters<typeof appendImportStatistic>[1]): Promise<boolean>;
+  manageImportStatistics?(command: unknown): Promise<Awaited<ReturnType<typeof manageImportStatistics>>['result']>;
   exportExecutionHistory?(query: Parameters<typeof exportExecutionHistoryView>[1]): Promise<ReturnType<typeof exportExecutionHistoryView>>;
   downloadExportExecutionHistory?(query: Parameters<typeof exportExecutionHistoryDownload>[1]): Promise<ReturnType<typeof exportExecutionHistoryDownload>>;
   recordExportExecutionHistory?(event: Parameters<typeof appendExportExecutionHistory>[1]): Promise<boolean>;

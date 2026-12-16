@@ -156,6 +156,88 @@ test('previous comparison aligns periods and suppresses deltas for incomplete hi
   assert.deepEqual(complete.comparison!.delta!.byOutcome, { success: -1, rejected: 0, failed: 1 });
 });
 
+test('comparison filters select complete periods by total delta without changing aggregates', () => {
+  const input = state([
+    entry(1, Date.parse('2026-12-13T01:00:00.000Z'), 'POST /api/settings', 200),
+    entry(2, Date.parse('2026-12-14T01:00:00.000Z'), 'POST /api/settings', 200),
+    entry(3, Date.parse('2026-12-14T02:00:00.000Z'), 'POST /api/restore', 503),
+    entry(4, Date.parse('2026-12-15T01:00:00.000Z'), 'POST /api/settings', 200),
+    entry(5, Date.parse('2026-12-15T02:00:00.000Z'), 'POST /api/restore', 200),
+    entry(6, Date.parse('2026-12-15T03:00:00.000Z'), 'POST /api/restore', 200),
+    entry(7, Date.parse('2026-12-16T01:00:00.000Z'), 'POST /api/settings', 500),
+  ]);
+  const increase = parseAuditTrendQuery(new URLSearchParams(
+    'periods=2&compare=previous&deltaDirection=increase&minDelta=2&seriesBy=action'), now);
+  const report = auditTrendReport(input, increase, now);
+  assert.equal(report.totals.total, 4);
+  assert.equal(report.comparison!.current.total, 4);
+  assert.equal(report.comparison!.previous.total, 3);
+  assert.equal(report.comparison!.delta!.total, 1);
+  assert.deepEqual(report.comparison!.series.map(row => [row.period, row.delta!.total]), [['2026-12-15', 2]]);
+  assert.deepEqual(report.comparison!.seriesFilter, {
+    deltaDirection: 'increase', minDelta: 2, applied: true, matchedPeriods: 1, availablePeriods: 2,
+  });
+  assert.deepEqual(report.breakdown!.series.map(series => series.key), ['POST /api/restore', 'POST /api/settings']);
+  assert.deepEqual(report.breakdown!.series[0].periods.map(period => [period.period, period.count, period.previousCount]),
+    [['2026-12-15', 2, 0]]);
+
+  const decrease = parseAuditTrendQuery(new URLSearchParams('periods=2&compare=previous&deltaDirection=decrease'), now);
+  const decreaseReport = auditTrendReport(input, decrease, now);
+  assert.deepEqual(decreaseReport.comparison!.series.map(row => [row.period, row.delta!.total]), [['2026-12-16', -1]]);
+  assert.deepEqual(decreaseReport.comparison!.seriesFilter, {
+    deltaDirection: 'decrease', minDelta: null, applied: true, matchedPeriods: 1, availablePeriods: 2,
+  });
+
+  const unchangedInput = state([
+    entry(1, Date.parse('2026-12-13T01:00:00.000Z')),
+    entry(2, Date.parse('2026-12-14T01:00:00.000Z')),
+    entry(3, Date.parse('2026-12-15T01:00:00.000Z')),
+    entry(4, Date.parse('2026-12-16T01:00:00.000Z')),
+  ]);
+  const unchanged = parseAuditTrendQuery(new URLSearchParams('periods=2&compare=previous&deltaDirection=unchanged'), now);
+  assert.deepEqual(auditTrendReport(unchangedInput, unchanged, now).comparison!.series.map(row => row.period),
+    ['2026-12-15', '2026-12-16']);
+  for (const value of [
+    'deltaDirection=increase', 'compare=previous&deltaDirection=decrease&minDelta=0',
+    'compare=previous&deltaDirection=unchanged&minDelta=1', 'compare=previous&minDelta=1',
+    'compare=previous&deltaDirection=sideways', 'deltaDirection=decrease&minDelta=1',
+  ]) assert.throws(() => parseAuditTrendQuery(new URLSearchParams(value), now), /无效/);
+});
+
+test('comparison filters preserve all periods while incomplete and project filtered rows to downloads', () => {
+  const input = state([
+    entry(1, Date.parse('2026-12-13T01:00:00.000Z')),
+    entry(2, Date.parse('2026-12-14T01:00:00.000Z')),
+    entry(3, Date.parse('2026-12-15T01:00:00.000Z')),
+    entry(4, Date.parse('2026-12-16T01:00:00.000Z')),
+  ], 5);
+  const query = parseAuditTrendQuery(new URLSearchParams(
+    'periods=2&compare=previous&deltaDirection=increase&minDelta=1'), now);
+  const report = auditTrendReport(input, query, now);
+  assert.equal(report.comparison!.partial.either, true);
+  assert.equal(report.comparison!.series.length, 2);
+  assert.deepEqual(report.comparison!.seriesFilter, {
+    deltaDirection: 'increase', minDelta: 1, applied: false, matchedPeriods: 2, availablePeriods: 2,
+  });
+  assert.equal(report.comparison!.delta, null);
+
+  const completeInput = state([
+    entry(1, Date.parse('2026-12-14T01:00:00.000Z')),
+    entry(2, Date.parse('2026-12-16T01:00:00.000Z')),
+    entry(3, Date.parse('2026-12-16T02:00:00.000Z')),
+  ]);
+  const json = JSON.parse(auditTrendDownload(completeInput, query, 'json', now).text);
+  assert.deepEqual(json.comparison.series.map((row: { period: string }) => row.period), ['2026-12-16']);
+  assert.equal(json.comparison.seriesFilter.applied, true);
+  const ndjson = auditTrendDownload(completeInput, query, 'ndjson', now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson.filter(row => row.type === 'period').map(row => row.period), ['2026-12-16']);
+  const csv = auditTrendDownload(completeInput, query, 'csv', now).text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  const header = csv[0];
+  const metadata = Object.fromEntries(header.map((name, index) => [name, csv[1][index]]));
+  assert.equal(JSON.parse(metadata.comparison_series_filter).applied, true);
+  assert.deepEqual(csv.slice(2).filter(row => row[0] === 'period').map(row => row[2]), ['2026-12-16']);
+});
+
 test('malformed, duplicate, oversized and retention-expired samples are marked partial', () => {
   const query = parseAuditTrendQuery(new URLSearchParams('periods=1'), now);
   assert.equal(auditTrendReport([null], query, now).coverage.malformed, true);

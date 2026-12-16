@@ -9,7 +9,7 @@ const actions = new Set([
   'POST /api/health/report/profiles',
   'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/distribution/groups',
-  'POST /api/nodes/import', 'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/nodes/test',
+  'POST /api/nodes/import', 'POST /api/nodes/import/statistics/prune', 'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/nodes/test',
   'POST /api/nodes/rename', 'POST /api/nodes/set-group', 'POST /api/nodes/batch-group', 'POST /api/nodes/batch-disable',
   'POST /api/nodes/toggle-pin', 'POST /api/nodes/pin', 'POST /api/nodes/toggle-disable',
   'POST /api/subs/sync', 'POST /api/subs/update', 'POST /api/subs/delete', 'POST /api/settings',
