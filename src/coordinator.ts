@@ -27,6 +27,7 @@ import { appendExportRuleAudit, exportRuleAuditDownload, exportRuleAuditView, ty
   readExportRuleAudit, type ExportRuleAuditReason } from './export-rule-audit';
 import { appendExportValidationStatistic, exportValidationStatistics, readExportValidationStatistics } from './export-validation-statistics';
 import { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
+import { manageExportExecutionHistory } from './export-history-management';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
 import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
@@ -483,6 +484,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (next.degraded || !next.appended) return false;
           await transaction.put({ [EXPORT_EXECUTION_HISTORY]: next.state });
           return true;
+        }),
+        manageExportExecutionHistory: async command => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(EXPORT_EXECUTION_HISTORY);
+          const change = await manageExportExecutionHistory(current, command);
+          if (change.changed) await transaction.put({ [EXPORT_EXECUTION_HISTORY]: change.state });
+          return change.result;
         }),
         rollbackConfig: async (target, expected) => {
           const targetRevision = Number(target), expectedRevision = Number(expected);

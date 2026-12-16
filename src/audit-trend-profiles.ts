@@ -25,14 +25,41 @@ export interface AuditTrendProfilesRead {
   degraded: boolean;
 }
 
+export interface AuditTrendProfileListQuery {
+  q: string | null;
+  bucket: AuditTrendProfileQuery['bucket'] | null;
+  action: string | null;
+  outcome: AuditTrendProfileQuery['outcome'] | null;
+  statusClass: AuditTrendProfileQuery['statusClass'] | null;
+  createdFrom: number | null;
+  createdThrough: number | null;
+  updatedFrom: number | null;
+  updatedThrough: number | null;
+  sortBy: 'createdAt' | 'updatedAt' | 'name' | 'id';
+  order: 'asc' | 'desc';
+  offset: number;
+  limit: number;
+}
+
+export interface AuditTrendProfileListResult {
+  profiles: AuditTrendProfile[];
+  total: number;
+  offset: number;
+  limit: number;
+  nextOffset: number | null;
+}
+
 const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const stateKeys = new Set(['version', 'revision', 'profiles']);
 const profileKeys = new Set(['id', 'name', 'query', 'revision', 'createdAt', 'updatedAt']);
 const queryKeys = new Set(['bucket', 'periods', 'compare', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes',
-  'status', 'statuses', 'statusClass']);
+  'status', 'statuses', 'statusClass', 'seriesBy', 'seriesLimit']);
 const createKeys = new Set(['action', 'expectedStateRevision', 'id', 'name', 'query']);
 const updateKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'query']);
 const deleteKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id']);
+const listQueryKeys = new Set(['q', 'bucket', 'action', 'outcome', 'statusClass', 'createdFrom', 'createdThrough',
+  'updatedFrom', 'updatedThrough', 'sortBy', 'order', 'offset', 'limit']);
+const profileSortFields = new Set(['createdAt', 'updatedAt', 'name', 'id']);
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const isRevision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
@@ -43,8 +70,132 @@ function onlyKeys(value: Record<string, unknown>, allowed: Set<string>): boolean
   return Object.keys(value).every(key => allowed.has(key));
 }
 
+function singleParam(params: URLSearchParams, key: string): string | null {
+  const values = params.getAll(key);
+  if (values.length > 1) invalid('审计趋势档案列表筛选参数无效');
+  return values[0] ?? null;
+}
+
 function invalid(message = '审计趋势档案参数无效'): never {
   throw new PublicError(message);
+}
+
+function parseTimestamp(value: string | null): number | null {
+  if (value === null) return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) {
+    invalid('审计趋势档案时间筛选必须使用 UTC ISO 时间');
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || new Date(parsed).toISOString() !== value) {
+    invalid('审计趋势档案时间筛选无效');
+  }
+  return parsed;
+}
+
+function parseBoundedInteger(value: string | null, fallback: number, maximum: number, minimum: number): number {
+  if (value === null) return fallback;
+  if (!/^(?:0|[1-9]\d{0,2})$/.test(value)) invalid('审计趋势档案分页参数无效');
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) invalid('审计趋势档案分页参数无效');
+  return parsed;
+}
+
+export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditTrendProfileListQuery {
+  let invalidParam = false;
+  params.forEach((_value, key) => {
+    if (!listQueryKeys.has(key) || params.getAll(key).length !== 1) invalidParam = true;
+  });
+  if (invalidParam) invalid('审计趋势档案列表筛选参数无效');
+  const q = singleParam(params, 'q');
+  if (q !== null && (q.length < 1 || q.length > 128 || q.trim() !== q || /[\u0000-\u001f\u007f]/.test(q))) {
+    invalid('审计趋势档案关键词无效');
+  }
+  const bucket = singleParam(params, 'bucket');
+  const action = singleParam(params, 'action');
+  const outcome = singleParam(params, 'outcome');
+  const statusClass = singleParam(params, 'statusClass');
+  try {
+    normalizeAuditTrendProfileQuery({ bucket: bucket ?? 'day', periods: 1,
+      ...(action === null ? {} : { action }), ...(outcome === null ? {} : { outcome }),
+      ...(statusClass === null ? {} : { statusClass }) });
+  } catch {
+    invalid('审计趋势档案内容筛选无效');
+  }
+  if (bucket !== null && bucket !== 'hour' && bucket !== 'day' && bucket !== 'week') {
+    invalid('审计趋势档案时间粒度无效');
+  }
+  const createdFrom = parseTimestamp(singleParam(params, 'createdFrom'));
+  const createdThrough = parseTimestamp(singleParam(params, 'createdThrough'));
+  const updatedFrom = parseTimestamp(singleParam(params, 'updatedFrom'));
+  const updatedThrough = parseTimestamp(singleParam(params, 'updatedThrough'));
+  if (createdFrom !== null && createdThrough !== null && createdFrom > createdThrough ||
+      updatedFrom !== null && updatedThrough !== null && updatedFrom > updatedThrough) {
+    invalid('审计趋势档案时间范围无效');
+  }
+  const sortBy = singleParam(params, 'sortBy') ?? 'updatedAt';
+  const order = singleParam(params, 'order') ?? 'desc';
+  if (!profileSortFields.has(sortBy) || order !== 'asc' && order !== 'desc') invalid('审计趋势档案排序参数无效');
+  const offset = parseBoundedInteger(singleParam(params, 'offset'), 0, AUDIT_TREND_PROFILE_LIMITS.profiles, 0);
+  const limit = parseBoundedInteger(singleParam(params, 'limit'), AUDIT_TREND_PROFILE_LIMITS.profiles,
+    AUDIT_TREND_PROFILE_LIMITS.profiles, 1);
+  return { q, bucket: bucket as AuditTrendProfileListQuery['bucket'], action,
+    outcome: outcome as AuditTrendProfileListQuery['outcome'], statusClass: statusClass as AuditTrendProfileListQuery['statusClass'],
+    createdFrom, createdThrough, updatedFrom, updatedThrough,
+    sortBy: sortBy as AuditTrendProfileListQuery['sortBy'], order: order as AuditTrendProfileListQuery['order'], offset, limit };
+}
+
+function profileMatchesAction(profile: AuditTrendProfile, action: string): boolean {
+  const query = profile.query;
+  return (query.action !== null || query.actions !== null || query.actionPrefix !== null) &&
+    (query.action === null || query.action === action) &&
+    (query.actions === null || query.actions.includes(action)) &&
+    (query.actionPrefix === null || action.startsWith(query.actionPrefix));
+}
+
+function profileMatchesOutcome(profile: AuditTrendProfile, outcome: NonNullable<AuditTrendProfileQuery['outcome']>): boolean {
+  const query = profile.query;
+  return query.outcome === outcome || query.outcomes?.includes(outcome) === true;
+}
+
+function profileMatchesStatusClass(profile: AuditTrendProfile, statusClass: NonNullable<AuditTrendProfileQuery['statusClass']>): boolean {
+  const query = profile.query;
+  const prefix = statusClass[0];
+  return (query.statusClass !== null || query.status !== null || query.statuses !== null) &&
+    (query.statusClass === null || query.statusClass === statusClass) &&
+    (query.status === null || String(query.status).startsWith(prefix)) &&
+    (query.statuses === null || query.statuses.some(status => String(status).startsWith(prefix)));
+}
+
+export function filterAuditTrendProfiles(profiles: AuditTrendProfile[], query: AuditTrendProfileListQuery): AuditTrendProfileListResult {
+  if (!Array.isArray(profiles) || profiles.length > AUDIT_TREND_PROFILE_LIMITS.profiles ||
+      !Number.isSafeInteger(query.offset) || query.offset < 0 || query.offset > AUDIT_TREND_PROFILE_LIMITS.profiles ||
+      !Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > AUDIT_TREND_PROFILE_LIMITS.profiles) {
+    invalid('审计趋势档案列表筛选参数无效');
+  }
+  const needle = query.q?.toLowerCase() ?? null;
+  const matching = profiles.filter(profile => {
+    if (needle !== null && !profile.id.toLowerCase().includes(needle) && !profile.name.toLowerCase().includes(needle)) return false;
+    if (query.bucket !== null && profile.query.bucket !== query.bucket) return false;
+    if (query.action !== null && !profileMatchesAction(profile, query.action)) return false;
+    if (query.outcome !== null && !profileMatchesOutcome(profile, query.outcome)) return false;
+    if (query.statusClass !== null && !profileMatchesStatusClass(profile, query.statusClass)) return false;
+    if (query.createdFrom !== null && profile.createdAt < query.createdFrom ||
+        query.createdThrough !== null && profile.createdAt > query.createdThrough ||
+        query.updatedFrom !== null && profile.updatedAt < query.updatedFrom ||
+        query.updatedThrough !== null && profile.updatedAt > query.updatedThrough) return false;
+    return true;
+  });
+  const direction = query.order === 'asc' ? 1 : -1;
+  matching.sort((left, right) => {
+    const leftValue = left[query.sortBy];
+    const rightValue = right[query.sortBy];
+    const primary = typeof leftValue === 'number' && typeof rightValue === 'number'
+      ? leftValue - rightValue : String(leftValue).localeCompare(String(rightValue), 'en');
+    return primary * direction || left.id.localeCompare(right.id);
+  });
+  const result = matching.slice(query.offset, query.offset + query.limit);
+  const nextOffset = query.offset + result.length < matching.length ? query.offset + result.length : null;
+  return { profiles: result, total: matching.length, offset: query.offset, limit: query.limit, nextOffset };
 }
 
 function validName(value: unknown): value is string {
@@ -55,14 +206,14 @@ function validName(value: unknown): value is string {
 function profileQueryParams(value: unknown): URLSearchParams {
   if (!isRecord(value) || !onlyKeys(value, queryKeys)) invalid('审计趋势档案筛选参数无效');
   const params = new URLSearchParams();
-  const stringKeys = ['bucket', 'compare', 'action', 'actionPrefix', 'outcome', 'statusClass'] as const;
+  const stringKeys = ['bucket', 'compare', 'action', 'actionPrefix', 'outcome', 'statusClass', 'seriesBy'] as const;
   for (const key of stringKeys) {
     const item = value[key];
     if (item === undefined || item === null && key !== 'bucket') continue;
     if (typeof item !== 'string') invalid('审计趋势档案筛选参数无效');
     params.set(key, item);
   }
-  const numberKeys = ['periods', 'status'] as const;
+  const numberKeys = ['periods', 'status', 'seriesLimit'] as const;
   for (const key of numberKeys) {
     const item = value[key];
     if (item === undefined || item === null && key === 'status') continue;
@@ -105,6 +256,8 @@ export function auditTrendProfileQueryParams(profile: AuditTrendProfile): URLSea
   if (query.status !== null) params.set('status', String(query.status));
   if (query.statuses) params.set('statuses', query.statuses.join(','));
   if (query.statusClass) params.set('statusClass', query.statusClass);
+  if (query.seriesBy) params.set('seriesBy', query.seriesBy);
+  if (query.seriesLimit !== undefined) params.set('seriesLimit', String(query.seriesLimit));
   return params;
 }
 

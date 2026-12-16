@@ -8,9 +8,11 @@ const MAX_WEEKLY_PERIODS = 4;
 const HOUR_MS = 60 * 60_000;
 const MAX_HOURLY_PERIODS = 24;
 const OUTCOMES = ['success', 'rejected', 'failed'] as const;
+const MAX_TREND_SERIES = 12;
 
 type AuditOutcome = typeof OUTCOMES[number];
 export type AuditTrendBucket = 'hour' | 'day' | 'week';
+export type AuditTrendSeriesDimension = 'action' | 'outcome' | 'status';
 
 export interface AuditTrendQuery {
   bucket: AuditTrendBucket;
@@ -24,6 +26,8 @@ export interface AuditTrendQuery {
   status: number | null;
   statuses: number[] | null;
   statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
+  seriesBy?: AuditTrendSeriesDimension;
+  seriesLimit?: number;
   periodMs: number;
   from: number;
   through: number;
@@ -65,6 +69,14 @@ export interface AuditTrendComparison {
   series: AuditTrendComparisonSeriesRow[];
 }
 
+export interface AuditTrendBreakdown {
+  dimension: AuditTrendSeriesDimension;
+  limit: number;
+  omittedKeys: number;
+  series: Array<{ key: string; periods: Array<{ period: string; previousPeriod: string | null;
+    count: number; previousCount: number | null; delta: number | null }> }>;
+}
+
 export interface AuditTrendReport {
   version: 1;
   scope: 'retained_admin_audit_trend';
@@ -79,6 +91,7 @@ export interface AuditTrendReport {
     sequenceGapCount: number; sampleFrom: string | null; sampleThrough: string | null; sampleSpanMs: number | null;
     retentionDays: number; maxEntries: number };
   limits: { maxHourlyPeriods: number; maxDailyPeriods: number; maxWeeklyPeriods: number };
+  breakdown: AuditTrendBreakdown | null;
   comparison: AuditTrendComparison | null;
 }
 
@@ -113,7 +126,7 @@ function invalid(message = '审计趋势查询参数无效'): never {
 
 function validateUniqueParams(params: URLSearchParams): void {
   const allowed = new Set(['bucket', 'periods', 'compare', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes',
-    'status', 'statuses', 'statusClass']);
+    'status', 'statuses', 'statusClass', 'seriesBy', 'seriesLimit']);
   params.forEach((_value, key) => {
     if (!allowed.has(key) || params.getAll(key).length !== 1) invalid();
     allowed.delete(key);
@@ -190,6 +203,12 @@ export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()
   const statuses = parseFilterSet(params.get('statuses'), 10, item => /^[1-5]\d\d$/.test(item))
     ?.map(Number).sort((left, right) => left - right) ?? null;
   const statusClass = parseStatusClass(params.get('statusClass'));
+  const seriesBy = params.get('seriesBy');
+  const seriesLimitText = params.get('seriesLimit');
+  if (seriesBy !== null && !['action', 'outcome', 'status'].includes(seriesBy) ||
+      seriesLimitText !== null && (!/^(?:[1-9]|1[0-2])$/.test(seriesLimitText) || seriesBy === null)) {
+    invalid('审计趋势分解参数无效');
+  }
   if (action !== null && actions !== null || outcomeValue !== null && outcomes !== null || status !== null && statuses !== null) {
     invalid('审计趋势单值与集合筛选不能并用');
   }
@@ -198,6 +217,8 @@ export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()
   const from = currentStart - (periods - 1) * periodMs;
   return { bucket, periods, compare, action, actions, actionPrefix, outcome: outcomeValue as AuditOutcome | null, outcomes,
     status, statuses, statusClass, periodMs,
+    ...(seriesBy === null ? {} : { seriesBy: seriesBy as AuditTrendSeriesDimension,
+      seriesLimit: seriesLimitText === null ? 8 : Number(seriesLimitText) }),
     from, through: currentStart + periodMs - 1 };
 }
 
@@ -350,9 +371,38 @@ function windowDescriptor(window: TrendWindow, query: AuditTrendQuery) {
     through: new Date(window.through).toISOString(), timezone: 'UTC' as const };
 }
 
+function trendBreakdown(query: AuditTrendQuery, current: AuditTrendBucketRow[], previous: AuditTrendBucketRow[] | null,
+  complete: boolean): AuditTrendBreakdown | null {
+  if (query.seriesBy === undefined) return null;
+  const dimensionCounts = (row: AuditTrendBucketRow): AuditTrendDimension[] => query.seriesBy === 'action'
+    ? row.byAction : query.seriesBy === 'status' ? row.byStatus
+      : OUTCOMES.map(key => ({ key, count: row.byOutcome[key] }));
+  const counts = new Map<string, number>();
+  for (const row of [...current, ...previous ?? []]) {
+    for (const item of dimensionCounts(row)) {
+      if (item.count > 0) counts.set(item.key, (counts.get(item.key) ?? 0) + item.count);
+    }
+  }
+  const limit = query.seriesLimit ?? 8;
+  const keys = [...counts].sort(([leftKey, leftCount], [rightKey, rightCount]) => rightCount - leftCount ||
+    leftKey.localeCompare(rightKey)).slice(0, limit).map(([key]) => key);
+  const count = (row: AuditTrendBucketRow, key: string) => dimensionCounts(row).find(item => item.key === key)?.count ?? 0;
+  return { dimension: query.seriesBy, limit, omittedKeys: Math.max(0, counts.size - keys.length),
+    series: keys.map(key => ({ key, periods: current.map((row, index) => {
+      const previousRow = previous?.[index];
+      const currentCount = count(row, key);
+      const previousCount = previousRow ? count(previousRow, key) : null;
+      return { period: row.period, previousPeriod: previousRow?.period ?? null, count: currentCount, previousCount,
+        delta: complete && previousCount !== null ? currentCount - previousCount : null };
+    }) })) };
+}
+
 export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = Date.now()): AuditTrendReport {
   if (!validNow(nowMs) || !validNow(query.from) || !validNow(query.through) ||
       query.from > query.through || query.periods < 1 || query.periodMs <= 0) invalid('审计趋势时间无效');
+  if (query.seriesBy !== undefined && !['action', 'outcome', 'status'].includes(query.seriesBy) ||
+      query.seriesLimit !== undefined && (query.seriesBy === undefined || !Number.isSafeInteger(query.seriesLimit) ||
+        query.seriesLimit < 1 || query.seriesLimit > MAX_TREND_SERIES)) invalid('审计趋势分解参数无效');
   const clean = cleanEntries(raw, nowMs);
   const selected = matchingEntries(clean.entries, query);
   const currentWindow = { from: query.from, through: query.through };
@@ -379,7 +429,8 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
       retentionDays: AUDIT_RETENTION_MS / DAY_MS, maxEntries: AUDIT_MAX_ENTRIES },
     limits: { maxHourlyPeriods: MAX_HOURLY_PERIODS, maxDailyPeriods: MAX_DAILY_PERIODS, maxWeeklyPeriods: MAX_WEEKLY_PERIODS },
   };
-  if (query.compare !== 'previous') return { ...report, comparison: null };
+  if (query.compare !== 'previous') return { ...report, comparison: null,
+    breakdown: trendBreakdown(query, currentSeries, null, !currentPartial) };
   const previousWindow = { from: query.from - query.periods * query.periodMs, through: query.from - 1 };
   const previousSeries = windowBuckets(previousWindow, query, selected);
   const previousPartial = windowPartial(clean, previousWindow, nowMs);
@@ -390,7 +441,8 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
     const previous = previousSeries[index];
     return { period: current.period, previousPeriod: previous.period, current, previous, delta: complete ? auditTrendDelta(current, previous) : null };
   });
-  return { ...report, comparison: { direction: 'current_minus_previous', window: windowDescriptor(previousWindow, query),
+  return { ...report, breakdown: trendBreakdown(query, currentSeries, previousSeries, complete),
+    comparison: { direction: 'current_minus_previous', window: windowDescriptor(previousWindow, query),
     partial: { current: currentPartial, previous: previousPartial, either: !complete },
     current: currentTotals, previous: previousTotals,
     delta: complete ? auditTrendDelta(currentTotals, previousTotals) : null, series: aligned } };
@@ -407,15 +459,18 @@ export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format:
   if (format === 'json') return { format, filename: `${base}.json`, contentType: 'application/json; charset=utf-8', text: JSON.stringify(report) };
   if (format === 'ndjson') {
     const rows = (report.comparison?.series ?? report.series).map(row => JSON.stringify({ type: 'period', ...row }));
+    const dimensionRows = report.breakdown?.series.flatMap(series => series.periods.map(row => JSON.stringify({
+      type: 'dimension_period', dimension: report.breakdown!.dimension, key: series.key, ...row }))) ?? [];
     return { format, filename: `${base}.ndjson`, contentType: 'application/x-ndjson; charset=utf-8',
       text: [JSON.stringify({ type: 'metadata', ...report, series: undefined,
-        comparison: report.comparison ? { ...report.comparison, series: undefined } : null }), ...rows].join('\n') + '\n' };
+        breakdown: report.breakdown ? { ...report.breakdown, series: undefined } : null,
+        comparison: report.comparison ? { ...report.comparison, series: undefined } : null }), ...rows, ...dimensionRows].join('\n') + '\n' };
   }
   const rows: string[] = [];
   const columns = ['record_type', 'generated_at', 'period', 'previous_period', 'from', 'through', 'total', 'success', 'rejected', 'failed',
     'by_status', 'by_action', 'previous_total', 'previous_success', 'previous_rejected', 'previous_failed',
     'previous_by_status', 'previous_by_action', 'delta', 'filters', 'partial', 'coverage', 'version', 'scope', 'bucket',
-    'periods', 'timezone', 'previous_from', 'previous_through', 'limits'];
+    'periods', 'timezone', 'previous_from', 'previous_through', 'limits', 'dimension', 'dimension_key', 'breakdown'];
   rows.push(columns.map(csvCell).join(','));
   const previous = report.comparison?.previous ?? null;
   const previousWindow = report.comparison?.window ?? null;
@@ -426,7 +481,8 @@ export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format:
     previous?.byAction ?? null, report.comparison?.delta ?? null, report.filters,
     report.comparison?.partial.either ?? report.partial, report.coverage, report.version, report.scope,
     report.window.bucket, report.window.periods, report.window.timezone, previousWindow?.from ?? null,
-    previousWindow?.through ?? null, report.limits].map(csvCell).join(','));
+    previousWindow?.through ?? null, report.limits, report.breakdown?.dimension ?? null, null,
+    report.breakdown ? { ...report.breakdown, series: undefined } : null].map(csvCell).join(','));
   const series = report.comparison?.series ?? report.series.map(row => ({ period: row.period, previousPeriod: null, current: row, previous: null, delta: null }));
   for (const row of series) {
     const current = row.current;
@@ -435,7 +491,18 @@ export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format:
       current.byOutcome.success, current.byOutcome.rejected, current.byOutcome.failed, current.byStatus, current.byAction,
       previousRow?.total ?? null, previousRow?.byOutcome.success ?? null, previousRow?.byOutcome.rejected ?? null,
       previousRow?.byOutcome.failed ?? null, previousRow?.byStatus ?? null, previousRow?.byAction ?? null, row.delta,
-      null, report.comparison?.partial.either ?? report.partial, null, null, null, null, null, null, null, null, null].map(csvCell).join(','));
+      null, report.comparison?.partial.either ?? report.partial, null, null, null, null, null, null, null, null, null,
+      null, null, null].map(csvCell).join(','));
+  }
+  for (const series of report.breakdown?.series ?? []) {
+    for (const period of series.periods) {
+      const values: unknown[] = Array(columns.length).fill(null);
+      values[0] = 'dimension_period'; values[2] = period.period; values[3] = period.previousPeriod;
+      values[6] = period.count; values[12] = period.previousCount; values[18] = period.delta;
+      values[20] = report.comparison?.partial.either ?? report.partial;
+      values[30] = report.breakdown!.dimension; values[31] = series.key;
+      rows.push(values.map(csvCell).join(','));
+    }
   }
   return { format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text: '\uFEFF' + rows.join('\r\n') + '\r\n' };
 }

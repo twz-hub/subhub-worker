@@ -30,6 +30,7 @@ const actions = new Set([
   'POST /api/audit/filter-presets/shares/redeem',
   'GET /api/export/validation-rules/audit', 'POST /api/export/validation-rules',
   'POST /api/export/plans/execute',
+  'POST /api/export/plans/history/prune',
   'POST /api/ops/capacity-alerts',
   'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/health/probe-fairness/emergency-recovery',

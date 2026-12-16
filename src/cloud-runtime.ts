@@ -28,6 +28,7 @@ import type { configRollbackAuditExport, configRollbackAuditQuery, configRollbac
 import type { readExportValidationRules, updateExportValidationRules } from './export-validation-rules';
 import type { appendExportValidationStatistic, exportValidationStatistics } from './export-validation-statistics';
 import type { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
+import type { manageExportExecutionHistory } from './export-history-management';
 import type { exportRuleAuditDownload, exportRuleAuditQuery, exportRuleAuditView } from './export-rule-audit';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
@@ -262,6 +263,7 @@ export interface CloudRuntime {
   exportExecutionHistory?(query: Parameters<typeof exportExecutionHistoryView>[1]): Promise<ReturnType<typeof exportExecutionHistoryView>>;
   downloadExportExecutionHistory?(query: Parameters<typeof exportExecutionHistoryDownload>[1]): Promise<ReturnType<typeof exportExecutionHistoryDownload>>;
   recordExportExecutionHistory?(event: Parameters<typeof appendExportExecutionHistory>[1]): Promise<boolean>;
+  manageExportExecutionHistory?(command: unknown): Promise<Awaited<ReturnType<typeof manageExportExecutionHistory>>['result']>;
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
   setOperationsPolicy?(policy: unknown): OperationsPolicy;

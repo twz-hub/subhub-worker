@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { FINGERPRINT_VERSION } from '../src/parser';
 import { createSchedulerState } from '../src/scheduler';
+import { appendExportExecutionHistory } from '../src/export-execution-history';
 import type { Env } from '../src/types';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -91,6 +92,47 @@ test('policy APIs deny anonymous and ordinary users before reading inventory or 
   assert.equal(view.changes(), before);
   assert.ok(view.queries.every(sql => !/FROM nodes/.test(sql)));
   assert.equal(view.stored.has('backend-policies'), true);
+});
+
+test('export history cleanup requires admin preview confirmation, detects concurrent writes and persists an audited prefix deletion', async context => {
+  const view = fixture(context);
+  const before = view.changes();
+  const at = Date.now() - 10_000;
+  const event = { format: 'singbox' as const, status: 'completed' as const, outcome: 'ready' as const,
+    selectedCount: 2, bytes: 100, durationMs: 10 };
+  let history = appendExportExecutionHistory(null, event, at).state;
+  history = appendExportExecutionHistory(history, event, at + 1).state;
+  view.stored.set('export-execution-history', history);
+  const path = '/api/export/plans/history/prune';
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call(path, { account, body: { action: 'preview', throughId: 1 } })).status, account ? 403 : 401);
+  }
+  const preview = await view.call('/api/v1/export/plans/history/prune', { account: 'admin', body: { action: 'preview', throughId: 1 } });
+  assert.equal(preview.status, 200);
+  const plan = (await preview.json() as any).plan;
+  assert.equal(plan.removeCount, 1);
+  assert.equal((view.stored.get('export-execution-history') as any).entries.length, 2);
+  const command = { action: 'apply', throughId: 1, expectedSequence: plan.expectedSequence,
+    fingerprint: plan.fingerprint, confirmed: true };
+  assert.equal((await view.call(path, { account: 'admin', body: { ...command, confirmed: false } })).status, 400);
+  history = appendExportExecutionHistory(history, event, at + 2).state;
+  view.stored.set('export-execution-history', history);
+  assert.equal((await view.call(path, { account: 'admin', body: command })).status, 409);
+  const latest = (await (await view.call(path, { account: 'admin', body: { action: 'preview', throughId: 1 } })).json() as any).plan;
+  const apply = await view.call(path, { account: 'admin', body: { ...command, expectedSequence: latest.expectedSequence,
+    fingerprint: latest.fingerprint } });
+  assert.equal(apply.status, 200);
+  assert.equal((await apply.json() as any).removedCount, 1);
+  view.restart();
+  const report = await (await view.call('/api/export/plans/history?days=1', { account: 'admin' })).json() as any;
+  assert.deepEqual(report.entries.map((entry: any) => entry.id), [3, 2]);
+  assert.equal(report.partial, true);
+  const audit = await (await view.call('/api/audit', { account: 'admin' })).json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.action === 'POST /api/export/plans/history/prune' && entry.status === 200));
+  assert.equal(view.changes(), before);
+  assert.equal((await view.call(path + '?unexpected=1', { account: 'admin', body: command })).status, 400);
+  view.stored.set('export-execution-history', { version: 99 });
+  assert.equal((await view.call(path, { account: 'admin', body: { action: 'preview', throughId: 1 } })).status, 503);
 });
 
 test('admin policies persist across coordinator restart with no D1 mutations and reject malformed or missing node configuration', async context => {

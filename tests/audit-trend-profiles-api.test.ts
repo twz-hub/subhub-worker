@@ -101,6 +101,29 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal((await admin.read('/api/audit/trends?profileId=failed-imports')).status, 404);
 });
 
+test('profile listing combines stored query constraints and stable pagination without changing the saved state', async () => {
+  const admin = fixture('admin');
+  for (const [index, id] of ['alpha', 'beta', 'gamma'].entries()) {
+    assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'create', expectedStateRevision: index,
+      id, name: `Imports ${id}`, query: { bucket: 'hour', periods: 2, statusClass: '4xx',
+        actionPrefix: 'POST /api/nodes', seriesBy: 'status', seriesLimit: 2 } })).status, 200);
+  }
+  const path = '/api/v1/audit/trends/profiles?q=imports&bucket=hour&action=POST%20/api/nodes/import&statusClass=4xx&sortBy=id&order=asc&limit=1';
+  const first = await (await admin.read(path)).json() as any;
+  assert.equal(first.total, 3);
+  assert.equal(first.nextOffset, 1);
+  assert.deepEqual(first.state.profiles.map((profile: any) => profile.id), ['alpha']);
+  const second = await (await admin.read(path + '&offset=1')).json() as any;
+  assert.deepEqual(second.state.profiles.map((profile: any) => profile.id), ['beta']);
+  assert.equal(second.state.revision, 3);
+  const all = await (await admin.read('/api/audit/trends/profiles?sortBy=id&order=asc')).json() as any;
+  assert.equal(all.state.profiles.length, 3);
+  assert.equal((await admin.read('/api/audit/trends/profiles?limit=1&limit=2')).status, 400);
+  const report = await (await admin.read('/api/audit/trends?profileId=alpha')).json() as any;
+  assert.equal(report.breakdown.dimension, 'status');
+  assert.equal(report.breakdown.limit, 2);
+});
+
 test('trend profiles persist atomically in Durable Object storage and survive coordinator restart', async () => {
   const values = new Map<string, unknown>();
   let alarm: number | null = null;

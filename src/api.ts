@@ -51,7 +51,7 @@ import { parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetListQuer
   parseAuditFilterPresetStatisticsQuery, readAuditFilterPresetHistory } from './audit-filter-presets';
 import { parseAuditFilterPresetShareListQuery, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import { parseAuditTrendQuery } from './audit-trends';
-import { auditTrendProfileQueryParams } from './audit-trend-profiles';
+import { auditTrendProfileQueryParams, filterAuditTrendProfiles, parseAuditTrendProfileListQuery } from './audit-trend-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
 import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
@@ -69,6 +69,7 @@ import { validateExportText } from './export-validation';
 import { evaluateExportValidationRule, findExportValidationRule } from './export-validation-rules';
 import { parseExportValidationStatisticsQuery } from './export-validation-statistics';
 import { parseExportExecutionHistoryQuery } from './export-execution-history';
+import { parseExportHistoryPruneCommand } from './export-history-management';
 import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
 import { routeAlertChannels } from './alert-channels-v2';
@@ -649,6 +650,21 @@ const routes: Record<string, Handler> = {
     response.headers.set('X-Subhub-History-Bytes', String(textEncoder.encode(result.text).byteLength));
     return response;
   },
+  'POST /api/export/plans/history/prune': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史清理不接受查询参数');
+    const command = parseExportHistoryPruneCommand(ctx.data);
+    if (!ctx.env.CLOUD?.manageExportExecutionHistory) return fail('导出历史清理需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageExportExecutionHistory(command));
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('预览已变更'))) {
+        return fail(error.message, 409);
+      }
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'GET /api/export/profiles/audit': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (!ctx.env.CLOUD?.negotiationAudit) return fail('导出协商审计需要云端协调器', 503);
@@ -972,9 +988,12 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit/trends/profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (ctx.url.search) throw new PublicError('审计趋势档案不接受查询参数');
+    const query = parseAuditTrendProfileListQuery(ctx.url.searchParams);
     if (!ctx.env.CLOUD?.auditTrendProfiles) return fail('审计趋势档案需要云端协调器', 503);
-    return ok({ ...await ctx.env.CLOUD.auditTrendProfiles() });
+    const read = await ctx.env.CLOUD.auditTrendProfiles();
+    const filtered = filterAuditTrendProfiles(read.state.profiles, query);
+    return ok({ ...read, state: { ...read.state, profiles: filtered.profiles },
+      total: filtered.total, offset: filtered.offset, limit: filtered.limit, nextOffset: filtered.nextOffset });
   },
   'POST /api/audit/trends/profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1946,7 +1965,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/export/validation-rules', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
-  'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute',
+  'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute', 'POST /api/export/plans/history/prune',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',

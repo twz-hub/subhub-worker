@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { auditTrendProfileQueryParams, normalizeAuditTrendProfileQuery, readAuditTrendProfiles,
-  updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+import { auditTrendProfileQueryParams, filterAuditTrendProfiles, normalizeAuditTrendProfileQuery,
+  parseAuditTrendProfileListQuery, readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
 const create = (overrides: Record<string, unknown> = {}) => ({ action: 'create', expectedStateRevision: 0,
@@ -55,4 +55,66 @@ test('trend profiles reject conflicting filters, unknown properties and corrupte
   assert.equal(readAuditTrendProfiles(corrupt, now).degraded, true);
   assert.throws(() => updateAuditTrendProfiles(corrupt, { action: 'delete', expectedStateRevision: 1,
     expectedRevision: 1, id: 'failed-imports' }, now), /存储损坏/);
+});
+
+function makeProfile(id: string, name: string, query: Record<string, unknown>, at: number) {
+  return updateAuditTrendProfiles(null, { action: 'create', expectedStateRevision: 0, id, name, query }, at)!.result.profile;
+}
+
+test('trend profile list query validates filters and returns stable filtered pages', () => {
+  const profiles = [
+    makeProfile('import-failures', 'Failed imports', { bucket: 'day', periods: 3,
+      actions: ['POST /api/nodes/import', 'POST /api/nodes/delete'], outcome: 'rejected' }, now),
+    makeProfile('health-hourly', 'Hourly health', { bucket: 'hour', periods: 4, statuses: [503] }, now),
+    makeProfile('import-success', 'Successful imports', { bucket: 'day', periods: 2,
+      actionPrefix: 'POST /api/nodes', outcome: 'success' }, now),
+  ];
+  const query = parseAuditTrendProfileListQuery(new URLSearchParams([
+    ['q', 'IMPORT'], ['bucket', 'day'], ['action', 'POST /api/nodes/import'], ['outcome', 'rejected'],
+    ['createdFrom', new Date(now).toISOString()], ['createdThrough', new Date(now).toISOString()],
+    ['updatedFrom', new Date(now).toISOString()], ['updatedThrough', new Date(now).toISOString()],
+    ['sortBy', 'name'], ['order', 'asc'], ['limit', '1'],
+  ]));
+  const result = filterAuditTrendProfiles(profiles, query);
+  assert.equal(result.total, 1);
+  assert.equal(result.profiles[0].id, 'import-failures');
+  assert.equal(result.nextOffset, null);
+  assert.deepEqual(filterAuditTrendProfiles(profiles, parseAuditTrendProfileListQuery(new URLSearchParams(
+    'action=POST+%2Fapi%2Fnodes%2Fimport'))).profiles.map(profile => profile.id), ['import-failures', 'import-success']);
+  assert.deepEqual(filterAuditTrendProfiles(profiles, parseAuditTrendProfileListQuery(new URLSearchParams(
+    'statusClass=5xx'))).profiles.map(profile => profile.id), ['health-hourly']);
+});
+
+test('trend profile list query rejects duplicate, unknown, malformed and reversed filters', () => {
+  for (const value of [
+    'q=fail&q=import',
+    'unknown=x',
+    'bucket=minute',
+    'action=POST+%2Fapi%2Fmissing',
+    'createdFrom=2026-12-16',
+    'updatedFrom=2026-12-16T12%3A00%3A00.001Z&updatedThrough=2026-12-16T12%3A00%3A00.000Z',
+    'limit=33',
+    'offset=01',
+    'sortBy=revision',
+  ]) assert.throws(() => parseAuditTrendProfileListQuery(new URLSearchParams(value)));
+});
+
+test('trend profile list pagination has inclusive time bounds and deterministic tie ordering', () => {
+  const profiles = [
+    makeProfile('profile-b', 'Same name', { bucket: 'day', periods: 1 }, now),
+    makeProfile('profile-a', 'Same name', { bucket: 'day', periods: 1 }, now),
+    makeProfile('profile-c', 'Other name', { bucket: 'day', periods: 1 }, now + 1),
+  ];
+  const bounded = parseAuditTrendProfileListQuery(new URLSearchParams(
+    `createdFrom=${encodeURIComponent(new Date(now).toISOString())}&createdThrough=${encodeURIComponent(new Date(now).toISOString())}&sortBy=name&order=asc&limit=1`));
+  const first = filterAuditTrendProfiles(profiles, bounded);
+  assert.equal(first.total, 2);
+  assert.equal(first.profiles[0].id, 'profile-a');
+  assert.equal(first.nextOffset, 1);
+  const second = filterAuditTrendProfiles(profiles, parseAuditTrendProfileListQuery(new URLSearchParams(
+    `createdFrom=${encodeURIComponent(new Date(now).toISOString())}&createdThrough=${encodeURIComponent(new Date(now).toISOString())}&sortBy=name&order=asc&limit=1&offset=1`)));
+  assert.equal(second.profiles[0].id, 'profile-b');
+  assert.equal(second.nextOffset, null);
+  assert.equal(filterAuditTrendProfiles(profiles, parseAuditTrendProfileListQuery(new URLSearchParams(
+    `createdFrom=${encodeURIComponent(new Date(now).toISOString())}&createdThrough=${encodeURIComponent(new Date(now).toISOString())}&sortBy=name&order=asc`))).total, 2);
 });

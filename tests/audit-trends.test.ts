@@ -72,6 +72,57 @@ test('audit trend emits real daily outcome, status and action dimensions', () =>
   assert.equal(report.partial, false);
 });
 
+test('dimension trends rank both windows, zero-fill periods and align previous-only dimensions', () => {
+  const input = state([
+    entry(1, now - day, 'POST /api/settings', 200),
+    entry(2, now - day + 1, 'POST /api/restore', 503),
+    entry(3, now - 1000, 'POST /api/settings', 403),
+  ]);
+  const query = parseAuditTrendQuery(new URLSearchParams('periods=1&compare=previous&seriesBy=action&seriesLimit=1'), now);
+  const report = auditTrendReport(input, query, now);
+  assert.equal(report.breakdown!.omittedKeys, 1);
+  assert.equal(report.breakdown!.series[0].key, 'POST /api/settings');
+  assert.deepEqual(report.breakdown!.series[0].periods, [{ period: '2026-12-16', previousPeriod: '2026-12-15',
+    count: 1, previousCount: 1, delta: 0 }]);
+  const statusQuery = parseAuditTrendQuery(new URLSearchParams('periods=1&compare=previous&seriesBy=status'), now);
+  const statuses = auditTrendReport(input, statusQuery, now).breakdown!;
+  assert.deepEqual(statuses.series.map(series => series.key), ['200', '403', '503']);
+  assert.deepEqual(statuses.series[2].periods.map(period => [period.count, period.previousCount, period.delta]), [[0, 1, -1]]);
+  const hourly = parseAuditTrendQuery(new URLSearchParams('bucket=hour&periods=3&seriesBy=outcome'), now);
+  const outcome = auditTrendReport(input, hourly, now).breakdown!;
+  assert.deepEqual(outcome.series[0].periods.map(period => period.count), [0, 1, 0]);
+  assert.equal(outcome.series[0].periods.every(period => period.previousCount === null && period.delta === null), true);
+  assert.deepEqual(auditTrendReport(state([]), query, now).breakdown!.series, []);
+  const filtered = auditTrendReport(input, { ...statusQuery, outcome: 'rejected' }, now);
+  assert.deepEqual(filtered.breakdown!.series.map(series => series.key), ['403']);
+});
+
+test('dimension trends preserve three-format projections and suppress incomplete comparison deltas', () => {
+  const input = state([entry(2, now - day, 'POST /api/settings', 200), entry(3, now - 1, 'POST /api/restore', 503)], 4);
+  const query = parseAuditTrendQuery(new URLSearchParams('periods=1&compare=previous&seriesBy=status'), now);
+  const report = auditTrendReport(input, query, now);
+  assert.equal(report.comparison!.partial.either, true);
+  assert.equal(report.breakdown!.series.every(series => series.periods.every(period => period.delta === null)), true);
+  const json = JSON.parse(auditTrendDownload(input, query, 'json', now).text);
+  assert.deepEqual(json.breakdown, report.breakdown);
+  const ndjson = auditTrendDownload(input, query, 'ndjson', now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjson[0].breakdown.dimension, 'status');
+  assert.equal(ndjson[0].breakdown.series, undefined);
+  assert.deepEqual(ndjson.filter(row => row.type === 'dimension_period').map(row => [row.key, row.count, row.delta]),
+    [['200', 0, null], ['503', 1, null]]);
+  const rows = auditTrendDownload(input, query, 'csv', now).text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.equal(rows.every(row => row.length === rows[0].length), true);
+  const objects = rows.slice(1).map(row => Object.fromEntries(rows[0].map((key, index) => [key, row[index]])));
+  assert.equal(JSON.parse(objects[0].breakdown).dimension, 'status');
+  assert.deepEqual(objects.filter(row => row.record_type === 'dimension_period').map(row => [row.dimension_key, row.total]),
+    [['200', '0'], ['503', '1']]);
+  for (const invalid of ['seriesBy=actor', 'seriesBy=', 'seriesLimit=2', 'seriesBy=status&seriesLimit=0',
+    'seriesBy=status&seriesLimit=13', 'seriesBy=status&seriesLimit=1&seriesLimit=2']) {
+    assert.throws(() => parseAuditTrendQuery(new URLSearchParams(invalid), now), /无效/);
+  }
+  assert.throws(() => auditTrendReport(input, { ...query, seriesLimit: 99 }, now), /无效/);
+});
+
 test('weekly trend starts on Monday and filters entries before bucketing', () => {
   const query = parseAuditTrendQuery(new URLSearchParams('bucket=week&periods=1&outcome=failed'), now);
   const report = auditTrendReport([
