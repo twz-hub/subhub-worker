@@ -350,7 +350,7 @@ test('preset statistics support bounded filters and deterministic CSV export', (
   const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams('q=errors&minMatchingEntries=1&statusClass=5xx'));
   assert.deepEqual(query, { q: 'errors', minMatchingEntries: 1, minSuccessEntries: null,
     minRejectedEntries: null, minFailedEntries: null, outcome: null, statusClass: '5xx',
-    since: null, until: null, format: 'json' });
+    since: null, until: null, compare: null, format: 'json' });
   const report = auditFilterPresetStatistics(state, audit, now + 1, query);
   assert.equal(report.matchedPresets, 1);
   assert.deepEqual(report.statistics.map(item => item.id), ['server-errors']);
@@ -364,6 +364,14 @@ test('preset statistics support bounded filters and deterministic CSV export', (
     'since=2026-12-15T12%3A00%3A00.000Z&until=2026-12-15T11%3A00%3A00.000Z', 'q=errors&q=server']) {
     assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams(value)), /查询参数无效/);
   }
+  assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams('compare=previous')),
+    /查询参数无效/);
+  assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
+    'since=2026-12-15T00%3A00%3A00.000Z&until=2026-12-16T00%3A00%3A00.000Z&compare=other')),
+  /查询参数无效/);
+  assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
+    'since=2026-12-08T00%3A00%3A00.000Z&until=2026-12-16T00%3A00%3A00.000Z&compare=previous')),
+  /对比窗口不能超过七天/);
 });
 
 test('preset statistics filter by bounded per-outcome minimums in every output format', () => {
@@ -380,14 +388,14 @@ test('preset statistics filter by bounded per-outcome minimums in every output f
   const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
     'minSuccessEntries=1&minRejectedEntries=2&minFailedEntries=1&minMatchingEntries=4'));
   assert.deepEqual(query, { q: null, minMatchingEntries: 4, minSuccessEntries: 1, minRejectedEntries: 2,
-    minFailedEntries: 1, outcome: null, statusClass: null, since: null, until: null, format: 'json' });
+    minFailedEntries: 1, outcome: null, statusClass: null, since: null, until: null, compare: null, format: 'json' });
 
   const report = auditFilterPresetStatistics(state, audit, current, query);
   assert.equal(report.matchedPresets, 1);
   assert.deepEqual(report.statistics.map(item => item.id), ['all-actions']);
   assert.deepEqual(report.statistics[0].byOutcome, { success: 1, rejected: 2, failed: 1 });
   assert.deepEqual(report.filters, { q: null, minMatchingEntries: 4, minSuccessEntries: 1, minRejectedEntries: 2,
-    minFailedEntries: 1, outcome: null, statusClass: null, since: null, until: null });
+    minFailedEntries: 1, outcome: null, statusClass: null, since: null, until: null, compare: null });
   assert.equal(auditFilterPresetStatistics(state, audit, current, { ...query, minRejectedEntries: 3 }).matchedPresets, 0);
   assert.equal(auditFilterPresetStatistics(state, audit, current, { ...query, minFailedEntries: 0 }).matchedPresets, 1);
   assert.throws(() => auditFilterPresetStatistics(state, audit, current,
@@ -431,7 +439,7 @@ test('preset statistics constrain retained matches to inclusive UTC instants and
   assert.equal(lines[1].window.through, new Date(now).toISOString());
   const csv = auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'csv' }, now);
   const rows = csv.text.slice(1).trimEnd().split('\r\n').map(row => row.match(/"(?:[^"]|"")*"/g)?.length);
-  assert.deepEqual(rows, [20, 20, 20]);
+  assert.deepEqual(rows, [21, 21, 21]);
   const boundaryQuery = { ...query, since: new Date(now - 3).toISOString(), until: new Date(now - 3).toISOString() };
   assert.equal(auditFilterPresetStatistics(state, audit, now, boundaryQuery)
     .statistics[0].matchingEntries, 1);
@@ -443,6 +451,75 @@ test('preset statistics constrain retained matches to inclusive UTC instants and
   assert.deepEqual(recentReport.statistics[0].window, {
     from: new Date(now - 3 * 86_400_000).toISOString(), through: new Date(now).toISOString(),
   });
+});
+
+test('preset statistics compare adjacent equal UTC windows with consistent outcome deltas', () => {
+  const duration = 86_400_000;
+  const currentFrom = now - 3 * duration;
+  const currentThrough = currentFrom + duration;
+  const previousFrom = currentFrom - (duration + 1);
+  const state = updateAuditFilterPresets(null, create({ filters: { action: 'POST /api/nodes/import', actionPrefix: null,
+    outcome: null, status: null, statusClass: null, lookbackDays: null } }), now)!.state;
+  let audit = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 200 }, previousFrom);
+  audit = appendAuditLog(audit, { action: 'POST /api/nodes/import', status: 422 }, previousFrom + 1);
+  audit = appendAuditLog(audit, { action: 'POST /api/nodes/import', status: 422 }, currentFrom);
+  audit = appendAuditLog(audit, { action: 'POST /api/nodes/import', status: 500 }, currentThrough);
+  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
+    `since=${encodeURIComponent(new Date(currentFrom).toISOString())}&until=${encodeURIComponent(new Date(currentThrough).toISOString())}&compare=previous`), now);
+  const report = auditFilterPresetStatistics(state, audit, now, query);
+  const comparison = report.statistics[0].comparison;
+  assert.equal(comparison.complete, true);
+  assert.deepEqual(comparison.current, { matchingEntries: 2, byOutcome: { success: 0, rejected: 1, failed: 1 } });
+  assert.deepEqual(comparison.previous, { matchingEntries: 2, byOutcome: { success: 1, rejected: 1, failed: 0 } });
+  assert.deepEqual(comparison.delta, { matchingEntries: 0, byOutcome: { success: -1, rejected: 0, failed: 1 } });
+  assert.deepEqual(comparison.previousWindow, { from: new Date(previousFrom).toISOString(),
+    through: new Date(currentFrom - 1).toISOString() });
+
+  const json = JSON.parse(auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'json' }, now).text);
+  assert.deepEqual(json.statistics[0].comparison, comparison);
+  const ndjson = auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'ndjson' }, now).text
+    .trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjson[0].filters.compare, 'previous');
+  assert.deepEqual(ndjson[1].comparison, comparison);
+  const csv = auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'csv' }, now).text;
+  assert.match(csv.split('\r\n')[0], /"comparison"/);
+  assert.match(csv, /""method"":""previous_window"",""complete"":true/);
+});
+
+test('preset statistics withhold deltas when either comparison window is incomplete', () => {
+  const currentFrom = now - 6 * 86_400_000;
+  const state = updateAuditFilterPresets(null, create({ filters: { action: 'POST /api/nodes/import', actionPrefix: null,
+    outcome: null, status: null, statusClass: null, lookbackDays: null } }), now)!.state;
+  const audit = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, currentFrom);
+  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
+    `since=${encodeURIComponent(new Date(currentFrom).toISOString())}&until=${encodeURIComponent(new Date(currentFrom + 86_400_000).toISOString())}&compare=previous`), now);
+  const report = auditFilterPresetStatistics(state, audit, now, query);
+  assert.equal(report.statistics[0].comparison.complete, false);
+  assert.equal(report.statistics[0].comparison.reason, 'outside_retention');
+  assert.equal(report.statistics[0].comparison.delta, null);
+  assert.equal(Object.hasOwn(report.statistics[0].comparison, 'previous'), false);
+
+  const gapAudit = { version: 1, sequence: 3, entries: [
+    { id: 1, at: new Date(now - 2_500).toISOString(), actor: 'admin', action: 'POST /api/nodes/import', status: 422,
+      outcome: 'rejected' },
+    { id: 3, at: new Date(now - 1_500).toISOString(), actor: 'admin', action: 'POST /api/nodes/import', status: 422,
+      outcome: 'rejected' },
+  ] };
+  const gapQuery = parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
+    `since=${encodeURIComponent(new Date(now - 2_000).toISOString())}&until=${encodeURIComponent(new Date(now - 1_000).toISOString())}&compare=previous`), now);
+  const gapReport = auditFilterPresetStatistics(state, gapAudit, now, gapQuery);
+  assert.equal(gapReport.statistics[0].comparison.complete, false);
+  assert.equal(gapReport.statistics[0].comparison.reason, 'sequence_gap');
+  assert.equal(gapReport.statistics[0].comparison.delta, null);
+
+  const saturatedEntries = Array.from({ length: 200 }, (_value, index) => ({ id: index + 51,
+    at: new Date(now - 2_000 + index).toISOString(), actor: 'admin' as const,
+    action: 'POST /api/nodes/import', status: 422, outcome: 'rejected' as const }));
+  const saturated = auditFilterPresetStatistics(state, { version: 1, sequence: 250, entries: saturatedEntries }, now,
+    parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
+      `since=${encodeURIComponent(new Date(now - 2_500).toISOString())}&until=${encodeURIComponent(new Date(now - 2_000).toISOString())}&compare=previous`), now));
+  assert.equal(saturated.statistics[0].comparison.reason, 'audit_capacity');
+  assert.equal(saturated.statistics[0].comparison.delta, null);
 });
 
 test('preset bundles export only portable filters and never source revisions or timestamps', () => {

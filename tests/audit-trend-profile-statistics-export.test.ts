@@ -76,7 +76,7 @@ test('managed statistics views produce deterministic redacted and daily-only pro
   const input = report();
   const summaryJson = JSON.parse(auditTrendProfileStatisticsDownload(input, 'json', 'summary').text);
   assert.deepEqual(summaryJson.exportManifest, { schemaVersion: 1, view: 'summary', profileCount: 1,
-    dailyRows: 0, records: 1, omitsEventDetails: true });
+    matchingProfiles: 1, offset: 0, limit: 1, dailyRows: 0, records: 1, omitsEventDetails: true });
   assert.equal(summaryJson.statistics[0].lastMatch, undefined);
   assert.equal(summaryJson.statistics[0].dailyTrend.series, undefined);
   const summaryLines = auditTrendProfileStatisticsDownload(input, 'ndjson', 'summary').text.trimEnd().split('\n')
@@ -105,6 +105,7 @@ test('batch statistics exports preserve the distinct-event union and integrity p
   const json = JSON.parse(auditTrendProfileBatchStatisticsDownload(input, 'json').text);
   assert.equal(json.exportManifest.schemaVersion, 1);
   assert.equal(json.exportManifest.records, 2);
+  assert.equal(json.exportManifest.view, 'full');
   assert.equal(json.totals.total, 2);
   const ndjson = auditTrendProfileBatchStatisticsDownload(input, 'ndjson').text.trimEnd().split('\n').map(line => JSON.parse(line));
   assert.equal(ndjson[0].type, 'metadata');
@@ -112,5 +113,20 @@ test('batch statistics exports preserve the distinct-event union and integrity p
   assert.equal(ndjson.filter(row => row.type === 'daily').length, 2);
   const csv = auditTrendProfileBatchStatisticsDownload(input, 'csv').text;
   assert.equal(parseCsv(csv).filter(row => row[0] === 'daily').length, 2);
+  const summary = JSON.parse(auditTrendProfileBatchStatisticsDownload(input, 'json', 'summary').text);
+  assert.equal(summary.exportManifest.dailyRows, 0);
+  assert.equal(summary.series, undefined);
+  assert.equal(summary.totals.total, 2);
+  const summaryNdjson = auditTrendProfileBatchStatisticsDownload(input, 'ndjson', 'summary').text.trimEnd()
+    .split('\n').map(line => JSON.parse(line));
+  assert.equal(summaryNdjson.length, 1);
+  assert.equal(summaryNdjson[0].type, 'metadata');
+  const daily = JSON.parse(auditTrendProfileBatchStatisticsDownload(input, 'json', 'daily').text);
+  assert.equal(daily.totals, undefined);
+  assert.equal(daily.series.length, 2);
+  const dailyCsv = parseCsv(auditTrendProfileBatchStatisticsDownload(input, 'csv', 'daily').text);
+  assert.equal(dailyCsv[1][7], '');
+  assert.equal(dailyCsv.filter(row => row[0] === 'daily').length, 2);
   assert.throws(() => auditTrendProfileBatchStatisticsDownload(null, 'json'), /导出内容无效/);
+  assert.throws(() => auditTrendProfileBatchStatisticsDownload(input, 'json', 'compact' as 'full'), /导出内容无效/);
 });

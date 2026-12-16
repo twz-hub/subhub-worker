@@ -104,8 +104,23 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal(selectedStatisticsResponse.status, 200);
   const selectedStatistics = await selectedStatisticsResponse.json() as any;
   assert.deepEqual(selectedStatistics.statistics.map((item: any) => item.id), ['failed-imports']);
+  assert.equal(selectedStatistics.total, 1);
+  assert.deepEqual([selectedStatistics.offset, selectedStatistics.limit, selectedStatistics.nextOffset], [0, 32, null]);
   assert.deepEqual(selectedStatistics.filters, { days: 2, profileIds: ['failed-imports', 'missing'],
-    minMatchingEntries: 1, partial: null, trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, view: null });
+    minMatchingEntries: 1, maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null,
+    minFailedEntries: null, statusClass: null, minStatusEntries: null, partial: null,
+    trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, sortBy: null, order: null,
+    offset: 0, limit: 32, view: null });
+  const analyzedStatistics = await admin.read('/api/audit/trends/profiles/statistics?minRejectedEntries=1&statusClass=4xx&sortBy=name&order=asc&limit=1');
+  assert.equal(analyzedStatistics.status, 200);
+  const analyzed = await analyzedStatistics.json() as any;
+  assert.equal(analyzed.total, 1);
+  assert.deepEqual(analyzed.statistics.map((item: any) => item.id), ['failed-imports']);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minStatusEntries=1')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?sortBy=name&offset=32')).status, 200);
+  const emptyPage = await (await admin.read('/api/audit/trends/profiles/statistics?sortBy=name&offset=32')).json() as any;
+  assert.equal(emptyPage.statistics.length, 0);
+  assert.equal(emptyPage.total, 1);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?profileId=failed-imports&profileId=failed-imports')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minMatchingEntries=201')).status, 400);
   const partialFilter = selectedStatistics.statistics[0].partial ? 'partial' : 'complete';
@@ -168,6 +183,15 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   const batchLines = (await batchNdjson.text()).trimEnd().split('\n').map(line => JSON.parse(line));
   assert.equal(batchLines[0].type, 'metadata');
   assert.ok(batchLines.some((line: any) => line.type === 'daily' && line.total === 1));
+  const batchSummary = await admin.read('/api/audit/trends/profiles/batch-statistics?format=json&view=summary&profileId=failed-imports');
+  assert.equal(batchSummary.status, 200);
+  const batchSummaryReport = await batchSummary.json() as any;
+  assert.equal(batchSummaryReport.series, undefined);
+  assert.equal(batchSummaryReport.totals.total, 1);
+  assert.equal(batchSummaryReport.exportManifest.view, 'summary');
+  const batchDaily = await admin.read('/api/audit/trends/profiles/batch-statistics?format=json&view=daily&profileId=failed-imports');
+  assert.equal((await batchDaily.json() as any).totals, undefined);
+  assert.equal((await admin.read('/api/audit/trends/profiles/batch-statistics?view=summary')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/batch-statistics?days=8')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/batch-statistics?profileId=bad%20id')).status, 400);
   assert.equal((await user.read('/api/audit/trends/profiles/batch-statistics')).status, 403);
@@ -194,6 +218,48 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'delete', expectedStateRevision: 2,
     expectedRevision: 2, id: 'failed-imports' })).status, 200);
   assert.equal((await admin.read('/api/audit/trends?profileId=failed-imports')).status, 404);
+});
+
+test('trend profile bulk edits and deletions require confirmation and commit all revisions atomically', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  for (const [index, id] of ['alpha', 'beta'].entries()) {
+    const response = await admin.request('/api/audit/trends/profiles', { action: 'create', expectedStateRevision: index,
+      id, name: id.toUpperCase(), query: { bucket: 'day', periods: 2 } });
+    assert.equal(response.status, 200);
+  }
+  const staleUpdate = await admin.request('/api/audit/trends/profiles', { action: 'update-many',
+    expectedStateRevision: 2, confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 1, name: 'Alpha updated' },
+      { id: 'beta', expectedRevision: 9, query: { bucket: 'hour', periods: 2 } }] });
+  assert.equal(staleUpdate.status, 409);
+  const unchanged = await (await admin.read('/api/audit/trends/profiles?sortBy=id&order=asc')).json() as any;
+  assert.equal(unchanged.state.revision, 2);
+  assert.deepEqual(unchanged.state.profiles.map((profile: any) => [profile.id, profile.revision, profile.query.bucket]), [
+    ['alpha', 1, 'day'], ['beta', 1, 'day'],
+  ]);
+
+  const updated = await admin.request('/api/audit/trends/profiles', { action: 'update-many',
+    expectedStateRevision: 2, confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 1, name: 'Alpha updated' },
+      { id: 'beta', expectedRevision: 1, query: { bucket: 'hour', periods: 2 } }] });
+  assert.equal(updated.status, 200);
+  const updateBody = await updated.json() as any;
+  assert.equal(updateBody.state.revision, 3);
+  assert.deepEqual(updateBody.result.updated.map((profile: any) => [profile.id, profile.revision]), [['alpha', 2], ['beta', 2]]);
+  assert.equal((await user.request('/api/audit/trends/profiles', { action: 'delete-many', expectedStateRevision: 3,
+    confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 2 }] })).status, 403);
+
+  const staleDelete = await admin.request('/api/audit/trends/profiles', { action: 'delete-many', expectedStateRevision: 3,
+    confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 2 }, { id: 'beta', expectedRevision: 1 }] });
+  assert.equal(staleDelete.status, 409);
+  const stillPresent = await (await admin.read('/api/audit/trends/profiles?sortBy=id&order=asc')).json() as any;
+  assert.equal(stillPresent.state.profiles.length, 2);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'delete-many', expectedStateRevision: 3,
+    confirmed: false, profiles: [{ id: 'alpha', expectedRevision: 2 }] })).status, 400);
+  const deleted = await admin.request('/api/audit/trends/profiles', { action: 'delete-many', expectedStateRevision: 3,
+    confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 2 }, { id: 'beta', expectedRevision: 2 }] });
+  assert.equal(deleted.status, 200);
+  assert.equal(((await deleted.json() as any).state.revision), 4);
+  assert.equal(((await (await admin.read('/api/audit/trends/profiles')).json() as any).state.profiles.length), 0);
 });
 
 test('profile listing combines stored query constraints and stable pagination without changing the saved state', async () => {
@@ -273,6 +339,12 @@ test('profile definitions export portably and import preview/merge/replace use o
   assert.match(csv.headers.get('Content-Disposition') || '', /subhub-audit-trend-profiles\.csv/);
   assert.match(await csv.text(), /portable-one/);
   assert.ok(csv.headers.get('X-Subhub-Audit-Profile-Bundle-Bytes'));
+  const selectedBundle = await admin.read('/api/audit/trends/profiles/export?profileId=portable-one&format=json');
+  assert.equal(selectedBundle.status, 200);
+  assert.equal(selectedBundle.headers.get('X-Subhub-Audit-Profile-Bundle-Selected'), '1');
+  assert.deepEqual(((await selectedBundle.json() as any).profiles.map((profile: any) => profile.id)), ['portable-one']);
+  assert.equal((await admin.read('/api/audit/trends/profiles/export?profileId=missing')).status, 404);
+  assert.equal((await admin.read('/api/audit/trends/profiles/export?profileId=portable-one&profileId=portable-one')).status, 400);
 });
 
 test('trend profiles persist atomically in Durable Object storage and survive coordinator restart', async () => {

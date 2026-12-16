@@ -116,7 +116,17 @@ export interface AuditTrendProfileStatisticsQuery {
   trendMetric: AuditTrendProfileOutcome | null;
   profileIds: string[] | null;
   minMatchingEntries: number | null;
+  maxMatchingEntries: number | null;
+  minSuccessEntries: number | null;
+  minRejectedEntries: number | null;
+  minFailedEntries: number | null;
+  statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
+  minStatusEntries: number | null;
   partial: 'partial' | 'complete' | null;
+  sortBy: 'id' | 'name' | 'matchingEntries' | 'success' | 'rejected' | 'failed' | null;
+  order: 'asc' | 'desc' | null;
+  offset: number;
+  limit: number;
   format: 'json' | 'ndjson' | 'csv' | null;
   view: 'full' | 'summary' | 'daily' | null;
 }
@@ -127,6 +137,13 @@ export interface AuditTrendProfileBatchStatisticsQuery {
   days: number;
   profileIds: string[] | null;
   format: 'json' | 'ndjson' | 'csv' | null;
+  view: 'full' | 'summary' | 'daily' | null;
+}
+
+export interface AuditTrendProfileBundleExportQuery {
+  profileIds: string[] | null;
+  q: string | null;
+  format: 'json' | 'csv';
 }
 
 export interface AuditTrendProfileTrendEvaluation {
@@ -154,6 +171,8 @@ const portableProfileKeys = new Set(['id', 'name', 'query']);
 const createKeys = new Set(['action', 'expectedStateRevision', 'id', 'name', 'query']);
 const updateKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'query']);
 const deleteKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id']);
+const updateManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 'profiles']);
+const deleteManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 'profiles']);
 const importKeys = new Set(['action', 'expectedStateRevision', 'mode', 'confirmed', 'bundle']);
 const listQueryKeys = new Set(['q', 'bucket', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
   'statusClass', 'periods', 'periodsMin', 'periodsMax', 'compare', 'seriesBy', 'seriesLimit', 'seriesLimitMin', 'seriesLimitMax',
@@ -198,7 +217,8 @@ export function parseAuditTrendProfileStatisticsDays(params: URLSearchParams): n
 
 export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): AuditTrendProfileStatisticsQuery {
   const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints', 'trendMetric', 'profileId',
-    'minMatchingEntries', 'partial', 'format', 'view']);
+    'minMatchingEntries', 'maxMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
+    'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
   let invalidParam = false;
   params.forEach((_value, key) => {
     if (!allowed.has(key) || key !== 'profileId' && params.getAll(key).length !== 1) invalidParam = true;
@@ -229,10 +249,40 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   }
   const minMatchingEntries = minMatchingEntriesValue === null ? null : Number(minMatchingEntriesValue);
   if (minMatchingEntries !== null && minMatchingEntries > 200) invalid('审计趋势档案统计匹配数量无效');
+  const parseCountFilter = (key: string) => {
+    const value = params.get(key);
+    if (value !== null && !/^(?:0|[1-9]\d{0,2})$/.test(value)) invalid('审计趋势档案统计计数筛选无效');
+    const count = value === null ? null : Number(value);
+    if (count !== null && count > 200) invalid('审计趋势档案统计计数筛选无效');
+    return count;
+  };
+  const maxMatchingEntries = parseCountFilter('maxMatchingEntries');
+  const minSuccessEntries = parseCountFilter('minSuccessEntries');
+  const minRejectedEntries = parseCountFilter('minRejectedEntries');
+  const minFailedEntries = parseCountFilter('minFailedEntries');
+  if (maxMatchingEntries !== null && minMatchingEntries !== null && maxMatchingEntries < minMatchingEntries) {
+    invalid('审计趋势档案统计匹配数量范围无效');
+  }
+  const statusClassValue = params.get('statusClass');
+  if (statusClassValue !== null && !/^[2-5]xx$/.test(statusClassValue)) invalid('审计趋势档案统计状态类别无效');
+  const minStatusValue = params.get('minStatusEntries');
+  if (minStatusValue !== null && (!/^(?:[1-9]\d{0,2})$/.test(minStatusValue) || Number(minStatusValue) > 200 ||
+      statusClassValue === null)) invalid('审计趋势档案统计状态计数筛选无效');
+  const minStatusEntries = minStatusValue === null ? null : Number(minStatusValue);
   const partialValue = params.get('partial');
   if (partialValue !== null && partialValue !== 'partial' && partialValue !== 'complete') {
     invalid('审计趋势档案统计完整性筛选无效');
   }
+  const sortByValue = params.get('sortBy');
+  if (sortByValue !== null && !['id', 'name', 'matchingEntries', 'success', 'rejected', 'failed'].includes(sortByValue)) {
+    invalid('审计趋势档案统计排序字段无效');
+  }
+  const orderValue = params.get('order');
+  if (orderValue !== null && orderValue !== 'asc' && orderValue !== 'desc' ||
+      orderValue !== null && sortByValue === null) invalid('审计趋势档案统计排序顺序无效');
+  const offset = parseBoundedInteger(params.get('offset'), 0, AUDIT_TREND_PROFILE_LIMITS.profiles, 0);
+  const limit = parseBoundedInteger(params.get('limit'), AUDIT_TREND_PROFILE_LIMITS.profiles,
+    AUDIT_TREND_PROFILE_LIMITS.profiles, 1);
   const formatValue = params.get('format');
   if (formatValue !== null && formatValue !== 'json' && formatValue !== 'ndjson' && formatValue !== 'csv') {
     invalid('审计趋势档案统计格式无效');
@@ -245,12 +295,15 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   return { days, trendFilter: directionValue === null ? null : {
     direction: directionValue as AuditTrendProfileStatisticsDirection, thresholdPercentagePoints,
   }, trendMetric: metricValue as AuditTrendProfileOutcome | null, profileIds: profileIdValues.length === 0 ? null : profileIdValues,
-  minMatchingEntries, partial: partialValue as AuditTrendProfileStatisticsQuery['partial'],
+  minMatchingEntries, maxMatchingEntries, minSuccessEntries, minRejectedEntries, minFailedEntries,
+  statusClass: statusClassValue as AuditTrendProfileStatisticsQuery['statusClass'], minStatusEntries,
+  partial: partialValue as AuditTrendProfileStatisticsQuery['partial'], sortBy: sortByValue as AuditTrendProfileStatisticsQuery['sortBy'],
+  order: orderValue as AuditTrendProfileStatisticsQuery['order'], offset, limit,
   format: formatValue as AuditTrendProfileStatisticsQuery['format'], view: viewValue as AuditTrendProfileStatisticsQuery['view'] };
 }
 
 export function parseAuditTrendProfileBatchStatisticsQuery(params: URLSearchParams): AuditTrendProfileBatchStatisticsQuery {
-  const allowed = new Set(['days', 'profileId', 'format']);
+  const allowed = new Set(['days', 'profileId', 'format', 'view']);
   let invalidParam = false;
   params.forEach((_value, key) => {
     if (!allowed.has(key) || key !== 'profileId' && params.getAll(key).length !== 1) invalidParam = true;
@@ -266,8 +319,31 @@ export function parseAuditTrendProfileBatchStatisticsQuery(params: URLSearchPara
   if (formatValue !== null && formatValue !== 'json' && formatValue !== 'ndjson' && formatValue !== 'csv') {
     invalid('审计趋势档案批量统计格式无效');
   }
+  const viewValue = params.get('view');
+  if (viewValue !== null && (!['full', 'summary', 'daily'].includes(viewValue) || formatValue === null)) {
+    invalid('审计趋势档案批量统计导出视图无效');
+  }
   return { days, profileIds: profileIdValues.length === 0 ? null : profileIdValues,
-    format: formatValue as AuditTrendProfileBatchStatisticsQuery['format'] };
+    format: formatValue as AuditTrendProfileBatchStatisticsQuery['format'],
+    view: viewValue as AuditTrendProfileBatchStatisticsQuery['view'] };
+}
+
+export function parseAuditTrendProfileBundleExportQuery(params: URLSearchParams): AuditTrendProfileBundleExportQuery {
+  let invalidParam = false;
+  params.forEach((_value, key) => {
+    if (!['profileId', 'q', 'format'].includes(key) || key !== 'profileId' && params.getAll(key).length !== 1) {
+      invalidParam = true;
+    }
+  });
+  if (invalidParam) invalid('审计趋势档案导出参数无效');
+  const profileIds = params.getAll('profileId');
+  const q = params.get('q');
+  const format = params.get('format') ?? 'json';
+  if (profileIds.length > AUDIT_TREND_PROFILE_LIMITS.profiles || profileIds.some(id => !idPattern.test(id)) ||
+      new Set(profileIds).size !== profileIds.length ||
+      q !== null && (q.length < 1 || q.length > 128 || q.trim() !== q || /[\u0000-\u001f\u007f]/.test(q)) ||
+      format !== 'json' && format !== 'csv') invalid('审计趋势档案导出参数无效');
+  return { profileIds: profileIds.length ? profileIds : null, q, format: format as 'json' | 'csv' };
 }
 
 function parseTimestamp(value: string | null): number | null {
@@ -589,9 +665,28 @@ export function auditTrendProfileBundle(input: unknown, nowMs = Date.now()): Aud
     profiles: stored.state.profiles.map(profile => ({ id: profile.id, name: profile.name, query: profile.query })) }, nowMs);
 }
 
-export function auditTrendProfileBundleExport(input: unknown, format: 'json' | 'csv' = 'json', nowMs = Date.now()) {
+export function auditTrendProfileBundleExport(input: unknown, format: 'json' | 'csv' = 'json', nowMs = Date.now(),
+  query?: Omit<AuditTrendProfileBundleExportQuery, 'format'>) {
   if (format !== 'json' && format !== 'csv') invalid('审计趋势档案导出格式无效');
-  const bundle = auditTrendProfileBundle(input, nowMs);
+  let bundle = auditTrendProfileBundle(input, nowMs);
+  if (query !== undefined) {
+    if (!isRecord(query) || !onlyKeys(query, new Set(['profileIds', 'q'])) || query.q !== null &&
+        (typeof query.q !== 'string' || query.q.length < 1 || query.q.length > 128 || query.q.trim() !== query.q ||
+          /[\u0000-\u001f\u007f]/.test(query.q)) || query.profileIds !== null &&
+        (!validStatisticsProfileIds(query.profileIds) || query.profileIds.length > AUDIT_TREND_PROFILE_LIMITS.profiles)) {
+      invalid('审计趋势档案导出筛选无效');
+    }
+    const byId = new Map(bundle.profiles.map(profile => [profile.id, profile]));
+    if (query.profileIds !== null) {
+      const missing = query.profileIds.filter(id => !byId.has(id));
+      if (missing.length) throw new PublicError('审计趋势档案编号不存在');
+    }
+    const ids = query.profileIds === null ? null : new Set(query.profileIds);
+    const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
+    bundle = { ...bundle, profiles: bundle.profiles.filter(profile => (ids === null || ids.has(profile.id)) &&
+      (needle === null || profile.id.toLocaleLowerCase('en-US').includes(needle) ||
+        profile.name.toLocaleLowerCase('en-US').includes(needle))) };
+  }
   let text: string;
   if (format === 'json') text = JSON.stringify(bundle);
   else {
@@ -601,7 +696,8 @@ export function auditTrendProfileBundleExport(input: unknown, format: 'json' | '
   }
   if (utf8Bytes(text) > AUDIT_TREND_PROFILE_LIMITS.bundleBytes) invalid('审计趋势档案导出超过大小上限');
   return { filename: `subhub-audit-trend-profiles.${format}`,
-    contentType: format === 'json' ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8', text };
+    contentType: format === 'json' ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8',
+    selectedCount: bundle.profiles.length, text };
 }
 
 export function previewAuditTrendProfileBundleImport(
@@ -839,6 +935,47 @@ export function limitAuditTrendProfileStatisticsDays(
   return { ...statistics, ...(trendFilter === null ? {} : { trendFilter: { ...trendFilter } }), statistics: result };
 }
 
+type SelectableTrendProfileStatistics = {
+  id: string;
+  name: string;
+  matchingEntries: number;
+  partial: boolean;
+  byOutcome: { success: number; rejected: number; failed: number };
+  byStatus: Array<{ key: string; count: number }>;
+};
+
+export function selectAuditTrendProfileStatistics<Profile extends SelectableTrendProfileStatistics>(
+  profiles: Profile[], query: AuditTrendProfileStatisticsQuery,
+) {
+  const selected = profiles.filter(profile =>
+    (query.profileIds === null || query.profileIds.includes(profile.id)) &&
+    (query.minMatchingEntries === null || profile.matchingEntries >= query.minMatchingEntries) &&
+    (query.maxMatchingEntries === null || profile.matchingEntries <= query.maxMatchingEntries) &&
+    (query.minSuccessEntries === null || profile.byOutcome.success >= query.minSuccessEntries) &&
+    (query.minRejectedEntries === null || profile.byOutcome.rejected >= query.minRejectedEntries) &&
+    (query.minFailedEntries === null || profile.byOutcome.failed >= query.minFailedEntries) &&
+    (query.statusClass === null || profile.byStatus.filter(row => row.key.startsWith(query.statusClass![0]))
+      .reduce((total, row) => total + row.count, 0) >= (query.minStatusEntries ?? 1)) &&
+    (query.partial === null || profile.partial === (query.partial === 'partial')));
+  if (query.sortBy !== null) {
+    const direction = query.order === 'desc' ? -1 : 1;
+    selected.sort((left, right) => {
+      const field = query.sortBy!;
+      const leftValue = field === 'id' ? left.id : field === 'name' ? left.name :
+        field === 'matchingEntries' ? left.matchingEntries : left.byOutcome[field];
+      const rightValue = field === 'id' ? right.id : field === 'name' ? right.name :
+        field === 'matchingEntries' ? right.matchingEntries : right.byOutcome[field];
+      const comparison = typeof leftValue === 'string' && typeof rightValue === 'string'
+        ? leftValue.localeCompare(rightValue, 'en') : Number(leftValue) - Number(rightValue);
+      return comparison === 0 ? left.id.localeCompare(right.id, 'en') : comparison * direction;
+    });
+  }
+  const total = selected.length;
+  const page = selected.slice(query.offset, query.offset + query.limit);
+  return { statistics: page, total, offset: query.offset, limit: query.limit,
+    nextOffset: query.offset + page.length < total ? query.offset + page.length : null };
+}
+
 function roundedPercentage(value: number): number {
   return Math.round(value * 10) / 10;
 }
@@ -925,9 +1062,10 @@ export function updateAuditTrendProfiles(input: unknown, command: unknown, nowMs
   const read = readAuditTrendProfiles(input, nowMs);
   if (read.degraded) throw new PublicError('审计趋势档案存储损坏，拒绝写入');
   if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 || !isRecord(command) ||
-      !['create', 'update', 'delete', 'import'].includes(String(command.action))) invalid();
-  const action = command.action as 'create' | 'update' | 'delete' | 'import';
-  const allowed = action === 'create' ? createKeys : action === 'update' ? updateKeys : action === 'delete' ? deleteKeys : importKeys;
+      !['create', 'update', 'delete', 'update-many', 'delete-many', 'import'].includes(String(command.action))) invalid();
+  const action = command.action as 'create' | 'update' | 'delete' | 'update-many' | 'delete-many' | 'import';
+  const allowed = action === 'create' ? createKeys : action === 'update' ? updateKeys : action === 'delete' ? deleteKeys :
+    action === 'update-many' ? updateManyKeys : action === 'delete-many' ? deleteManyKeys : importKeys;
   if (!onlyKeys(command, allowed)) invalid();
   const state = read.state;
   if (expectedRevision(command.expectedStateRevision) !== state.revision) {
@@ -953,6 +1091,68 @@ export function updateAuditTrendProfiles(input: unknown, command: unknown, nowMs
       profiles: mode === 'merge' ? [...state.profiles, ...imported] : imported };
     return { state: next, result: { action, mode, addedIds: preview.addedIds, updatedIds: preview.updatedIds,
       removedIds: preview.removedIds, stateRevision: next.revision } };
+  }
+  if (action === 'update-many') {
+    if (command.confirmed !== true || !Array.isArray(command.profiles) || command.profiles.length < 1 ||
+        command.profiles.length > AUDIT_TREND_PROFILE_LIMITS.profiles) invalid('批量更新审计趋势档案必须确认并限制在 1–32 项');
+    const requests = command.profiles.map(value => {
+      if (!isRecord(value) || !onlyKeys(value, new Set(['id', 'expectedRevision', 'name', 'query'])) ||
+          typeof value.id !== 'string' || !idPattern.test(value.id) || !isItemRevision(value.expectedRevision) ||
+          !Object.hasOwn(value, 'name') && !Object.hasOwn(value, 'query')) invalid('批量更新审计趋势档案参数无效');
+      const name = Object.hasOwn(value, 'name') ? value.name : undefined;
+      const query = Object.hasOwn(value, 'query') ? normalizeAuditTrendProfileQuery(value.query, nowMs) : undefined;
+      if (name !== undefined && !validName(name)) invalid('批量更新审计趋势档案名称无效');
+      return { id: value.id, expectedRevision: Number(value.expectedRevision), name, query };
+    });
+    if (new Set(requests.map(request => request.id)).size !== requests.length) {
+      invalid('批量更新审计趋势档案包含重复编号');
+    }
+    const changed: AuditTrendProfile[] = [];
+    const unchangedIds: string[] = [];
+    const replacements = new Map<string, AuditTrendProfile>();
+    for (const request of requests) {
+      const current = state.profiles.find(profile => profile.id === request.id);
+      if (!current) throw new PublicError('审计趋势档案编号不存在');
+      if (current.revision !== request.expectedRevision) throw new PublicError('审计趋势档案版本冲突');
+      const name = request.name === undefined ? current.name : request.name;
+      const query = request.query === undefined ? current.query : request.query;
+      if (name === current.name && JSON.stringify(query) === JSON.stringify(current.query)) {
+        unchangedIds.push(current.id);
+        continue;
+      }
+      if (current.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计趋势档案版本已达上限');
+      const updated: AuditTrendProfile = { ...current, name, query, revision: current.revision + 1, updatedAt: nowMs };
+      changed.push(updated);
+      replacements.set(updated.id, updated);
+    }
+    if (!changed.length) throw new PublicError('审计趋势档案没有任何变更');
+    const next: AuditTrendProfilesState = { version: 1, revision: state.revision + 1,
+      profiles: state.profiles.map(profile => replacements.get(profile.id) ?? profile) };
+    return { state: next, result: { action, updated: changed, unchangedIds, stateRevision: next.revision } };
+  }
+  if (action === 'delete-many') {
+    if (command.confirmed !== true || !Array.isArray(command.profiles) || command.profiles.length < 1 ||
+        command.profiles.length > AUDIT_TREND_PROFILE_LIMITS.profiles) invalid('批量删除审计趋势档案必须确认并限制在 1–32 项');
+    const requests = command.profiles.map(value => {
+      if (!isRecord(value) || !onlyKeys(value, new Set(['id', 'expectedRevision'])) ||
+          typeof value.id !== 'string' || !idPattern.test(value.id) || !isItemRevision(value.expectedRevision)) {
+        invalid('批量删除审计趋势档案参数无效');
+      }
+      return { id: value.id, expectedRevision: Number(value.expectedRevision) };
+    });
+    if (new Set(requests.map(request => request.id)).size !== requests.length) {
+      invalid('批量删除审计趋势档案包含重复编号');
+    }
+    const deleted = requests.map(request => {
+      const current = state.profiles.find(profile => profile.id === request.id);
+      if (!current) throw new PublicError('审计趋势档案编号不存在');
+      if (current.revision !== request.expectedRevision) throw new PublicError('审计趋势档案版本冲突');
+      return current;
+    });
+    const deletedIds = new Set(deleted.map(profile => profile.id));
+    const next: AuditTrendProfilesState = { version: 1, revision: state.revision + 1,
+      profiles: state.profiles.filter(profile => !deletedIds.has(profile.id)) };
+    return { state: next, result: { action, deleted, stateRevision: next.revision } };
   }
   if (typeof command.id !== 'string' || command.id.length > AUDIT_TREND_PROFILE_LIMITS.idLength || !idPattern.test(command.id)) invalid();
 

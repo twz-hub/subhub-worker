@@ -39,8 +39,11 @@ function csvCell(value: unknown): string {
 
 function statisticsManifest(input: StatisticsReport, view: AuditTrendProfileStatisticsView) {
   const dailyRows = view === 'summary' ? 0 : input.statistics.reduce((total, profile) => total + profile.dailyTrend.series.length, 0);
-  return { schemaVersion: 1, view, profileCount: input.statistics.length, dailyRows,
-    records: input.statistics.length + dailyRows, omitsEventDetails: view !== 'full' };
+  return { schemaVersion: 1, view, profileCount: input.statistics.length,
+    matchingProfiles: Number.isSafeInteger(input.total) ? input.total : input.statistics.length,
+    offset: Number.isSafeInteger(input.offset) ? input.offset : 0,
+    limit: Number.isSafeInteger(input.limit) ? input.limit : input.statistics.length,
+    dailyRows, records: input.statistics.length + dailyRows, omitsEventDetails: view !== 'full' };
 }
 
 function profileProjection(profile: StatisticsRecord, view: AuditTrendProfileStatisticsView): Record<string, unknown> {
@@ -117,27 +120,36 @@ function validBatchStatistics(input: unknown): input is BatchStatistics {
       Number(row.total) >= 0 && isRecord(row.byOutcome) && Array.isArray(row.byStatus) && Array.isArray(row.byAction));
 }
 
-export function auditTrendProfileBatchStatisticsDownload(input: unknown, format: AuditTrendProfileStatisticsFormat) {
-  if (!validBatchStatistics(input) || !['json', 'ndjson', 'csv'].includes(format)) {
+export function auditTrendProfileBatchStatisticsDownload(input: unknown, format: AuditTrendProfileStatisticsFormat,
+  view: AuditTrendProfileStatisticsView = 'full') {
+  if (!validBatchStatistics(input) || !['json', 'ndjson', 'csv'].includes(format) ||
+      !['full', 'summary', 'daily'].includes(view)) {
     throw new PublicError('审计趋势档案批量统计导出内容无效');
   }
-  const exportManifest = { schemaVersion: 1, records: input.series.length, matchedEntries: input.coverage &&
-    isRecord(input.coverage) ? input.coverage.matchedEntries : null };
+  const dailyRows = view === 'summary' ? 0 : input.series.length;
+  const exportManifest = { schemaVersion: 1, view, records: dailyRows, dailyRows,
+    profileCount: isRecord(input.selection) && Number.isSafeInteger(input.selection.profileCount)
+      ? input.selection.profileCount : null,
+    matchedEntries: input.coverage && isRecord(input.coverage) ? input.coverage.matchedEntries : null };
   const base = 'subhub-audit-trend-profile-batch-statistics';
+  const projected: Record<string, unknown> = { ...input };
+  if (view === 'summary') delete projected.series;
+  if (view === 'daily') delete projected.totals;
   if (format === 'json') return { format, filename: `${base}.json`, contentType: 'application/json; charset=utf-8',
-    text: JSON.stringify({ ...input, exportManifest }) };
+    text: JSON.stringify({ ...projected, exportManifest }) };
   if (format === 'ndjson') {
-    const { series, ...metadata } = input;
+    const { series = [], ...metadata } = projected as BatchStatistics;
     return { format, filename: `${base}.ndjson`, contentType: 'application/x-ndjson; charset=utf-8',
       text: [JSON.stringify({ type: 'metadata', ...metadata, exportManifest }),
-        ...series.map(row => JSON.stringify({ type: 'daily', ...row }))].join('\n') + '\n' };
+        ...(view === 'summary' ? [] : series.map(row => JSON.stringify({ type: 'daily', ...row })))].join('\n') + '\n' };
   }
   const columns = ['record_type', 'generated_at', 'scope', 'semantics', 'window', 'selection', 'export_manifest',
-    'period', 'from', 'through', 'total', 'by_outcome', 'by_status', 'by_action', 'partial', 'coverage'];
+    'totals', 'period', 'from', 'through', 'total', 'by_outcome', 'by_status', 'by_action', 'partial', 'coverage'];
   const csvRow = (record: Record<string, unknown>) => `${columns.map(column => csvCell(record[column])).join(',')}\r\n`;
   const text = '\uFEFF' + columns.map(csvCell).join(',') + '\r\n' + csvRow({ record_type: 'metadata',
     generated_at: input.generatedAt, scope: input.scope, semantics: input.semantics, window: input.window,
-    selection: input.selection, export_manifest: exportManifest, coverage: input.coverage }) + input.series.map(row => csvRow({
+    selection: input.selection, export_manifest: exportManifest, totals: view === 'daily' ? null : input.totals,
+    coverage: input.coverage }) + (view === 'summary' ? [] : input.series).map(row => csvRow({
     record_type: 'daily', period: row.period, from: row.from, through: row.through, total: row.total,
     by_outcome: row.byOutcome, by_status: row.byStatus, by_action: row.byAction, partial: row.partial,
   })).join('');

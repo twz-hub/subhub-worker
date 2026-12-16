@@ -839,7 +839,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         auditTrendProfileBatchStatistics: async (profileIds, days) => {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
           return auditTrendProfileBatchStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog,
-            { profileIds, days, format: null });
+            { profileIds, days, format: null, view: null });
         },
         updateAuditTrendProfiles: async command => {
           const result = await ctx.storage.transaction(async transaction => {

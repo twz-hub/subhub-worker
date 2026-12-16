@@ -25,7 +25,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 const { applicationFetch } = await import('../src/application');
 
 const secret = 'synthetic-audit-presets-secret-at-least-32-characters';
-const now = Date.parse('2026-12-16T12:00:00.000Z');
+const now = Date.now() - 60_000;
 function fixture(role: 'admin' | 'user') {
   let state: unknown;
   let shareState: unknown;
@@ -174,6 +174,20 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.equal(statisticsLines[0].type, 'metadata');
   assert.ok(statisticsLines.length > 1 && statisticsLines.slice(1).every(line => line.type === 'statistic'));
   assert.ok(statisticsLines.slice(1).some(line => line.id === 'failed-imports' && line.matchingEntries === 1));
+  const compareParams = new URLSearchParams({ since: new Date(now - 1000).toISOString(), until: new Date(now).toISOString(),
+    compare: 'previous' });
+  const comparedStatistics = await admin.read(`/api/audit/filter-presets/statistics?${compareParams}`);
+  assert.equal(comparedStatistics.status, 200);
+  const comparedReport = await comparedStatistics.json() as any;
+  assert.equal(comparedReport.filters.compare, 'previous');
+  assert.equal(comparedReport.statistics[0].comparison.complete, true);
+  assert.deepEqual(comparedReport.statistics[0].comparison.delta, { matchingEntries: 1,
+    byOutcome: { success: 0, rejected: 1, failed: 0 } });
+  const comparedCsv = await admin.read(`/api/audit/filter-presets/statistics?${new URLSearchParams({
+    since: new Date(now - 1000).toISOString(), until: new Date(now).toISOString(), compare: 'previous', format: 'csv' })}`);
+  assert.equal(comparedCsv.status, 200);
+  assert.match(await comparedCsv.text(), /"comparison"/);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?compare=previous')).status, 400);
   assert.equal((await user.read('/api/audit/filter-presets/statistics')).status, 403);
   assert.equal((await admin.read('/api/audit/filter-presets/statistics?unexpected=1')).status, 400);
 

@@ -3,9 +3,9 @@ import test from 'node:test';
 import { auditTrendProfileBatchStatistics, auditTrendProfileBundleExport, auditTrendProfileQueryParams,
   auditTrendProfileStatistics, filterAuditTrendProfiles, evaluateAuditTrendProfileDailyTrend,
   limitAuditTrendProfileStatisticsDays, normalizeAuditTrendProfileQuery, parseAuditTrendProfileBatchStatisticsQuery,
-  parseAuditTrendProfileBundle, parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsDays,
-  parseAuditTrendProfileStatisticsQuery, previewAuditTrendProfileBundleImport,
-  readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+  parseAuditTrendProfileBundle, parseAuditTrendProfileBundleExportQuery, parseAuditTrendProfileListQuery,
+  parseAuditTrendProfileStatisticsDays, parseAuditTrendProfileStatisticsQuery, previewAuditTrendProfileBundleImport,
+  readAuditTrendProfiles, selectAuditTrendProfileStatistics, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
 const create = (overrides: Record<string, unknown> = {}) => ({ action: 'create', expectedStateRevision: 0,
@@ -40,6 +40,41 @@ test('trend profile mutations require current state and item revisions and rejec
     expectedRevision: 2, id: 'failed-imports' }, now + 2)!;
   assert.deepEqual(deleted.state.profiles, []);
   assert.equal(deleted.state.revision, 3);
+});
+
+test('bulk trend profile updates and deletes validate every target before a single revision commit', () => {
+  let state: any = updateAuditTrendProfiles(null, create({ id: 'alpha', name: 'Alpha' }), now)!.state;
+  state = updateAuditTrendProfiles(state, create({ action: 'create', expectedStateRevision: 1,
+    id: 'beta', name: 'Beta' }), now + 1)!.state;
+  const beforeConflict = structuredClone(state);
+  assert.throws(() => updateAuditTrendProfiles(state, { action: 'update-many', expectedStateRevision: 2,
+    confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 1, name: 'Alpha changed' },
+      { id: 'beta', expectedRevision: 2, name: 'Beta changed' }] }, now + 2), /版本冲突/);
+  assert.deepEqual(state, beforeConflict);
+
+  const updated = updateAuditTrendProfiles(state, { action: 'update-many', expectedStateRevision: 2,
+    confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 1, name: 'Alpha changed' },
+      { id: 'beta', expectedRevision: 1, query: { bucket: 'hour', periods: 4 } }] }, now + 2)!;
+  assert.equal(updated.state.revision, 3);
+  assert.deepEqual(updated.result.updated.map((profile: any) => [profile.id, profile.revision]), [['alpha', 2], ['beta', 2]]);
+  assert.deepEqual(updated.state.profiles.map((profile: any) => [profile.id, profile.name, profile.query.bucket]), [
+    ['alpha', 'Alpha changed', 'day'], ['beta', 'Beta', 'hour'],
+  ]);
+
+  const beforeDeleteConflict = structuredClone(updated.state);
+  assert.throws(() => updateAuditTrendProfiles(updated.state, { action: 'delete-many', expectedStateRevision: 3,
+    confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 2 }, { id: 'beta', expectedRevision: 1 }] }, now + 3), /版本冲突/);
+  assert.deepEqual(updated.state, beforeDeleteConflict);
+  const deleted = updateAuditTrendProfiles(updated.state, { action: 'delete-many', expectedStateRevision: 3,
+    confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 2 }, { id: 'beta', expectedRevision: 2 }] }, now + 3)!;
+  assert.equal(deleted.state.revision, 4);
+  assert.deepEqual(deleted.state.profiles, []);
+  assert.deepEqual(deleted.result.deleted.map((profile: any) => profile.id), ['alpha', 'beta']);
+  assert.throws(() => updateAuditTrendProfiles(state, { action: 'delete-many', expectedStateRevision: 2,
+    confirmed: false, profiles: [{ id: 'alpha', expectedRevision: 1 }] }, now + 4), /确认/);
+  assert.throws(() => updateAuditTrendProfiles(state, { action: 'update-many', expectedStateRevision: 2,
+    confirmed: true, profiles: [{ id: 'alpha', expectedRevision: 1, name: 'Same' },
+      { id: 'alpha', expectedRevision: 1, name: 'Duplicate' }] }, now + 4), /重复编号/);
 });
 
 test('trend profiles reject conflicting filters, unknown properties and corrupted state', () => {
@@ -301,27 +336,40 @@ test('trend profile statistics day query is strict and defaults to retention max
 
 test('trend profile statistics query validates a bounded failure-rate direction filter', () => {
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams()), { days: 7, trendFilter: null,
-    trendMetric: null, profileIds: null, minMatchingEntries: null, partial: null, format: null, view: null });
+    trendMetric: null, profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
+    minRejectedEntries: null, minFailedEntries: null, statusClass: null, minStatusEntries: null, partial: null,
+    sortBy: null, order: null, offset: 0, limit: 32, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
     'days=3&trendDirection=rising&thresholdPercentagePoints=25')),
   { days: 3, trendFilter: { direction: 'rising', thresholdPercentagePoints: 25 },
-    trendMetric: null, profileIds: null, minMatchingEntries: null, partial: null, format: null, view: null });
+    trendMetric: null, profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
+    minRejectedEntries: null, minFailedEntries: null, statusClass: null, minStatusEntries: null, partial: null,
+    sortBy: null, order: null, offset: 0, limit: 32, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendDirection=unknown')),
     { days: 7, trendFilter: { direction: 'unknown', thresholdPercentagePoints: 0 },
-      trendMetric: null, profileIds: null, minMatchingEntries: null, partial: null, format: null, view: null });
+      trendMetric: null, profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
+      minRejectedEntries: null, minFailedEntries: null, statusClass: null, minStatusEntries: null, partial: null,
+      sortBy: null, order: null, offset: 0, limit: 32, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
     'profileId=profile_a&profileId=profile-b&minMatchingEntries=0&partial=partial&format=ndjson&trendDirection=falling&thresholdPercentagePoints=10')),
   { days: 7, trendFilter: { direction: 'falling', thresholdPercentagePoints: 10 },
-    trendMetric: null, profileIds: ['profile_a', 'profile-b'], minMatchingEntries: 0, partial: 'partial', format: 'ndjson', view: null });
+    trendMetric: null, profileIds: ['profile_a', 'profile-b'], minMatchingEntries: 0, maxMatchingEntries: null,
+    minSuccessEntries: null, minRejectedEntries: null, minFailedEntries: null, statusClass: null, minStatusEntries: null,
+    partial: 'partial', sortBy: null, order: null, offset: 0, limit: 32, format: 'ndjson', view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendMetric=success&format=csv&view=summary')),
     { days: 7, trendFilter: null, trendMetric: 'success', profileIds: null, minMatchingEntries: null,
-      partial: null, format: 'csv', view: 'summary' });
+      maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null, minFailedEntries: null,
+      statusClass: null, minStatusEntries: null, partial: null, sortBy: null, order: null, offset: 0, limit: 32,
+      format: 'csv', view: 'summary' });
   assert.equal(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('minMatchingEntries=200&partial=complete&format=csv'))
     .minMatchingEntries, 200);
   for (const value of ['trendDirection=up', 'thresholdPercentagePoints=1', 'trendDirection=stable&thresholdPercentagePoints=101',
     'trendDirection=rising&trendDirection=falling', 'days=2&days=3', 'raw=1',
     'profileId=', 'profileId=bad%20id', 'profileId=profile-a&profileId=profile-a',
     'minMatchingEntries=-1', 'minMatchingEntries=201', 'minMatchingEntries=01',
+    'maxMatchingEntries=2&minMatchingEntries=3', 'minFailedEntries=201', 'minStatusEntries=1',
+    'statusClass=6xx', 'statusClass=4xx&minStatusEntries=201', 'order=desc', 'sortBy=unknown',
+    'offset=33', 'limit=0',
     'partial=unknown', 'format=xml', 'format=json&format=csv', 'trendMetric=timeout', 'view=summary', 'format=csv&view=compact']) {
     assert.throws(() => parseAuditTrendProfileStatisticsQuery(new URLSearchParams(value)));
   }
@@ -331,13 +379,39 @@ test('trend profile statistics query validates a bounded failure-rate direction 
   assert.throws(() => parseAuditTrendProfileStatisticsQuery(maximumProfileIds));
 });
 
+test('trend profile statistics selection combines count, HTTP-class, completeness and stable page filters', () => {
+  const profiles = [
+    { id: 'beta', name: 'Beta', matchingEntries: 4, partial: false,
+      byOutcome: { success: 1, rejected: 2, failed: 1 }, byStatus: [{ key: '422', count: 2 }, { key: '503', count: 2 }] },
+    { id: 'alpha', name: 'Alpha', matchingEntries: 4, partial: true,
+      byOutcome: { success: 0, rejected: 1, failed: 3 }, byStatus: [{ key: '503', count: 3 }] },
+    { id: 'quiet', name: 'Quiet', matchingEntries: 0, partial: false,
+      byOutcome: { success: 0, rejected: 0, failed: 0 }, byStatus: [] },
+  ];
+  const query = parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
+    'minMatchingEntries=2&maxMatchingEntries=4&minFailedEntries=1&statusClass=5xx&minStatusEntries=2&sortBy=failed&order=desc&limit=1'));
+  const selected = selectAuditTrendProfileStatistics(profiles, query);
+  assert.equal(selected.total, 2);
+  assert.equal(selected.offset, 0);
+  assert.equal(selected.nextOffset, 1);
+  assert.deepEqual(selected.statistics.map(profile => profile.id), ['alpha']);
+  const next = selectAuditTrendProfileStatistics(profiles, { ...query, offset: 1 });
+  assert.deepEqual(next.statistics.map(profile => profile.id), ['beta']);
+  const completeOnly = selectAuditTrendProfileStatistics(profiles,
+    parseAuditTrendProfileStatisticsQuery(new URLSearchParams('partial=complete&minSuccessEntries=1')));
+  assert.deepEqual(completeOnly.statistics.map(profile => profile.id), ['beta']);
+});
+
 test('batch statistics query strictly bounds profile selection and export formats', () => {
   assert.deepEqual(parseAuditTrendProfileBatchStatisticsQuery(new URLSearchParams()),
-    { days: 7, profileIds: null, format: null });
+    { days: 7, profileIds: null, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileBatchStatisticsQuery(new URLSearchParams(
     'days=3&profileId=profile_a&profileId=profile-b&format=ndjson')),
-  { days: 3, profileIds: ['profile_a', 'profile-b'], format: 'ndjson' });
-  for (const value of ['days=0', 'days=8', 'format=xml', 'profileId=', 'profileId=a&profileId=a', 'raw=1']) {
+  { days: 3, profileIds: ['profile_a', 'profile-b'], format: 'ndjson', view: null });
+  assert.deepEqual(parseAuditTrendProfileBatchStatisticsQuery(new URLSearchParams('format=csv&view=summary')),
+    { days: 7, profileIds: null, format: 'csv', view: 'summary' });
+  for (const value of ['days=0', 'days=8', 'format=xml', 'profileId=', 'profileId=a&profileId=a', 'raw=1',
+    'view=summary', 'format=csv&view=compact', 'format=csv&view=summary&view=daily']) {
     assert.throws(() => parseAuditTrendProfileBatchStatisticsQuery(new URLSearchParams(value)));
   }
   const maximumProfileIds = new URLSearchParams(Array.from({ length: 32 }, (_value, index) => ['profileId', `profile-${index}`]));
@@ -458,11 +532,26 @@ test('trend profile v1 bundles export only canonical definitions with determinis
   assert.equal(csv.text, sameCsv.text);
   assert.equal(json.filename, 'subhub-audit-trend-profiles.json');
   assert.equal(csv.contentType, 'text/csv; charset=utf-8');
+  assert.equal(json.selectedCount, 2);
   assert.ok(csv.text.startsWith('\uFEFFid,name,query_json\r\n'));
   assert.doesNotMatch(json.text, /revision|createdAt|updatedAt|generatedAt|matchingEntries/);
   const bundle = parseAuditTrendProfileBundle(json.text, now);
   assert.deepEqual(bundle.profiles.map(profile => profile.id), ['a-first', 'z-last']);
   assert.deepEqual(Object.keys(bundle.profiles[0]), ['id', 'name', 'query']);
+  const selectedQuery = parseAuditTrendProfileBundleExportQuery(new URLSearchParams('profileId=z-last&q=Profile'));
+  assert.deepEqual(selectedQuery, { profileIds: ['z-last'], q: 'Profile', format: 'json' });
+  const selectedExport = auditTrendProfileBundleExport(first, selectedQuery.format, now,
+    { profileIds: selectedQuery.profileIds, q: selectedQuery.q });
+  assert.equal(selectedExport.selectedCount, 1);
+  assert.deepEqual(parseAuditTrendProfileBundle(selectedExport.text, now).profiles.map(profile => profile.id), ['z-last']);
+  const nameExport = auditTrendProfileBundleExport(first, 'json', now, { profileIds: null, q: 'first' });
+  assert.deepEqual(parseAuditTrendProfileBundle(nameExport.text, now).profiles.map(profile => profile.id), ['a-first']);
+  assert.throws(() => auditTrendProfileBundleExport(first, 'json', now, { profileIds: ['missing'], q: null }), /编号不存在/);
+  for (const value of ['format=xml', 'profileId=bad%20id', 'profileId=z-last&profileId=z-last']) {
+    assert.throws(() => parseAuditTrendProfileBundleExportQuery(new URLSearchParams(value)));
+  }
+  const tooManyIds = new URLSearchParams(Array.from({ length: 33 }, (_value, index) => ['profileId', `profile-${index}`]));
+  assert.throws(() => parseAuditTrendProfileBundleExportQuery(tooManyIds));
   assert.deepEqual(Object.keys(bundle), ['version', 'scope', 'profiles']);
   assert.equal(bundle.version, 1);
   const imported = updateAuditTrendProfiles(null, { action: 'import', mode: 'merge', expectedStateRevision: 0, bundle }, now + 1)!;
