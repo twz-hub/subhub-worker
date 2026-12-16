@@ -311,20 +311,29 @@ test('preset batch deletion requires admin confirmation and uses one optimistic 
       id, name: `Delete ${id}`, filters: { statusClass: '5xx' } });
     assert.equal(created.status, 200);
   }
-  const command = { action: 'delete-many', expectedStateRevision: 2, confirmed: true,
-    presets: [{ id: 'delete-beta', expectedRevision: 1 }, { id: 'delete-alpha', expectedRevision: 1 }] };
+  const updated = await admin.request('/api/audit/filter-presets', { action: 'update-many', expectedStateRevision: 2,
+    confirmed: true, presets: [{ id: 'delete-beta', expectedRevision: 1, name: 'Updated beta' },
+      { id: 'delete-alpha', expectedRevision: 1, filters: { status: 503 } }] });
+  assert.equal(updated.status, 200);
+  const updatedBody = await updated.json() as any;
+  assert.equal(updatedBody.state.revision, 3);
+  assert.deepEqual(updatedBody.result.updated.map((preset: any) => [preset.id, preset.revision]), [
+    ['delete-beta', 2], ['delete-alpha', 2],
+  ]);
+  const command = { action: 'delete-many', expectedStateRevision: 3, confirmed: true,
+    presets: [{ id: 'delete-beta', expectedRevision: 2 }, { id: 'delete-alpha', expectedRevision: 2 }] };
   assert.equal((await user.request('/api/audit/filter-presets', command)).status, 403);
   const deleted = await admin.request('/api/v1/audit/filter-presets', command);
   assert.equal(deleted.status, 200);
   const body = await deleted.json() as any;
-  assert.equal(body.state.revision, 3);
-  assert.equal(body.result.stateRevision, 3);
+  assert.equal(body.state.revision, 4);
+  assert.equal(body.result.stateRevision, 4);
   assert.deepEqual(body.result.deleted.map((preset: any) => preset.id), ['delete-beta', 'delete-alpha']);
   assert.deepEqual((await (await admin.read('/api/audit/filter-presets')).json() as any).state.presets, []);
   assert.equal((await admin.request('/api/audit/filter-presets', command)).status, 409);
-  assert.equal((await admin.request('/api/audit/filter-presets', { action: 'delete-many', expectedStateRevision: 3,
+  assert.equal((await admin.request('/api/audit/filter-presets', { action: 'delete-many', expectedStateRevision: 4,
     confirmed: true, presets: [{ id: 'missing', expectedRevision: 1 }] })).status, 404);
-  assert.equal((await admin.request('/api/audit/filter-presets', { ...command, expectedStateRevision: 3,
+  assert.equal((await admin.request('/api/audit/filter-presets', { ...command, expectedStateRevision: 4,
     confirmed: false })).status, 400);
 });
 

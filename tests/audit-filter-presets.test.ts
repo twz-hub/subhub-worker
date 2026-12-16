@@ -157,6 +157,68 @@ test('batch deletion rejects invalid, duplicate, missing and stale targets witho
   });
 });
 
+test('confirmed batch updates preflight every preset and commit one auditable state revision', () => {
+  let state = updateAuditFilterPresets(null, create(), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: state.revision,
+    id: 'recent-errors', name: 'Recent errors', filters: { outcome: 'failed', lookbackDays: 1 } }, now + 1)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: state.revision,
+    id: 'server-errors', name: 'Server errors', filters: { statusClass: '5xx' } }, now + 2)!.state;
+
+  const changed = updateAuditFilterPresets(state, { action: 'update-many', expectedStateRevision: state.revision,
+    confirmed: true, presets: [
+      { id: 'server-errors', expectedRevision: 1, name: 'Critical server errors', filters: { status: 503 } },
+      { id: 'failed-imports', expectedRevision: 1, filters: { outcome: 'failed', lookbackDays: 1 } },
+    ] }, now + 3)!;
+
+  assert.equal(changed.state.revision, state.revision + 1);
+  assert.deepEqual(changed.state.presets.map(preset => [preset.id, preset.revision, preset.name]), [
+    ['failed-imports', 2, 'Failed imports'],
+    ['recent-errors', 1, 'Recent errors'],
+    ['server-errors', 2, 'Critical server errors'],
+  ]);
+  assert.deepEqual(changed.result.updated.map(preset => [preset.id, preset.revision]), [
+    ['server-errors', 2], ['failed-imports', 2],
+  ]);
+  assert.deepEqual(changed.state.history.slice(-2).map(entry => [entry.id, entry.stateRevision, entry.action,
+    entry.preset?.revision, entry.preset?.updatedAt]), [
+    ['server-errors', changed.state.revision, 'updated', 2, now + 3],
+    ['failed-imports', changed.state.revision, 'updated', 2, now + 3],
+  ]);
+  assert.deepEqual(readAuditFilterPresetHistory(changed.state, 'server-errors', now + 3).history
+    .map(entry => [entry.action, entry.preset?.revision]), [['updated', 2], ['created', 1]]);
+});
+
+test('batch updates reject duplicate, missing, stale, invalid, unconfirmed and no-op targets atomically', () => {
+  let state = updateAuditFilterPresets(null, create(), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: state.revision,
+    id: 'recent-errors', name: 'Recent errors', filters: { outcome: 'failed', lookbackDays: 1 } }, now + 1)!.state;
+  const before = structuredClone(state);
+  const base = { action: 'update-many', expectedStateRevision: state.revision, confirmed: true };
+  const commands = [
+    { ...base, presets: [{ id: 'failed-imports', expectedRevision: 1, name: 'New import name' },
+      { id: 'failed-imports', expectedRevision: 1, name: 'Another name' }] },
+    { ...base, presets: [{ id: 'failed-imports', expectedRevision: 1, name: 'New import name' },
+      { id: 'missing', expectedRevision: 1, name: 'Missing' }] },
+    { ...base, presets: [{ id: 'failed-imports', expectedRevision: 1, name: 'New import name' },
+      { id: 'recent-errors', expectedRevision: 2, name: 'Stale' }] },
+    { ...base, presets: [{ id: 'failed-imports', expectedRevision: 1, name: 'Failed imports' }] },
+    { ...base, presets: [{ id: 'failed-imports', expectedRevision: 1, extra: true }] },
+    { ...base, confirmed: false, presets: [{ id: 'failed-imports', expectedRevision: 1, name: 'New name' }] },
+    { ...base, presets: [] },
+    { ...base, presets: Array.from({ length: AUDIT_FILTER_PRESET_LIMITS.presets + 1 }, (_value, index) => ({
+      id: `preset-${index}`, expectedRevision: 1, name: `Preset ${index}`,
+    })) },
+  ];
+  const errors = [/无效/, /编号不存在/, /版本冲突/, /没有任何变更/, /无效/, /无效/, /无效/, /无效/];
+  commands.forEach((command, index) => {
+    assert.throws(() => updateAuditFilterPresets(state, command, now + 2), errors[index]);
+    assert.deepEqual(state, before);
+  });
+  assert.throws(() => updateAuditFilterPresets(state, { ...base, expectedStateRevision: state.revision - 1,
+    presets: [{ id: 'failed-imports', expectedRevision: 1, name: 'New name' }] }, now + 2), /状态版本冲突/);
+  assert.deepEqual(state, before);
+});
+
 test('stale global or item revisions and no-op updates reject without changing state', () => {
   const created = updateAuditFilterPresets(null, create(), now)!.state;
   assert.throws(() => updateAuditFilterPresets(created, { action: 'create', expectedStateRevision: 0,

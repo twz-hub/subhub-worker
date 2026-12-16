@@ -16,6 +16,12 @@ function create(state: unknown, id: string, leftId: string, rightId: string, at 
   return change.state;
 }
 
+function twoComparisonsState() {
+  const first = create(null, 'one', 'left-one', 'right-one');
+  return manageAuditTrendComparisons(first, { action: 'create', expectedStateRevision: 1,
+    id: 'two', name: 'Comparison two', leftId: 'left-two', rightId: 'right-two' }, now).state;
+}
+
 test('saved comparisons validate exact state and definition envelopes', () => {
   assert.deepEqual(readAuditTrendComparisons(undefined, now), {
     state: { version: 1, revision: 0, comparisons: [] }, degraded: false,
@@ -59,6 +65,54 @@ test('comparison definitions use optimistic revisions and preserve timestamps', 
     expectedRevision: 2, id: 'one' }, now + 1);
   assert.equal(removed.state.revision, 3);
   assert.deepEqual(removed.state.comparisons, []);
+});
+
+test('confirmed bulk comparison updates preflight all revisions and commit one state revision', () => {
+  const original = twoComparisonsState();
+  const updated = manageAuditTrendComparisons(original, { action: 'update-many', expectedStateRevision: 2,
+    confirmed: true, comparisons: [
+      { id: 'one', expectedRevision: 1, name: 'Renamed first', rightId: 'new-right-one' },
+      { id: 'two', expectedRevision: 1, leftId: 'new-left-two' },
+    ] }, now + 1_000);
+
+  assert.equal(updated.changed, true);
+  assert.equal(updated.state.revision, 3);
+  assert.deepEqual(updated.state.comparisons, [
+    { id: 'one', name: 'Renamed first', leftId: 'left-one', rightId: 'new-right-one', revision: 2,
+      createdAt: now, updatedAt: now + 1_000 },
+    { id: 'two', name: 'Comparison two', leftId: 'new-left-two', rightId: 'right-two', revision: 2,
+      createdAt: now, updatedAt: now + 1_000 },
+  ]);
+  assert.deepEqual(updated.result, { action: 'update-many', updated: updated.state.comparisons, stateRevision: 3 });
+  assert.equal(readAuditTrendComparisons(original, now).state.revision, 2);
+  assert.equal(readAuditTrendComparisons(original, now).state.comparisons[0].name, 'Comparison one');
+});
+
+test('bulk updates reject invalid or stale targets without partially changing the input state', () => {
+  const commands = [
+    { confirmed: false, comparisons: [{ id: 'one', expectedRevision: 1, name: 'New one' }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1, name: 'New one' },
+      { id: 'one', expectedRevision: 1, name: 'Another name' }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1, name: 'New one' },
+      { id: 'missing', expectedRevision: 1, name: 'Missing comparison' }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1, name: 'New one' },
+      { id: 'two', expectedRevision: 9, name: 'Stale comparison' }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1, name: 'New one' },
+      { id: 'two', expectedRevision: 1, rightId: 'left-two' }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1, name: 'Comparison one' }] },
+    { confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1, name: 'New one', extra: true }] },
+  ];
+  const expectedErrors = [/确认/, /重复/, /编号不存在/, /版本冲突/, /编号无效/, /无变化/, /项目无效/];
+  for (const [index, command] of commands.entries()) {
+    const state = twoComparisonsState();
+    const snapshot = structuredClone(state);
+    assert.throws(() => manageAuditTrendComparisons(state, { action: 'update-many', expectedStateRevision: 2,
+      ...command }, now + 1), expectedErrors[index]);
+    assert.deepEqual(state, snapshot);
+  }
+  assert.throws(() => manageAuditTrendComparisons(twoComparisonsState(), { action: 'update-many',
+    expectedStateRevision: 1, confirmed: true, comparisons: [{ id: 'one', expectedRevision: 1, name: 'New one' }] }, now + 1),
+  /版本冲突/);
 });
 
 test('compare management rejects malformed writes and refuses to overwrite corrupt state', () => {

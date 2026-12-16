@@ -188,6 +188,38 @@ export function manageAuditTrendComparisons(input: unknown, commandInput: unknow
     }
     comparisons.splice(index, 1);
     result = current;
+  } else if (action === 'update-many') {
+    commandRecord(command, [...baseCommandKeys, 'confirmed', 'comparisons']);
+    if (command.confirmed !== true || !Array.isArray(command.comparisons) || command.comparisons.length < 1 ||
+        command.comparisons.length > AUDIT_TREND_COMPARISON_LIMITS.comparisons) invalid('批量更新必须明确确认并包含有效档案');
+    if (read.state.revision >= Number.MAX_SAFE_INTEGER) invalid('审计趋势比较状态版本已达上限');
+    const targets: Array<{ id: string; current: AuditTrendComparisonDefinition; updated: AuditTrendComparisonDefinition }> = [];
+    const targetIds = new Set<string>();
+    for (const value of command.comparisons) {
+      if (!isRecord(value) || Object.keys(value).some(key => !['id', 'expectedRevision', 'name', 'leftId', 'rightId'].includes(key)) ||
+          typeof value.id !== 'string' || !idPattern.test(value.id) || !isInteger(value.expectedRevision, 1) ||
+          !['name', 'leftId', 'rightId'].some(key => Object.hasOwn(value, key))) invalid('审计趋势比较批量更新项目无效');
+      if (targetIds.has(value.id)) invalid('审计趋势比较批量更新编号重复');
+      targetIds.add(value.id);
+      const current = read.state.comparisons.find(definition => definition.id === value.id);
+      if (!current) invalid('审计趋势比较编号不存在');
+      if (current.revision !== value.expectedRevision) invalid('审计趋势比较版本冲突，请刷新后重试');
+      if (current.revision >= Number.MAX_SAFE_INTEGER) invalid('审计趋势比较版本已达上限');
+      const name = Object.hasOwn(value, 'name') ? value.name : current.name;
+      const leftId = Object.hasOwn(value, 'leftId') ? value.leftId : current.leftId;
+      const rightId = Object.hasOwn(value, 'rightId') ? value.rightId : current.rightId;
+      if (!validName(name)) invalid('审计趋势比较名称无效');
+      validatePair(leftId, rightId);
+      if (name === current.name && leftId === current.leftId && rightId === current.rightId) {
+        invalid('审计趋势比较批量更新不能包含无变化项目');
+      }
+      targets.push({ id: current.id, current, updated: { ...current, name, leftId, rightId: rightId as string,
+        revision: current.revision + 1, updatedAt: Math.max(nowMs, current.updatedAt) } });
+    }
+    const updates = new Map(targets.map(target => [target.id, target.updated]));
+    const state: AuditTrendComparisonState = { version: 1, revision: read.state.revision + 1,
+      comparisons: read.state.comparisons.map(definition => updates.get(definition.id) ?? definition) };
+    return { state, changed: true, result: { action, updated: targets.map(target => target.updated), stateRevision: state.revision } };
   } else invalid('审计趋势比较操作无效');
   const state: AuditTrendComparisonState = { version: 1, revision: read.state.revision + 1, comparisons };
   return { state, changed: true, result };

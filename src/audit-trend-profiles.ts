@@ -152,7 +152,7 @@ export interface AuditTrendProfileBatchStatisticsQuery {
 export interface AuditTrendProfileBundleExportQuery {
   profileIds: string[] | null;
   q: string | null;
-  format: 'json' | 'csv';
+  format: 'json' | 'ndjson' | 'csv';
 }
 
 export interface AuditTrendProfileTrendEvaluation {
@@ -364,8 +364,8 @@ export function parseAuditTrendProfileBundleExportQuery(params: URLSearchParams)
   if (profileIds.length > AUDIT_TREND_PROFILE_LIMITS.profiles || profileIds.some(id => !idPattern.test(id)) ||
       new Set(profileIds).size !== profileIds.length ||
       q !== null && (q.length < 1 || q.length > 128 || q.trim() !== q || /[\u0000-\u001f\u007f]/.test(q)) ||
-      format !== 'json' && format !== 'csv') invalid('审计趋势档案导出参数无效');
-  return { profileIds: profileIds.length ? profileIds : null, q, format: format as 'json' | 'csv' };
+      format !== 'json' && format !== 'ndjson' && format !== 'csv') invalid('审计趋势档案导出参数无效');
+  return { profileIds: profileIds.length ? profileIds : null, q, format: format as AuditTrendProfileBundleExportQuery['format'] };
 }
 
 function parseTimestamp(value: string | null): number | null {
@@ -702,10 +702,38 @@ export function parseAuditTrendProfileBundle(input: unknown, nowMs = Date.now())
   let value = input;
   if (typeof input === 'string') {
     if (utf8Bytes(input) > AUDIT_TREND_PROFILE_LIMITS.bundleBytes) invalid('审计趋势档案包超过大小上限');
+    let parseAsNdjson = false;
     try {
       value = JSON.parse(input) as unknown;
+      parseAsNdjson = isRecord(value) && value.type === 'metadata';
     } catch {
-      invalid('审计趋势档案包 JSON 无效');
+      parseAsNdjson = true;
+    }
+    if (parseAsNdjson) {
+      const lines = input.split(/\r?\n/);
+      if (lines.at(-1) === '') lines.pop();
+      if (lines.length < 1 || lines.length > AUDIT_TREND_PROFILE_LIMITS.profiles + 1 || lines.some(line => !line)) {
+        invalid('审计趋势档案包 NDJSON 无效');
+      }
+      const records = lines.map(line => {
+        try {
+          return JSON.parse(line) as unknown;
+        } catch {
+          invalid('审计趋势档案包 NDJSON 无效');
+        }
+      });
+      const metadata = records[0];
+      if (!isRecord(metadata) || !onlyKeys(metadata, new Set(['type', 'version', 'scope'])) ||
+          metadata.type !== 'metadata' || metadata.version !== 1 || metadata.scope !== 'audit_trend_profile_definitions') {
+        invalid('审计趋势档案包 NDJSON 元数据无效');
+      }
+      const profiles = records.slice(1).map(record => {
+        if (!isRecord(record) || !onlyKeys(record, new Set(['type', 'id', 'name', 'query'])) || record.type !== 'profile') {
+          invalid('审计趋势档案包 NDJSON 条目无效');
+        }
+        return { id: record.id, name: record.name, query: record.query };
+      });
+      value = { version: 1, scope: 'audit_trend_profile_definitions', profiles };
     }
   } else if (encodedBundleBytes(input) > AUDIT_TREND_PROFILE_LIMITS.bundleBytes) {
     invalid('审计趋势档案包超过大小上限');
@@ -730,9 +758,9 @@ export function auditTrendProfileBundle(input: unknown, nowMs = Date.now()): Aud
     profiles: stored.state.profiles.map(profile => ({ id: profile.id, name: profile.name, query: profile.query })) }, nowMs);
 }
 
-export function auditTrendProfileBundleExport(input: unknown, format: 'json' | 'csv' = 'json', nowMs = Date.now(),
+export function auditTrendProfileBundleExport(input: unknown, format: 'json' | 'ndjson' | 'csv' = 'json', nowMs = Date.now(),
   query?: Omit<AuditTrendProfileBundleExportQuery, 'format'>) {
-  if (format !== 'json' && format !== 'csv') invalid('审计趋势档案导出格式无效');
+  if (format !== 'json' && format !== 'ndjson' && format !== 'csv') invalid('审计趋势档案导出格式无效');
   let bundle = auditTrendProfileBundle(input, nowMs);
   if (query !== undefined) {
     if (!isRecord(query) || !onlyKeys(query, new Set(['profileIds', 'q'])) || query.q !== null &&
@@ -754,14 +782,18 @@ export function auditTrendProfileBundleExport(input: unknown, format: 'json' | '
   }
   let text: string;
   if (format === 'json') text = JSON.stringify(bundle);
-  else {
+  else if (format === 'ndjson') {
+    text = [JSON.stringify({ type: 'metadata', version: bundle.version, scope: bundle.scope }),
+      ...bundle.profiles.map(profile => JSON.stringify({ type: 'profile', ...profile }))].join('\n') + '\n';
+  } else {
     const cell = (value: string) => `"${value.replaceAll('"', '""')}"`;
     text = '\uFEFF' + ['id,name,query_json', ...bundle.profiles.map(profile =>
       [profile.id, profile.name, JSON.stringify(profile.query)].map(cell).join(','))].join('\r\n') + '\r\n';
   }
   if (utf8Bytes(text) > AUDIT_TREND_PROFILE_LIMITS.bundleBytes) invalid('审计趋势档案导出超过大小上限');
   return { filename: `subhub-audit-trend-profiles.${format}`,
-    contentType: format === 'json' ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8',
+    contentType: format === 'json' ? 'application/json; charset=utf-8' :
+      format === 'ndjson' ? 'application/x-ndjson; charset=utf-8' : 'text/csv; charset=utf-8',
     selectedCount: bundle.profiles.length, text };
 }
 

@@ -373,6 +373,14 @@ test('profile definitions export portably and import preview/merge/replace use o
   assert.match(csv.headers.get('Content-Disposition') || '', /subhub-audit-trend-profiles\.csv/);
   assert.match(await csv.text(), /portable-one/);
   assert.ok(csv.headers.get('X-Subhub-Audit-Profile-Bundle-Bytes'));
+  const ndjsonResponse = await admin.read('/api/audit/trends/profiles/export?format=ndjson');
+  assert.equal(ndjsonResponse.status, 200);
+  assert.match(ndjsonResponse.headers.get('Content-Disposition') || '', /subhub-audit-trend-profiles\.ndjson/);
+  assert.equal(ndjsonResponse.headers.get('Content-Type'), 'application/x-ndjson; charset=utf-8');
+  const ndjsonRecords = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjsonRecords.map((record: any) => record.type), ['metadata', 'profile']);
+  assert.equal(ndjsonRecords[0].scope, 'audit_trend_profile_definitions');
+  assert.equal(ndjsonRecords[1].id, 'portable-one');
   const selectedBundle = await admin.read('/api/audit/trends/profiles/export?profileId=portable-one&format=json');
   assert.equal(selectedBundle.status, 200);
   assert.equal(selectedBundle.headers.get('X-Subhub-Audit-Profile-Bundle-Selected'), '1');
@@ -402,6 +410,15 @@ test('trend profile comparisons are admin-only, share a window, and export integ
   assert.equal(savedListingBody.total, 1);
   assert.equal(savedListingBody.comparisons[0].id, 'saved-pair');
   assert.equal((await admin.read('/api/audit/trends/profiles/comparisons?unexpected=1')).status, 400);
+  const updatedPair = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'update-many',
+    expectedStateRevision: 1, confirmed: true,
+    comparisons: [{ id: 'saved-pair', expectedRevision: 1, name: 'Revised saved pair' }] });
+  assert.equal(updatedPair.status, 200);
+  const updatedPairBody = await updatedPair.json() as any;
+  assert.equal(updatedPairBody.state.revision, 2);
+  assert.deepEqual(updatedPairBody.result.updated.map((comparison: any) => [comparison.id, comparison.revision]), [
+    ['saved-pair', 2],
+  ]);
   const stalePair = await admin.request('/api/audit/trends/profiles/comparisons', { action: 'update',
     expectedStateRevision: 0, expectedRevision: 1, id: 'saved-pair', name: 'Stale name' });
   assert.equal(stalePair.status, 409);
@@ -421,6 +438,11 @@ test('trend profile comparisons are admin-only, share a window, and export integ
   assert.deepEqual(report.sides.left.profile.filters, report.sides.right.profile.filters);
   assert.equal(report.summary.deltaPercentagePoints, 0);
   assert.equal(report.summary.deltaCount, 0);
+  const groupedResponse = await admin.read(path + '&groupBy=action&format=json');
+  assert.equal(groupedResponse.status, 200);
+  const groupedReport = await groupedResponse.json() as any;
+  assert.equal(groupedReport.groupBy, 'action');
+  assert.ok(groupedReport.series.every((period: any) => Array.isArray(period.groups)));
   const savedRun = await admin.read('/api/audit/trends/profiles/compare?comparisonId=saved-pair&days=2&metric=rejected&format=json');
   assert.equal(savedRun.status, 200);
   const savedRunReport = await savedRun.json() as any;
@@ -503,13 +525,13 @@ test('trend profiles persist atomically in Durable Object storage and survive co
   assert.deepEqual((await cloud.auditTrendProfiles()).state.profiles.map((profile: any) => profile.id),
     ['durable-profile', 'durable-profile-two']);
   const comparison = await cloud.auditTrendProfileComparison({ leftId: 'durable-profile', rightId: 'durable-profile-two',
-    days: 1, metric: 'failed', thresholdPercentagePoints: 0, format: 'json' });
+    days: 1, metric: 'failed', groupBy: null, thresholdPercentagePoints: 0, format: 'json' });
   assert.equal(comparison.scope, 'retained_audit_trend_profile_comparison');
   assert.equal(comparison.summary.deltaPercentagePoints, null);
   const savedComparisons = await cloud.auditTrendProfileComparisons({ q: 'durable', profileId: null, offset: 0, limit: 32 });
   assert.equal(savedComparisons.comparisons[0].id, 'durable-pair');
   const savedComparison = await cloud.auditTrendProfileComparison({ comparisonId: 'durable-pair', days: 1,
-    metric: 'failed', thresholdPercentagePoints: 0, format: 'json' });
+    metric: 'failed', groupBy: null, thresholdPercentagePoints: 0, format: 'json' });
   assert.equal(savedComparison.sides.left.profile.id, 'durable-profile');
   const unchangedBeforeConflict = JSON.stringify(values.get('audit-trend-profiles'));
   await assert.rejects(cloud.updateAuditTrendProfiles({ action: 'delete', expectedStateRevision: 0,

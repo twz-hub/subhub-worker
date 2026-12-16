@@ -615,7 +615,7 @@ test('batch statistics unions overlapping profile filters without double-countin
   assert.equal(result.coverage.matchedEntries, 3);
 });
 
-test('trend profile v1 bundles export only canonical definitions with deterministic JSON and CSV', () => {
+test('trend profile v1 bundles export canonical JSON, NDJSON and CSV and round-trip imports', () => {
   const buildState = (ids: string[]) => {
     let state: any = null;
     for (const id of ids) {
@@ -629,16 +629,22 @@ test('trend profile v1 bundles export only canonical definitions with determinis
   const second = buildState(['a-first', 'z-last']);
   const json = auditTrendProfileBundleExport(first, 'json', now);
   const sameJson = auditTrendProfileBundleExport(second, 'json', now);
+  const ndjson = auditTrendProfileBundleExport(first, 'ndjson', now);
+  const sameNdjson = auditTrendProfileBundleExport(second, 'ndjson', now);
   const csv = auditTrendProfileBundleExport(first, 'csv', now);
   const sameCsv = auditTrendProfileBundleExport(second, 'csv', now);
   assert.equal(json.text, sameJson.text);
+  assert.equal(ndjson.text, sameNdjson.text);
   assert.equal(csv.text, sameCsv.text);
   assert.equal(json.filename, 'subhub-audit-trend-profiles.json');
+  assert.equal(ndjson.contentType, 'application/x-ndjson; charset=utf-8');
   assert.equal(csv.contentType, 'text/csv; charset=utf-8');
   assert.equal(json.selectedCount, 2);
+  assert.equal(ndjson.text.trimEnd().split('\n').length, 3);
   assert.ok(csv.text.startsWith('\uFEFFid,name,query_json\r\n'));
   assert.doesNotMatch(json.text, /revision|createdAt|updatedAt|generatedAt|matchingEntries/);
   const bundle = parseAuditTrendProfileBundle(json.text, now);
+  assert.deepEqual(parseAuditTrendProfileBundle(ndjson.text, now), bundle);
   assert.deepEqual(bundle.profiles.map(profile => profile.id), ['a-first', 'z-last']);
   assert.deepEqual(Object.keys(bundle.profiles[0]), ['id', 'name', 'query']);
   const selectedQuery = parseAuditTrendProfileBundleExportQuery(new URLSearchParams('profileId=z-last&q=Profile'));
@@ -653,6 +659,11 @@ test('trend profile v1 bundles export only canonical definitions with determinis
   for (const value of ['format=xml', 'profileId=bad%20id', 'profileId=z-last&profileId=z-last']) {
     assert.throws(() => parseAuditTrendProfileBundleExportQuery(new URLSearchParams(value)));
   }
+  assert.equal(parseAuditTrendProfileBundleExportQuery(new URLSearchParams('format=ndjson')).format, 'ndjson');
+  assert.throws(() => parseAuditTrendProfileBundle([
+    JSON.stringify({ type: 'metadata', version: 1, scope: 'audit_trend_profile_definitions' }),
+    JSON.stringify({ type: 'profile', id: 'bad', name: 'Bad', query: {}, injected: true }),
+  ].join('\n'), now), /NDJSON 条目无效/);
   const tooManyIds = new URLSearchParams(Array.from({ length: 33 }, (_value, index) => ['profileId', `profile-${index}`]));
   assert.throws(() => parseAuditTrendProfileBundleExportQuery(tooManyIds));
   assert.deepEqual(Object.keys(bundle), ['version', 'scope', 'profiles']);
@@ -662,6 +673,16 @@ test('trend profile v1 bundles export only canonical definitions with determinis
   assert.deepEqual(imported.state.profiles.map(profile => [profile.id, profile.revision, profile.createdAt, profile.updatedAt]), [
     ['a-first', 1, now + 1, now + 1], ['z-last', 1, now + 1, now + 1],
   ]);
+  const importedNdjson = updateAuditTrendProfiles(null, { action: 'import', mode: 'merge', expectedStateRevision: 0,
+    bundle: ndjson.text }, now + 1)!;
+  assert.deepEqual(importedNdjson.state.profiles.map(profile => profile.id), ['a-first', 'z-last']);
+});
+
+test('empty trend profile NDJSON remains a valid importable archive', () => {
+  const exported = auditTrendProfileBundleExport(null, 'ndjson', now);
+  assert.deepEqual(parseAuditTrendProfileBundle(exported.text, now), {
+    version: 1, scope: 'audit_trend_profile_definitions', profiles: [],
+  });
 });
 
 test('trend profile v1 bundle parsing validates size, quantity, identities, and query fields', () => {
