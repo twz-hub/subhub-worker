@@ -2550,8 +2550,8 @@ test('chart sharing trend filters UTC dates and minimum counts consistently acro
   csv.dispatch('click');
   const csvText = await view.downloads.at(-1).blob.text();
   assert.equal(csvText.trimEnd().split('\r\n').length, 3);
-  assert.match(csvText, /2026-05-01T00:00:00\.000Z,2\r\n/);
-  assert.match(csvText, /2026-05-01T01:00:00\.000Z,1\r\n/);
+  assert.match(csvText, /2026-05-01T00:00:00\.000Z,2,2026-05-01,2026-05-01,1,true,全部来源\r\n/);
+  assert.match(csvText, /2026-05-01T01:00:00\.000Z,1,2026-05-01,2026-05-01,1,true,全部来源\r\n/);
 
   start.value = '2026-05-02';
   start.dispatch('change');
@@ -2572,6 +2572,48 @@ test('chart sharing trend filters UTC dates and minimum counts consistently acro
   assert.equal(hideEmpty.checked, false);
   assert.equal(bars().length, 6);
   assert.equal(json.disabled, false);
+});
+
+test('chart sharing trend filters by operation source and preserves the selection in downloads', async () => {
+  const { view, chart, copy, paste } = chartSharing();
+  const trend = chart.editor.querySelector('.settings-chart-share-trend');
+  const source = trend.querySelector('[data-chart-share-filter="source"]');
+  const metric = trend.querySelectorAll('select')[1];
+  const [csv, json] = trend.querySelector('.settings-chart-share-exports').querySelectorAll('button');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  paste('subhub-reminder-chart.v1:percent|green|001');
+
+  source.value = 'incoming';
+  source.dispatch('change');
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /收到的分享.*共 1 次/);
+  json.dispatch('click');
+  const jsonReport = JSON.parse(await view.downloads.at(-1).blob.text());
+  assert.deepEqual(jsonReport.filters, {
+    start_date_utc: null, end_date_utc: null, minimum_count: 0, hide_empty: false, source: 'incoming',
+  });
+  assert.deepEqual(jsonReport.buckets.map(row => row.count), [0, 0, 0, 0, 0, 1]);
+
+  csv.dispatch('click');
+  const csvReport = await view.downloads.at(-1).blob.text();
+  assert.match(csvReport, /filter_start_date_utc,filter_end_date_utc,filter_minimum_count,filter_hide_empty,filter_source/);
+  const csvLines = csvReport.trim().split('\r\n');
+  assert.equal(csvLines.length, 7);
+  assert.ok(csvLines.slice(1).every(line => line.endsWith(',收到的分享')));
+  assert.equal(csvLines.slice(1).filter(line => line.includes(',1,,,0,false,收到的分享')).length, 1);
+
+  source.value = 'library';
+  source.dispatch('change');
+  assert.equal(json.disabled, true);
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /没有匹配时段/);
+  trend.querySelector('[data-chart-share-filter="reset"]').dispatch('click');
+  assert.equal(source.value, 'all');
+  assert.equal(json.disabled, false);
+  metric.value = 'generated';
+  metric.dispatch('change');
+  source.value = 'incoming';
+  source.dispatch('change');
+  assert.equal(json.disabled, true);
 });
 
 test('chart share trend export templates apply one validated field list to JSON and CSV', async () => {
@@ -2950,10 +2992,13 @@ test('decision cards count confirmed differences and drill into the same outcome
   records.node.value = 'local';
   records.apply.dispatch('click');
   assert.match(all.textContent, /3 项使用文件 1（33%）· 保留本机 2最终开启 1 · 关闭 2/);
+  assert.match(all.textContent, /本机值保持 2 · 新启用 0 · 关闭 1 · 调整 0/);
   assert.equal(all.querySelector('progress').value, 1);
   assert.equal(all.querySelector('progress').max, 3);
   assert.match(node.textContent, /2 项使用文件 1（50%）· 保留本机 1最终开启 0 · 关闭 2/);
+  assert.match(node.textContent, /本机值保持 1 · 新启用 0 · 关闭 1 · 调整 0/);
   assert.match(audit.textContent, /1 项使用文件 0（0%）· 保留本机 1最终开启 1 · 关闭 0/);
+  assert.match(audit.textContent, /本机值保持 1 · 新启用 0 · 关闭 0 · 调整 0/);
   records.clear.dispatch('click');
   node.dispatch('click');
   assert.equal(records.cancel.hidden, true);
@@ -2997,6 +3042,7 @@ test('decision totals follow bounded retained rows, storage refreshes and confir
   const [all, node, audit] = records.history.querySelectorAll('[data-decision-field]');
   assert.match(all.textContent, /20 项使用文件 10（50%）/);
   assert.match(node.textContent, /12 项使用文件 2（17%）.*开启 2 · 关闭 10/);
+  assert.match(node.textContent, /本机值保持 10 · 新启用 2 · 关闭 0 · 调整 0/);
   assert.match(audit.textContent, /8 项使用文件 8（100%）/);
   node.dispatch('click');
   storage.setItem(key, JSON.stringify(rows.slice(0, 8)));
@@ -3010,6 +3056,26 @@ test('decision totals follow bounded retained rows, storage refreshes and confir
   assert.match(all.textContent, /0 项暂无取舍/);
   assert.equal(all.querySelector('progress').value, 0);
   assert.deepEqual(JSON.parse(storage.getItem(key)), []);
+});
+
+test('decision direction summaries distinguish retained, enabled, disabled and adjusted reminder values', () => {
+  const storage = auditStorage();
+  storage.setItem('subhub.reminder-decisions.v1.admin%20one', JSON.stringify([
+    { time: 4000, before: '0', incoming: '10', field: 'node', decision: 'import' },
+    { time: 3000, before: '10', incoming: '0', field: 'node', decision: 'import' },
+    { time: 2000, before: '10', incoming: '30', field: 'audit', decision: 'import' },
+    { time: 1000, before: '30', incoming: '60', field: 'audit', decision: 'local' },
+  ]));
+  const view = auditFixture({ storage });
+  const records = reminderDecisions(view);
+  const [all, , audit] = records.history.querySelectorAll('[data-decision-field]');
+  assert.match(all.textContent, /4 项.*本机值保持 1 · 新启用 1 · 关闭 1 · 调整 1/);
+  records.filter.value = 'import';
+  records.filter.dispatch('change');
+  assert.match(all.textContent, /3 项.*本机值保持 0 · 新启用 1 · 关闭 1 · 调整 1/);
+  audit.dispatch('click');
+  assert.match(audit.textContent, /1 项.*本机值保持 0 · 新启用 0 · 关闭 0 · 调整 1/);
+  assert.deepEqual(view.calls, []);
 });
 
 test('decision exports follow the visible filter, preserve zero and distinguish incoming from retained values', async () => {
@@ -3429,11 +3495,17 @@ function sharedLibrary(view) {
   const filter = shelf.querySelector('[aria-label="按分享来源筛选"]');
   const saved = shelf.querySelector('[aria-label="已收录的字段分享码"]');
   const groups = shelf.querySelector('[aria-label="按收录分组筛选"]');
+  const fieldFilter = shelf.querySelector('[aria-label="按字段筛选分享库"]');
+  const fromDate = shelf.querySelector('[data-share-library-filter="from"]');
+  const toDate = shelf.querySelector('[data-share-library-filter="to"]');
+  const filterStatus = shelf.querySelector('.settings-share-library-filter-status');
+  const resetFilters = shelf.querySelector('[data-share-library-filter="reset"]');
   const organizer = shelf.querySelector('.settings-share-groups');
   const destination = organizer.querySelector('select');
   const groupName = organizer.querySelector('input');
   const move = organizer.querySelector('button');
-  return { ...shared, shelf, collect, previewSaved, copySaved, forget, clear, cancelForget, filter, saved, groups, organizer,
+  return { ...shared, shelf, collect, previewSaved, copySaved, forget, clear, cancelForget, filter, saved, groups,
+    fieldFilter, fromDate, toDate, filterStatus, resetFilters, organizer,
     destination, groupName, move,
     group(value) { groups.value = value; groups.dispatch('change'); },
     moveTo(value, name = '') {
@@ -4195,6 +4267,46 @@ test('the share library only stores explicitly collected canonical fields and se
   await library.copySaved.events.click();
   assert.deepEqual(clipboard, ['subhub-alert-fields.v1:period,records|alerts', 'subhub-alert-fields.v1:period,records|alerts']);
   assert.match(library.collect.textContent, /收到的分享/);
+  assert.deepEqual(view.calls, []);
+});
+
+test('share library combines UTC collection dates and period or delta field filters without changing stored entries', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const library = sharedLibrary(view);
+  library.collectCode('period|alerts');
+  view.advance(86400000);
+  library.collectCode('records|percentage_points');
+  const before = storage.getItem(shareLibraryKey);
+  assert.equal(library.saved.children.length, 2);
+
+  library.fieldFilter.value = 'delta:percentage_points';
+  library.fieldFilter.dispatch('change');
+  assert.equal(library.saved.children.length, 1);
+  assert.match(library.filterStatus.textContent, /命中 1\/2 项.*差值 · percentage_points/);
+  assert.match(library.shelf.querySelector('#settingsShareLibraryColumns').textContent, /delta_percentage_points/);
+
+  library.fromDate.value = '2026-05-02';
+  library.toDate.value = '2026-05-02';
+  library.fromDate.dispatch('change');
+  library.toDate.dispatch('change');
+  assert.equal(library.saved.children.length, 1);
+  assert.match(library.filterStatus.textContent, /日期按 UTC 首尾含日/);
+
+  library.fromDate.value = '2026-02-30';
+  library.fromDate.dispatch('change');
+  assert.equal(library.fromDate.getAttribute('aria-invalid'), 'true');
+  assert.equal(library.saved.children.length, 0);
+  assert.match(library.filterStatus.textContent, /日期范围或字段筛选无效/);
+
+  library.resetFilters.dispatch('click');
+  assert.equal(view.document.activeElement, library.filter);
+  assert.equal(library.filter.value, 'all');
+  assert.equal(library.fieldFilter.value, 'all');
+  assert.equal(library.fromDate.value, '');
+  assert.equal(library.toDate.value, '');
+  assert.equal(library.saved.children.length, 2);
+  assert.equal(storage.getItem(shareLibraryKey), before);
   assert.deepEqual(view.calls, []);
 });
 

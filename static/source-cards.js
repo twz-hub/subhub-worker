@@ -39,18 +39,31 @@
   const REPORT_FILTER_PRESET_SCHEMA = 'subhub.report-filter-presets.v1';
   const REPORT_FILTER_PRESET_LIMIT = 8;
   const REPORT_FILTER_PRESET_SIZE = 4096;
+  const REPORT_FILTER_USAGE_SCHEMA = 'subhub.report-filter-preset-usage.v1';
+  const REPORT_FILTER_USAGE_LIMIT = REPORT_FILTER_PRESET_LIMIT;
+  const REPORT_FILTER_ANALYTICS_SCHEMA = 'subhub.report-filter-preset-analytics.v1';
+  const UNDO_REMINDER_ACTIVITY_SCHEMA = 'subhub.report-template-undo-reminder-activity.v1';
+  const UNDO_REMINDER_ACTIVITY_LIMIT = 30;
   const REPORT_FILTER_PRESET_TRANSFER_SCHEMA = 'subhub.report-filter-presets-transfer.v1';
   const REPORT_FILTER_PRESET_TRANSFER_SIZE = 8192;
   const FILTER_SHARE_PREFIX = 'subhub-filter-preset.v1:';
   const FILTER_SHARE_LIMIT = 2048;
+  const FILTER_BUNDLE_SHARE_PREFIX = 'subhub-filter-preset-bundle.v1:';
+  const FILTER_BUNDLE_SHARE_LIMIT = 32768;
   const FILTER_COMPARISON_SCHEMA = 'subhub.filter-preset-comparison.v1';
+  const TREND_STATISTICS_SCHEMA = 'subhub.group-health-trend-statistics.v1';
   const BULK_HISTORY_SCHEMA = 'subhub.report-template-bulk-history.v1';
   const BULK_HISTORY_LIMIT = 10;
   const BULK_HISTORY_SIZE = 24 * 1024;
   const UNDO_STATS_SCHEMA = 'subhub.report-template-undo-stats.v1';
-  const UNDO_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-undo-export-history.v1';
-  const UNDO_EXPORT_TREND_SCHEMA = 'subhub.report-template-undo-export-trend.v1';
+  const UNDO_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-undo-export-history.v2';
+  const UNDO_EXPORT_TREND_SCHEMA = 'subhub.report-template-undo-export-trend.v2';
+  const UNDO_EXPORT_COMPARISON_SCHEMA = 'subhub.report-template-undo-export-comparison.v1';
+  const UNDO_EXPORT_SAVED_COMPARISONS_SCHEMA = 'subhub.report-template-undo-export-saved-comparisons.v1';
+  const UNDO_EXPORT_SAVED_COMPARISONS_LIMIT = 8;
+  const UNDO_EXPORT_SAVED_COMPARISONS_SIZE = 24 * 1024;
   const UNDO_REMINDER_SCHEMA = 'subhub.report-template-undo-reminders.v1';
+  const UNDO_REMINDER_SEGMENTS_SCHEMA = 'subhub.undo-reminder-threshold-segments.v1';
   const UNDO_REMINDER_SHARE_PREFIX = 'subhub-undo-reminder.v1:';
   const UNDO_EXPORT_HISTORY_LIMIT = 10;
   const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
@@ -397,6 +410,53 @@
     };
   }
 
+  function trendStatisticsData({ times, lines, minutes }, groups) {
+    const rows = lines.map(({ key, samples }) => {
+      const group = groups.get(key);
+      const values = samples.filter(point => point && point.percent !== null).map(point => point.percent);
+      const ordered = [...values].sort((left, right) => left - right);
+      const average = values.length ? Math.round(values.reduce((sum, value) => sum + value, 0) / values.length * 10) / 10 : null;
+      const median = ordered.length ? ordered.length % 2
+        ? ordered[(ordered.length - 1) / 2]
+        : Math.round((ordered[ordered.length / 2 - 1] + ordered[ordered.length / 2]) / 2 * 10) / 10 : null;
+      const first = samples.find(point => point && point.percent !== null)?.percent ?? null;
+      const last = [...samples].reverse().find(point => point && point.percent !== null)?.percent ?? null;
+      return {
+        group: group?.name || '',
+        group_type: group?.custom ? '自定义' : '自动',
+        samples: samples.length,
+        evaluated_samples: values.length,
+        pending_samples: samples.filter(point => point && point.percent === null).length,
+        missing_samples: samples.filter(point => !point).length,
+        minimum_percent: values.length ? Math.min(...values) : null,
+        maximum_percent: values.length ? Math.max(...values) : null,
+        average_percent: average,
+        median_percent: median,
+        first_percent: first,
+        last_percent: last,
+        change_percent: first === null || last === null ? null : last - first,
+      };
+    });
+    return {
+      schema: TREND_STATISTICS_SCHEMA,
+      window: COMPARE_WINDOWS.get(minutes),
+      sampling: TREND_SAMPLING,
+      metric: TREND_METRIC,
+      sample_count: times.length,
+      groups: rows,
+    };
+  }
+
+  function trendStatisticsCsv({ groups, window, sampling, metric, sample_count }) {
+    const columns = ['group', 'group_type', 'samples', 'evaluated_samples', 'pending_samples', 'missing_samples',
+      'minimum_percent', 'maximum_percent', 'average_percent', 'median_percent', 'first_percent', 'last_percent',
+      'change_percent'];
+    const header = ['window', 'sample_count', ...columns, 'sampling', 'metric'];
+    const rows = groups.map(group => [window, sample_count, ...columns.map(column => group[column]), sampling, metric]
+      .map(csvCell).join(','));
+    return `\ufeff${header.join(',')}\r\n${rows.join('\r\n')}\r\n`;
+  }
+
   function csvText(value) {
     const text = value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '').trim();
     const prefix = /^[=+@\-＝＋＠－]/.test(text) ? "'" : '';
@@ -478,6 +538,10 @@
     const report = data.schema === TREND_REPORT_SCHEMA || data.schema === REPORT_TEMPLATE_SCHEMA;
     const suffix = data.template ? `-${data.template}` : '';
     return downloadExport(format, data, `subhub-group-health-${report ? 'comparison' : 'trend'}${suffix}`, report ? comparisonReportCsv : trendExportCsv);
+  }
+
+  function downloadTrendStatistics(format, data) {
+    return downloadExport(format, data, 'subhub-group-health-statistics', trendStatisticsCsv);
   }
 
   function downloadExport(format, data, filename, toCsv) {
@@ -667,18 +731,24 @@
     return `共 ${counts.total_batches} 批，完整撤销 ${counts.full_batches} 批，部分撤销 ${counts.partial_batches} 批，实际恢复 ${counts.total_restored_items} 项，撤销时跳过 ${counts.total_skipped_items} 项。`;
   }
 
-  function undoExportHistoryCsv({ filters, records }) {
-    const columns = ['schema', 'version', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'exported_at_utc', 'format', 'result', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
-    const rows = records.map(record => [UNDO_EXPORT_HISTORY_SCHEMA, 1, filters.format, filters.result, filters.from_utc, filters.to_utc,
-      ...columns.slice(6).map(column => record[column])].map(csvCell).join(','));
+  function undoExportHistoryCsv({ filters, filtered_totals, generated_at_utc, records }) {
+    const columns = ['schema', 'version', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches', 'filtered_records', 'filtered_total_batches', 'filtered_full_batches', 'filtered_partial_batches', 'filtered_restored_items', 'filtered_skipped_items', 'generated_at_utc', 'format', 'result', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+    const metadata = [UNDO_EXPORT_HISTORY_SCHEMA, 2, filters.format, filters.result, filters.from_utc, filters.to_utc,
+      filters.min_restored, filters.max_restored, filters.min_skipped, filters.max_skipped,
+      filters.min_batches, filters.max_batches, filtered_totals.records, filtered_totals.total_batches,
+      filtered_totals.full_batches, filtered_totals.partial_batches, filtered_totals.restored_items,
+      filtered_totals.skipped_items, generated_at_utc];
+    const rows = records.map(record => [...metadata, ...columns.slice(metadata.length).map(column => record[column])]
+      .map(csvCell).join(','));
     return `\ufeff${columns.join(',')}\r\n${rows.join('\r\n')}\r\n`;
   }
 
   function undoExportTrendCsv({ filters, window_days, anchor_date_utc, metric, rows }) {
-    const columns = ['schema', 'version', 'window_days', 'anchor_date_utc', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc',
+    const columns = ['schema', 'version', 'window_days', 'anchor_date_utc', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches',
       'metric', 'date_utc', 'json', 'csv', 'full', 'partial', 'total', 'restored_items', 'skipped_items'];
-    const metadata = [UNDO_EXPORT_TREND_SCHEMA, 1, window_days, anchor_date_utc, filters.format, filters.result, filters.from_utc, filters.to_utc, metric];
-    return `\ufeff${columns.join(',')}\r\n${rows.map(row => [...metadata, ...columns.slice(8).map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+    const metadata = [UNDO_EXPORT_TREND_SCHEMA, 2, window_days, anchor_date_utc, filters.format, filters.result, filters.from_utc, filters.to_utc,
+      filters.min_restored, filters.max_restored, filters.min_skipped, filters.max_skipped, filters.min_batches, filters.max_batches, metric];
+    return `\ufeff${columns.join(',')}\r\n${rows.map(row => [...metadata, ...columns.slice(15).map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
   }
 
   function undoExportHistory({ action, current, beforeClear, presetKey }) {
@@ -688,20 +758,25 @@
     panel.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports';
     const summary = create('summary');
     const help = create('p');
-    help.textContent = `仅在当前账号的本页面板保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次发起的下载，最新的在前。按下载发起日期（UTC，含起止两天）和导出时的撤销统计筛选，留空不限。无法确认文件是否已保存。刷新、切换账号或清空批量操作历史后重置。`;
+    help.textContent = `仅在当前账号的本页面板保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次发起的下载，最新的在前。可按格式、撤销结果、下载日期（UTC，含起止两天）及批次/恢复/跳过项目数量范围组合筛选；留空不限。无法确认文件是否已保存。刷新、切换账号或清空批量操作历史后重置。`;
     const status = create('span');
     status.id = `source-card-undo-exports-status-${++groupSequence}`;
     status.setAttribute('role', 'status');
     const filters = create('div');
     filters.className = 'source-card-undo-export-filters';
-    function field(kind, title, options) {
+    function field(kind, title, options, type = options ? 'select' : 'date') {
       const label = create('label');
       label.textContent = title;
       const input = create(options ? 'select' : 'input');
       input.className = 'input';
       input.dataset.sourceCardRead = `share-template-bulk-history-undo-exports-${kind}`;
       input.setAttribute('aria-describedby', status.id);
-      if (!options) input.type = 'date';
+      input.type = type;
+      if (type === 'number') {
+        input.min = '0';
+        input.step = '1';
+        input.inputMode = 'numeric';
+      }
       for (const [value, text] of options || []) {
         const option = create('option');
         option.value = value;
@@ -716,7 +791,13 @@
     const result = field('result', '导出时的撤销结果', [['', '全部结果'], ['full', '全部完整撤销'], ['partial', '含跳过项']]);
     const from = field('from', '开始日期（UTC）');
     const to = field('to', '结束日期（UTC）');
-    const inputs = [filter, result, from, to];
+    const minRestored = field('restored-min', '恢复项目最少', null, 'number');
+    const maxRestored = field('restored-max', '恢复项目最多', null, 'number');
+    const minSkipped = field('skipped-min', '跳过项目最少', null, 'number');
+    const maxSkipped = field('skipped-max', '跳过项目最多', null, 'number');
+    const minBatches = field('batches-min', '撤销批次最少', null, 'number');
+    const maxBatches = field('batches-max', '撤销批次最多', null, 'number');
+    const inputs = [filter, result, from, to, minRestored, maxRestored, minSkipped, maxSkipped, minBatches, maxBatches];
     const resetFilters = action('undo-exports-reset', '重置导出筛选', status);
     const list = create('ol');
     list.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-list';
@@ -738,6 +819,99 @@
       historyExports.appendChild(button);
     }
     historyExports.appendChild(historyExportStatus);
+    const breakdown = create('fieldset');
+    breakdown.className = 'source-card-undo-export-breakdown';
+    const breakdownTitle = create('legend');
+    breakdownTitle.textContent = '筛选结果二维统计';
+    const breakdownHelp = create('p');
+    breakdownHelp.textContent = '按下载格式与撤销结果交叉汇总当前筛选内留存记录；空格为 0 仅代表这批本机留存记录没有命中，不推断已过期记录。';
+    const breakdownStatus = create('span');
+    breakdownStatus.setAttribute('role', 'status');
+    breakdownStatus.setAttribute('aria-live', 'polite');
+    breakdownStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-breakdown-status';
+    const breakdownRows = create('dl');
+    breakdownRows.className = 'source-card-undo-export-comparison-results';
+    breakdownRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-breakdown-results';
+    const breakdownControls = create('div');
+    breakdownControls.className = 'source-card-undo-export-comparison-controls';
+    const breakdownJson = action('undo-exports-breakdown-json', '导出二维统计 JSON', breakdownStatus);
+    const breakdownCsv = action('undo-exports-breakdown-csv', '导出二维统计 CSV', breakdownStatus);
+    breakdownControls.append(breakdownJson, breakdownCsv);
+    breakdown.append(breakdownTitle, breakdownHelp, breakdownStatus, breakdownRows, breakdownControls);
+    const comparison = create('fieldset');
+    comparison.className = 'source-card-undo-export-comparison';
+    const comparisonTitle = create('legend');
+    comparisonTitle.textContent = '对比两次留存导出';
+    const comparisonHelp = create('p');
+    comparisonHelp.textContent = '只比较本页仍保留且符合当前筛选的汇总元数据；不代表文件已保存，也不能恢复原始文件。';
+    const comparisonControls = create('div');
+    comparisonControls.className = 'source-card-undo-export-comparison-controls';
+    function comparisonPicker(kind, labelText) {
+      const label = create('label');
+      label.textContent = labelText;
+      const select = create('select');
+      select.className = 'input';
+      select.dataset.sourceCardRead = `share-template-bulk-history-undo-exports-compare-${kind}`;
+      label.appendChild(select);
+      comparisonControls.appendChild(label);
+      return select;
+    }
+    const comparisonBase = comparisonPicker('base', '基准导出');
+    const comparisonTarget = comparisonPicker('target', '对比导出');
+    const comparisonStatus = create('span');
+    comparisonStatus.id = `source-card-undo-export-comparison-${++groupSequence}`;
+    comparisonStatus.setAttribute('role', 'status');
+    comparisonStatus.setAttribute('aria-live', 'polite');
+    comparisonStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-compare-status';
+    const comparisonJson = action('undo-exports-compare-json', '导出对比 JSON', comparisonStatus);
+    const comparisonCsv = action('undo-exports-compare-csv', '导出对比 CSV', comparisonStatus);
+    comparisonControls.append(comparisonJson, comparisonCsv);
+    const comparisonRows = create('dl');
+    comparisonRows.className = 'source-card-undo-export-comparison-results';
+    comparisonRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-compare-results';
+    comparison.append(comparisonTitle, comparisonHelp, comparisonControls, comparisonStatus, comparisonRows);
+    const savedComparison = create('fieldset');
+    savedComparison.className = 'source-card-undo-export-saved-comparison';
+    const savedComparisonTitle = create('legend');
+    savedComparisonTitle.textContent = '已保存对比管理';
+    const savedComparisonHelp = create('p');
+    savedComparisonHelp.textContent = `可将当前两条记录的汇总对比按账号保存在本机，最多 ${UNDO_EXPORT_SAVED_COMPARISONS_LIMIT} 份；不会保存记录 ID、名称或明细。筛选、历史清空或刷新不会删除已保存的对比。`;
+    const savedComparisonControls = create('div');
+    savedComparisonControls.className = 'source-card-undo-export-comparison-controls';
+    const savedComparisonNameLabel = create('label');
+    savedComparisonNameLabel.textContent = '对比名称';
+    const savedComparisonName = create('input');
+    savedComparisonName.type = 'text';
+    savedComparisonName.className = 'input';
+    savedComparisonName.maxLength = 32;
+    savedComparisonName.autocomplete = 'off';
+    savedComparisonName.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-saved-compare-name';
+    savedComparisonNameLabel.appendChild(savedComparisonName);
+    const savedComparisonPickerLabel = create('label');
+    savedComparisonPickerLabel.textContent = '本机已保存对比';
+    const savedComparisonPicker = create('select');
+    savedComparisonPicker.className = 'input';
+    savedComparisonPicker.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-saved-compare-picker';
+    savedComparisonPickerLabel.appendChild(savedComparisonPicker);
+    const savedComparisonSave = action('undo-exports-saved-compare-save', '保存当前对比', status);
+    const savedComparisonRename = action('undo-exports-saved-compare-rename', '重命名对比', status);
+    const savedComparisonDelete = action('undo-exports-saved-compare-delete', '删除对比', status);
+    const savedComparisonRefresh = action('undo-exports-saved-compare-refresh', '重新读取对比', status);
+    savedComparisonControls.append(savedComparisonNameLabel, savedComparisonPickerLabel, savedComparisonSave,
+      savedComparisonRename, savedComparisonDelete, savedComparisonRefresh);
+    const savedComparisonStatus = create('span');
+    savedComparisonStatus.setAttribute('role', 'status');
+    savedComparisonStatus.setAttribute('aria-live', 'polite');
+    savedComparisonStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-saved-compare-status';
+    savedComparisonName.setAttribute('aria-describedby', savedComparisonStatus.id);
+    savedComparisonPicker.setAttribute('aria-describedby', savedComparisonStatus.id);
+    const savedComparisonRows = create('dl');
+    savedComparisonRows.className = 'source-card-undo-export-comparison-results';
+    savedComparisonRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-saved-compare-results';
+    const savedComparisonClear = action('undo-exports-saved-compare-clear', '清空已保存对比', savedComparisonStatus);
+    const savedComparisonCancel = action('undo-exports-saved-compare-cancel', '取消清空对比', savedComparisonStatus);
+    savedComparison.append(savedComparisonTitle, savedComparisonHelp, savedComparisonControls, savedComparisonStatus,
+      savedComparisonRows, savedComparisonClear, savedComparisonCancel);
     const trend = create('fieldset');
     trend.className = 'source-card-undo-export-trend';
     const trendTitle = create('legend');
@@ -791,30 +965,124 @@
     trendRows.setAttribute('role', 'list');
     trendRows.setAttribute('aria-label', '按 UTC 日期统计本页留存导出次数');
     trend.append(trendTitle, trendControls, trendStatus, trendRows);
+    const periodComparison = create('fieldset');
+    periodComparison.className = 'source-card-undo-export-period-comparison';
+    const periodComparisonTitle = create('legend');
+    periodComparisonTitle.textContent = '相邻等长 UTC 周期对照';
+    const periodComparisonHelp = create('p');
+    periodComparisonHelp.textContent = '以趋势最新匹配日为当前周期终点，对照前一段等长周期。零值只表示最近 10 条本页留存记录中无匹配项，不代表未保留记录的真实业务结果。';
+    const periodComparisonStatus = create('span');
+    periodComparisonStatus.setAttribute('role', 'status');
+    periodComparisonStatus.setAttribute('aria-live', 'polite');
+    periodComparisonStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-period-compare-status';
+    const periodComparisonRows = create('dl');
+    periodComparisonRows.className = 'source-card-undo-export-comparison-results';
+    periodComparisonRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-period-compare-results';
+    const periodComparisonControls = create('div');
+    periodComparisonControls.className = 'source-card-undo-export-comparison-controls';
+    const periodComparisonJson = action('undo-exports-period-compare-json', '导出周期对照 JSON', periodComparisonStatus);
+    const periodComparisonCsv = action('undo-exports-period-compare-csv', '导出周期对照 CSV', periodComparisonStatus);
+    periodComparisonControls.append(periodComparisonJson, periodComparisonCsv);
+    periodComparison.append(periodComparisonTitle, periodComparisonHelp, periodComparisonStatus, periodComparisonRows,
+      periodComparisonControls);
+    const presetComparison = create('fieldset');
+    presetComparison.className = 'source-card-undo-export-preset-comparison';
+    const presetComparisonTitle = create('legend');
+    presetComparisonTitle.textContent = '统计预设结果对照';
+    const presetComparisonHelp = create('p');
+    presetComparisonHelp.textContent = '将当前未保存条件与一套已保存筛选对照，或比较两套已保存筛选；结果只基于当前本页最多 10 条留存记录，名称不写入下载文件。';
+    const presetComparisonControls = create('div');
+    presetComparisonControls.className = 'source-card-undo-export-comparison-controls';
+    const presetComparisonPicker = (kind, text) => {
+      const label = create('label');
+      label.textContent = text;
+      const select = create('select');
+      select.className = 'input';
+      select.dataset.sourceCardRead = `share-template-bulk-history-undo-exports-preset-compare-${kind}`;
+      label.appendChild(select);
+      presetComparisonControls.appendChild(label);
+      return select;
+    };
+    const presetComparisonBase = presetComparisonPicker('base', '基准统计条件');
+    const presetComparisonTarget = presetComparisonPicker('target', '对照统计条件');
+    const presetComparisonStatus = create('span');
+    presetComparisonStatus.setAttribute('role', 'status');
+    presetComparisonStatus.setAttribute('aria-live', 'polite');
+    presetComparisonStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-preset-compare-status';
+    presetComparisonBase.setAttribute('aria-describedby', presetComparisonStatus.id);
+    presetComparisonTarget.setAttribute('aria-describedby', presetComparisonStatus.id);
+    const presetComparisonJson = action('undo-exports-preset-compare-json', '导出预设对照 JSON', presetComparisonStatus);
+    const presetComparisonCsv = action('undo-exports-preset-compare-csv', '导出预设对照 CSV', presetComparisonStatus);
+    presetComparisonControls.append(presetComparisonJson, presetComparisonCsv);
+    const presetComparisonRows = create('dl');
+    presetComparisonRows.className = 'source-card-undo-export-comparison-results';
+    presetComparisonRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-preset-compare-results';
+    presetComparison.append(presetComparisonTitle, presetComparisonHelp, presetComparisonControls, presetComparisonStatus, presetComparisonRows);
+    let refreshPresetComparison = () => {};
     const presets = savedFilters({
       key: presetKey, scope: 'bulk-history-undo-exports-', label: '导出历史',
-      help: '只保存格式、撤销结果和 UTC 日期范围，不含下载记录。',
+      help: '保存格式、撤销结果、UTC 日期范围、恢复/跳过/批次数量范围及趋势窗口/指标；不含下载记录。',
       current: () => current() && records.length > 0,
-      capture: () => ({ format: filter.value, result: result.value, from: from.validity?.badInput ? null : from.value, to: to.validity?.badInput ? null : to.value }),
+      capture: () => ({ format: filter.value, result: result.value,
+        from: from.validity?.badInput ? null : from.value, to: to.validity?.badInput ? null : to.value,
+        minRestored: minRestored.validity?.badInput ? null : minRestored.value,
+        maxRestored: maxRestored.validity?.badInput ? null : maxRestored.value,
+        minSkipped: minSkipped.validity?.badInput ? null : minSkipped.value,
+        maxSkipped: maxSkipped.validity?.badInput ? null : maxSkipped.value,
+        minBatches: minBatches.validity?.badInput ? null : minBatches.value,
+        maxBatches: maxBatches.validity?.badInput ? null : maxBatches.value,
+        trendWindow: trendWindow.value, trendMetric: trendMetric.value }),
       valid(values) {
         const { format, result, from, to } = values;
-        return Object.keys(values).length === 4 && ['', 'json', 'csv'].includes(format) && ['', 'full', 'partial'].includes(result)
+        const keys = Object.keys(values).sort();
+        const legacy = keys.join(',') === ['format', 'from', 'result', 'to'].sort().join(',');
+        const old = keys.join(',') === ['format', 'from', 'result', 'to', 'minRestored', 'maxRestored', 'minSkipped', 'maxSkipped'].sort().join(',');
+        const currentPreset = keys.join(',') === ['format', 'from', 'result', 'to', 'minRestored', 'maxRestored', 'minSkipped', 'maxSkipped', 'minBatches', 'maxBatches', 'trendWindow', 'trendMetric'].sort().join(',');
+        const countKeys = ['minRestored', 'maxRestored', 'minSkipped', 'maxSkipped'];
+        const validCounts = legacy || old && countKeys.every(key =>
+          typeof values[key] === 'string' && (values[key] === '' || /^\d{1,15}$/.test(values[key]) && Number.isSafeInteger(Number(values[key])))) ||
+          currentPreset && [...countKeys, 'minBatches', 'maxBatches'].every(key =>
+          typeof values[key] === 'string' && (values[key] === '' || /^\d{1,15}$/.test(values[key]) && Number.isSafeInteger(Number(values[key]))));
+        const minRestoredValue = legacy || values.minRestored === '' ? null : Number(values.minRestored);
+        const maxRestoredValue = legacy || values.maxRestored === '' ? null : Number(values.maxRestored);
+        const minSkippedValue = legacy || values.minSkipped === '' ? null : Number(values.minSkipped);
+        const maxSkippedValue = legacy || values.maxSkipped === '' ? null : Number(values.maxSkipped);
+        const minBatchValue = !currentPreset || values.minBatches === '' ? null : Number(values.minBatches);
+        const maxBatchValue = !currentPreset || values.maxBatches === '' ? null : Number(values.maxBatches);
+        return validCounts && ['', 'json', 'csv'].includes(format) && ['', 'full', 'partial'].includes(result)
           && [from, to].every(value => typeof value === 'string' && !value.startsWith('0000-') && !Number.isNaN(utcDay({ value })))
-          && (!from || !to || from <= to);
+          && (!from || !to || from <= to)
+          && (minRestoredValue === null || maxRestoredValue === null || minRestoredValue <= maxRestoredValue)
+          && (minSkippedValue === null || maxSkippedValue === null || minSkippedValue <= maxSkippedValue)
+          && (minBatchValue === null || maxBatchValue === null || minBatchValue <= maxBatchValue)
+          && (!currentPreset || ['7', '30'].includes(values.trendWindow) && ['total', 'partial', 'restored_items', 'skipped_items'].includes(values.trendMetric));
       },
-      describe({ format, result, from, to }) {
+      describe({ format, result, from, to, minRestored = '', maxRestored = '', minSkipped = '', maxSkipped = '', minBatches = '', maxBatches = '', trendWindow = '7', trendMetric = 'total' }) {
         const outcome = result === 'partial' ? '含跳过项' : result === 'full' ? '全部完整撤销' : '不限';
-        return [['格式', format ? format.toUpperCase() : '不限'], ['撤销结果', outcome], ['UTC 开始', from || '不限'], ['UTC 结束', to || '不限']];
+        return [['格式', format ? format.toUpperCase() : '不限'], ['撤销结果', outcome], ['UTC 开始', from || '不限'], ['UTC 结束', to || '不限'],
+          ['恢复项目', `${minRestored || '不限'}–${maxRestored || '不限'}`], ['跳过项目', `${minSkipped || '不限'}–${maxSkipped || '不限'}`],
+          ['撤销批次', `${minBatches || '不限'}–${maxBatches || '不限'}`], ['趋势窗口', `${trendWindow} 个留存日`],
+          ['趋势指标', new Map([['total', '下载次数'], ['partial', '含跳过下载'], ['restored_items', '恢复项'], ['skipped_items', '跳过项']]).get(trendMetric) || '下载次数']];
       },
       apply(values) {
         filter.value = values.format;
         result.value = values.result;
         from.value = values.from;
         to.value = values.to;
+        minRestored.value = values.minRestored ?? '';
+        maxRestored.value = values.maxRestored ?? '';
+        minSkipped.value = values.minSkipped ?? '';
+        maxSkipped.value = values.maxSkipped ?? '';
+        minBatches.value = values.minBatches ?? '';
+        maxBatches.value = values.maxBatches ?? '';
+        trendWindow.value = values.trendWindow ?? '7';
+        trendMetric.value = values.trendMetric ?? 'total';
         render();
       },
+      onRecordsChange: () => refreshPresetComparison(),
     });
-    panel.append(summary, help, filters, controls, status, presets.panel, list, historyExports, trend);
+    panel.append(summary, help, filters, controls, status, presets.panel, presetComparison, list, historyExports, breakdown, comparison,
+      savedComparison, trend, periodComparison);
 
     function utcDay(input) {
       if (input.validity?.badInput) return NaN;
@@ -825,13 +1093,165 @@
     }
 
     function selected() {
-      return { format: filter.value, result: result.value, from: utcDay(from), to: utcDay(to) };
+      const count = input => {
+        if (input.validity?.badInput) return NaN;
+        if (!input.value) return null;
+        if (!/^\d{1,15}$/.test(input.value)) return NaN;
+        const value = Number(input.value);
+        return Number.isSafeInteger(value) ? value : NaN;
+      };
+      return { format: filter.value, result: result.value, from: utcDay(from), to: utcDay(to),
+        minRestored: count(minRestored), maxRestored: count(maxRestored),
+        minSkipped: count(minSkipped), maxSkipped: count(maxSkipped),
+        minBatches: count(minBatches), maxBatches: count(maxBatches) };
     }
 
     function matching(record, criteria) {
+      const counts = record.counts;
       return (!criteria.format || record.format === criteria.format) && (!criteria.result || record.result === criteria.result)
-        && (criteria.from === null || record.at >= criteria.from) && (criteria.to === null || record.at < criteria.to + DAY);
+        && (criteria.from === null || record.at >= criteria.from) && (criteria.to === null || record.at < criteria.to + DAY)
+        && (criteria.minRestored === null || counts.total_restored_items >= criteria.minRestored)
+        && (criteria.maxRestored === null || counts.total_restored_items <= criteria.maxRestored)
+        && (criteria.minSkipped === null || counts.total_skipped_items >= criteria.minSkipped)
+        && (criteria.maxSkipped === null || counts.total_skipped_items <= criteria.maxSkipped)
+        && (criteria.minBatches === null || counts.total_batches >= criteria.minBatches)
+        && (criteria.maxBatches === null || counts.total_batches <= criteria.maxBatches);
     }
+
+    function invalidCriteria(criteria) {
+      return Number.isNaN(criteria.from) || Number.isNaN(criteria.to) ||
+      [criteria.minRestored, criteria.maxRestored, criteria.minSkipped, criteria.maxSkipped, criteria.minBatches, criteria.maxBatches].some(Number.isNaN) ||
+        (criteria.from !== null && criteria.to !== null && criteria.from > criteria.to) ||
+        (criteria.minRestored !== null && criteria.maxRestored !== null && criteria.minRestored > criteria.maxRestored) ||
+        (criteria.minSkipped !== null && criteria.maxSkipped !== null && criteria.minSkipped > criteria.maxSkipped) ||
+        (criteria.minBatches !== null && criteria.maxBatches !== null && criteria.minBatches > criteria.maxBatches);
+    }
+
+    function criteriaFromPreset(values) {
+      const date = value => value ? Date.parse(`${value}T00:00:00.000Z`) : null;
+      const count = value => value === undefined || value === '' ? null : Number(value);
+      return {
+        format: values.format || '', result: values.result || '', from: date(values.from), to: date(values.to),
+        minRestored: count(values.minRestored), maxRestored: count(values.maxRestored),
+        minSkipped: count(values.minSkipped), maxSkipped: count(values.maxSkipped),
+        minBatches: count(values.minBatches), maxBatches: count(values.maxBatches),
+      };
+    }
+
+    function summarizePreset(criteria) {
+      const matches = records.filter(record => matching(record, criteria));
+      const keys = ['total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+      return { records: matches.length, ...Object.fromEntries(keys.map(key => [key, matches.reduce((sum, record) => sum + record.counts[key], 0)])) };
+    }
+
+    const CURRENT_FILTER_VALUE = 'current-filter';
+
+    function comparisonSide(selection) {
+      if (selection === CURRENT_FILTER_VALUE) {
+        const criteria = selected();
+        if (invalidCriteria(criteria)) return null;
+        return {
+          kind: 'current',
+          values: { format: filter.value, result: result.value, from: from.value, to: to.value,
+            minRestored: minRestored.value, maxRestored: maxRestored.value,
+            minSkipped: minSkipped.value, maxSkipped: maxSkipped.value,
+            minBatches: minBatches.value, maxBatches: maxBatches.value,
+            trendWindow: trendWindow.value, trendMetric: trendMetric.value },
+        };
+      }
+      const entry = presets.getEntries().find(item => `preset:${encodeURIComponent(item.name)}` === selection);
+      return entry ? { kind: 'preset', values: { ...entry.values } } : null;
+    }
+
+    function presetComparisonData() {
+      if (presetComparisonBase.value === presetComparisonTarget.value) return null;
+      const base = comparisonSide(presetComparisonBase.value);
+      const target = comparisonSide(presetComparisonTarget.value);
+      if (!base || !target) return null;
+      const baseCriteria = criteriaFromPreset(base.values);
+      const targetCriteria = criteriaFromPreset(target.values);
+      if (invalidCriteria(baseCriteria) || invalidCriteria(targetCriteria)) return null;
+      const baseline = summarizePreset(baseCriteria);
+      const comparison = summarizePreset(targetCriteria);
+      const metrics = ['records', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+      return {
+        schema: 'subhub.report-template-undo-export-preset-comparison.v2', version: 2,
+        generated_at_utc: new Date().toISOString(), retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
+        baseline_source: base.kind, comparison_source: target.kind,
+        baseline_filter: { ...base.values }, comparison_filter: { ...target.values }, baseline, comparison,
+        delta: Object.fromEntries(metrics.map(key => [key, comparison[key] - baseline[key]])),
+      };
+    }
+
+    function renderPresetComparison() {
+      const entries = presets.getEntries();
+      const selectedBase = presetComparisonBase.value;
+      const selectedTarget = presetComparisonTarget.value;
+      const options = [['', entries.length ? '选择条件' : '暂无已保存预设'], [CURRENT_FILTER_VALUE, '当前未保存条件'],
+        ...entries.map(entry => [`preset:${encodeURIComponent(entry.name)}`, entry.name])];
+      for (const picker of [presetComparisonBase, presetComparisonTarget]) {
+        picker.replaceChildren(...options.map(([value, text]) => {
+          const option = create('option');
+          option.value = value;
+          option.textContent = text;
+          return option;
+        }));
+      }
+      const validSelection = value => value === CURRENT_FILTER_VALUE || entries.some(entry => `preset:${encodeURIComponent(entry.name)}` === value);
+      presetComparisonBase.value = validSelection(selectedBase) ? selectedBase : CURRENT_FILTER_VALUE;
+      presetComparisonTarget.value = validSelection(selectedTarget) && selectedTarget !== presetComparisonBase.value
+        ? selectedTarget : [CURRENT_FILTER_VALUE, ...entries.map(entry => `preset:${encodeURIComponent(entry.name)}`)]
+          .find(value => value !== presetComparisonBase.value) || '';
+      const report = presetComparisonData();
+      presetComparisonRows.replaceChildren();
+      presetComparisonJson.disabled = presetComparisonCsv.disabled = !current() || !report;
+      if (!report) {
+        presetComparisonBase.disabled = presetComparisonTarget.disabled = !records.length;
+        presetComparisonStatus.textContent = entries.length
+          ? '请选择当前条件和一套不同的统计预设，或选择两套不同的已保存预设。'
+          : '先保存至少一套统计预设，再与当前未保存条件进行对照。';
+        return;
+      }
+      presetComparisonBase.disabled = presetComparisonTarget.disabled = false;
+      const labels = [
+        ['符合条件的记录', 'records'], ['撤销批次', 'total_batches'], ['完整撤销批次', 'full_batches'],
+        ['部分撤销批次', 'partial_batches'], ['恢复项目', 'total_restored_items'], ['跳过项目', 'total_skipped_items'],
+      ];
+      for (const [label, key] of labels) {
+        const term = create('dt');
+        term.textContent = label;
+        const value = create('dd');
+        const difference = report.delta[key];
+        value.textContent = `${report.baseline[key]} → ${report.comparison[key]}（${difference > 0 ? '+' : ''}${difference}）`;
+        presetComparisonRows.append(term, value);
+      }
+      const label = value => value === CURRENT_FILTER_VALUE ? '当前未保存条件'
+        : entries.find(entry => `preset:${encodeURIComponent(entry.name)}` === value)?.name || '已保存预设';
+      presetComparisonStatus.textContent = `${label(presetComparisonBase.value)} 对比 ${label(presetComparisonTarget.value)} · 仅基于本页最多 ${UNDO_EXPORT_HISTORY_LIMIT} 条留存汇总，名称不进入导出。`;
+    }
+
+    function exportPresetComparison(format) {
+      const button = format === 'json' ? presetComparisonJson : presetComparisonCsv;
+      const report = presetComparisonData();
+      if (!ready(button) || !report) return;
+      const toCsv = data => {
+        const metrics = [['records', '符合条件的记录'], ['total_batches', '撤销批次'], ['full_batches', '完整撤销批次'],
+          ['partial_batches', '部分撤销批次'], ['total_restored_items', '恢复项目'], ['total_skipped_items', '跳过项目']];
+        const columns = ['schema', 'version', 'baseline_source', 'comparison_source', 'metric', 'baseline', 'comparison', 'delta', 'baseline_filter_json', 'comparison_filter_json', 'retention_limit'];
+        return `\ufeff${columns.join(',')}\r\n${metrics.map(([key, label]) => [data.schema, data.version, data.baseline_source, data.comparison_source,
+          label, data.baseline[key], data.comparison[key], data.delta[key], JSON.stringify(data.baseline_filter), JSON.stringify(data.comparison_filter), data.retention_limit]
+          .map(csvCell).join(',')).join('\r\n')}\r\n`;
+      };
+      try {
+        const started = downloadExport(format, report, 'subhub-report-template-undo-export-preset-comparison', toCsv);
+        presetComparisonStatus.textContent = started ? `已发起统计条件对照 ${format.toUpperCase()} 下载；不包含预设名称。` : '当前浏览器不支持预设对照下载。';
+      } catch {
+        presetComparisonStatus.textContent = '统计预设对照导出失败，请检查浏览器下载权限后重试。';
+      }
+    }
+
+    refreshPresetComparison = renderPresetComparison;
+    renderPresetComparison();
 
     function retainedRows(visible) {
       return visible.map(record => ({
@@ -841,6 +1261,305 @@
         ...record.counts,
       }));
     }
+
+    let comparisonRecords = [];
+    let comparisonBaseRecord = null;
+    let comparisonTargetRecord = null;
+    const comparisonMetrics = [
+      ['total_batches', '撤销批次'], ['full_batches', '完整撤销批次'], ['partial_batches', '部分撤销批次'],
+      ['total_restored_items', '恢复项目'], ['total_skipped_items', '跳过项目'],
+    ];
+
+    function comparisonLabel(record) {
+      return `${new Date(record.at).toISOString().replace('T', ' ').replace('.000Z', ' UTC')} · ${record.format.toUpperCase()} · ${record.result === 'partial' ? '含跳过项' : '完整'}`;
+    }
+
+    function comparisonReport(visible = comparisonRecords) {
+      if (!comparisonBaseRecord || !comparisonTargetRecord || comparisonBaseRecord === comparisonTargetRecord ||
+          !visible.includes(comparisonBaseRecord) || !visible.includes(comparisonTargetRecord)) return null;
+      const values = record => Object.fromEntries(comparisonMetrics.map(([key]) => [key, record.counts[key]]));
+      const base = values(comparisonBaseRecord);
+      const target = values(comparisonTargetRecord);
+      return { schema: UNDO_EXPORT_COMPARISON_SCHEMA, version: 1,
+        baseline: { exported_at_utc: new Date(comparisonBaseRecord.at).toISOString(), format: comparisonBaseRecord.format,
+          result: comparisonBaseRecord.result, counts: base },
+        comparison: { exported_at_utc: new Date(comparisonTargetRecord.at).toISOString(), format: comparisonTargetRecord.format,
+          result: comparisonTargetRecord.result, counts: target },
+        delta: Object.fromEntries(comparisonMetrics.map(([key]) => [key, target[key] - base[key]])) };
+    }
+
+    function renderExportComparison(visible) {
+      comparisonRecords = visible;
+      if (!visible.includes(comparisonBaseRecord)) comparisonBaseRecord = visible[1] || null;
+      if (!visible.includes(comparisonTargetRecord) || comparisonTargetRecord === comparisonBaseRecord) {
+        comparisonTargetRecord = visible.find(record => record !== comparisonBaseRecord) || null;
+      }
+      for (const [select, selected] of [[comparisonBase, comparisonBaseRecord], [comparisonTarget, comparisonTargetRecord]]) {
+        select.replaceChildren(...visible.map((record, index) => {
+          const option = create('option');
+          option.value = String(index);
+          option.textContent = comparisonLabel(record);
+          return option;
+        }));
+        select.disabled = visible.length < 2;
+        select.value = selected ? String(visible.indexOf(selected)) : '';
+      }
+      const report = comparisonReport(visible);
+      comparisonJson.disabled = comparisonCsv.disabled = !current() || !report;
+      if (!report) {
+        comparisonRows.replaceChildren();
+        comparisonStatus.textContent = visible.length < 2
+          ? '至少需要两条符合当前筛选的留存记录才能比较。'
+          : '请选择两条不同的留存记录。';
+        return;
+      }
+      comparisonRows.replaceChildren(...comparisonMetrics.map(([key, label]) => {
+        const term = create('dt');
+        term.textContent = label;
+        const value = create('dd');
+        const difference = report.delta[key];
+        value.textContent = `${report.baseline.counts[key]} → ${report.comparison.counts[key]}（${difference > 0 ? '+' : ''}${difference}）`;
+        return [term, value];
+      }).flat());
+      comparisonStatus.textContent = `基准 ${comparisonLabel(comparisonBaseRecord)}；对比 ${comparisonLabel(comparisonTargetRecord)}。差值为“对比 − 基准”，只使用留存汇总。`;
+    }
+
+    function exportComparison(format) {
+      const button = format === 'json' ? comparisonJson : comparisonCsv;
+      const criteria = selected();
+      const visible = invalidCriteria(criteria) ? [] : records.filter(record => matching(record, criteria));
+      const report = comparisonReport(visible);
+      if (!current() || button.disabled || !button.isConnected || !report) return;
+      const toCsv = data => {
+        const columns = ['metric', 'baseline', 'comparison', 'delta'];
+        const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+        const rows = comparisonMetrics.map(([key, label]) => [label, data.baseline.counts[key], data.comparison.counts[key], data.delta[key]]);
+        return `\ufeff${columns.join(',')}\r\n${rows.map(row => row.map(cell).join(',')).join('\r\n')}\r\n`;
+      };
+      try {
+        const started = downloadExport(format, report, 'subhub-report-template-undo-export-comparison', toCsv);
+        comparisonStatus.textContent = started ? `已发起两条留存导出汇总对比 ${format.toUpperCase()} 下载。` : '当前浏览器不支持对比下载。';
+      } catch {
+        comparisonStatus.textContent = '导出历史对比失败，请检查浏览器下载权限后重试。';
+      }
+    }
+
+    const savedComparisonKey = presetKey ? `${presetKey}.saved-comparisons.v1` : '';
+    const savedComparisonMetrics = ['total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+    let savedComparisonRecords = [];
+    let savedComparisonSnapshot;
+    let savedComparisonPending = null;
+
+    function validSavedComparisonSide(side) {
+      return side && Object.keys(side).sort().join(',') === ['exported_at_utc', 'format', 'result', 'counts'].sort().join(',') &&
+        typeof side.exported_at_utc === 'string' && Number.isFinite(Date.parse(side.exported_at_utc)) &&
+        new Date(side.exported_at_utc).toISOString() === side.exported_at_utc &&
+        ['json', 'csv'].includes(side.format) && ['full', 'partial'].includes(side.result) &&
+        side.counts && Object.keys(side.counts).sort().join(',') === [...savedComparisonMetrics].sort().join(',') &&
+        savedComparisonMetrics.every(key => integer(side.counts[key])) &&
+        side.counts.full_batches + side.counts.partial_batches === side.counts.total_batches &&
+        (side.result === 'partial') === (side.counts.total_skipped_items > 0);
+    }
+
+    function validSavedComparisons(entries) {
+      if (!Array.isArray(entries) || entries.length > UNDO_EXPORT_SAVED_COMPARISONS_LIMIT) return false;
+      const names = new Set();
+      return entries.every(entry => {
+        if (!entry || Object.keys(entry).sort().join(',') !== ['name', 'created_at_utc', 'baseline', 'comparison', 'delta'].sort().join(',') ||
+            !entry.name || entry.name !== safeReportTemplateName(entry.name) || entry.name.length > 32 || names.has(entry.name.toLocaleLowerCase()) ||
+            typeof entry.created_at_utc !== 'string' || !Number.isFinite(Date.parse(entry.created_at_utc)) ||
+            new Date(entry.created_at_utc).toISOString() !== entry.created_at_utc || !validSavedComparisonSide(entry.baseline) ||
+            !validSavedComparisonSide(entry.comparison) || !entry.delta ||
+            Object.keys(entry.delta).sort().join(',') !== [...savedComparisonMetrics].sort().join(',') ||
+            savedComparisonMetrics.some(key => entry.delta[key] !== entry.comparison.counts[key] - entry.baseline.counts[key])) return false;
+        names.add(entry.name.toLocaleLowerCase());
+        return true;
+      });
+    }
+
+    function readSavedComparisons(message = '') {
+      try {
+        if (!savedComparisonKey) throw new Error();
+        const raw = globalThis.localStorage.getItem(savedComparisonKey);
+        if (raw === null) {
+          savedComparisonSnapshot = null;
+          savedComparisonRecords = [];
+        } else {
+          if (typeof raw !== 'string' || raw.length > UNDO_EXPORT_SAVED_COMPARISONS_SIZE) throw new Error();
+          const data = JSON.parse(raw);
+          if (!data || Object.keys(data).length !== 2 || data.schema !== UNDO_EXPORT_SAVED_COMPARISONS_SCHEMA ||
+              !validSavedComparisons(data.entries)) throw new Error();
+          savedComparisonSnapshot = raw;
+          savedComparisonRecords = data.entries;
+        }
+      } catch {
+        savedComparisonSnapshot = undefined;
+        savedComparisonRecords = [];
+      }
+      renderSavedComparisons(message);
+    }
+
+    function selectedSavedComparison() {
+      return savedComparisonRecords.find(entry => entry.name === savedComparisonPicker.value);
+    }
+
+    function renderSavedComparisons(message = '') {
+      if (!current()) {
+        savedComparisonPicker.replaceChildren();
+        savedComparisonRows.replaceChildren();
+        savedComparisonSave.disabled = savedComparisonRename.disabled = savedComparisonDelete.disabled = savedComparisonClear.disabled = true;
+        savedComparisonRefresh.disabled = !savedComparisonKey;
+        savedComparisonStatus.textContent = '当前账号不可用；本机已保存对比已隐藏。';
+        return;
+      }
+      const selection = savedComparisonPicker.value;
+      savedComparisonPicker.replaceChildren(...[['', savedComparisonRecords.length ? '选择已保存对比' : '暂无已保存对比'],
+        ...savedComparisonRecords.map(entry => [entry.name, `${entry.name} · ${entry.created_at_utc.slice(0, 16).replace('T', ' ')} UTC`])]
+        .map(([value, text]) => {
+          const option = create('option');
+          option.value = value;
+          option.textContent = text;
+          return option;
+        }));
+      savedComparisonPicker.value = savedComparisonRecords.some(entry => entry.name === selection) ? selection : '';
+      const entry = selectedSavedComparison();
+      const locked = savedComparisonSnapshot === undefined || !savedComparisonKey;
+      const currentReport = comparisonReport();
+      const draft = safeReportTemplateName(savedComparisonName.value);
+      const duplicate = savedComparisonRecords.some(record => record.name.toLocaleLowerCase() === draft.toLocaleLowerCase() && record !== entry);
+      savedComparisonSave.disabled = locked || !current() || !currentReport || !draft || duplicate ||
+        savedComparisonRecords.length >= UNDO_EXPORT_SAVED_COMPARISONS_LIMIT;
+      savedComparisonRename.disabled = locked || !entry || !draft || duplicate || draft === entry?.name;
+      savedComparisonDelete.disabled = locked || !entry;
+      savedComparisonRefresh.disabled = !savedComparisonKey;
+      savedComparisonClear.disabled = locked || !savedComparisonRecords.length;
+      savedComparisonCancel.hidden = savedComparisonCancel.disabled = !savedComparisonPending;
+      savedComparisonDelete.textContent = savedComparisonPending?.kind === 'delete' ? '确认删除对比' : '删除对比';
+      savedComparisonClear.textContent = savedComparisonPending?.kind === 'clear' ? '确认清空对比' : '清空已保存对比';
+      savedComparisonRows.replaceChildren();
+      if (entry) {
+        for (const [key, label] of comparisonMetrics) {
+          const term = create('dt');
+          term.textContent = label;
+          const value = create('dd');
+          const difference = entry.delta[key];
+          value.textContent = `${entry.baseline.counts[key]} → ${entry.comparison.counts[key]}（${difference > 0 ? '+' : ''}${difference}）`;
+          savedComparisonRows.append(term, value);
+        }
+      }
+      savedComparisonStatus.textContent = locked ? '本机对比存档无法读取或格式无效，原存档保留且不能覆盖。'
+        : message || (savedComparisonPending ? '请确认本机对比管理操作，按 Esc 可取消。'
+          : entry ? `已载入“${entry.name}”的汇总差值。保存时间 ${entry.created_at_utc}。`
+            : savedComparisonRecords.length ? `本机保存 ${savedComparisonRecords.length}/${UNDO_EXPORT_SAVED_COMPARISONS_LIMIT} 份对比；请选择记录查看或管理。`
+              : '保存当前的基准/对比选择后，可在筛选或清空历史后继续查看。');
+    }
+
+    function writeSavedComparisons(next, message) {
+      if (!current() || savedComparisonSnapshot === undefined || !savedComparisonKey || !validSavedComparisons(next)) {
+        renderSavedComparisons('对比存档无效、容量不足或账号不可用；本机原存档保持不变。');
+        return false;
+      }
+      const serialized = JSON.stringify({ schema: UNDO_EXPORT_SAVED_COMPARISONS_SCHEMA, entries: next });
+      if (serialized.length > UNDO_EXPORT_SAVED_COMPARISONS_SIZE) {
+        renderSavedComparisons('本机对比存档超过容量上限；原存档保持不变。');
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(savedComparisonKey) !== savedComparisonSnapshot) {
+          savedComparisonPending = null;
+          renderSavedComparisons('检测到其他标签页更改本机对比；未覆盖存档，请重新读取。');
+          return false;
+        }
+        globalThis.localStorage.setItem(savedComparisonKey, serialized);
+        savedComparisonSnapshot = serialized;
+        savedComparisonRecords = next;
+        savedComparisonPending = null;
+        renderSavedComparisons(message);
+        return true;
+      } catch {
+        renderSavedComparisons('本机保存失败，原对比存档保持不变。请检查浏览器存储权限。');
+        return false;
+      }
+    }
+
+    function comparisonSnapshot(report, name) {
+      const copySide = side => ({ exported_at_utc: side.exported_at_utc, format: side.format, result: side.result,
+        counts: Object.fromEntries(savedComparisonMetrics.map(key => [key, side.counts[key]])) });
+      return { name, created_at_utc: new Date().toISOString(), baseline: copySide(report.baseline),
+        comparison: copySide(report.comparison), delta: Object.fromEntries(savedComparisonMetrics.map(key => [key, report.delta[key]])) };
+    }
+
+    savedComparisonPicker.addEventListener('change', () => {
+      if (!current()) return;
+      savedComparisonPending = null;
+      savedComparisonName.value = selectedSavedComparison()?.name || '';
+      renderSavedComparisons();
+    });
+    savedComparisonName.addEventListener('input', () => {
+      if (!savedComparisonPending) renderSavedComparisons();
+    });
+    savedComparisonSave.addEventListener('click', () => {
+      const report = comparisonReport();
+      const name = safeReportTemplateName(savedComparisonName.value);
+      if (!ready(savedComparisonSave) || !report || !name || name.length > 32 || savedComparisonRecords.length >= UNDO_EXPORT_SAVED_COMPARISONS_LIMIT) return;
+      if (savedComparisonRecords.some(entry => entry.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+        renderSavedComparisons('已有同名对比，请使用不同名称或选择后重命名。');
+        return;
+      }
+      writeSavedComparisons([comparisonSnapshot(report, name), ...savedComparisonRecords], `已保存“${name}”的汇总对比；不含记录 ID 或名称。`);
+      savedComparisonPicker.value = name;
+      renderSavedComparisons(savedComparisonStatus.textContent);
+    });
+    savedComparisonRename.addEventListener('click', () => {
+      const entry = selectedSavedComparison();
+      const name = safeReportTemplateName(savedComparisonName.value);
+      if (!ready(savedComparisonRename) || !entry || !name || name.length > 32) return;
+      writeSavedComparisons(savedComparisonRecords.map(item => item === entry ? { ...item, name } : item), `已将对比重命名为“${name}”。`);
+      savedComparisonPicker.value = name;
+      renderSavedComparisons(savedComparisonStatus.textContent);
+    });
+    savedComparisonDelete.addEventListener('click', () => {
+      const entry = selectedSavedComparison();
+      if (!ready(savedComparisonDelete) || !entry) return;
+      if (savedComparisonPending?.kind !== 'delete' || savedComparisonPending.name !== entry.name) {
+        savedComparisonPending = { kind: 'delete', name: entry.name };
+        renderSavedComparisons(`再按一次确认删除“${entry.name}”；按 Esc 取消。`);
+        savedComparisonDelete.focus();
+        return;
+      }
+      writeSavedComparisons(savedComparisonRecords.filter(item => item !== entry), `已删除“${entry.name}”；仅删除本机保存的对比。`);
+      savedComparisonPicker.value = '';
+      renderSavedComparisons(savedComparisonStatus.textContent);
+    });
+    savedComparisonClear.addEventListener('click', () => {
+      if (!ready(savedComparisonClear)) return;
+      if (savedComparisonPending?.kind !== 'clear') {
+        savedComparisonPending = { kind: 'clear' };
+        renderSavedComparisons(`确认清空全部 ${savedComparisonRecords.length} 份已保存对比？当前导出历史不变。`);
+        savedComparisonCancel.focus();
+        return;
+      }
+      writeSavedComparisons([], '已清空本机保存的对比；导出历史不变。');
+      savedComparisonPicker.value = '';
+      renderSavedComparisons(savedComparisonStatus.textContent);
+    });
+    savedComparisonCancel.addEventListener('click', () => {
+      if (!ready(savedComparisonCancel)) return;
+      savedComparisonPending = null;
+      renderSavedComparisons('已取消本机对比管理操作。');
+      savedComparisonClear.focus();
+    });
+    savedComparisonRefresh.addEventListener('click', () => {
+      if (current() && savedComparisonRefresh.isConnected) readSavedComparisons('已重新读取本机对比；当前筛选和留存历史不变。');
+    });
+    savedComparison.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !savedComparisonPending) return;
+      event.preventDefault();
+      event.stopPropagation();
+      savedComparisonPending = null;
+      renderSavedComparisons('已取消本机对比管理操作。');
+      savedComparisonClear.focus();
+    });
 
     function trendRowsFor(visible) {
       const days = Number(trendWindow.value);
@@ -863,19 +1582,125 @@
       });
     }
 
+    function periodTotals(visible, start, end) {
+      const selectedRecords = visible.filter(record => record.at >= start && record.at < end);
+      return selectedRecords.reduce((totals, record) => {
+        totals[record.format] += 1;
+        totals[record.result] += 1;
+        totals.total += 1;
+        for (const key of ['total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items']) {
+          totals[key] += record.counts[key];
+        }
+        return totals;
+      }, { records: selectedRecords.length, json: 0, csv: 0, full: 0, partial: 0, total: 0,
+        total_batches: 0, full_batches: 0, partial_batches: 0, total_restored_items: 0, total_skipped_items: 0 });
+    }
+
+    function periodComparisonData(visible) {
+      if (!visible.length || ![7, 30].includes(Number(trendWindow.value))) return null;
+      const days = Number(trendWindow.value);
+      const anchor = Math.max(...visible.map(record => Date.parse(new Date(record.at).toISOString().slice(0, 10) + 'T00:00:00.000Z')));
+      const currentStart = anchor - (days - 1) * DAY;
+      const previousStart = currentStart - days * DAY;
+      const previous = periodTotals(visible, previousStart, currentStart);
+      const current = periodTotals(visible, currentStart, anchor + DAY);
+      const metric = ['total', 'partial', 'restored_items', 'skipped_items'].includes(trendMetric.value) ? trendMetric.value : 'total';
+      const metricField = new Map([['total', 'total'], ['partial', 'partial'], ['restored_items', 'total_restored_items'], ['skipped_items', 'total_skipped_items']]).get(metric);
+      const differenceKeys = ['total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+      return {
+        schema: 'subhub.report-template-undo-export-period-comparison.v1', version: 1,
+        window_days: days, metric, generated_at_utc: new Date().toISOString(), retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
+        sampling: '仅比较本页面板仍保留且符合筛选的导出记录；无匹配记录的时段计为 0，不表示未保留历史的真实业务结果。',
+        current_period: { from_utc: new Date(currentStart).toISOString().slice(0, 10), to_utc: new Date(anchor).toISOString().slice(0, 10), ...current },
+        previous_period: { from_utc: new Date(previousStart).toISOString().slice(0, 10), to_utc: new Date(currentStart - DAY).toISOString().slice(0, 10), ...previous },
+        filters: { format: filter.value || 'all', result: result.value || 'all', from_utc: from.value || null, to_utc: to.value || null,
+          min_restored_items: selected().minRestored, max_restored_items: selected().maxRestored,
+          min_skipped_items: selected().minSkipped, max_skipped_items: selected().maxSkipped,
+          min_total_batches: selected().minBatches, max_total_batches: selected().maxBatches },
+        comparison: {
+          metric_value: { previous: previous[metricField], current: current[metricField], delta: current[metricField] - previous[metricField] },
+          deltas: Object.fromEntries(differenceKeys.map(key => [key, current[key] - previous[key]])),
+        },
+      };
+    }
+
+    function renderPeriodComparison(visible) {
+      const report = periodComparisonData(visible);
+      periodComparisonRows.replaceChildren();
+      periodComparisonJson.disabled = periodComparisonCsv.disabled = !current() || !report;
+      if (!report) {
+        periodComparisonStatus.textContent = '当前筛选没有留存记录，无法对照相邻周期。';
+        return;
+      }
+      const metricLabel = new Map([['total', '下载次数'], ['partial', '含跳过下载'], ['restored_items', '恢复项'], ['skipped_items', '跳过项']]).get(report.metric);
+      for (const [label, values] of [
+        ['前一周期', report.previous_period], ['当前周期', report.current_period],
+        [`${metricLabel}差值`, report.comparison.metric_value],
+      ]) {
+        const term = create('dt');
+        term.textContent = label;
+        const value = create('dd');
+        value.textContent = label === `${metricLabel}差值`
+          ? `${values.previous} → ${values.current}（${values.delta > 0 ? '+' : ''}${values.delta}）`
+          : `${values.from_utc} 至 ${values.to_utc} UTC · ${values.records} 条留存记录 · ${values[report.metric === 'restored_items' ? 'total_restored_items' : report.metric === 'skipped_items' ? 'total_skipped_items' : report.metric]}`;
+        periodComparisonRows.append(term, value);
+      }
+      periodComparisonStatus.textContent = `${report.window_days} 日窗口 · ${report.sampling}`;
+    }
+
+    function exportPeriodComparison(format) {
+      const button = format === 'json' ? periodComparisonJson : periodComparisonCsv;
+      const criteria = selected();
+      const visible = invalidCriteria(criteria) ? [] : records.filter(record => matching(record, criteria));
+      const report = periodComparisonData(visible);
+      if (!ready(button) || !report) return;
+      const toCsv = data => {
+        const metrics = [
+          ['records', '留存记录'], ['json', 'JSON 下载'], ['csv', 'CSV 下载'], ['total_batches', '撤销批次'],
+          ['full_batches', '完整撤销批次'], ['partial_batches', '部分撤销批次'],
+          ['total_restored_items', '恢复项目'], ['total_skipped_items', '跳过项目'],
+        ];
+        const columns = ['schema', 'version', 'window_days', 'metric', 'period', 'from_utc', 'to_utc', 'measure', 'previous', 'current', 'delta',
+          'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored',
+          'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches', 'retention_note'];
+        const filterFields = [data.filters.format, data.filters.result, data.filters.from_utc, data.filters.to_utc,
+          data.filters.min_restored_items, data.filters.max_restored_items, data.filters.min_skipped_items, data.filters.max_skipped_items,
+          data.filters.min_total_batches, data.filters.max_total_batches];
+        const rows = metrics.map(([key, label]) => [data.schema, data.version, data.window_days, data.metric, label,
+          data.previous_period.from_utc, data.current_period.to_utc, label,
+          data.previous_period[key] ?? 0, data.current_period[key] ?? 0,
+          (data.current_period[key] ?? 0) - (data.previous_period[key] ?? 0), ...filterFields, data.sampling]);
+        return `\ufeff${columns.join(',')}\r\n${rows.map(row => row.map(csvCell).join(',')).join('\r\n')}\r\n`;
+      };
+      try {
+        const started = downloadExport(format, report, 'subhub-report-template-undo-export-period-comparison', toCsv);
+        periodComparisonStatus.textContent = started ? `已发起相邻 ${report.window_days} 日周期对照 ${format.toUpperCase()} 下载；仅含本页留存汇总。` : '当前浏览器不支持周期对照下载。';
+      } catch {
+        periodComparisonStatus.textContent = '周期对照导出失败，请检查浏览器下载权限后重试。';
+      }
+    }
+
     function exportHistory(format, button) {
       if (!ready(button)) return;
       const criteria = selected();
-      const invalidRange = Number.isNaN(criteria.from) || Number.isNaN(criteria.to) ||
-        (criteria.from !== null && criteria.to !== null && criteria.from > criteria.to);
+      const invalidRange = invalidCriteria(criteria);
       const visible = invalidRange ? [] : records.filter(record => matching(record, criteria));
       if (!visible.length) return;
       const data = {
         schema: UNDO_EXPORT_HISTORY_SCHEMA,
-        version: 1,
+        version: 2,
         generated_at_utc: new Date().toISOString(),
         retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
-        filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null },
+        filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null,
+          min_restored_items: criteria.minRestored, max_restored_items: criteria.maxRestored,
+          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
+          min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches },
+        filtered_totals: { records: visible.length,
+          total_batches: visible.reduce((sum, record) => sum + record.counts.total_batches, 0),
+          full_batches: visible.reduce((sum, record) => sum + record.counts.full_batches, 0),
+          partial_batches: visible.reduce((sum, record) => sum + record.counts.partial_batches, 0),
+          restored_items: visible.reduce((sum, record) => sum + record.counts.total_restored_items, 0),
+          skipped_items: visible.reduce((sum, record) => sum + record.counts.total_skipped_items, 0) },
         records: retainedRows(visible),
       };
       try {
@@ -886,21 +1711,94 @@
       }
     }
 
+    function exportBreakdownData(visible) {
+      const combinations = [
+        ['json', 'full'], ['json', 'partial'], ['csv', 'full'], ['csv', 'partial'],
+      ];
+      const rows = combinations.map(([format, outcome]) => {
+        const matches = visible.filter(record => record.format === format && record.result === outcome);
+        return {
+          format,
+          result: outcome,
+          records: matches.length,
+          total_batches: matches.reduce((sum, record) => sum + record.counts.total_batches, 0),
+          total_restored_items: matches.reduce((sum, record) => sum + record.counts.total_restored_items, 0),
+          total_skipped_items: matches.reduce((sum, record) => sum + record.counts.total_skipped_items, 0),
+        };
+      });
+      const criteria = selected();
+      return {
+        schema: 'subhub.report-template-undo-export-breakdown.v1',
+        version: 1,
+        generated_at_utc: new Date().toISOString(),
+        retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
+        retained_records_total: records.length,
+        filtered_records: visible.length,
+        filters: { format: criteria.format || 'all', result: criteria.result || 'all',
+          from_utc: from.value || null, to_utc: to.value || null,
+          min_restored_items: criteria.minRestored, max_restored_items: criteria.maxRestored,
+          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
+          min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches },
+        rows,
+      };
+    }
+
+    function renderBreakdown(visible) {
+      const data = exportBreakdownData(visible);
+      breakdownRows.replaceChildren();
+      breakdownJson.disabled = breakdownCsv.disabled = !current() || !visible.length;
+      if (!visible.length) {
+        breakdownStatus.textContent = records.length ? '当前筛选没有留存记录；调整条件后可查看交叉统计。' : '暂无可统计的留存导出记录。';
+        return;
+      }
+      for (const row of data.rows) {
+        const term = create('dt');
+        term.textContent = `${row.format.toUpperCase()} · ${row.result === 'full' ? '完整撤销' : '含跳过项'}`;
+        const value = create('dd');
+        value.textContent = `${row.records} 条 · ${row.total_batches} 批 · 恢复 ${row.total_restored_items} 项 · 跳过 ${row.total_skipped_items} 项`;
+        breakdownRows.append(term, value);
+      }
+      breakdownStatus.textContent = `当前筛选 ${visible.length}/${records.length} 条留存记录 · 仅保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次 · 零值不代表已清理或未留存的历史。`;
+    }
+
+    function exportBreakdown(format) {
+      const button = format === 'json' ? breakdownJson : breakdownCsv;
+      const criteria = selected();
+      const visible = invalidCriteria(criteria) ? [] : records.filter(record => matching(record, criteria));
+      if (!ready(button) || !visible.length) return;
+      const data = exportBreakdownData(visible);
+      const toCsv = report => {
+        const columns = ['schema', 'version', 'format', 'result', 'records', 'total_batches',
+          'total_restored_items', 'total_skipped_items', 'filters_json', 'filtered_records', 'retained_records_total', 'retention_limit'];
+        return `\ufeff${columns.join(',')}\r\n${report.rows.map(row => [report.schema, report.version, row.format, row.result,
+          row.records, row.total_batches, row.total_restored_items, row.total_skipped_items, JSON.stringify(report.filters),
+          report.filtered_records, report.retained_records_total, report.retention_limit].map(csvCell).join(',')).join('\r\n')}\r\n`;
+      };
+      try {
+        const started = downloadExport(format, data, 'subhub-report-template-undo-export-breakdown', toCsv);
+        breakdownStatus.textContent = started ? `已发起筛选内 ${visible.length} 条留存记录的二维汇总下载；不含账号或批次标识。` : '当前浏览器不支持统计下载。';
+      } catch {
+        breakdownStatus.textContent = '筛选结果统计导出失败，请检查浏览器下载权限后重试。';
+      }
+    }
+
     function exportTrend(format, button) {
       if (!ready(button)) return;
       const criteria = selected();
-      const invalidRange = Number.isNaN(criteria.from) || Number.isNaN(criteria.to) ||
-        (criteria.from !== null && criteria.to !== null && criteria.from > criteria.to);
+      const invalidRange = invalidCriteria(criteria);
       const visible = invalidRange ? [] : records.filter(record => matching(record, criteria));
       const rows = trendRowsFor(visible);
       if (!rows.length) return;
       const data = {
         schema: UNDO_EXPORT_TREND_SCHEMA,
-        version: 1,
+        version: 2,
         window_days: Number(trendWindow.value),
         anchor_date_utc: rows.at(-1).date_utc,
         metric: trendMetric.value,
-        filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null },
+        filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null,
+          min_restored_items: criteria.minRestored, max_restored_items: criteria.maxRestored,
+          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
+          min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches },
         retained_records: visible.length,
         rows,
       };
@@ -915,12 +1813,12 @@
     function render(message = '') {
       summary.textContent = `撤销统计导出历史 · ${records.length} 条`;
       const criteria = selected();
-      const invalidRange = Number.isNaN(criteria.from) || Number.isNaN(criteria.to)
-        || (criteria.from !== null && criteria.to !== null && criteria.from > criteria.to);
+      const invalidRange = invalidCriteria(criteria);
       for (const input of inputs) input.disabled = !records.length;
       presets.panel.hidden = !records.length;
       resetFilters.disabled = clear.disabled = !records.length;
       trendWindow.disabled = historyExportStatus.hidden = !records.length;
+      trendMetric.disabled = !records.length;
       clear.textContent = '清空全部导出历史';
       cancel.hidden = cancel.disabled = true;
       const visible = invalidRange ? [] : records.filter(record => matching(record, criteria));
@@ -928,9 +1826,11 @@
       const trendData = trendRowsFor(visible);
       for (const button of trendExports.values()) button.disabled = !trendData.length;
       status.textContent = message || (!records.length ? '暂无撤销统计导出记录。'
-        : invalidRange ? '日期范围无效：请填写有效的 UTC 日期，且开始日期不晚于结束日期。'
-          : visible.length ? `显示 ${visible.length}/${records.length} 条导出记录。`
-            : criteria.format && !criteria.result && criteria.from === null && criteria.to === null
+        : invalidRange ? '日期范围无效或数量范围无效：检查 UTC 日期、非负整数，并确保最小值不大于最大值。'
+          : visible.length ? `显示 ${visible.length}/${records.length} 条导出记录 · 恢复 ${visible.reduce((sum, record) => sum + record.counts.total_restored_items, 0)} 项 · 跳过 ${visible.reduce((sum, record) => sum + record.counts.total_skipped_items, 0)} 项。`
+            : criteria.format && !criteria.result && criteria.from === null && criteria.to === null &&
+              criteria.minRestored === null && criteria.maxRestored === null && criteria.minSkipped === null && criteria.maxSkipped === null &&
+              criteria.minBatches === null && criteria.maxBatches === null
               ? '此格式暂无导出记录，请调整筛选。' : '当前筛选暂无导出记录，请调整筛选。');
       list.replaceChildren();
       for (const record of visible) {
@@ -942,6 +1842,9 @@
         row.append(format, historyTime(record.at), counts);
         list.appendChild(row);
       }
+      renderExportComparison(visible);
+      renderBreakdown(visible);
+      renderPeriodComparison(visible);
       trendRows.replaceChildren();
       if (!trendData.length) trendStatus.textContent = records.length && !visible.length
         ? '当前筛选没有可绘制的留存数据。' : '导出撤销统计后，可查看本页最近 7 或 30 个留存日。';
@@ -967,6 +1870,8 @@
         trendStatus.textContent = `${trendData[0].date_utc} 至 ${trendData.at(-1).date_utc} UTC · ${visible.length} 条筛选内留存导出 · 当前按${metricLabel}绘图 · 最多保留 ${UNDO_EXPORT_HISTORY_LIMIT} 次 · 窗口以最新匹配记录日为锚点。`;
       }
       presets.refresh();
+      renderPresetComparison();
+      renderSavedComparisons();
     }
 
     function empty(message) {
@@ -994,6 +1899,28 @@
       if (!ready(trendMetric)) return;
       render('已更新留存统计趋势指标。');
     });
+    periodComparisonJson.addEventListener('click', () => exportPeriodComparison('json'));
+    periodComparisonCsv.addEventListener('click', () => exportPeriodComparison('csv'));
+    breakdownJson.addEventListener('click', () => exportBreakdown('json'));
+    breakdownCsv.addEventListener('click', () => exportBreakdown('csv'));
+    comparisonBase.addEventListener('change', () => {
+      if (!ready(comparisonBase)) return;
+      const visible = comparisonRecords;
+      comparisonBaseRecord = visible[Number(comparisonBase.value)] || null;
+      renderExportComparison(visible);
+    });
+    comparisonTarget.addEventListener('change', () => {
+      if (!ready(comparisonTarget)) return;
+      const visible = comparisonRecords;
+      comparisonTargetRecord = visible[Number(comparisonTarget.value)] || null;
+      renderExportComparison(visible);
+    });
+    comparisonJson.addEventListener('click', () => exportComparison('json'));
+    comparisonCsv.addEventListener('click', () => exportComparison('csv'));
+    presetComparisonBase.addEventListener('change', renderPresetComparison);
+    presetComparisonTarget.addEventListener('change', renderPresetComparison);
+    presetComparisonJson.addEventListener('click', () => exportPresetComparison('json'));
+    presetComparisonCsv.addEventListener('click', () => exportPresetComparison('csv'));
     resetFilters.addEventListener('click', () => {
       if (!ready(resetFilters)) return;
       for (const input of inputs) input.value = '';
@@ -1027,6 +1954,7 @@
       cancel.click();
     });
     panel.addEventListener('toggle', () => { if (!panel.open) reset(); });
+    readSavedComparisons();
     empty();
     return {
       panel, reset, empty, refresh: () => presets.refresh(),
@@ -1130,12 +2058,15 @@
     const thresholdOptions = new Map([['0', '关闭提醒'], ...[1, 2, 3, 5, 10].map(count => [String(count), `单日 ≥ ${count}`])]);
     const threshold = choice('单日提醒阈值', 'threshold', thresholdOptions);
     threshold.value = '0';
+    const streak = choice('连续达标天数', 'streak', [['1', '单日'], ['2', '连续 2 日'], ['3', '连续 3 日'], ['5', '连续 5 日']]);
+    streak.value = '1';
     const period = choice('检查哪些日期', 'period', [['window', '当前趋势范围'], ['today', '仅今日 UTC']]);
     period.value = 'window';
     const trendFormat = choice('趋势导出格式', 'format', [['json', 'JSON'], ['csv', 'CSV']]);
     trendDays.value = '7';
     trendMetric.value = 'batches';
     trendFormat.value = 'json';
+    const reminderActionLabels = new Map([['presented', '新提醒'], ['acknowledged', '已读'], ['snoozed', '暂缓'], ['resumed', '手动恢复']]);
     const trendExport = create('button');
     trendExport.type = 'button';
     trendExport.className = 'btn btn-ghost btn-sm';
@@ -1166,12 +2097,69 @@
     const snooze = action('trend-snooze', '暂缓 1 天', reminderStatus);
     const restoreSnooze = action('trend-snooze-restore', '恢复提醒', reminderStatus);
     reminder.append(reminderStatus, locate, acknowledge, snooze, restoreSnooze);
+    const reminderSegments = create('details');
+    reminderSegments.className = 'source-card-reminder-segments';
+    const reminderSegmentsTitle = create('summary');
+    reminderSegmentsTitle.textContent = '阈值达标段历史';
+    const reminderSegmentsHelp = create('p');
+    reminderSegmentsHelp.textContent = '按当前趋势范围逐项显示超过阈值的连续 UTC 日期段、首次/最近达标日和最长连续天数。阈值关闭时保留空状态，避免把未配置提醒误判为无数据。';
+    const reminderSegmentsStatus = create('span');
+    reminderSegmentsStatus.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-segments-status';
+    reminderSegmentsStatus.setAttribute('role', 'status');
+    const reminderSegmentsRows = create('ol');
+    reminderSegmentsRows.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-segments';
+    reminderSegmentsRows.setAttribute('aria-label', '各提醒指标的阈值达标连续日期段');
+    reminderSegmentsRows.tabIndex = 0;
+    const reminderSegmentsActions = create('div');
+    reminderSegmentsActions.className = 'source-card-reminder-segments-actions';
+    const reminderSegmentsJson = action('trend-reminder-segments-json', '导出达标段 JSON', reminderSegmentsStatus);
+    const reminderSegmentsCsv = action('trend-reminder-segments-csv', '导出达标段 CSV', reminderSegmentsStatus);
+    reminderSegmentsActions.append(reminderSegmentsJson, reminderSegmentsCsv);
+    reminderSegments.append(reminderSegmentsTitle, reminderSegmentsHelp, reminderSegmentsStatus, reminderSegmentsRows, reminderSegmentsActions);
     const reminderStatistics = create('details');
     reminderStatistics.className = 'source-card-reminder-statistics';
     const reminderStatisticsTitle = create('summary');
-    reminderStatisticsTitle.textContent = '本页提醒统计';
+    reminderStatisticsTitle.textContent = '本机提醒历史与统计';
     const reminderStatisticsHelp = create('p');
-    reminderStatisticsHelp.textContent = '按当前范围核对三项阈值和达标日数。新提醒按连续的范围、指标、阈值和达标数据去重，重复重绘不计数；切换后再次达标可重新计数。最近 30 条仅在本页内存，不代表系统通知或实际送达。';
+    reminderStatisticsHelp.textContent = `按当前范围核对三项阈值和达标日数。新提醒按连续的范围、指标、阈值和达标数据去重，重复重绘不计数；切换后再次达标可重新计数。最近 ${UNDO_REMINDER_ACTIVITY_LIMIT} 条按账号保存在本机浏览器，并记录生成时的周期、窗口和阈值；存储不可用时仅本页保留。它们不代表系统通知或实际送达。`;
+    const reminderFilters = create('fieldset');
+    reminderFilters.className = 'source-card-reminder-statistics-filters';
+    const reminderFiltersLegend = create('legend');
+    reminderFiltersLegend.textContent = '筛选提醒流水';
+    function reminderFilter(labelText, kind, options) {
+      const label = create('label');
+      label.textContent = labelText;
+      const input = create(options ? 'select' : 'input');
+      input.className = 'input';
+      input.dataset.sourceCardRead = `share-template-bulk-history-trend-reminder-statistics-filter-${kind}`;
+      if (options) {
+        for (const [value, text] of options) {
+          const option = create('option');
+          option.value = value;
+          option.textContent = text;
+          input.appendChild(option);
+        }
+      } else input.type = 'date';
+      label.appendChild(input);
+      reminderFilters.appendChild(label);
+      return input;
+    }
+    const reminderOperationFilter = reminderFilter('操作类型', 'operation', [
+      ['all', '全部操作'], ['presented', '新提醒'], ['acknowledged', '已读'], ['snoozed', '暂缓'], ['resumed', '手动恢复'],
+    ]);
+    const reminderMetricFilter = reminderFilter('指标', 'metric', [['all', '全部指标'], ...metrics]);
+    const reminderPeriodFilter = reminderFilter('提醒周期', 'period', [['all', '全部周期'], ['window', '趋势窗口'], ['today', '仅今日 UTC']]);
+    const reminderFromFilter = reminderFilter('开始 UTC 日期（含）', 'from');
+    const reminderToFilter = reminderFilter('结束 UTC 日期（含）', 'to');
+    reminderOperationFilter.value = 'all';
+    reminderMetricFilter.value = 'all';
+    reminderPeriodFilter.value = 'all';
+    const reminderFilterStatus = create('span');
+    reminderFilterStatus.setAttribute('role', 'status');
+    reminderFilterStatus.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-filter-status';
+    const reminderFilterReset = action('trend-reminder-statistics-filter-reset', '重置提醒筛选', reminderFilterStatus);
+    reminderFilters.prepend(reminderFiltersLegend);
+    reminderFilters.append(reminderFilterStatus, reminderFilterReset);
     const reminderStatisticsTotals = create('strong');
     reminderStatisticsTotals.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-totals';
     const reminderStatisticsRows = create('div');
@@ -1179,25 +2167,68 @@
     reminderStatisticsRows.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-metrics';
     reminderStatisticsRows.setAttribute('role', 'list');
     reminderStatisticsRows.setAttribute('aria-label', '当前范围内各指标的提醒统计');
+    const reminderDailyTrend = create('fieldset');
+    reminderDailyTrend.className = 'source-card-reminder-daily-trend';
+    const reminderDailyLegend = create('legend');
+    reminderDailyLegend.textContent = '筛选内 UTC 日趋势';
+    const reminderDailyControls = create('div');
+    reminderDailyControls.className = 'source-card-reminder-daily-controls';
+    function reminderDailySelect(kind, labelText, choices) {
+      const label = create('label');
+      label.textContent = labelText;
+      const select = create('select');
+      select.className = 'input';
+      select.dataset.sourceCardRead = `share-template-bulk-history-trend-reminder-statistics-daily-${kind}`;
+      for (const [value, text] of choices) {
+        const option = create('option');
+        option.value = value;
+        option.textContent = text;
+        select.appendChild(option);
+      }
+      label.appendChild(select);
+      reminderDailyControls.appendChild(label);
+      return select;
+    }
+    const reminderDailyWindow = reminderDailySelect('window', '窗口', [['7', '最近 7 日'], ['30', '最近 30 日']]);
+    const reminderDailyMetric = reminderDailySelect('metric', '趋势指标', [
+      ['all', '全部提醒操作'], ...reminderActionLabels,
+    ]);
+    reminderDailyWindow.value = '7';
+    reminderDailyMetric.value = 'all';
+    const reminderDailyStatus = create('span');
+    reminderDailyStatus.id = `source-card-reminder-daily-${++groupSequence}`;
+    reminderDailyStatus.setAttribute('role', 'status');
+    reminderDailyStatus.setAttribute('aria-live', 'polite');
+    reminderDailyStatus.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-daily-status';
+    const reminderDailyRows = create('ol');
+    reminderDailyRows.className = 'source-card-reminder-daily-rows';
+    reminderDailyRows.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-daily-rows';
+    reminderDailyRows.setAttribute('aria-label', '按 UTC 日期统计筛选内提醒操作');
+    const reminderDailyJson = action('trend-reminder-statistics-daily-json', '导出日趋势 JSON', reminderDailyStatus);
+    const reminderDailyCsv = action('trend-reminder-statistics-daily-csv', '导出日趋势 CSV', reminderDailyStatus);
+    reminderDailyControls.append(reminderDailyJson, reminderDailyCsv);
+    reminderDailyTrend.append(reminderDailyLegend, reminderDailyControls, reminderDailyStatus, reminderDailyRows);
     const reminderStatisticsLog = create('ol');
     reminderStatisticsLog.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-log';
-    reminderStatisticsLog.setAttribute('aria-label', '最近提醒状态及手动操作');
+    reminderStatisticsLog.setAttribute('aria-label', '本机最近提醒状态及手动操作，按时间倒序');
     reminderStatisticsLog.tabIndex = 0;
     const reminderStatisticsStatus = create('span');
     reminderStatisticsStatus.id = `source-card-reminder-statistics-${++groupSequence}`;
     reminderStatisticsStatus.setAttribute('aria-live', 'polite');
     reminderStatisticsStatus.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-status';
     const reminderStatisticsExport = action('trend-reminder-statistics-export', '导出提醒统计 JSON', reminderStatisticsStatus);
-    const reminderStatisticsClear = action('trend-reminder-statistics-clear', '清空本页提醒统计', reminderStatisticsStatus);
+    const reminderStatisticsCsv = action('trend-reminder-statistics-export-csv', '导出提醒统计 CSV', reminderStatisticsStatus);
+    const reminderStatisticsReload = action('trend-reminder-statistics-reload', '重新读取本机提醒历史', reminderStatisticsStatus);
+    const reminderStatisticsClear = action('trend-reminder-statistics-clear', '清空本机提醒历史', reminderStatisticsStatus);
     const reminderStatisticsActions = create('div');
-    reminderStatisticsActions.append(reminderStatisticsExport, reminderStatisticsClear);
+    reminderStatisticsActions.append(reminderStatisticsExport, reminderStatisticsCsv, reminderStatisticsReload, reminderStatisticsClear);
     reminderStatistics.append(reminderStatisticsTitle, reminderStatisticsHelp, reminderStatisticsTotals,
-      reminderStatisticsRows, reminderStatisticsLog, reminderStatisticsActions, reminderStatisticsStatus);
+      reminderFilters, reminderStatisticsRows, reminderDailyTrend, reminderStatisticsLog, reminderStatisticsActions, reminderStatisticsStatus);
     const preferences = create('details');
     preferences.className = 'source-card-reminder-preferences';
     const preferenceTitle = create('summary');
     const preferenceHelp = create('p');
-    preferenceHelp.textContent = '点击指标查看趋势，分别调整单日阈值。日期范围用于所有提醒。修改立即在本页生效，保存后当前账号下次打开时沿用。只保存阈值和检查范围。活动提醒可暂缓 1 天；暂缓仅在本页生效，不创建后台通知。';
+    preferenceHelp.textContent = '点击指标查看趋势，分别调整单日阈值与连续达标天数。仅今日 UTC 按单日检查；趋势范围可要求连续 2、3 或 5 日。修改立即在本页生效，保存后当前账号下次打开时沿用。活动提醒可暂缓 1 天；暂缓仅在本页生效，不创建后台通知。';
     const preferenceStatus = create('span');
     preferenceStatus.setAttribute('role', 'status');
     preferenceStatus.id = `source-card-reminder-preferences-${++groupSequence}`;
@@ -1225,7 +2256,7 @@
     const preferenceSyncTitle = create('summary');
     preferenceSyncTitle.textContent = '跨设备同步提醒偏好';
     const preferenceSyncHelp = create('p');
-    preferenceSyncHelp.textContent = '同步码只包含周期和三项提醒阈值，不含账号、趋势或撤销记录。接收后先预览并确认；应用只更改本页草稿，仍需单独保存。';
+    preferenceSyncHelp.textContent = '同步码只包含周期、连续达标天数和三项提醒阈值，不含账号、趋势或撤销记录。接收后先预览并确认；应用只更改本页草稿，仍需单独保存。';
     const preferenceSyncActions = create('div');
     preferenceSyncActions.className = 'source-card-preference-sync-actions';
     const preferenceSyncExport = create('button');
@@ -1282,7 +2313,7 @@
     preferenceSync.append(preferenceSyncTitle, preferenceSyncHelp, preferenceSyncActions,
       preferenceSyncOutputLabel, preferenceSyncInputLabel, preferenceSyncPreview, preferenceSyncStatus);
     preferences.append(preferenceTitle, preferenceHelp, indicators, preferenceActions, preferenceSync, preferenceStatus);
-    trend.append(trendTitle, trendControls, preferences, trendChart, trendStatus, reminder, trendRows);
+    trend.append(trendTitle, trendControls, preferences, trendChart, trendStatus, reminder, reminderSegments, trendRows);
     panel.append(summary, help, stats, exports.panel, trend, reminderStatistics, list, status, clear, cancel);
     let displayed;
     let pending;
@@ -1290,7 +2321,7 @@
     let reminderKey = '';
     let snoozedReminder = null;
     let lastMatch;
-    const defaultSettings = () => ({ period: 'window', limits: { batches: '0', restored: '0', skipped: '0' } });
+    const defaultSettings = () => ({ period: 'window', streak: '1', limits: { batches: '0', restored: '0', skipped: '0' } });
     let savedSettings = defaultSettings();
     let draft = defaultSettings();
     let storedSettings;
@@ -1300,7 +2331,92 @@
     let checkedReminderMetrics = [];
     const reminderEvents = [];
     const reminderCounts = { presented: 0, acknowledged: 0, snoozed: 0, resumed: 0 };
-    const reminderActionLabels = new Map([['presented', '新提醒'], ['acknowledged', '已读'], ['snoozed', '暂缓'], ['resumed', '手动恢复']]);
+    const reminderActivityKey = preferenceKey
+      ? `${UNDO_REMINDER_ACTIVITY_SCHEMA}.${preferenceKey.slice(UNDO_REMINDER_SCHEMA.length + 1)}` : '';
+    let reminderActivitySnapshot;
+    let reminderActivityConflict = false;
+    let reminderActivityUnavailable = false;
+
+    function clearReminderCounts() {
+      for (const operation of reminderActionLabels.keys()) reminderCounts[operation] = 0;
+    }
+
+    function validReminderActivity(data) {
+      return data && Object.keys(data).length === 2 && data.schema === UNDO_REMINDER_ACTIVITY_SCHEMA &&
+        Array.isArray(data.entries) && data.entries.length <= UNDO_REMINDER_ACTIVITY_LIMIT &&
+        data.entries.every(event => event && Object.keys(event).length === 11 &&
+          typeof event.at_utc === 'string' && Number.isFinite(Date.parse(event.at_utc)) &&
+          new Date(event.at_utc).toISOString() === event.at_utc && reminderActionLabels.has(event.operation) &&
+          metrics.has(event.metric) && thresholdOptions.has(String(event.threshold)) &&
+          ['window', 'today'].includes(event.period) && [7, 30].includes(event.window_days) &&
+          [1, 2, 3, 5].includes(event.required_streak) && integer(event.consecutive_days) &&
+          integer(event.matched_days) && Array.isArray(event.streak_dates) && event.streak_dates.length <= 30 &&
+          event.streak_dates.every(date => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+            Number.isFinite(Date.parse(`${date}T00:00:00.000Z`)) && new Date(`${date}T00:00:00.000Z`).toISOString().slice(0, 10) === date) &&
+          event.limits && Object.keys(event.limits).length === metrics.size && [...metrics.keys()].every(metric => thresholdOptions.has(event.limits[metric]))) &&
+        data.entries.every((event, index, entries) => index === 0 || Date.parse(entries[index - 1].at_utc) >= Date.parse(event.at_utc));
+    }
+
+    function readReminderActivity(message = '') {
+      reminderEvents.length = 0;
+      clearReminderCounts();
+      reminderActivitySnapshot = undefined;
+      reminderActivityConflict = false;
+      reminderActivityUnavailable = false;
+      try {
+        if (!reminderActivityKey) throw new Error();
+        const raw = globalThis.localStorage.getItem(reminderActivityKey);
+        reminderActivitySnapshot = raw;
+        if (raw !== null) {
+          if (typeof raw !== 'string' || raw.length > 16 * 1024) throw new Error();
+          const data = JSON.parse(raw);
+          if (!validReminderActivity(data)) throw new Error();
+          reminderEvents.push(...data.entries);
+          for (const event of reminderEvents) reminderCounts[event.operation]++;
+        }
+        reminderStatisticsStatus.textContent = message || (reminderEvents.length
+          ? `已读取本机最近 ${reminderEvents.length} 条提醒历史。` : '暂无本机提醒历史。');
+        return true;
+      } catch {
+        reminderActivityUnavailable = true;
+        reminderActivitySnapshot = undefined;
+        reminderStatisticsStatus.textContent = reminderActivityKey
+          ? '本机提醒历史不可读或格式无效；原数据保留，本页新事件不会覆盖它。'
+          : '未设置账号隔离的历史存储位置；提醒流水只保留在本页。';
+        return false;
+      }
+    }
+
+    function persistReminderActivity() {
+      if (!reminderActivityKey || reminderActivitySnapshot === undefined || reminderActivityConflict || reminderActivityUnavailable) {
+        reminderStatisticsStatus.textContent = reminderActivityConflict
+          ? '其他标签页已更改本机提醒历史；本页没有覆盖它，请重新读取后继续。'
+          : '本机提醒历史不可用；新事件仅保留在本页。';
+        return false;
+      }
+      const data = { schema: UNDO_REMINDER_ACTIVITY_SCHEMA, entries: reminderEvents };
+      const raw = JSON.stringify(data);
+      if (raw.length > 16 * 1024 || !validReminderActivity(data)) {
+        reminderStatisticsStatus.textContent = '提醒历史超出本机保存限制；现有本机历史未更改。';
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(reminderActivityKey) !== reminderActivitySnapshot) {
+          reminderActivityConflict = true;
+          reminderStatisticsStatus.textContent = '其他标签页已更改本机提醒历史；本页没有覆盖它，请重新读取后继续。';
+          return false;
+        }
+        globalThis.localStorage.setItem(reminderActivityKey, raw);
+        reminderActivitySnapshot = raw;
+        reminderActivityUnavailable = false;
+        reminderStatisticsStatus.textContent = `已保存最近 ${reminderEvents.length} 条提醒历史到本机浏览器。`;
+        return true;
+      } catch {
+        reminderActivityUnavailable = true;
+        reminderStatisticsStatus.textContent = '无法保存本机提醒历史；新事件仅保留在本页。';
+        return false;
+      }
+    }
 
     function recordReminderActivity(operation) {
       const metric = trendMetric.value;
@@ -1308,61 +2424,258 @@
       if (!checked || !reminderActionLabels.has(operation)) return;
       reminderCounts[operation]++;
       reminderEvents.unshift({ at_utc: new Date(Date.now()).toISOString(), operation, metric,
-        threshold: checked.threshold, matched_days: checked.matched_days });
-      reminderEvents.splice(30);
+        threshold: checked.threshold, required_streak: checked.required_streak,
+        consecutive_days: checked.consecutive_days, matched_days: checked.matched_days,
+        streak_dates: [...checked.streak_dates], period: draft.period, window_days: Number(trendDays.value),
+        limits: { ...draft.limits } });
+      reminderEvents.splice(UNDO_REMINDER_ACTIVITY_LIMIT);
       clearingReminderStatistics = false;
+      persistReminderActivity();
+    }
+
+    readReminderActivity();
+
+    function reminderDateValue(input) {
+      if (input.validity?.badInput) return NaN;
+      if (!input.value) return null;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.value)) return NaN;
+      const timestamp = Date.parse(`${input.value}T00:00:00.000Z`);
+      return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === input.value ? timestamp : NaN;
+    }
+
+    function reminderEventFilter() {
+      const from = reminderDateValue(reminderFromFilter);
+      const to = reminderDateValue(reminderToFilter);
+      const reversed = from !== null && to !== null && from > to;
+      const valid = !Number.isNaN(from) && !Number.isNaN(to) && !reversed &&
+        (reminderOperationFilter.value === 'all' || reminderActionLabels.has(reminderOperationFilter.value)) &&
+        (reminderMetricFilter.value === 'all' || metrics.has(reminderMetricFilter.value)) &&
+        ['all', 'window', 'today'].includes(reminderPeriodFilter.value);
+      reminderFromFilter.setAttribute('aria-invalid', String(Number.isNaN(from) || reversed));
+      reminderToFilter.setAttribute('aria-invalid', String(Number.isNaN(to) || reversed));
+      return valid ? { operation: reminderOperationFilter.value, metric: reminderMetricFilter.value,
+        period: reminderPeriodFilter.value,
+        from, to: to === null ? null : to + DAY, start: reminderFromFilter.value || null, end: reminderToFilter.value || null } : null;
+    }
+
+    function filteredReminderEvents(criteria = reminderEventFilter()) {
+      if (!criteria) return [];
+      return reminderEvents.filter(event => {
+        const timestamp = Date.parse(event.at_utc);
+        return (criteria.operation === 'all' || event.operation === criteria.operation) &&
+          (criteria.metric === 'all' || event.metric === criteria.metric) &&
+          (criteria.period === 'all' || event.period === criteria.period) && Number.isFinite(timestamp) &&
+          (criteria.from === null || timestamp >= criteria.from) && (criteria.to === null || timestamp < criteria.to);
+      });
+    }
+
+    function reminderDailyRowsFor(events) {
+      const days = Number(reminderDailyWindow.value);
+      if (!events.length || ![7, 30].includes(days)) return [];
+      const timestamps = events.map(event => Date.parse(event.at_utc)).filter(Number.isFinite);
+      if (!timestamps.length) return [];
+      const latest = Math.max(...timestamps);
+      const anchor = Date.parse(`${new Date(latest).toISOString().slice(0, 10)}T00:00:00.000Z`);
+      const byDate = new Map();
+      for (const event of events) {
+        const date = event.at_utc.slice(0, 10);
+        const row = byDate.get(date) || { events: 0, presented: 0, acknowledged: 0, snoozed: 0, resumed: 0 };
+        row.events++;
+        row[event.operation]++;
+        byDate.set(date, row);
+      }
+      return Array.from({ length: days }, (_, index) => {
+        const date = new Date(anchor - (days - index - 1) * DAY).toISOString().slice(0, 10);
+        return { date_utc: date, ...(byDate.get(date) || { events: 0, presented: 0, acknowledged: 0, snoozed: 0, resumed: 0 }) };
+      });
+    }
+
+    function renderReminderDailyTrend(events, criteria) {
+      const rows = reminderDailyRowsFor(events);
+      const metric = reminderActionLabels.has(reminderDailyMetric.value) ? reminderDailyMetric.value : 'all';
+      const valueFor = row => metric === 'all' ? row.events : row[metric];
+      const maximum = Math.max(1, ...rows.map(valueFor));
+      reminderDailyRows.replaceChildren(...rows.map(row => {
+        const item = create('li');
+        const date = create('time');
+        date.dateTime = row.date_utc;
+        date.textContent = `${row.date_utc} UTC`;
+        const summary = create('span');
+        summary.textContent = `${row.events} 次 · 新提醒 ${row.presented} · 已读 ${row.acknowledged} · 暂缓 ${row.snoozed} · 恢复 ${row.resumed}`;
+        const bar = create('span');
+        bar.className = 'source-card-reminder-daily-bar';
+        bar.setAttribute('aria-hidden', 'true');
+        bar.style.width = `${Math.round(valueFor(row) / maximum * 100)}%`;
+        item.append(date, summary, bar);
+        return item;
+      }));
+      const label = metric === 'all' ? '全部操作' : reminderActionLabels.get(metric);
+      reminderDailyStatus.textContent = rows.length
+        ? `${rows[0].date_utc} 至 ${rows.at(-1).date_utc} UTC · ${events.length} 条筛选内流水 · 按${label}绘图 · 窗口锚定最新匹配事件。`
+        : criteria ? '当前筛选没有提醒流水，无法绘制或导出日趋势。' : '日期筛选无效，无法绘制或导出日趋势。';
+      reminderDailyJson.disabled = reminderDailyCsv.disabled = !current() || !rows.length;
+      return rows;
     }
 
     function renderReminderStatistics() {
-      reminderStatistics.hidden = trend.hidden;
-      reminderStatisticsTotals.textContent = [...reminderActionLabels].map(([operation, label]) => `${label} ${reminderCounts[operation]}`).join(' · ');
-      reminderStatisticsRows.replaceChildren(...checkedReminderMetrics.map(row => {
+      reminderStatistics.hidden = trend.hidden && !reminderEvents.length;
+      const criteria = reminderEventFilter();
+      const events = filteredReminderEvents(criteria);
+      const counts = Object.fromEntries([...reminderActionLabels.keys()].map(operation =>
+        [operation, events.filter(event => event.operation === operation).length]));
+      reminderStatisticsTotals.textContent = [...reminderActionLabels].map(([operation, label]) => `${label} ${counts[operation]}`).join(' · ');
+      reminderFilterStatus.textContent = criteria
+        ? `显示 ${events.length}/${reminderEvents.length} 条最近流水（最多保留 ${UNDO_REMINDER_ACTIVITY_LIMIT} 条），按操作、指标、周期和 UTC 首尾含日筛选。`
+        : '日期无效或范围倒置；修正日期后才能查看和导出。';
+      reminderStatisticsRows.replaceChildren(...checkedReminderMetrics.filter(row =>
+        reminderMetricFilter.value === 'all' || row.metric === reminderMetricFilter.value).map(row => {
         const item = create('div');
         item.setAttribute('role', 'listitem');
-        item.textContent = `${metrics.get(row.metric)} · ${row.threshold ? `单日 ≥ ${row.threshold} · ${row.matched_days} 天达标` : '提醒关闭'} · 今日 UTC ${row.today_count}`;
+        item.textContent = `${metrics.get(row.metric)} · ${row.threshold ? `单日 ≥ ${row.threshold} · 连续条件 ${row.required_streak} 日 · 范围内最长连续 ${row.consecutive_days} 日 · ${row.matched_days} 日达标` : '提醒关闭'} · 今日 UTC ${row.today_count}`;
         return item;
       }));
-      reminderStatisticsLog.replaceChildren(...reminderEvents.map(event => {
+      reminderStatisticsLog.replaceChildren(...events.map(event => {
         const item = create('li');
-        item.textContent = `${event.at_utc.replace('T', ' ').replace('Z', ' UTC')} · ${reminderActionLabels.get(event.operation)} · ${metrics.get(event.metric)} ≥ ${event.threshold} · ${event.matched_days} 天达标`;
+        const period = event.period === 'today' ? '仅今日 UTC' : `近 ${event.window_days} 日窗口`;
+        item.textContent = `${event.at_utc.replace('T', ' ').replace('Z', ' UTC')} · ${reminderActionLabels.get(event.operation)} · ${period} · ${metrics.get(event.metric)} ≥ ${event.threshold} · 连续 ${event.required_streak} 日条件 · 范围内最长 ${event.consecutive_days} 日连续达标 · ${event.streak_dates.join('、')} · 共 ${event.matched_days} 日达标`;
         return item;
       }));
-      reminderStatisticsExport.disabled = !current() || !reminderEvents.length;
+      renderReminderDailyTrend(events, criteria);
+      reminderStatisticsExport.disabled = reminderStatisticsCsv.disabled = !current() || !criteria || !events.length;
+      reminderFilterReset.disabled = !current();
       reminderStatisticsClear.disabled = !current() || !reminderEvents.length;
-      reminderStatisticsClear.textContent = clearingReminderStatistics ? '再次确认清空提醒统计' : '清空本页提醒统计';
+      reminderStatisticsClear.textContent = clearingReminderStatistics ? '再次确认清空提醒历史' : '清空本机提醒历史';
+    }
+
+    function exportReminderDailyTrend(format) {
+      const button = format === 'json' ? reminderDailyJson : reminderDailyCsv;
+      const criteria = reminderEventFilter();
+      const events = filteredReminderEvents(criteria);
+      const rows = reminderDailyRowsFor(events);
+      if (!current() || button.disabled || !button.isConnected || !criteria || !rows.length || !unchanged('导出提醒日趋势')) return;
+      const data = { schema: 'subhub.undo-reminder-daily-trend.v1', version: 1,
+        window_days: Number(reminderDailyWindow.value), anchor_date_utc: rows.at(-1).date_utc,
+        metric: reminderDailyMetric.value,
+        filters: { operation: criteria.operation, metric: criteria.metric,
+          period: criteria.period, start_date_utc: criteria.start, end_date_utc: criteria.end }, rows };
+      const toCsv = report => {
+        const columns = ['date_utc', 'events', 'presented', 'acknowledged', 'snoozed', 'resumed'];
+        const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+        return `\ufeff${columns.join(',')}\r\n${report.rows.map(row => columns.map(column => cell(row[column])).join(',')).join('\r\n')}\r\n`;
+      };
+      try {
+        const started = downloadExport(format, data, 'subhub-undo-reminder-daily-trend', toCsv);
+        reminderDailyStatus.textContent = started
+          ? `已发起 ${rows.length} 日 UTC 趋势 ${format.toUpperCase()} 下载，窗口仅包含筛选内提醒操作。`
+          : '当前浏览器不支持日趋势下载。';
+      } catch {
+        reminderDailyStatus.textContent = '提醒日趋势导出失败，请检查下载权限后重试。';
+      }
     }
 
     function resetReminderStatistics() {
+      if (reminderActivityKey && !reminderActivityUnavailable) {
+        if (reminderActivitySnapshot === undefined) return false;
+        try {
+          if (globalThis.localStorage.getItem(reminderActivityKey) !== reminderActivitySnapshot) {
+            reminderActivityConflict = true;
+            reminderStatisticsStatus.textContent = '本机提醒历史已由其他标签页更改；没有清空，请重新读取后再试。';
+            return false;
+          }
+          globalThis.localStorage.removeItem(reminderActivityKey);
+          reminderActivitySnapshot = null;
+        } catch {
+          reminderStatisticsStatus.textContent = '无法清空本机提醒历史；当前统计保持不变。';
+          return false;
+        }
+      }
       reminderEvents.length = 0;
-      for (const operation of reminderActionLabels.keys()) reminderCounts[operation] = 0;
+      clearReminderCounts();
       clearingReminderStatistics = false;
-      reminderStatisticsStatus.textContent = '';
+      reminderActivityConflict = false;
+      reminderStatisticsStatus.textContent = reminderActivityUnavailable
+        ? '已清空本页提醒流水；浏览器存储不可用，外部历史未更改。'
+        : '已清空本机提醒历史；阈值偏好、已读与暂缓状态保持不变。';
+      return true;
     }
 
-    reminderStatisticsExport.addEventListener('click', () => {
-      if (!current() || reminderStatisticsExport.disabled || !reminderStatisticsExport.isConnected || !unchanged('导出提醒统计')) return;
-      const data = { schema: 'subhub.undo-reminder-statistics.v1', version: 1,
+    function exportReminderStatistics(format) {
+      const button = format === 'json' ? reminderStatisticsExport : reminderStatisticsCsv;
+      const criteria = reminderEventFilter();
+      const events = filteredReminderEvents(criteria);
+      if (!current() || button.disabled || !button.isConnected || !criteria || !events.length || !unchanged('导出提醒统计')) return;
+      const counts = Object.fromEntries([...reminderActionLabels.keys()].map(operation =>
+        [operation, events.filter(event => event.operation === operation).length]));
+      const data = { schema: 'subhub.undo-reminder-statistics.v1', version: 2,
         period: draft.period, window_days: Number(trendDays.value),
-        counts: { ...reminderCounts }, metrics: checkedReminderMetrics.map(row => ({ ...row })),
-        recent_events: reminderEvents.map(event => ({ ...event })) };
+        activity_retention: { scope: '当前账号本机浏览器', limit: UNDO_REMINDER_ACTIVITY_LIMIT,
+          persisted: Boolean(reminderActivityKey && !reminderActivityUnavailable && !reminderActivityConflict) },
+        filters: { operation: criteria.operation, metric: criteria.metric, period: criteria.period,
+          start_date_utc: criteria.start, end_date_utc: criteria.end },
+        counts, current_metrics: checkedReminderMetrics.filter(row => criteria.metric === 'all' || row.metric === criteria.metric).map(row => ({ ...row })),
+        recent_events: events.map(event => ({ ...event })) };
       try {
-        const started = downloadExport('json', data, 'subhub-undo-reminder-statistics');
-        reminderStatisticsStatus.textContent = started ? '已发起提醒统计下载，不含账号、模板名、分组或撤销标识。' : '当前浏览器不支持下载。';
+        const toCsv = report => {
+          const columns = ['at_utc', 'operation', 'metric', 'threshold', 'required_streak', 'consecutive_days', 'matched_days',
+            'period', 'window_days', 'limits', 'streak_dates'];
+          const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+          return `\ufeff${columns.join(',')}\r\n${report.recent_events.map(event => columns.map(column =>
+            cell(Array.isArray(event[column]) ? event[column].join('|') : typeof event[column] === 'object' ? JSON.stringify(event[column]) : event[column])).join(',')).join('\r\n')}\r\n`;
+        };
+        const started = downloadExport(format, data, 'subhub-undo-reminder-statistics', toCsv);
+        reminderStatisticsStatus.textContent = started
+          ? `已发起筛选内 ${events.length} 条提醒流水 ${format.toUpperCase()} 下载，含每条事件的条件快照，不含账号、模板名、分组或撤销标识。`
+          : '当前浏览器不支持下载。';
       } catch {
         reminderStatisticsStatus.textContent = '提醒统计导出失败，请检查下载权限后重试。';
       }
+    }
+    reminderStatisticsExport.addEventListener('click', () => exportReminderStatistics('json'));
+    reminderStatisticsCsv.addEventListener('click', () => exportReminderStatistics('csv'));
+    reminderStatisticsReload.addEventListener('click', () => {
+      if (!current() || reminderStatisticsReload.disabled) return;
+      readReminderActivity('已重新读取本机提醒历史。');
+      renderReminderStatistics();
+      reminderStatisticsTitle.focus();
+    });
+    reminderDailyJson.addEventListener('click', () => exportReminderDailyTrend('json'));
+    reminderDailyCsv.addEventListener('click', () => exportReminderDailyTrend('csv'));
+    reminderSegmentsJson.addEventListener('click', () => exportReminderSegments('json'));
+    reminderSegmentsCsv.addEventListener('click', () => exportReminderSegments('csv'));
+    reminderDailyWindow.addEventListener('change', renderReminderStatistics);
+    reminderDailyMetric.addEventListener('change', renderReminderStatistics);
+    for (const input of [reminderOperationFilter, reminderMetricFilter, reminderPeriodFilter, reminderFromFilter, reminderToFilter]) {
+      input.addEventListener('change', () => {
+        clearingReminderStatistics = false;
+        renderReminderStatistics();
+      });
+      if (input.type === 'date') input.addEventListener('input', renderReminderStatistics);
+    }
+    reminderFilterReset.addEventListener('click', () => {
+      reminderOperationFilter.value = 'all';
+      reminderMetricFilter.value = 'all';
+      reminderPeriodFilter.value = 'all';
+      reminderFromFilter.value = reminderToFilter.value = '';
+      renderReminderStatistics();
+      reminderOperationFilter.focus();
     });
     reminderStatisticsClear.addEventListener('click', () => {
       if (!current() || reminderStatisticsClear.disabled || !reminderStatisticsClear.isConnected || !unchanged('清空提醒统计')) return;
       if (!clearingReminderStatistics) {
         clearingReminderStatistics = true;
-        reminderStatisticsStatus.textContent = '再次点击清空本页提醒计数和操作流水，阈值偏好、已读与暂缓状态保持不变。';
+        reminderStatisticsStatus.textContent = '再次点击清空本机提醒历史；阈值偏好、已读与暂缓状态保持不变。';
         renderReminderStatistics();
         return;
       }
-      resetReminderStatistics();
+      if (!resetReminderStatistics()) {
+        clearingReminderStatistics = false;
+        renderReminderStatistics();
+        return;
+      }
       renderReminderStatistics();
-      reminderStatisticsStatus.textContent = '已清空提醒统计；当前提醒状态和偏好未改变。';
+      reminderStatisticsStatus.textContent = reminderActivityUnavailable
+        ? '已清空本页提醒流水；当前提醒状态和偏好未改变。'
+        : '已清空本机提醒历史；当前提醒状态和偏好未改变。';
       reminderStatisticsTitle.focus();
     });
     reminderStatistics.addEventListener('keydown', event => {
@@ -1371,7 +2684,7 @@
       event.stopPropagation();
       clearingReminderStatistics = false;
       renderReminderStatistics();
-      reminderStatisticsStatus.textContent = '已取消清空提醒统计。';
+      reminderStatisticsStatus.textContent = '已取消清空提醒历史。';
       reminderStatisticsClear.focus();
     });
     reminderStatistics.addEventListener('toggle', () => {
@@ -1389,14 +2702,14 @@
       if (typeof code !== 'string' || code.length > 1024 || !code.startsWith(UNDO_REMINDER_SHARE_PREFIX)) return null;
       try {
         const data = JSON.parse(decodeURIComponent(code.slice(UNDO_REMINDER_SHARE_PREFIX.length)));
-        if (!validSettings(data) || Object.keys(data).some(key => !['schema', 'period', 'limits'].includes(key))) return null;
-        return { period: data.period, limits: { ...data.limits } };
+        if (!validSettings(data) || Object.keys(data).some(key => !['schema', 'period', 'streak', 'limits'].includes(key))) return null;
+        return { period: data.period, streak: data.period === 'today' ? '1' : data.streak || '1', limits: { ...data.limits } };
       } catch { return null; }
     }
 
     function reminderSettingsSummary(settings) {
       const window = settings.period === 'today' ? '仅今日 UTC' : '当前趋势范围';
-      return [`检查范围 · ${window}`,
+      return [`检查范围 · ${window}`, `连续达标 · ${settings.period === 'today' ? 1 : settings.streak || '1'} 日`,
         ...[...metrics].map(([metric, label]) => `${label} · ${Number(settings.limits[metric]) ? `单日 ≥ ${settings.limits[metric]}` : '关闭'}`)];
     }
 
@@ -1408,7 +2721,7 @@
 
     preferenceSyncExport.addEventListener('click', () => {
       if (!canEdit(preferenceSyncExport)) return;
-      const settings = { period: draft.period, limits: { ...draft.limits } };
+      const settings = { period: draft.period, streak: draft.streak, limits: { ...draft.limits } };
       preferenceSyncOutput.value = reminderSettingsCode(settings);
       preferenceSyncStatus.textContent = '已生成同步码。码中仅含当前草稿，可复制到另一设备；本页偏好没有写入存储。';
       preferenceSyncOutput.focus();
@@ -1439,7 +2752,7 @@
         preferenceSyncStatus.textContent = '同步码版本、长度或阈值无效；当前草稿保持不变。';
         return;
       }
-      const currentDraft = { period: draft.period, limits: { ...draft.limits } };
+      const currentDraft = { period: draft.period, streak: draft.streak, limits: { ...draft.limits } };
       const before = reminderSettingsSummary(currentDraft);
       const after = reminderSettingsSummary(settings);
       preferenceSyncPreview.replaceChildren(...after.map((value, index) => {
@@ -1461,7 +2774,7 @@
         preferenceSyncStatus.textContent = '同步码或本页草稿已变化，请重新预览。';
         return;
       }
-      draft = { period: settings.period, limits: { ...settings.limits } };
+      draft = { period: settings.period, streak: settings.streak, limits: { ...settings.limits } };
       resetPreferencePreview();
       preferenceSyncStatus.textContent = '已应用同步偏好到本页草稿。需要持久化时，请另行保存提醒偏好。';
       renderUndoTrend();
@@ -1473,8 +2786,12 @@
     }
 
     function validSettings(data) {
-      return data?.schema === UNDO_REMINDER_SCHEMA && Object.keys(data).length === 3 &&
-        ['window', 'today'].includes(data.period) && data.limits && Object.keys(data.limits).length === metrics.size &&
+      const keys = Object.keys(data || {});
+      return data?.schema === UNDO_REMINDER_SCHEMA && (keys.length === 3 || keys.length === 4) &&
+        keys.every(key => ['schema', 'period', 'streak', 'limits'].includes(key)) &&
+        ['window', 'today'].includes(data.period) && (data.streak === undefined || ['1', '2', '3', '5'].includes(data.streak)) &&
+        (data.period !== 'today' || data.streak === undefined || data.streak === '1') &&
+        data.limits && Object.keys(data.limits).length === metrics.size &&
         [...metrics.keys()].every(metric => thresholdOptions.has(data.limits[metric]));
     }
 
@@ -1487,10 +2804,10 @@
           if (typeof raw !== 'string' || raw.length > 512) throw new Error();
           const data = JSON.parse(raw);
           if (!validSettings(data)) throw new Error();
-          savedSettings = { period: data.period, limits: data.limits };
+          savedSettings = { period: data.period, streak: data.streak || '1', limits: data.limits };
         }
         storedSettings = raw;
-        draft = { period: savedSettings.period, limits: { ...savedSettings.limits } };
+        draft = { period: savedSettings.period, streak: savedSettings.streak, limits: { ...savedSettings.limits } };
         preferenceStatus.textContent = raw === null ? '尚未保存偏好，默认关闭提醒。' : '已读取本机提醒偏好。';
       } catch {
         storedSettings = undefined;
@@ -1499,9 +2816,12 @@
     }
 
     function updateSettings(rows) {
-      const modified = draft.period !== savedSettings.period || [...metrics.keys()].some(metric => draft.limits[metric] !== savedSettings.limits[metric]);
+      const modified = draft.period !== savedSettings.period || draft.streak !== savedSettings.streak || [...metrics.keys()].some(metric => draft.limits[metric] !== savedSettings.limits[metric]);
       period.value = draft.period;
       threshold.value = draft.limits[trendMetric.value] || '0';
+      if (draft.period === 'today' && draft.streak !== '1') draft.streak = '1';
+      streak.value = draft.streak;
+      streak.disabled = draft.period === 'today';
       const checked = draft.period === 'today' ? rows.slice(-1) : rows;
       let enabled = 0, reached = 0;
       for (const [metric, button] of metricButtons) {
@@ -1547,7 +2867,7 @@
         const raw = JSON.stringify(data);
         globalThis.localStorage.setItem(preferenceKey, raw);
         storedSettings = raw;
-        savedSettings = { period: draft.period, limits: { ...draft.limits } };
+        savedSettings = { period: draft.period, streak: draft.streak, limits: { ...draft.limits } };
         preferenceStatus.textContent = '已保存当前账号的提醒偏好。';
         renderUndoTrend();
         preferenceTitle.focus();
@@ -1557,22 +2877,128 @@
     });
     loadSettings();
 
+    function reminderSegmentData(rows) {
+      const requiredStreak = draft.period === 'today' ? 1 : Number(draft.streak);
+      return [...metrics].map(([metric, label]) => {
+        const thresholdValue = Number(draft.limits[metric] || 0);
+        const segments = [];
+        let currentSegment = null;
+        const finish = () => {
+          if (currentSegment) {
+            currentSegment.days = currentSegment.values.length;
+            currentSegment.peak = Math.max(...currentSegment.values);
+            currentSegment.qualifies = currentSegment.days >= requiredStreak;
+            delete currentSegment.values;
+            segments.push(currentSegment);
+            currentSegment = null;
+          }
+        };
+        for (const row of rows) {
+          if (thresholdValue > 0 && row[metric] >= thresholdValue) {
+            if (!currentSegment) currentSegment = { start_date_utc: row.date, end_date_utc: row.date, values: [] };
+            currentSegment.end_date_utc = row.date;
+            currentSegment.values.push(row[metric]);
+          } else finish();
+        }
+        finish();
+        const longest = segments.reduce((best, segment) => segment.days > (best?.days || 0) ? segment : best, null);
+        return { metric, label, threshold: thresholdValue, required_streak: requiredStreak,
+          qualifying_segments: segments.filter(segment => segment.qualifies).length,
+          matched_days: segments.reduce((sum, segment) => sum + segment.days, 0),
+          first_match_date_utc: segments[0]?.start_date_utc || null, last_match_date_utc: segments.at(-1)?.end_date_utc || null,
+          longest_streak: longest?.days || 0, segments };
+      });
+    }
+
+    function renderReminderSegments(rows) {
+      const data = reminderSegmentData(rows);
+      const hasRows = rows.length > 0;
+      reminderSegments.hidden = !hasRows;
+      reminderSegmentsRows.replaceChildren(...(hasRows ? data : []).map(item => {
+        const row = create('li');
+        row.setAttribute('role', 'listitem');
+        const title = create('strong');
+        title.textContent = item.threshold ? `${item.label} · 阈值 ≥ ${item.threshold}` : `${item.label} · 提醒关闭`;
+        const summary = create('span');
+        summary.textContent = item.threshold
+          ? `达标 ${item.matched_days} 天 · 最长连续 ${item.longest_streak} 天 · 首次 ${item.first_match_date_utc || '无'} · 最近 ${item.last_match_date_utc || '无'}`
+          : '未配置单日阈值，不计算达标段。';
+        row.append(title, summary);
+        for (const segment of item.segments) {
+          const detail = create('span');
+          detail.textContent = `连续段 ${segment.start_date_utc} 至 ${segment.end_date_utc} UTC · ${segment.days} 天 · 峰值 ${segment.peak} · ${segment.qualifies ? '满足提醒连续条件' : `短于 ${item.required_streak} 日提醒条件`}`;
+          row.appendChild(detail);
+        }
+        return row;
+      }));
+      const active = data.filter(item => item.segments.length);
+      const qualifying = data.reduce((sum, item) => sum + item.qualifying_segments, 0);
+      reminderSegmentsStatus.textContent = !hasRows ? '' : active.length
+        ? `${active.length} 项指标存在阈值段，其中 ${qualifying} 段满足提醒连续条件（${draft.period === 'today' ? 1 : draft.streak} 日）；缺失日期会断开连续段。`
+        : '当前趋势范围没有超过已配置阈值的连续日期段。';
+      reminderSegmentsJson.disabled = reminderSegmentsCsv.disabled = !current() || !hasRows || !active.length;
+      return data;
+    }
+
+    function exportReminderSegments(format) {
+      const trendRowsForExport = undoTrendRows();
+      const rows = draft.period === 'today' ? trendRowsForExport.slice(-1) : trendRowsForExport;
+      const segmentMetrics = reminderSegmentData(rows);
+      const dataRows = segmentMetrics.flatMap(item => item.segments.map((segment, index) => ({
+        metric: item.metric, threshold: item.threshold, required_streak: item.required_streak,
+        qualifies: segment.qualifies, segment_index: index + 1,
+        start_date_utc: segment.start_date_utc, end_date_utc: segment.end_date_utc,
+        days: segment.days, peak: segment.peak,
+      })));
+      const button = format === 'json' ? reminderSegmentsJson : reminderSegmentsCsv;
+      if (!current() || button.disabled || !dataRows.length || !unchanged('导出达标段')) return;
+      const data = { schema: UNDO_REMINDER_SEGMENTS_SCHEMA, version: 2,
+        period: draft.period, streak: draft.period === 'today' ? 1 : Number(draft.streak),
+        window_days: Number(trendDays.value), anchor_date_utc: rows.at(-1)?.date || null,
+        thresholds: { ...draft.limits }, sampling: '按 UTC 零填充趋势的连续日期统计；缺失日为零并中断连续段。', rows: dataRows };
+      try {
+        const started = downloadExport(format, data, 'subhub-undo-reminder-threshold-segments', report => {
+          const columns = ['metric', 'threshold', 'required_streak', 'qualifies', 'segment_index', 'start_date_utc', 'end_date_utc', 'days', 'peak'];
+          return `\ufeff${columns.join(',')}\r\n${report.rows.map(row => columns.map(column => csvCell(row[column])).join(',')).join('\r\n')}\r\n`;
+        });
+        reminderSegmentsStatus.textContent = started ? `已发起 ${format.toUpperCase()} 达标段下载；文件不含模板、分组或账号。` : '当前浏览器不支持下载。';
+      } catch {
+        reminderSegmentsStatus.textContent = '达标段导出失败，请检查下载权限后重试。';
+      }
+    }
+
     function updateReminder(rows) {
       const checked = updateSettings(rows);
       const metric = trendMetric.value;
       const limit = Number(threshold.value);
-      const matches = limit ? checked.filter(row => row[metric] >= limit) : [];
+      const requiredStreak = draft.period === 'today' ? 1 : Number(draft.streak);
+      let run = [];
+      let matches = [];
+      for (const row of checked) {
+        if (limit && row[metric] >= limit) run.push(row);
+        else run = [];
+        if (run.length >= requiredStreak) matches = run.slice(-requiredStreak);
+      }
       const signature = matches.map(row => `${row.date}:${row[metric]}`).join(',');
-      reminderKey = matches.length ? `${draft.period}:${rows.length}:${metric}:${limit}:${signature}` : '';
+      reminderKey = matches.length ? `${draft.period}:${rows.length}:${metric}:${limit}:${requiredStreak}:${signature}` : '';
       if (acknowledged !== reminderKey) acknowledged = '';
       if (snoozedReminder && (snoozedReminder.key !== reminderKey || snoozedReminder.until <= Date.now())) snoozedReminder = null;
       const snoozed = matches.length > 0 && snoozedReminder?.key === reminderKey && snoozedReminder.until > Date.now();
       const active = matches.length > 0 && !acknowledged && !snoozed;
       checkedReminderMetrics = [...metrics.keys()].map(metric => {
         const threshold = Number(draft.limits[metric]);
+        let run = [];
+        let latestRun = [];
+        for (const row of checked) {
+          if (threshold && row[metric] >= threshold) run.push(row);
+          else run = [];
+          if (run.length >= latestRun.length) latestRun = [...run];
+        }
         return { metric, threshold, matched_days: threshold ? checked.filter(row => row[metric] >= threshold).length : 0,
-          today_count: rows.at(-1)?.[metric] || 0 };
+          required_streak: draft.period === 'today' ? 1 : Number(draft.streak), consecutive_days: latestRun.length,
+          streak_dates: latestRun.map(row => row.date), today_count: rows.at(-1)?.[metric] || 0 };
       });
+      renderReminderSegments(checked);
       if (reminderKey !== lastPresentedReminder) {
         if (active) recordReminderActivity('presented');
         lastPresentedReminder = reminderKey;
@@ -1589,17 +3015,18 @@
         return;
       }
       if (!limit) {
-        reminderStatus.textContent = '可按当前指标设置单日提醒。仅在本页统计更新时检查，不发送系统通知。';
+        reminderStatus.textContent = '可按当前指标设置单日阈值与连续达标天数。仅在本页统计更新时检查，不发送系统通知。';
         return;
       }
-      const prefix = `${metrics.get(metric)}单日 ≥ ${limit} · 今日 UTC ${rows.at(-1)[metric]}`;
+      const prefix = `${metrics.get(metric)}单日 ≥ ${limit} · 连续条件 ${requiredStreak} 日 · 今日 UTC ${rows.at(-1)[metric]}`;
       if (!matches.length) {
-        reminderStatus.textContent = `${prefix} · ${checked.length === 1 ? '今日' : `近 ${rows.length} 天`}未达阈值。`;
+        const currentRun = checkedReminderMetrics.find(row => row.metric === metric)?.consecutive_days || 0;
+        reminderStatus.textContent = `${prefix} · 范围内最长连续 ${currentRun} 日，尚未满足提醒条件。`;
         return;
       }
       const latest = matches.at(-1);
       const state = snoozed ? `已暂缓至 ${new Date(snoozedReminder.until).toISOString().slice(0, 16).replace('T', ' ')} UTC` : active ? '趋势提醒' : '已读';
-      reminderStatus.textContent = `${state} · ${prefix} · ${matches.length} 天达标，最近 ${latest.date}（${latest[metric]}）。${snoozed ? '暂缓到期后将在下次趋势刷新时恢复提醒。' : ''}`;
+      reminderStatus.textContent = `${state} · ${prefix} · 连续达标日期 ${matches.map(row => row.date).join('、')}，最近 ${latest.date}（${latest[metric]}）。${snoozed ? '暂缓到期后将在下次趋势刷新时恢复提醒。' : ''}`;
       for (const row of matches) {
         const index = rows.indexOf(row);
         const item = trendRows.children[index];
@@ -1729,9 +3156,15 @@
       draft.limits[trendMetric.value] = threshold.value;
       editSettings();
     });
+    streak.addEventListener('change', () => {
+      if (!canEdit(streak) || !['1', '2', '3', '5'].includes(streak.value)) return;
+      draft.streak = streak.value;
+      editSettings();
+    });
     period.addEventListener('change', () => {
       if (!canEdit(period) || !['window', 'today'].includes(period.value)) return;
       draft.period = period.value;
+      if (draft.period === 'today') draft.streak = '1';
       editSettings();
     });
     locate.addEventListener('click', () => {
@@ -2160,9 +3593,10 @@
     };
   }
 
-  function savedFilters({ key, scope = '', label, help, current, capture, valid, describe, apply }) {
+  function savedFilters({ key, scope = '', label, help, current, capture, valid, describe, apply, onRecordsChange = () => {} }) {
     const panel = create('details');
     panel.className = 'source-card-filter-presets';
+    const usageKey = key ? `${key}.usage.v1` : '';
     const title = create('summary');
     const description = create('p');
     description.textContent = `按账号在本机最多保存 ${REPORT_FILTER_PRESET_LIMIT} 套。先选择并预览筛选差异，再确认应用。${help}`;
@@ -2195,6 +3629,22 @@
       return control;
     }
     const picker = field('select', `应用${label}筛选预设`, '');
+    const presetSearch = field('input', '搜索预设名称', '-search');
+    presetSearch.type = 'search';
+    presetSearch.maxLength = 32;
+    const presetSort = field('select', '预设排序', '-sort');
+    for (const [value, text] of [['saved', '保存顺序'], ['name', '名称排序'], ['recent', '最近使用'], ['uses', '使用次数']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      presetSort.appendChild(option);
+    }
+    presetSort.value = 'saved';
+    const presetSearchResults = create('span');
+    presetSearchResults.className = 'source-card-filter-preset-search-results';
+    presetSearchResults.dataset.sourceCardRead = `${prefix}-search-results`;
+    presetSearchResults.setAttribute('aria-live', 'polite');
+    controls.appendChild(presetSearchResults);
     const name = field('input', '预设名称（最多 32 字）', '-name');
     name.maxLength = 32;
     const save = field('button', '保存当前筛选', '-save');
@@ -2210,6 +3660,89 @@
     previewArea.setAttribute('role', 'region');
     previewArea.setAttribute('aria-label', `${label}筛选预设差异`);
     previewArea.setAttribute('aria-live', 'polite');
+    const analytics = create('details');
+    analytics.className = 'source-card-filter-preset-analytics';
+    const analyticsTitle = create('summary');
+    analyticsTitle.textContent = '预设命中统计与导出';
+    const analyticsHelp = create('p');
+    analyticsHelp.textContent = '按当前筛选计算每套预设的字段差异和是否完全相同；可组合命中状态、变化字段与排序，下载只包含当前统计结果。统计只读本机预设，不会套用筛选。导出文件可能包含预设名称，请先核对。';
+    const analyticsControls = create('div');
+    analyticsControls.className = 'source-card-filter-preset-controls';
+    const analyticsSortLabel = create('label');
+    analyticsSortLabel.textContent = '统计排序';
+    const analyticsSort = create('select');
+    analyticsSort.className = 'input';
+    analyticsSort.dataset.sourceCardRead = `${prefix}-analytics-sort`;
+    for (const [value, text] of [['saved', '保存顺序'], ['match', '命中优先'], ['changes', '变化多优先']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      analyticsSort.appendChild(option);
+    }
+    analyticsSortLabel.appendChild(analyticsSort);
+    const analyticsMatchLabel = create('label');
+    analyticsMatchLabel.textContent = '命中状态';
+    const analyticsMatch = create('select');
+    analyticsMatch.className = 'input';
+    analyticsMatch.dataset.sourceCardRead = `${prefix}-analytics-match`;
+    for (const [value, text] of [['all', '全部预设'], ['match', '完全命中'], ['changed', '存在差异']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      analyticsMatch.appendChild(option);
+    }
+    analyticsMatch.value = 'all';
+    analyticsMatchLabel.appendChild(analyticsMatch);
+    const analyticsUsageLabel = create('label');
+    analyticsUsageLabel.textContent = '应用记录';
+    const analyticsUsage = create('select');
+    analyticsUsage.className = 'input';
+    analyticsUsage.dataset.sourceCardRead = `${prefix}-analytics-usage`;
+    for (const [value, text] of [['all', '全部使用情况'], ['used', '已应用过'], ['unused', '从未应用']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      analyticsUsage.appendChild(option);
+    }
+    analyticsUsage.value = 'all';
+    analyticsUsageLabel.appendChild(analyticsUsage);
+    const analyticsFieldLabel = create('label');
+    analyticsFieldLabel.textContent = '变化字段';
+    const analyticsField = create('select');
+    analyticsField.className = 'input';
+    analyticsField.dataset.sourceCardRead = `${prefix}-analytics-field`;
+    analyticsField.value = 'all';
+    analyticsFieldLabel.appendChild(analyticsField);
+    const analyticsJson = create('button');
+    analyticsJson.type = 'button';
+    analyticsJson.className = 'btn btn-ghost btn-sm';
+    analyticsJson.dataset.sourceCardRead = `${prefix}-analytics-export-json`;
+    analyticsJson.textContent = '导出统计 JSON';
+    const analyticsCsv = create('button');
+    analyticsCsv.type = 'button';
+    analyticsCsv.className = 'btn btn-ghost btn-sm';
+    analyticsCsv.dataset.sourceCardRead = `${prefix}-analytics-export-csv`;
+    analyticsCsv.textContent = '导出统计 CSV';
+    analyticsControls.append(analyticsSortLabel, analyticsMatchLabel, analyticsUsageLabel, analyticsFieldLabel, analyticsJson, analyticsCsv);
+    const analyticsStatus = create('span');
+    analyticsStatus.dataset.sourceCardRead = `${prefix}-analytics-status`;
+    analyticsStatus.setAttribute('role', 'status');
+    analyticsStatus.setAttribute('aria-live', 'polite');
+    const usageSummary = create('span');
+    usageSummary.className = 'source-card-filter-preset-usage-summary';
+    usageSummary.dataset.sourceCardRead = `${prefix}-usage-summary`;
+    usageSummary.setAttribute('role', 'status');
+    usageSummary.setAttribute('aria-live', 'polite');
+    const analyticsRows = create('ol');
+    analyticsRows.className = 'source-card-filter-preset-analytics-rows';
+    analyticsRows.dataset.sourceCardRead = `${prefix}-analytics-rows`;
+    analyticsRows.setAttribute('aria-label', `${label}筛选预设命中统计`);
+    const analyticsEmpty = create('p');
+    analyticsEmpty.className = 'source-card-filter-preset-analytics-empty';
+    analyticsEmpty.dataset.sourceCardRead = `${prefix}-analytics-empty`;
+    analyticsEmpty.setAttribute('role', 'status');
+    analyticsEmpty.hidden = true;
+    analytics.append(analyticsTitle, analyticsHelp, analyticsControls, analyticsStatus, usageSummary, analyticsRows, analyticsEmpty);
     const transferPanel = create('details');
     transferPanel.className = 'source-card-filter-preset-transfer';
     const transferTitle = create('summary');
@@ -2244,26 +3777,390 @@
     transferPreview.setAttribute('role', 'region');
     transferPreview.setAttribute('aria-label', `${label}筛选预设导入差异`);
     transferPreview.setAttribute('aria-live', 'polite');
-    transferPanel.append(transferTitle, transferHelp, transferControls, transferPreview, transferStatus);
-    panel.append(title, description, controls, previewArea, status, transferPanel);
+    const shareBundle = create('details');
+    shareBundle.className = 'source-card-filter-preset-share-bundle';
+    const shareBundleTitle = create('summary');
+    shareBundleTitle.textContent = '分享选中的多套预设';
+    const shareBundleHelp = create('p');
+    shareBundleHelp.textContent = '分享码仅包含你勾选的预设名称和筛选值，不含账号、记录或模板；搜索词和分组名可能敏感。接收者须预览差异并确认写入本机预设库。';
+    const shareBundleSelection = create('fieldset');
+    const shareBundleLegend = create('legend');
+    shareBundleLegend.textContent = '选择要分享的预设';
+    const shareBundleSearchLabel = create('label');
+    shareBundleSearchLabel.textContent = '按名称筛选分享预设';
+    const shareBundleSearch = create('input');
+    shareBundleSearch.className = 'input';
+    shareBundleSearch.type = 'search';
+    shareBundleSearch.value = '';
+    shareBundleSearch.maxLength = 32;
+    shareBundleSearch.autocomplete = 'off';
+    shareBundleSearch.dataset.sourceCardRead = `${prefix}-share-bundle-search`;
+    shareBundleSearch.setAttribute('aria-label', '按名称筛选分享预设');
+    shareBundleSearchLabel.appendChild(shareBundleSearch);
+    const shareBundleSelectionControls = create('div');
+    shareBundleSelectionControls.className = 'source-card-filter-preset-controls';
+    const shareBundleSelectVisible = field('button', '选择搜索结果', '-share-bundle-select-visible', shareBundleSelectionControls, transferStatus);
+    const shareBundleClearSelection = field('button', '清空分享选择', '-share-bundle-clear-selection', shareBundleSelectionControls, transferStatus);
+    const shareBundleDeleteSelected = field('button', '删除所选预设', '-share-bundle-delete-selected', shareBundleSelectionControls, transferStatus);
+    const shareBundleConfirmDelete = field('button', '确认删除所选预设', '-share-bundle-delete-confirm', shareBundleSelectionControls, transferStatus);
+    shareBundleConfirmDelete.hidden = true;
+    const shareBundleSelectionStatus = create('span');
+    shareBundleSelectionStatus.dataset.sourceCardRead = `${prefix}-share-bundle-selection-status`;
+    shareBundleSelectionStatus.setAttribute('aria-live', 'polite');
+    const shareBundleChoices = create('div');
+    shareBundleChoices.className = 'source-card-filter-preset-share-choices';
+    shareBundleSelection.append(shareBundleLegend, shareBundleSearchLabel, shareBundleSelectionControls,
+      shareBundleSelectionStatus, shareBundleChoices);
+    const shareBundleControls = create('div');
+    shareBundleControls.className = 'source-card-filter-preset-controls';
+    const shareBundleGenerate = field('button', '生成所选预设分享码', '-share-bundle-generate', shareBundleControls, transferStatus);
+    const shareBundleCopy = field('button', '复制多预设分享码', '-share-bundle-copy', shareBundleControls, transferStatus);
+    const shareBundleOutput = field('textarea', '本机生成的多预设分享码', '-share-bundle-output', shareBundleControls, transferStatus);
+    shareBundleOutput.readOnly = true;
+    shareBundleOutput.rows = 2;
+    shareBundleOutput.maxLength = FILTER_BUNDLE_SHARE_LIMIT;
+    shareBundleOutput.spellcheck = false;
+    const shareBundleInput = field('textarea', `粘贴${label}多预设分享码`, '-share-bundle-input', shareBundleControls, transferStatus);
+    shareBundleInput.rows = 2;
+    shareBundleInput.maxLength = FILTER_BUNDLE_SHARE_LIMIT;
+    shareBundleInput.spellcheck = false;
+    shareBundleInput.autocomplete = 'off';
+    const shareBundleMode = field('select', '分享预设同名处理方式', '-share-bundle-mode', shareBundleControls, transferStatus);
+    for (const [value, text] of [['merge-keep', '合并并保留本机同名项'], ['merge-replace', '合并并替换本机同名项'], ['replace', '替换整套本机预设']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      shareBundleMode.appendChild(option);
+    }
+    shareBundleMode.value = 'merge-keep';
+    const shareBundlePreviewButton = field('button', '预览分享预设差异', '-share-bundle-preview', shareBundleControls, transferStatus);
+    const shareBundleApplyButton = field('button', '确认导入分享预设', '-share-bundle-apply', shareBundleControls, transferStatus);
+    shareBundleApplyButton.disabled = true;
+    const shareBundlePreview = create('div');
+    shareBundlePreview.className = 'source-card-filter-preset-transfer-preview';
+    shareBundlePreview.dataset.sourceCardRead = `${prefix}-share-bundle-preview-result`;
+    shareBundlePreview.setAttribute('role', 'region');
+    shareBundlePreview.setAttribute('aria-label', `${label}多预设分享导入差异`);
+    shareBundlePreview.setAttribute('aria-live', 'polite');
+    shareBundle.append(shareBundleTitle, shareBundleHelp, shareBundleSelection, shareBundleControls, shareBundlePreview);
+    transferPanel.append(transferTitle, transferHelp, transferControls, transferPreview, transferStatus, shareBundle);
+    panel.append(title, description, controls, previewArea, analytics, status, transferPanel);
     let records = [];
     let snapshot;
     let pending;
     let preview;
     let transferPreviewData;
+    let shareBundleCode = '';
+    let shareBundlePreviewData;
+    let shareBundleSelectionState = new Set();
+    let pendingShareBundleDeletion;
     let lastAppliedFilters;
+    let usage = new Map();
+    let usageSnapshot;
+    let usageConflict = false;
     const selected = () => records.find(record => record.name === picker.value);
     const ready = control => current() && !control.disabled && control.isConnected && panel.contains(control);
     const cleanName = value => {
       const normalized = safeReportTemplateName(value);
       return normalized.length <= 32 ? normalized : '';
     };
+    function matchingPresets() {
+      const query = presetSearch.value.trim().toLocaleLowerCase();
+      const matches = records.filter(record => record.name.toLocaleLowerCase().includes(query));
+      if (presetSort.value === 'name') matches.sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
+      else if (presetSort.value === 'recent') matches.sort((left, right) =>
+        Date.parse(usage.get(right.name)?.last_applied_utc || '') - Date.parse(usage.get(left.name)?.last_applied_utc || '') ||
+        left.name.localeCompare(right.name, 'zh-CN'));
+      else if (presetSort.value === 'uses') matches.sort((left, right) =>
+        (usage.get(right.name)?.count || 0) - (usage.get(left.name)?.count || 0) || left.name.localeCompare(right.name, 'zh-CN'));
+      return matches;
+    }
+
+    function validUsageData(data) {
+      return data && data.schema === REPORT_FILTER_USAGE_SCHEMA && Object.keys(data).length === 2 &&
+        Array.isArray(data.entries) && data.entries.length <= REPORT_FILTER_USAGE_LIMIT &&
+        data.entries.every(entry => entry && Object.keys(entry).length === 3 && typeof entry.name === 'string' &&
+          cleanName(entry.name) === entry.name && integer(entry.count) && entry.count <= 1000000 &&
+          (entry.last_applied_utc === null || typeof entry.last_applied_utc === 'string' &&
+            Number.isFinite(Date.parse(entry.last_applied_utc)) && new Date(entry.last_applied_utc).toISOString() === entry.last_applied_utc)) &&
+        new Set(data.entries.map(entry => entry.name.toLocaleLowerCase())).size === data.entries.length;
+    }
+
+    function readUsage() {
+      usage = new Map();
+      usageSnapshot = null;
+      usageConflict = false;
+      try {
+        if (!usageKey) return;
+        const raw = globalThis.localStorage.getItem(usageKey);
+        usageSnapshot = raw;
+        if (raw === null) return;
+        if (typeof raw !== 'string' || raw.length > REPORT_FILTER_PRESET_SIZE) throw new Error();
+        const data = JSON.parse(raw);
+        if (!validUsageData(data)) throw new Error();
+        usage = new Map(data.entries.map(entry => [entry.name, { count: entry.count, last_applied_utc: entry.last_applied_utc }]));
+      } catch {
+        usage = new Map();
+        usageSnapshot = undefined;
+      }
+    }
+
+    function writeUsage(next) {
+      if (!usageKey || usageSnapshot === undefined && usageSnapshot !== null) return false;
+      const entries = records.map(record => {
+        const match = [...next.entries()].find(([name]) => name.toLocaleLowerCase() === record.name.toLocaleLowerCase());
+        return match ? { name: record.name, count: match[1].count, last_applied_utc: match[1].last_applied_utc } : null;
+      }).filter(Boolean).slice(0, REPORT_FILTER_USAGE_LIMIT);
+      const data = { schema: REPORT_FILTER_USAGE_SCHEMA, entries };
+      if (!validUsageData(data)) return false;
+      const raw = JSON.stringify(data);
+      try {
+        const latest = globalThis.localStorage.getItem(usageKey);
+        if (latest !== usageSnapshot) {
+          usageConflict = true;
+          return false;
+        }
+        globalThis.localStorage.setItem(usageKey, raw);
+        usageSnapshot = raw;
+        usage = new Map(entries.map(entry => [entry.name, { count: entry.count, last_applied_utc: entry.last_applied_utc }]));
+        usageConflict = false;
+        return true;
+      } catch { return false; }
+    }
+
+    function reconcileUsage(nextRecords) {
+      const next = new Map();
+      for (const record of nextRecords) {
+        const prior = [...usage.entries()].find(([name]) => name.toLocaleLowerCase() === record.name.toLocaleLowerCase());
+        if (prior) next.set(record.name, prior[1]);
+      }
+      writeUsage(next);
+    }
+
+    function markApplied(nameValue) {
+      if (!nameValue || !usageKey) return;
+      const next = new Map(usage);
+      const existing = [...next.entries()].find(([name]) => name.toLocaleLowerCase() === nameValue.toLocaleLowerCase());
+      const previous = existing?.[1] || { count: 0, last_applied_utc: null };
+      if (existing && existing[0] !== nameValue) next.delete(existing[0]);
+      next.set(nameValue, { count: Math.min(1000000, previous.count + 1), last_applied_utc: new Date().toISOString() });
+      writeUsage(next);
+    }
+
+    function presetAnalyticsData() {
+      let currentValues;
+      try { currentValues = capture(); } catch { return []; }
+      if (!currentValues) return [];
+      const currentDescription = describe(currentValues);
+      return records.map((record, index) => {
+        const description = describe(record.values);
+        const changedFields = description.filter(([, value], fieldIndex) => value !== currentDescription[fieldIndex]?.[1])
+          .map(([field]) => field);
+        const changed = changedFields.length;
+        const history = usage.get(record.name) || { count: 0, last_applied_utc: null };
+        return { name: record.name, order: index + 1, changed_fields: changed,
+          field_count: description.length, matches_current: changed === 0, changed_field_labels: changedFields,
+          use_count: history.count, last_applied_utc: history.last_applied_utc };
+      });
+    }
+
+    function sortedAnalytics() {
+      const rows = presetAnalyticsData();
+      if (analyticsSort.value === 'match') rows.sort((left, right) => Number(right.matches_current) - Number(left.matches_current) || left.name.localeCompare(right.name, 'zh-CN'));
+      else if (analyticsSort.value === 'changes') rows.sort((left, right) => right.changed_fields - left.changed_fields || left.order - right.order);
+      return rows;
+    }
+
+    function filteredAnalyticsRows(rows = sortedAnalytics()) {
+      let visible = rows;
+      if (analyticsMatch.value === 'match') visible = visible.filter(row => row.matches_current);
+      else if (analyticsMatch.value === 'changed') visible = visible.filter(row => !row.matches_current);
+      if (analyticsUsage.value === 'used') visible = visible.filter(row => row.use_count > 0);
+      else if (analyticsUsage.value === 'unused') visible = visible.filter(row => row.use_count === 0);
+      if (analyticsField.value !== 'all') visible = visible.filter(row => row.changed_field_labels.includes(analyticsField.value));
+      return visible;
+    }
+
+    function renderAnalytics() {
+      let currentValues;
+      try { currentValues = capture(); } catch { currentValues = null; }
+      const fields = currentValues ? describe(currentValues).map(([field]) => field) : [];
+      const previousField = analyticsField.value;
+      analyticsField.replaceChildren(...[['all', '全部变化字段'], ...fields.map(field => [field, `仅含差异：${field}`])].map(([value, text]) => {
+        const option = create('option');
+        option.value = value;
+        option.textContent = text;
+        return option;
+      }));
+      analyticsField.value = fields.includes(previousField) ? previousField : 'all';
+      const allRows = sortedAnalytics();
+      const rows = filteredAnalyticsRows(allRows);
+      analyticsRows.replaceChildren(...rows.map(row => {
+        const item = create('li');
+        item.dataset.sourceCardRead = `${prefix}-analytics-row`;
+        const heading = create('strong');
+        heading.textContent = row.name;
+        const detail = create('span');
+        const last = row.last_applied_utc ? row.last_applied_utc.replace('T', ' ').replace('.000Z', ' UTC') : '从未应用';
+        detail.textContent = `${row.matches_current ? '完全命中当前筛选' : `有 ${row.changed_fields}/${row.field_count} 项不同`} · 保存序号 ${row.order} · 使用 ${row.use_count} 次 · 最近 ${last}${row.changed_field_labels.length ? ` · 差异字段：${row.changed_field_labels.join('、')}` : ''}`;
+        item.append(heading, detail);
+        return item;
+      }));
+      const matches = allRows.filter(row => row.matches_current).length;
+      const used = allRows.filter(row => row.use_count > 0).length;
+      const totalUses = allRows.reduce((sum, row) => sum + row.use_count, 0);
+      analyticsStatus.textContent = allRows.length
+        ? `显示 ${rows.length}/${allRows.length} 套 · 完全命中 ${matches} 套 · 已应用 ${used} 套 · 累计应用 ${totalUses} 次 · 统计筛选不修改当前筛选或预设。${rows.length ? '' : '当前条件无匹配项。'}`
+        : '暂无可统计的筛选预设。';
+      usageSummary.textContent = allRows.length
+        ? `${usageConflict ? '检测到其他标签页删除或更新了使用记录；本页不会覆盖它，请重新读取预设。 · ' : ''}最近使用记录按本机保存：${allRows.filter(row => row.last_applied_utc).length}/${allRows.length} 套有应用时间；排序可切换“最近使用”或“使用次数”。`
+        : '暂无本机使用记录。';
+      analyticsEmpty.hidden = rows.length > 0;
+      analyticsEmpty.textContent = allRows.length ? '没有预设符合当前命中、使用情况和变化字段条件。' : '';
+      let locked = snapshot === undefined;
+      try { locked ||= !current(); } catch { locked = true; }
+      analyticsSort.disabled = analyticsMatch.disabled = analyticsUsage.disabled = analyticsField.disabled = locked || !allRows.length;
+      analyticsJson.disabled = analyticsCsv.disabled = locked || !rows.length;
+    }
+
+    function analyticsCsvText(data) {
+      const columns = ['schema', 'version', 'kind', 'filter_match', 'filter_usage', 'filter_changed_field',
+        'name', 'order', 'changed_fields', 'field_count', 'matches_current', 'changed_field_labels', 'use_count', 'last_applied_utc'];
+      const metadata = [data.schema, data.version, data.kind, data.filters.match, data.filters.usage, data.filters.changed_field];
+      return `\ufeff${columns.join(',')}\r\n${data.rows.map(row => [
+        ...metadata, row.name, row.order, row.changed_fields, row.field_count, row.matches_current,
+        row.changed_field_labels.join('|'), row.use_count, row.last_applied_utc,
+      ].map(csvCell).join(',')).join('\r\n')}\r\n`;
+    }
+
+    function exportAnalytics(format, button) {
+      if (!ready(button) || !unchanged()) return;
+      const rows = filteredAnalyticsRows();
+      if (!rows.length) return;
+      const data = { schema: REPORT_FILTER_ANALYTICS_SCHEMA, version: 2,
+        kind: scope ? 'exports' : 'library',
+        filters: { match: analyticsMatch.value, usage: analyticsUsage.value, changed_field: analyticsField.value }, rows };
+      try {
+        const started = downloadExport(format, data, `subhub-${data.kind}-filter-preset-analytics`, report =>
+          analyticsCsvText(report));
+        analyticsStatus.textContent = started
+          ? `已发起预设统计 ${format.toUpperCase()} 下载；文件可能包含预设名称。`
+          : '当前浏览器不支持文件下载。';
+      } catch {
+        analyticsStatus.textContent = '预设统计导出失败，请检查浏览器下载权限后重试。';
+      }
+    }
+    function renderPicker(selection = picker.value) {
+      const matches = matchingPresets();
+      const selectedRecord = records.find(record => record.name === selection);
+      const visible = selectedRecord && !matches.includes(selectedRecord) ? [selectedRecord, ...matches] : matches;
+      picker.replaceChildren(...[['', records.length ? matches.length ? '选择预设' : '无匹配预设' : '暂无预设'],
+        ...visible.map(record => [record.name, record === selectedRecord && !matches.includes(record)
+          ? `${record.name}（已选，不匹配搜索）` : record.name])].map(([value, text]) => {
+        const option = create('option');
+        option.value = value;
+        const history = value ? usage.get(value) : null;
+        option.textContent = history?.count ? `${text} · 使用 ${history.count} 次` : text;
+        return option;
+      }));
+      picker.value = selectedRecord ? selection : '';
+      presetSearchResults.textContent = presetSearch.value.trim()
+        ? `搜索结果 ${matches.length}/${records.length} 套；已选项即使不匹配仍保留。`
+        : `显示全部 ${records.length} 套预设。`;
+    }
 
     function clearTransferPreview(message = '') {
       transferPreviewData = null;
       transferPreview.replaceChildren();
       transferApplyButton.disabled = true;
       if (message) transferStatus.textContent = message;
+    }
+
+    function clearShareBundlePreview(message = '') {
+      shareBundlePreviewData = null;
+      shareBundlePreview.replaceChildren();
+      shareBundleApplyButton.disabled = true;
+      if (message) transferStatus.textContent = message;
+    }
+
+    function selectedShareBundleEntries() {
+      return records.filter(record => shareBundleSelectionState.has(record.name))
+        .map(record => ({ name: record.name, values: { ...record.values } }));
+    }
+
+    function createShareBundleCode(selectedEntries) {
+      const bundle = { schema: REPORT_FILTER_PRESET_TRANSFER_SCHEMA, version: 1,
+        kind: scope ? 'exports' : 'library', entries: selectedEntries };
+      return FILTER_BUNDLE_SHARE_PREFIX + encodeURIComponent(JSON.stringify(bundle));
+    }
+
+    function shareBundleSelectionFits() {
+      const selectedEntries = selectedShareBundleEntries();
+      return selectedEntries.length > 0 && createShareBundleCode(selectedEntries).length <= FILTER_BUNDLE_SHARE_LIMIT;
+    }
+
+    function updateShareBundleSelectionStatus(visible = records.filter(record =>
+      record.name.toLocaleLowerCase().includes(shareBundleSearch.value.trim().toLocaleLowerCase()))) {
+      const query = shareBundleSearch.value.trim();
+      const selectedCount = shareBundleSelectionState.size;
+      const codeLength = selectedCount ? createShareBundleCode(selectedShareBundleEntries()).length : 0;
+      const locked = snapshot === undefined || !current();
+      shareBundleSelectionStatus.textContent = records.length
+        ? `${query ? `搜索命中 ${visible.length}/${records.length} 套 · ` : `共 ${records.length} 套 · `}已选 ${selectedCount} 套${selectedCount ? ` · 分享码约 ${codeLength.toLocaleString()} / ${FILTER_BUNDLE_SHARE_LIMIT.toLocaleString()} 字符${codeLength > FILTER_BUNDLE_SHARE_LIMIT ? '，请减少选择或筛选值' : ''}` : ''}。搜索隐藏项不会取消已选状态。`
+        : '暂无可分享的筛选预设。';
+      shareBundleSelectVisible.disabled = locked || !visible.length || visible.every(record => shareBundleSelectionState.has(record.name));
+      shareBundleClearSelection.disabled = locked || !selectedCount;
+      shareBundleDeleteSelected.disabled = locked || !selectedCount || Boolean(pendingShareBundleDeletion);
+      shareBundleConfirmDelete.hidden = !pendingShareBundleDeletion;
+      shareBundleConfirmDelete.disabled = locked || !pendingShareBundleDeletion ||
+        pendingShareBundleDeletion.snapshot !== snapshot || pendingShareBundleDeletion.names.length !== selectedCount ||
+        pendingShareBundleDeletion.names.some(name => !shareBundleSelectionState.has(name));
+      shareBundleGenerate.disabled = locked || !shareBundleSelectionFits();
+    }
+
+    function renderShareBundleChoices() {
+      const names = new Set(records.map(record => record.name));
+      shareBundleSelectionState = new Set([...shareBundleSelectionState].filter(name => names.has(name)));
+      const query = shareBundleSearch.value.trim().toLocaleLowerCase();
+      const visible = records.filter(record => record.name.toLocaleLowerCase().includes(query));
+      shareBundleChoices.replaceChildren(...visible.map(record => {
+        const row = create('label');
+        const checkbox = create('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = record.name;
+        checkbox.checked = shareBundleSelectionState.has(record.name);
+        checkbox.dataset.sourceCardRead = `${prefix}-share-bundle-choice`;
+        const name = create('span');
+        name.textContent = record.name;
+        row.append(checkbox, name);
+        checkbox.addEventListener('change', () => {
+          if (!current() || snapshot === undefined || !checkbox.isConnected) return;
+          pendingShareBundleDeletion = null;
+          if (checkbox.checked) shareBundleSelectionState.add(record.name);
+          else shareBundleSelectionState.delete(record.name);
+          shareBundleCode = '';
+          shareBundleOutput.value = '';
+          clearShareBundlePreview('分享选择已变化，请重新生成或预览。');
+          updateShareBundleSelectionStatus(visible);
+          sync();
+        });
+        return row;
+      }));
+      shareBundleSelection.hidden = !records.length;
+      updateShareBundleSelectionStatus(visible);
+    }
+
+    function parseShareBundle(code) {
+      if (typeof code !== 'string' || code.length > FILTER_BUNDLE_SHARE_LIMIT || !code.startsWith(FILTER_BUNDLE_SHARE_PREFIX)) return null;
+      try {
+        const raw = decodeURIComponent(code.slice(FILTER_BUNDLE_SHARE_PREFIX.length));
+        return raw.length <= REPORT_FILTER_PRESET_TRANSFER_SIZE ? parseTransfer(raw) : null;
+      } catch { return null; }
+    }
+
+    function shareBundlePreviewCurrent() {
+      return Boolean(shareBundlePreviewData && shareBundlePreviewData.code === shareBundleInput.value.trim() &&
+        shareBundlePreviewData.mode === shareBundleMode.value && shareBundlePreviewData.snapshot === snapshot);
     }
 
     function parseTransfer(raw) {
@@ -2288,7 +4185,7 @@
       return next;
     }
 
-    function showTransferPreview(incoming, next, mode) {
+    function showTransferPreview(incoming, next, mode, target = transferPreview) {
       const before = new Map(records.map(record => [record.name.toLowerCase(), record]));
       const incomingNames = new Set(incoming.map(record => record.name.toLowerCase()));
       const lines = incoming.map(record => {
@@ -2301,7 +4198,7 @@
       }
       const heading = create('strong');
       heading.textContent = `文件 ${incoming.length} 项 · 本机 ${records.length} 项 · 导入后 ${next.length} 项 · ${mode === 'replace' ? '替换整库' : mode === 'merge-replace' ? '合并并替换同名项' : '合并并保留同名项'}`;
-      transferPreview.replaceChildren(heading, ...lines.map(text => {
+      target.replaceChildren(heading, ...lines.map(text => {
         const line = create('span');
         line.textContent = text;
         return line;
@@ -2327,12 +4224,13 @@
       return true;
     }
 
-    function applyWithUndo(values) {
+    function applyWithUndo(values, usedName = '') {
       const before = JSON.stringify(capture());
       const warning = apply(values);
       if (warning) return warning;
       const after = JSON.stringify(capture());
       lastAppliedFilters = before === after ? null : { before: JSON.parse(before), after };
+      if (usedName) markApplied(usedName);
       return '';
     }
 
@@ -2380,6 +4278,9 @@
       if (transferPreviewData && !transferPreviewCurrent()) {
         clearTransferPreview('预设库、导入内容或取舍方式已变化，旧预览已失效。');
       }
+      if (shareBundlePreviewData && !shareBundlePreviewCurrent()) {
+        clearShareBundlePreview('分享码、预设库或取舍方式已变化，旧预览已失效。');
+      }
       const draft = cleanName(name.value);
       const duplicate = records.find(record => record.name.toLowerCase() === draft.toLowerCase());
       const locked = snapshot === undefined || !current();
@@ -2399,7 +4300,15 @@
       transferInput.disabled = transferMode.disabled = locked;
       transferPreviewButton.disabled = locked || !transferInput.value.trim();
       transferApplyButton.disabled = locked || !transferPreviewCurrent();
+      shareBundleSearch.disabled = locked;
+      updateShareBundleSelectionStatus();
+      shareBundleChoices.querySelectorAll('input').forEach(checkbox => { checkbox.disabled = locked; });
+      shareBundleCopy.disabled = locked || !shareBundleCode || shareBundleOutput.value !== shareBundleCode;
+      shareBundleInput.disabled = shareBundleMode.disabled = locked;
+      shareBundlePreviewButton.disabled = locked || !shareBundleInput.value.trim();
+      shareBundleApplyButton.disabled = locked || !shareBundlePreviewCurrent();
       sharing.sync(locked);
+      renderAnalytics();
       status.textContent = locked ? '本机预设无法读取或格式无效，保留原数据，不能覆盖。'
         : message || (name.value && !draft ? '请输入 1–32 字的名称，不能包含控制字符。'
           : duplicate && duplicate !== record ? '已存在同名预设，请换一个名称。'
@@ -2409,16 +4318,15 @@
     function render(selection, message) {
       clearPreview();
       clearTransferPreview();
+      shareBundleCode = '';
+      shareBundleOutput.value = '';
+      shareBundleInput.value = '';
+      clearShareBundlePreview();
       sharing.reset();
       title.textContent = `${label}筛选预设 · ${records.length}/${REPORT_FILTER_PRESET_LIMIT}`;
-      const options = ['', ...records.map(record => record.name)].map(value => {
-        const option = create('option');
-        option.value = value;
-        option.textContent = value || (records.length ? '选择预设' : '暂无预设');
-        return option;
-      });
-      picker.replaceChildren(...options);
-      name.value = picker.value = selection;
+      name.value = selection;
+      renderPicker(selection);
+      renderShareBundleChoices();
       pending = null;
       sync(message);
     }
@@ -2438,7 +4346,9 @@
         records = [];
         snapshot = undefined;
       }
+      readUsage();
       render('', message);
+      onRecordsChange(records);
     }
 
     function unchanged() {
@@ -2467,7 +4377,9 @@
       }
       snapshot = serialized;
       records = next;
+      reconcileUsage(next);
       render(selection, message);
+      onRecordsChange(records);
       if (!selection) (picker.disabled ? name : picker).focus();
       return true;
     }
@@ -2487,6 +4399,150 @@
           : '当前浏览器不支持文件下载。';
       } catch {
         transferStatus.textContent = '筛选预设导出失败，请检查浏览器下载权限后重试。';
+      }
+    });
+    shareBundleGenerate.addEventListener('click', () => {
+      if (!ready(shareBundleGenerate) || !unchanged()) return;
+      const selectedEntries = selectedShareBundleEntries();
+      if (!selectedEntries.length || selectedEntries.length > REPORT_FILTER_PRESET_LIMIT) return;
+      const payload = JSON.stringify({ schema: REPORT_FILTER_PRESET_TRANSFER_SCHEMA, version: 1,
+        kind: scope ? 'exports' : 'library', entries: selectedEntries });
+      shareBundleCode = createShareBundleCode(selectedEntries);
+      if (payload.length > REPORT_FILTER_PRESET_TRANSFER_SIZE || shareBundleCode.length > FILTER_BUNDLE_SHARE_LIMIT) {
+        shareBundleCode = '';
+        shareBundleOutput.value = '';
+        transferStatus.textContent = '分享包超过安全长度；请减少预设数量或筛选文本后重试。';
+        sync();
+        return;
+      }
+      shareBundleOutput.value = shareBundleCode;
+      transferStatus.textContent = `已生成 ${selectedEntries.length} 套${label}预设分享码。码中包含名称和筛选值，复制前请确认不会泄露敏感条件。`;
+      sync();
+      shareBundleOutput.focus();
+      shareBundleOutput.select?.();
+    });
+    shareBundleSearch.addEventListener('input', () => {
+      renderShareBundleChoices();
+      sync();
+    });
+    shareBundleSelectVisible.addEventListener('click', () => {
+      if (!ready(shareBundleSelectVisible) || !unchanged()) return;
+      pendingShareBundleDeletion = null;
+      const query = shareBundleSearch.value.trim().toLocaleLowerCase();
+      let changed = false;
+      for (const record of records) {
+        if (record.name.toLocaleLowerCase().includes(query) && !shareBundleSelectionState.has(record.name)) {
+          shareBundleSelectionState.add(record.name);
+          changed = true;
+        }
+      }
+      if (!changed) return;
+      shareBundleCode = '';
+      shareBundleOutput.value = '';
+      clearShareBundlePreview('分享选择已变化，请重新生成或预览。');
+      renderShareBundleChoices();
+      sync();
+    });
+    shareBundleClearSelection.addEventListener('click', () => {
+      if (!ready(shareBundleClearSelection) || !unchanged()) return;
+      pendingShareBundleDeletion = null;
+      shareBundleSelectionState.clear();
+      shareBundleCode = '';
+      shareBundleOutput.value = '';
+      clearShareBundlePreview('已清空分享选择。');
+      renderShareBundleChoices();
+      sync();
+    });
+    shareBundleDeleteSelected.addEventListener('click', () => {
+      if (!ready(shareBundleDeleteSelected) || !unchanged()) return;
+      const names = selectedShareBundleEntries().map(entry => entry.name);
+      if (!names.length) return;
+      pendingShareBundleDeletion = { names, snapshot };
+      transferStatus.textContent = `将从本机删除 ${names.length} 套预设（${names.join('、')}）。此操作不影响已导出的分享副本；按 Esc 可取消。`;
+      updateShareBundleSelectionStatus();
+      shareBundleConfirmDelete.focus();
+    });
+    shareBundleConfirmDelete.addEventListener('click', () => {
+      const deletion = pendingShareBundleDeletion;
+      if (!ready(shareBundleConfirmDelete) || !deletion) return;
+      if (deletion.snapshot !== snapshot || deletion.names.length !== shareBundleSelectionState.size ||
+          deletion.names.some(name => !shareBundleSelectionState.has(name)) || !unchanged()) {
+        pendingShareBundleDeletion = null;
+        updateShareBundleSelectionStatus();
+        transferStatus.textContent = '预设库或删除选择已变化，批量删除已取消。';
+        return;
+      }
+      const removeNames = new Set(deletion.names);
+      const next = records.filter(record => !removeNames.has(record.name));
+      const selection = next.some(record => record.name === picker.value) ? picker.value : '';
+      pendingShareBundleDeletion = null;
+      if (write(next, selection, `已删除 ${removeNames.size} 套所选预设；当前筛选保持不变。`)) {
+        transferStatus.textContent = `已从本机删除 ${removeNames.size} 套预设；分享副本和当前筛选未更改。`;
+        shareBundleSearch.focus();
+      } else updateShareBundleSelectionStatus();
+    });
+    shareBundleCopy.addEventListener('click', async () => {
+      if (!ready(shareBundleCopy) || !shareBundleCode || shareBundleOutput.value !== shareBundleCode || !unchanged()) return;
+      try {
+        await globalThis.navigator.clipboard.writeText(shareBundleCode);
+        if (ready(shareBundleCopy) && shareBundleOutput.value === shareBundleCode) transferStatus.textContent = '已复制多预设分享码；接收方仍需预览并确认导入。';
+      } catch {
+        shareBundleOutput.focus();
+        shareBundleOutput.select?.();
+        transferStatus.textContent = '剪贴板不可用，请手动复制已选中的多预设分享码。';
+      }
+    });
+    shareBundleInput.addEventListener('input', () => {
+      clearShareBundlePreview();
+      transferStatus.textContent = shareBundleInput.value ? '分享码已变化，请重新预览。' : '';
+      sync();
+    });
+    shareBundleMode.addEventListener('change', () => {
+      clearShareBundlePreview();
+      transferStatus.textContent = '同名取舍方式已变化，请重新预览。';
+      sync();
+    });
+    shareBundlePreviewButton.addEventListener('click', () => {
+      if (!ready(shareBundlePreviewButton) || !unchanged()) {
+        clearShareBundlePreview('无法核对本机预设，请重新读取后再预览。');
+        return;
+      }
+      const code = shareBundleInput.value.trim();
+      const incoming = parseShareBundle(code);
+      clearShareBundlePreview();
+      if (!incoming) {
+        transferStatus.textContent = code.length > FILTER_BUNDLE_SHARE_LIMIT
+          ? '多预设分享码超过长度限制；本机预设未更改。'
+          : `分享码版本、类型、名称或筛选值无效；只能接收${label}预设。`;
+        sync();
+        return;
+      }
+      const mode = shareBundleMode.value;
+      const next = importedResult(incoming, mode);
+      const serialized = JSON.stringify({ schema: REPORT_FILTER_PRESET_SCHEMA, entries: next });
+      if (!next || !validate(next) || serialized.length > REPORT_FILTER_PRESET_SIZE) {
+        transferStatus.textContent = `导入后超过 ${REPORT_FILTER_PRESET_LIMIT} 套或本机存储容量；请调整同名取舍方式。`;
+        sync();
+        return;
+      }
+      shareBundlePreviewData = { code, mode, snapshot, incoming, next };
+      showTransferPreview(incoming, next, mode, shareBundlePreview);
+      transferStatus.textContent = '请核对分享预设名称和同名取舍结果；确认前不会修改本机预设或当前筛选。';
+      sync();
+      shareBundleApplyButton.focus();
+    });
+    shareBundleApplyButton.addEventListener('click', () => {
+      const pendingImport = shareBundlePreviewData;
+      if (!ready(shareBundleApplyButton) || !pendingImport) return;
+      if (!shareBundlePreviewCurrent() || pendingImport.snapshot !== snapshot || !unchanged()) {
+        clearShareBundlePreview('预设库或分享预览已变化；导入已取消，请重新读取并预览。');
+        return;
+      }
+      const selection = pendingImport.next.some(record => record.name === picker.value) ? picker.value : '';
+      if (write(pendingImport.next, selection, '已导入分享预设；当前筛选保持不变。')) {
+        shareBundleInput.value = '';
+        transferStatus.textContent = `已导入 ${pendingImport.incoming.length} 套${label}分享预设；当前筛选保持不变。`;
+        shareBundleInput.focus();
       }
     });
     transferInput.addEventListener('input', () => {
@@ -2558,6 +4614,25 @@
       name.value = record?.name || '';
       sync(record ? `已选择“${record.name}”；当前筛选未改变，请先预览。` : '已取消选择，当前筛选保持不变。');
     });
+    presetSearch.addEventListener('input', () => {
+      pending = null;
+      clearPreview();
+      renderPicker();
+      sync(presetSearch.value.trim() ? '已筛选预设名称；当前筛选保持不变。' : '已清除预设搜索。');
+    });
+    presetSort.addEventListener('change', () => {
+      pending = null;
+      clearPreview();
+      renderPicker();
+      sync(presetSort.value === 'name' ? '已按名称排序预设。' : presetSort.value === 'recent' ? '已按最近应用时间排序预设。'
+        : presetSort.value === 'uses' ? '已按使用次数排序预设。' : '已恢复保存顺序。');
+    });
+    analyticsSort.addEventListener('change', () => { if (!analyticsSort.disabled) renderAnalytics(); });
+    analyticsMatch.addEventListener('change', () => { if (!analyticsMatch.disabled) renderAnalytics(); });
+    analyticsUsage.addEventListener('change', () => { if (!analyticsUsage.disabled) renderAnalytics(); });
+    analyticsField.addEventListener('change', () => { if (!analyticsField.disabled) renderAnalytics(); });
+    analyticsJson.addEventListener('click', () => exportAnalytics('json', analyticsJson));
+    analyticsCsv.addEventListener('click', () => exportAnalytics('csv', analyticsCsv));
     name.addEventListener('input', () => {
       pending = null;
       clearPreview();
@@ -2588,7 +4663,7 @@
         return;
       }
       const record = selected();
-      const warning = applyWithUndo(record.values);
+      const warning = applyWithUndo(record.values, record.name);
       clearPreview();
       if (warning) {
         sync(warning);
@@ -2622,10 +4697,15 @@
       write(records.filter(item => item !== record), '', '已删除预设，当前筛选保持不变。');
     });
     panel.addEventListener('keydown', event => {
-      if ((!pending && !preview) || event.key !== 'Escape' || event.isComposing) return;
+      if ((!pending && !preview && !pendingShareBundleDeletion) || event.key !== 'Escape' || event.isComposing) return;
       event.preventDefault();
       event.stopPropagation();
-      if (pending) {
+      if (pendingShareBundleDeletion) {
+        pendingShareBundleDeletion = null;
+        updateShareBundleSelectionStatus();
+        transferStatus.textContent = '已取消批量删除；所选预设保持不变。';
+        shareBundleDeleteSelected.focus();
+      } else if (pending) {
         cancelDeletion();
         remove.focus();
       } else {
@@ -2636,6 +4716,10 @@
     panel.addEventListener('toggle', () => {
       if (!panel.open) {
         cancelDeletion();
+        if (pendingShareBundleDeletion) {
+          pendingShareBundleDeletion = null;
+          updateShareBundleSelectionStatus();
+        }
         if (preview) clearPreview('已取消预览，当前筛选保持不变。');
       }
     });
@@ -2644,7 +4728,7 @@
     });
     read();
     return {
-      panel, cancelDeletion,
+      panel, cancelDeletion, getEntries: () => records.map(record => ({ name: record.name, values: { ...record.values } })),
       refresh: sync,
       reset() {
         clearPreview();
@@ -2746,6 +4830,7 @@
     const status = create('span');
     status.id = `source-card-library-status-${++groupSequence}`;
     status.setAttribute('role', 'status');
+    status.dataset.sourceCardRead = 'share-template-library-status';
     const grouping = create('div');
     grouping.className = 'source-card-template-grouping';
     const suggestions = create('datalist');
@@ -3473,6 +5558,74 @@
     list.className = 'input';
     list.dataset.sourceCardRead = 'share-registry-list';
     listLabel.appendChild(list);
+    const filters = create('div');
+    filters.className = 'source-card-share-registry-filters';
+    const searchLabel = create('label');
+    searchLabel.textContent = '搜索备注';
+    const search = create('input');
+    search.className = 'input';
+    search.type = 'search';
+    search.value = '';
+    search.maxLength = 40;
+    search.autocomplete = 'off';
+    search.dataset.sourceCardRead = 'share-registry-search';
+    searchLabel.appendChild(search);
+    function registryFilter(kind, title, options) {
+      const label = create('label');
+      label.textContent = title;
+      const select = create('select');
+      select.className = 'input';
+      select.dataset.sourceCardRead = `share-registry-${kind}`;
+      for (const [value, text] of options) {
+        const option = create('option');
+        option.value = value;
+        option.textContent = text;
+        select.appendChild(option);
+      }
+      label.appendChild(select);
+      return [label, select];
+    }
+    const [sourceFilterLabel, sourceFilter] = registryFilter('source-filter', '来源', [
+      ['all', '全部来源'], ['sent', '本机生成'], ['received', '收到的'],
+    ]);
+    const [stateFilterLabel, stateFilter] = registryFilter('state-filter', '状态', [
+      ['all', '全部状态'], ['active', '本机有效'], ['inactive', '本机已停用'],
+    ]);
+    const [sortFilterLabel, sortFilter] = registryFilter('sort', '排序', [
+      ['saved', '收录顺序'], ['newest', '最近收录'], ['name', '备注名称'],
+    ]);
+    const [templateFilterLabel, templateFilter] = registryFilter('template-filter', '模板类型', [
+      ['all', '全部模板'], ...[...REPORT_TEMPLATES].map(([value, definition]) => [value, definition.label]),
+    ]);
+    function dateFilter(kind, title) {
+      const label = create('label');
+      label.textContent = title;
+      const input = create('input');
+      input.className = 'input';
+      input.type = 'date';
+      input.dataset.sourceCardRead = `share-registry-${kind}`;
+      input.setAttribute('aria-label', title);
+      label.appendChild(input);
+      return [label, input];
+    }
+    const [fromDateLabel, fromDate] = dateFilter('from-date', '收录开始 UTC 日期（含）');
+    const [toDateLabel, toDate] = dateFilter('to-date', '收录结束 UTC 日期（含）');
+    sourceFilter.value = 'all';
+    stateFilter.value = 'all';
+    sortFilter.value = 'saved';
+    templateFilter.value = 'all';
+    filters.append(searchLabel, sourceFilterLabel, stateFilterLabel, sortFilterLabel,
+      templateFilterLabel, fromDateLabel, toDateLabel);
+    const bulkSelection = create('fieldset');
+    bulkSelection.className = 'source-card-share-registry-selection';
+    const bulkLegend = create('legend');
+    bulkLegend.textContent = '批量整理分享码';
+    const bulkChoices = create('div');
+    bulkChoices.dataset.sourceCardRead = 'share-registry-choices';
+    const bulkSelectionStatus = create('span');
+    bulkSelectionStatus.setAttribute('role', 'status');
+    bulkSelectionStatus.dataset.sourceCardRead = 'share-registry-selection-status';
+    bulkSelection.append(bulkLegend, bulkChoices, bulkSelectionStatus);
     const status = create('span');
     status.setAttribute('role', 'status');
     status.dataset.sourceCardRead = 'share-registry-status';
@@ -3570,7 +5723,31 @@
       if (!ready(refresh)) return;
       read('已重新读取本机分享码，原始分享仍有效。');
     });
-    panel.append(summary, help, nameLabel, listLabel, controls, codeLabel, status);
+    const selectAll = makeButton('select-all', '全选当前筛选', () => {
+      if (!ready(selectAll) || !unchangedSnapshot()) return;
+      bulkSelectionState = new Set([...bulkSelectionState, ...filteredEntries().map(entry => entry.name)]);
+      pendingBulk = null;
+      renderBulkChoices();
+      sync(`已选中当前筛选中的 ${filteredEntries().length} 个分享码；筛选外已有选择仍保留。`);
+    });
+    const clearSelection = makeButton('clear-selection', '清除批量选择', () => {
+      if (!ready(clearSelection)) return;
+      bulkSelectionState.clear();
+      pendingBulk = null;
+      renderBulkChoices();
+      sync('已清除批量选择。');
+    });
+    const bulkDelete = makeButton('bulk-delete', '批量删除所选', () => removeSelected());
+    const bulkDeactivate = makeButton('bulk-deactivate', '批量本机停用', () => changeSelectedStatus(true));
+    const bulkActivate = makeButton('bulk-activate', '批量本机恢复', () => changeSelectedStatus(false));
+    const bulkCancel = makeButton('bulk-cancel', '取消批量操作', () => {
+      if (!ready(bulkCancel) || !pendingBulk) return;
+      const action = pendingBulk.action;
+      pendingBulk = null;
+      sync('已取消批量操作。');
+      (action === 'deactivate' ? bulkDeactivate : action === 'activate' ? bulkActivate : bulkDelete).focus();
+    });
+    panel.append(summary, help, nameLabel, listLabel, filters, bulkSelection, controls, codeLabel, status);
     name.addEventListener('input', () => sync());
 
     function validate(value) {
@@ -3588,13 +5765,137 @@
       return current() && panel.isConnected && !button.disabled && button.isConnected && panel.contains(button);
     }
 
+    let bulkSelectionState = new Set();
+    let pendingBulk = null;
+
+    function registryDateValue(value) {
+      if (!value) return null;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
+      const timestamp = Date.parse(`${value}T00:00:00.000Z`);
+      return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value ? timestamp : NaN;
+    }
+
+    function registryFilterState() {
+      const from = registryDateValue(fromDate.value);
+      const to = registryDateValue(toDate.value);
+      const reversed = from !== null && to !== null && from > to;
+      const template = templateFilter.value;
+      const validTemplate = template === 'all' || REPORT_TEMPLATES.has(template);
+      const valid = !Number.isNaN(from) && !Number.isNaN(to) && !reversed && validTemplate;
+      fromDate.setAttribute('aria-invalid', String(Number.isNaN(from) || reversed));
+      toDate.setAttribute('aria-invalid', String(Number.isNaN(to) || reversed));
+      templateFilter.setAttribute('aria-invalid', String(!validTemplate));
+      return valid ? { from, to: to === null ? null : to + DAY, template,
+        start: fromDate.value || null, end: toDate.value || null } : null;
+    }
+
+    function registryTemplate(entry) {
+      return parseReportTemplateShareCode(entry.code)?.template || '';
+    }
+
+    function filteredEntries() {
+      const query = search.value.trim().toLocaleLowerCase();
+      const criteria = registryFilterState();
+      if (!criteria) return [];
+      let visible = entries.filter(entry => (!query || entry.name.toLocaleLowerCase().includes(query)) &&
+        (sourceFilter.value === 'all' || entry.source === sourceFilter.value) &&
+        (stateFilter.value === 'all' || (stateFilter.value === 'inactive') === entry.inactive) &&
+        (criteria.template === 'all' || registryTemplate(entry) === criteria.template) &&
+        (criteria.from === null || Date.parse(entry.saved_at_utc) >= criteria.from) &&
+        (criteria.to === null || Date.parse(entry.saved_at_utc) < criteria.to));
+      if (sortFilter.value === 'name') visible = [...visible].sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
+      else if (sortFilter.value === 'newest') visible = [...visible].sort((left, right) =>
+        Date.parse(right.saved_at_utc) - Date.parse(left.saved_at_utc) || entries.indexOf(left) - entries.indexOf(right));
+      return visible;
+    }
+
+    function unchangedSnapshot() {
+      let unchanged = false;
+      try { unchanged = snapshot !== undefined && globalThis.localStorage.getItem(key) === snapshot; } catch {}
+      if (unchanged) return true;
+      read('检测到其他标签页更新；请核对最新列表后重新选择。');
+      return false;
+    }
+
+    function renderBulkChoices() {
+      const available = new Set(entries.map(entry => entry.name));
+      bulkSelectionState = new Set([...bulkSelectionState].filter(entryName => available.has(entryName)));
+      const visible = filteredEntries();
+      bulkChoices.replaceChildren(...visible.map(entry => {
+        const label = create('label');
+        const checkbox = create('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = entry.name;
+        checkbox.checked = bulkSelectionState.has(entry.name);
+        checkbox.dataset.sourceCardRead = 'share-registry-pick';
+        const text = create('span');
+        text.textContent = `${entry.name} · ${entry.source === 'sent' ? '本机生成' : '收到'} · ${entry.inactive ? '已停用' : '有效'}`;
+        label.append(checkbox, text);
+        checkbox.addEventListener('change', () => {
+          if (!current() || !checkbox.isConnected || !unchangedSnapshot()) return;
+          if (checkbox.checked) bulkSelectionState.add(entry.name);
+          else bulkSelectionState.delete(entry.name);
+          pendingBulk = null;
+          sync('批量选择已更新；尚未修改本机分享码库。');
+        });
+        return label;
+      }));
+      bulkSelection.hidden = entries.length === 0;
+      bulkSelectionStatus.textContent = `当前筛选显示 ${visible.length}/${entries.length} 项；已选 ${bulkSelectionState.size} 项（含可能隐藏的已选项）。停用仅限本机，不会撤回已分享代码。`;
+    }
+
+    function removeSelected() {
+      const selectedNames = entries.filter(entry => bulkSelectionState.has(entry.name)).map(entry => entry.name);
+      if (!ready(bulkDelete) || !selectedNames.length || !unchangedSnapshot()) return;
+      if (pendingBulk?.action !== 'delete') {
+        pendingBulk = { snapshot, names: selectedNames, action: 'delete' };
+        sync(`再次确认从本机删除 ${selectedNames.length} 个分享码：${selectedNames.join('、')}。已发出的副本仍有效。`);
+        return;
+      }
+      if (pendingBulk.snapshot !== snapshot || JSON.stringify(pendingBulk.names) !== JSON.stringify(selectedNames) || !unchangedSnapshot()) {
+        pendingBulk = null;
+        sync('本机列表或批量选择已变化；删除已取消，请重新预览。');
+        return;
+      }
+      const removed = pendingBulk.names.length;
+      pendingBulk = null;
+      bulkSelectionState.clear();
+      save(entries.filter(entry => !selectedNames.includes(entry.name)), '', `已从本机删除 ${removed} 个分享码；已发出的副本仍有效。`);
+    }
+
+    function changeSelectedStatus(deactivate) {
+      const selectedEntries = entries.filter(entry => bulkSelectionState.has(entry.name) && entry.inactive !== deactivate);
+      const action = deactivate ? 'deactivate' : 'activate';
+      const button = deactivate ? bulkDeactivate : bulkActivate;
+      if (!ready(button) || !selectedEntries.length || !unchangedSnapshot()) return;
+      const selectedNames = selectedEntries.map(entry => entry.name);
+      if (pendingBulk?.action !== action) {
+        pendingBulk = { snapshot, names: selectedNames, action };
+        sync(`再次确认本机${deactivate ? '停用' : '恢复'} ${selectedNames.length} 个分享码：${selectedNames.join('、')}。不会撤回已发出的副本。`);
+        return;
+      }
+      if (pendingBulk.snapshot !== snapshot || JSON.stringify(pendingBulk.names) !== JSON.stringify(selectedNames) || !unchangedSnapshot()) {
+        pendingBulk = null;
+        sync('本机列表、选择或状态已变化；批量状态操作已取消，请重新预览。');
+        return;
+      }
+      const changed = selectedNames.length;
+      pendingBulk = null;
+      bulkSelectionState.clear();
+      save(entries.map(entry => selectedNames.includes(entry.name) ? { ...entry, inactive: deactivate } : entry), '',
+        `已在本机${deactivate ? '停用' : '恢复'} ${changed} 个分享码；已发出的副本仍不受影响。`);
+    }
+
     function sync(message = '') {
       const locked = !key || snapshot === undefined || !current();
       const entry = selected();
       const clean = safeReportTemplateName(name.value);
       const share = candidate();
+      const filterState = registryFilterState();
       summary.textContent = `分享码管理 · ${entries.length}/${REPORT_SHARE_REGISTRY_LIMIT}`;
       list.disabled = locked || !entries.length;
+      search.disabled = sourceFilter.disabled = stateFilter.disabled = sortFilter.disabled = templateFilter.disabled = locked;
+      fromDate.disabled = toDate.disabled = locked;
       name.disabled = locked;
       add.disabled = locked || !share || !clean || clean !== name.value.trim() || entries.length >= REPORT_SHARE_REGISTRY_LIMIT ||
         entries.some(item => item.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
@@ -3604,22 +5905,55 @@
       deactivate.disabled = remove.disabled = !entry || !current();
       deactivate.textContent = entry?.inactive ? '本机重新启用' : '本机停用';
       codeView.value = entry?.code || '';
-      status.textContent = locked ? '本机分享码库不可用；原数据保留且不会被覆盖。' : message ||
+      const selectedEntries = entries.filter(item => bulkSelectionState.has(item.name));
+      bulkDelete.disabled = locked || !selectedEntries.length;
+      bulkDelete.textContent = pendingBulk?.action === 'delete' ? '确认批量删除所选' : '批量删除所选';
+      bulkDeactivate.disabled = locked || !selectedEntries.some(item => !item.inactive);
+      bulkDeactivate.textContent = pendingBulk?.action === 'deactivate' ? '确认批量停用' : '批量本机停用';
+      bulkActivate.disabled = locked || !selectedEntries.some(item => item.inactive);
+      bulkActivate.textContent = pendingBulk?.action === 'activate' ? '确认批量恢复' : '批量本机恢复';
+      bulkCancel.hidden = bulkCancel.disabled = !pendingBulk;
+      selectAll.textContent = `全选当前筛选 (${filteredEntries().length})`;
+      selectAll.disabled = locked || !filteredEntries().some(item => !bulkSelectionState.has(item.name));
+      clearSelection.disabled = locked || bulkSelectionState.size === 0;
+      bulkSelectionStatus.textContent = `当前筛选显示 ${filteredEntries().length}/${entries.length} 项；已选 ${bulkSelectionState.size} 项（含可能隐藏的已选项）。停用仅限本机，不会撤回已分享代码。`;
+      status.textContent = locked ? '本机分享码库不可用；原数据保留且不会被覆盖。' : !filterState
+        ? '日期范围无效或模板类型无效；修正筛选后才能查看和批量操作。' : message ||
         (entry ? `${entry.source === 'sent' ? '本机生成' : '收到'} · ${new Date(entry.saved_at_utc).toISOString().replace('T', ' ').replace('.000Z', ' UTC')} · ${entry.inactive ? '本机已停用' : '本机有效'}`
           : '选择分享码可查看本机记录、再次复制或预览。');
     }
 
-    function render(message = '', selection = list.value) {
-      list.replaceChildren(...[['', '选择分享码'], ...entries.map(entry => [entry.name,
-        `${entry.inactive ? '已停用' : '有效'} · ${entry.source === 'sent' ? '本机生成' : '收到'} · ${entry.name}`])].map(([value, label]) => {
+    function render(message = '', selection = list.value, draftName = null) {
+      const visible = filteredEntries();
+      const selectedEntry = entries.find(entry => entry.name === selection);
+      const options = selectedEntry && !visible.includes(selectedEntry) ? [selectedEntry, ...visible] : visible;
+      list.replaceChildren(...[['', visible.length ? '选择分享码' : entries.length ? '筛选无匹配项' : '暂无分享码'], ...options.map(entry => [entry.name,
+        `${entry.inactive ? '已停用' : '有效'} · ${entry.source === 'sent' ? '本机生成' : '收到'} · ${entry.name}${!visible.includes(entry) ? '（已选，筛选外）' : ''}`])].map(([value, label]) => {
         const option = create('option');
         option.value = value;
         option.textContent = label;
         return option;
       }));
       list.value = entries.some(entry => entry.name === selection) ? selection : '';
-      name.value = list.value;
+      name.value = draftName === null ? list.value : draftName;
+      pendingBulk = null;
+      renderBulkChoices();
       sync(message);
+    }
+
+    search.addEventListener('input', () => { pendingBulk = null; render('已按备注筛选；隐藏项的批量选择仍保留。', list.value, name.value); });
+    sourceFilter.addEventListener('change', () => { pendingBulk = null; render('已按来源筛选；隐藏项的批量选择仍保留。', list.value, name.value); });
+    stateFilter.addEventListener('change', () => { pendingBulk = null; render('已按本机状态筛选；隐藏项的批量选择仍保留。', list.value, name.value); });
+    sortFilter.addEventListener('change', () => { pendingBulk = null; render('已更新分享码排序；批量选择保持不变。', list.value, name.value); });
+    templateFilter.addEventListener('change', () => { pendingBulk = null; render('已按报告模板类型筛选；隐藏项的批量选择仍保留。', list.value, name.value); });
+    for (const input of [fromDate, toDate]) {
+      input.addEventListener('change', () => {
+        pendingBulk = null;
+        render(registryFilterState() ? '已更新收录 UTC 日期范围；隐藏项的批量选择仍保留。' : '收录日期范围无效，请修正后继续。', list.value, name.value);
+      });
+      input.addEventListener('input', () => {
+        if (!input.disabled) sync();
+      });
     }
 
     function read(message = '') {
@@ -3677,12 +6011,14 @@
     });
     name.addEventListener('input', () => { pending = ''; sync(); });
     panel.addEventListener('keydown', event => {
-      if (event.key !== 'Escape' || event.isComposing || !pending) return;
+      if (event.key !== 'Escape' || event.isComposing || (!pending && !pendingBulk)) return;
       event.preventDefault();
       event.stopPropagation();
       pending = '';
+      const action = pendingBulk?.action;
+      pendingBulk = null;
       sync('已取消本机确认操作。');
-      (selected() ? remove : name).focus();
+      (action === 'deactivate' ? bulkDeactivate : action === 'activate' ? bulkActivate : selected() ? remove : bulkDelete).focus();
     });
     read();
     return { panel, refresh: () => sync() };
@@ -3695,7 +6031,7 @@
     const summary = create('summary');
     summary.textContent = '本机对比历史';
     const help = create('p');
-    help.textContent = '保存前需主动命名。每份只保留最近 32 组的健康汇总与 UTC 快照时间，按账号存于本机；不保存来源明细、节点数据或上传的原文件。';
+    help.textContent = '保存前需主动命名。每份只保留最近 32 组的健康汇总与 UTC 快照时间，按账号存于本机；不保存来源明细、节点数据或上传的原文件。历史下载含组名和汇总健康数字，分享或保存前请核对。';
     const controls = create('div');
     controls.className = 'source-card-comparison-history-controls';
     const nameLabel = create('label');
@@ -3734,6 +6070,48 @@
     compare.className = 'btn btn-ghost btn-sm';
     compare.dataset.sourceCardRead = 'comparison-history-compare';
     compare.textContent = '比较两份历史';
+    const series = create('section');
+    series.className = 'source-card-history-series';
+    const seriesTitle = create('h4');
+    seriesTitle.textContent = '多历史矩阵对比与统计导出';
+    const seriesHelp = create('p');
+    seriesHelp.textContent = '可选择 2–4 份本机历史，按“组类型 + 组名”对齐并按观察时间排序。缺组、缺测和待评估保持不同状态；导出含组名和汇总健康数，分享前请核对。';
+    const seriesSelection = create('fieldset');
+    const seriesLegend = create('legend');
+    seriesLegend.textContent = '选择 2–4 份历史';
+    const seriesChoices = create('div');
+    seriesChoices.className = 'source-card-history-series-choices';
+    seriesChoices.dataset.sourceCardRead = 'comparison-history-series-choices';
+    seriesSelection.append(seriesLegend, seriesChoices);
+    const seriesActions = create('div');
+    seriesActions.className = 'source-card-history-series-actions';
+    const compareSeries = create('button');
+    compareSeries.type = 'button';
+    compareSeries.className = 'btn btn-ghost btn-sm';
+    compareSeries.dataset.sourceCardRead = 'comparison-history-series-compare';
+    compareSeries.textContent = '比较所选历史';
+    const seriesJson = create('button');
+    seriesJson.type = 'button';
+    seriesJson.className = 'btn btn-ghost btn-sm';
+    seriesJson.dataset.sourceCardRead = 'comparison-history-series-json';
+    seriesJson.textContent = '导出矩阵 JSON';
+    const seriesCsv = create('button');
+    seriesCsv.type = 'button';
+    seriesCsv.className = 'btn btn-ghost btn-sm';
+    seriesCsv.dataset.sourceCardRead = 'comparison-history-series-csv';
+    seriesCsv.textContent = '导出矩阵 CSV';
+    seriesActions.append(compareSeries, seriesJson, seriesCsv);
+    const seriesStatus = create('span');
+    seriesStatus.setAttribute('role', 'status');
+    seriesStatus.setAttribute('aria-live', 'polite');
+    seriesStatus.dataset.sourceCardRead = 'comparison-history-series-status';
+    const seriesOutput = create('div');
+    seriesOutput.className = 'source-card-history-series-output';
+    seriesOutput.dataset.sourceCardRead = 'comparison-history-series-result';
+    seriesOutput.setAttribute('role', 'region');
+    seriesOutput.setAttribute('aria-label', '多份历史的组级对比矩阵');
+    seriesOutput.setAttribute('aria-live', 'polite');
+    series.append(seriesTitle, seriesHelp, seriesSelection, seriesActions, seriesStatus, seriesOutput);
     const remove = create('button');
     remove.type = 'button';
     remove.className = 'btn btn-ghost btn-sm';
@@ -3744,7 +6122,80 @@
     clear.className = 'btn btn-ghost btn-sm';
     clear.dataset.sourceCardRead = 'comparison-history-clear';
     clear.textContent = '清空全部历史';
-    controls.append(save, compare, remove, clear);
+    const exportWindowLabel = create('label');
+    exportWindowLabel.textContent = '导出时间范围';
+    const exportWindow = create('select');
+    exportWindow.className = 'input';
+    exportWindow.dataset.sourceCardRead = 'comparison-history-export-window';
+    for (const [value, text] of [['0', '全部留存'], ['7', '最新记录日起 7 个 UTC 日'], ['30', '最新记录日起 30 个 UTC 日']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      exportWindow.appendChild(option);
+    }
+    exportWindow.value = '0';
+    exportWindowLabel.appendChild(exportWindow);
+    const exportGranularityLabel = create('label');
+    exportGranularityLabel.textContent = '导出粒度';
+    const exportGranularity = create('select');
+    exportGranularity.className = 'input';
+    exportGranularity.dataset.sourceCardRead = 'comparison-history-export-granularity';
+    for (const [value, text] of [['group', '按组明细（默认）'], ['summary', '按历史汇总']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      exportGranularity.appendChild(option);
+    }
+    exportGranularity.value = 'group';
+    exportGranularityLabel.appendChild(exportGranularity);
+    const exportTemplateLabel = create('label');
+    exportTemplateLabel.textContent = '模板过滤';
+    const exportTemplate = create('select');
+    exportTemplate.className = 'input';
+    exportTemplate.dataset.sourceCardRead = 'comparison-history-export-template';
+    for (const [value, text] of [['all', '全部模板'], ...[...REPORT_TEMPLATES].map(([key, definition]) => [key, definition.label])]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      exportTemplate.appendChild(option);
+    }
+    exportTemplate.value = 'all';
+    exportTemplateLabel.appendChild(exportTemplate);
+    const exportStatusLabel = create('label');
+    exportStatusLabel.textContent = '组状态过滤';
+    const exportStatusFilter = create('select');
+    exportStatusFilter.className = 'input';
+    exportStatusFilter.dataset.sourceCardRead = 'comparison-history-export-status';
+    for (const [value, text] of [['all', '全部状态'], ['已评估', '已评估'], ['待评估', '待评估'], ['缺测', '缺测']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      exportStatusFilter.appendChild(option);
+    }
+    exportStatusFilter.value = 'all';
+    exportStatusLabel.appendChild(exportStatusFilter);
+    const exportGroupLabel = create('label');
+    exportGroupLabel.textContent = '组名包含（可选）';
+    const exportGroup = create('input');
+    exportGroup.className = 'input';
+    exportGroup.type = 'search';
+    exportGroup.maxLength = 160;
+    exportGroup.autocomplete = 'off';
+    exportGroup.value = '';
+    exportGroup.dataset.sourceCardRead = 'comparison-history-export-group';
+    exportGroupLabel.appendChild(exportGroup);
+    const exportJson = create('button');
+    exportJson.type = 'button';
+    exportJson.className = 'btn btn-ghost btn-sm';
+    exportJson.dataset.sourceCardRead = 'comparison-history-export-json';
+    exportJson.textContent = '导出历史 JSON';
+    const exportCsv = create('button');
+    exportCsv.type = 'button';
+    exportCsv.className = 'btn btn-ghost btn-sm';
+    exportCsv.dataset.sourceCardRead = 'comparison-history-export-csv';
+    exportCsv.textContent = '导出历史 CSV';
+    controls.append(save, compare, remove, clear, exportWindowLabel, exportGranularityLabel,
+      exportTemplateLabel, exportStatusLabel, exportGroupLabel, exportJson, exportCsv);
     const output = create('ol');
     output.dataset.sourceCardRead = 'comparison-history-result';
     output.setAttribute('aria-live', 'polite');
@@ -3849,10 +6300,31 @@
     }
     healthWindow.value = '0';
     healthWindowLabel.appendChild(healthWindow);
-    healthControls.append(healthGroupLabel, healthWindowLabel);
+    const healthPeriodLabel = create('label');
+    healthPeriodLabel.textContent = '前后周期长度';
+    const healthPeriodWindow = create('select');
+    healthPeriodWindow.className = 'input';
+    healthPeriodWindow.dataset.sourceCardRead = 'history-trend-period-window';
+    for (const [value, text] of [['7', '对照 7 日与前 7 日'], ['30', '对照 30 日与前 30 日']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      healthPeriodWindow.appendChild(option);
+    }
+    healthPeriodWindow.value = '7';
+    healthPeriodLabel.appendChild(healthPeriodWindow);
+    healthControls.append(healthGroupLabel, healthWindowLabel, healthPeriodLabel);
     const healthSummary = create('p');
     healthSummary.dataset.sourceCardRead = 'history-trend-summary';
     healthSummary.setAttribute('role', 'status');
+    const healthPeriodSummary = create('p');
+    healthPeriodSummary.className = 'source-card-history-period-summary';
+    healthPeriodSummary.dataset.sourceCardRead = 'history-trend-period-summary';
+    healthPeriodSummary.setAttribute('role', 'status');
+    const healthPeriodRows = create('dl');
+    healthPeriodRows.className = 'source-card-history-period-results';
+    healthPeriodRows.dataset.sourceCardRead = 'history-trend-period-rows';
+    healthPeriodRows.setAttribute('aria-label', '前后 UTC 周期健康和评估覆盖对比');
     const healthChart = create('figure');
     const healthDetails = create('details');
     const healthDetailsTitle = create('summary');
@@ -3872,7 +6344,7 @@
     healthTableHead.appendChild(healthTableTitles);
     healthTable.append(healthTableHead, healthTableBody);
     healthDetails.append(healthDetailsTitle, healthTable);
-    healthTrend.append(healthTitle, healthControls, healthSummary, healthChart, healthDetails);
+    healthTrend.append(healthTitle, healthControls, healthSummary, healthPeriodSummary, healthPeriodRows, healthChart, healthDetails);
     const templateTrend = create('details');
     templateTrend.className = 'source-card-template-trend';
     const templateTrendTitle = create('summary');
@@ -3928,10 +6400,12 @@
       templateTrendControls.appendChild(button);
     }
     templateTrend.append(templateTrendTitle, templateTrendHelp, templateTrendControls, templateTrendStatus, templateTrendRows);
-    panel.append(summary, help, nameLabel, listLabel, baselineLabel, targetLabel, controls, output, status, sharing, healthTrend, templateTrend);
+    panel.append(summary, help, nameLabel, listLabel, baselineLabel, targetLabel, controls, output, status, series,
+      sharing, healthTrend, templateTrend);
     let entries = [];
     let snapshot;
     let pending = '';
+    const seriesSelectionState = new Set();
     let receivedSnapshot;
     let generatedSnapshot = '';
     let snapshotGeneration = 0;
@@ -3958,6 +6432,247 @@
           entries.some(entry => entry.name.toLocaleLowerCase() === clean.toLocaleLowerCase())) return null;
       return record(clean);
     };
+
+    function historyExportFilters() {
+      const template = exportTemplate.value;
+      const statusFilter = exportStatusFilter.value;
+      const groupQuery = exportGroup.value.trim().toLocaleLowerCase();
+      const valid = (template === 'all' || REPORT_TEMPLATES.has(template)) &&
+        (statusFilter === 'all' || ['已评估', '待评估', '缺测'].includes(statusFilter)) &&
+        ['group', 'summary'].includes(exportGranularity.value);
+      return valid ? { template, status: statusFilter, group: groupQuery } : null;
+    }
+
+    function historyExportData() {
+      const days = Number(exportWindow.value);
+      const filters = historyExportFilters();
+      if (![0, 7, 30].includes(days) || !entries.length || !filters) return null;
+      const newest = Math.max(...entries.map(entry => Date.parse(entry.saved_at_utc)));
+      const newestDay = Math.floor(newest / DAY) * DAY;
+      const threshold = days ? newestDay - (days - 1) * DAY : -Infinity;
+      const selectedEntries = entries.filter(entry => Date.parse(entry.saved_at_utc) >= threshold);
+      const matched = selectedEntries.map(entry => {
+        const groups = entry.groups.filter(group =>
+          (filters.status === 'all' || group.status === filters.status) &&
+          (!filters.group || group.group.toLocaleLowerCase().includes(filters.group)));
+        return { entry, groups, templateMatches: filters.template === 'all' || entry.template === filters.template };
+      }).filter(item => item.templateMatches && (filters.status === 'all' && !filters.group || item.groups.length));
+      const rows = exportGranularity.value === 'summary'
+        ? matched.map(({ entry, groups }) => {
+          const evaluated = groups.filter(group => group.status === '已评估');
+          const pending = groups.filter(group => group.status === '待评估');
+          const missing = groups.filter(group => group.status === '缺测');
+          const percentages = evaluated.map(group => group.current?.health_percent).filter(Number.isFinite);
+          return { saved_at_utc: entry.saved_at_utc, observed_at_utc: entry.current.observed_at_utc,
+            template: entry.template, omitted_groups: entry.omitted_groups, group_count: groups.length,
+            evaluated_groups: evaluated.length, pending_groups: pending.length, missing_groups: missing.length,
+            average_health_percent: percentages.length ? Math.round(percentages.reduce((sum, value) => sum + value, 0) / percentages.length) : null };
+        })
+        : matched.flatMap(({ entry, groups }) => groups.map(group => ({
+          saved_at_utc: entry.saved_at_utc,
+          observed_at_utc: entry.current.observed_at_utc,
+          template: entry.template,
+          omitted_groups: entry.omitted_groups,
+          group: group.group,
+          group_type: group.group_type,
+          status: group.status,
+          healthy_sources: group.current?.healthy_sources ?? null,
+          assessed_sources: group.current?.assessed_sources ?? null,
+          unknown_sources: group.current?.unknown_sources ?? null,
+          health_percent: group.current?.health_percent ?? null,
+        })));
+      const unknownSavedAt = selectedEntries.filter(entry => !Number.isFinite(Date.parse(entry.saved_at_utc))).length;
+      return { schema: 'subhub.group-health-comparison-history-export.v1', version: 1,
+        window_days: days, from_date_utc: days ? new Date(threshold).toISOString().slice(0, 10) : null,
+        to_date_utc: days ? new Date(newestDay).toISOString().slice(0, 10) : null,
+        retained_entries: selectedEntries.length, matched_entries: matched.length,
+        excluded_entries: selectedEntries.length - matched.length, unknown_saved_at_entries: unknownSavedAt,
+        granularity: exportGranularity.value, filters: { template: filters.template, status: filters.status, group: filters.group || null }, rows };
+    }
+
+    function selectedSeries() {
+      return entries.filter(entry => seriesSelectionState.has(entry.name)).sort((left, right) => {
+        const leftTime = Date.parse(left.current.observed_at_utc || left.saved_at_utc);
+        const rightTime = Date.parse(right.current.observed_at_utc || right.saved_at_utc);
+        return leftTime - rightTime || Date.parse(left.saved_at_utc) - Date.parse(right.saved_at_utc);
+      });
+    }
+
+    function historySeriesData() {
+      const selectedEntries = selectedSeries();
+      if (selectedEntries.length < 2 || selectedEntries.length > 4) return null;
+      const groupMaps = selectedEntries.map(entry => new Map(entry.groups.map(group => [`${group.group_type}:${group.group}`, group])));
+      const groupKeys = [...new Set(groupMaps.flatMap(groups => [...groups.keys()]))];
+      const rows = groupKeys.map(keyName => {
+        const first = groupMaps[0].get(keyName)?.current;
+        const last = groupMaps.at(-1).get(keyName)?.current;
+        const delta = first?.status === '已评估' && last?.status === '已评估'
+          ? last.health_percent - first.health_percent : null;
+        return {
+          group: groupMaps.map(groups => groups.get(keyName)).find(Boolean).group,
+          group_type: groupMaps.map(groups => groups.get(keyName)).find(Boolean).group_type,
+          samples: groupMaps.map(groups => {
+            const group = groups.get(keyName);
+            const value = group?.current;
+            return {
+              status: !group ? '未包含' : value?.status || group.status,
+              health_percent: value?.status === '已评估' ? value.health_percent : null,
+              healthy_sources: value && value.status !== '缺测' ? value.healthy_sources : null,
+              assessed_sources: value && value.status !== '缺测' ? value.assessed_sources : null,
+              unknown_sources: value && value.status !== '缺测' ? value.unknown_sources : null,
+            };
+          }),
+          first_to_last_health_percentage_points: delta,
+        };
+      });
+      const series = selectedEntries.map((entry, index) => ({
+        position: index + 1,
+        saved_at_utc: entry.saved_at_utc,
+        observed_at_utc: entry.current.observed_at_utc,
+        template: entry.template,
+        omitted_groups: entry.omitted_groups,
+      }));
+      return { schema: 'subhub.group-health-history-matrix.v1', version: 1,
+        alignment: 'group_type_and_name', missing_policy: 'null_not_zero', series, rows };
+    }
+
+    function renderSeriesChoices() {
+      const available = new Set(entries.map(entry => entry.name));
+      for (const selectedName of seriesSelectionState) if (!available.has(selectedName)) seriesSelectionState.delete(selectedName);
+      seriesChoices.replaceChildren(...entries.map(entry => {
+        const label = create('label');
+        const checkbox = create('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = entry.name;
+        checkbox.checked = seriesSelectionState.has(entry.name);
+        checkbox.disabled = !current() || snapshot === undefined;
+        checkbox.dataset.sourceCardRead = 'comparison-history-series-pick';
+        const text = create('span');
+        text.textContent = `${entry.name} · ${entry.current.observed_at_utc || '观察时间未知'}`;
+        label.append(checkbox, text);
+        checkbox.addEventListener('change', () => {
+          if (!ready(checkbox) || !historyUnchanged()) return;
+          if (checkbox.checked && seriesSelectionState.size >= 4) {
+            checkbox.checked = false;
+            seriesStatus.textContent = '最多选择 4 份历史；当前选择保持不变。';
+            return;
+          }
+          if (checkbox.checked) seriesSelectionState.add(entry.name);
+          else seriesSelectionState.delete(entry.name);
+          seriesOutput.replaceChildren();
+          renderSeriesChoices();
+          refresh(`已选择 ${seriesSelectionState.size} 份历史；两至四份可生成矩阵。`);
+        });
+        return label;
+      }));
+    }
+
+    function renderHistorySeries() {
+      if (!ready(compareSeries) || !historyUnchanged()) return;
+      const data = historySeriesData();
+      if (!data) {
+        seriesOutput.replaceChildren();
+        seriesStatus.textContent = '请选择 2–4 份历史后再生成矩阵。';
+        return;
+      }
+      const table = create('table');
+      table.className = 'source-card-history-series-table';
+      table.setAttribute('aria-label', '按组类型和名称对齐的多份健康历史矩阵');
+      const head = create('thead');
+      const header = create('tr');
+      for (const text of ['组名 / 类型', ...selectedSeries().map(entry => `${entry.name} · ${entry.current.observed_at_utc || '观察时间未知'}`), '首末健康率变化']) {
+        const cell = create('th');
+        cell.setAttribute('scope', 'col');
+        cell.textContent = text;
+        header.appendChild(cell);
+      }
+      head.appendChild(header);
+      const body = create('tbody');
+      for (const row of data.rows) {
+        const tableRow = create('tr');
+        const group = create('th');
+        group.setAttribute('scope', 'row');
+        group.textContent = `${row.group} · ${row.group_type}`;
+        tableRow.appendChild(group);
+        for (const sample of row.samples) {
+          const cell = create('td');
+          cell.textContent = sample.status === '已评估' ? `${sample.health_percent}%（健康 ${sample.healthy_sources}/${sample.assessed_sources}，待评估 ${sample.unknown_sources}）`
+            : sample.status === '未包含' ? '未包含' : sample.status === '缺测' ? '缺测' : '待评估';
+          tableRow.appendChild(cell);
+        }
+        const delta = create('td');
+        delta.textContent = row.first_to_last_health_percentage_points === null
+          ? '至少一侧未评估，不计算' : `${row.first_to_last_health_percentage_points > 0 ? '+' : ''}${row.first_to_last_health_percentage_points} 个百分点`;
+        tableRow.appendChild(delta);
+        body.appendChild(tableRow);
+      }
+      table.append(head, body);
+      seriesOutput.replaceChildren(table);
+      seriesStatus.textContent = `已按观察时间对齐 ${data.series.length} 份历史、${data.rows.length} 个组；缺组和未评估不按零处理。`;
+    }
+
+    function exportHistorySeries(format) {
+      const button = format === 'json' ? seriesJson : seriesCsv;
+      if (!ready(button) || !historyUnchanged()) return;
+      const data = historySeriesData();
+      if (!data?.rows.length) {
+        seriesStatus.textContent = '请选择至少两份历史且存在组数据后再导出。';
+        return;
+      }
+      try {
+        const started = downloadExport(format, data, 'subhub-group-health-history-matrix', report => {
+          const columns = ['series_position', 'saved_at_utc', 'observed_at_utc', 'template', 'omitted_groups',
+            'group', 'group_type', 'status', 'health_percent', 'healthy_sources', 'assessed_sources', 'unknown_sources',
+            'first_to_last_health_percentage_points'];
+          const rows = report.rows.flatMap(row => row.samples.map((sample, index) => ({
+            series_position: report.series[index].position, saved_at_utc: report.series[index].saved_at_utc,
+            observed_at_utc: report.series[index].observed_at_utc, template: report.series[index].template,
+            omitted_groups: report.series[index].omitted_groups, group: row.group, group_type: row.group_type, ...sample,
+            first_to_last_health_percentage_points: row.first_to_last_health_percentage_points,
+          })));
+          return `\ufeff${columns.join(',')}\r\n${rows.map(row => columns.map(column => csvCell(row[column])).join(',')).join('\r\n')}\r\n`;
+        });
+        seriesStatus.textContent = started ? `已发起 ${format.toUpperCase()} 矩阵统计下载；不含账号或本机历史名称。`
+          : '当前浏览器不支持文件下载。';
+      } catch {
+        seriesStatus.textContent = '矩阵统计导出失败，请检查浏览器下载权限后重试。';
+      }
+    }
+
+    function historyExportCsv(data) {
+      const columns = data.granularity === 'summary'
+        ? ['saved_at_utc', 'observed_at_utc', 'template', 'omitted_groups', 'group_count', 'evaluated_groups',
+          'pending_groups', 'missing_groups', 'average_health_percent']
+        : ['saved_at_utc', 'observed_at_utc', 'template', 'omitted_groups', 'group', 'group_type', 'status',
+          'healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percent'];
+      const metadata = ['granularity', 'template_filter', 'status_filter', 'group_filter', 'matched_entries',
+        'excluded_entries', 'unknown_saved_at_entries'];
+      const header = ['window_days', 'from_date_utc', 'to_date_utc', 'retained_entries', ...columns, ...metadata];
+      return `\ufeff${header.join(',')}\r\n${data.rows.map(row => {
+        const values = [data.window_days, data.from_date_utc, data.to_date_utc, data.retained_entries,
+          ...columns.map(column => row[column]), data.granularity, data.filters.template, data.filters.status,
+          data.filters.group, data.matched_entries, data.excluded_entries, data.unknown_saved_at_entries];
+        return values.map(csvCell).join(',');
+      }).join('\r\n')}\r\n`;
+    }
+
+    function exportHistory(format, button) {
+      if (!ready(button) || !historyUnchanged()) return;
+      const data = historyExportData();
+      if (!data?.rows.length) {
+        status.textContent = '当前范围没有可导出的历史样本。';
+        return;
+      }
+      try {
+        const started = downloadExport(format, data, 'subhub-group-health-comparison-history',
+          report => historyExportCsv(report));
+        status.textContent = started
+          ? `已发起历史 ${format.toUpperCase()} 下载；文件不含本机历史名称、账号或来源明细。`
+          : '当前浏览器不支持文件下载。';
+      } catch {
+        status.textContent = '历史导出失败，请检查下载权限后重试。';
+      }
+    }
 
     function validMeta(value) {
       return value && Object.keys(value).length === 4 && ['csv', 'json'].includes(value.format) &&
@@ -4042,6 +6757,88 @@
       try { if (key && snapshot !== undefined && globalThis.localStorage.getItem(key) === snapshot) return true; } catch {}
       read('本机历史已变化或无法读取，请核对后重试。');
       return false;
+    }
+
+    function healthPeriodTotals(timed, groupKey, start, end) {
+      const samples = timed.filter(entry => {
+        const observed = Date.parse(entry.current.observed_at_utc);
+        return observed >= start && observed < end;
+      });
+      const totals = { snapshots: samples.length, reported_snapshots: 0, evaluated_snapshots: 0,
+        pending_snapshots: 0, healthy_sources: 0, assessed_sources: 0, unknown_sources: 0 };
+      const add = (field, value) => {
+        if (totals[field] === null) return;
+        const sum = totals[field] + value;
+        totals[field] = Number.isSafeInteger(sum) && sum >= 0 ? sum : null;
+      };
+      for (const entry of samples) {
+        const group = entry.groups.find(item => `${item.group_type}:${item.group}` === groupKey);
+        const value = group?.current;
+        if (!value || !['已评估', '待评估'].includes(value.status)) continue;
+        totals.reported_snapshots++;
+        if (value.status === '已评估') totals.evaluated_snapshots++;
+        else totals.pending_snapshots++;
+        add('healthy_sources', value.healthy_sources || 0);
+        add('assessed_sources', value.assessed_sources || 0);
+        add('unknown_sources', value.unknown_sources || 0);
+      }
+      const denominator = Number.isSafeInteger(totals.assessed_sources + totals.unknown_sources)
+        ? totals.assessed_sources + totals.unknown_sources : null;
+      totals.health_percent = totals.assessed_sources > 0 && totals.healthy_sources !== null && totals.assessed_sources !== null
+        ? Math.round(totals.healthy_sources / totals.assessed_sources * 100) : null;
+      totals.coverage_percent = denominator > 0 && totals.assessed_sources !== null
+        ? Math.round(totals.assessed_sources / denominator * 100) : null;
+      totals.unreported_snapshots = totals.snapshots - totals.reported_snapshots;
+      return totals;
+    }
+
+    function healthPeriodComparison(timed) {
+      const days = Number(healthPeriodWindow.value);
+      if (!timed.length || !['7', '30'].includes(healthPeriodWindow.value) || !healthGroup.value) return null;
+      const anchor = Math.floor(Math.max(...timed.map(entry => Date.parse(entry.current.observed_at_utc))) / DAY) * DAY;
+      const currentStart = anchor - (days - 1) * DAY;
+      const nextDay = anchor + DAY;
+      const previousStart = currentStart - days * DAY;
+      return {
+        days,
+        current: { from_utc: new Date(currentStart).toISOString().slice(0, 10),
+          to_utc: new Date(anchor).toISOString().slice(0, 10), ...healthPeriodTotals(timed, healthGroup.value, currentStart, nextDay) },
+        previous: { from_utc: new Date(previousStart).toISOString().slice(0, 10),
+          to_utc: new Date(currentStart - DAY).toISOString().slice(0, 10), ...healthPeriodTotals(timed, healthGroup.value, previousStart, currentStart) },
+      };
+    }
+
+    function renderHealthPeriod(timed) {
+      const report = healthPeriodComparison(timed);
+      healthPeriodRows.replaceChildren();
+      if (!report) {
+        healthPeriodSummary.textContent = '至少需要一份带有效 UTC 观察时间的快照和一个分组，才能比较相邻周期。';
+        return;
+      }
+      const healthDelta = report.current.health_percent === null || report.previous.health_percent === null
+        ? '至少一侧没有已评估来源，不计算健康率差值'
+        : `健康率 ${report.current.health_percent - report.previous.health_percent > 0 ? '+' : ''}${report.current.health_percent - report.previous.health_percent} 个百分点`;
+      const coverageDelta = report.current.coverage_percent === null || report.previous.coverage_percent === null
+        ? '覆盖率至少一侧不可计算'
+        : `覆盖率 ${report.current.coverage_percent - report.previous.coverage_percent > 0 ? '+' : ''}${report.current.coverage_percent - report.previous.coverage_percent} 个百分点`;
+      const sideLabel = side => `${side.from_utc} 至 ${side.to_utc} UTC · ${side.snapshots} 份时间样本 · ${side.reported_snapshots} 份有评估数据 · ${side.unreported_snapshots} 份该组缺测/未包含`;
+      healthPeriodSummary.textContent = `前后各 ${report.days} 个 UTC 日。前一周期 ${sideLabel(report.previous)}；当前周期 ${sideLabel(report.current)}。${healthDelta}；${coverageDelta}。缺测与未包含组不会按零值计入。`;
+      const value = (previous, current, suffix = '') => previous === null || current === null
+        ? `${previous === null ? '不可计算' : `${previous}${suffix}`} → ${current === null ? '不可计算' : `${current}${suffix}`}`
+        : `${previous}${suffix} → ${current}${suffix}（${current - previous > 0 ? '+' : ''}${current - previous}${suffix}）`;
+      const rows = [
+        ['加权健康率', value(report.previous.health_percent, report.current.health_percent, '%')],
+        ['评估覆盖率', value(report.previous.coverage_percent, report.current.coverage_percent, '%')],
+        ['健康 / 已评估来源', `${report.previous.healthy_sources ?? '超出安全范围'} / ${report.previous.assessed_sources ?? '超出安全范围'} → ${report.current.healthy_sources ?? '超出安全范围'} / ${report.current.assessed_sources ?? '超出安全范围'}`],
+        ['已评估快照', `${report.previous.evaluated_snapshots} → ${report.current.evaluated_snapshots}（共 ${report.previous.pending_snapshots + report.current.pending_snapshots} 份待评估快照不作健康率样本）`],
+      ];
+      for (const [label, text] of rows) {
+        const term = create('dt');
+        term.textContent = label;
+        const detail = create('dd');
+        detail.textContent = text;
+        healthPeriodRows.append(term, detail);
+      }
     }
 
     function templateTrendData() {
@@ -4131,11 +6928,12 @@
         return option;
       }));
       healthGroup.value = groups.has(chosen) ? chosen : groups.keys().next().value || '';
-      healthGroup.disabled = healthWindow.disabled = !groups.size;
+      healthGroup.disabled = healthWindow.disabled = healthPeriodWindow.disabled = !groups.size;
       healthChart.replaceChildren();
       healthTableBody.replaceChildren();
       const timed = entries.filter(entry => entry.current.observed_at_utc !== null)
         .sort((left, right) => Date.parse(left.current.observed_at_utc) - Date.parse(right.current.observed_at_utc));
+      renderHealthPeriod(timed);
       const latest = timed.length ? Date.parse(timed.at(-1).current.observed_at_utc) : 0;
       const days = ['0', '7', '30'].includes(healthWindow.value) ? Number(healthWindow.value) : 0;
       const visible = timed.filter(entry => !days || Date.parse(entry.current.observed_at_utc) >= latest - days * DAY);
@@ -4216,13 +7014,21 @@
       compare.disabled = locked || !baseline.value || !target.value || baseline.value === target.value;
       remove.disabled = locked || !item;
       clear.disabled = locked || !entries.length;
+      const exportData = historyExportData();
+      exportWindow.disabled = exportGranularity.disabled = exportTemplate.disabled = exportStatusFilter.disabled = exportGroup.disabled = locked || !entries.length;
+      exportJson.disabled = exportCsv.disabled = locked || !entries.length || !exportData?.rows.length;
+      const seriesCount = selectedSeries().length;
+      compareSeries.disabled = locked || seriesCount < 2 || seriesCount > 4;
+      seriesJson.disabled = seriesCsv.disabled = locked || seriesCount < 2 || seriesCount > 4 || !entries.some(entry => entry.groups.length);
       generateSnapshot.disabled = locked || !item || !shareReview.checked;
       copySnapshot.disabled = locked || !generatedSnapshot || !snapshotCode.value;
       showSnapshotPreview(selectedSnapshot, item && snapshotPayload(item));
       importSnapshot.disabled = locked || !receivedSnapshot || !safeReportTemplateName(importName.value) ||
         safeReportTemplateName(importName.value) !== importName.value.trim() || entries.length >= REPORT_COMPARISON_HISTORY_LIMIT ||
         entries.some(entry => entry.name.toLocaleLowerCase() === safeReportTemplateName(importName.value).toLocaleLowerCase());
-      status.textContent = locked ? '本机对比历史不可用；原存档保留且不会被覆盖。' : message ||
+      const exportFilters = historyExportFilters();
+      status.textContent = locked ? '本机对比历史不可用；原存档保留且不会被覆盖。' : !exportFilters
+        ? '历史导出筛选无效；请修正模板、状态或导出粒度。' : message ||
         (item ? `已选中“${item.name}” · ${item.groups.length} 组${item.omitted_groups ? `，另有 ${item.omitted_groups} 组未存档` : ''}。` :
           '历史仅在本机保留；选择两份记录即可查看健康率和计数差异。');
     }
@@ -4233,6 +7039,7 @@
       populate(target, targetName);
       renderHealthTrend();
       renderTemplateTrend();
+      renderSeriesChoices();
       refresh(message);
     }
 
@@ -4254,6 +7061,7 @@
       pending = '';
       resetSnapshotSharing();
       output.replaceChildren();
+      seriesOutput.replaceChildren();
       render(message, '', entries.length > 1 ? entries.at(-2).name : '', entries.at(-1)?.name || '');
     }
 
@@ -4278,6 +7086,7 @@
       entries = next;
       resetSnapshotSharing();
       output.replaceChildren();
+      seriesOutput.replaceChildren();
       render(message, selectedName, next.length > 1 ? next.at(-2).name : '', next.at(-1)?.name || '');
       return true;
     }
@@ -4341,6 +7150,9 @@
     baseline.addEventListener('change', () => { if (ready(baseline)) { output.replaceChildren(); refresh(); } });
     target.addEventListener('change', () => { if (ready(target)) { output.replaceChildren(); refresh(); } });
     compare.addEventListener('click', () => { if (ready(compare)) compareEntries(); });
+    compareSeries.addEventListener('click', renderHistorySeries);
+    seriesJson.addEventListener('click', () => exportHistorySeries('json'));
+    seriesCsv.addEventListener('click', () => exportHistorySeries('csv'));
     remove.addEventListener('click', () => {
       const entry = selected();
       if (!ready(remove) || !entry) return;
@@ -4360,6 +7172,13 @@
       }
       write([], '', '已清空本机对比历史；已导出的文件不受影响。');
     });
+    exportWindow.addEventListener('change', () => { if (ready(exportWindow)) refresh('已更新历史导出时间范围。'); });
+    exportGranularity.addEventListener('change', () => { if (ready(exportGranularity)) refresh('已更新历史导出粒度；默认按组明细保留兼容格式。'); });
+    exportTemplate.addEventListener('change', () => { if (ready(exportTemplate)) refresh('已按报告模板过滤历史导出。'); });
+    exportStatusFilter.addEventListener('change', () => { if (ready(exportStatusFilter)) refresh('已按组状态过滤历史导出。'); });
+    exportGroup.addEventListener('input', () => { if (ready(exportGroup)) refresh('已按组名过滤历史导出。'); });
+    exportJson.addEventListener('click', () => exportHistory('json', exportJson));
+    exportCsv.addEventListener('click', () => exportHistory('csv', exportCsv));
     name.addEventListener('input', () => { pending = ''; refresh(); });
     shareReview.addEventListener('change', () => {
       snapshotGeneration++;
@@ -4438,6 +7257,7 @@
     });
     healthGroup.addEventListener('change', () => { if (ready(healthGroup)) renderHealthTrend(); });
     healthWindow.addEventListener('change', () => { if (ready(healthWindow)) renderHealthTrend(); });
+    healthPeriodWindow.addEventListener('change', () => { if (ready(healthPeriodWindow)) renderHealthTrend(); });
     panel.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || event.isComposing || !pending) return;
       const returnControl = pending === 'clear' ? clear : remove;
@@ -4991,6 +7811,49 @@
       plotSeries(series, samples, dash);
       svg.appendChild(series);
     }
+    const statistics = trendStatisticsData({ times, lines, minutes }, groups);
+    const details = create('details');
+    details.className = 'source-card-trend-statistics';
+    const detailsTitle = create('summary');
+    detailsTitle.textContent = '趋势统计（仅已评估点计算百分位）';
+    const explanation = create('p');
+    explanation.textContent = '最小/最大/平均/中位为健康率百分比；首末变化只比较首个与末个已评估点。缺测与待评估单独计数，不按 0% 计入。';
+    const table = create('table');
+    table.setAttribute('aria-label', '所选分组健康趋势统计');
+    const head = create('thead');
+    const heading = create('tr');
+    for (const title of ['分组', '样本', '已评估', '缺测', '待评估', '最小', '最大', '平均', '中位', '首末变化']) {
+      const cell = create('th');
+      cell.scope = 'col';
+      cell.textContent = title;
+      heading.appendChild(cell);
+    }
+    head.appendChild(heading);
+    const body = create('tbody');
+    for (const row of statistics.groups) {
+      const line = create('tr');
+      const cells = [
+        `${row.group} · ${row.group_type}`,
+        row.samples,
+        row.evaluated_samples,
+        row.missing_samples,
+        row.pending_samples,
+        row.minimum_percent === null ? '—' : `${row.minimum_percent}%`,
+        row.maximum_percent === null ? '—' : `${row.maximum_percent}%`,
+        row.average_percent === null ? '—' : `${row.average_percent}%`,
+        row.median_percent === null ? '—' : `${row.median_percent}%`,
+        row.change_percent === null ? '—' : `${row.change_percent > 0 ? '+' : ''}${row.change_percent} 个百分点`,
+      ];
+      for (const value of cells) {
+        const cell = create('td');
+        cell.textContent = String(value);
+        line.appendChild(cell);
+      }
+      body.appendChild(line);
+    }
+    table.append(head, body);
+    details.append(detailsTitle, explanation, table);
+    result.appendChild(details);
   }
 
   function renderComparison(overview, layout, groups, box) {
@@ -5041,6 +7904,7 @@
     const status = create('span');
     status.setAttribute('role', 'status');
     const buttons = new Map();
+    const statisticsButtons = new Map();
     let comparison;
     actions.appendChild(scope);
     for (const format of ['csv', 'json']) {
@@ -5062,6 +7926,25 @@
       actions.appendChild(button);
       buttons.set(format, button);
     }
+    for (const format of ['csv', 'json']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardExport = `statistics-${format}`;
+      button.textContent = `导出统计 ${format.toUpperCase()}`;
+      button.setAttribute('aria-describedby', scope.id);
+      button.addEventListener('click', () => {
+        if (button.disabled || !button.isConnected || !box.isConnected || layoutStates.get(box) !== layout || !panel.contains(button)) return;
+        try {
+          const started = downloadTrendStatistics(format, trendStatisticsData(comparison, groups));
+          status.textContent = started ? `已发起统计 ${format.toUpperCase()} 下载。` : '当前浏览器不支持文件下载。';
+        } catch {
+          status.textContent = '统计导出失败，请检查浏览器下载权限后重试。';
+        }
+      });
+      actions.appendChild(button);
+      statisticsButtons.set(format, button);
+    }
     panel.replaceChildren(title, period, picks, result, actions, status);
     const updateReader = trendReader(panel, layout, groups, box);
     function redraw() {
@@ -5075,6 +7958,8 @@
       status.textContent = '';
       const count = comparison.times.length;
       for (const button of buttons.values()) button.disabled = !count;
+      for (const button of statisticsButtons.values()) button.disabled = !count || !comparison.lines.some(line =>
+        line.samples.some(point => point && point.percent !== null));
       const range = selected.size === 1 ? groupLabel(groups.get(comparison.lines[0].key)) : `所选 ${selected.size} 组`;
       scope.textContent = count
         ? `仅导出${range} · ${COMPARE_WINDOWS.get(comparison.minutes)} · ${count} 次快照（UTC）。含组名与健康统计，不含来源和节点明细。`
@@ -5097,7 +7982,8 @@
     });
     redraw();
     if (previous && overview.open) {
-      const control = inputs.get(previous.dataset.sourceCardCompare) || buttons.get(previous.dataset.sourceCardExport)
+      const control = inputs.get(previous.dataset.sourceCardCompare) || buttons.get(previous.dataset.sourceCardExport) ||
+        statisticsButtons.get(previous.dataset.sourceCardExport)
         || [...panel.querySelectorAll('[data-source-card-read]')].find(node => node.dataset.sourceCardRead === previous.dataset.sourceCardRead);
       (control && !control.disabled && !control.hidden ? control : select).focus();
     }

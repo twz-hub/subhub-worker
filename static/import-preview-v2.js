@@ -125,7 +125,35 @@
     section.appendChild(note); parent.appendChild(section);
     const duplicates = data.items.flatMap((item, index) => item.duplicate ? [index] : []);
     const rows = new Map(), visible = new Map();
+    const choices = new Map();
     let busy = false;
+    const statistics = doc.createElement('section');
+    statistics.className = 'import-preview-conflict-statistics';
+    statistics.setAttribute('role', 'region');
+    statistics.setAttribute('aria-label', words('导入冲突统计', 'Import conflict statistics', lang));
+    const statisticsTitle = doc.createElement('strong');
+    statisticsTitle.textContent = words('当前预览冲突统计', 'Current preview conflict statistics', lang);
+    const statisticsRows = doc.createElement('div');
+    statisticsRows.setAttribute('role', 'list');
+    statisticsRows.setAttribute('aria-label', words('冲突数量摘要', 'Conflict count summary', lang));
+    const statisticsStatus = doc.createElement('p');
+    statisticsStatus.setAttribute('role', 'status');
+    statisticsStatus.setAttribute('aria-live', 'polite');
+    const reportActions = doc.createElement('div');
+    reportActions.setAttribute('role', 'group');
+    reportActions.setAttribute('aria-label', words('下载脱敏冲突统计', 'Download redacted conflict statistics', lang));
+    const reportJson = doc.createElement('button');
+    reportJson.type = 'button'; reportJson.className = 'btn btn-ghost import-preview-conflict-report-json';
+    reportJson.textContent = words('下载统计 JSON', 'Download statistics JSON', lang);
+    const reportCsv = doc.createElement('button');
+    reportCsv.type = 'button'; reportCsv.className = 'btn btn-ghost import-preview-conflict-report-csv';
+    reportCsv.textContent = words('下载统计 CSV', 'Download statistics CSV', lang);
+    const downloadLink = doc.createElement('a');
+    downloadLink.hidden = true;
+    downloadLink.setAttribute('aria-hidden', 'true');
+    downloadLink.tabIndex = -1;
+    reportActions.append(reportJson, reportCsv);
+    statistics.append(statisticsTitle, statisticsRows, reportActions, statisticsStatus, downloadLink);
     let navigationPosition = -1;
     const navigation = doc.createElement('div'); navigation.className = 'import-preview-conflict-nav';
     navigation.setAttribute('role', 'group');
@@ -139,6 +167,73 @@
     const navigationStatus = doc.createElement('span');
     navigationStatus.setAttribute('role', 'status');
     navigationStatus.setAttribute('aria-live', 'polite');
+    function statisticsData() {
+      const skipped = mapping ? [...choices.values()].filter(value => value === 'skip').length : null;
+      const renamed = mapping ? [...choices.values()].filter(value => value === 'overwrite').length : null;
+      const hidden = mapping ? [...choices.keys()].filter(index => !visible.has(index)).length : null;
+      const keep = mapping ? duplicates.length - skipped - renamed : null;
+      const difference = data.duplicates !== null && data.duplicates >= duplicates.length
+        ? data.duplicates - duplicates.length : null;
+      return {
+        schema: 'subhub.import-conflict-summary.v1',
+        version: 1,
+        editable: Boolean(mapping),
+        api_reported_duplicate_total: data.duplicates,
+        preview_listed_duplicate_total: duplicates.length,
+        duplicate_count_difference: difference,
+        decisions: { kept: keep, skipped, renamed_in_batch: renamed, hidden_edited: hidden },
+      };
+    }
+    function updateStatistics() {
+      const stats = statisticsData();
+      const values = [
+        [words('接口报告重复总数', 'API-reported duplicates', lang), stats.api_reported_duplicate_total],
+        [words('当前预览列出的重复', 'Duplicates listed in preview', lang), stats.preview_listed_duplicate_total],
+        [words('保留原行', 'Kept original lines', lang), stats.decisions.kept],
+        [words('跳过', 'Skipped', lang), stats.decisions.skipped],
+        [words('本批名称覆盖', 'Renamed within this batch', lang), stats.decisions.renamed_in_batch],
+        [words('筛选隐藏的已编辑项', 'Edited items hidden by filters', lang), stats.decisions.hidden_edited],
+        [words('接口总数减预览列出数', 'API total minus listed preview items', lang), stats.duplicate_count_difference],
+      ];
+      statisticsRows.replaceChildren(...values.map(([name, value]) => {
+        const row = doc.createElement('div');
+        row.setAttribute('role', 'listitem');
+        row.textContent = `${name} · ${value === null ? words('未知/不适用', 'Unknown/not available', lang) : value}`;
+        return row;
+      }));
+      reportJson.disabled = reportCsv.disabled = busy || !current();
+    }
+    function csvValue(value) {
+      return `"${String(value === null ? 'unknown' : value).replace(/"/g, '""')}"`;
+    }
+    function downloadReport(format, button) {
+      if (!current() || busy || parent.inert || button.disabled) return;
+      try {
+        const URLApi = globalThis.URL;
+        if (typeof globalThis.Blob !== 'function' || typeof URLApi?.createObjectURL !== 'function') throw new Error('unsupported');
+        const data = statisticsData();
+        const fields = ['schema', 'version', 'editable', 'api_reported_duplicate_total', 'preview_listed_duplicate_total', 'duplicate_count_difference', 'kept', 'skipped', 'renamed_in_batch', 'hidden_edited'];
+        const content = format === 'csv'
+          ? `\ufeff${fields.join(',')}\r\n${[
+            data.schema, data.version, data.editable, data.api_reported_duplicate_total, data.preview_listed_duplicate_total,
+            data.duplicate_count_difference, data.decisions.kept, data.decisions.skipped,
+            data.decisions.renamed_in_batch, data.decisions.hidden_edited,
+          ].map(csvValue).join(',')}\r\n`
+          : JSON.stringify(data, null, 2);
+        const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+        const url = URLApi.createObjectURL(new globalThis.Blob([content], { type: mime }));
+        downloadLink.setAttribute('href', url);
+        downloadLink.setAttribute('download', `subhub-import-conflicts.${format}`);
+        downloadLink.click();
+        statisticsStatus.textContent = words(`已发起脱敏 ${format.toUpperCase()} 下载；报告仅含计数，不含名称、地址或原始行。`, `Redacted ${format.toUpperCase()} download started; the report contains counts only, not names, addresses, or source lines.`, lang);
+        globalThis.setTimeout?.(() => URLApi.revokeObjectURL?.(url), 0);
+      } catch {
+        statisticsStatus.textContent = words('统计下载失败或当前浏览器不支持文件下载；可继续复核预览，稍后重试。', 'Statistics download failed or is unsupported in this browser; you can continue reviewing and retry later.', lang);
+      }
+    }
+    reportJson.addEventListener('click', () => downloadReport('json', reportJson));
+    reportCsv.addEventListener('click', () => downloadReport('csv', reportCsv));
+    statisticsStatus.textContent = words('摘要仅覆盖当前最多 60 项预览；接口总数与预览列出数分别显示。下载文件仅含汇总计数。', 'Counts apply only to the current preview of up to 60 items; API totals and listed items are shown separately. Downloads contain summary counts only.', lang);
     const updateNavigation = () => {
       const total = duplicates.length;
       navigation.hidden = !total;
@@ -152,6 +247,7 @@
           ? label(`第 ${navigationPosition + 1}/${total} 条重复项，已定位。`, `Duplicate ${navigationPosition + 1} of ${total}, focused.`)
           : label(`第 ${navigationPosition + 1}/${total} 条重复项当前被筛选隐藏；使用导航定位。`, `Duplicate ${navigationPosition + 1} of ${total} is filtered out; use navigation to locate it.`);
       }
+      updateStatistics();
     };
     const focusConflictAt = position => {
       if (!current() || busy || parent.inert || !duplicates.length) return;
@@ -185,6 +281,7 @@
     if (!mapping) {
       note.textContent = label('现有接口保留已有节点，无法覆盖。仅可处理预览中标为重复的本地链接，要求每行一个链接、解析无误且行数与预览计数一致。', 'Existing nodes cannot be overwritten. Editable duplicates must appear in the preview of local links with one link per line, no errors and matching counts.');
       section.appendChild(navigation);
+      section.appendChild(statistics);
       return {
         clear() { rows.clear(); updateNavigation(); },
         setBusy(value) { if (!current()) return; busy = value === true; updateNavigation(); },
@@ -196,7 +293,6 @@
     note.textContent = label('保留会提交原行，由服务端去重。跳过会从本次提交中移除该行。无法覆盖库存节点。', 'Keep submits the line for server deduplication. Skip excludes it. Existing nodes cannot be overwritten.');
     if (data.errors.length) note.textContent += label(' 已定位的解析错误行会原样保留；无法识别行号时仅显示错误，禁用冲突编辑。', ' Parse-error lines with recognized line numbers are preserved unchanged; errors without reliable line numbers disable conflict editing.');
     if (targets.size) note.textContent += label(' 仅连接部分完全相同的链接可覆盖本批首条新增项的名称。多行覆盖同一项时取行号最大者。', ' Only matching links can replace the name of the first new entry in this batch. The last matching line selected for replacement wins.');
-    const choices = new Map();
     const status = doc.createElement('p'); status.setAttribute('role', 'status');
     const restore = doc.createElement('button'); restore.type = 'button'; restore.className = 'btn btn-ghost';
     restore.textContent = label('恢复所有重复项为保留原行', 'Reset all duplicates to Keep line');
@@ -234,6 +330,7 @@
       status.textContent = details.join(' ');
       restore.disabled = busy || !choices.size;
       if (confirm) confirm.disabled = busy || !remaining;
+      updateStatistics();
     };
     const choice = (title, replacement) => {
       const select = doc.createElement('select'); select.setAttribute('aria-label', title);
@@ -272,7 +369,7 @@
       showScope(); update();
       (batch.disabled ? confirm : batch)?.focus();
     });
-    section.append(batch, apply, status, restore, review, navigation);
+    section.append(batch, apply, status, restore, review, navigation, statistics);
     return {
       clear() { visible.clear(); rows.clear(); updateNavigation(); },
       setBusy(value) {
