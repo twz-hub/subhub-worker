@@ -6947,6 +6947,20 @@
     }
     activitySort.value = 'newest';
     activitySortLabel.appendChild(activitySort);
+    const activityExportGranularityLabel = create('label');
+    activityExportGranularityLabel.textContent = '导出粒度';
+    const activityExportGranularity = create('select');
+    activityExportGranularity.className = 'input';
+    activityExportGranularity.dataset.sourceCardRead = 'share-registry-history-export-granularity';
+    for (const [value, text] of [['events', '事件明细（默认）'], ['daily', 'UTC 日汇总'],
+      ['categories', '动作 / 来源 / 模板汇总']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      activityExportGranularity.appendChild(option);
+    }
+    activityExportGranularity.value = 'events';
+    activityExportGranularityLabel.appendChild(activityExportGranularity);
     const activityApply = create('button');
     activityApply.type = 'button';
     activityApply.className = 'btn btn-ghost btn-sm';
@@ -6985,6 +6999,7 @@
     }
     activityControls.append(activityActionLabel, activitySourceLabel, activityTemplateLabel, activityWindowLabel,
       activityFromLabel, activityToLabel, activitySearchLabel, activityMatchLabel, activitySortLabel,
+      activityExportGranularityLabel,
       activityApply, activityReset, ...activityExports.values(),
       activityRefresh, activityClear, activityCancel);
     const activityRows = create('ol');
@@ -7369,9 +7384,12 @@
       activityAction.disabled = activitySource.disabled = activityTemplate.disabled = activityFrom.disabled =
         activityTo.disabled = activitySearch.disabled = activityMatch.disabled = activityWindow.disabled = activitySort.disabled =
         activityApply.disabled = activityReset.disabled = locked;
+      activityExportGranularity.disabled = locked;
+      activityExportGranularity.setAttribute('aria-invalid', String(!['events', 'daily', 'categories'].includes(activityExportGranularity.value)));
       activityRefresh.disabled = !activityKey || !current();
       activityClear.disabled = locked || !activityEntries.length;
-      for (const button of activityExports.values()) button.disabled = locked || !valid || !visible.length;
+      for (const button of activityExports.values()) button.disabled = locked || !valid || !visible.length ||
+        !['events', 'daily', 'categories'].includes(activityExportGranularity.value);
       renderActivityPeriodComparison(locked, validAction && validSource && validTemplate);
       activityCancel.hidden = !activityPendingClear;
       activityCancel.disabled = !activityPendingClear || !current();
@@ -7435,6 +7453,11 @@
         return;
       }
       const terms = search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+      const granularity = activityExportGranularity.value;
+      if (!['events', 'daily', 'categories'].includes(granularity)) {
+        renderActivityHistory('分享活动导出粒度无效；请重新选择事件明细、UTC 日汇总或类别汇总。');
+        return;
+      }
       const rows = activityEntries.filter(entry =>
         (action === 'all' || entry.action === action) &&
         (source === 'all' || entry.source === source) &&
@@ -7462,20 +7485,51 @@
         template_counts: countBy('template', [...REPORT_TEMPLATES.keys()]),
         daily_counts: [...byDay].sort(([left], [right]) => left.localeCompare(right))
           .map(([date_utc, events]) => ({ date_utc, events })) };
-      const data = { schema: 'subhub.report-share-activity-history-export.v3', version: 3,
+      const aggregateCounts = selectedRows => ({ action_counts: countByRows(selectedRows, 'action', [...activityActions.keys()]),
+        source_counts: countByRows(selectedRows, 'source', ['sent', 'received']),
+        template_counts: countByRows(selectedRows, 'template', [...REPORT_TEMPLATES.keys()]) });
+      const countByRows = (selectedRows, field, labels) => Object.fromEntries(labels.map(value =>
+        [value, selectedRows.filter(row => row[field] === value).length]));
+      let exportRows = rows;
+      if (granularity === 'daily') {
+        exportRows = summary.daily_counts.map(day => {
+          const dayRows = rows.filter(row => row.at_utc.slice(0, 10) === day.date_utc);
+          return { date_utc: day.date_utc, events: day.events, ...aggregateCounts(dayRows) };
+        });
+      } else if (granularity === 'categories') {
+        exportRows = [
+          ...[...activityActions].map(([value, label]) => ({ dimension: 'action', category: value, label,
+            events: summary.action_counts[value] })),
+          ...[['sent', '本机生成'], ['received', '收到的']].map(([value, label]) => ({ dimension: 'source', category: value, label,
+            events: summary.source_counts[value] })),
+          ...[...REPORT_TEMPLATES].map(([value, item]) => ({ dimension: 'template', category: value, label: item.label,
+            events: summary.template_counts[value] })),
+        ];
+      }
+      const detailed = granularity === 'events';
+      const data = { schema: detailed ? 'subhub.report-share-activity-history-export.v3'
+        : 'subhub.report-share-activity-history-export.v4', version: detailed ? 3 : 4,
+        ...(detailed ? {} : { granularity }),
         filter: { action, source, template, from_date_utc: fromValue || null, to_date_utc: toValue || null,
           search_applied: Boolean(terms.length), search_terms_exported: false, match_mode: matchMode, sort },
-        retained_events: activityEntries.length, matched_events: rows.length, summary, rows };
+        retained_events: activityEntries.length, matched_events: rows.length, summary, rows: exportRows };
       try {
         const started = downloadExport(format, data, 'subhub-report-share-activity-history', report => {
-          const columns = ['action', 'source', 'template', 'at_utc'];
-          const header = ['schema', 'version', 'filter_json', 'summary_json', 'retained_events', 'matched_events', ...columns];
+          const common = ['schema', 'version', ...(report.granularity ? ['granularity'] : []),
+            'filter_json', 'summary_json', 'retained_events', 'matched_events'];
+          const columns = detailed ? ['action', 'source', 'template', 'at_utc']
+            : report.granularity === 'daily' ? ['date_utc', 'events', 'action_counts_json', 'source_counts_json', 'template_counts_json']
+              : ['dimension', 'category', 'label', 'events'];
+          const header = [...common, ...columns];
           return `\ufeff${header.join(',')}\r\n${report.rows.map(row => [report.schema, report.version,
-            JSON.stringify(report.filter), JSON.stringify(report.summary), report.retained_events, report.matched_events,
-            ...columns.map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+            ...(report.granularity ? [report.granularity] : []), JSON.stringify(report.filter), JSON.stringify(report.summary),
+            report.retained_events, report.matched_events,
+            ...columns.map(column => column.endsWith('_json') ? JSON.stringify(row[column.slice(0, -5)]) : row[column])]
+            .map(csvCell).join(',')).join('\r\n')}\r\n`;
         });
         renderActivityHistory(started
-          ? `已发起 ${format.toUpperCase()} 筛选历史下载；只含脱敏动作/类别/UTC 时间，不含搜索词、分享码、备注或账号。`
+          ? `已发起 ${format.toUpperCase()} ${granularity === 'events' ? '事件明细' : granularity === 'daily' ? 'UTC 日汇总' : '类别汇总'}下载；` +
+            `基于当前已应用筛选，${granularity === 'events' ? '含脱敏事件时间' : '不含精确事件时间'}，不含搜索词、分享码、备注或账号。`
           : '当前浏览器不支持文件下载。');
       } catch {
         renderActivityHistory('分享活动历史导出失败；本机存档未改变，请检查下载权限。');
@@ -8756,6 +8810,9 @@
     activityPeriodWindow.addEventListener('change', () => {
       if (ready(activityPeriodWindow)) renderActivityHistory('已更新本机活动相邻 UTC 窗口长度。');
     });
+    activityExportGranularity.addEventListener('change', () => {
+      if (ready(activityExportGranularity)) renderActivityHistory('已更新活动导出粒度；下载仍使用当前已应用筛选且不包含查找词。');
+    });
     activityApply.addEventListener('click', () => {
       if (!ready(activityApply)) return;
       const action = activityAction.value;
@@ -9270,6 +9327,17 @@
     managementCancel.className = 'btn btn-ghost btn-sm';
     managementCancel.dataset.sourceCardRead = 'comparison-history-manage-cancel';
     managementCancel.textContent = '取消删除';
+    const managementUndo = create('button');
+    managementUndo.type = 'button';
+    managementUndo.className = 'btn btn-ghost btn-sm';
+    managementUndo.dataset.sourceCardRead = 'comparison-history-manage-undo';
+    managementUndo.textContent = '撤销最近删除';
+    const managementUndoCancel = create('button');
+    managementUndoCancel.type = 'button';
+    managementUndoCancel.className = 'btn btn-ghost btn-sm';
+    managementUndoCancel.dataset.sourceCardRead = 'comparison-history-manage-undo-cancel';
+    managementUndoCancel.textContent = '取消撤销';
+    managementUndoCancel.hidden = true;
     const managementExports = new Map();
     for (const format of ['json', 'csv']) {
       const button = create('button');
@@ -9291,7 +9359,8 @@
       managementDiffExports.set(format, button);
     }
     managementActions.append(managementSelectAll, managementInvert, managementClear,
-      ...managementExports.values(), ...managementDiffExports.values(), managementDelete, managementCancel);
+      ...managementExports.values(), ...managementDiffExports.values(), managementDelete, managementCancel,
+      managementUndo, managementUndoCancel);
     management.append(managementTitle, managementHelp, managementPresetsSlot, managementFilters, managementFilterSummary,
       managementChoices, managementStatus, managementActions);
     const remove = create('button');
@@ -9833,6 +9902,63 @@
     trendPresetCompareHelp.textContent = '选择 2–4 个预设，对照健康指标趋势、相邻观察日健康周期与模板留存周期；高级状态/日期/健康模板筛选仅作用健康指标趋势。缺测、待评估及未知指标不补成零。此操作不切换当前趋势。';
     const trendPresetCompareChoices = create('div');
     trendPresetCompareChoices.dataset.sourceCardRead = 'template-trend-preset-compare-choices';
+    const trendPresetCompareFilters = create('div');
+    trendPresetCompareFilters.className = 'source-card-trend-preset-compare-filters';
+    const trendPresetCompareSearchLabel = create('label');
+    trendPresetCompareSearchLabel.textContent = '复盘名称或分组查找';
+    const trendPresetCompareSearch = create('input');
+    trendPresetCompareSearch.type = 'search';
+    trendPresetCompareSearch.className = 'input';
+    trendPresetCompareSearch.maxLength = 64;
+    trendPresetCompareSearch.value = '';
+    trendPresetCompareSearch.autocomplete = 'off';
+    trendPresetCompareSearch.dataset.sourceCardRead = 'template-trend-preset-compare-search';
+    trendPresetCompareSearchLabel.appendChild(trendPresetCompareSearch);
+    const trendPresetCompareMetricLabel = create('label');
+    trendPresetCompareMetricLabel.textContent = '复盘指标';
+    const trendPresetCompareMetric = create('select');
+    trendPresetCompareMetric.className = 'input';
+    trendPresetCompareMetric.dataset.sourceCardRead = 'template-trend-preset-compare-metric';
+    for (const [value, text] of [['all', '全部指标'], ['health', '健康率'], ['coverage', '来源评估覆盖率']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      trendPresetCompareMetric.appendChild(option);
+    }
+    trendPresetCompareMetric.value = 'all';
+    trendPresetCompareMetricLabel.appendChild(trendPresetCompareMetric);
+    const trendPresetCompareDirectionLabel = create('label');
+    trendPresetCompareDirectionLabel.textContent = '稳健趋势方向';
+    const trendPresetCompareDirection = create('select');
+    trendPresetCompareDirection.className = 'input';
+    trendPresetCompareDirection.dataset.sourceCardRead = 'template-trend-preset-compare-direction';
+    for (const [value, text] of [['all', '全部方向'], ['improving', '改善'], ['declining', '下降'], ['stable', '稳定'], ['insufficient', '样本不足']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      trendPresetCompareDirection.appendChild(option);
+    }
+    trendPresetCompareDirection.value = 'all';
+    trendPresetCompareDirectionLabel.appendChild(trendPresetCompareDirection);
+    const trendPresetCompareMinimumLabel = create('label');
+    trendPresetCompareMinimumLabel.textContent = '至少有效指标点';
+    const trendPresetCompareMinimum = create('input');
+    trendPresetCompareMinimum.type = 'number';
+    trendPresetCompareMinimum.className = 'input';
+    trendPresetCompareMinimum.min = '0';
+    trendPresetCompareMinimum.max = String(REPORT_COMPARISON_HISTORY_LIMIT);
+    trendPresetCompareMinimum.step = '1';
+    trendPresetCompareMinimum.value = '0';
+    trendPresetCompareMinimum.inputMode = 'numeric';
+    trendPresetCompareMinimum.dataset.sourceCardRead = 'template-trend-preset-compare-minimum';
+    trendPresetCompareMinimumLabel.appendChild(trendPresetCompareMinimum);
+    const trendPresetCompareFilterClear = create('button');
+    trendPresetCompareFilterClear.type = 'button';
+    trendPresetCompareFilterClear.className = 'btn btn-ghost btn-sm';
+    trendPresetCompareFilterClear.textContent = '清除复盘筛选';
+    trendPresetCompareFilterClear.dataset.sourceCardRead = 'template-trend-preset-compare-filter-clear';
+    trendPresetCompareFilters.append(trendPresetCompareSearchLabel, trendPresetCompareMetricLabel,
+      trendPresetCompareDirectionLabel, trendPresetCompareMinimumLabel, trendPresetCompareFilterClear);
     const trendPresetCompareActions = create('div');
     trendPresetCompareActions.className = 'source-card-comparison-history-controls';
     const trendPresetCompareSelect = create('button');
@@ -9861,7 +9987,7 @@
     trendPresetCompareRows.setAttribute('aria-label', '趋势预设本机并列复盘结果');
     trendPresetCompareRows.tabIndex = -1;
     trendPresetComparePanel.append(trendPresetCompareLegend, trendPresetCompareHelp, trendPresetCompareChoices,
-      trendPresetCompareActions, trendPresetCompareStatus, trendPresetCompareRows);
+      trendPresetCompareFilters, trendPresetCompareActions, trendPresetCompareStatus, trendPresetCompareRows);
     const trendPresetSave = create('button');
     trendPresetSave.type = 'button';
     trendPresetSave.className = 'btn btn-ghost btn-sm';
@@ -10065,6 +10191,8 @@
     let pending = '';
     const managedNames = new Set();
     let pendingManagement = '';
+    let pendingManagementUndo = false;
+    let historyDeletionUndo = null;
     const managementPresets = savedFilters({
       key: key ? `${key}.management-filter-presets.v1` : '',
       scope: 'comparison-history-manage-',
@@ -10557,12 +10685,17 @@
       managementInvert.disabled = locked || !filters || !visibleEntries.length;
       managementClear.disabled = locked || !selected.length;
       managementDelete.disabled = locked || !filters || !selected.length;
+      managementUndo.disabled = locked || !historyDeletionUndo || historyDeletionUndo.key !== key;
+      managementUndoCancel.hidden = managementUndoCancel.disabled = !pendingManagementUndo;
       for (const button of managementExports.values()) button.disabled = locked || !selected.length;
       for (const button of managementDiffExports.values()) button.disabled = locked || selected.length < 2;
       managementDelete.textContent = pendingManagement ? '确认删除所选历史' : '删除所选历史';
+      managementUndo.textContent = pendingManagementUndo ? '确认撤销最近删除'
+        : historyDeletionUndo ? `撤销最近删除（${historyDeletionUndo.count} 份）` : '撤销最近删除';
       managementCancel.hidden = managementCancel.disabled = !pendingManagement;
       managementStatus.textContent = locked ? '历史当前不可读取或账号不可用；不会覆盖旧数据。'
-        : message || (pendingManagement ? `待删除 ${selected.length} 份历史；再次确认后仅影响本机留存。按 Esc 可取消。`
+        : message || (pendingManagementUndo ? `将恢复最近一次成功删除的 ${historyDeletionUndo?.count || 0} 份历史；只有本机会话中的存档版本未变化时才会恢复。按 Esc 可取消。`
+          : pendingManagement ? `待删除 ${selected.length} 份历史；再次确认后仅影响本机留存。按 Esc 可取消。`
           : filters ? `批量管理范围 ${visibleEntries.length}/${entries.length} 份 · 已选择 ${selected.length} 份，其中 ${selectedHidden} 份被当前筛选隐藏。删除仍作用于全部已选项；确认前请核对选择。最多保留 ${REPORT_COMPARISON_HISTORY_LIMIT} 份。`
             : '筛选无效；批量删除已锁定，原选择保留。');
       managementPresets.refresh();
@@ -10622,12 +10755,39 @@
           healthTo.value, healthTemplate.value] });
     }
 
+    function trendPresetComparisonFilterData() {
+      const rawQuery = String(trendPresetCompareSearch.value || '');
+      const query = rawQuery.trim().normalize('NFC').toLocaleLowerCase();
+      const metric = trendPresetCompareMetric.value;
+      const direction = trendPresetCompareDirection.value;
+      const rawMinimum = trendPresetCompareMinimum.value;
+      const minimum = rawMinimum === '' ? 0 : Number(rawMinimum);
+      const validQuery = rawQuery.length <= 64 && !/[\u0000-\u001f\u007f]/.test(rawQuery);
+      const validMetric = ['all', 'health', 'coverage'].includes(metric);
+      const validDirection = ['all', 'improving', 'declining', 'stable', 'insufficient'].includes(direction);
+      const validMinimum = !trendPresetCompareMinimum.validity?.badInput && /^\d{1,2}$/.test(rawMinimum || '0') &&
+        Number.isSafeInteger(minimum) && minimum >= 0 && minimum <= REPORT_COMPARISON_HISTORY_LIMIT;
+      trendPresetCompareSearch.setAttribute('aria-invalid', String(!validQuery));
+      trendPresetCompareMetric.setAttribute('aria-invalid', String(!validMetric));
+      trendPresetCompareDirection.setAttribute('aria-invalid', String(!validDirection));
+      trendPresetCompareMinimum.setAttribute('aria-invalid', String(!validMinimum));
+      return validQuery && validMetric && validDirection && validMinimum
+        ? { query, metric, direction, minimum } : null;
+    }
+
     function renderTrendPresetComparison() {
       for (const name of trendPresetCompareSelection) {
         if (!trendPresets.some(entry => entry.name === name)) trendPresetCompareSelection.delete(name);
       }
       const locked = !current() || trendPresetSnapshot === undefined || snapshot === undefined;
       const selectedCount = trendPresetCompareSelection.size;
+      trendPresetCompareSearch.disabled = trendPresetCompareMetric.disabled = trendPresetCompareDirection.disabled =
+        trendPresetCompareMinimum.disabled = locked;
+      const filters = trendPresetComparisonFilterData();
+      const hasFilterValues = Boolean(String(trendPresetCompareSearch.value || '').trim()) ||
+        trendPresetCompareMetric.value !== 'all' || trendPresetCompareDirection.value !== 'all' ||
+        trendPresetCompareMinimum.value !== '0';
+      trendPresetCompareFilterClear.disabled = locked || !hasFilterValues;
       trendPresetCompareChoices.replaceChildren(...trendPresets.map(entry => {
         const label = create('label');
         const checkbox = create('input');
@@ -10646,7 +10806,7 @@
           else if (checkbox.checked) trendPresetCompareSelection.add(entry.name);
           else trendPresetCompareSelection.delete(entry.name);
           renderTrendPresets();
-          trendPresetCompareChoices.querySelectorAll('[data-source-card-read="template-trend-preset-compare-pick"]')
+          [...trendPresetCompareChoices.querySelectorAll('[data-source-card-read="template-trend-preset-compare-pick"]')]
             .find(item => item.value === entry.name)?.focus();
         });
         return label;
@@ -10654,6 +10814,11 @@
       trendPresetCompareSelect.disabled = locked || trendPresets.length < 2;
       trendPresetCompareClear.disabled = locked || !selectedCount;
       trendPresetCompareRun.disabled = locked || selectedCount < 2 || selectedCount > 4;
+      if (!filters) {
+        trendPresetCompareStatus.textContent = '复盘筛选无效；请修正查找词、指标、方向和有效点数。';
+        trendPresetCompareRows.replaceChildren();
+        return;
+      }
       if (!trendPresetCompareData) {
         trendPresetCompareStatus.textContent = locked ? '趋势复盘不可用；本机历史和预设不会被覆盖。'
           : `已选择 ${selectedCount}/4 份预设。并列复盘只读取本机趋势快照，不改动当前图表或筛选。`;
@@ -10668,12 +10833,28 @@
         trendPresetCompareRows.replaceChildren();
         return;
       }
-      trendPresetCompareStatus.textContent = `并列复盘 ${trendPresetCompareData.rows.length} 份预设；仅包含本机留存历史和当前高级筛选。缺测、待评估及未知指标不补成零。`;
+      const rows = trendPresetCompareData.rows.filter(row => {
+        const searchable = String(row.label || '').normalize('NFC').toLocaleLowerCase();
+        return (!filters.query || searchable.includes(filters.query)) &&
+          (filters.metric === 'all' || row.metric_key === filters.metric) &&
+          (filters.direction === 'all' || row.direction === filters.direction) &&
+          row.metric_samples >= filters.minimum;
+      });
+      trendPresetCompareStatus.textContent = `复盘筛选命中 ${rows.length}/${trendPresetCompareData.rows.length} 份预设 · ` +
+        `指标 ${filters.metric === 'all' ? '全部' : filters.metric === 'health' ? '健康率' : '来源评估覆盖率'} · ` +
+        `稳健方向 ${filters.direction === 'all' ? '全部' : { improving: '改善', declining: '下降', stable: '稳定', insufficient: '样本不足' }[filters.direction]} · ` +
+        `至少 ${filters.minimum} 个有效指标点。` +
+        '复盘仅包含本机留存历史；缺测、待评估和未知指标不补成零。';
+      if (!rows.length) {
+        trendPresetCompareRows.replaceChildren();
+        return;
+      }
       const table = create('table');
       const caption = create('caption');
       caption.textContent = '本机趋势预设指标与覆盖并列对照';
       const header = create('tr');
-      for (const title of ['预设 / 分组', '指标 / 窗口', '窗口样本', '有效指标点', '首值 → 末值', '百分点变化', '每日斜率', '覆盖状态', '相邻健康周期', '模板留存周期']) {
+      for (const title of ['预设 / 分组', '指标 / 窗口', '窗口样本', '有效指标点', '稳健方向', '首值 → 末值',
+        '百分点变化', 'OLS 斜率', 'Theil–Sen 斜率', '斜率 MAD', '覆盖状态', '相邻健康周期', '模板留存周期']) {
         const cell = create('th');
         cell.scope = 'col';
         cell.textContent = title;
@@ -10682,12 +10863,15 @@
       const head = create('thead');
       head.appendChild(header);
       const body = create('tbody');
-      for (const row of trendPresetCompareData.rows) {
+      for (const row of rows) {
         const line = create('tr');
-        const values = [row.label, row.metric, row.samples, row.measured,
+        const directionLabel = { improving: '改善', declining: '下降', stable: '稳定', insufficient: '样本不足' }[row.direction];
+        const values = [row.label, row.metric, row.samples, row.measured, directionLabel,
           `${row.first ?? '不可计算'} → ${row.last ?? '不可计算'}`,
           row.change === null ? '不可计算' : `${row.change > 0 ? '+' : ''}${row.change}`,
+          row.linearSlope === null ? '不可计算' : `${row.linearSlope > 0 ? '+' : ''}${row.linearSlope}`,
           row.slope === null ? '不可计算' : `${row.slope > 0 ? '+' : ''}${row.slope}`,
+          row.slopeMad === null ? '不可计算' : String(row.slopeMad),
           row.coverage, row.periodComparison, row.templateRetention];
         for (const value of values) {
           const cell = create('td');
@@ -12108,17 +12292,24 @@
             ? '留存周期不可计算'
             : `按 UTC 保存日 ${templateLabel}：${previousTemplateCount} → ${currentTemplateCount}（${currentTemplateCount - previousTemplateCount > 0 ? '+' : ''}${currentTemplateCount - previousTemplateCount}，各 ${entry.templateWindow} 日）`;
           rows.push(data ? { label: `${entry.name} · ${data.group.name} · ${data.group.type}`,
+            metric_key: entry.metric || 'health',
             metric: `${data.metric_label} · ${data.window_days ?? '全部留存'} 日`,
             samples: data.summary.window_sample_count,
             measured: data.summary.metric_samples,
+            metric_samples: data.summary.metric_samples,
+            direction: data.summary.theil_sen_direction,
             first: data.summary.first_percent,
             last: data.summary.last_percent,
             change: data.summary.change_percentage_points,
-            slope: data.summary.slope_percentage_points_per_day,
+            linearSlope: data.summary.slope_percentage_points_per_day,
+            slope: data.summary.theil_sen_slope_percentage_points_per_day,
+            slopeMad: data.summary.theil_sen_slope_mad_percentage_points_per_day,
             coverage: Object.entries(data.summary.window_status_counts).map(([state, count]) => `${state} ${count}`).join(' · ') || '合法筛选下无样本',
             periodComparison, templateRetention }
-            : { label: `${entry.name} · ${entry.group}`, metric: entry.metric === 'coverage' ? '来源评估覆盖率' : '健康率',
-              samples: '不可计算', measured: '不可计算', first: null, last: null, change: null, slope: null,
+            : { label: `${entry.name} · ${entry.group}`, metric_key: entry.metric || 'health',
+              metric: entry.metric === 'coverage' ? '来源评估覆盖率' : '健康率',
+              samples: '不可计算', measured: '不可计算', metric_samples: 0, direction: 'insufficient',
+              first: null, last: null, change: null, linearSlope: null, slope: null, slopeMad: null,
               coverage: '预设分组在留存历史中不可用', periodComparison, templateRetention });
         }
       } finally {
@@ -12296,6 +12487,26 @@
       const slope = timedMetricRows.length > 1 && xVariance > 0
         ? Math.round(timedMetricRows.reduce((sum, point) => sum + (point.x - xMean) * (point.y - yMean), 0) / xVariance * 1000) / 1000 : null;
       const direction = slope === null ? 'insufficient' : slope > 0.25 ? 'improving' : slope < -0.25 ? 'declining' : 'stable';
+      const pairwiseSlopes = [];
+      for (let left = 0; left < timedMetricRows.length; left++) {
+        for (let right = left + 1; right < timedMetricRows.length; right++) {
+          const elapsedDays = timedMetricRows[right].x - timedMetricRows[left].x;
+          if (elapsedDays > 0) pairwiseSlopes.push((timedMetricRows[right].y - timedMetricRows[left].y) / elapsedDays);
+        }
+      }
+      const medianOf = values => {
+        if (!values.length) return null;
+        const ordered = [...values].sort((left, right) => left - right);
+        const middle = Math.floor(ordered.length / 2);
+        return ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2;
+      };
+      const rawTheilSenSlope = medianOf(pairwiseSlopes);
+      const rawTheilSenMad = rawTheilSenSlope === null ? null
+        : medianOf(pairwiseSlopes.map(value => Math.abs(value - rawTheilSenSlope)));
+      const theilSenSlope = rawTheilSenSlope === null ? null : Math.round(rawTheilSenSlope * 1000) / 1000;
+      const theilSenMad = rawTheilSenMad === null ? null : Math.round(rawTheilSenMad * 1000) / 1000;
+      const theilSenDirection = rawTheilSenSlope === null ? 'insufficient'
+        : rawTheilSenSlope > 0.25 ? 'improving' : rawTheilSenSlope < -0.25 ? 'declining' : 'stable';
       const observedChanges = [];
       let previousMeasuredPoint = null;
       for (const point of timedMetricRows) {
@@ -12328,6 +12539,9 @@
         population_standard_deviation_percent: standardDeviation === null ? null : Math.round(standardDeviation * 100) / 100,
         first_percent: first, last_percent: last, change_percentage_points: first === null || last === null ? null : last - first,
         slope_percentage_points_per_day: slope, direction,
+        theil_sen_slope_percentage_points_per_day: theilSenSlope,
+        theil_sen_slope_mad_percentage_points_per_day: theilSenMad,
+        theil_sen_pair_count: pairwiseSlopes.length, theil_sen_direction: theilSenDirection,
         observed_change_intervals: observedChanges.length, improving_intervals: intervalCounts.improving,
         declining_intervals: intervalCounts.declining, flat_intervals: intervalCounts.flat,
         largest_increase_percentage_points: intervalCounts.improving
@@ -12338,7 +12552,7 @@
           ? null : Math.round(averageObservedChangePerDay * 1000) / 1000,
         mean_interval_hours: intervals.length ? Math.round(intervals.reduce((sum, value) => sum + value, 0) / intervals.length * 100) / 100 : null,
         maximum_interval_hours: intervals.length ? Math.max(...intervals) : null, status_counts: statuses };
-      return { schema: 'subhub.group-health-history-trend.v3', version: 3,
+      return { schema: 'subhub.group-health-history-trend.v4', version: 4,
         group: { name: group.group, type: group.group_type }, metric, metric_label: metric === 'health' ? '健康率' : '来源评估覆盖率',
         window_days: days || null, window_definition: days ? `从最新有效 UTC 观察时间回看 ${days} 日` : '全部保留历史',
         filters: { sample_limit: sampleLimit, coverage_state: filters.state, minimum_percent: filters.minimum, maximum_percent: filters.maximum,
@@ -12437,11 +12651,14 @@
         : `平均间隔 ${data.summary.mean_interval_hours} 小时，最大间隔 ${data.summary.maximum_interval_hours} 小时`;
       const trendDirection = data.summary.direction === 'improving' ? '改善' : data.summary.direction === 'declining' ? '下降'
         : data.summary.direction === 'stable' ? '稳定' : '样本不足';
+      const robustDirection = data.summary.theil_sen_direction === 'improving' ? '改善'
+        : data.summary.theil_sen_direction === 'declining' ? '下降'
+          : data.summary.theil_sen_direction === 'stable' ? '稳定' : '样本不足';
       const largestRise = data.summary.largest_increase_percentage_points === null ? '无上升区间'
         : `最大上升 +${data.summary.largest_increase_percentage_points} 个百分点`;
       const largestDrop = data.summary.largest_decrease_percentage_points === null ? '无下降区间'
         : `最大下降 ${data.summary.largest_decrease_percentage_points} 个百分点`;
-      healthTrendStatistics.textContent = `${label}统计 · 最小 ${data.summary.minimum_percent ?? '不可计算'}% · 最大 ${data.summary.maximum_percent ?? '不可计算'}% · 平均 ${data.summary.mean_percent ?? '不可计算'}% · 中位 ${data.summary.median_percent ?? '不可计算'}% · Q1/Q3 ${data.summary.lower_quartile_percent ?? '不可计算'}/${data.summary.upper_quartile_percent ?? '不可计算'}% · IQR ${data.summary.interquartile_range_percent ?? '不可计算'} · 总体标准差 ${data.summary.population_standard_deviation_percent ?? '不可计算'} · 线性趋势 ${data.summary.slope_percentage_points_per_day ?? '不可计算'} 个百分点/日（${trendDirection}） · ${data.summary.improving_intervals} 个上升区间、${data.summary.declining_intervals} 个下降区间、${data.summary.flat_intervals} 个持平区间 · ${largestRise} · ${largestDrop} · 已评估 ${data.summary.evaluated_snapshots} 份 · 待评估 ${data.summary.pending_snapshots} 份 · 缺测 ${data.summary.missing_snapshots} 份 · 未包含/省略 ${data.summary.unobserved_snapshots} 份 · ${intervalText}。只计算有效点。`;
+      healthTrendStatistics.textContent = `${label}统计 · 最小 ${data.summary.minimum_percent ?? '不可计算'}% · 最大 ${data.summary.maximum_percent ?? '不可计算'}% · 平均 ${data.summary.mean_percent ?? '不可计算'}% · 中位 ${data.summary.median_percent ?? '不可计算'}% · Q1/Q3 ${data.summary.lower_quartile_percent ?? '不可计算'}/${data.summary.upper_quartile_percent ?? '不可计算'}% · IQR ${data.summary.interquartile_range_percent ?? '不可计算'} · 总体标准差 ${data.summary.population_standard_deviation_percent ?? '不可计算'} · 线性趋势 ${data.summary.slope_percentage_points_per_day ?? '不可计算'} 个百分点/日（${trendDirection}） · Theil–Sen 稳健趋势 ${data.summary.theil_sen_slope_percentage_points_per_day ?? '不可计算'} 个百分点/日（${robustDirection}，${data.summary.theil_sen_pair_count} 对，斜率 MAD ${data.summary.theil_sen_slope_mad_percentage_points_per_day ?? '不可计算'}） · ${data.summary.improving_intervals} 个上升区间、${data.summary.declining_intervals} 个下降区间、${data.summary.flat_intervals} 个持平区间 · ${largestRise} · ${largestDrop} · 已评估 ${data.summary.evaluated_snapshots} 份 · 待评估 ${data.summary.pending_snapshots} 份 · 缺测 ${data.summary.missing_snapshots} 份 · 未包含/省略 ${data.summary.unobserved_snapshots} 份 · ${intervalText}。只计算有效点。`;
       for (const sample of data.rows) {
         const entry = sample.history_entry;
         const row = create('tr');
@@ -12537,7 +12754,7 @@
       populate(baseline, baseName);
       populate(target, targetName);
       renderHistoryCoverage();
-      renderHistoryManagement();
+      renderHistoryManagement(message);
       renderHealthTrend();
       renderTemplateTrend();
       renderTrendPresets();
@@ -12565,11 +12782,13 @@
       output.replaceChildren();
       seriesOutput.replaceChildren();
       pendingManagement = '';
+      pendingManagementUndo = false;
+      historyDeletionUndo = null;
       readTrendPresets();
       render(message, '', entries.length > 1 ? entries.at(-2).name : '', entries.at(-1)?.name || '');
     }
 
-    function write(next, selectedName, message) {
+    function write(next, selectedName, message, trackDeletionUndo = false) {
       pending = '';
       pendingManagement = '';
       const serialized = JSON.stringify({ schema: REPORT_COMPARISON_HISTORY_SCHEMA, entries: next });
@@ -12587,13 +12806,40 @@
         refresh('本机写入失败，原历史保持不变。请检查浏览器存储权限或容量。');
         return false;
       }
+      const beforeSnapshot = snapshot;
       snapshot = serialized;
+      historyDeletionUndo = trackDeletionUndo && typeof beforeSnapshot === 'string'
+        ? { key, beforeSnapshot, afterSnapshot: serialized, count: Math.max(0, entries.length - next.length) } : null;
+      pendingManagementUndo = false;
       entries = next;
       resetSnapshotSharing();
       output.replaceChildren();
       seriesOutput.replaceChildren();
       render(message, selectedName, next.length > 1 ? next.at(-2).name : '', next.at(-1)?.name || '');
       return true;
+    }
+
+    function undoRecentHistoryDeletion() {
+      const undo = historyDeletionUndo;
+      if (!ready(managementUndo) || !undo || undo.key !== key || undo.afterSnapshot !== snapshot) return;
+      try {
+        if (globalThis.localStorage.getItem(key) !== undo.afterSnapshot) {
+          read('本机历史已被其他标签页或操作更改；为避免覆盖新内容，撤销记录已作废。');
+          return;
+        }
+      } catch {
+        renderHistoryManagement('无法核对本机历史版本；未执行撤销，请重新读取后再试。');
+        return;
+      }
+      try {
+        globalThis.localStorage.setItem(key, undo.beforeSnapshot);
+      } catch {
+        renderHistoryManagement('恢复写入失败；当前历史未改变，撤销记录仍可重试。');
+        return;
+      }
+      const count = undo.count;
+      read(`已撤销最近删除并恢复 ${count} 份历史；后续其它写入或存档变化会使本次撤销失效。`);
+      managementSearch.focus();
     }
 
     function compareEntries() {
@@ -12749,7 +12995,7 @@
       }
       const selectedSet = new Set(names);
       const next = entries.filter(entry => !selectedSet.has(entry.name));
-      if (write(next, '', `已删除 ${selectedEntries.length} 份所选历史；趋势预设保持不变。`)) {
+      if (write(next, '', `已删除 ${selectedEntries.length} 份所选历史；趋势预设保持不变。`, true)) {
         managedNames.clear();
         pendingManagement = '';
         renderHistoryManagement('已批量删除所选历史；其它本机设置保持不变。');
@@ -12761,6 +13007,22 @@
       renderHistoryManagement('已取消批量删除；历史未更改。');
       managementDelete.focus();
     });
+    managementUndo.addEventListener('click', () => {
+      if (!ready(managementUndo) || !historyDeletionUndo) return;
+      if (!pendingManagementUndo) {
+        pendingManagementUndo = true;
+        renderHistoryManagement();
+        managementUndo.focus();
+        return;
+      }
+      undoRecentHistoryDeletion();
+    });
+    managementUndoCancel.addEventListener('click', () => {
+      if (!ready(managementUndoCancel)) return;
+      pendingManagementUndo = false;
+      renderHistoryManagement('已取消撤销；本机历史保持删除后的状态。');
+      managementUndo.focus();
+    });
     remove.addEventListener('click', () => {
       const entry = selected();
       if (!ready(remove) || !entry) return;
@@ -12769,7 +13031,7 @@
         refresh(`再次确认删除“${entry.name}”。`);
         return;
       }
-      write(entries.filter(item => item !== entry), '', `已删除“${entry.name}”。`);
+      write(entries.filter(item => item !== entry), '', `已删除“${entry.name}”。`, true);
     });
     clear.addEventListener('click', () => {
       if (!ready(clear)) return;
@@ -12778,7 +13040,7 @@
         refresh('再次确认清空所有本机对比历史。');
         return;
       }
-      write([], '', '已清空本机对比历史；已导出的文件不受影响。');
+      write([], '', '已清空本机对比历史；已导出的文件不受影响。', true);
     });
     exportWindow.addEventListener('change', () => {
       if (!ready(exportWindow)) return;
@@ -12921,6 +13183,24 @@
         renderTrendPresets();
       });
     }
+    for (const control of [trendPresetCompareSearch, trendPresetCompareMetric, trendPresetCompareDirection,
+      trendPresetCompareMinimum]) {
+      for (const eventName of control === trendPresetCompareSearch || control === trendPresetCompareMinimum
+        ? ['input', 'change'] : ['change']) {
+        control.addEventListener(eventName, () => {
+          if (ready(control)) renderTrendPresetComparison();
+        });
+      }
+    }
+    trendPresetCompareFilterClear.addEventListener('click', () => {
+      if (!ready(trendPresetCompareFilterClear)) return;
+      trendPresetCompareSearch.value = '';
+      trendPresetCompareMetric.value = 'all';
+      trendPresetCompareDirection.value = 'all';
+      trendPresetCompareMinimum.value = '0';
+      renderTrendPresetComparison();
+      trendPresetCompareSearch.focus();
+    });
     healthFilterReset.addEventListener('click', () => {
       if (!ready(healthFilterReset)) return;
       healthStateFilter.value = 'all';
@@ -12934,18 +13214,22 @@
       healthFrom.focus();
     });
     panel.addEventListener('keydown', event => {
-      if (event.key !== 'Escape' || event.isComposing || (!pending && !pendingManagement && !pendingTrendPreset && !pendingTrendEdit)) return;
+      if (event.key !== 'Escape' || event.isComposing ||
+          (!pending && !pendingManagement && !pendingManagementUndo && !pendingTrendPreset && !pendingTrendEdit)) return;
       const editing = Boolean(pendingTrendEdit);
-      const returnControl = editing ? trendPresetUpdate : pendingManagement ? managementDelete : pendingTrendPreset ? trendPresetDelete : pending === 'clear' ? clear : remove;
+      const undoing = pendingManagementUndo;
+      const returnControl = editing ? trendPresetUpdate : undoing ? managementUndo
+        : pendingManagement ? managementDelete : pendingTrendPreset ? trendPresetDelete : pending === 'clear' ? clear : remove;
       event.preventDefault();
       event.stopPropagation();
       pending = '';
       pendingManagement = '';
+      pendingManagementUndo = false;
       pendingTrendPreset = '';
       pendingTrendEdit = null;
-      renderHistoryManagement('已取消删除；历史未更改。');
+      renderHistoryManagement(undoing ? '已取消撤销；本机历史保持删除后的状态。' : '已取消删除；历史未更改。');
       renderTrendPresets(editing ? '已取消更新；趋势预设未更改。' : '已取消预设删除；预设未更改。');
-      refresh('已取消删除。');
+      refresh(undoing ? '已取消撤销。' : '已取消删除。');
       returnControl.focus();
     });
     read();

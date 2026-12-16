@@ -1886,7 +1886,7 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   assert.match(summary.textContent, /分析排除 2\/3/);
   select('export-json').click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(report.schema, 'subhub.group-health-history-trend.v3');
+  assert.equal(report.schema, 'subhub.group-health-history-trend.v4');
   assert.deepEqual(report.filters, { coverage_state: '缺测', minimum_percent: null, maximum_percent: null,
     sample_limit: 'all', from_date_utc: null, to_date_utc: null, template: 'all' });
   assert.deepEqual(report.group, { name: '=危险组', type: '自动' });
@@ -1901,6 +1901,8 @@ test('saved health trends filter by UTC observation window and preserve gaps for
     lower_quartile_percent: null, upper_quartile_percent: null, interquartile_range_percent: null,
     population_standard_deviation_percent: null, first_percent: null, last_percent: null,
     change_percentage_points: null, slope_percentage_points_per_day: null, direction: 'insufficient',
+    theil_sen_slope_percentage_points_per_day: null, theil_sen_slope_mad_percentage_points_per_day: null,
+    theil_sen_pair_count: 0, theil_sen_direction: 'insufficient',
     observed_change_intervals: 0, improving_intervals: 0, declining_intervals: 0, flat_intervals: 0,
     largest_increase_percentage_points: null, largest_decrease_percentage_points: null,
     average_observed_change_percentage_points_per_interval_day: null,
@@ -1937,6 +1939,8 @@ test('saved health trends filter by UTC observation window and preserve gaps for
     lower_quartile_percent: 62.5, upper_quartile_percent: 87.5, interquartile_range_percent: 25,
     population_standard_deviation_percent: 25, first_percent: 100, last_percent: 50,
     change_percentage_points: -50, slope_percentage_points_per_day: -1.613, direction: 'declining',
+    theil_sen_slope_percentage_points_per_day: -1.613, theil_sen_slope_mad_percentage_points_per_day: 0,
+    theil_sen_pair_count: 1, theil_sen_direction: 'declining',
     observed_change_intervals: 1, improving_intervals: 0, declining_intervals: 1, flat_intervals: 0,
     largest_increase_percentage_points: null, largest_decrease_percentage_points: -50,
     average_observed_change_percentage_points_per_interval_day: -1.613,
@@ -1970,6 +1974,42 @@ test('health trend chart scales UTC spacing and preserves null gaps without chan
   assert.match(svg.getAttribute('aria-label'), /2026-12-01.*2026-12-11/);
   assert.equal(svg.querySelector('.source-card-trend-line').getAttribute('d'), 'M 30.0 45.2 L 51.8 18.8 M 248.0 36.4');
   assert.equal(control('history-trend-rows').children.length, 4);
+});
+
+test('health trend Theil-Sen statistics resist an outlier and exclude equal-time pairs', async () => {
+  const measured = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
+    unknown_sources: 0, health_percent: percent });
+  const outlierEntries = Array.from({ length: 8 }, (_, index) => {
+    const date = new Date(Date.parse('2026-12-01T00:00:00.000Z') + index * 86400000).toISOString();
+    const percent = index === 7 ? 100 : 20 + index;
+    return savedHealthEntry(`稳健历史${index}`, date,
+      [{ group: '稳健组', group_type: '自动', status: '已评估', current: measured(percent) }]);
+  });
+  const outlier = healthManagementFixture(outlierEntries);
+  outlier.control('history-trend-group').value = '自动:稳健组';
+  outlier.control('history-trend-group').dispatch('change');
+  outlier.control('history-trend-export-json').click();
+  const robust = JSON.parse(await outlier.view.files.at(-1).blob.text());
+  assert.equal(robust.schema, 'subhub.group-health-history-trend.v4');
+  assert.equal(robust.summary.metric_samples, 8);
+  assert.equal(robust.summary.theil_sen_pair_count, 28);
+  assert.equal(robust.summary.theil_sen_slope_percentage_points_per_day, 1);
+  assert.equal(robust.summary.theil_sen_slope_mad_percentage_points_per_day, 0);
+  assert.equal(robust.summary.theil_sen_direction, 'improving');
+  assert.notEqual(robust.summary.slope_percentage_points_per_day, 1);
+
+  const duplicateTimes = ['2026-12-10T00:00:00.000Z', '2026-12-10T00:00:00.000Z', '2026-12-11T00:00:00.000Z'];
+  const duplicateEntries = duplicateTimes.map((date, index) => savedHealthEntry(`同刻历史${index}`,
+    date, [{ group: '同刻组', group_type: '自动', status: '已评估', current: measured([20, 80, 30][index]) }]));
+  const duplicate = healthManagementFixture(duplicateEntries);
+  duplicate.control('history-trend-group').value = '自动:同刻组';
+  duplicate.control('history-trend-group').dispatch('change');
+  duplicate.control('history-trend-export-json').click();
+  const paired = JSON.parse(await duplicate.view.files.at(-1).blob.text());
+  assert.equal(paired.summary.theil_sen_pair_count, 2);
+  assert.equal(paired.summary.theil_sen_slope_percentage_points_per_day, -20);
+  assert.equal(paired.summary.theil_sen_slope_mad_percentage_points_per_day, 30);
+  assert.equal(paired.summary.theil_sen_direction, 'declining');
 });
 
 test('health trend sample cap keeps the latest chronological points and records exclusions', async () => {
@@ -2030,10 +2070,14 @@ test('health trend UTC date and template filters apply identically to chart rows
   assert.match(trend('summary').textContent, /日期\/模板排除 2、窗口外 0/);
   trend('export-json').click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(report.schema, 'subhub.group-health-history-trend.v3');
+  assert.equal(report.schema, 'subhub.group-health-history-trend.v4');
   assert.deepEqual(report.filters, { sample_limit: 'all', coverage_state: 'all', minimum_percent: null, maximum_percent: null,
     from_date_utc: '2026-12-14', to_date_utc: '2026-12-15', template: 'risk' });
   assert.equal(report.summary.window_sample_count, 2);
+  assert.equal(report.summary.theil_sen_pair_count, 0);
+  assert.equal(report.summary.theil_sen_slope_percentage_points_per_day, null);
+  assert.equal(report.summary.theil_sen_slope_mad_percentage_points_per_day, null);
+  assert.equal(report.summary.theil_sen_direction, 'insufficient');
   assert.equal(report.summary.excluded_by_date_template_filters, 2);
   assert.equal(report.summary.excluded_outside_window, 0);
   assert.deepEqual(report.rows.map(row => [row.coverage_state, row.metric_value]), [['已评估', 50], ['缺测', null]]);
@@ -6981,6 +7025,34 @@ test('trend preset comparison includes health and retention windows without muta
   choose(['健康周', '覆盖月']);
   trend('compare-run').click();
   const rows = control('template-trend-preset-compare-results');
+  const filterSearch = control('template-trend-preset-compare-search');
+  const filterMetric = control('template-trend-preset-compare-metric');
+  const filterDirection = control('template-trend-preset-compare-direction');
+  const filterMinimum = control('template-trend-preset-compare-minimum');
+  filterSearch.value = '覆盖月';
+  filterSearch.dispatch('input');
+  assert.equal(rows.children.length, 1);
+  assert.match(rows.textContent, /覆盖月/);
+  filterMetric.value = 'health';
+  filterMetric.dispatch('change');
+  assert.equal(rows.children.length, 0);
+  filterMetric.value = 'coverage';
+  filterMetric.dispatch('change');
+  filterDirection.value = 'declining';
+  filterDirection.dispatch('change');
+  filterMinimum.value = '1';
+  filterMinimum.dispatch('input');
+  assert.equal(rows.children.length, 1, `${control('template-trend-preset-compare-status').textContent} ${rows.textContent}`);
+  assert.match(control('template-trend-preset-compare-status').textContent, /稳健方向 下降 · 至少 1 个有效指标点/);
+  filterMinimum.value = '-1';
+  filterMinimum.dispatch('input');
+  assert.equal(rows.children.length, 0);
+  assert.equal(filterMinimum.getAttribute('aria-invalid'), 'true');
+  control('template-trend-preset-compare-filter-clear').click();
+  assert.equal(filterSearch.value, '');
+  assert.equal(filterMetric.value, 'all');
+  assert.equal(filterDirection.value, 'all');
+  assert.equal(filterMinimum.value, '0');
   assert.match(rows.textContent, /健康率 · 7 日/);
   assert.match(rows.textContent, /来源评估覆盖率 · 30 日/);
   assert.match(rows.textContent, /按 UTC 观察日：健康 不可计算% → 67%/);
@@ -7423,6 +7495,38 @@ test('share activity history exports only applied matches and redacts search tex
   assert.match(csv.replace(/^\ufeff/, ''), /^schema,version,filter_json,summary_json,retained_events,matched_events,action,source,template,at_utc/);
   assert.match(csv, /"collect","sent","full"/);
   assert.doesNotMatch(csv, /收录|私有备注|alice|private-activity-source|私有活动组|subhub-report-template\.v1:/);
+
+  search.value = '收录 私有查询词';
+  reader.control('share-registry-history-match').value = 'any';
+  reader.control('share-registry-history-apply').click();
+  const granularity = reader.control('share-registry-history-export-granularity');
+  granularity.value = 'daily';
+  granularity.dispatch('change');
+  reader.control('share-registry-history-export-json').click();
+  const daily = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(daily.schema, 'subhub.report-share-activity-history-export.v4');
+  assert.equal(daily.version, 4);
+  assert.equal(daily.granularity, 'daily');
+  assert.equal(daily.matched_events, 1);
+  assert.deepEqual(daily.rows, [{ date_utc: daily.summary.daily_counts[0].date_utc, events: 1,
+    action_counts: { collect: 1, rename: 0, copy: 0, preview: 0, deactivate: 0, activate: 0, group: 0, delete: 0 },
+    source_counts: { sent: 1, received: 0 }, template_counts: { full: 1, summary: 0, risk: 0, changes: 0 } }]);
+  assert.doesNotMatch(JSON.stringify(daily), /T\d{2}:\d{2}|私有查询词|私有备注|alice|private-activity-source|私有活动组/);
+  reader.control('share-registry-history-export-csv').click();
+  const dailyCsv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
+  assert.match(dailyCsv, /^schema,version,granularity,filter_json,summary_json,retained_events,matched_events,date_utc,events,action_counts_json,source_counts_json,template_counts_json/);
+  assert.doesNotMatch(dailyCsv, /at_utc|T\d{2}:\d{2}|私有查询词|私有备注|alice|private-activity-source/);
+
+  granularity.value = 'categories';
+  granularity.dispatch('change');
+  reader.control('share-registry-history-export-json').click();
+  const categories = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(categories.granularity, 'categories');
+  assert.equal(categories.rows.find(row => row.dimension === 'action' && row.category === 'collect').events, 1);
+  assert.equal(categories.rows.find(row => row.dimension === 'source' && row.category === 'sent').events, 1);
+  assert.equal(categories.rows.find(row => row.dimension === 'template' && row.category === 'full').events, 1);
+  assert.ok(categories.rows.every(row => !Object.hasOwn(row, 'at_utc')));
+  assert.doesNotMatch(JSON.stringify(categories), /T\d{2}:\d{2}|私有查询词|私有备注|alice|private-activity-source|私有活动组/);
 });
 
 test('share activity quick UTC windows stay draft until apply and sort exports consistently', async () => {
@@ -7856,6 +7960,44 @@ test('history management inverts only visible selections and restores them on a 
   assert.deepEqual(picked(), []);
   control('comparison-history-manage-clear-filters').click();
   assert.deepEqual(picked().sort(), ['alpha', 'beta', 'gamma']);
+});
+
+test('comparison history deletion undo restores only an unchanged local snapshot', () => {
+  const entries = [
+    savedHealthEntry('撤销甲', '2026-12-10T00:00:00.000Z', [evaluatedHealthGroup]),
+    savedHealthEntry('撤销乙', '2026-12-11T00:00:00.000Z', [evaluatedHealthGroup]),
+  ];
+  const { control, storage, writes, historyKey } = healthManagementFixture(entries);
+  const original = storage.get(historyKey);
+  const manage = kind => control(`comparison-history-manage-${kind}`);
+  manage('select-all').click();
+  manage('delete').click();
+  assert.match(manage('status').textContent, /再次确认/);
+  manage('delete').click();
+  assert.deepEqual(JSON.parse(storage.get(historyKey)).entries, []);
+  assert.equal(manage('undo').disabled, false);
+  assert.match(manage('undo').textContent, /撤销最近删除（2 份）/);
+  manage('undo').click();
+  assert.match(manage('status').textContent, /将恢复最近一次成功删除的 2 份历史/);
+  assert.equal(manage('undo-cancel').hidden, false);
+  manage('undo').click();
+  assert.equal(storage.get(historyKey), original);
+  assert.deepEqual(JSON.parse(storage.get(historyKey)).entries.map(entry => entry.name), ['撤销甲', '撤销乙']);
+  assert.equal(manage('undo').disabled, true);
+  assert.equal(writes.length, 2);
+
+  manage('select-all').click();
+  manage('delete').click();
+  manage('delete').click();
+  const deletedSnapshot = storage.get(historyKey);
+  manage('undo').click();
+  const externalSnapshot = JSON.stringify({ schema: 'subhub.group-health-comparison-history.v1', entries: [entries[0]] });
+  storage.set(historyKey, externalSnapshot);
+  manage('undo').click();
+  assert.equal(storage.get(historyKey), externalSnapshot);
+  assert.match(manage('status').textContent, /其他标签页或操作更改.*撤销记录已作废/);
+  assert.notEqual(storage.get(historyKey), original);
+  assert.notEqual(deletedSnapshot, externalSnapshot);
 });
 
 test('history management exports summaries for all cross-filter selected records without group details', async () => {
