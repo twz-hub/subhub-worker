@@ -1935,29 +1935,44 @@ test('saved template history shows a UTC retention trend and exports only daily 
   assert.match(control('status').textContent, /2026-10-05 至 2026-11-03 UTC/);
 });
 
-test('trend statistics separate evaluated, pending and missing samples and export private-safe summaries', async () => {
+test('trend statistics exclude pending samples and export quartiles, dispersion and evaluated-point slope privately', async () => {
   const view = trendDownloads();
-  const box = sourceRows(view, ['private-id']);
+  const ids = ['private-a', 'private-b', 'private-c', 'private-d'];
+  const box = sourceRows(view, ids);
   const now = Date.parse('2026-12-15T00:00:00.000Z');
-  const source = { id: 'private-id', name: 'private-name', group: '运营', url: 'https://private.example' };
-  view.api.update(box, [{ ...source, last_sync: now }], { now, user: 'alice' });
-  view.api.update(box, [{ ...source }], { now: now + 60000, user: 'alice' });
+  const update = (healthyCount, timestamp) => {
+    const sources = ids.map((id, index) => ({
+      id, name: `private-name-${id}`, group: '运营', url: 'https://private.example',
+      ...(healthyCount === null ? {} : { last_sync: index < healthyCount ? timestamp : timestamp - 3 * 86400000 }),
+    }));
+    view.api.update(box, sources, { now: timestamp, user: 'alice' });
+  };
+  [1, 4, 0, 2].forEach((healthyCount, index) => update(healthyCount, now + index * 60000));
+  update(null, now + 4 * 60000);
   const panel = view.body.querySelector('.source-card-comparison');
   const button = panel.querySelector('[data-source-card-export="statistics-json"]');
   assert.equal(button.disabled, false);
   button.click();
   const data = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(data.schema, 'subhub.group-health-trend-statistics.v1');
-  assert.equal(data.sample_count, 2);
+  assert.equal(data.schema, 'subhub.group-health-trend-statistics.v2');
+  assert.equal(data.sample_count, 5);
+  assert.equal(data.quantile_method, '线性插值（R-7）');
+  assert.equal(data.standard_deviation_method, '总体标准差');
+  assert.match(data.slope_method, /仅已评估点.*待评估与缺测点不作零值拟合/);
   assert.deepEqual(data.groups.map(row => [row.group, row.samples, row.evaluated_samples, row.pending_samples,
     row.missing_samples, row.minimum_percent, row.maximum_percent, row.average_percent, row.median_percent,
-    row.change_percent]), [['运营', 2, 1, 1, 0, 100, 100, 100, 100, 0]]);
-  assert.doesNotMatch(JSON.stringify(data), /private-id|private-name|private\.example|alice/);
+    row.lower_quartile_percent, row.upper_quartile_percent, row.interquartile_range_percent,
+    row.population_standard_deviation_percent, row.first_percent, row.last_percent, row.change_percent,
+    row.slope_percentage_points_per_sample]), [[
+    '运营', 5, 4, 1, 0, 0, 100, 43.8, 37.5, 18.8, 62.5, 43.8, 37, 25, 50, 25, -2.5,
+  ]]);
+  assert.doesNotMatch(JSON.stringify(data), /private-[a-d]|private-name|private\.example|alice/);
   const csvButton = panel.querySelector('[data-source-card-export="statistics-csv"]');
   csvButton.click();
   const csv = await view.files.at(-1).blob.text();
-  assert.match(csv.replace(/^\ufeff/, ''), /^window,sample_count,group,group_type,samples,evaluated_samples,pending_samples,missing_samples,/);
-  assert.match(csv, /"运营","自动",2,1,1,0,100,100,100,100,100,100,0/);
+  assert.match(csv.replace(/^\ufeff/, ''), /^window,sample_count,group,group_type,samples,evaluated_samples,pending_samples,missing_samples,minimum_percent,maximum_percent,average_percent,median_percent,lower_quartile_percent,upper_quartile_percent,interquartile_range_percent,population_standard_deviation_percent,first_percent,last_percent,change_percent,slope_percentage_points_per_sample,/);
+  assert.match(csv, /"运营","自动",5,4,1,0,0,100,43\.8,37\.5,18\.8,62\.5,43\.8,37,25,50,25,-2\.5/);
+  assert.doesNotMatch(csv, /private-[a-d]|private-name|private\.example|alice/);
 });
 
 test('comparison history exports a bounded UTC range without names or account identifiers', async () => {
@@ -6064,4 +6079,181 @@ test('trend preset selected or full JSON exports round-trip with review while CS
   switchUser('bob');
   stale.click();
   assert.equal(view.files.length, before);
+});
+
+test('filter preset favorites are account-local, survive rename and can filter the management list', async () => {
+  const { control, localStorage, switchUser } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
+  const save = (nameValue, query) => {
+    control('search').value = query;
+    control('search').dispatch('input');
+    control('filter-preset-name').value = nameValue;
+    control('filter-preset-name').dispatch('input');
+    control('filter-preset-save').click();
+  };
+  save('Alpha', 'alpha query');
+  save('Beta', 'beta query');
+  const picker = control('filter-preset');
+  const favoritesKey = 'subhub.report-filter-presets.v1.11ht1wn.favorites.v1';
+  picker.value = 'Alpha';
+  picker.dispatch('change');
+  const toggle = control('filter-preset-favorite-toggle');
+  toggle.click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(favoritesKey)), {
+    schema: 'subhub.report-filter-preset-favorites.v1', entries: ['Alpha'],
+  });
+  assert.match([...picker.children].find(option => option.value === 'Alpha').textContent, /★ Alpha/);
+
+  picker.value = 'Beta';
+  picker.dispatch('change');
+  const onlyFavorites = control('filter-preset-favorites-only');
+  onlyFavorites.click();
+  assert.equal(picker.value, '');
+  assert.deepEqual([...picker.children].map(option => option.value), ['', 'Alpha']);
+  assert.equal(onlyFavorites.getAttribute('aria-pressed'), 'true');
+  onlyFavorites.click();
+  assert.deepEqual([...picker.children].map(option => option.value), ['', 'Alpha', 'Beta']);
+
+  picker.value = 'Alpha';
+  picker.dispatch('change');
+  control('filter-preset-name').value = 'Renamed';
+  control('filter-preset-name').dispatch('input');
+  control('filter-preset-rename').click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(favoritesKey)).entries, ['Renamed']);
+  picker.value = 'Renamed';
+  picker.dispatch('change');
+  const remove = control('filter-preset-delete');
+  remove.click();
+  remove.click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(favoritesKey)).entries, []);
+
+  switchUser('bob');
+  assert.equal(control('filter-preset-save').disabled, true);
+  assert.deepEqual(JSON.parse(localStorage.getItem(favoritesKey)).entries, []);
+});
+
+test('undo export history supports cross-filter batch selection, selected export and confirmed removal', async () => {
+  const { control, view } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
+  const createExport = (group, format) => {
+    moveAllFavorites(control, group);
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+    control(`bulk-history-undo-stats-${format}`).click();
+  };
+  createExport('第一组', 'json');
+  createExport('第二组', 'csv');
+  const list = control('bulk-history-undo-exports-list');
+  const filter = control('bulk-history-undo-exports-filter');
+  assert.equal(list.children.length, 2);
+
+  filter.value = 'json';
+  filter.dispatch('change');
+  assert.equal(list.children.length, 1);
+  const firstChoice = list.children[0].querySelector('input');
+  firstChoice.checked = true;
+  firstChoice.dispatch('change');
+  filter.value = 'csv';
+  filter.dispatch('change');
+  assert.equal(list.children.length, 1);
+  const secondChoice = list.children[0].querySelector('input');
+  secondChoice.checked = true;
+  secondChoice.dispatch('change');
+  assert.match(control('bulk-history-undo-exports-selection-status').textContent, /已选 2\/2 条.*当前筛选内 1 条/);
+
+  control('bulk-history-undo-exports-export-selected-json').click();
+  const selected = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(selected.filters.selection_scope, 'manual');
+  assert.equal(selected.records.length, 2);
+  assert.deepEqual(selected.records.map(record => record.format).sort(), ['csv', 'json']);
+  assert.doesNotMatch(JSON.stringify(selected), /alice|日报|第一组|第二组|batchId|moveId/i);
+
+  const remove = control('bulk-history-undo-exports-remove-selected');
+  const confirm = control('bulk-history-undo-exports-confirm-remove-selected');
+  const cancelRemove = control('bulk-history-undo-exports-cancel-remove-selected');
+  remove.click();
+  assert.equal(confirm.hidden, false);
+  control('bulk-history-undo-exports-clear').click();
+  assert.equal(confirm.hidden, true);
+  assert.equal(cancelRemove.hidden, true);
+  control('bulk-history-undo-exports-cancel').click();
+  assert.equal(list.children.length, 1);
+  assert.match(control('bulk-history-undo-exports-selection-status').textContent, /已选 2\/2 条/);
+  remove.click();
+  assert.equal(confirm.hidden, false);
+  control('bulk-history-undo-exports').dispatch('keydown', { key: 'Escape' });
+  assert.equal(confirm.hidden, true);
+  remove.click();
+  confirm.click();
+  assert.equal(list.children.length, 0);
+  assert.match(control('bulk-history-undo-exports-selection-status').textContent, /已移除 2 条本页历史.*下载文件未更改/);
+});
+
+test('share registry activity history stores only a bounded redacted event allowlist', async () => {
+  const storage = new Map();
+  const copied = [];
+  const accountKey = user => {
+    let hash = 2166136261;
+    for (let index = 0; index < user.length; index++) {
+      hash ^= user.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  };
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  const view = trendDownloads({ localStorage, navigator: { clipboard: { writeText: async value => copied.push(value) } } });
+  const box = sourceRows(view, ['private-share-source']);
+  const reader = trendReader(view);
+  view.api.update(box, [{ id: 'private-share-source', group: '私有组' }], { user: 'alice' });
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+  reader.control('share-template-create').click();
+  const code = reader.control('share-template-code').value;
+  const name = reader.control('share-registry-name');
+  name.value = '私人备注';
+  name.dispatch('input');
+  reader.control('share-registry-add').click();
+  reader.control('share-registry-copy').click();
+  await new Promise(resolve => setImmediate(resolve));
+  reader.control('share-registry-preview').click();
+  const deactivate = reader.control('share-registry-deactivate');
+  deactivate.click();
+  deactivate.click();
+  deactivate.click();
+  deactivate.click();
+  const remove = reader.control('share-registry-delete');
+  remove.click();
+  remove.click();
+
+  const historyKey = `subhub.report-share-registry.v1.events.${accountKey('alice')}`;
+  const history = JSON.parse(storage.get(historyKey));
+  assert.equal(history.schema, 'subhub.report-share-event-history.v1');
+  assert.deepEqual(new Set(history.entries.map(entry => entry.action)), new Set(['collect', 'copy', 'preview', 'deactivate', 'activate', 'delete']));
+  assert.ok(history.entries.every(entry => Object.keys(entry).sort().join(',') === 'action,at_utc,source,template'));
+  assert.doesNotMatch(JSON.stringify(history), /alice|私人备注|private-share-source|私有组|subhub-report-template\.v1|source_id/i);
+  assert.deepEqual(copied, [code]);
+
+  const historyList = reader.control('share-registry-history-list');
+  const action = reader.control('share-registry-history-action');
+  assert.equal(action.value, 'all');
+  assert.equal(reader.control('share-registry-history-source').value, 'all');
+  action.value = 'copy';
+  action.dispatch('change');
+  assert.equal(historyList.children.length, history.entries.length);
+  reader.control('share-registry-history-apply').click();
+  assert.equal(historyList.children.length, 1);
+  assert.match(reader.control('share-registry-history-status').textContent, /已明确应用历史筛选/);
+  reader.control('share-registry-history-reset').click();
+  assert.equal(historyList.children.length, history.entries.length);
+  const clear = reader.control('share-registry-history-clear');
+  clear.click();
+  assert.match(reader.control('share-registry-history-status').textContent, /再次按“确认清空历史”/);
+  view.body.querySelector('.source-card-share-registry-history').dispatch('keydown', { key: 'Escape' });
+  assert.equal(JSON.parse(storage.get(historyKey)).entries.length, history.entries.length);
+  clear.click();
+  clear.click();
+  assert.deepEqual(JSON.parse(storage.get(historyKey)).entries, []);
+
+  const bob = trendDownloads({ localStorage });
+  const bobBox = sourceRows(bob, ['private-share-source']);
+  bob.api.update(bobBox, [{ id: 'private-share-source', group: '私有组' }], { user: 'bob' });
+  assert.equal(bob.body.querySelector('[data-source-card-read="share-registry-history-list"]').children.length, 0);
 });

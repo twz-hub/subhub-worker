@@ -97,6 +97,7 @@
 .source-card-filter-preset-controls :is(input, select, button) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
 .source-card-filter-preset-controls .btn { flex: 1 1 130px; white-space: normal; overflow-wrap: anywhere; }
 .source-card-filter-preset-search-results { flex: 1 1 100%; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-filter-preset-favorites-summary { flex: 1 1 100%; color: var(--text-dim); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-filter-presets [aria-live] { display: block; margin-block-start: 4px; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-filter-preset-preview { display: grid; gap: 4px; min-width: 0; margin-block: 6px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-filter-preset-preview .is-changed { color: var(--text); font-weight: 650; }
@@ -163,6 +164,12 @@
 .source-card-template-undo-stats strong { color: var(--text); }
 .source-card-undo-exports { margin-block-end: 8px; }
 .source-card-undo-export-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.source-card-undo-export-selection { min-width: 0; margin-block: 8px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-undo-export-selection legend { color: var(--text); font-weight: 650; }
+.source-card-undo-export-selection > p, .source-card-undo-export-selection [role="status"] { margin-block: 4px; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-undo-export-selection-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.source-card-undo-export-selection-controls :is(button, input) { min-height: 44px; max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.source-card-undo-exports > ol > li > input[type="checkbox"] { width: 20px; height: 20px; align-self: center; justify-self: end; }
 .source-card-undo-export-filters label { display: grid; flex: 1 1 145px; gap: 4px; min-width: 0; color: var(--text-dim); }
 .source-card-undo-export-filters .input { width: 100%; min-width: 0; box-sizing: border-box; min-height: 44px; }
 .source-card-undo-export-search-terms { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
@@ -270,6 +277,15 @@
 .source-card-share-registry-filters :is(input, select) { min-height: 44px; }
 .source-card-share-registry-filters input[type="date"] { min-width: 150px; }
 .source-card-share-registry-filters [aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 35%, transparent); }
+.source-card-share-registry-history { display: grid; gap: 8px; min-width: 0; margin-block: 4px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-share-registry-history summary { cursor: pointer; color: var(--text); font-weight: 650; }
+.source-card-share-registry-history-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
+.source-card-share-registry-history-controls label { display: grid; flex: 1 1 150px; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-share-registry-history-controls select, .source-card-share-registry-history-controls .btn { min-height: 44px; }
+.source-card-share-registry-history-list { display: grid; gap: 4px; max-height: 20rem; overflow: auto; margin: 0; padding: 0 0 0 1.75rem; }
+.source-card-share-registry-history-list li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 6px 0; border-bottom: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere; }
+.source-card-share-registry-history-list time { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.source-card-share-registry-history [role="status"] { min-width: 0; color: var(--text); overflow-wrap: anywhere; }
 .source-card-filter-preset-usage-summary { display: block; margin-block: 4px; color: var(--text-dim); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-reminder-segments { min-width: 0; margin-block: 6px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); }
 .source-card-reminder-segments summary { min-height: 40px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 650; }
