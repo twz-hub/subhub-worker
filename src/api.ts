@@ -1132,6 +1132,7 @@ const routes: Record<string, Handler> = {
       minMatchingEntries: query.minMatchingEntries, maxMatchingEntries: query.maxMatchingEntries,
       minSuccessEntries: query.minSuccessEntries, minRejectedEntries: query.minRejectedEntries,
       minFailedEntries: query.minFailedEntries, minFailureRatePercentage: query.minFailureRatePercentage,
+      minCompleteDays: query.minCompleteDays,
       statusClass: query.statusClass,
       minStatusEntries: query.minStatusEntries, partial: query.partial,
       trendDirection: query.trendFilter?.direction ?? null,

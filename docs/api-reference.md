@@ -457,6 +457,10 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 
 ## 近期补充参数
 
+- `GET /api/audit` 与 `GET /api/audit/export` 可用 `gap=before|after|either` 定位保留日志内部序号缺口两侧的实际记录：before 为缺口之前的较小 ID，after 为之后的较大 ID。可选 `gapMinMissing` 为正十进制安全整数，只保留至少缺失该数量 ID 的缺口；该参数必须搭配 gap。缺口先按全部保留记录识别，再与动作、结果、状态、时间和 ID 条件取交集，之后分页/导出；过滤掉的记录不会制造新缺口，未知的头尾范围不推断为缺失。查询与附件 filters 回显相同条件。
+- `POST /api/export/plans/history/prune` 的预览与确认应用可加 `keepLatestRejected=1..512`，保护当前保留历史中最新 N 条拒绝执行。若受保护记录位于请求的清理范围，实际边界缩至最早受保护记录之前，仍只删除连续前缀，之后的成功记录也保留以避免制造内部缺口；若全部前缀受保护则拒绝。预览的 `protection` 说明请求边界和受保护命中，保护参数与当前状态一起绑定 SHA-256 指纹，应用时须原样提交并满足版本/显式确认守卫。`throughId` 和严格早于 `before` 的年龄边界均支持，未提供策略时行为不变。
+- 档案统计 `GET /api/audit/trends/profiles/statistics` 新增 `minCompleteDays=0..days`，按所选最近 UTC 日窗口中 `dailyTrend.series` 的完整覆盖桶数进行实际筛选。完整但无样本的日也算覆盖，不将缺日或部分覆盖当完整；值 0 不剔除档案。此门槛与 ID、样本数、趋势方向、异常等筛选取交集且在排序/分页之前执行，JSON/NDJSON/CSV filters 一致回显；不改变档案定义或原窗口匹配总量。
+- 双档案比较可用 `groupMetric=rate` 将 `groupBy=outcome|status|action` 的逐日分组按各侧当日完整匹配总量归一化，输出左右百分比及 left-minus-right 百分点差。`groupKeys`/`minGroupCount` 只限制输出类别，不重算分母；分组比率差从原始分数一次舍入至两位小数。零分母或不完整覆盖时差值为 null，rate 模式的分组计数差为 null。默认 `groupMetric=count` 保持原计数分组结构；rate 必须提供 groupBy，三种附件格式及 metadata 保留相同指标与组明细。
 - 导出执行历史的 `scope=statistics` 分组维度新增 `selectedCountBand`，按零选中、1–9、10–49、50–99、100–499、500–999 和 1000–5000 档划分每次尝试的选择规模；可与格式、结果、时长或字节分组交叉，且所有附件格式采用相同分桶。
 - 管理员导出执行历史查询可用成对的 `idFrom`/`idThrough` 按包含两端的记录序号筛选。范围严格要求正十进制安全整数且起点不大于终点；筛选在时间/状态/格式等条件之后统一用于游标分页、汇总与前窗比较，JSON/NDJSON/CSV 附件的筛选 metadata 会回显实际范围。
 - `GET /api/audit/trends` 可用 `minPeriodTotal`/`maxPeriodTotal` 筛选输出周期的匹配事件数；桶数条件只收窄系列及其分解，不会改变 `totals` 与完整窗口差值。筛选按当前窗口桶执行，比较模式下两侧仍按原时间索引配对；不完整覆盖不会伪造趋势命中。

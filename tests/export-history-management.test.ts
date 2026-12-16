@@ -103,6 +103,77 @@ test('age based cleanup refuses fresh, discontinuous, and noncanonical timestamp
   ]) assert.throws(() => parseExportHistoryPruneCommand(command), /清理/);
 });
 
+test('cleanup can protect the latest rejected executions without creating holes in retained history', async () => {
+  const rows = [event, { ...event, status: 'rejected' as const, outcome: 'blocked' as const,
+    selectedCount: 0, bytes: null, reason: 'blocked_plan' as const }, event,
+  { ...event, status: 'rejected' as const, outcome: 'review_required' as const,
+    selectedCount: 0, bytes: null, reason: 'review_required' as const }, event];
+  let input = null;
+  for (const [index, row] of rows.entries()) input = appendExportExecutionHistory(input, row, now - 4000 + index).state;
+  const preview = await manageExportExecutionHistory(input, { action: 'preview', throughId: 5, keepLatestRejected: 1 }, now);
+  const plan = preview.result.plan;
+  assert.equal(plan.throughId, 3);
+  assert.deepEqual(plan.protection, { keepLatestRejected: 1, protectedCount: 1, firstProtectedId: 4, requestedThroughId: 5 });
+  assert.equal(plan.removeCount, 3);
+  const applied = await manageExportExecutionHistory(input, { action: 'apply', throughId: 5, keepLatestRejected: 1,
+    expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint, confirmed: true }, now);
+  assert.deepEqual(applied.state.entries.map(entry => entry.id), [4, 5]);
+  assert.equal(applied.state.sequence, 5);
+  assert.equal(readExportExecutionHistory(applied.state, now).degraded, false);
+  await assert.rejects(manageExportExecutionHistory(input, { action: 'apply', throughId: 5, keepLatestRejected: 2,
+    expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint, confirmed: true }, now), /预览已变更/);
+  const protectAll = await manageExportExecutionHistory(input, { action: 'preview', throughId: 5, keepLatestRejected: 3 }, now);
+  assert.equal(protectAll.result.plan.throughId, 1);
+  assert.equal(protectAll.result.plan.protection?.protectedCount, 2);
+  await assert.rejects(manageExportExecutionHistory(applied.state, { action: 'preview', throughId: 5, keepLatestRejected: 3 }, now),
+    /保护策略覆盖/);
+});
+
+test('rejected history protection intersects the resolved age prefix without extending it or protecting older rejections', async () => {
+  const rejected = { ...event, status: 'rejected' as const, outcome: 'blocked' as const,
+    selectedCount: 0, bytes: null, reason: 'blocked_plan' as const };
+  let input = appendExportExecutionHistory(null, event, now - 4000).state;
+  for (const [index, row] of [rejected, event, rejected, event].entries()) {
+    input = appendExportExecutionHistory(input, row, now - 3000 + index * 1000).state;
+  }
+  const before = new Date(now).toISOString();
+  const plan = (await manageExportExecutionHistory(input, { action: 'preview', before, keepLatestRejected: 1 }, now)).result.plan;
+  assert.deepEqual(plan.selector, { type: 'before', before });
+  assert.equal(plan.throughId, 3);
+  assert.equal(plan.protection?.requestedThroughId, 4);
+  const applied = await manageExportExecutionHistory(input, { action: 'apply', before, keepLatestRejected: 1,
+    expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint, confirmed: true }, now);
+  assert.deepEqual(applied.state.entries.map(entry => entry.id), [4, 5]);
+  const outside = (await manageExportExecutionHistory(input, { action: 'preview', throughId: 3, keepLatestRejected: 1 }, now)).result.plan;
+  assert.equal(outside.throughId, 3);
+  assert.deepEqual(outside.protection, { keepLatestRejected: 1, protectedCount: 0, firstProtectedId: null, requestedThroughId: 3 });
+  const cutoff = (await manageExportExecutionHistory(input, { action: 'preview',
+    before: new Date(now - 1000).toISOString(), keepLatestRejected: 1 }, now)).result.plan;
+  assert.equal(cutoff.throughId, 3);
+  assert.equal(cutoff.protection?.protectedCount, 0);
+});
+
+test('protection policy stays bound to previews even with no rejected entries and does not mask an empty cleanup range', async () => {
+  const input = history();
+  const protectedPlan = (await manageExportExecutionHistory(input,
+    { action: 'preview', throughId: 2, keepLatestRejected: 1 }, now)).result.plan;
+  const plainPlan = (await manageExportExecutionHistory(input, { action: 'preview', throughId: 2 }, now)).result.plan;
+  assert.equal(protectedPlan.throughId, plainPlan.throughId);
+  assert.notEqual(protectedPlan.fingerprint, plainPlan.fingerprint);
+  assert.equal(protectedPlan.protection?.protectedCount, 0);
+  const command = { action: 'apply', throughId: 2, expectedSequence: protectedPlan.expectedSequence,
+    fingerprint: protectedPlan.fingerprint, confirmed: true };
+  await assert.rejects(manageExportExecutionHistory(input, command, now), /预览已变更/);
+  await assert.rejects(manageExportExecutionHistory(input, { ...command, keepLatestRejected: 2 }, now), /预览已变更/);
+  const applied = await manageExportExecutionHistory(input, { ...command, keepLatestRejected: 1 }, now);
+  assert.deepEqual(applied.state.entries.map(entry => entry.id), [3]);
+  await assert.rejects(manageExportExecutionHistory(applied.state,
+    { action: 'preview', throughId: 1, keepLatestRejected: 1 }, now), /没有保留记录/);
+  for (const keepLatestRejected of [undefined, null, '1', 0, -1, 1.5, 513, Number.MAX_SAFE_INTEGER]) {
+    assert.throws(() => parseExportHistoryPruneCommand({ action: 'preview', throughId: 2, keepLatestRejected }), /清理/);
+  }
+});
+
 test('cleanup commands reject unknown properties, unsafe IDs, missing guards and unconfirmed writes', () => {
   for (const command of [null, [], {}, { action: 'delete', throughId: 1 }, { action: 'preview', throughId: 0 },
     { action: 'preview', throughId: '1' }, { action: 'preview', throughId: Number.MAX_SAFE_INTEGER + 1 },

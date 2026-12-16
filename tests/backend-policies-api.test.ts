@@ -164,6 +164,53 @@ test('export history cleanup requires admin preview confirmation, detects concur
   assert.equal((await view.call(path, { account: 'admin', body: { action: 'preview', throughId: 1 } })).status, 503);
 });
 
+test('protected export cleanup survives preview restart and preserves rejected evidence with an audit trail', async context => {
+  const view = fixture(context);
+  const before = view.changes();
+  const at = Date.now() - 10_000;
+  const event = { format: 'clash' as const, status: 'completed' as const, outcome: 'ready' as const,
+    selectedCount: 1, bytes: 100, durationMs: 5 };
+  const rejected = { ...event, status: 'rejected' as const, outcome: 'blocked' as const,
+    selectedCount: 0, bytes: null, reason: 'blocked_plan' as const };
+  let history = appendExportExecutionHistory(null, event, at).state;
+  for (const [index, row] of [rejected, event, rejected, event].entries()) {
+    history = appendExportExecutionHistory(history, row, at + index + 1).state;
+  }
+  view.stored.set('export-execution-history', history);
+  const path = '/api/export/plans/history/prune';
+  const selector = { throughId: 5, keepLatestRejected: 1 };
+  const preview = await view.call(path, { account: 'admin', body: { action: 'preview', ...selector } });
+  assert.equal(preview.status, 200);
+  const plan = (await preview.json() as any).plan;
+  assert.equal(plan.throughId, 3);
+  assert.equal(plan.removeCount, 3);
+  assert.equal((view.stored.get('export-execution-history') as any).entries.length, 5);
+  view.restart();
+  const command = { action: 'apply', ...selector, expectedSequence: plan.expectedSequence,
+    fingerprint: plan.fingerprint, confirmed: true };
+  const alteredPolicy = await view.call(path, { account: 'admin', body: { ...command, keepLatestRejected: 2 } });
+  assert.equal(alteredPolicy.status, 409);
+  assert.equal((view.stored.get('export-execution-history') as any).entries.length, 5);
+  const applied = await view.call('/api/v1/export/plans/history/prune', { account: 'admin', body: command });
+  assert.equal(applied.status, 200);
+  assert.equal((await applied.json() as any).removedCount, 3);
+  let auditState: any;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    auditState = view.stored.get('audit-log');
+    if (auditState?.entries?.some((entry: any) => entry.action === 'POST /api/export/plans/history/prune')) break;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(auditState?.entries?.some((entry: any) => entry.action === 'POST /api/export/plans/history/prune'));
+  view.restart();
+  const report = await (await view.call('/api/export/plans/history?days=1', { account: 'admin' })).json() as any;
+  assert.deepEqual(report.entries.map((entry: any) => [entry.id, entry.status]), [[5, 'completed'], [4, 'rejected']]);
+  assert.equal((view.stored.get('export-execution-history') as any).sequence, 5);
+  assert.equal(report.degraded, false);
+  const persistedAudit = view.stored.get('audit-log') as any;
+  assert.ok(persistedAudit.entries.some((entry: any) => entry.action === 'POST /api/export/plans/history/prune'));
+  assert.equal(view.changes(), before);
+});
+
 test('admin policies persist across coordinator restart with no D1 mutations and reject malformed or missing node configuration', async context => {
   const view = fixture(context), before = view.changes();
   assert.equal((await view.call('/api/distribution/order', { account: 'admin', body: { policy } })).status, 200);
