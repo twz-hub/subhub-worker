@@ -125,7 +125,10 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.deepEqual(admin.events, [{ action: 'POST /api/audit/filter-presets', status: 200 }]);
   const filteredPresets = await admin.read('/api/audit/filter-presets?q=FAILED%20IMPORTS&status=422');
   assert.deepEqual((await filteredPresets.json() as any).state.presets.map((preset: any) => preset.id), ['failed-imports']);
+  const byDimensions = await admin.read('/api/audit/filter-presets?requires=action,status');
+  assert.deepEqual((await byDimensions.json() as any).state.presets.map((preset: any) => preset.id), ['failed-imports']);
   assert.equal((await admin.read('/api/audit/filter-presets?status=422&status=422')).status, 400);
+  assert.equal((await admin.read('/api/audit/filter-presets?requires=action&excludes=action')).status, 400);
 
   assert.equal((await admin.read('/api/audit/filter-presets/export', false)).status, 401);
   const bundleResponse = await admin.read('/api/audit/filter-presets/export');
@@ -140,6 +143,8 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.match(await selectedCsv.text(), /^"preset_id","preset_name","action"/);
   assert.match(selectedCsv.headers.get('Content-Disposition') || '', /subhub-audit-filter-presets\.csv/);
   assert.equal((await admin.read('/api/audit/filter-presets/export?id=failed-imports&id=failed-imports')).status, 400);
+  const dimensionExport = await admin.read('/api/audit/filter-presets/export?requires=action,status');
+  assert.deepEqual((await dimensionExport.json() as any).presets.map((preset: any) => preset.id), ['failed-imports']);
 
   const imported = await admin.request('/api/v1/audit/filter-presets/import', { mode: 'merge', expectedStateRevision: 1,
     bundle: { version: 1, presets: [{ id: 'service-errors', name: 'Service errors', filters: { status: 503 } }] } });

@@ -7,6 +7,7 @@ export const AUDIT_FILTER_PRESET_LIMITS = Object.freeze({ presets: 24, idLength:
 
 export type AuditFilterOutcome = 'success' | 'rejected' | 'failed';
 export type AuditFilterStatusClass = '2xx' | '3xx' | '4xx' | '5xx';
+export type AuditFilterPresetDimension = 'action' | 'outcome' | 'status' | 'window';
 
 export interface AuditFilterPresetFilters {
   action: string | null;
@@ -50,6 +51,8 @@ export interface AuditFilterPresetsRead {
 
 export interface AuditFilterPresetListQuery {
   q: string | null;
+  requires: AuditFilterPresetDimension[] | null;
+  excludes: AuditFilterPresetDimension[] | null;
   action: string | null;
   actionPrefix: string | null;
   outcome: AuditFilterOutcome | null;
@@ -97,6 +100,7 @@ const historyEntryKeys = new Set(['id', 'stateRevision', 'action', 'recordedAt',
 const bundlePresetKeys = new Set(['id', 'name', 'filters']);
 const bundleKeys = new Set(['version', 'presets']);
 const filterKeys = new Set(['action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
+const filterDimensions: AuditFilterPresetDimension[] = ['action', 'outcome', 'status', 'window'];
 const commandKeys: Record<AuditFilterPresetCommand['action'], Set<string>> = {
   create: new Set(['action', 'expectedStateRevision', 'id', 'name', 'filters']),
   update: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'filters']),
@@ -235,10 +239,12 @@ export function normalizeAuditFilterPresets(input: unknown, nowMs = Date.now()):
 }
 
 export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditFilterPresetListQuery {
-  const allowed = new Set(['q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
+  const allowed = new Set(['q', 'requires', 'excludes', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const q = params.get('q');
+  const requires = parsePresetFilterDimensions(params.get('requires'), '必需');
+  const excludes = parsePresetFilterDimensions(params.get('excludes'), '排除');
   const action = params.get('action');
   const actionPrefix = params.get('actionPrefix');
   const outcome = params.get('outcome');
@@ -247,7 +253,8 @@ export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditF
   const lookbackText = params.get('lookbackDays');
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
-  if (invalid || q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
+  if (invalid || requires !== null && excludes !== null && requires.some(dimension => excludes.includes(dimension)) ||
+      q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
       action !== null && !isAuditedAction(action) || actionPrefix !== null && !validActionPrefix(actionPrefix) || outcome !== null &&
       outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
       statusText !== null && status === null || statusClass !== null && !validStatusClass(statusClass) ||
@@ -256,8 +263,39 @@ export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditF
       lookbackText !== null && lookbackDays === null) {
     throw new PublicError('审计筛选预设查询参数无效');
   }
-  return { q, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null, status,
+  return { q, requires, excludes, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null, status,
     statusClass: statusClass as AuditFilterStatusClass | null, lookbackDays };
+}
+
+function parsePresetFilterDimensions(value: string | null, label: string): AuditFilterPresetDimension[] | null {
+  if (value === null) return null;
+  const requested = value.split(',');
+  if (requested.length < 1 || requested.length > filterDimensions.length ||
+      requested.some(dimension => !filterDimensions.includes(dimension as AuditFilterPresetDimension)) ||
+      new Set(requested).size !== requested.length) {
+    throw new PublicError(`审计筛选预设${label}维度无效`);
+  }
+  const selected = new Set(requested as AuditFilterPresetDimension[]);
+  return filterDimensions.filter(dimension => selected.has(dimension));
+}
+
+function validPresetFilterDimensions(value: unknown): value is AuditFilterPresetDimension[] | null {
+  return value === null || Array.isArray(value) && value.length > 0 && value.length <= filterDimensions.length &&
+    value.every(dimension => filterDimensions.includes(dimension)) && new Set(value).size === value.length;
+}
+
+function presetHasFilterDimension(filters: AuditFilterPresetFilters, dimension: AuditFilterPresetDimension): boolean {
+  if (dimension === 'action') return filters.action !== null || filters.actionPrefix !== null;
+  if (dimension === 'outcome') return filters.outcome !== null;
+  if (dimension === 'status') return filters.status !== null || filters.statusClass !== null;
+  return filters.lookbackDays !== null;
+}
+
+function presetMatchesDimensions(filters: AuditFilterPresetFilters, requires: AuditFilterPresetDimension[] | null,
+  excludes: AuditFilterPresetDimension[] | null): boolean {
+  if (requires !== null && requires.some(dimension => !presetHasFilterDimension(filters, dimension))) return false;
+  if (excludes !== null && excludes.some(dimension => presetHasFilterDimension(filters, dimension))) return false;
+  return true;
 }
 
 export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, nowMs = Date.now()): AuditFilterPresetStatisticsQuery {
@@ -311,6 +349,8 @@ export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, n
 export interface AuditFilterPresetBundleExportQuery {
   ids: string[] | null;
   q: string | null;
+  requires: AuditFilterPresetDimension[] | null;
+  excludes: AuditFilterPresetDimension[] | null;
   action: string | null;
   actionPrefix: string | null;
   outcome: AuditFilterOutcome | null;
@@ -323,7 +363,7 @@ export interface AuditFilterPresetBundleExportQuery {
 export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams): AuditFilterPresetBundleExportQuery {
   const ids: string[] = [];
   const formats = params.getAll('format');
-  const singletonKeys = new Set(['q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
+  const singletonKeys = new Set(['q', 'requires', 'excludes', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
   let invalid = formats.length > 1;
   params.forEach((_value, key) => {
     if (key === 'id') return;
@@ -334,6 +374,8 @@ export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams)
     ids.push(id);
   }
   const q = params.get('q');
+  const requires = parsePresetFilterDimensions(params.get('requires'), '必需');
+  const excludes = parsePresetFilterDimensions(params.get('excludes'), '排除');
   const action = params.get('action');
   const actionPrefix = params.get('actionPrefix');
   const outcome = params.get('outcome');
@@ -343,7 +385,8 @@ export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams)
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
   const format = formats[0] ?? 'json';
-  if (invalid || ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
+  if (invalid || requires !== null && excludes !== null && requires.some(dimension => excludes.includes(dimension)) ||
+      ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
       q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
       action !== null && !isAuditedAction(action) || actionPrefix !== null && !validActionPrefix(actionPrefix) || outcome !== null &&
       outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
@@ -354,7 +397,7 @@ export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams)
       format !== 'json' && format !== 'csv') {
     throw new PublicError('审计筛选预设导出查询参数无效');
   }
-  return { ids: ids.length ? ids : null, q, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null,
+  return { ids: ids.length ? ids : null, q, requires, excludes, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null,
     status, statusClass: statusClass as AuditFilterStatusClass | null, lookbackDays, format: format as 'json' | 'csv' };
 }
 
@@ -383,7 +426,9 @@ function presetMatchesStatus(filters: AuditFilterPresetFilters, status: number |
 }
 
 export function filterAuditFilterPresets(input: unknown, query: AuditFilterPresetListQuery, nowMs = Date.now()): AuditFilterPresetsRead {
-  if (!query || Object.keys(query).some(key => !['q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays'].includes(key)) ||
+  if (!query || Object.keys(query).some(key => !['q', 'requires', 'excludes', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays'].includes(key)) ||
+      !validPresetFilterDimensions(query.requires) || !validPresetFilterDimensions(query.excludes) ||
+      query.requires !== null && query.excludes !== null && query.requires.some(dimension => query.excludes!.includes(dimension)) ||
       query.q !== null && (typeof query.q !== 'string' || query.q.trim() !== query.q || !query.q.length || query.q.length > 64 ||
         /[\u0000-\u001f\u007f]/.test(query.q)) ||
       query.action !== null && !isAuditedAction(query.action) || query.actionPrefix !== null && !validActionPrefix(query.actionPrefix) ||
@@ -400,6 +445,7 @@ export function filterAuditFilterPresets(input: unknown, query: AuditFilterPrese
   if (read.degraded) return read;
   const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
   const presets = read.state.presets.filter(preset =>
+    presetMatchesDimensions(preset.filters, query.requires, query.excludes) &&
     (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) ||
       preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
     presetMatchesAction(preset.filters, query.action) &&
@@ -480,8 +526,10 @@ function presetBundleCsvCell(value: unknown): string {
 }
 
 export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilterPresetBundleExportQuery, nowMs = Date.now()) {
-  if (!query || Object.keys(query).some(key => !['ids', 'q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass',
+  if (!query || Object.keys(query).some(key => !['ids', 'q', 'requires', 'excludes', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass',
     'lookbackDays', 'format'].includes(key)) ||
+      !validPresetFilterDimensions(query.requires) || !validPresetFilterDimensions(query.excludes) ||
+      query.requires !== null && query.excludes !== null && query.requires.some(dimension => query.excludes!.includes(dimension)) ||
       query.format !== 'json' && query.format !== 'csv' || query.q !== null &&
       (typeof query.q !== 'string' || query.q.trim() !== query.q || query.q.length < 1 || query.q.length > 64 ||
         /[\u0000-\u001f\u007f]/.test(query.q)) ||
@@ -506,6 +554,7 @@ export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilt
   });
   const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
   const selected = idSelected.filter(preset =>
+    presetMatchesDimensions(preset.filters, query.requires, query.excludes) &&
     (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) || preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
     presetMatchesAction(preset.filters, query.action) &&
     presetMatchesActionPrefix(preset.filters, query.actionPrefix) &&

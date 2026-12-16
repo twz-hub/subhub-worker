@@ -460,6 +460,8 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 - 导出执行历史的 `scope=statistics` 分组维度新增 `selectedCountBand`，按零选中、1–9、10–49、50–99、100–499、500–999 和 1000–5000 档划分每次尝试的选择规模；可与格式、结果、时长或字节分组交叉，且所有附件格式采用相同分桶。
 - `GET /api/audit/trends` 可用 `minPeriodTotal`/`maxPeriodTotal` 筛选输出周期的匹配事件数；桶数条件只收窄系列及其分解，不会改变 `totals` 与完整窗口差值。筛选按当前窗口桶执行，比较模式下两侧仍按原时间索引配对；不完整覆盖不会伪造趋势命中。
 - `GET /api/audit/trends/profiles` 的 `requires`/`excludes` 支持 `action,outcome,status,comparison,breakdown` 维度集合，分别只留包含全部必需维度且不含任一排除维度的保存档案；未知、重复或必需/排除冲突维度拒绝。
+- 审计筛选预设列表和 `GET /api/audit/filter-presets/export` 也支持逗号分隔的 `requires`/`excludes`：预设筛选维度为 `action,outcome,status,window`，其中 action 前缀算 action、状态类别算 status、相对天数算 window。requires 要求所有列出的维度均已配置，excludes 要求均未配置；两集合不能重复或相交，且与文本/值筛选取交集。未知、空值、重复维度和冲突组合返回 400；导出 JSON/CSV 采用同一结果集。
+- 双档案比较的 `groupBy=outcome|status|action` 可搭配 `groupKeys` 精确选择最多 24 个分组键，并可用 `minGroupCount=1..200` 排除左右两侧合计低于门槛的低样本类别。键须符合所选分组维度（动作还须在审计白名单中）；这些只筛分组投影，不改变两侧完整总量、主指标或差值。任一筛选项都要求提供 `groupBy`；报告及 CSV metadata 会回显实际筛选条件。
 
 ## 路由表外的入口
 

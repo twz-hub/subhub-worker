@@ -296,6 +296,34 @@ test('trend profile bulk edits and deletions require confirmation and commit all
   assert.equal(((await (await admin.read('/api/audit/trends/profiles')).json() as any).state.profiles.length), 0);
 });
 
+test('trend profile bulk creation is admin-only, confirmed, and atomically preflights identifiers and capacity', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  const profiles = [
+    { id: 'alpha', name: 'Alpha', query: { bucket: 'day', periods: 2 } },
+    { id: 'beta', name: 'Beta', query: { bucket: 'hour', periods: 3, statusClass: '5xx' } },
+  ];
+  assert.equal((await user.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 0,
+    confirmed: true, profiles })).status, 403);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 0,
+    confirmed: false, profiles })).status, 400);
+  const created = await admin.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 0,
+    confirmed: true, profiles });
+  assert.equal(created.status, 200);
+  const createdBody = await created.json() as any;
+  assert.equal(createdBody.state.revision, 1);
+  assert.deepEqual(createdBody.result.created.map((profile: any) => [profile.id, profile.revision]), [['alpha', 1], ['beta', 1]]);
+
+  const collision = await admin.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 1,
+    confirmed: true, profiles: [{ ...profiles[0], id: 'gamma' }, profiles[1]] });
+  assert.equal(collision.status, 409);
+  const afterCollision = await (await admin.read('/api/audit/trends/profiles?sortBy=id&order=asc')).json() as any;
+  assert.equal(afterCollision.state.revision, 1);
+  assert.deepEqual(afterCollision.state.profiles.map((profile: any) => profile.id), ['alpha', 'beta']);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'create-many', expectedStateRevision: 0,
+    confirmed: true, profiles: [profiles[0]] })).status, 409);
+});
+
 test('profile listing combines stored query constraints and stable pagination without changing the saved state', async () => {
   const admin = fixture('admin');
   for (const [index, id] of ['alpha', 'beta', 'gamma'].entries()) {
@@ -369,9 +397,10 @@ test('profile definitions export portably and import preview/merge/replace use o
   assert.deepEqual(((await replaced.json() as any).result.removedIds), ['portable-two']);
 
   const csv = await admin.read('/api/audit/trends/profiles/export?format=csv');
+  const csvText = await csv.clone().text();
   assert.equal(csv.status, 200);
   assert.match(csv.headers.get('Content-Disposition') || '', /subhub-audit-trend-profiles\.csv/);
-  assert.match(await csv.text(), /portable-one/);
+  assert.match(csvText, /portable-one/);
   assert.ok(csv.headers.get('X-Subhub-Audit-Profile-Bundle-Bytes'));
   const ndjsonResponse = await admin.read('/api/audit/trends/profiles/export?format=ndjson');
   assert.equal(ndjsonResponse.status, 200);
@@ -387,6 +416,16 @@ test('profile definitions export portably and import preview/merge/replace use o
   assert.deepEqual(((await selectedBundle.json() as any).profiles.map((profile: any) => profile.id)), ['portable-one']);
   assert.equal((await admin.read('/api/audit/trends/profiles/export?profileId=missing')).status, 404);
   assert.equal((await admin.read('/api/audit/trends/profiles/export?profileId=portable-one&profileId=portable-one')).status, 400);
+
+  const csvImport = fixture('admin');
+  const csvPreview = await csvImport.request('/api/audit/trends/profiles/import/preview', { mode: 'merge',
+    expectedStateRevision: 0, bundle: csvText });
+  assert.equal(csvPreview.status, 200);
+  assert.equal(((await csvPreview.json() as any).canApply), true);
+  const csvApplied = await csvImport.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
+    expectedStateRevision: 0, bundle: csvText });
+  assert.equal(csvApplied.status, 200);
+  assert.deepEqual(((await csvApplied.json() as any).state.profiles.map((profile: any) => profile.id)), ['portable-one']);
 });
 
 test('trend profile comparisons are admin-only, share a window, and export integrity-checked formats', async () => {

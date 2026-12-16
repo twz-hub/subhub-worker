@@ -68,19 +68,21 @@ function parseCsvRow(line: string): string[] {
 
 test('comparison query strictly binds two distinct profiles to one bounded metric and export format', () => {
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes')),
-    { leftId: 'imports', rightId: 'deletes', days: 7, metric: 'failed', groupBy: null,
+    { leftId: 'imports', rightId: 'deletes', days: 7, metric: 'failed', groupBy: null, groupKeys: null, minGroupCount: null,
       thresholdPercentagePoints: 0, format: 'json' });
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
     'leftId=imports&rightId=deletes&days=3&metric=rejected&thresholdPercentagePoints=12&format=csv')),
-  { leftId: 'imports', rightId: 'deletes', days: 3, metric: 'rejected', groupBy: null,
+  { leftId: 'imports', rightId: 'deletes', days: 3, metric: 'rejected', groupBy: null, groupKeys: null, minGroupCount: null,
     thresholdPercentagePoints: 12, format: 'csv' });
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
     'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-02&throughDay=2026-06-03&groupBy=outcome')),
   { leftId: 'imports', rightId: 'deletes', days: 3, fromDay: '2026-06-02', throughDay: '2026-06-03',
-    metric: 'failed', groupBy: 'outcome', thresholdPercentagePoints: 0, format: 'json' });
+    metric: 'failed', groupBy: 'outcome', groupKeys: null, minGroupCount: null, thresholdPercentagePoints: 0, format: 'json' });
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams('comparisonId=weekly-errors&days=2')),
-    { comparisonId: 'weekly-errors', days: 2, metric: 'failed', groupBy: null,
+    { comparisonId: 'weekly-errors', days: 2, metric: 'failed', groupBy: null, groupKeys: null, minGroupCount: null,
       thresholdPercentagePoints: 0, format: 'json' });
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&groupBy=status&groupKeys=200,503&minGroupCount=4')).groupKeys, ['200', '503']);
   for (const search of [
     'leftId=imports&rightId=imports', 'leftId=bad%2Fid&rightId=deletes',
     'leftId=imports&rightId=deletes&days=8', 'leftId=imports&rightId=deletes&metric=all',
@@ -95,6 +97,13 @@ test('comparison query strictly binds two distinct profiles to one bounded metri
     'leftId=imports&rightId=deletes&unexpected=1', 'rightId=deletes', 'comparisonId=weekly-errors&leftId=imports&rightId=deletes',
     'comparisonId=bad%2Fid', 'comparisonId=one&comparisonId=two',
     'leftId=imports&rightId=deletes&groupBy=actor',
+    'leftId=imports&rightId=deletes&groupKeys=success',
+    'leftId=imports&rightId=deletes&groupBy=outcome&groupKeys=success,success',
+    'leftId=imports&rightId=deletes&groupBy=status&groupKeys=099',
+    'leftId=imports&rightId=deletes&groupBy=action&groupKeys=POST%20%2Fapi%2Fprivate',
+    'leftId=imports&rightId=deletes&groupBy=outcome&minGroupCount=0',
+    'leftId=imports&rightId=deletes&minGroupCount=1',
+    'leftId=imports&rightId=deletes&groupBy=outcome&minGroupCount=201',
   ]) assert.throws(() => parseAuditTrendProfileComparisonQuery(new URLSearchParams(search)));
 });
 
@@ -152,6 +161,25 @@ test('optional comparison statistics group outcome, status, or action counts and
   assert.equal(incomplete.series[0].comparable, false);
   assert.ok(incomplete.series[0].groups?.every(group => group.deltaCount === null));
   assert.ok(incomplete.series[0].groups?.some(group => group.leftCount > 0 || group.rightCount > 0));
+});
+
+test('comparison group filters select exact dimensions and suppress low-volume categories', () => {
+  const selected = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-01&throughDay=2026-06-01&groupBy=outcome&groupKeys=failed,success'));
+  const selectedReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), selected, now);
+  assert.deepEqual(selectedReport.groupFilter, { keys: ['failed', 'success'], minCount: null });
+  assert.deepEqual(selectedReport.series[0].groups?.map(group => group.key), ['failed', 'success']);
+
+  const countFiltered = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-01&throughDay=2026-06-01&groupBy=outcome&minGroupCount=2'));
+  const countReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), countFiltered, now);
+  assert.deepEqual(countReport.series[0].groups, []);
+  assert.deepEqual(countReport.groupFilter, { keys: null, minCount: 2 });
+
+  const statusFiltered = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-01&throughDay=2026-06-01&groupBy=status&groupKeys=500'));
+  const statusReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), statusFiltered, now);
+  assert.deepEqual(statusReport.series[0].groups?.map(group => [group.key, group.leftCount, group.rightCount]), [['500', 1, 0]]);
 });
 
 test('inclusive UTC date filtering narrows both sides and recomputes comparison aggregates', () => {

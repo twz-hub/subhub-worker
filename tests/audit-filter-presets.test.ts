@@ -303,7 +303,7 @@ test('action prefixes and status classes persist, apply, filter, export and coun
     configured.state, now), /显式筛选冲突/);
 
   const query = parseAuditFilterPresetListQuery(new URLSearchParams('actionPrefix=POST%20%2Fapi%2Fnodes%2F&statusClass=4xx'));
-  assert.deepEqual(query, { q: null, action: null, actionPrefix: 'POST /api/nodes/', outcome: null, status: null,
+  assert.deepEqual(query, { q: null, requires: null, excludes: null, action: null, actionPrefix: 'POST /api/nodes/', outcome: null, status: null,
     statusClass: '4xx', lookbackDays: null });
   assert.deepEqual(filterAuditFilterPresets(configured.state, query, now).state.presets.map(item => item.id), ['node-rejections']);
   assert.equal(filterAuditFilterPresets(configured.state, parseAuditFilterPresetListQuery(
@@ -371,7 +371,7 @@ test('preset listing applies strict text and exact filter criteria without mutat
   state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'server-errors',
     name: 'Server errors', filters: { status: 503 } }, now + 1)!.state;
   const query = parseAuditFilterPresetListQuery(new URLSearchParams('q=errors&status=503'));
-  assert.deepEqual(query, { q: 'errors', action: null, actionPrefix: null, outcome: null, status: 503,
+  assert.deepEqual(query, { q: 'errors', requires: null, excludes: null, action: null, actionPrefix: null, outcome: null, status: 503,
     statusClass: null, lookbackDays: null });
   const result = filterAuditFilterPresets(state, query, now + 2);
   assert.equal(result.degraded, false);
@@ -386,6 +386,28 @@ test('preset listing applies strict text and exact filter criteria without mutat
     assert.throws(() => parseAuditFilterPresetListQuery(new URLSearchParams(value)), /查询参数无效/);
   }
   assert.throws(() => filterAuditFilterPresets(state, { ...query, status: 600 }, now), /查询参数无效/);
+});
+
+test('preset list dimension filters select configured facets and reject contradictory requests', () => {
+  let state = updateAuditFilterPresets(null, create(), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'server-errors',
+    name: 'Server errors', filters: { statusClass: '5xx' } }, now + 1)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 2, id: 'all-errors',
+    name: 'All errors', filters: { outcome: 'failed', lookbackDays: 2 } }, now + 2)!.state;
+
+  const requires = parseAuditFilterPresetListQuery(new URLSearchParams('requires=action,status'));
+  assert.deepEqual(requires.requires, ['action', 'status']);
+  assert.deepEqual(filterAuditFilterPresets(state, requires, now + 3).state.presets.map(preset => preset.id), ['failed-imports']);
+  const excludes = parseAuditFilterPresetListQuery(new URLSearchParams('requires=outcome&excludes=action,status'));
+  assert.deepEqual(filterAuditFilterPresets(state, excludes, now + 3).state.presets.map(preset => preset.id), ['all-errors']);
+  const noWindow = filterAuditFilterPresets(state, parseAuditFilterPresetListQuery(
+    new URLSearchParams('excludes=window')), now + 3);
+  assert.deepEqual(noWindow.state.presets.map(preset => preset.id), ['server-errors']);
+  for (const value of ['requires=', 'requires=action,action', 'requires=action&excludes=action',
+    'requires=unknown', 'excludes=action&excludes=status']) {
+    assert.throws(() => parseAuditFilterPresetListQuery(new URLSearchParams(value)), /维度无效|查询参数无效/);
+  }
+  assert.throws(() => filterAuditFilterPresets(state, { ...requires, excludes: ['action'] }, now), /查询参数无效/);
 });
 
 test('preset statistics derive outcome, status and latest match from retained audit entries', () => {
@@ -600,7 +622,7 @@ test('preset bundle export selects requested presets and emits stable CSV withou
   state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'unicode-errors',
     name: 'Errors, "reviewed"', filters: { action: 'POST /api/settings', status: 503 } }, now + 1)!.state;
   const query = parseAuditFilterPresetBundleExportQuery(new URLSearchParams('id=unicode-errors&format=csv'));
-  assert.deepEqual(query, { ids: ['unicode-errors'], q: null, action: null, actionPrefix: null, outcome: null, status: null,
+  assert.deepEqual(query, { ids: ['unicode-errors'], q: null, requires: null, excludes: null, action: null, actionPrefix: null, outcome: null, status: null,
     statusClass: null, lookbackDays: null, format: 'csv' });
   const csv = auditFilterPresetBundleDownload(state, query, now + 1);
   assert.match(csv.text, /^\uFEFF"preset_id","preset_name","action","action_prefix","outcome","status","status_class","lookback_days"\r\n/);
@@ -614,7 +636,8 @@ test('preset bundle export selects requested presets and emits stable CSV withou
   assert.deepEqual(JSON.parse(auditFilterPresetBundleDownload(state,
     parseAuditFilterPresetBundleExportQuery(new URLSearchParams('q=reviewed&status=503')), now + 1).text).presets
     .map((preset: { id: string }) => preset.id), ['unicode-errors']);
-  assert.throws(() => auditFilterPresetBundleDownload(state, { ids: ['missing'], q: null, action: null, actionPrefix: null,
+  assert.throws(() => auditFilterPresetBundleDownload(state, { ids: ['missing'], q: null, requires: null, excludes: null,
+    action: null, actionPrefix: null,
     outcome: null, status: null, statusClass: null, lookbackDays: null, format: 'json' }, now + 1), /编号不存在/);
   for (const value of ['id=', 'id=failed-imports&id=failed-imports', 'format=ndjson', 'format=csv&format=json',
     'id=%20failed-imports', 'q=errors&q=reviewed', 'status=99', 'lookbackDays=8', 'action=POST%20%2Fapi%2Fprivate']) {

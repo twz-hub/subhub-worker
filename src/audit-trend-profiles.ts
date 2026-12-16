@@ -181,6 +181,7 @@ const queryKeys = new Set(['bucket', 'periods', 'compare', 'action', 'actions', 
 const bundleKeys = new Set(['version', 'scope', 'profiles']);
 const portableProfileKeys = new Set(['id', 'name', 'query']);
 const createKeys = new Set(['action', 'expectedStateRevision', 'id', 'name', 'query']);
+const createManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 'profiles']);
 const updateKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'query']);
 const deleteKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id']);
 const updateManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 'profiles']);
@@ -697,6 +698,88 @@ function encodedBundleBytes(value: unknown): number {
   }
 }
 
+function parsePortableCsvRows(input: string): string[][] {
+  const text = input.startsWith('\uFEFF') ? input.slice(1) : input;
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  let quoteClosed = false;
+  let recordStarted = false;
+  const finishField = () => {
+    row.push(field);
+    field = '';
+    quoteClosed = false;
+  };
+  const finishRecord = () => {
+    finishField();
+    rows.push(row);
+    row = [];
+    recordStarted = false;
+  };
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (inQuotes) {
+      if (character === '"') {
+        if (text[index + 1] === '"') {
+          field += '"';
+          index++;
+        } else {
+          inQuotes = false;
+          quoteClosed = true;
+        }
+      } else field += character;
+      continue;
+    }
+    if (quoteClosed) {
+      if (character === ',') finishField();
+      else if (character === '\n') finishRecord();
+      else if (character === '\r' && text[index + 1] === '\n') {
+        index++;
+        finishRecord();
+      } else invalid('审计趋势档案 CSV 引号或记录边界无效');
+      continue;
+    }
+    if (character === '"') {
+      if (field.length !== 0) invalid('审计趋势档案 CSV 引号位置无效');
+      inQuotes = true;
+      recordStarted = true;
+    } else if (character === ',') {
+      finishField();
+      recordStarted = true;
+    } else if (character === '\n' || character === '\r') {
+      if (character === '\r' && text[index + 1] === '\n') index++;
+      else if (character === '\r') invalid('审计趋势档案 CSV 换行无效');
+      if (!recordStarted && row.length === 0 && field.length === 0) invalid('审计趋势档案 CSV 不允许空记录');
+      finishRecord();
+    } else {
+      field += character;
+      recordStarted = true;
+    }
+  }
+  if (inQuotes) invalid('审计趋势档案 CSV 引号未闭合');
+  if (recordStarted || row.length > 0 || field.length > 0 || quoteClosed) finishRecord();
+  return rows;
+}
+
+function parsePortableCsvBundle(input: string): unknown {
+  const rows = parsePortableCsvRows(input);
+  if (!rows.length || rows[0].length !== 3 || rows[0][0] !== 'id' || rows[0][1] !== 'name' || rows[0][2] !== 'query_json' ||
+      rows.length > AUDIT_TREND_PROFILE_LIMITS.profiles + 1 || rows.some(row => row.length !== 3)) {
+    invalid('审计趋势档案 CSV 表头或列数无效');
+  }
+  const profiles = rows.slice(1).map(([id, name, queryText]) => {
+    let query: unknown;
+    try {
+      query = JSON.parse(queryText) as unknown;
+    } catch {
+      invalid('审计趋势档案 CSV 筛选 JSON 无效');
+    }
+    return { id, name, query };
+  });
+  return { version: 1, scope: 'audit_trend_profile_definitions', profiles };
+}
+
 export function parseAuditTrendProfileBundle(input: unknown, nowMs = Date.now()): AuditTrendProfileBundle {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000) invalid('审计趋势档案包时间无效');
   let value = input;
@@ -707,7 +790,10 @@ export function parseAuditTrendProfileBundle(input: unknown, nowMs = Date.now())
       value = JSON.parse(input) as unknown;
       parseAsNdjson = isRecord(value) && value.type === 'metadata';
     } catch {
-      parseAsNdjson = true;
+      const csvInput = input.startsWith('\uFEFF') ? input.slice(1) : input;
+      if (csvInput.startsWith('id,name,query_json\r\n') || csvInput.startsWith('id,name,query_json\n')) {
+        value = parsePortableCsvBundle(input);
+      } else parseAsNdjson = true;
     }
     if (parseAsNdjson) {
       const lines = input.split(/\r?\n/);
@@ -1194,9 +1280,9 @@ export function updateAuditTrendProfiles(input: unknown, command: unknown, nowMs
   const read = readAuditTrendProfiles(input, nowMs);
   if (read.degraded) throw new PublicError('审计趋势档案存储损坏，拒绝写入');
   if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 || !isRecord(command) ||
-      !['create', 'update', 'delete', 'update-many', 'delete-many', 'import'].includes(String(command.action))) invalid();
-  const action = command.action as 'create' | 'update' | 'delete' | 'update-many' | 'delete-many' | 'import';
-  const allowed = action === 'create' ? createKeys : action === 'update' ? updateKeys : action === 'delete' ? deleteKeys :
+      !['create', 'create-many', 'update', 'delete', 'update-many', 'delete-many', 'import'].includes(String(command.action))) invalid();
+  const action = command.action as 'create' | 'create-many' | 'update' | 'delete' | 'update-many' | 'delete-many' | 'import';
+  const allowed = action === 'create' ? createKeys : action === 'create-many' ? createManyKeys : action === 'update' ? updateKeys : action === 'delete' ? deleteKeys :
     action === 'update-many' ? updateManyKeys : action === 'delete-many' ? deleteManyKeys : importKeys;
   if (!onlyKeys(command, allowed)) invalid();
   const state = read.state;
@@ -1223,6 +1309,31 @@ export function updateAuditTrendProfiles(input: unknown, command: unknown, nowMs
       profiles: mode === 'merge' ? [...state.profiles, ...imported] : imported };
     return { state: next, result: { action, mode, addedIds: preview.addedIds, updatedIds: preview.updatedIds,
       removedIds: preview.removedIds, stateRevision: next.revision } };
+  }
+  if (action === 'create-many') {
+    if (command.confirmed !== true || !Array.isArray(command.profiles) || command.profiles.length < 1 ||
+        command.profiles.length > AUDIT_TREND_PROFILE_LIMITS.profiles) {
+      invalid('批量创建审计趋势档案必须确认并限制在 1–32 项');
+    }
+    const created = command.profiles.map(value => {
+      if (!isRecord(value) || !onlyKeys(value, new Set(['id', 'name', 'query'])) || typeof value.id !== 'string' ||
+          value.id.length > AUDIT_TREND_PROFILE_LIMITS.idLength || !idPattern.test(value.id) || !validName(value.name)) {
+        invalid('批量创建审计趋势档案参数无效');
+      }
+      return { id: value.id, name: value.name,
+        query: normalizeAuditTrendProfileQuery(value.query, nowMs), revision: 1, createdAt: nowMs, updatedAt: nowMs };
+    });
+    const createdIds = new Set(created.map(profile => profile.id));
+    if (createdIds.size !== created.length) invalid('批量创建审计趋势档案包含重复编号');
+    if (created.some(profile => state.profiles.some(current => current.id === profile.id))) {
+      throw new PublicError('批量创建审计趋势档案编号已存在');
+    }
+    if (state.profiles.length + created.length > AUDIT_TREND_PROFILE_LIMITS.profiles) {
+      throw new PublicError('审计趋势档案数量已达上限');
+    }
+    const next: AuditTrendProfilesState = { version: 1, revision: state.revision + 1,
+      profiles: [...state.profiles, ...created] };
+    return { state: next, result: { action, created, stateRevision: next.revision } };
   }
   if (action === 'update-many') {
     if (command.confirmed !== true || !Array.isArray(command.profiles) || command.profiles.length < 1 ||
