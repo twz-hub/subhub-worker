@@ -245,6 +245,28 @@ test('audit query and export intersect bounded OR filters before pagination', ()
   }
 });
 
+test('audit method filter applies to entries, summaries and export metadata before pagination', () => {
+  const state = [
+    { action: 'GET /api/backup', status: 200 },
+    { action: 'POST /api/nodes/import', status: 422 },
+    { action: 'ALARM /api/retention', status: 500 },
+    { action: 'POST /api/nodes/delete', status: 204 },
+  ].reduce((log, event, index) => appendAuditLog(log, event, now + index), null as unknown);
+  const page = auditLogPage(state, new URL('https://panel.invalid/api/audit?method=POST&limit=1'), now + 10);
+  assert.deepEqual(page.entries.map(entry => entry.id), [4]);
+  assert.equal(page.matchingEntries, 2);
+  assert.deepEqual(page.filters, { method: 'POST', action: null, outcome: null });
+  const exported = JSON.parse(auditExport(state, new URL('https://panel.invalid/api/audit/export?method=ALARM'), now + 10).text);
+  assert.deepEqual(exported.entries.map((entry: { id: number }) => entry.id), [3]);
+  assert.equal(exported.filters.method, 'ALARM');
+  assert.equal(exported.count, 1);
+  for (const method of ['PATCH', 'GET,POST', '']) {
+    assert.throws(() => auditLogPage(state, new URL(`https://panel.invalid/api/audit?method=${encodeURIComponent(method)}`), now + 10), /查询参数无效/);
+    assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?method=${encodeURIComponent(method)}`), now + 10), /导出参数无效/);
+  }
+  assert.throws(() => auditLogPage(state, new URL('https://panel.invalid/api/audit?method=GET&method=POST'), now + 10), /查询参数无效/);
+});
+
 test('inclusive history ID bounds intersect audit filters before pagination and neighborhood selection', () => {
   const state = { version: 1, sequence: 6, entries: [200, 500, 500, 503, 500, 500].map((status, index) => ({
     id: index + 1, at: new Date(now - 6 + index).toISOString(), status,

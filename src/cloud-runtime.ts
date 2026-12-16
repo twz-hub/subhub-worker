@@ -15,6 +15,7 @@ import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
 import type { AuditChainVerificationRange, AuditChainVerificationReport } from './audit-chain';
+import type { AuditAlertHistoryQuery, queryAuditAlertHistory } from './audit-alert-history';
 import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, AuditFilterPresetStatisticsQuery,
   auditFilterPresetBundleDownload, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
   exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, readAuditFilterPresetHistory,
@@ -251,6 +252,7 @@ export interface CloudRuntime {
   auditAlertPolicy?(): AuditAlertPolicy;
   setAuditAlertPolicy?(policy: AuditAlertPolicy): void;
   auditAlerts?(): ReturnType<typeof evaluateAuditAlerts>;
+  auditAlertHistory?(query: AuditAlertHistoryQuery): ReturnType<typeof queryAuditAlertHistory>;
   updateAuditAlertPolicy?(policy: AuditAlertPolicy): void;
   compareConfigSnapshots?(fromRevision: unknown, toRevision: unknown): ReturnType<typeof compareConfigSnapshots>;
   nodeTagPolicy?(): NodeTagPolicy;

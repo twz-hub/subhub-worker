@@ -16,6 +16,9 @@ test('explanations exactly describe current score evidence without treating late
   assert.equal(output.nodes[0].samplesUntilScored, 0);
   assert.equal(output.nodes[0].samplesUntilTrend, 3);
   assert.equal(output.nodes[0].evidence.successes, 2);
+  assert.deepEqual(output.nodes[0].scoreDerivation, { numerator: 2, denominator: 3,
+    unroundedSuccessRatePercent: 200 / 3, roundedSuccessRatePercent: 66.7, integerScore: 67,
+    integerRoundingDelta: 0.3, roundingRule: 'Math.round_non_negative_half_up' });
   assert.equal(output.nodes[0].explanation, 'RETAINED_TCP_SUCCESS_PERCENTAGE');
   assert.equal(output.nodes[1].score, null);
   assert.equal(output.nodes[1].samplesUntilScored, 3);
@@ -64,6 +67,8 @@ test('score explanation uses the same rounded success percentage as health trend
   const result = explainHealthScores(buildHealthTrends([{ id: 'rounded', history }], 7, now));
   assert.equal(result.nodes[0].evidence.successRatePercent, 45.5);
   assert.equal(result.nodes[0].score, 46);
+  assert.equal(result.nodes[0].scoreDerivation.unroundedSuccessRatePercent, 500 / 11 * 1);
+  assert.equal(result.nodes[0].scoreDerivation.integerRoundingDelta, 0.5);
   assert.equal(result.method.expression, 'round(round(successes / samples * 1000) / 10)');
   assert.equal(result.snapshotSummary, null);
   assert.equal(result.nodes[0].snapshotComparison, null);

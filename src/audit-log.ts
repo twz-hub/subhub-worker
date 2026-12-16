@@ -187,7 +187,7 @@ export function auditTimeRange(since: string | null, until: string | null, nowMs
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
   const allowed = new Set(['since', 'until', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
-    'statusClass', 'idFrom', 'idThrough', 'gap', 'gapMinMissing', 'gapMaxMissing',
+    'statusClass', 'method', 'idFrom', 'idThrough', 'gap', 'gapMinMissing', 'gapMaxMissing',
     'failureRunMin', 'failureRunMax',
     ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
   url.searchParams.forEach((_value, key) => {
@@ -201,6 +201,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const statusesText = url.searchParams.get('statuses');
   const statusClass = url.searchParams.get('statusClass');
+  const method = url.searchParams.get('method');
   const gap = url.searchParams.get('gap');
   if (gap !== null && !['before', 'after', 'either'].includes(gap)) throw invalid();
   const expiring = mode === 'export' ? url.searchParams.get('expiring') : null;
@@ -256,6 +257,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
       outcome !== null && !['success', 'rejected', 'failed'].includes(outcome) ||
       outcomesText !== null && outcome !== null || statusText !== null && status === null ||
       statusesText !== null && status !== null || statusClass !== null && !/^[2-5]xx$/.test(statusClass) ||
+      method !== null && !['GET', 'POST', 'ALARM'].includes(method) ||
       status !== null && statusClass !== null && `${Math.floor(status / 100)}xx` !== statusClass) throw invalid();
   const retained = normalizeAuditLog(input, nowMs).entries;
   const gapEntries = new Set<number>();
@@ -292,6 +294,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
         actionPrefix !== null && !entry.action.startsWith(actionPrefix) || outcome !== null && entry.outcome !== outcome ||
         selectedOutcomes !== null && !selectedOutcomes.includes(entry.outcome) || status !== null && entry.status !== status ||
         selectedStatuses !== null && !selectedStatuses.includes(entry.status) ||
+        method !== null && !entry.action.startsWith(`${method} `) ||
         statusClass !== null && Math.floor(entry.status / 100) !== Number(statusClass[0])) return false;
     if (expiring === '24h' && nowMs - Date.parse(entry.at) < AUDIT_RETENTION_MS - 86_400_000) return false;
     if (sinceMs === null && untilMs === null) return true;
@@ -304,6 +307,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
     ...(selectedOutcomes === null ? {} : { outcomes: selectedOutcomes }),
     ...(status === null ? {} : { status }), ...(statusClass === null ? {} : { statusClass }),
     ...(selectedStatuses === null ? {} : { statuses: selectedStatuses }),
+    ...(method === null ? {} : { method }),
     ...(gap === null ? {} : { gap }),
     ...(gapMinMissing === null ? {} : { gapMinMissing }),
     ...(gapMaxMissing === null ? {} : { gapMaxMissing }),

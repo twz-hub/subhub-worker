@@ -13,6 +13,8 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFil
 import { auditFilterPresetShareListing, auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, updateAuditFilterPresetShareCommand } from './audit-filter-preset-shares';
 import { auditExportTemplateExecutionUrl, readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
+import { appendAuditAlertHistory, queryAuditAlertHistory, readAuditAlertHistory, type AuditAlertHistoryQuery,
+  type AuditAlertHistoryState } from './audit-alert-history';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -97,6 +99,7 @@ const EXPORT_VALIDATION_RULES = 'export-validation-rules';
 const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
 const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
 const AUDIT_EXPORT_TEMPLATES = 'audit-export-templates';
+const AUDIT_ALERT_HISTORY = 'audit-alert-history';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
 const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
@@ -262,6 +265,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private auditAlertPolicy!: AuditAlertPolicy;
   private auditAlertSuppression!: AuditAlertSuppression;
   private savedAuditAlertSuppression = '';
+  private auditAlertHistory!: AuditAlertHistoryState;
+  private savedAuditAlertHistory = '';
+  private auditAlertHistoryDegraded = false;
+  private auditAlertActiveKeys = new Set<string>();
+  private savedAuditAlertActiveKeys = '';
   private savedRateLimits = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
@@ -274,6 +282,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'sync-observations', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
         'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes',
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
+        AUDIT_ALERT_HISTORY, 'audit-alert-active',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
         CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS, AUDIT_FILTER_PRESET_SHARES,
@@ -314,6 +323,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.auditAlertPolicy = validateAuditAlertPolicy(extra?.auditAlerts ?? auditAlertPolicyDefaults());
       this.auditAlertSuppression = normalizeAuditAlertSuppression(stored.get('audit-alert-suppression'));
       this.savedAuditAlertSuppression = JSON.stringify(this.auditAlertSuppression);
+      const historyRead = readAuditAlertHistory(stored.get(AUDIT_ALERT_HISTORY));
+      this.auditAlertHistory = historyRead.state;
+      this.auditAlertHistoryDegraded = historyRead.degraded;
+      this.savedAuditAlertHistory = JSON.stringify(historyRead.degraded ? stored.get(AUDIT_ALERT_HISTORY) : historyRead.state);
+      const storedActiveKeys = stored.get('audit-alert-active');
+      if (Array.isArray(storedActiveKeys) && storedActiveKeys.length <= 11 && storedActiveKeys.every(value =>
+        typeof value === 'string' && /^(?:REPEATED_ADMIN_FAILURES|REPEATED_DESTRUCTIVE_OPERATIONS|FAILED_RATE_SPIKE|ACTION_FAILURE_THRESHOLD)(?::[A-Za-z0-9_-]{1,32})?$/.test(value))) {
+        this.auditAlertActiveKeys = new Set(storedActiveKeys as string[]);
+      }
+      this.savedAuditAlertActiveKeys = JSON.stringify([...this.auditAlertActiveKeys].sort());
       try { this.retention = normalizeRetentionPolicy(extra?.retention); } catch {}
       const cleanup = extra?.cleanup as typeof this.cleanupState | undefined;
       if (cleanup && Number.isSafeInteger(cleanup.nextAt) && cleanup.nextAt >= 0 && Number.isSafeInteger(cleanup.metadataAt) &&
@@ -639,7 +658,20 @@ export class SubHubCoordinator extends DurableObject<Env> {
         auditAlerts: () => {
           const result = evaluateAuditAlerts(this.auditLog, this.auditAlertPolicy, this.auditAlertSuppression);
           this.auditAlertSuppression = result.suppression;
+          if (!this.auditAlertHistoryDegraded) {
+            const activeKeys = result.alerts.map(alert => `${alert.code}${'ruleId' in alert ? `:${alert.ruleId}` : ''}`);
+            const activeSet = new Set(activeKeys);
+            const newlyActive = result.alerts.filter(alert => !this.auditAlertActiveKeys.has(
+              `${alert.code}${'ruleId' in alert ? `:${alert.ruleId}` : ''}`));
+            const appended = appendAuditAlertHistory(this.auditAlertHistory, newlyActive, result.generatedAt);
+            if (!newlyActive.length || appended.appended) this.auditAlertActiveKeys = activeSet;
+            if (appended.appended) this.auditAlertHistory = appended.state;
+          }
           return result;
+        },
+        auditAlertHistory: query => {
+          const result = queryAuditAlertHistory(this.auditAlertHistory, query);
+          return this.auditAlertHistoryDegraded ? { ...result, degraded: true, entries: [], nextBefore: null } : result;
         },
         compareConfigSnapshots: (fromRevision, toRevision) => {
           const from = this.policyHistory.entries.find(entry => entry.revision === fromRevision);
@@ -1451,6 +1483,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const signedLinks = JSON.stringify(this.signedLinks), healthAlerts = JSON.stringify(this.healthAlerts);
     const auditLog = JSON.stringify(this.auditLog);
     const auditSuppression = JSON.stringify(this.auditAlertSuppression);
+    const auditAlertHistory = JSON.stringify(this.auditAlertHistory);
+    const auditAlertActiveKeys = JSON.stringify([...this.auditAlertActiveKeys].sort());
     const sourceLabels = JSON.stringify(this.sourceLabelState), regionalProbes = JSON.stringify(this.regionalState);
     const scoreSnapshots = JSON.stringify(this.scoreSnapshots);
     const deviceSessions = JSON.stringify(this.deviceSessionState);
@@ -1461,6 +1495,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (regionalProbes !== this.savedRegionalProbes) update['regional-probes'] = this.regionalState;
     if (auditLog !== this.savedAuditLog) void this.persistAuditLog().catch(error => console.error('audit_persistence_failed', error));
     if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
+    if (!this.auditAlertHistoryDegraded && auditAlertHistory !== this.savedAuditAlertHistory) update[AUDIT_ALERT_HISTORY] = this.auditAlertHistory;
+    if (auditAlertActiveKeys !== this.savedAuditAlertActiveKeys) update['audit-alert-active'] = [...this.auditAlertActiveKeys].sort();
     if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
     if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
     if (configRollbackAudits !== this.savedConfigRollbackAudits) update['config-rollback-audit'] = this.configRollbackAudits;
@@ -1501,6 +1537,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedHealthAlerts = healthAlerts;
     this.savedConfigRollbackAudits = configRollbackAudits;
     this.savedAuditAlertSuppression = auditSuppression;
+    if (!this.auditAlertHistoryDegraded) this.savedAuditAlertHistory = auditAlertHistory;
+    this.savedAuditAlertActiveKeys = auditAlertActiveKeys;
     this.savedSourceLabels = sourceLabels;
     this.savedRegionalProbes = regionalProbes;
     this.savedScoreSnapshots = scoreSnapshots;

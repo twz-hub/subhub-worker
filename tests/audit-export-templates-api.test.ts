@@ -103,3 +103,21 @@ test('template CRUD returns stale revisions as conflicts', async () => {
   assert.equal((await admin.request('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1,
     expectedRevision: 2, id: 'report', name: 'Stale report' })).status, 409);
 });
+
+test('template history restore is audited and creates a new optimistic revision', async () => {
+  const admin = fixture('admin');
+  const created = await admin.request('/api/audit/export-templates', { action: 'create', expectedStateRevision: 0,
+    id: 'daily', name: 'Daily', output: { format: 'json', scope: 'summary', groupBy: null,
+      includeOutcomeRates: false }, filters: { statusClass: '5xx' } });
+  assert.equal(created.status, 200, await created.clone().text());
+  const updated = await admin.request('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'daily', name: 'Weekly', filters: { statusClass: '4xx' } });
+  assert.equal(updated.status, 200, await updated.clone().text());
+  const restored = await admin.request('/api/audit/export-templates', { action: 'restore', expectedStateRevision: 2,
+    expectedRevision: 2, targetRevision: 1, id: 'daily' });
+  assert.equal(restored.status, 200, await restored.clone().text());
+  const result = await restored.json() as any;
+  assert.equal(result.result.template.revision, 3);
+  assert.equal(result.result.template.filters.statusClass, '5xx');
+  assert.equal(admin.events.filter(event => event.action === 'POST /api/audit/export-templates').length, 3);
+});

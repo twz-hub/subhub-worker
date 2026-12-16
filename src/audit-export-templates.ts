@@ -22,6 +22,15 @@ export interface AuditExportTemplate {
   revision: number;
   createdAt: number;
   updatedAt: number;
+  history: AuditExportTemplateRevision[];
+}
+
+export interface AuditExportTemplateRevision {
+  revision: number;
+  name: string;
+  filters: AuditFilterPresetFilters | null;
+  output: AuditExportTemplateOutput;
+  updatedAt: number;
 }
 
 export interface AuditExportTemplatesState {
@@ -35,14 +44,18 @@ export interface AuditExportTemplatesRead {
   degraded: boolean;
 }
 
+export const AUDIT_EXPORT_TEMPLATE_HISTORY_LIMIT = 8;
+
 type AuditExportTemplateCommand =
   | { action: 'create'; expectedStateRevision: number; id: string; name: string; output: AuditExportTemplateOutput;
       filters: AuditFilterPresetFilters | null }
   | { action: 'update'; expectedStateRevision: number; expectedRevision: number; id: string; name?: string;
       output?: AuditExportTemplateOutput; filters?: AuditFilterPresetFilters | null }
+  | { action: 'restore'; expectedStateRevision: number; expectedRevision: number; targetRevision: number; id: string }
   | { action: 'delete'; expectedStateRevision: number; expectedRevision: number; id: string };
 
-const templateKeys = new Set(['id', 'name', 'filters', 'output', 'revision', 'createdAt', 'updatedAt']);
+const templateKeys = new Set(['id', 'name', 'filters', 'output', 'revision', 'createdAt', 'updatedAt', 'history']);
+const revisionKeys = new Set(['revision', 'name', 'filters', 'output', 'updatedAt']);
 const outputKeys = new Set(['format', 'scope', 'groupBy', 'includeOutcomeRates']);
 const filterKeys = new Set(['action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
 const outputDimensions: AuditExportTemplateGroup[] = ['action', 'status', 'outcome', 'day', 'hour'];
@@ -109,8 +122,23 @@ function parseStoredTemplate(value: unknown, nowMs: number): AuditExportTemplate
   const filters = normalizeFilters(value.filters);
   const output = normalizeOutput(value.output);
   if (filters === undefined || !output) return null;
+  const rawHistory = value.history === undefined ? [] : value.history;
+  if (!Array.isArray(rawHistory) || rawHistory.length > AUDIT_EXPORT_TEMPLATE_HISTORY_LIMIT) return null;
+  const history: AuditExportTemplateRevision[] = [];
+  for (const candidate of rawHistory) {
+    if (!isRecord(candidate) || !onlyKeys(candidate, revisionKeys) || !isItemRevision(candidate.revision) ||
+        Number(candidate.revision) >= Number(value.revision) || !validName(candidate.name) ||
+        !Number.isSafeInteger(candidate.updatedAt) || Number(candidate.updatedAt) < Number(value.createdAt) ||
+        Number(candidate.updatedAt) > Number(value.updatedAt) || history.some(item => item.revision === candidate.revision)) return null;
+    const historicalFilters = normalizeFilters(candidate.filters);
+    const historicalOutput = normalizeOutput(candidate.output);
+    if (historicalFilters === undefined || !historicalOutput) return null;
+    history.push({ revision: Number(candidate.revision), name: candidate.name,
+      filters: copyFilters(historicalFilters ?? null), output: copyOutput(historicalOutput), updatedAt: Number(candidate.updatedAt) });
+  }
+  history.sort((first, second) => first.revision - second.revision);
   return { id: value.id, name: value.name, filters, output, revision: Number(value.revision),
-    createdAt: Number(value.createdAt), updatedAt: Number(value.updatedAt) };
+    createdAt: Number(value.createdAt), updatedAt: Number(value.updatedAt), history };
 }
 
 export function readAuditExportTemplates(input: unknown, nowMs = Date.now()): AuditExportTemplatesRead {
@@ -158,6 +186,13 @@ function parseCommand(command: unknown): AuditExportTemplateCommand {
       ...(command.name === undefined ? {} : { name: command.name as string }),
       ...(output === undefined ? {} : { output }), ...(command.filters === undefined ? {} : { filters: filters ?? null }) };
   }
+  if (action === 'restore') {
+    if (!onlyKeys(command, new Set(['action', 'expectedStateRevision', 'expectedRevision', 'targetRevision', 'id'])) ||
+        !validId(command.id) || !isItemRevision(command.expectedRevision) || !isItemRevision(command.targetRevision) ||
+        command.targetRevision === command.expectedRevision) throw new PublicError('审计导出模板命令无效');
+    return { action, expectedStateRevision, expectedRevision: command.expectedRevision,
+      targetRevision: command.targetRevision, id: command.id };
+  }
   if (action === 'delete') {
     if (!onlyKeys(command, new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id'])) ||
         !validId(command.id) || !isItemRevision(command.expectedRevision)) throw new PublicError('审计导出模板命令无效');
@@ -167,8 +202,26 @@ function parseCommand(command: unknown): AuditExportTemplateCommand {
 }
 
 function copyTemplate(template: AuditExportTemplate): AuditExportTemplate {
-  return { ...template, filters: copyFilters(template.filters), output: { ...template.output,
-    groupBy: template.output.groupBy ? [...template.output.groupBy] : null } };
+  return { ...template, filters: copyFilters(template.filters), output: copyOutput(template.output),
+    history: template.history.map(copyRevision) };
+}
+
+function copyOutput(output: AuditExportTemplateOutput): AuditExportTemplateOutput {
+  return { ...output, groupBy: output.groupBy ? [...output.groupBy] : null };
+}
+
+function copyRevision(revision: AuditExportTemplateRevision): AuditExportTemplateRevision {
+  return { ...revision, filters: copyFilters(revision.filters), output: copyOutput(revision.output) };
+}
+
+function revisionOf(template: AuditExportTemplate): AuditExportTemplateRevision {
+  return { revision: template.revision, name: template.name, filters: copyFilters(template.filters),
+    output: copyOutput(template.output), updatedAt: template.updatedAt };
+}
+
+function retainHistory(history: AuditExportTemplateRevision[], revision: AuditExportTemplateRevision) {
+  return [...history.filter(item => item.revision !== revision.revision), copyRevision(revision)]
+    .sort((first, second) => first.revision - second.revision).slice(-AUDIT_EXPORT_TEMPLATE_HISTORY_LIMIT);
 }
 
 export function updateAuditExportTemplates(input: unknown, inputCommand: unknown, nowMs = Date.now()) {
@@ -184,7 +237,7 @@ export function updateAuditExportTemplates(input: unknown, inputCommand: unknown
     if (state.templates.length >= AUDIT_EXPORT_TEMPLATE_LIMITS.templates) throw new PublicError('审计导出模板数量已达上限');
     const template: AuditExportTemplate = { id: command.id, name: command.name, filters: copyFilters(command.filters ?? null),
       output: { ...command.output, groupBy: command.output.groupBy ? [...command.output.groupBy] : null },
-      revision: 1, createdAt: nowMs, updatedAt: nowMs };
+      revision: 1, createdAt: nowMs, updatedAt: nowMs, history: [] };
     return { state: { version: 1 as const, revision: state.revision + 1,
       templates: [...state.templates.map(copyTemplate), template] },
     result: { action: 'created' as const, template: copyTemplate(template) } };
@@ -195,13 +248,25 @@ export function updateAuditExportTemplates(input: unknown, inputCommand: unknown
     templates: state.templates.filter(template => template.id !== command.id).map(copyTemplate) },
   result: { action: 'deleted' as const, id: command.id, revision: state.revision + 1 } };
   if (current.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计导出模板版本已达上限');
+  if (command.action === 'restore') {
+    const target = current.history.find(item => item.revision === command.targetRevision);
+    if (!target) throw new PublicError('审计导出模板历史版本不存在');
+    if (target.name === current.name && JSON.stringify(target.filters) === JSON.stringify(current.filters) &&
+        JSON.stringify(target.output) === JSON.stringify(current.output)) throw new PublicError('审计导出模板没有任何变更');
+    const restored: AuditExportTemplate = { ...current, name: target.name, filters: copyFilters(target.filters),
+      output: copyOutput(target.output), revision: current.revision + 1, updatedAt: nowMs,
+      history: retainHistory(current.history, revisionOf(current)) };
+    return { state: { version: 1 as const, revision: state.revision + 1,
+      templates: state.templates.map(item => item.id === command.id ? restored : copyTemplate(item)) },
+    result: { action: 'restored' as const, template: copyTemplate(restored), restoredFromRevision: target.revision } };
+  }
   const template: AuditExportTemplate = { ...current,
     name: command.name ?? current.name,
     filters: command.filters === undefined ? copyFilters(current.filters) : copyFilters(command.filters),
     output: command.output === undefined ? { ...current.output,
       groupBy: current.output.groupBy ? [...current.output.groupBy] : null } :
       { ...command.output, groupBy: command.output.groupBy ? [...command.output.groupBy] : null },
-    revision: current.revision + 1, updatedAt: nowMs };
+    revision: current.revision + 1, updatedAt: nowMs, history: retainHistory(current.history, revisionOf(current)) };
   if (template.name === current.name && JSON.stringify(template.filters) === JSON.stringify(current.filters) &&
       JSON.stringify(template.output) === JSON.stringify(current.output)) throw new PublicError('审计导出模板没有任何变更');
   return { state: { version: 1 as const, revision: state.revision + 1,

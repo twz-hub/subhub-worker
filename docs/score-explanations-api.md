@@ -4,6 +4,8 @@
 
 健康趋势先将 TCP 成功率百分比四舍五入到一位小数，再取整得到分数。`method.expression` 按此顺序显示 `round(round(successes / samples * 1000) / 10)`。例如 11 次中成功 5 次，`successRatePercent` 为 45.5，分数为 46。十九期修正了公式说明，实际分数不变。
 
+三十一期每节点新增 `scoreDerivation`，显示实际使用的 `numerator=successes`、`denominator=samples`、未舍入成功率、趋势报告中的一位小数成功率、最终整数分数和从一位小数到整数分数的舍入差。`roundingRule` 固定为非负 `Math.round` 半入上取整。样本不足时原始/舍入成功率和分数相应为 `null`，样本数与成功数仍提供可核对分母/分子；不改变现有评分阈值、快照或趋势逻辑。
+
 每节点至多使用最近 40 条保留历史。至少 3 个有效 TCP 样本才评分，解释码为 `RETAINED_TCP_SUCCESS_PERCENTAGE`，否则分数为 `null`，解释码为 `INSUFFICIENT_MEASURED_SAMPLES`。延迟和地区观测不影响分数。UDP 或平台跳过的样本和损坏记录按健康趋势原规则排除。趋势解释为早晚成功率比较，至少需要 6 个样本，否则返回 `INSUFFICIENT_TREND_SAMPLES`。这些分数仅描述保留的测量结果，不能保证协议连通性或未来可靠性。
 
 ## 十九期 选定页的快照对比
