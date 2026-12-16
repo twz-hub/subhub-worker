@@ -1076,6 +1076,40 @@ const routes: Record<string, Handler> = {
     const filename = 'subhub-audit.' + result.format;
     return auditAttachment(ctx, result.text, result.contentType, filename);
   },
+  'GET /api/audit/export-templates': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计导出模板列表不接受查询参数');
+    return ctx.env.CLOUD?.auditExportTemplates
+      ? ok({ ...await ctx.env.CLOUD.auditExportTemplates() }) : fail('审计导出模板需要云端协调器', 503);
+  },
+  'POST /api/audit/export-templates': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计导出模板更新不接受查询参数');
+    if (!ctx.env.CLOUD?.updateAuditExportTemplates) return fail('审计导出模板需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.updateAuditExportTemplates(ctx.data);
+      return change ? ok(change) : fail('审计导出模板不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('编号冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/audit/export-templates/execute': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.executeAuditExportTemplate) return fail('审计导出模板需要云端协调器', 503);
+    let result: Awaited<ReturnType<NonNullable<typeof ctx.env.CLOUD.executeAuditExportTemplate>>>;
+    try {
+      result = await ctx.env.CLOUD.executeAuditExportTemplate(ctx.url);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('模板不存在')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+    const id = ctx.url.searchParams.get('id') ?? 'template';
+    return auditAttachment(ctx, result.text, result.contentType, `subhub-audit-${id}.${result.format}`);
+  },
   'GET /api/audit/trends/profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseAuditTrendProfileListQuery(ctx.url.searchParams);
@@ -1132,6 +1166,7 @@ const routes: Record<string, Handler> = {
       minMatchingEntries: query.minMatchingEntries, maxMatchingEntries: query.maxMatchingEntries,
       minSuccessEntries: query.minSuccessEntries, minRejectedEntries: query.minRejectedEntries,
       minFailedEntries: query.minFailedEntries, minFailureRatePercentage: query.minFailureRatePercentage,
+      minReliabilityScore: query.minReliabilityScore ?? null,
       minCompleteDays: query.minCompleteDays,
       dailyRateOutcome: query.dailyRate?.outcome ?? null,
       dailyRateMinPercentage: query.dailyRate?.minimumPercentage ?? null,
@@ -2220,6 +2255,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
+  'POST /api/audit/export-templates',
   'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',
   'POST /api/health/report/profiles',

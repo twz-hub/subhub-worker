@@ -737,6 +737,53 @@ test('grouped report exports can include outcome counts and per-group rates in e
   }
 });
 
+test('grouped audit risk reports filter low-volume groups and rank action failure rates consistently', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 7_000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 500 }, now - 6_000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now - 5_000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now - 4_000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now - 3_000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 403 }, now - 2_000);
+  state = appendAuditLog(state, { action: 'POST /api/nodes/import', status: 200 }, now - 1_000);
+  const query = new URL('https://panel.invalid/api/audit/export?scope=statistics&groupBy=action&includeOutcomeRates=true&minGroupCount=2&minFailedRatePercentage=50&rankBy=failedRate&limit=1');
+  const json = JSON.parse(auditExport(state, query, now).text);
+  assert.deepEqual(json.statistics, [
+    { dimension: 'action', action: 'POST /api/restore', count: 4, success: 0, rejected: 1, failed: 3, total: 4,
+      successRatePercentage: 0, rejectedRatePercentage: 25, failedRatePercentage: 75 },
+  ]);
+  assert.deepEqual(json.filters.aggregation, { minGroupCount: 2, minFailedRatePercentage: 50,
+    rankBy: 'failedRate', order: 'desc', limit: 1 });
+
+  const ndjsonUrl = new URL(query);
+  ndjsonUrl.searchParams.set('format', 'ndjson');
+  const lines = auditExport(state, ndjsonUrl, now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(lines[0].filters.aggregation, json.filters.aggregation);
+  assert.deepEqual(lines.slice(1).map(({ type: _type, ...row }) => row), json.statistics);
+
+  const csvUrl = new URL(query);
+  csvUrl.searchParams.set('format', 'csv');
+  const csvRows = auditExport(state, csvUrl, now).text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.equal(csvRows.every(row => row.length === csvRows[0].length), true);
+  const filtersIndex = csvRows[0].indexOf('filters');
+  assert.deepEqual(JSON.parse(csvRows[1][filtersIndex]).aggregation, json.filters.aggregation);
+  const actionIndex = csvRows[0].indexOf('stat_action');
+  assert.deepEqual(csvRows.slice(2).map(row => row[actionIndex]), ['POST /api/restore']);
+
+  for (const suffix of [
+    'minFailedRatePercentage=50',
+    'scope=statistics&groupBy=outcome&includeOutcomeRates=true&rankBy=failedRate',
+    'scope=statistics&groupBy=action&rankBy=failedRate',
+    'scope=statistics&groupBy=action&rankBy=count&order=asc&limit=201',
+    'scope=statistics&groupBy=action&rankBy=count&pageSize=1',
+    'scope=statistics&groupBy=action&minGroupCount=0',
+  ]) assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?${suffix}`), now), /审计/);
+
+  const volume = JSON.parse(auditExport(state, new URL('https://panel.invalid/api/audit/export?scope=statistics&groupBy=action&rankBy=count&order=asc'), now).text);
+  assert.deepEqual(volume.statistics.map((row: { action: string }) => row.action),
+    ['POST /api/nodes/import', 'POST /api/settings', 'POST /api/restore']);
+});
+
 test('paged outcome-rate reports bind their cursor to the exported metrics', () => {
   const now = Date.parse('2026-12-12T12:00:00.000Z');
   let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 2_000);

@@ -128,12 +128,18 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.deepEqual([selectedStatistics.offset, selectedStatistics.limit, selectedStatistics.nextOffset], [0, 32, null]);
   assert.deepEqual(selectedStatistics.filters, { days: 2, profileIds: ['failed-imports', 'missing'],
     minMatchingEntries: 1, maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null,
-    minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
+    minFailedEntries: null, minFailureRatePercentage: null, minReliabilityScore: null, statusClass: null,
+    minStatusEntries: null, partial: null,
     trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, trendMethod: 'endpoints',
     anomalyDirection: null, anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
     minAnomalies: null, minCompleteDays: null, dailyRateOutcome: null, dailyRateMinPercentage: null, dailyRateMinDays: null,
     sortBy: null, order: null,
     offset: 0, limit: 32, view: null });
+  const scoreFiltered = await admin.read('/api/audit/trends/profiles/statistics?days=2&minReliabilityScore=0');
+  assert.equal(scoreFiltered.status, 200);
+  const scoreFilteredReport = await scoreFiltered.json() as any;
+  assert.equal(scoreFilteredReport.filters.minReliabilityScore, 0);
+  assert.deepEqual(scoreFilteredReport.statistics, []);
   const coverageFiltered = await admin.read('/api/audit/trends/profiles/statistics?days=2&minCompleteDays=2');
   assert.equal(coverageFiltered.status, 200);
   const coverageReport = await coverageFiltered.json() as any;

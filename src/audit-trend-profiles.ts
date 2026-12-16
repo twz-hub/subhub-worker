@@ -1,5 +1,6 @@
 import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, normalizeAuditLog, type AuditEntry } from './audit-log';
 import { auditTrendReport, parseAuditTrendQuery, type AuditTrendBucketRow, type AuditTrendCounts, type AuditTrendQuery } from './audit-trends';
+import { DAY_MS } from './free-policy';
 import { PublicError } from './util';
 
 export const AUDIT_TREND_PROFILE_LIMITS = Object.freeze({ profiles: 32, idLength: 64, nameLength: 80, bundleBytes: 65_536 });
@@ -144,10 +145,11 @@ export interface AuditTrendProfileStatisticsQuery {
   minRejectedEntries: number | null;
   minFailedEntries: number | null;
   minFailureRatePercentage: number | null;
+  minReliabilityScore?: number | null;
   statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
   minStatusEntries: number | null;
   partial: 'partial' | 'complete' | null;
-  sortBy: 'id' | 'name' | 'matchingEntries' | 'success' | 'rejected' | 'failed' | 'failureRate' | null;
+  sortBy: 'id' | 'name' | 'matchingEntries' | 'success' | 'rejected' | 'failed' | 'failureRate' | 'reliabilityScore' | null;
   order: 'asc' | 'desc' | null;
   offset: number;
   limit: number;
@@ -270,7 +272,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
     'trendMethod', 'anomalyDirection', 'anomalyOutcome', 'anomalyThresholdPercentagePoints', 'anomalyMinEntries',
     'minAnomalies', 'minCompleteDays', 'dailyRateOutcome', 'dailyRateMinPercentage', 'dailyRateMinDays',
     'minMatchingEntries', 'maxMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
-    'minFailureRatePercentage', 'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
+    'minFailureRatePercentage', 'minReliabilityScore', 'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
   let invalidParam = false;
   params.forEach((_value, key) => {
     if (!allowed.has(key) || key !== 'profileId' && params.getAll(key).length !== 1) invalidParam = true;
@@ -349,6 +351,11 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
     invalid('审计趋势档案失败率筛选无效');
   }
   const minFailureRatePercentage = minFailureRateValue === null ? null : Number(minFailureRateValue);
+  const minReliabilityScoreValue = params.get('minReliabilityScore');
+  if (minReliabilityScoreValue !== null && !/^(?:0|[1-9]\d?|100)$/.test(minReliabilityScoreValue)) {
+    invalid('审计趋势档案可靠性评分筛选无效');
+  }
+  const minReliabilityScore = minReliabilityScoreValue === null ? null : Number(minReliabilityScoreValue);
   if (maxMatchingEntries !== null && minMatchingEntries !== null && maxMatchingEntries < minMatchingEntries) {
     invalid('审计趋势档案统计匹配数量范围无效');
   }
@@ -363,7 +370,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
     invalid('审计趋势档案统计完整性筛选无效');
   }
   const sortByValue = params.get('sortBy');
-  if (sortByValue !== null && !['id', 'name', 'matchingEntries', 'success', 'rejected', 'failed', 'failureRate'].includes(sortByValue)) {
+  if (sortByValue !== null && !['id', 'name', 'matchingEntries', 'success', 'rejected', 'failed', 'failureRate', 'reliabilityScore'].includes(sortByValue)) {
     invalid('审计趋势档案统计排序字段无效');
   }
   const orderValue = params.get('order');
@@ -392,6 +399,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   anomalyThresholdPercentagePoints: Number(anomalyThresholdValue), anomalyMinEntries: Number(anomalyMinEntriesValue),
   profileIds: profileIdValues.length === 0 ? null : profileIdValues,
   minMatchingEntries, maxMatchingEntries, minSuccessEntries, minRejectedEntries, minFailedEntries, minFailureRatePercentage,
+  ...(minReliabilityScore === null ? {} : { minReliabilityScore }),
   statusClass: statusClassValue as AuditTrendProfileStatisticsQuery['statusClass'], minStatusEntries,
   partial: partialValue as AuditTrendProfileStatisticsQuery['partial'], sortBy: sortByValue as AuditTrendProfileStatisticsQuery['sortBy'],
   order: orderValue as AuditTrendProfileStatisticsQuery['order'], offset, limit,
@@ -1224,12 +1232,42 @@ export function limitAuditTrendProfileStatisticsDays(
       evaluateAuditTrendProfileDailyTrend(dailyTrend, trendFilter?.thresholdPercentagePoints ?? 0,
         trendMetric ?? 'failed', trendMethod);
     const anomalies = anomaly === null ? null : evaluateAdjacentDayAnomalies(series, anomaly, nowMs);
-    return { ...profile, dailyTrend, ...(trendEvaluation ? { trendEvaluation } : {}),
+    return { ...profile, dailyTrend, reliabilityScore: scoreAuditTrendProfileReliability(dailyTrend, nowMs),
+      ...(trendEvaluation ? { trendEvaluation } : {}),
       ...(anomalies === null ? {} : { anomalies: anomalies.matches, anomalyAssessment: anomalies.assessment }) };
   });
   const result = trendFilter === null ? evaluated : evaluated.filter(profile =>
     profile.trendEvaluation?.direction === trendFilter.direction);
   return { ...statistics, ...(trendFilter === null ? {} : { trendFilter: { ...trendFilter } }), statistics: result };
+}
+
+export interface AuditTrendProfileReliabilityScore {
+  score: number | null;
+  sampleEntries: number;
+  completeDays: number;
+  confidence: 'high' | 'medium' | 'insufficient';
+  reason: 'insufficient_complete_days' | 'insufficient_samples' | 'no_samples' | null;
+  from: string | null;
+  through: string | null;
+}
+
+function scoreAuditTrendProfileReliability(dailyTrend: AuditTrendProfileDailyTrend, nowMs: number): AuditTrendProfileReliabilityScore {
+  const complete = dailyTrend.series.filter(day => {
+    if (day.partial || !/^\d{4}-\d{2}-\d{2}$/.test(day.period)) return false;
+    const start = Date.parse(`${day.period}T00:00:00.000Z`);
+    if (!Number.isFinite(start) || new Date(start).toISOString().slice(0, 10) !== day.period) return false;
+    const from = new Date(start).toISOString(), through = new Date(start + DAY_MS - 1).toISOString();
+    return day.from === from && day.through === through && Date.parse(through) <= nowMs;
+  });
+  const totals = complete.reduce((result, day) => ({ success: result.success + day.byOutcome.success,
+    entries: result.entries + day.total }), { success: 0, entries: 0 });
+  const base = { sampleEntries: totals.entries, completeDays: complete.length,
+    from: complete[0]?.period ?? null, through: complete.at(-1)?.period ?? null };
+  if (complete.length < 3) return { ...base, score: null, confidence: 'insufficient', reason: 'insufficient_complete_days' };
+  if (totals.entries === 0) return { ...base, score: null, confidence: 'insufficient', reason: 'no_samples' };
+  if (totals.entries < 10) return { ...base, score: null, confidence: 'insufficient', reason: 'insufficient_samples' };
+  return { ...base, score: Math.round(totals.success * 10_000 / totals.entries) / 100,
+    confidence: totals.entries >= 50 ? 'high' : 'medium', reason: null };
 }
 
 function evaluateAdjacentDayAnomalies(series: Array<AuditTrendBucketRow & { partial: boolean }>,
@@ -1275,6 +1313,7 @@ type SelectableTrendProfileStatistics = {
   name: string;
   matchingEntries: number;
   partial: boolean;
+  reliabilityScore?: AuditTrendProfileReliabilityScore;
   byOutcome: { success: number; rejected: number; failed: number };
   byStatus: Array<{ key: string; count: number }>;
   anomalies?: Array<{ direction: 'spike' | 'drop' }>;
@@ -1326,6 +1365,8 @@ export function selectAuditTrendProfileStatistics<Profile extends SelectableTren
     (query.minFailedEntries === null || profile.byOutcome.failed >= query.minFailedEntries) &&
     (query.minFailureRatePercentage === null || profile.matchingEntries > 0 &&
       profile.byOutcome.failed / profile.matchingEntries * 100 >= query.minFailureRatePercentage) &&
+    (query.minReliabilityScore === undefined || query.minReliabilityScore === null || profile.reliabilityScore?.score !== null &&
+      profile.reliabilityScore?.score !== undefined && profile.reliabilityScore.score >= query.minReliabilityScore) &&
     (query.statusClass === null || profile.byStatus.filter(row => row.key.startsWith(query.statusClass![0]))
       .reduce((total, row) => total + row.count, 0) >= (query.minStatusEntries ?? 1)) &&
     (query.partial === null || profile.partial === (query.partial === 'partial')) &&
@@ -1337,10 +1378,12 @@ export function selectAuditTrendProfileStatistics<Profile extends SelectableTren
     const direction = query.order === 'desc' ? -1 : 1;
     selected.sort((left, right) => {
       const field = query.sortBy!;
-      const leftValue = field === 'id' ? left.id : field === 'name' ? left.name :
+      const leftValue = field === 'id' ? left.id : field === 'name' ? left.name : field === 'reliabilityScore' ?
+        left.reliabilityScore?.score ?? null :
         field === 'matchingEntries' ? left.matchingEntries : field === 'failureRate' ?
           left.matchingEntries === 0 ? null : left.byOutcome.failed / left.matchingEntries : left.byOutcome[field];
-      const rightValue = field === 'id' ? right.id : field === 'name' ? right.name :
+      const rightValue = field === 'id' ? right.id : field === 'name' ? right.name : field === 'reliabilityScore' ?
+        right.reliabilityScore?.score ?? null :
         field === 'matchingEntries' ? right.matchingEntries : field === 'failureRate' ?
           right.matchingEntries === 0 ? null : right.byOutcome.failed / right.matchingEntries : right.byOutcome[field];
       if (leftValue === null || rightValue === null) {

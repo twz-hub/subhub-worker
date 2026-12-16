@@ -47,7 +47,62 @@ test('audit alert policies reject unbounded, unknown and coerced values', () => 
   const legacy = { version: 1, enabled: false, windowMs: 3_600_000, failureThreshold: 5,
     destructiveThreshold: 3, suppressMs: 3_600_000 };
   assert.deepEqual(validateAuditAlertPolicy(legacy), { ...legacy, trendWindowMs: 0,
-    trendThresholdPercentagePoints: defaults.trendThresholdPercentagePoints, trendMinimumEntries: defaults.trendMinimumEntries });
+    trendThresholdPercentagePoints: defaults.trendThresholdPercentagePoints, trendMinimumEntries: defaults.trendMinimumEntries,
+    actionRules: [] });
+});
+
+test('action-specific alert rules validate fixed audit dimensions and stay bounded', () => {
+  const defaults = auditAlertPolicyDefaults();
+  const validRule = { id: 'restore-failures', action: 'POST /api/restore', outcome: 'failed', threshold: 1,
+    windowMs: 60_000, severity: 'alert' };
+  const policy = validateAuditAlertPolicy({ ...defaults, actionRules: [validRule] });
+  assert.deepEqual(policy.actionRules, [validRule]);
+  for (const actionRules of [
+    [validRule, validRule],
+    [{ ...validRule, id: 'bad id' }],
+    [{ ...validRule, action: 'POST /api/private' }],
+    [{ ...validRule, outcome: 'success' }],
+    [{ ...validRule, threshold: 0 }],
+    [{ ...validRule, windowMs: 30_000 }],
+    [{ ...validRule, severity: 'critical' }],
+    [{ ...validRule, extra: true }],
+    Array.from({ length: 9 }, (_, index) => ({ ...validRule, id: `rule-${index}` })),
+  ]) assert.throws(() => validateAuditAlertPolicy({ ...defaults, actionRules }), /审计告警策略无效/);
+  assert.deepEqual(validateAuditAlertPolicy({ ...defaults, actionRules: [
+    { ...validRule, id: 'z-rule' }, { ...validRule, id: 'a-rule' },
+  ] }).actionRules.map(rule => rule.id), ['a-rule', 'z-rule']);
+});
+
+test('action alert rules count only their configured failures and suppress independently', () => {
+  let log = undefined as unknown;
+  log = event(log as any, 'POST /api/settings', 500, now - 20_000);
+  log = event(log as any, 'POST /api/settings', 500, now - 10_000);
+  log = event(log as any, 'POST /api/nodes/delete', 403, now - 9_000);
+  log = event(log as any, 'POST /api/nodes/delete', 403, now - 8_000);
+  log = event(log as any, 'POST /api/settings', 200, now - 1_000);
+  const policy = { ...auditAlertPolicyDefaults(), enabled: true, suppressMs: 60_000,
+    actionRules: [
+      { id: 'settings-errors', action: 'POST /api/settings', outcome: 'failed' as const,
+        threshold: 2, windowMs: 120_000, severity: 'alert' as const },
+      { id: 'delete-rejections', action: 'POST /api/nodes/delete', outcome: 'rejected' as const,
+        threshold: 2, windowMs: 120_000, severity: 'notice' as const },
+    ] };
+  const first = evaluateAuditAlerts(log, policy, undefined, now);
+  assert.deepEqual(first.alerts, [
+    { code: 'ACTION_FAILURE_THRESHOLD', severity: 'notice', ruleId: 'delete-rejections',
+      action: 'POST /api/nodes/delete', outcome: 'rejected', count: 2, threshold: 2, windowMs: 120_000 },
+    { code: 'ACTION_FAILURE_THRESHOLD', severity: 'alert', ruleId: 'settings-errors',
+      action: 'POST /api/settings', outcome: 'failed', count: 2, threshold: 2, windowMs: 120_000 },
+  ]);
+  assert.deepEqual(first.suppression.actionRules, { 'delete-rejections': now + 60_000, 'settings-errors': now + 60_000 });
+  const muted = evaluateAuditAlerts(log, policy, first.suppression, now + 1_000);
+  assert.equal(muted.alerts.some(alert => alert.code === 'ACTION_FAILURE_THRESHOLD'), false);
+
+  const oneRuleMuted = evaluateAuditAlerts(log, policy, { version: 1, suppressedUntil: {},
+    actionRules: { 'delete-rejections': now + 20_000, retired: now + 20_000 } }, now);
+  assert.deepEqual(oneRuleMuted.alerts, [first.alerts[1]]);
+  assert.deepEqual(oneRuleMuted.suppression.actionRules, { 'delete-rejections': now + 20_000, 'settings-errors': now + 60_000 });
+  assert.doesNotMatch(JSON.stringify(first), /PRIVATE|password_sha/);
 });
 
 test('failed-rate trend warning compares adjacent complete windows and suppresses duplicate reports', () => {

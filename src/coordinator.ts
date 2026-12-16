@@ -12,6 +12,7 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFil
   type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
 import { auditFilterPresetShareListing, auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, updateAuditFilterPresetShareCommand } from './audit-filter-preset-shares';
+import { auditExportTemplateExecutionUrl, readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -95,6 +96,7 @@ const CLEANUP_TEMPLATE_SHARE_STATS = 'cleanup-template-share-stats';
 const EXPORT_VALIDATION_RULES = 'export-validation-rules';
 const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
 const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
+const AUDIT_EXPORT_TEMPLATES = 'audit-export-templates';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
 const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
@@ -874,6 +876,31 @@ export class SubHubCoordinator extends DurableObject<Env> {
             globalHead: this.auditChainHead, chainEntries: this.auditChainEntries.length,
             expectedRetainedEntries: this.auditLog.entries.length,
             entries: retainedCount ? this.auditChainEntries.slice(-retainedCount) : [] });
+        },
+        auditExportTemplates: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
+          return readAuditExportTemplates(stored.get(AUDIT_EXPORT_TEMPLATES));
+        },
+        updateAuditExportTemplates: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_EXPORT_TEMPLATES);
+            try {
+              const change = updateAuditExportTemplates(current, command);
+              if (!change) return { change: null, error: null };
+              await transaction.put({ [AUDIT_EXPORT_TEMPLATES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change;
+        },
+        executeAuditExportTemplate: async url => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
+          const exportUrl = auditExportTemplateExecutionUrl(url, stored.get(AUDIT_EXPORT_TEMPLATES));
+          return auditExport(this.auditLog, exportUrl);
         },
         auditTrends: async (query: AuditTrendQuery) => auditTrendReport(this.auditLog, query),
         downloadAuditTrends: async (query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv') =>

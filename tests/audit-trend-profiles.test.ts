@@ -511,6 +511,7 @@ test('trend profile statistics query validates a bounded failure-rate direction 
     'profileId=', 'profileId=bad%20id', 'profileId=profile-a&profileId=profile-a',
     'minMatchingEntries=-1', 'minMatchingEntries=201', 'minMatchingEntries=01',
     'minFailureRatePercentage=-1', 'minFailureRatePercentage=101', 'minFailureRatePercentage=01',
+    'minReliabilityScore=-1', 'minReliabilityScore=101', 'minReliabilityScore=01',
     'maxMatchingEntries=2&minMatchingEntries=3', 'minFailedEntries=201', 'minStatusEntries=1',
     'statusClass=6xx', 'statusClass=4xx&minStatusEntries=201', 'order=desc', 'sortBy=unknown',
     'offset=33', 'limit=0',
@@ -583,6 +584,55 @@ test('trend profile statistics selection combines count, HTTP-class, completenes
   assert.deepEqual(selectAuditTrendProfileStatistics(profiles,
     { ...coverageQuery, minCompleteDays: 0 }).statistics.map(profile => profile.id), ['beta', 'alpha', 'quiet']);
   assert.throws(() => selectAuditTrendProfileStatistics(profiles, { ...coverageQuery, minCompleteDays: 4 }), /完整覆盖日/);
+});
+
+test('reliability score filtering and sorting exclude profiles without a complete sample', () => {
+  const profiles = [
+    { id: 'high', name: 'High', matchingEntries: 30, partial: false, byOutcome: { success: 28, rejected: 1, failed: 1 },
+      byStatus: [], reliabilityScore: { score: 96.5, sampleEntries: 20, completeDays: 4, confidence: 'medium',
+        reason: null, from: '2026-12-10', through: '2026-12-14' } },
+    { id: 'low', name: 'Low', matchingEntries: 20, partial: false, byOutcome: { success: 5, rejected: 5, failed: 10 },
+      byStatus: [], reliabilityScore: { score: 50, sampleEntries: 20, completeDays: 4, confidence: 'medium',
+        reason: null, from: '2026-12-10', through: '2026-12-14' } },
+    { id: 'unknown', name: 'Unknown', matchingEntries: 8, partial: true, byOutcome: { success: 8, rejected: 0, failed: 0 },
+      byStatus: [], reliabilityScore: { score: null, sampleEntries: 8, completeDays: 2, confidence: 'insufficient',
+        reason: 'insufficient_complete_days', from: '2026-12-10', through: '2026-12-11' } },
+  ];
+  const query = parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
+    'minReliabilityScore=80&sortBy=reliabilityScore&order=desc'));
+  assert.deepEqual(selectAuditTrendProfileStatistics(profiles, query).statistics.map(profile => profile.id), ['high']);
+  const allScores = selectAuditTrendProfileStatistics(profiles,
+    parseAuditTrendProfileStatisticsQuery(new URLSearchParams('sortBy=reliabilityScore&order=asc')));
+  assert.deepEqual(allScores.statistics.map(profile => profile.id), ['low', 'high', 'unknown']);
+  assert.equal(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('minReliabilityScore=0')).minReliabilityScore, 0);
+});
+
+test('profile reliability scores use only ended complete UTC days and disclose sample confidence', () => {
+  const scoreNow = Date.parse('2026-12-17T12:00:00.000Z');
+  const state = updateAuditTrendProfiles(null, { action: 'create', expectedStateRevision: 0, id: 'reliability',
+    name: 'Reliability', query: { bucket: 'day', periods: 7 } }, scoreNow - 1000)!.state;
+  const rows: Array<{ id: number; at: string; actor: 'admin'; action: string; status: number; outcome: string }> = [];
+  let id = 1;
+  for (const [day, statuses] of [
+    ['2026-12-14', [200, 200, 200, 403]],
+    ['2026-12-15', [200, 200, 200, 500]],
+    ['2026-12-16', [200, 200, 200, 200]],
+  ] as Array<[string, number[]]>) for (const status of statuses) {
+    rows.push({ id: id++, at: `${day}T12:00:00.000Z`, actor: 'admin', action: 'POST /api/nodes/import', status,
+      outcome: status < 400 ? 'success' : status < 500 ? 'rejected' : 'failed' });
+  }
+  const computed = auditTrendProfileStatistics(state, { version: 1, sequence: rows.length, entries: rows }, scoreNow);
+  const scored = limitAuditTrendProfileStatisticsDays(computed, 7, null, null, 'endpoints', null, scoreNow).statistics[0];
+  assert.deepEqual(scored.reliabilityScore, { score: 83.33, sampleEntries: 12, completeDays: 6,
+    confidence: 'medium', reason: null, from: '2026-12-11', through: '2026-12-16' });
+  assert.equal(selectAuditTrendProfileStatistics([scored],
+    parseAuditTrendProfileStatisticsQuery(new URLSearchParams('minReliabilityScore=84')), scoreNow).total, 0);
+
+  const young = limitAuditTrendProfileStatisticsDays(auditTrendProfileStatistics(state, { version: 1, sequence: 1,
+    entries: [{ id: 1, at: '2026-12-17T10:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import',
+      status: 200, outcome: 'success' }] }, scoreNow), 7, null, null, 'endpoints', null, scoreNow).statistics[0];
+  assert.equal(young.reliabilityScore.score, null);
+  assert.equal(young.reliabilityScore.reason, 'no_samples');
 });
 
 test('daily outcome-rate selection counts only complete sampled days and applies exact percentage bounds', () => {

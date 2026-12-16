@@ -76,7 +76,16 @@ function parseAuditStatisticsGrouping(url: URL, scope: string): AuditStatisticsD
   return auditStatisticsDimensions.filter(dimension => requested.includes(dimension));
 }
 
-function groupedAuditStatisticsRows(entries: AuditEntry[], groupBy: AuditStatisticsDimension[], includeOutcomeRates: boolean): AuditStatisticsRow[] {
+interface GroupedAuditStatisticsOptions {
+  includeOutcomeRates: boolean;
+  minGroupCount: number | null;
+  minFailedRatePercentage: number | null;
+  rankBy: 'count' | 'failedRate' | null;
+  order: 'asc' | 'desc';
+  limit: number | null;
+}
+
+function groupedAuditStatisticsRows(entries: AuditEntry[], groupBy: AuditStatisticsDimension[], options: GroupedAuditStatisticsOptions): AuditStatisticsRow[] {
   const groups = new Map<string, AuditStatisticsRow & { counts: { success: number; rejected: number; failed: number } }>();
   for (const entry of entries) {
     const dimensions = { action: entry.action, status: entry.status, outcome: entry.outcome, day: entry.at.slice(0, 10),
@@ -91,14 +100,27 @@ function groupedAuditStatisticsRows(entries: AuditEntry[], groupBy: AuditStatist
       counts: { success: Number(entry.outcome === 'success'), rejected: Number(entry.outcome === 'rejected'),
         failed: Number(entry.outcome === 'failed') } });
   }
-  return [...groups.values()].sort((first, second) => {
+  const rows = [...groups.values()].filter(group => (options.minGroupCount === null || group.count! >= options.minGroupCount) &&
+    (options.minFailedRatePercentage === null || group.counts.failed * 100 >= options.minFailedRatePercentage * group.count!));
+  rows.sort((first, second) => {
+    if (options.rankBy === 'count') {
+      const countOrder = second.count! - first.count!;
+      if (countOrder !== 0) return countOrder * (options.order === 'desc' ? 1 : -1);
+    }
+    if (options.rankBy === 'failedRate') {
+      const rateOrder = second.counts.failed * first.count! - first.counts.failed * second.count!;
+      if (rateOrder !== 0) return rateOrder * (options.order === 'desc' ? 1 : -1);
+      const volumeOrder = second.count! - first.count!;
+      if (volumeOrder !== 0) return volumeOrder;
+    }
     for (const dimension of groupBy) {
       const firstValue = first[dimension]!, secondValue = second[dimension]!;
       if (firstValue < secondValue) return -1;
       if (firstValue > secondValue) return 1;
     }
     return 0;
-  }).map(({ counts, ...row }) => includeOutcomeRates ? { ...row, success: counts.success, rejected: counts.rejected,
+  });
+  return (options.limit === null ? rows : rows.slice(0, options.limit)).map(({ counts, ...row }) => options.includeOutcomeRates ? { ...row, success: counts.success, rejected: counts.rejected,
     failed: counts.failed, total: row.count,
     successRatePercentage: Math.round(counts.success * 10_000 / row.count!) / 100,
     rejectedRatePercentage: Math.round(counts.rejected * 10_000 / row.count!) / 100,
@@ -178,7 +200,8 @@ function decodeAuditExportCursor(value: string): AuditExportCursor {
 function exportSelectorUrl(url: URL): URL {
   const selector = new URL(url.origin + url.pathname);
   url.searchParams.forEach((value, key) => {
-    if (key !== 'cursor' && key !== 'pageSize' && key !== 'groupBy' && key !== 'includeOutcomeRates') selector.searchParams.append(key, value);
+    if (!['cursor', 'pageSize', 'groupBy', 'includeOutcomeRates', 'minGroupCount', 'minFailedRatePercentage',
+      'rankBy', 'order', 'limit'].includes(key)) selector.searchParams.append(key, value);
   });
   return selector;
 }
@@ -304,8 +327,28 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
   const groupBy = parseAuditStatisticsGrouping(url, scope);
   const outcomeRateValues = url.searchParams.getAll('includeOutcomeRates');
   const includeOutcomeRates = outcomeRateValues[0] === 'true';
+  const minGroupCountText = url.searchParams.get('minGroupCount');
+  const minGroupCount = minGroupCountText === null ? null : /^(?:[1-9]\d{0,2})$/.test(minGroupCountText)
+    ? Number(minGroupCountText) : undefined;
+  const minFailedRateText = url.searchParams.get('minFailedRatePercentage');
+  const minFailedRatePercentage = minFailedRateText === null ? null : /^(?:0|[1-9]\d?|100)$/.test(minFailedRateText)
+    ? Number(minFailedRateText) : undefined;
+  const rankByValue = url.searchParams.get('rankBy');
+  const rankBy = rankByValue === null ? null : rankByValue === 'count' || rankByValue === 'failedRate' ? rankByValue : undefined;
+  const orderValue = url.searchParams.get('order');
+  const order = orderValue === null ? 'desc' : orderValue === 'asc' || orderValue === 'desc' ? orderValue : undefined;
+  const limitText = url.searchParams.get('limit');
+  const limit = limitText === null ? null : /^(?:[1-9]\d?|1\d\d|200)$/.test(limitText) ? Number(limitText) : undefined;
   if (outcomeRateValues.length > 1 || outcomeRateValues.length === 1 && outcomeRateValues[0] !== 'true' && outcomeRateValues[0] !== 'false' ||
-      outcomeRateValues.length > 0 && (scope !== 'statistics' || groupBy === null || groupBy.includes('outcome'))) {
+      outcomeRateValues.length > 0 && (scope !== 'statistics' || groupBy === null || groupBy.includes('outcome')) ||
+      minGroupCountText !== null && (minGroupCount === undefined || minGroupCount === null || minGroupCount > AUDIT_MAX_ENTRIES ||
+        scope !== 'statistics' || groupBy === null) ||
+      minFailedRateText !== null && (minFailedRatePercentage === undefined || scope !== 'statistics' || groupBy === null ||
+        groupBy.includes('outcome') || !includeOutcomeRates) ||
+      rankByValue !== null && (rankBy === undefined || scope !== 'statistics' || groupBy === null ||
+        rankBy === 'failedRate' && (!includeOutcomeRates || groupBy.includes('outcome'))) ||
+      orderValue !== null && (order === undefined || rankBy === null) ||
+      limitText !== null && (limit === undefined || rankBy === null)) {
     throw new PublicError('审计导出结果率参数无效');
   }
   const pageSizeText = pageSizeValues[0] ?? null;
@@ -313,6 +356,13 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
     throw new PublicError('审计导出分页参数无效');
   }
   const pageSize = pageSizeText === null ? null : Number(pageSizeText);
+  const aggregation = scope === 'statistics' && groupBy !== null && (minGroupCount !== null ||
+    minFailedRatePercentage !== null || rankBy !== null || limit !== null) ? {
+      minGroupCount, minFailedRatePercentage, rankBy, order: rankBy === null ? null : order, limit,
+    } : null;
+  if (aggregation !== null && (pageSize !== null || cursorValues.length > 0)) {
+    throw new PublicError('审计统计排序筛选不支持按审计明细续页');
+  }
   const cursor = cursorValues.length ? decodeAuditExportCursor(cursorValues[0]) : null;
   const selector = exportSelectorUrl(url);
   const fingerprint = selectorFingerprint(url, format, scope);
@@ -335,11 +385,14 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
   const computedSummary = summarizeAuditEntries(entries);
   const summary = scope === 'entries' || scope === 'statistics' ? undefined : computedSummary;
   const statistics = scope === 'statistics' ? groupBy === null
-    ? auditStatisticsRows(computedSummary) : groupedAuditStatisticsRows(entries, groupBy, includeOutcomeRates) : undefined;
+    ? auditStatisticsRows(computedSummary) : groupedAuditStatisticsRows(entries, groupBy, { includeOutcomeRates,
+      minGroupCount: minGroupCount ?? null, minFailedRatePercentage: minFailedRatePercentage ?? null,
+      rankBy: rankBy ?? null, order: order ?? 'desc', limit: limit ?? null }) : undefined;
   const includesHour = groupBy?.includes('hour') ?? false;
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: AUDIT_MAX_ENTRIES, retentionDays: AUDIT_RETENTION_MS / 86_400_000, count: entries.length, completeHistory: false,
-    ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters: selected.filters, summary,
+    ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters: aggregation === null ? selected.filters : {
+      ...selected.filters, aggregation }, summary,
     ...(includeOutcomeRates ? { includeOutcomeRates: true } : {}),
     ...(page === null ? {} : { pagination: page }) };
   const rows = scope === 'summary' || scope === 'statistics' ? undefined : entries;

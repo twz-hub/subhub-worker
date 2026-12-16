@@ -94,6 +94,29 @@ test('managed statistics views produce deterministic redacted and daily-only pro
   assert.throws(() => auditTrendProfileStatisticsDownload(input, 'json', 'compact' as 'full'), /导出内容无效/);
 });
 
+test('reliability assessments survive each profile export projection', () => {
+  const base = report();
+  const reliabilityScore = { score: null, sampleEntries: 7, completeDays: 3, confidence: 'insufficient',
+    reason: 'insufficient_samples', from: '2026-12-10', through: '2026-12-12' };
+  const input = { ...base, statistics: base.statistics.map(profile => ({ ...profile, reliabilityScore })) };
+  for (const view of ['full', 'summary', 'daily', 'changes'] as const) {
+    const json = JSON.parse(auditTrendProfileStatisticsDownload(input, 'json', view).text);
+    assert.deepEqual(json.statistics[0].reliabilityScore, reliabilityScore);
+    const ndjson = auditTrendProfileStatisticsDownload(input, 'ndjson', view).text.trimEnd().split('\n')
+      .map(line => JSON.parse(line));
+    assert.deepEqual(ndjson.find(row => row.type === 'profile').reliabilityScore, reliabilityScore);
+    const csv = parseCsv(auditTrendProfileStatisticsDownload(input, 'csv', view).text);
+    const columns = csv[0];
+    const profileRow = csv.find(row => row[0] === 'profile')!;
+    assert.equal(profileRow[columns.indexOf('score_confidence')], 'insufficient');
+    assert.equal(profileRow[columns.indexOf('score_reason')], 'insufficient_samples');
+    assert.ok(csv.every(row => row.length === columns.length));
+  }
+  assert.throws(() => auditTrendProfileStatisticsDownload({ ...input, statistics: input.statistics.map(profile => ({
+    ...profile, reliabilityScore: { ...reliabilityScore, score: 101 },
+  })) }, 'json'), /导出内容无效/);
+});
+
 test('anomaly assessments remain visible in JSON, NDJSON and CSV statistics views', () => {
   const base = report();
   const anomaly = { previousPeriod: '2026-12-14', currentPeriod: '2026-12-15', outcome: 'failed',
