@@ -9,7 +9,8 @@ import { applyAuditFilterPreset, AUDIT_FILTER_PRESET_LIMITS, filterAuditFilterPr
   from '../src/audit-filter-presets';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
-const filters = { action: 'POST /api/nodes/import', outcome: 'rejected', status: 422, lookbackDays: 3 };
+const filters = { action: 'POST /api/nodes/import', actionPrefix: null, outcome: 'rejected', status: 422,
+  statusClass: null, lookbackDays: 3 };
 const create = (overrides: Record<string, unknown> = {}) => ({ action: 'create', expectedStateRevision: 0,
   id: 'failed-imports', name: 'Failed imports', filters, ...overrides });
 
@@ -133,9 +134,12 @@ test('preset fields and commands are exact, bounded and only accept audited acti
     create({ filters: { status: 99 } }),
     create({ filters: { status: 600 } }),
     create({ filters: { status: 200.5 } }),
+    create({ filters: { actionPrefix: 'POST /api/private' } }),
+    create({ filters: { action: 'POST /api/nodes/import', actionPrefix: 'POST /api/settings' } }),
+    create({ filters: { status: 422, statusClass: '5xx' } }),
     create({ filters: { lookbackDays: 0 } }),
     create({ filters: { lookbackDays: AUDIT_FILTER_PRESET_LIMITS.lookbackDays + 1 } }),
-    create({ filters: { action: null, outcome: null, status: null, lookbackDays: null } }),
+    create({ filters: { action: null, actionPrefix: null, outcome: null, status: null, statusClass: null, lookbackDays: null } }),
     create({ filters: { action: 'POST /api/settings', secret: 'never' } }),
   ]) assert.throws(() => updateAuditFilterPresets(null, command, now), /无效/);
   const state = updateAuditFilterPresets(null, create(), now)!.state;
@@ -180,6 +184,60 @@ test('preset application leaves matching explicit filters alone and rejects conf
   assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=absent'), state, now), /不存在/);
 });
 
+test('action prefixes and status classes persist, apply, filter, export and count retained audit evidence', () => {
+  const configured = updateAuditFilterPresets(null, create({ id: 'node-rejections', name: 'Node rejections',
+    filters: { actionPrefix: 'POST /api/nodes/', outcome: 'rejected', statusClass: '4xx', lookbackDays: 3 } }), now)!;
+  assert.deepEqual(configured.result.preset.filters, { action: null, actionPrefix: 'POST /api/nodes/', outcome: 'rejected',
+    status: null, statusClass: '4xx', lookbackDays: 3 });
+  const applied = applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=node-rejections&actionPrefix=POST%20%2Fapi%2F'),
+    configured.state, now);
+  assert.equal(applied.searchParams.get('actionPrefix'), 'POST /api/nodes/');
+  assert.equal(applied.searchParams.get('statusClass'), '4xx');
+  assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=node-rejections&statusClass=5xx'),
+    configured.state, now), /显式筛选冲突/);
+
+  const query = parseAuditFilterPresetListQuery(new URLSearchParams('actionPrefix=POST%20%2Fapi%2Fnodes%2F&statusClass=4xx'));
+  assert.deepEqual(query, { q: null, action: null, actionPrefix: 'POST /api/nodes/', outcome: null, status: null,
+    statusClass: '4xx', lookbackDays: null });
+  assert.deepEqual(filterAuditFilterPresets(configured.state, query, now).state.presets.map(item => item.id), ['node-rejections']);
+  assert.equal(filterAuditFilterPresets(configured.state, parseAuditFilterPresetListQuery(
+    new URLSearchParams('actionPrefix=POST%20%2Fapi%2Fsettings')), now).state.presets.length, 0);
+
+  let audit = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1_000);
+  audit = appendAuditLog(audit, { action: 'POST /api/nodes/delete', status: 500 }, now - 500);
+  audit = appendAuditLog(audit, { action: 'POST /api/settings', status: 422 }, now - 250);
+  const report = auditFilterPresetStatistics(configured.state, audit, now);
+  assert.equal(report.statistics[0].matchingEntries, 1);
+  assert.deepEqual(report.statistics[0].byStatus, [{ status: 422, count: 1 }]);
+
+  const bundle = JSON.parse(auditFilterPresetBundleDownload(configured.state,
+    parseAuditFilterPresetBundleExportQuery(new URLSearchParams('actionPrefix=POST%20%2Fapi%2Fnodes%2F&statusClass=4xx')), now).text);
+  assert.equal(bundle.presets[0].filters.actionPrefix, 'POST /api/nodes/');
+  assert.equal(bundle.presets[0].filters.statusClass, '4xx');
+  assert.throws(() => parseAuditFilterPresetListQuery(new URLSearchParams('actionPrefix=POST%20%2Fapi%2Fprivate')),
+    /查询参数无效/);
+  assert.throws(() => parseAuditFilterPresetListQuery(new URLSearchParams(
+    'actionPrefix=POST%20%2Fapi%2Fnodes&actionPrefix=POST%20%2Fapi%2Fnodes')), /查询参数无效/);
+});
+
+test('legacy v1 filters normalize new optional criteria without losing revisions', () => {
+  const created = updateAuditFilterPresets(null, create(), now)!;
+  const legacyState = structuredClone(created.state);
+  for (const preset of legacyState.presets) {
+    const { actionPrefix: _actionPrefix, statusClass: _statusClass, ...legacyFilters } = preset.filters;
+    preset.filters = legacyFilters as typeof preset.filters;
+  }
+  for (const historyEntry of legacyState.history) {
+    if (!historyEntry.preset) continue;
+    const { actionPrefix: _actionPrefix, statusClass: _statusClass, ...legacyFilters } = historyEntry.preset.filters;
+    historyEntry.preset.filters = legacyFilters as typeof historyEntry.preset.filters;
+  }
+  const read = readAuditFilterPresets(legacyState, now);
+  assert.equal(read.degraded, false);
+  assert.equal(read.state.revision, created.state.revision);
+  assert.deepEqual(read.state.presets[0].filters, filters);
+});
+
 test('multiple presets intersect exact filters and choose the narrowest relative window', () => {
   let state = updateAuditFilterPresets(null, create(), now)!.state;
   state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'recent-rejections',
@@ -207,7 +265,8 @@ test('preset listing applies strict text and exact filter criteria without mutat
   state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'server-errors',
     name: 'Server errors', filters: { status: 503 } }, now + 1)!.state;
   const query = parseAuditFilterPresetListQuery(new URLSearchParams('q=errors&status=503'));
-  assert.deepEqual(query, { q: 'errors', action: null, outcome: null, status: 503, lookbackDays: null });
+  assert.deepEqual(query, { q: 'errors', action: null, actionPrefix: null, outcome: null, status: 503,
+    statusClass: null, lookbackDays: null });
   const result = filterAuditFilterPresets(state, query, now + 2);
   assert.equal(result.degraded, false);
   assert.deepEqual(result.state.presets.map(preset => preset.id), ['server-errors']);
@@ -309,20 +368,22 @@ test('preset bundle export selects requested presets and emits stable CSV withou
   state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'unicode-errors',
     name: 'Errors, "reviewed"', filters: { action: 'POST /api/settings', status: 503 } }, now + 1)!.state;
   const query = parseAuditFilterPresetBundleExportQuery(new URLSearchParams('id=unicode-errors&format=csv'));
-  assert.deepEqual(query, { ids: ['unicode-errors'], q: null, action: null, outcome: null, status: null, lookbackDays: null, format: 'csv' });
+  assert.deepEqual(query, { ids: ['unicode-errors'], q: null, action: null, actionPrefix: null, outcome: null, status: null,
+    statusClass: null, lookbackDays: null, format: 'csv' });
   const csv = auditFilterPresetBundleDownload(state, query, now + 1);
-  assert.match(csv.text, /^\uFEFF"preset_id","preset_name","action","outcome","status","lookback_days"\r\n/);
-  assert.match(csv.text, /"unicode-errors","Errors, ""reviewed""","POST \/api\/settings","","503",""/);
+  assert.match(csv.text, /^\uFEFF"preset_id","preset_name","action","action_prefix","outcome","status","status_class","lookback_days"\r\n/);
+  assert.match(csv.text, /"unicode-errors","Errors, ""reviewed""","POST \/api\/settings","","","503","",""/);
   assert.doesNotMatch(csv.text, /failed-imports|createdAt|revision/);
   const selectedJson = auditFilterPresetBundleDownload(state,
     parseAuditFilterPresetBundleExportQuery(new URLSearchParams('id=unicode-errors')), now + 1);
   assert.deepEqual(JSON.parse(selectedJson.text), { version: 1, presets: [{ id: 'unicode-errors', name: 'Errors, "reviewed"',
-    filters: { action: 'POST /api/settings', outcome: null, status: 503, lookbackDays: null } }] });
+    filters: { action: 'POST /api/settings', actionPrefix: null, outcome: null, status: 503, statusClass: null,
+      lookbackDays: null } }] });
   assert.deepEqual(JSON.parse(auditFilterPresetBundleDownload(state,
     parseAuditFilterPresetBundleExportQuery(new URLSearchParams('q=reviewed&status=503')), now + 1).text).presets
     .map((preset: { id: string }) => preset.id), ['unicode-errors']);
-  assert.throws(() => auditFilterPresetBundleDownload(state, { ids: ['missing'], q: null, action: null, outcome: null,
-    status: null, lookbackDays: null, format: 'json' }, now + 1), /编号不存在/);
+  assert.throws(() => auditFilterPresetBundleDownload(state, { ids: ['missing'], q: null, action: null, actionPrefix: null,
+    outcome: null, status: null, statusClass: null, lookbackDays: null, format: 'json' }, now + 1), /编号不存在/);
   for (const value of ['id=', 'id=failed-imports&id=failed-imports', 'format=ndjson', 'format=csv&format=json',
     'id=%20failed-imports', 'q=errors&q=reviewed', 'status=99', 'lookbackDays=8', 'action=POST%20%2Fapi%2Fprivate']) {
     assert.throws(() => parseAuditFilterPresetBundleExportQuery(new URLSearchParams(value)), /查询参数无效/);
@@ -395,7 +456,7 @@ test('explicit replace atomically normalizes imported metadata and can intention
     bundle: replacement }, replacedAt);
   assert.deepEqual(replaced.result, { action: 'import', mode: 'replace', imported: 1 });
   assert.deepEqual(replaced.state.presets, [{ id: 'new-default', name: 'New default', filters: {
-    action: null, outcome: null, status: null, lookbackDays: 1,
+    action: null, actionPrefix: null, outcome: null, status: null, statusClass: null, lookbackDays: 1,
   }, revision: 1, createdAt: replacedAt, updatedAt: replacedAt }]);
 
   const cleared = importAuditFilterPresetBundle(replaced.state, { mode: 'replace', expectedStateRevision: 2,

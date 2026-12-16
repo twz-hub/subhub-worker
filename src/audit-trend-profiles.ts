@@ -1,5 +1,5 @@
 import { AUDIT_RETENTION_MS, isAuditedAction, normalizeAuditLog, type AuditEntry } from './audit-log';
-import { auditTrendReport, parseAuditTrendQuery, type AuditTrendQuery } from './audit-trends';
+import { auditTrendReport, parseAuditTrendQuery, type AuditTrendBucketRow, type AuditTrendCounts, type AuditTrendQuery } from './audit-trends';
 import { PublicError } from './util';
 
 export const AUDIT_TREND_PROFILE_LIMITS = Object.freeze({ profiles: 32, idLength: 64, nameLength: 80 });
@@ -50,6 +50,14 @@ export interface AuditTrendProfileListResult {
   nextOffset: number | null;
 }
 
+export interface AuditTrendProfileDailyTrend {
+  window: { bucket: 'day'; periods: number; from: string; through: string; timezone: 'UTC' };
+  series: Array<AuditTrendBucketRow & { partial: boolean }>;
+  totals: AuditTrendCounts;
+  partial: boolean;
+  coverage: ReturnType<typeof auditTrendReport>['coverage'];
+}
+
 const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const stateKeys = new Set(['version', 'revision', 'profiles']);
 const profileKeys = new Set(['id', 'name', 'query', 'revision', 'createdAt', 'updatedAt']);
@@ -79,6 +87,22 @@ function singleParam(params: URLSearchParams, key: string): string | null {
 
 function invalid(message = '审计趋势档案参数无效'): never {
   throw new PublicError(message);
+}
+
+function validateStatisticsDays(days: number): void {
+  if (!Number.isSafeInteger(days) || days < 1 || days > 7) invalid('审计趋势档案统计窗口无效');
+}
+
+export function parseAuditTrendProfileStatisticsDays(params: URLSearchParams): number {
+  let invalidParam = false;
+  params.forEach((_value, key) => {
+    if (key !== 'days' || params.getAll(key).length !== 1) invalidParam = true;
+  });
+  if (invalidParam) invalid('审计趋势档案统计参数无效');
+  const value = params.get('days');
+  if (value === null) return 7;
+  if (!/^[1-7]$/.test(value)) invalid('审计趋势档案统计窗口无效');
+  return Number(value);
 }
 
 function parseTimestamp(value: string | null): number | null {
@@ -299,6 +323,22 @@ function verifiedAuditEntrySignatures(input: unknown, nowMs: number): Set<string
   return verified;
 }
 
+function profileDailyTrend(profile: AuditTrendProfile, auditInput: unknown, nowMs: number): AuditTrendProfileDailyTrend {
+  const params = auditTrendProfileQueryParams(profile);
+  params.set('bucket', 'day');
+  params.set('periods', '7');
+  params.delete('compare');
+  const query = parseAuditTrendQuery(params, nowMs);
+  const report = auditTrendReport(auditInput, query, nowMs);
+  const series = report.series.map(row => {
+    const periodQuery = { ...query, periods: 1, from: Date.parse(row.from), through: Date.parse(row.through) };
+    const period = auditTrendReport(auditInput, periodQuery, nowMs);
+    return { ...row, partial: period.partial };
+  });
+  return { window: { ...report.window, bucket: 'day' }, series, totals: report.totals,
+    partial: series.some(row => row.partial), coverage: report.coverage };
+}
+
 export function auditTrendProfileStatistics(profileInput: unknown, auditInput: unknown, nowMs = Date.now()) {
   const profiles = readAuditTrendProfiles(profileInput, nowMs);
   const audit = normalizeAuditLog(auditInput, nowMs);
@@ -314,6 +354,7 @@ export function auditTrendProfileStatistics(profileInput: unknown, auditInput: u
     const last = matching.reduce<AuditEntry | null>((latest, entry) =>
       latest === null || entry.id > latest.id ? entry : latest, null);
     return { id: profile.id, name: profile.name, revision: profile.revision,
+      dailyTrend: profileDailyTrend(profile, auditInput, nowMs),
       window: report.window, matchingEntries: report.coverage.matchedEntries,
       byOutcome: report.totals.byOutcome, byStatus: report.totals.byStatus,
       lastMatch: last ? { id: last.id, at: last.at, action: last.action, status: last.status, outcome: last.outcome } : null,
@@ -326,6 +367,41 @@ export function auditTrendProfileStatistics(profileInput: unknown, auditInput: u
   return { scope: 'retained_audit_trend_profile_statistics' as const,
     generatedAt: new Date(nowMs).toISOString(), stateRevision: profiles.state.revision,
     degraded: profiles.degraded, auditRetainedEntries: audit.entries.length, statistics };
+}
+
+function totalDailyTrendRows(rows: Array<AuditTrendBucketRow & { partial: boolean }>): AuditTrendCounts {
+  const byOutcome = { success: 0, rejected: 0, failed: 0 };
+  const byStatus = new Map<string, number>();
+  const byAction = new Map<string, number>();
+  let total = 0;
+  for (const row of rows) {
+    total += row.total;
+    byOutcome.success += row.byOutcome.success;
+    byOutcome.rejected += row.byOutcome.rejected;
+    byOutcome.failed += row.byOutcome.failed;
+    for (const { key, count } of row.byStatus) byStatus.set(key, (byStatus.get(key) ?? 0) + count);
+    for (const { key, count } of row.byAction) byAction.set(key, (byAction.get(key) ?? 0) + count);
+  }
+  return { total, byOutcome,
+    byStatus: [...byStatus].sort(([left], [right]) => Number(left) - Number(right)).map(([key, count]) => ({ key, count })),
+    byAction: [...byAction].sort(([left], [right]) => left.localeCompare(right)).map(([key, count]) => ({ key, count })) };
+}
+
+export function limitAuditTrendProfileStatisticsDays(
+  statistics: ReturnType<typeof auditTrendProfileStatistics>, days: number,
+): ReturnType<typeof auditTrendProfileStatistics> {
+  validateStatisticsDays(days);
+  return { ...statistics, statistics: statistics.statistics.map(profile => {
+    const series = profile.dailyTrend.series.slice(-days);
+    const totals = totalDailyTrendRows(series);
+    const first = series[0];
+    const last = series[series.length - 1];
+    if (!first || !last) invalid('审计趋势档案统计窗口无效');
+    return { ...profile, dailyTrend: { ...profile.dailyTrend,
+      window: { ...profile.dailyTrend.window, periods: series.length, from: first.from, through: last.through },
+      series, totals, partial: series.some(row => row.partial),
+      coverage: { ...profile.dailyTrend.coverage, matchedEntries: totals.total } } };
+  }) };
 }
 
 function parseStoredProfile(value: unknown, nowMs: number): AuditTrendProfile | null {

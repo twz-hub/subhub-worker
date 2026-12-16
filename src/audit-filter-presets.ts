@@ -1,15 +1,18 @@
-import { auditTimeRange, isAuditedAction, normalizeAuditLog } from './audit-log';
+import { auditTimeRange, isAuditedAction, isAuditedActionPrefix, normalizeAuditLog } from './audit-log';
 import { PublicError } from './util';
 
 export const AUDIT_FILTER_PRESET_LIMITS = Object.freeze({ presets: 24, idLength: 64, nameLength: 80, lookbackDays: 7,
   bundleBytes: 16 * 1024, historyEntries: 256 });
 
 export type AuditFilterOutcome = 'success' | 'rejected' | 'failed';
+export type AuditFilterStatusClass = '2xx' | '3xx' | '4xx' | '5xx';
 
 export interface AuditFilterPresetFilters {
   action: string | null;
+  actionPrefix: string | null;
   outcome: AuditFilterOutcome | null;
   status: number | null;
+  statusClass: AuditFilterStatusClass | null;
   lookbackDays: number | null;
 }
 
@@ -47,8 +50,10 @@ export interface AuditFilterPresetsRead {
 export interface AuditFilterPresetListQuery {
   q: string | null;
   action: string | null;
+  actionPrefix: string | null;
   outcome: AuditFilterOutcome | null;
   status: number | null;
+  statusClass: AuditFilterStatusClass | null;
   lookbackDays: number | null;
 }
 
@@ -82,7 +87,7 @@ const presetKeys = new Set(['id', 'name', 'filters', 'revision', 'createdAt', 'u
 const historyEntryKeys = new Set(['id', 'stateRevision', 'action', 'recordedAt', 'preset']);
 const bundlePresetKeys = new Set(['id', 'name', 'filters']);
 const bundleKeys = new Set(['version', 'presets']);
-const filterKeys = new Set(['action', 'outcome', 'status', 'lookbackDays']);
+const filterKeys = new Set(['action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
 const commandKeys: Record<AuditFilterPresetCommand['action'], Set<string>> = {
   create: new Set(['action', 'expectedStateRevision', 'id', 'name', 'filters']),
   update: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'filters']),
@@ -108,20 +113,41 @@ function validName(value: unknown): value is string {
     value.trim() === value && value.length > 0 && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-function parseFilters(value: unknown): AuditFilterPresetFilters | null {
+function validActionPrefix(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:GET|POST|ALARM) \/api\/[A-Za-z0-9/_-]{0,120}$/.test(value) &&
+    isAuditedActionPrefix(value);
+}
+
+function validStatusClass(value: unknown): value is AuditFilterStatusClass {
+  return typeof value === 'string' && /^[2-5]xx$/.test(value);
+}
+
+export function normalizeAuditFilterPresetFilters(value: unknown): AuditFilterPresetFilters | null {
   if (!isRecord(value) || !onlyKeys(value, filterKeys)) return null;
   const action = value.action === undefined || value.action === null ? null : value.action;
+  const actionPrefix = value.actionPrefix === undefined || value.actionPrefix === null ? null : value.actionPrefix;
   const outcome = value.outcome === undefined || value.outcome === null ? null : value.outcome;
   const status = value.status === undefined || value.status === null ? null : value.status;
+  const statusClass = value.statusClass === undefined || value.statusClass === null ? null : value.statusClass;
   const lookbackDays = value.lookbackDays === undefined || value.lookbackDays === null ? null : value.lookbackDays;
   if (action !== null && (typeof action !== 'string' || !isAuditedAction(action)) ||
+      actionPrefix !== null && !validActionPrefix(actionPrefix) ||
       outcome !== null && !['success', 'rejected', 'failed'].includes(String(outcome)) ||
       status !== null && (!Number.isSafeInteger(status) || Number(status) < 100 || Number(status) > 599) ||
+      statusClass !== null && !validStatusClass(statusClass) ||
+      action !== null && actionPrefix !== null && !action.startsWith(actionPrefix) ||
+      status !== null && statusClass !== null && `${Math.floor(Number(status) / 100)}xx` !== statusClass ||
       lookbackDays !== null && (!Number.isSafeInteger(lookbackDays) || Number(lookbackDays) < 1 ||
         Number(lookbackDays) > AUDIT_FILTER_PRESET_LIMITS.lookbackDays) ||
-      action === null && outcome === null && status === null && lookbackDays === null) return null;
-  return { action: action as string | null, outcome: outcome as AuditFilterOutcome | null,
-    status: status as number | null, lookbackDays: lookbackDays as number | null };
+      action === null && actionPrefix === null && outcome === null && status === null && statusClass === null &&
+        lookbackDays === null) return null;
+  return { action: action as string | null, actionPrefix: actionPrefix as string | null,
+    outcome: outcome as AuditFilterOutcome | null, status: status as number | null,
+    statusClass: statusClass as AuditFilterStatusClass | null, lookbackDays: lookbackDays as number | null };
+}
+
+function parseFilters(value: unknown): AuditFilterPresetFilters | null {
+  return normalizeAuditFilterPresetFilters(value);
 }
 
 function parseStoredPreset(value: unknown, nowMs: number): AuditFilterPreset | null {
@@ -198,23 +224,29 @@ export function normalizeAuditFilterPresets(input: unknown, nowMs = Date.now()):
 }
 
 export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditFilterPresetListQuery {
-  const allowed = new Set(['q', 'action', 'outcome', 'status', 'lookbackDays']);
+  const allowed = new Set(['q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const q = params.get('q');
   const action = params.get('action');
+  const actionPrefix = params.get('actionPrefix');
   const outcome = params.get('outcome');
   const statusText = params.get('status');
+  const statusClass = params.get('statusClass');
   const lookbackText = params.get('lookbackDays');
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
   if (invalid || q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
-      action !== null && !isAuditedAction(action) || outcome !== null &&
+      action !== null && !isAuditedAction(action) || actionPrefix !== null && !validActionPrefix(actionPrefix) || outcome !== null &&
       outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
-      statusText !== null && status === null || lookbackText !== null && lookbackDays === null) {
+      statusText !== null && status === null || statusClass !== null && !validStatusClass(statusClass) ||
+      action !== null && actionPrefix !== null && !action.startsWith(actionPrefix) ||
+      status !== null && statusClass !== null && `${Math.floor(status / 100)}xx` !== statusClass ||
+      lookbackText !== null && lookbackDays === null) {
     throw new PublicError('审计筛选预设查询参数无效');
   }
-  return { q, action, outcome: outcome as AuditFilterOutcome | null, status, lookbackDays };
+  return { q, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null, status,
+    statusClass: statusClass as AuditFilterStatusClass | null, lookbackDays };
 }
 
 export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, nowMs = Date.now()): AuditFilterPresetStatisticsQuery {
@@ -250,8 +282,10 @@ export interface AuditFilterPresetBundleExportQuery {
   ids: string[] | null;
   q: string | null;
   action: string | null;
+  actionPrefix: string | null;
   outcome: AuditFilterOutcome | null;
   status: number | null;
+  statusClass: AuditFilterStatusClass | null;
   lookbackDays: number | null;
   format: 'json' | 'csv';
 }
@@ -259,7 +293,7 @@ export interface AuditFilterPresetBundleExportQuery {
 export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams): AuditFilterPresetBundleExportQuery {
   const ids: string[] = [];
   const formats = params.getAll('format');
-  const singletonKeys = new Set(['q', 'action', 'outcome', 'status', 'lookbackDays']);
+  const singletonKeys = new Set(['q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
   let invalid = formats.length > 1;
   params.forEach((_value, key) => {
     if (key === 'id') return;
@@ -271,31 +305,64 @@ export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams)
   }
   const q = params.get('q');
   const action = params.get('action');
+  const actionPrefix = params.get('actionPrefix');
   const outcome = params.get('outcome');
   const statusText = params.get('status');
+  const statusClass = params.get('statusClass');
   const lookbackText = params.get('lookbackDays');
   const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
   const format = formats[0] ?? 'json';
   if (invalid || ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
       q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
-      action !== null && !isAuditedAction(action) || outcome !== null &&
+      action !== null && !isAuditedAction(action) || actionPrefix !== null && !validActionPrefix(actionPrefix) || outcome !== null &&
       outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
-      statusText !== null && status === null || lookbackText !== null && lookbackDays === null ||
+      statusText !== null && status === null || statusClass !== null && !validStatusClass(statusClass) ||
+      action !== null && actionPrefix !== null && !action.startsWith(actionPrefix) ||
+      status !== null && statusClass !== null && `${Math.floor(status / 100)}xx` !== statusClass ||
+      lookbackText !== null && lookbackDays === null ||
       format !== 'json' && format !== 'csv') {
     throw new PublicError('审计筛选预设导出查询参数无效');
   }
-  return { ids: ids.length ? ids : null, q, action, outcome: outcome as AuditFilterOutcome | null,
-    status, lookbackDays, format: format as 'json' | 'csv' };
+  return { ids: ids.length ? ids : null, q, action, actionPrefix, outcome: outcome as AuditFilterOutcome | null,
+    status, statusClass: statusClass as AuditFilterStatusClass | null, lookbackDays, format: format as 'json' | 'csv' };
+}
+
+function presetMatchesActionPrefix(filters: AuditFilterPresetFilters, actionPrefix: string | null): boolean {
+  if (actionPrefix === null) return true;
+  if (filters.action !== null) return filters.action.startsWith(actionPrefix);
+  return filters.actionPrefix === null || filters.actionPrefix.startsWith(actionPrefix) ||
+    actionPrefix.startsWith(filters.actionPrefix);
+}
+
+function presetMatchesAction(filters: AuditFilterPresetFilters, action: string | null): boolean {
+  if (action === null) return true;
+  if (filters.action !== null) return filters.action === action;
+  return filters.actionPrefix !== null && action.startsWith(filters.actionPrefix);
+}
+
+function presetStatusClass(filters: AuditFilterPresetFilters): AuditFilterStatusClass | null {
+  return filters.statusClass ?? (filters.status === null ? null :
+    `${Math.floor(filters.status / 100)}xx` as AuditFilterStatusClass);
+}
+
+function presetMatchesStatus(filters: AuditFilterPresetFilters, status: number | null): boolean {
+  if (status === null) return true;
+  if (filters.status !== null) return filters.status === status;
+  return filters.statusClass !== null && `${Math.floor(status / 100)}xx` === filters.statusClass;
 }
 
 export function filterAuditFilterPresets(input: unknown, query: AuditFilterPresetListQuery, nowMs = Date.now()): AuditFilterPresetsRead {
-  if (!query || Object.keys(query).some(key => !['q', 'action', 'outcome', 'status', 'lookbackDays'].includes(key)) ||
+  if (!query || Object.keys(query).some(key => !['q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays'].includes(key)) ||
       query.q !== null && (typeof query.q !== 'string' || query.q.trim() !== query.q || !query.q.length || query.q.length > 64 ||
         /[\u0000-\u001f\u007f]/.test(query.q)) ||
-      query.action !== null && !isAuditedAction(query.action) || query.outcome !== null &&
+      query.action !== null && !isAuditedAction(query.action) || query.actionPrefix !== null && !validActionPrefix(query.actionPrefix) ||
+      query.outcome !== null &&
       query.outcome !== 'success' && query.outcome !== 'rejected' && query.outcome !== 'failed' ||
       query.status !== null && (!Number.isSafeInteger(query.status) || query.status < 100 || query.status > 599) ||
+      query.statusClass !== null && !validStatusClass(query.statusClass) ||
+      query.action !== null && query.actionPrefix !== null && !query.action.startsWith(query.actionPrefix) ||
+      query.status !== null && query.statusClass !== null && `${Math.floor(query.status / 100)}xx` !== query.statusClass ||
       query.lookbackDays !== null && (!Number.isSafeInteger(query.lookbackDays) || query.lookbackDays < 1 || query.lookbackDays > 7)) {
     throw new PublicError('审计筛选预设查询参数无效');
   }
@@ -305,9 +372,11 @@ export function filterAuditFilterPresets(input: unknown, query: AuditFilterPrese
   const presets = read.state.presets.filter(preset =>
     (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) ||
       preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
-    (query.action === null || preset.filters.action === query.action) &&
+    presetMatchesAction(preset.filters, query.action) &&
+    presetMatchesActionPrefix(preset.filters, query.actionPrefix) &&
     (query.outcome === null || preset.filters.outcome === query.outcome) &&
-    (query.status === null || preset.filters.status === query.status) &&
+    presetMatchesStatus(preset.filters, query.status) &&
+    (query.statusClass === null || presetStatusClass(preset.filters) === query.statusClass) &&
     (query.lookbackDays === null || preset.filters.lookbackDays === query.lookbackDays));
   return { ...read, state: { ...read.state, presets } };
 }
@@ -381,13 +450,18 @@ function presetBundleCsvCell(value: unknown): string {
 }
 
 export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilterPresetBundleExportQuery, nowMs = Date.now()) {
-  if (!query || Object.keys(query).some(key => !['ids', 'q', 'action', 'outcome', 'status', 'lookbackDays', 'format'].includes(key)) ||
+  if (!query || Object.keys(query).some(key => !['ids', 'q', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass',
+    'lookbackDays', 'format'].includes(key)) ||
       query.format !== 'json' && query.format !== 'csv' || query.q !== null &&
       (typeof query.q !== 'string' || query.q.trim() !== query.q || query.q.length < 1 || query.q.length > 64 ||
         /[\u0000-\u001f\u007f]/.test(query.q)) ||
       query.action !== null && (typeof query.action !== 'string' || !isAuditedAction(query.action)) ||
+      query.actionPrefix !== null && !validActionPrefix(query.actionPrefix) ||
       query.outcome !== null && query.outcome !== 'success' && query.outcome !== 'rejected' && query.outcome !== 'failed' ||
       query.status !== null && (!Number.isSafeInteger(query.status) || query.status < 100 || query.status > 599) ||
+      query.statusClass !== null && !validStatusClass(query.statusClass) ||
+      query.action !== null && query.actionPrefix !== null && !query.action.startsWith(query.actionPrefix) ||
+      query.status !== null && query.statusClass !== null && `${Math.floor(query.status / 100)}xx` !== query.statusClass ||
       query.lookbackDays !== null && (!Number.isSafeInteger(query.lookbackDays) || query.lookbackDays < 1 || query.lookbackDays > 7) ||
       query.ids !== null &&
       (!Array.isArray(query.ids) || !query.ids.length || query.ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
@@ -403,17 +477,20 @@ export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilt
   const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
   const selected = idSelected.filter(preset =>
     (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) || preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
-    (query.action === null || preset.filters.action === query.action) &&
+    presetMatchesAction(preset.filters, query.action) &&
+    presetMatchesActionPrefix(preset.filters, query.actionPrefix) &&
     (query.outcome === null || preset.filters.outcome === query.outcome) &&
-    (query.status === null || preset.filters.status === query.status) &&
+    presetMatchesStatus(preset.filters, query.status) &&
+    (query.statusClass === null || presetStatusClass(preset.filters) === query.statusClass) &&
     (query.lookbackDays === null || preset.filters.lookbackDays === query.lookbackDays));
   const selectedBundle = { version: 1 as const, presets: selected };
   if (query.format === 'json') return { format: query.format, filename: 'subhub-audit-filter-presets-v1.json',
     contentType: 'application/json; charset=utf-8', text: JSON.stringify(selectedBundle) };
-  const columns = ['preset_id', 'preset_name', 'action', 'outcome', 'status', 'lookback_days'];
+  const columns = ['preset_id', 'preset_name', 'action', 'action_prefix', 'outcome', 'status', 'status_class', 'lookback_days'];
   const row = (values: unknown[]) => values.map(presetBundleCsvCell).join(',') + '\r\n';
   const text = '\uFEFF' + row(columns) + selected.map(preset => row([preset.id, preset.name, preset.filters.action,
-    preset.filters.outcome, preset.filters.status, preset.filters.lookbackDays])).join('');
+    preset.filters.actionPrefix, preset.filters.outcome, preset.filters.status, preset.filters.statusClass,
+    preset.filters.lookbackDays])).join('');
   return { format: query.format, filename: 'subhub-audit-filter-presets.csv', contentType: 'text/csv; charset=utf-8', text };
 }
 
@@ -593,16 +670,45 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
     }
     if (!applied.searchParams.has(key)) applied.searchParams.set(key, value);
   };
+  const mergeActionPrefix = (current: string | null, next: string): string => {
+    if (current === null || next.startsWith(current)) return next;
+    if (current.startsWith(next)) return current;
+    throw new PublicError('审计筛选预设与显式筛选冲突');
+  };
+  let actionPrefix = applied.searchParams.get('actionPrefix');
+  if (applied.searchParams.getAll('actionPrefix').length > 1) throw new PublicError('审计筛选预设查询无效');
+  if (actionPrefix !== null && !validActionPrefix(actionPrefix)) throw new PublicError('审计筛选预设查询无效');
+  let statusClass: string | null = applied.searchParams.get('statusClass');
+  if (applied.searchParams.getAll('statusClass').length > 1 || statusClass !== null && !validStatusClass(statusClass)) {
+    throw new PublicError('审计筛选预设查询无效');
+  }
   let lookbackDays: number | null = null;
   for (const preset of presets) {
     if (!preset) continue;
     addFilter('action', preset.filters.action);
     addFilter('outcome', preset.filters.outcome);
     addFilter('status', preset.filters.status === null ? null : String(preset.filters.status));
+    if (preset.filters.actionPrefix !== null) actionPrefix = mergeActionPrefix(actionPrefix, preset.filters.actionPrefix);
+    if (preset.filters.statusClass !== null) {
+      if (statusClass !== null && statusClass !== preset.filters.statusClass) {
+        throw new PublicError('审计筛选预设与显式筛选冲突');
+      }
+      statusClass = preset.filters.statusClass;
+    }
     if (preset.filters.lookbackDays !== null) {
       lookbackDays = lookbackDays === null ? preset.filters.lookbackDays : Math.min(lookbackDays, preset.filters.lookbackDays);
     }
   }
+  const exactAction = applied.searchParams.get('action');
+  if (exactAction !== null && actionPrefix !== null && !exactAction.startsWith(actionPrefix)) {
+    throw new PublicError('审计筛选预设与显式筛选冲突');
+  }
+  if (actionPrefix !== null) applied.searchParams.set('actionPrefix', actionPrefix);
+  const exactStatus = applied.searchParams.get('status');
+  if (exactStatus !== null && statusClass !== null && `${Math.floor(Number(exactStatus) / 100)}xx` !== statusClass) {
+    throw new PublicError('审计筛选预设与显式筛选冲突');
+  }
+  if (statusClass !== null) applied.searchParams.set('statusClass', statusClass);
   if (lookbackDays !== null) {
     if (applied.searchParams.has('since')) throw new PublicError('审计筛选预设与显式筛选冲突');
     const since = new Date(nowMs - lookbackDays * 86_400_000).toISOString();
@@ -642,8 +748,10 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
     const matching = audit.entries.filter(entry => {
       const at = Date.parse(entry.at);
       return (preset.filters.action === null || entry.action === preset.filters.action) &&
+        (preset.filters.actionPrefix === null || entry.action.startsWith(preset.filters.actionPrefix)) &&
         (preset.filters.outcome === null || entry.outcome === preset.filters.outcome) &&
         (preset.filters.status === null || entry.status === preset.filters.status) &&
+        (preset.filters.statusClass === null || `${Math.floor(entry.status / 100)}xx` === preset.filters.statusClass) &&
         (sinceMs === null || untilMs === null || sinceMs <= untilMs) &&
         (sinceMs === null || at >= sinceMs) && (untilMs === null || at <= untilMs);
     });

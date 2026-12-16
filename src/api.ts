@@ -51,7 +51,8 @@ import { parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetListQuer
   parseAuditFilterPresetStatisticsQuery, readAuditFilterPresetHistory } from './audit-filter-presets';
 import { parseAuditFilterPresetShareListQuery, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import { parseAuditTrendQuery } from './audit-trends';
-import { auditTrendProfileQueryParams, filterAuditTrendProfiles, parseAuditTrendProfileListQuery } from './audit-trend-profiles';
+import { auditTrendProfileQueryParams, filterAuditTrendProfiles, limitAuditTrendProfileStatisticsDays,
+  parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsDays } from './audit-trend-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
 import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
@@ -997,9 +998,10 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit/trends/profiles/statistics': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (ctx.url.search) throw new PublicError('审计趋势档案统计不接受查询参数');
+    const days = parseAuditTrendProfileStatisticsDays(ctx.url.searchParams);
     return ctx.env.CLOUD?.auditTrendProfileStatistics
-      ? ok(await ctx.env.CLOUD.auditTrendProfileStatistics()) : fail('审计趋势档案统计需要云端协调器', 503);
+      ? ok(limitAuditTrendProfileStatisticsDays(await ctx.env.CLOUD.auditTrendProfileStatistics(), days))
+      : fail('审计趋势档案统计需要云端协调器', 503);
   },
   'POST /api/audit/trends/profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);

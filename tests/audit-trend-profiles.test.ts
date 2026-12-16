@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { auditTrendProfileQueryParams, auditTrendProfileStatistics, filterAuditTrendProfiles, normalizeAuditTrendProfileQuery,
-  parseAuditTrendProfileListQuery, readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+import { auditTrendProfileQueryParams, auditTrendProfileStatistics, filterAuditTrendProfiles,
+  limitAuditTrendProfileStatisticsDays, normalizeAuditTrendProfileQuery, parseAuditTrendProfileListQuery,
+  parseAuditTrendProfileStatisticsDays, readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
 const create = (overrides: Record<string, unknown> = {}) => ({ action: 'create', expectedStateRevision: 0,
@@ -170,4 +171,44 @@ test('trend profile statistics mark sequence gaps and malformed audit evidence p
   assert.deepEqual(result.statistics[0].lastMatch,
     { id: 3, at: '2026-12-16T09:00:00.000Z', action: 'POST /api/nodes/delete', status: 500, outcome: 'failed' });
   assert.doesNotMatch(JSON.stringify(result), /SENSITIVE/);
+});
+
+test('trend profile statistics expose filtered UTC daily buckets and crop them consistently', () => {
+  const state = { version: 1, revision: 1, profiles: [
+    makeProfile('rejected-imports', 'Rejected imports', { bucket: 'hour', periods: 1,
+      action: 'POST /api/nodes/import', outcome: 'rejected' }, now - 1_000),
+  ] };
+  const audit = { version: 1, sequence: 3, entries: [
+    { id: 1, at: '2026-12-10T09:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import', status: 400, outcome: 'rejected' },
+    { id: 2, at: '2026-12-12T09:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import', status: 200, outcome: 'success' },
+    { id: 3, at: '2026-12-16T09:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import', status: 422, outcome: 'rejected' },
+  ] };
+
+  const result = auditTrendProfileStatistics(state, audit, now);
+  const trend = result.statistics[0].dailyTrend;
+  assert.equal(trend.window.bucket, 'day');
+  assert.equal(trend.window.periods, 7);
+  assert.equal(trend.series.length, 7);
+  assert.equal(trend.totals.total, 2);
+  assert.deepEqual(trend.series.filter(row => row.total > 0).map(row => [row.period, row.total]), [
+    ['2026-12-10', 1], ['2026-12-16', 1],
+  ]);
+  assert.equal(trend.series.every(row => typeof row.partial === 'boolean'), true);
+
+  const recent = limitAuditTrendProfileStatisticsDays(result, 3).statistics[0].dailyTrend;
+  assert.equal(recent.window.periods, 3);
+  assert.equal(recent.window.from, '2026-12-14T00:00:00.000Z');
+  assert.equal(recent.window.through, '2026-12-16T23:59:59.999Z');
+  assert.equal(recent.series.length, 3);
+  assert.equal(recent.totals.total, 1);
+  assert.equal(recent.coverage.matchedEntries, 1);
+  assert.throws(() => limitAuditTrendProfileStatisticsDays(result, 0), /窗口无效/);
+});
+
+test('trend profile statistics day query is strict and defaults to retention maximum', () => {
+  assert.equal(parseAuditTrendProfileStatisticsDays(new URLSearchParams()), 7);
+  assert.equal(parseAuditTrendProfileStatisticsDays(new URLSearchParams('days=2')), 2);
+  for (const value of ['days=0', 'days=8', 'days=01', 'days=1&days=2', 'unexpected=1']) {
+    assert.throws(() => parseAuditTrendProfileStatisticsDays(new URLSearchParams(value)));
+  }
 });

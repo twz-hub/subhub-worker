@@ -15,7 +15,8 @@ export const EXPORT_EXECUTION_HISTORY_LIMITS = Object.freeze({
 export type ExportExecutionHistoryOutcome = 'ready' | 'review_required' | 'blocked' | 'empty';
 export type ExportExecutionHistoryReason = 'invalid_request' | 'stale_plan' | 'blocked_plan' | 'review_required' |
   'empty_selection' | 'serialization_failed' | 'rate_limited' | 'internal_error';
-export type ExportExecutionHistoryGroupDimension = 'status' | 'outcome' | 'day' | 'format' | 'reason';
+export type ExportExecutionHistoryGroupDimension = 'status' | 'outcome' | 'day' | 'format' | 'reason' |
+  'durationBand' | 'byteBand';
 export type ExportExecutionHistoryGroupBy = ExportExecutionHistoryGroupDimension |
   `${ExportExecutionHistoryGroupDimension},${ExportExecutionHistoryGroupDimension}` |
   `${ExportExecutionHistoryGroupDimension},${ExportExecutionHistoryGroupDimension},${ExportExecutionHistoryGroupDimension}`;
@@ -63,7 +64,8 @@ export interface ExportExecutionHistoryQuery {
 }
 
 const formats = new Set<ExportCompatibilityFormat>(EXPORT_COMPATIBILITY_FORMATS);
-const groupDimensions: ExportExecutionHistoryGroupDimension[] = ['status', 'outcome', 'day', 'format', 'reason'];
+const groupDimensions: ExportExecutionHistoryGroupDimension[] = ['status', 'outcome', 'day', 'format', 'reason',
+  'durationBand', 'byteBand'];
 const outcomes = new Set<ExportExecutionHistoryOutcome>(['ready', 'review_required', 'blocked', 'empty']);
 const reasons = new Set<ExportExecutionHistoryReason>(['invalid_request', 'stale_plan', 'blocked_plan', 'review_required',
   'empty_selection', 'serialization_failed', 'rate_limited', 'internal_error']);
@@ -329,6 +331,28 @@ function statisticsRow(bucket: StatisticsBucket) {
     averageDurationMs: bucket.attempts ? Math.round(bucket.durationTotal / bucket.attempts) : 0 };
 }
 
+function durationBand(durationMs: number): string {
+  if (durationMs < 10) return '0-9ms';
+  if (durationMs < 50) return '10-49ms';
+  if (durationMs < 100) return '50-99ms';
+  if (durationMs < 500) return '100-499ms';
+  if (durationMs < 1_000) return '500-999ms';
+  if (durationMs < 5_000) return '1-4s';
+  if (durationMs < 60_000) return '5-59s';
+  return '60s+';
+}
+
+function byteBand(bytes: number | null): string {
+  if (bytes === null) return 'unavailable';
+  if (bytes < 1_024) return '0-1023B';
+  if (bytes < 16_384) return '1-15KiB';
+  if (bytes < 65_536) return '16-63KiB';
+  if (bytes < 262_144) return '64-255KiB';
+  if (bytes < 1_048_576) return '256-1023KiB';
+  if (bytes < 16_777_216) return '1-15MiB';
+  return '16MiB+';
+}
+
 function addStatistics(bucket: StatisticsBucket, entry: ExportExecutionHistoryEntry) {
   bucket.attempts++;
   bucket[entry.status]++;
@@ -446,6 +470,10 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
         dimension === 'status' ? entry.status : dimension === 'outcome' ? entry.outcome :
           dimension === 'day' ? statisticsDay : dimension === 'format' ? entry.format : entry.reason ?? 'completed'])) as
         Record<string, string>;
+      for (const dimension of selectedGroupDimensions) {
+        if (dimension === 'durationBand') dimensionValues[dimension] = durationBand(entry.durationMs);
+        if (dimension === 'byteBand') dimensionValues[dimension] = byteBand(entry.bytes);
+      }
       const key = selectedGroupDimensions.length === 1 ? dimensionValues[selectedGroupDimensions[0]] :
         JSON.stringify(dimensionValues);
       const grouped = groupedBuckets.get(key) ?? { key,

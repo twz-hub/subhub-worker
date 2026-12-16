@@ -85,8 +85,20 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal(statistics.statistics[0].id, 'failed-imports');
   assert.equal(statistics.statistics[0].matchingEntries, 1);
   assert.deepEqual(statistics.statistics[0].byOutcome, { success: 0, rejected: 1, failed: 0 });
+  assert.equal(statistics.statistics[0].dailyTrend.window.periods, 7);
+  assert.equal(statistics.statistics[0].dailyTrend.series.length, 7);
+  assert.equal(statistics.statistics[0].dailyTrend.totals.total, 1);
   assert.equal(statistics.statistics[0].lastMatch.action, 'POST /api/nodes/import');
   assert.doesNotMatch(JSON.stringify(statistics), /private|session|cookie/i);
+  const oneDayStatistics = await admin.read('/api/audit/trends/profiles/statistics?days=1');
+  assert.equal(oneDayStatistics.status, 200);
+  const oneDay = await oneDayStatistics.json() as any;
+  assert.equal(oneDay.statistics[0].dailyTrend.window.periods, 1);
+  assert.equal(oneDay.statistics[0].dailyTrend.series.length, 1);
+  assert.equal(oneDay.statistics[0].dailyTrend.totals.total, 1);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?days=0')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?days=1&days=2')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?unknown=1')).status, 400);
 
   const applied = await admin.read('/api/audit/trends?profileId=failed-imports');
   assert.equal(applied.status, 200);

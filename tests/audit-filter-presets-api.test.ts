@@ -133,7 +133,7 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.match(bundleResponse.headers.get('Content-Disposition') || '', /subhub-audit-filter-presets-v1\.json/);
   assert.equal(bundleResponse.headers.get('X-Subhub-Preset-Bundle-Bytes'), String(Buffer.byteLength(await bundleResponse.clone().text())));
   const bundle = await bundleResponse.json() as any;
-  assert.deepEqual(bundle.presets[0].filters, create.filters);
+  assert.deepEqual(bundle.presets[0].filters, { ...create.filters, actionPrefix: null, statusClass: null });
   assert.equal('revision' in bundle.presets[0], false);
   const selectedCsv = await admin.read('/api/audit/filter-presets/export?id=failed-imports&action=POST%20%2Fapi%2Fnodes%2Fimport&status=422&format=csv');
   assert.equal(selectedCsv.status, 200);

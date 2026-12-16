@@ -1,5 +1,5 @@
-import { isAuditedAction } from './audit-log';
-import { AUDIT_FILTER_PRESET_LIMITS, type AuditFilterOutcome, type AuditFilterPresetBundle, type AuditFilterPresetFilters } from './audit-filter-presets';
+import { AUDIT_FILTER_PRESET_LIMITS, normalizeAuditFilterPresetFilters, type AuditFilterPresetBundle,
+  type AuditFilterPresetFilters } from './audit-filter-presets';
 import { PublicError, randomHex, safeEqual, sha256 } from './util';
 
 export const AUDIT_FILTER_PRESET_SHARE_LIMITS = Object.freeze({
@@ -73,6 +73,9 @@ export interface AuditFilterPresetShareListQuery {
   createdThrough: string | null;
   usedCountMin: number | null;
   usedCountMax: number | null;
+  lastAction: AuditFilterPresetShareEvent['action'] | null;
+  lastActivityFrom: string | null;
+  lastActivityThrough: string | null;
 }
 
 export interface AuditFilterPresetShareStatisticsQuery {
@@ -103,7 +106,6 @@ const shareEventKeys = new Set(['action', 'shareId', 'at', 'maxUses', 'remaining
 const shareUpdatedEventKeys = new Set([...shareEventKeys, 'expiresAt']);
 const bundleKeys = new Set(['version', 'presets']);
 const bundlePresetKeys = new Set(['id', 'name', 'filters']);
-const filterKeys = new Set(['action', 'outcome', 'status', 'lookbackDays']);
 const commandKeys: Record<AuditFilterPresetShareCommand['action'], Set<string>> = {
   create: new Set(['action', 'expectedStateRevision', 'bundle', 'ttlMinutes', 'maxUses']),
   update: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'shareId', 'expiresAt', 'maxUses']),
@@ -113,7 +115,6 @@ const commandKeys: Record<AuditFilterPresetShareCommand['action'], Set<string>> 
 const revokeTargetKeys = new Set(['shareId', 'expectedRevision']);
 const shareIdPattern = /^[0-9a-f]{32}$/;
 const tokenPattern = /^[0-9a-f]{64}$/;
-const outcomes = new Set<AuditFilterOutcome>(['success', 'rejected', 'failed']);
 const DAY_MS = 86_400_000;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -138,22 +139,6 @@ function validName(value: unknown): value is string {
     value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-function normalizeFilters(value: unknown): AuditFilterPresetFilters | null {
-  if (!isRecord(value) || !exactKeys(value, filterKeys)) return null;
-  const action = value.action === undefined || value.action === null ? null : value.action;
-  const outcome = value.outcome === undefined || value.outcome === null ? null : value.outcome;
-  const status = value.status === undefined || value.status === null ? null : value.status;
-  const lookbackDays = value.lookbackDays === undefined || value.lookbackDays === null ? null : value.lookbackDays;
-  if (action !== null && (typeof action !== 'string' || !isAuditedAction(action)) ||
-      outcome !== null && (typeof outcome !== 'string' || !outcomes.has(outcome as AuditFilterOutcome)) ||
-      status !== null && (!isSafeInteger(status) || status < 100 || status > 599) ||
-      lookbackDays !== null && (!isSafeInteger(lookbackDays) || lookbackDays < 1 ||
-        lookbackDays > AUDIT_FILTER_PRESET_LIMITS.lookbackDays) ||
-      action === null && outcome === null && status === null && lookbackDays === null) return null;
-  return { action: action as string | null, outcome: outcome as AuditFilterOutcome | null,
-    status: status as number | null, lookbackDays: lookbackDays as number | null };
-}
-
 function serializedBytes(value: unknown): number {
   try {
     const serialized = JSON.stringify(value);
@@ -171,7 +156,7 @@ function normalizeBundle(value: unknown): AuditFilterPresetShareBundle | null {
   for (const candidate of value.presets) {
     if (!isRecord(candidate) || !exactKeys(candidate, bundlePresetKeys) || !validId(candidate.id) ||
         !validName(candidate.name) || presets.some(preset => preset.id === candidate.id)) return null;
-    const filters = normalizeFilters(candidate.filters);
+    const filters = normalizeAuditFilterPresetFilters(candidate.filters);
     if (!filters) return null;
     presets.push({ id: candidate.id, name: candidate.name, filters });
   }
@@ -217,7 +202,7 @@ function appendEvent(state: AuditFilterPresetShareState, event: AuditFilterPrese
   return { events, historyTruncatedThrough };
 }
 
-function validShare(value: unknown, nowMs: number): value is AuditFilterPresetShare {
+function normalizeShare(value: unknown, nowMs: number): AuditFilterPresetShare | null {
   if (!isRecord(value) || !exactKeys(value, shareKeys) || value.version !== 1 ||
       typeof value.shareId !== 'string' || !shareIdPattern.test(value.shareId) ||
       typeof value.tokenHash !== 'string' || !tokenPattern.test(value.tokenHash) ||
@@ -227,10 +212,14 @@ function validShare(value: unknown, nowMs: number): value is AuditFilterPresetSh
       !isSafeInteger(value.maxUses) || value.maxUses < 1 || value.maxUses > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses ||
       !isSafeInteger(value.usedCount) || value.usedCount < 0 || value.usedCount > value.maxUses ||
       value.revokedAt !== null && (!isSafeInteger(value.revokedAt) || value.revokedAt < value.createdAt ||
-        value.revokedAt > nowMs) || !isSafeInteger(value.revision) || value.revision < 1) return false;
+      value.revokedAt > nowMs) || !isSafeInteger(value.revision) || value.revision < 1) return null;
   const ttlMinutes = (value.expiresAt - value.createdAt) / 60_000;
-  if (!Number.isInteger(ttlMinutes) || ttlMinutes < AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes) return false;
-  return normalizeBundle(value.bundle) !== null;
+  if (!Number.isInteger(ttlMinutes) || ttlMinutes < AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes) return null;
+  const bundle = normalizeBundle(value.bundle);
+  if (!bundle) return null;
+  return { version: 1, shareId: value.shareId, tokenHash: value.tokenHash, bundle,
+    createdAt: value.createdAt, expiresAt: value.expiresAt, maxUses: value.maxUses,
+    usedCount: value.usedCount, revokedAt: value.revokedAt, revision: value.revision };
 }
 
 export function readAuditFilterPresetShares(input: unknown, nowMs = Date.now(), writing = false): AuditFilterPresetShareRead {
@@ -261,16 +250,17 @@ export function readAuditFilterPresetShares(input: unknown, nowMs = Date.now(), 
   const shares: AuditFilterPresetShare[] = [];
   let expired = 0;
   for (const candidate of input.shares) {
-    if (!validShare(candidate, nowMs) || Number(candidate.revision) > Number(input.revision) ||
-        shares.some(share => share.shareId === candidate.shareId || share.tokenHash === candidate.tokenHash)) {
+    const share = normalizeShare(candidate, nowMs);
+    if (!share || share.revision > Number(input.revision) ||
+        shares.some(existing => existing.shareId === share.shareId || existing.tokenHash === share.tokenHash)) {
       if (writing) invalid('预设分享存储版本不兼容或已损坏');
       return { state: emptyState(), degraded: true, expired };
     }
-    if (candidate.expiresAt <= nowMs) {
+    if (share.expiresAt <= nowMs) {
       expired++;
       continue;
     }
-    shares.push({ ...candidate, bundle: cloneBundle(candidate.bundle) });
+    shares.push(share);
   }
   return { state: { version: 2, revision: Number(input.revision), shares, events,
     historyTruncatedThrough: current ? input.historyTruncatedThrough as number | null : nowMs }, degraded: false, expired };
@@ -286,7 +276,8 @@ export function auditFilterPresetShareListing(input: unknown, nowMs = Date.now()
   query?: AuditFilterPresetShareListQuery) {
   const read = readAuditFilterPresetShares(input, nowMs);
   return { stateRevision: read.state.revision, degraded: read.degraded, expired: read.expired,
-    shares: listAuditFilterPresetShares(input, nowMs, query) };
+    historyPartial: read.degraded || read.state.historyTruncatedThrough !== null,
+    shares: listSharesFromState(read.state, nowMs, query) };
 }
 
 function parseShareListTimestamp(value: string | null, nowMs: number): string | null {
@@ -299,7 +290,8 @@ function parseShareListTimestamp(value: string | null, nowMs: number): string | 
 
 function parseAuditFilterPresetShareListQueryAt(params: URLSearchParams, nowMs: number): AuditFilterPresetShareListQuery {
   const allowed = new Set(['q', 'status', 'minRemainingUses', 'expiresWithinMinutes',
-    'createdFrom', 'createdThrough', 'usedCountMin', 'usedCountMax']);
+    'createdFrom', 'createdThrough', 'usedCountMin', 'usedCountMax', 'lastAction', 'lastActivityFrom',
+    'lastActivityThrough']);
   let invalidQuery = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalidQuery = true; });
   const q = params.get('q');
@@ -310,6 +302,9 @@ function parseAuditFilterPresetShareListQueryAt(params: URLSearchParams, nowMs: 
   const createdThroughText = params.get('createdThrough');
   const usedCountMinText = params.get('usedCountMin');
   const usedCountMaxText = params.get('usedCountMax');
+  const lastAction = params.get('lastAction');
+  const lastActivityFromText = params.get('lastActivityFrom');
+  const lastActivityThroughText = params.get('lastActivityThrough');
   const minRemainingUses = remainingText === null ? null : /^(?:0|[1-9]\d{0,1})$/.test(remainingText)
     ? Number(remainingText) : null;
   const expiresWithinMinutes = expiryText === null ? null : /^(?:[1-9]\d{0,3}|[1-9]\d{4})$/.test(expiryText)
@@ -320,6 +315,8 @@ function parseAuditFilterPresetShareListQueryAt(params: URLSearchParams, nowMs: 
     ? Number(usedCountMinText) : null;
   const usedCountMax = usedCountMaxText === null ? null : /^(?:0|[1-9]\d?)$/.test(usedCountMaxText)
     ? Number(usedCountMaxText) : null;
+  const lastActivityFrom = parseShareListTimestamp(lastActivityFromText, nowMs);
+  const lastActivityThrough = parseShareListTimestamp(lastActivityThroughText, nowMs);
   if (invalidQuery || q !== null && (!/^[0-9a-f]{1,32}$/.test(q) || q.trim() !== q) ||
       status !== null && status !== 'active' && status !== 'revoked' && status !== 'exhausted' ||
       remainingText !== null && (minRemainingUses === null || minRemainingUses > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) ||
@@ -329,11 +326,17 @@ function parseAuditFilterPresetShareListQueryAt(params: URLSearchParams, nowMs: 
         Date.parse(createdFrom) > Date.parse(createdThrough) ||
       usedCountMinText !== null && (usedCountMin === null || usedCountMin > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) ||
       usedCountMaxText !== null && (usedCountMax === null || usedCountMax > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) ||
-      usedCountMin !== null && usedCountMax !== null && usedCountMin > usedCountMax) {
+      usedCountMin !== null && usedCountMax !== null && usedCountMin > usedCountMax ||
+      lastAction !== null && lastAction !== 'created' && lastAction !== 'redeemed' && lastAction !== 'revoked' &&
+        lastAction !== 'updated' || lastActivityFromText !== null && lastActivityFrom === null ||
+      lastActivityThroughText !== null && lastActivityThrough === null ||
+      lastActivityFrom !== null && lastActivityThrough !== null &&
+        Date.parse(lastActivityFrom) > Date.parse(lastActivityThrough)) {
     invalid('预设分享查询参数无效');
   }
   return { q, status: status as AuditFilterPresetShareListQuery['status'], minRemainingUses, expiresWithinMinutes,
-    createdFrom, createdThrough, usedCountMin, usedCountMax };
+    createdFrom, createdThrough, usedCountMin, usedCountMax,
+    lastAction: lastAction as AuditFilterPresetShareListQuery['lastAction'], lastActivityFrom, lastActivityThrough };
 }
 
 export function parseAuditFilterPresetShareListQuery(params: URLSearchParams, nowMs = Date.now()): AuditFilterPresetShareListQuery {
@@ -344,8 +347,11 @@ function validListQuery(query: AuditFilterPresetShareListQuery, nowMs: number): 
   if (!isRecord(query)) return false;
   const createdFrom = query.createdFrom === null ? null : parseShareListTimestamp(query.createdFrom, nowMs);
   const createdThrough = query.createdThrough === null ? null : parseShareListTimestamp(query.createdThrough, nowMs);
+  const lastActivityFrom = query.lastActivityFrom === null ? null : parseShareListTimestamp(query.lastActivityFrom, nowMs);
+  const lastActivityThrough = query.lastActivityThrough === null ? null : parseShareListTimestamp(query.lastActivityThrough, nowMs);
   return exactKeys(query, new Set(['q', 'status', 'minRemainingUses', 'expiresWithinMinutes',
-    'createdFrom', 'createdThrough', 'usedCountMin', 'usedCountMax'])) &&
+    'createdFrom', 'createdThrough', 'usedCountMin', 'usedCountMax', 'lastAction', 'lastActivityFrom',
+    'lastActivityThrough'])) &&
     (query.q === null || typeof query.q === 'string' && /^[0-9a-f]{1,32}$/.test(query.q)) &&
     (query.status === null || query.status === 'active' || query.status === 'revoked' || query.status === 'exhausted') &&
     (query.minRemainingUses === null || isSafeInteger(query.minRemainingUses) && query.minRemainingUses >= 0 &&
@@ -358,19 +364,44 @@ function validListQuery(query: AuditFilterPresetShareListQuery, nowMs: number): 
       query.usedCountMin <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) &&
     (query.usedCountMax === null || isSafeInteger(query.usedCountMax) && query.usedCountMax >= 0 &&
       query.usedCountMax <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) &&
-    (query.usedCountMin === null || query.usedCountMax === null || query.usedCountMin <= query.usedCountMax);
+    (query.usedCountMin === null || query.usedCountMax === null || query.usedCountMin <= query.usedCountMax) &&
+    (query.lastAction === null || query.lastAction === 'created' || query.lastAction === 'redeemed' ||
+      query.lastAction === 'revoked' || query.lastAction === 'updated') &&
+    (query.lastActivityFrom === null || lastActivityFrom !== null) &&
+    (query.lastActivityThrough === null || lastActivityThrough !== null) &&
+    (lastActivityFrom === null || lastActivityThrough === null ||
+      Date.parse(lastActivityFrom) <= Date.parse(lastActivityThrough));
 }
 
-export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now(),
+function latestActivity(state: AuditFilterPresetShareState, shareId: string) {
+  let at = -1;
+  let action: AuditFilterPresetShareEvent['action'] | null = null;
+  let ambiguous = false;
+  for (const event of state.events) {
+    if (event.shareId !== shareId) continue;
+    if (event.at > at) {
+      at = event.at;
+      action = event.action;
+      ambiguous = false;
+    } else if (event.at === at) {
+      action = null;
+      ambiguous = true;
+    }
+  }
+  return { at, action, ambiguous };
+}
+
+function listSharesFromState(state: AuditFilterPresetShareState, nowMs: number,
   query?: AuditFilterPresetShareListQuery): AuditFilterPresetShareView[] {
   if (!validNow(nowMs) || query !== undefined && !validListQuery(query, nowMs)) invalid('预设分享查询参数无效');
-  const read = readAuditFilterPresetShares(input, nowMs);
-  if (read.degraded) return [];
   const needle = query?.q ?? null;
-  return read.state.shares.filter(share => {
+  const activityFiltered = query?.lastAction !== null && query?.lastAction !== undefined ||
+    query?.lastActivityFrom !== null && query?.lastActivityFrom !== undefined ||
+    query?.lastActivityThrough !== null && query?.lastActivityThrough !== undefined;
+  return state.shares.filter(share => {
     const remainingUses = share.maxUses - share.usedCount;
     const status = share.revokedAt !== null ? 'revoked' : remainingUses === 0 ? 'exhausted' : 'active';
-    return (needle === null || share.shareId.startsWith(needle)) &&
+    const matchesShare = (needle === null || share.shareId.startsWith(needle)) &&
       (query?.status === null || query?.status === undefined || status === query.status) &&
       (query?.minRemainingUses === null || query?.minRemainingUses === undefined ||
         remainingUses >= query.minRemainingUses) &&
@@ -380,7 +411,29 @@ export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now(),
       (query?.createdThrough === null || query?.createdThrough === undefined || share.createdAt <= Date.parse(query.createdThrough)) &&
       (query?.usedCountMin === null || query?.usedCountMin === undefined || share.usedCount >= query.usedCountMin) &&
       (query?.usedCountMax === null || query?.usedCountMax === undefined || share.usedCount <= query.usedCountMax);
+    if (!matchesShare) return false;
+    if (!activityFiltered) return true;
+    const activity = latestActivity(state, share.shareId);
+    if (activity.at < 0 || state.historyTruncatedThrough !== null && activity.at <= state.historyTruncatedThrough ||
+        query?.lastAction !== null && query?.lastAction !== undefined &&
+          (activity.ambiguous || activity.action !== query.lastAction) ||
+        query?.lastActivityFrom !== null && query?.lastActivityFrom !== undefined &&
+          activity.at < Date.parse(query.lastActivityFrom) ||
+        query?.lastActivityThrough !== null && query?.lastActivityThrough !== undefined &&
+          activity.at > Date.parse(query.lastActivityThrough)) return false;
+    return true;
   }).map(view);
+}
+
+export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now(),
+  query?: AuditFilterPresetShareListQuery): AuditFilterPresetShareView[] {
+  if (!validNow(nowMs)) invalid('预设分享查询参数无效');
+  const read = readAuditFilterPresetShares(input, nowMs);
+  if (read.degraded) {
+    if (query !== undefined && !validListQuery(query, nowMs)) invalid('预设分享查询参数无效');
+    return [];
+  }
+  return listSharesFromState(read.state, nowMs, query);
 }
 
 export function parseAuditFilterPresetShareStatisticsQuery(params: URLSearchParams): AuditFilterPresetShareStatisticsQuery {

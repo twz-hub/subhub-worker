@@ -20,6 +20,8 @@ import {
 const now = Date.parse('2026-12-16T12:00:00.000Z');
 const bundle = { version: 1 as const, presets: [{ id: 'failed-imports', name: 'Failed imports',
   filters: { action: 'POST /api/nodes/import', outcome: 'rejected' as const, status: 422, lookbackDays: 3 } }] };
+const normalizedBundle = { version: 1 as const, presets: [{ id: 'failed-imports', name: 'Failed imports',
+  filters: { ...bundle.presets[0].filters, actionPrefix: null, statusClass: null } }] };
 
 async function created(overrides: Record<string, unknown> = {}) {
   return createAuditFilterPresetShare(null, {
@@ -54,7 +56,7 @@ test('create stores only a token hash and returns one-time bearer token separate
 test('bundle normalization is portable and excludes source metadata or audit content', async () => {
   const result = await created();
   const portable = shareAuditFilterPresetBundle(result.state.shares[0].bundle);
-  assert.deepEqual(portable, bundle);
+  assert.deepEqual(portable, normalizedBundle);
   assert.notEqual(portable, result.state.shares[0].bundle);
   assert.equal(isAuditFilterPresetShareBundle(portable), true);
   assert.equal(JSON.stringify(result.state).includes('AuditEntry'), false);
@@ -69,7 +71,7 @@ test('redeem atomically increments use count and returns a cloned bundle', async
   assert.equal(first.state.revision, 2);
   assert.equal(first.share.usedCount, 1);
   assert.equal(first.share.remainingUses, 1);
-  assert.deepEqual(first.bundle, bundle);
+  assert.deepEqual(first.bundle, normalizedBundle);
   assert.notEqual(first.bundle, result.state.shares[0].bundle);
   first.bundle.presets[0].name = 'mutated local copy';
   assert.equal(first.state.shares[0].bundle.presets[0].name, 'Failed imports');
@@ -77,6 +79,53 @@ test('redeem atomically increments use count and returns a cloned bundle', async
   assert.equal(second.share.usedCount, 2);
   assert.equal(second.share.remainingUses, 0);
   await assert.rejects(() => redeemAuditFilterPresetShare(second.state, result.token, now + 3), /无效或已失效/);
+});
+
+test('shared bundles round-trip action prefixes and status classes through creation and redemption', async () => {
+  const richBundle = { version: 1 as const, presets: [{ id: 'node-import-errors', name: 'Node import errors',
+    filters: { action: 'POST /api/nodes/import', actionPrefix: 'POST /api/nodes', outcome: 'rejected' as const,
+      status: 422, statusClass: '4xx' as const, lookbackDays: 3 } }] };
+  const result = await created({ bundle: richBundle });
+  assert.deepEqual(shareAuditFilterPresetBundle(result.state.shares[0].bundle), richBundle);
+  const redeemed = await redeemAuditFilterPresetShare(result.state, result.token, now + 1);
+  assert.deepEqual(redeemed.bundle, richBundle);
+
+  const invalidBundles = [
+    { ...richBundle, presets: [{ ...richBundle.presets[0], filters: { ...richBundle.presets[0].filters,
+      actionPrefix: 'POST /api/not-audited-route' } }] },
+    { ...richBundle, presets: [{ ...richBundle.presets[0], filters: { ...richBundle.presets[0].filters,
+      actionPrefix: 'GET /api/nodes' } }] },
+    { ...richBundle, presets: [{ ...richBundle.presets[0], filters: { ...richBundle.presets[0].filters,
+      statusClass: '6xx' } }] },
+    { ...richBundle, presets: [{ ...richBundle.presets[0], filters: { ...richBundle.presets[0].filters,
+      statusClass: '5xx' } }] },
+    { ...richBundle, presets: [{ ...richBundle.presets[0], filters: { ...richBundle.presets[0].filters,
+      unexpected: true } }] },
+  ];
+  for (const invalidBundle of invalidBundles) {
+    assert.equal(isAuditFilterPresetShareBundle(invalidBundle), false);
+    await assert.rejects(() => created({ bundle: invalidBundle }), /导入包无效/);
+  }
+});
+
+test('legacy v1 bundles and persisted share states normalize newly added filter fields', async () => {
+  const legacyBundle = { version: 1 as const, presets: [{ id: 'legacy-node-errors', name: 'Legacy errors',
+    filters: { action: 'POST /api/nodes/import', outcome: 'rejected' as const, status: 422, lookbackDays: 3 } }] };
+  const createdLegacy = await created({ bundle: legacyBundle });
+  const expected = { version: 1 as const, presets: [{ id: 'legacy-node-errors', name: 'Legacy errors',
+    filters: { ...legacyBundle.presets[0].filters, actionPrefix: null, statusClass: null } }] };
+  assert.deepEqual(createdLegacy.state.shares[0].bundle, expected);
+
+  const oldShare = structuredClone(createdLegacy.state.shares[0]);
+  const oldFilters = oldShare.bundle.presets[0].filters as Record<string, unknown>;
+  delete oldFilters.actionPrefix;
+  delete oldFilters.statusClass;
+  const oldState = { version: 1, revision: createdLegacy.state.revision, shares: [oldShare] };
+  const migrated = readAuditFilterPresetShares(oldState, now + 1);
+  assert.equal(migrated.degraded, false);
+  assert.deepEqual(migrated.state.shares[0].bundle, expected);
+  const redeemed = await redeemAuditFilterPresetShare(migrated.state, createdLegacy.token, now + 2);
+  assert.deepEqual(redeemed.bundle, expected);
 });
 
 test('redeem rejects malformed, unknown, revoked, expired and replayed tokens', async () => {
@@ -233,10 +282,10 @@ test('share management listing exposes the global revision even when filters mat
   const result = await created();
   const listing = auditFilterPresetShareListing(result.state, now,
     parseAuditFilterPresetShareListQuery(new URLSearchParams('status=revoked')));
-  assert.deepEqual(listing, { stateRevision: 1, degraded: false, expired: 0, shares: [] });
+  assert.deepEqual(listing, { stateRevision: 1, degraded: false, expired: 0, historyPartial: false, shares: [] });
   assert.doesNotMatch(JSON.stringify(auditFilterPresetShareListing(result.state, now)), /token|"bundle"|"filters"/);
   const expired = auditFilterPresetShareListing(result.state, now + 60 * 60_000);
-  assert.deepEqual(expired, { stateRevision: 1, degraded: false, expired: 1, shares: [] });
+  assert.deepEqual(expired, { stateRevision: 1, degraded: false, expired: 1, historyPartial: false, shares: [] });
   assert.equal(auditFilterPresetShareListing({ version: 99 }, now).degraded, true);
 });
 
@@ -383,6 +432,21 @@ test('share list filters inclusive creation timestamps and use-count ranges in i
     [now + 3, 0], [now + 1, 1],
   ]);
   assert.doesNotMatch(JSON.stringify(listing), /token|"bundle"|"filters"/);
+
+  const eventTimestamp = (at: number) => encodeURIComponent(new Date(at).toISOString());
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5,
+    query(`lastAction=redeemed&lastActivityFrom=${eventTimestamp(now + 2)}&lastActivityThrough=${eventTimestamp(now + 2)}&status=exhausted`))
+    .map(share => share.shareId), [exhaustedCreated.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5, query('lastAction=revoked'))
+    .map(share => share.shareId), [revokedCreated.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5, query('lastAction=created'))
+    .map(share => share.shareId), [active.share.shareId]);
+
+  const truncated = { ...revoked.state, historyTruncatedThrough: now + 2 };
+  const partialListing = auditFilterPresetShareListing(truncated, now + 5, query('lastAction=revoked'));
+  assert.equal(partialListing.historyPartial, true);
+  assert.deepEqual(partialListing.shares.map(share => share.shareId), [revokedCreated.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(truncated, now + 5, query('lastAction=redeemed')), []);
 });
 
 test('share list query rejects duplicate, unknown, malformed and unbounded selectors', () => {
@@ -393,7 +457,10 @@ test('share list query rejects duplicate, unknown, malformed and unbounded selec
     'createdFrom=2026-12-16T12%3A00%3A00.000Z&createdFrom=2026-12-16T12%3A00%3A00.000Z',
     'createdFrom=2026-12-16T12%3A00%3A01.000Z&createdThrough=2026-12-16T12%3A00%3A00.000Z',
     'usedCountMin=33', 'usedCountMax=33', 'usedCountMin=01', 'usedCountMax=-1',
-    'usedCountMin=3&usedCountMax=2', 'usedCountMin=2&usedCountMin=2']) {
+    'usedCountMin=3&usedCountMax=2', 'usedCountMin=2&usedCountMin=2', 'lastAction=unknown',
+    'lastAction=created&lastAction=updated', 'lastActivityFrom=', 'lastActivityThrough=2026-12-16T12%3A00%3A01.000Z',
+    'lastActivityFrom=2026-12-16T12%3A00%3A01.000Z&lastActivityThrough=2026-12-16T12%3A00%3A00.000Z',
+    'lastActivityFrom=2026-12-16T12%3A00%3A00Z']) {
     assert.throws(() => parseAuditFilterPresetShareListQuery(new URLSearchParams(value), now), /查询参数无效/);
   }
   assert.throws(() => listAuditFilterPresetShares(null, now, { q: null, status: 'expired' as never,
