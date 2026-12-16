@@ -510,6 +510,33 @@
 .source-card-share-filter-views :is(p, span) { overflow-wrap: anywhere; }
 .source-card-share-filter-views .source-card-share-registry-controls { grid-column: 1 / -1; }
 .source-card-share-filter-views :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.source-card-trend-preset-compare, .source-card-share-filter-bundle { display: grid; gap: 8px; min-width: 0; margin: 8px 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-trend-preset-compare legend, .source-card-share-filter-bundle > summary { color: var(--text); font-weight: 700; }
+.source-card-trend-preset-compare > p, .source-card-share-filter-bundle > p,
+.source-card-trend-preset-compare [role="status"], .source-card-share-filter-bundle [role="status"] { margin: 0; color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
+.source-card-trend-preset-compare [data-source-card-read="template-trend-preset-compare-choices"],
+.source-card-share-filter-bundle [data-source-card-read*="filter-bundle-export-choices"] { display: grid; gap: 6px; min-width: 0; }
+.source-card-trend-preset-compare label, .source-card-share-filter-bundle label { display: flex; align-items: flex-start; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.source-card-trend-preset-compare label input, .source-card-share-filter-bundle label input { flex: 0 0 auto; margin-top: 3px; }
+.source-card-trend-preset-compare [role="region"] { max-width: 100%; overflow: auto; }
+.source-card-trend-preset-compare table { width: 100%; border-collapse: collapse; text-align: left; }
+.source-card-trend-preset-compare :is(th, td) { padding: 6px; border: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+.source-card-trend-preset-compare th { color: var(--text); }
+.source-card-share-filter-bundle textarea { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; min-height: 96px; font: inherit; overflow-wrap: anywhere; }
+.source-card-share-filter-bundle [role="region"] { display: grid; gap: 8px; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.source-card-share-filter-bundle fieldset { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); }
+.source-card-share-filter-bundle legend { color: var(--text-dim); }
+.source-card-share-filter-bundle :focus-visible, .source-card-trend-preset-compare :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.source-card-share-activity-comparison { margin: 8px 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-share-activity-comparison > summary { min-height: 36px; cursor: pointer; font-weight: 700; }
+.source-card-share-activity-comparison > p { color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
+.source-card-share-activity-comparison ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 6px; padding-inline-start: 24px; }
+.source-card-share-activity-comparison li { overflow-wrap: anywhere; }
+.source-card-share-filter-breakdown { margin: 8px 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-share-filter-breakdown > summary { min-height: 36px; cursor: pointer; font-weight: 700; }
+.source-card-share-filter-breakdown > p { color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
+.source-card-share-filter-breakdown ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 6px; padding-inline-start: 24px; }
+.source-card-share-filter-breakdown li { overflow-wrap: anywhere; }
 .source-card-coverage-comparison { margin: 8px 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-coverage-comparison > summary { min-height: 36px; cursor: pointer; font-weight: 700; }
 .source-card-coverage-comparison .source-card-history-period-results { margin-block: 8px; }
@@ -537,6 +564,10 @@
   .source-card-history-series-actions .btn, .source-card-history-management-actions .btn { flex: 1 1 100%; min-height: 44px; }
   .source-card-share-distribution-trend li .btn { justify-self: stretch; min-height: 44px; }
   .source-card-share-activity-daily li .btn { justify-self: stretch; min-height: 44px; }
+  .source-card-trend-preset-compare .source-card-comparison-history-controls .btn,
+  .source-card-share-filter-bundle .source-card-share-registry-controls .btn { flex: 1 1 100%; min-height: 44px; }
+  .source-card-trend-preset-compare :is(input, select), .source-card-share-filter-bundle :is(input, select, textarea) { min-height: 44px; }
+  .source-card-trend-preset-compare [role="region"] { overflow-x: auto; }
   .source-card-share-registry-history-controls label { flex: 1 1 100%; }
   .source-card-preference-sync :is(input, select, textarea), .source-card-share-registry :is(input, select, textarea), .source-card-comparison-history :is(input, select) { min-height: 44px; }
   .source-card-snapshot-actions .btn, .source-card-history-trend label { flex-basis: 100%; }
