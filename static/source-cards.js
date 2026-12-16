@@ -6833,6 +6833,45 @@
     activitySearch.placeholder = '例如：复制 CSV 2026-12-16';
     activitySearch.dataset.sourceCardRead = 'share-registry-history-search';
     activitySearchLabel.appendChild(activitySearch);
+    const activityMatchLabel = create('label');
+    activityMatchLabel.textContent = '多词搜索匹配';
+    const activityMatch = create('select');
+    activityMatch.className = 'input';
+    activityMatch.dataset.sourceCardRead = 'share-registry-history-match';
+    for (const [value, text] of [['all', '匹配所有词'], ['any', '匹配任一词']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      activityMatch.appendChild(option);
+    }
+    activityMatch.value = 'all';
+    activityMatchLabel.appendChild(activityMatch);
+    const activityWindowLabel = create('label');
+    activityWindowLabel.textContent = '快速 UTC 日期范围';
+    const activityWindow = create('select');
+    activityWindow.className = 'input';
+    activityWindow.dataset.sourceCardRead = 'share-registry-history-window';
+    for (const [value, text] of [['all', '全部日期'], ['7', '最新记录日起 7 日'], ['30', '最新记录日起 30 日'], ['custom', '自定义 UTC 日期']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      activityWindow.appendChild(option);
+    }
+    activityWindow.value = 'all';
+    activityWindowLabel.appendChild(activityWindow);
+    const activitySortLabel = create('label');
+    activitySortLabel.textContent = '匹配活动顺序';
+    const activitySort = create('select');
+    activitySort.className = 'input';
+    activitySort.dataset.sourceCardRead = 'share-registry-history-sort';
+    for (const [value, text] of [['newest', '最新在前'], ['oldest', '最早在前']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      activitySort.appendChild(option);
+    }
+    activitySort.value = 'newest';
+    activitySortLabel.appendChild(activitySort);
     const activityApply = create('button');
     activityApply.type = 'button';
     activityApply.className = 'btn btn-ghost btn-sm';
@@ -6869,13 +6908,26 @@
       button.addEventListener('click', () => exportActivityHistory(format, button));
       activityExports.set(format, button);
     }
-    activityControls.append(activityActionLabel, activitySourceLabel, activityTemplateLabel, activityFromLabel,
-      activityToLabel, activitySearchLabel, activityApply, activityReset, ...activityExports.values(),
+    activityControls.append(activityActionLabel, activitySourceLabel, activityTemplateLabel, activityWindowLabel,
+      activityFromLabel, activityToLabel, activitySearchLabel, activityMatchLabel, activitySortLabel,
+      activityApply, activityReset, ...activityExports.values(),
       activityRefresh, activityClear, activityCancel);
     const activityRows = create('ol');
     activityRows.className = 'source-card-share-registry-history-list';
     activityRows.dataset.sourceCardRead = 'share-registry-history-list';
     activityRows.setAttribute('aria-label', '本机分享活动历史');
+    const activityDaily = create('section');
+    activityDaily.className = 'source-card-share-activity-daily';
+    const activityDailyTitle = create('h4');
+    activityDailyTitle.textContent = '筛选命中的 UTC 日摘要';
+    const activityDailySummary = create('p');
+    activityDailySummary.dataset.sourceCardRead = 'share-registry-history-daily-summary';
+    activityDailySummary.setAttribute('role', 'status');
+    activityDailySummary.setAttribute('aria-live', 'polite');
+    const activityDailyRows = create('ol');
+    activityDailyRows.dataset.sourceCardRead = 'share-registry-history-daily-rows';
+    activityDailyRows.setAttribute('aria-label', '筛选命中的 UTC 日活动数量');
+    activityDaily.append(activityDailyTitle, activityDailySummary, activityDailyRows);
     const activityStatus = create('span');
     activityStatus.id = `source-card-share-activity-status-${++groupSequence}`;
     activityStatus.setAttribute('role', 'status');
@@ -6884,7 +6936,7 @@
     for (const input of [activityAction, activitySource, activityTemplate, activityFrom, activityTo, activitySearch]) {
       input.setAttribute('aria-describedby', activityStatus.id);
     }
-    activity.append(activitySummary, activityHelp, activityControls, activityRows, activityStatus);
+    activity.append(activitySummary, activityHelp, activityControls, activityDaily, activityRows, activityStatus);
     const makeButton = (kind, text, callback) => {
       const button = create('button');
       button.type = 'button';
@@ -6907,7 +6959,8 @@
     let activityEntries = [];
     let activitySnapshot;
     let activityPendingClear = false;
-    let appliedActivityFilter = { action: 'all', source: 'all', template: 'all', from: '', to: '', search: '' };
+    let appliedActivityFilter = { action: 'all', source: 'all', template: 'all', from: '', to: '', search: '',
+      matchMode: 'all', sort: 'newest' };
     const selected = () => entries.find(entry => entry.name === list.value);
     const add = makeButton('add', '收录当前有效分享码', () => {
       const share = candidate();
@@ -7053,13 +7106,22 @@
       return { action, source: entry.source, template, at_utc: new Date().toISOString() };
     }
 
+    function activityTextMatches(entry, terms, matchMode) {
+      if (!terms.length) return true;
+      const searchable = `${activityActions.get(entry.action)} ${entry.source === 'sent' ? '本机生成' : '收到的'} ` +
+        `${REPORT_TEMPLATES.get(entry.template)?.label || ''} ${entry.at_utc}`.toLocaleLowerCase();
+      return matchMode === 'any' ? terms.some(term => searchable.includes(term))
+        : terms.every(term => searchable.includes(term));
+    }
+
     function activityFilterDescription(criteria) {
       const labels = [];
       if (criteria.action !== 'all') labels.push(`动作：${activityActions.get(criteria.action) || '无效'}`);
       if (criteria.source !== 'all') labels.push(`来源：${criteria.source === 'sent' ? '本机生成' : '收到的'}`);
       if (criteria.template !== 'all') labels.push(`模板：${REPORT_TEMPLATES.get(criteria.template)?.label || '无效'}`);
       if (criteria.from || criteria.to) labels.push(`UTC 日期：${criteria.from || '不限'} 至 ${criteria.to || '不限'}`);
-      if (criteria.search.trim()) labels.push('已应用动作/类别/时间查找词');
+      if (criteria.search.trim()) labels.push(`查找词匹配${criteria.matchMode === 'any' ? '任一项' : '全部'}`);
+      if (criteria.sort) labels.push(criteria.sort === 'oldest' ? '最早在前' : '最新在前');
       return labels.length ? labels.join(' · ') : '全部条件';
     }
 
@@ -7073,7 +7135,9 @@
       const validDates = !Number.isNaN(from) && !Number.isNaN(to) && !(from !== null && to !== null && from > to);
       const validSearch = typeof appliedActivityFilter.search === 'string' && appliedActivityFilter.search.length <= 64 &&
         !/[\u0000-\u001f\u007f]/.test(appliedActivityFilter.search);
-      const valid = validAction && validSource && validTemplate && validDates && validSearch;
+      const validMatchMode = ['all', 'any'].includes(appliedActivityFilter.matchMode);
+      const validSort = ['newest', 'oldest'].includes(appliedActivityFilter.sort);
+      const valid = validAction && validSource && validTemplate && validDates && validSearch && validMatchMode && validSort;
       const draftFrom = registryDateValue(activityFrom.value);
       const draftTo = registryDateValue(activityTo.value);
       const invalidDraftDates = Number.isNaN(draftFrom) || Number.isNaN(draftTo) ||
@@ -7086,18 +7150,60 @@
         (appliedActivityFilter.source === 'all' || entry.source === appliedActivityFilter.source) &&
         (appliedActivityFilter.template === 'all' || entry.template === appliedActivityFilter.template) &&
         (from === null || Date.parse(entry.at_utc) >= from) && (to === null || Date.parse(entry.at_utc) < to + DAY) &&
-        appliedActivityFilter.search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean).every(term => {
-          const searchable = `${activityActions.get(entry.action)} ${entry.source === 'sent' ? '本机生成' : '收到的'} ` +
-            `${REPORT_TEMPLATES.get(entry.template)?.label || ''} ${entry.at_utc}`;
-          return searchable.toLocaleLowerCase().includes(term);
-        })) : [];
+        activityTextMatches(entry, appliedActivityFilter.search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean),
+          appliedActivityFilter.matchMode)) : [];
+      visible.sort((left, right) => {
+        const difference = Date.parse(left.at_utc) - Date.parse(right.at_utc);
+        return (appliedActivityFilter.sort === 'newest' ? -difference : difference) ||
+          activityEntries.indexOf(left) - activityEntries.indexOf(right);
+      });
       const actionCounts = visible.reduce((counts, entry) => {
         counts.set(entry.action, (counts.get(entry.action) || 0) + 1);
         return counts;
       }, new Map());
       const activityDistribution = [...actionCounts].map(([kind, count]) => `${activityActions.get(kind)} ${count}`).join(' · ') || '无命中操作';
+      const dailyCounts = new Map();
+      for (const entry of visible) {
+        const date = entry.at_utc.slice(0, 10);
+        const row = dailyCounts.get(date) || { date_utc: date, total: 0, actions: new Map() };
+        row.total++;
+        row.actions.set(entry.action, (row.actions.get(entry.action) || 0) + 1);
+        dailyCounts.set(date, row);
+      }
+      const dailyRows = [...dailyCounts.values()].sort((left, right) => left.date_utc.localeCompare(right.date_utc));
+      const dailyPeak = dailyRows.length ? Math.max(...dailyRows.map(row => row.total)) : null;
+      const dailyAverage = dailyRows.length
+        ? Math.round(dailyRows.reduce((sum, row) => sum + row.total, 0) / dailyRows.length * 100) / 100 : null;
+      activityDailySummary.textContent = dailyRows.length
+        ? `${dailyRows.length} 个有命中活动的 UTC 日期 · ${visible.length} 条 · 峰值 ${dailyPeak} 条 · 有命中日期均值 ${dailyAverage}。缺失日期不补零。`
+        : '当前已应用筛选没有可汇总活动。';
+      activityDailyRows.replaceChildren(...dailyRows.map(row => {
+        const item = create('li');
+        const heading = create('strong');
+        heading.textContent = `${row.date_utc} UTC · ${row.total} 条`;
+        const details = create('span');
+        details.textContent = [...row.actions].map(([action, count]) => `${activityActions.get(action)} ${count}`).join(' · ');
+        const selectDate = create('button');
+        selectDate.type = 'button';
+        selectDate.className = 'btn btn-ghost btn-sm';
+        selectDate.dataset.sourceCardRead = 'share-registry-history-daily-filter';
+        selectDate.dataset.utcDate = row.date_utc;
+        selectDate.textContent = '设置为单日筛选';
+        selectDate.setAttribute('aria-label', `将本机活动日期草稿设置为 ${row.date_utc} UTC`);
+        selectDate.disabled = locked;
+        selectDate.addEventListener('click', () => {
+          if (!ready(selectDate)) return;
+          activityFrom.value = activityTo.value = row.date_utc;
+          activityWindow.value = 'custom';
+          renderActivityHistory(`已填入 ${row.date_utc} UTC 单日范围；点击“应用历史筛选”后才会改变结果。`);
+          activityApply.focus();
+        });
+        item.append(heading, details, selectDate);
+        return item;
+      }));
       activityAction.disabled = activitySource.disabled = activityTemplate.disabled = activityFrom.disabled =
-        activityTo.disabled = activitySearch.disabled = activityApply.disabled = activityReset.disabled = locked;
+        activityTo.disabled = activitySearch.disabled = activityMatch.disabled = activityWindow.disabled = activitySort.disabled =
+        activityApply.disabled = activityReset.disabled = locked;
       activityRefresh.disabled = !activityKey || !current();
       activityClear.disabled = locked || !activityEntries.length;
       for (const button of activityExports.values()) button.disabled = locked || !valid || !visible.length;
@@ -7152,12 +7258,13 @@
         renderActivityHistory('无法核对本机活动历史版本；未生成导出文件。');
         return;
       }
-      const { action, source, template, from: fromValue, to: toValue, search } = appliedActivityFilter;
+      const { action, source, template, from: fromValue, to: toValue, search, matchMode, sort } = appliedActivityFilter;
       const from = registryDateValue(fromValue);
       const to = registryDateValue(toValue);
       if (!(action === 'all' || activityActions.has(action)) || !['all', 'sent', 'received'].includes(source) ||
           !(template === 'all' || REPORT_TEMPLATES.has(template)) || Number.isNaN(from) || Number.isNaN(to) ||
-          from !== null && to !== null && from > to || typeof search !== 'string' || search.length > 64) {
+          from !== null && to !== null && from > to || typeof search !== 'string' || search.length > 64 ||
+          !['all', 'any'].includes(matchMode) || !['newest', 'oldest'].includes(sort)) {
         renderActivityHistory('本机活动历史筛选无效；请重置或重新应用后导出。');
         return;
       }
@@ -7168,9 +7275,11 @@
         (template === 'all' || entry.template === template) &&
         (from === null || Date.parse(entry.at_utc) >= from) &&
         (to === null || Date.parse(entry.at_utc) < to + DAY) &&
-        terms.every(term => `${activityActions.get(entry.action)} ${entry.source === 'sent' ? '本机生成' : '收到的'} ` +
-          `${REPORT_TEMPLATES.get(entry.template)?.label || ''} ${entry.at_utc}`.toLocaleLowerCase().includes(term)))
-        .map(({ action: eventAction, source: eventSource, template: eventTemplate, at_utc }) =>
+        activityTextMatches(entry, terms, matchMode))
+        .sort((left, right) => {
+          const difference = Date.parse(left.at_utc) - Date.parse(right.at_utc);
+          return (sort === 'newest' ? -difference : difference) || activityEntries.indexOf(left) - activityEntries.indexOf(right);
+        }).map(({ action: eventAction, source: eventSource, template: eventTemplate, at_utc }) =>
           ({ action: eventAction, source: eventSource, template: eventTemplate, at_utc }));
       if (!rows.length) {
         renderActivityHistory('当前已应用筛选没有留存活动；未生成空导出。');
@@ -7187,9 +7296,9 @@
         template_counts: countBy('template', [...REPORT_TEMPLATES.keys()]),
         daily_counts: [...byDay].sort(([left], [right]) => left.localeCompare(right))
           .map(([date_utc, events]) => ({ date_utc, events })) };
-      const data = { schema: 'subhub.report-share-activity-history-export.v2', version: 2,
+      const data = { schema: 'subhub.report-share-activity-history-export.v3', version: 3,
         filter: { action, source, template, from_date_utc: fromValue || null, to_date_utc: toValue || null,
-          search_applied: Boolean(terms.length), search_terms_exported: false },
+          search_applied: Boolean(terms.length), search_terms_exported: false, match_mode: matchMode, sort },
         retained_events: activityEntries.length, matched_events: rows.length, summary, rows };
       try {
         const started = downloadExport(format, data, 'subhub-report-share-activity-history', report => {
@@ -7451,6 +7560,14 @@
         daily.set(date, row);
       }
       const dailyRows = [...daily.values()].sort((left, right) => left.date_utc.localeCompare(right.date_utc));
+      let previousRetainedDate = null;
+      let previousRetainedCount = null;
+      for (const row of dailyRows) {
+        row.previous_retained_date_utc = previousRetainedDate;
+        row.change_from_previous_retained_date = previousRetainedCount === null ? null : row.total - previousRetainedCount;
+        previousRetainedDate = row.date_utc;
+        previousRetainedCount = row.total;
+      }
       const peak = dailyRows.length ? Math.max(...dailyRows.map(row => row.total)) : null;
       const dailySummary = { retained_dates: dailyRows.length,
         from_date_utc: dailyRows[0]?.date_utc || null, to_date_utc: dailyRows.at(-1)?.date_utc || null,
@@ -7459,7 +7576,7 @@
         average_per_retained_date: dailyRows.length
           ? Math.round(dailyRows.reduce((sum, row) => sum + row.total, 0) / dailyRows.length * 100) / 100 : null,
         missing_dates_omitted: true };
-      return { schema: 'subhub.report-share-registry-distribution.v3', version: 3,
+      return { schema: 'subhub.report-share-registry-distribution.v4', version: 4,
         scope: 'current_visible_local_entries', filtered_entries: visible.length, retained_entries: entries.length,
         filters_applied: Boolean(search.value.trim() || sourceFilter.value !== 'all' || stateFilter.value !== 'all' ||
           templateFilter.value !== 'all' || selectionFilter.value !== 'all' || groupFilter.value !== 'all' || searchMode.value !== 'all' ||
@@ -7472,6 +7589,7 @@
       const report = distributionData();
       const visible = filteredEntries();
       const locked = !key || snapshot === undefined || !current() || !registryFilterState();
+      const maximumDailyTotal = Math.max(1, ...report.daily_rows.map(row => row.total));
       distributionRows.replaceChildren(...report.rows.map(row => {
         const item = create('li');
         const template = REPORT_TEMPLATES.get(row.template)?.label || '未知模板';
@@ -7499,11 +7617,34 @@
       distributionTrendRows.replaceChildren(...report.daily_rows.map(row => {
         const item = create('li');
         const heading = create('strong');
-        heading.textContent = `${row.date_utc} UTC · 留存 ${row.total} 份`;
+        const dayDelta = row.change_from_previous_retained_date === null ? '首个有留存日期'
+          : `较前一有留存日 ${row.change_from_previous_retained_date > 0 ? '+' : ''}${row.change_from_previous_retained_date} 份`;
+        heading.textContent = `${row.date_utc} UTC · 留存 ${row.total} 份 · ${dayDelta}`;
         const detail = create('span');
         detail.textContent = `本机生成 ${row.sent} · 收到 ${row.received} · 有效 ${row.active} · 停用 ${row.inactive} · ` +
           [...REPORT_TEMPLATES].map(([kind, definition]) => `${definition.label} ${row[kind]}`).join(' · ');
-        item.append(heading, detail);
+        const bar = create('div');
+        bar.className = 'source-card-share-distribution-bar';
+        bar.setAttribute('aria-hidden', 'true');
+        const fill = create('span');
+        fill.style.width = `${row.total * 100 / maximumDailyTotal}%`;
+        bar.appendChild(fill);
+        const drillDown = create('button');
+        drillDown.type = 'button';
+        drillDown.className = 'btn btn-ghost btn-sm';
+        drillDown.dataset.sourceCardRead = 'share-registry-distribution-day';
+        drillDown.dataset.utcDate = row.date_utc;
+        drillDown.textContent = '筛选此 UTC 日期';
+        drillDown.setAttribute('aria-label', `将分享码列表筛选到 ${row.date_utc} UTC`);
+        drillDown.disabled = locked;
+        drillDown.addEventListener('click', () => {
+          if (!ready(drillDown) || !unchangedSnapshot()) return;
+          fromDate.value = toDate.value = row.date_utc;
+          dateWindow.value = 'custom';
+          render(`已将分享码列表下钻到 ${row.date_utc} UTC；其它筛选与批量选择保持不变。`, list.value, name.value);
+          fromDate.focus();
+        });
+        item.append(heading, detail, bar, drillDown);
         return item;
       }));
       distributionTrendSummary.textContent = report.daily_summary.retained_dates
@@ -7524,6 +7665,7 @@
       try {
         const started = downloadExport(format, report, 'subhub-report-share-registry-distribution', data => {
           const columns = ['row_type', 'template', 'source', 'state', 'count', 'date_utc',
+            'previous_retained_date_utc', 'change_from_previous_retained_date',
             'full', 'summary', 'risk', 'changes', 'sent', 'received', 'active', 'inactive', 'total'];
           const rows = [
             ...data.rows.map(row => ({ row_type: 'distribution', ...row })),
@@ -7538,7 +7680,7 @@
           ].map(csvCell).join(',')).join('\r\n') + '\r\n';
         });
         distributionStatus.textContent = started
-          ? `已发起 ${format.toUpperCase()} 分布及 UTC 留存日趋势下载；仅含当前筛选的分类与计数，不含备注、分享码或账号。`
+          ? `已发起 ${format.toUpperCase()} 分布及 UTC 留存日趋势下载；仅含当前筛选的分类、计数及相邻有留存日变化，不含备注、分享码或账号。`
           : '当前浏览器不支持文件下载。';
       } catch {
         distributionStatus.textContent = '分布统计导出失败，请检查浏览器下载权限后重试。';
@@ -8209,12 +8351,13 @@
       const action = activityAction.value;
       const source = activitySource.value;
       const template = activityTemplate.value;
+      const matchMode = activityMatch.value;
       const from = registryDateValue(activityFrom.value);
       const to = registryDateValue(activityTo.value);
       const search = activitySearch.value.trim();
       const datesValid = !Number.isNaN(from) && !Number.isNaN(to) && !(from !== null && to !== null && from > to);
       if (!(action === 'all' || activityActions.has(action)) || !['all', 'sent', 'received'].includes(source) ||
-          !(template === 'all' || REPORT_TEMPLATES.has(template)) || !datesValid || search.length > 64 ||
+          !(template === 'all' || REPORT_TEMPLATES.has(template)) || !['all', 'any'].includes(matchMode) || !datesValid || search.length > 64 ||
           /[\u0000-\u001f\u007f]/.test(search)) {
         renderActivityHistory('历史筛选无效；未应用筛选。');
         return;
@@ -8228,22 +8371,67 @@
         renderActivityHistory('无法确认本机活动历史版本；筛选未应用。');
         return;
       }
-      appliedActivityFilter = { action, source, template, from: activityFrom.value, to: activityTo.value, search };
+      const sort = activitySort.value;
+      if (!['newest', 'oldest'].includes(sort)) {
+        renderActivityHistory('活动排序无效；未应用筛选。');
+        return;
+      }
+      appliedActivityFilter = { action, source, template, from: activityFrom.value, to: activityTo.value,
+        search, matchMode, sort };
       activityPendingClear = false;
       renderActivityHistory(`已明确应用历史筛选（${activityFilterDescription(appliedActivityFilter)}）；筛选条件仅作用于本机显示。`);
+    });
+    activityWindow.addEventListener('change', () => {
+      if (!ready(activityWindow)) return;
+      if (activityWindow.value === 'all') {
+        activityFrom.value = activityTo.value = '';
+        renderActivityHistory('已清除 UTC 日期范围草稿；其它筛选需显式应用后生效。');
+        return;
+      }
+      if (activityWindow.value === 'custom') {
+        renderActivityHistory('已选择自定义 UTC 日期；设置起止日后显式应用筛选。');
+        activityFrom.focus();
+        return;
+      }
+      const days = Number(activityWindow.value);
+      const validDays = [7, 30].includes(days);
+      const timestamps = activityEntries.map(entry => Date.parse(entry.at_utc)).filter(Number.isFinite);
+      if (!validDays || !timestamps.length) {
+        activityWindow.value = 'all';
+        renderActivityHistory('没有可用活动时间，未应用快速 UTC 日期范围。');
+        return;
+      }
+      const latest = Math.floor(Math.max(...timestamps) / DAY) * DAY;
+      activityFrom.value = new Date(latest - (days - 1) * DAY).toISOString().slice(0, 10);
+      activityTo.value = new Date(latest).toISOString().slice(0, 10);
+      renderActivityHistory(`已填入覆盖最新留存活动日的 ${days} 个 UTC 日期（含起止）；点击“应用历史筛选”后生效。`);
+      activityApply.focus();
     });
     activityReset.addEventListener('click', () => {
       if (!ready(activityReset)) return;
       activityAction.value = activitySource.value = activityTemplate.value = 'all';
+      activityMatch.value = 'all';
       activityFrom.value = activityTo.value = activitySearch.value = '';
-      appliedActivityFilter = { action: 'all', source: 'all', template: 'all', from: '', to: '', search: '' };
+      activityWindow.value = 'all';
+      activitySort.value = 'newest';
+      appliedActivityFilter = { action: 'all', source: 'all', template: 'all', from: '', to: '', search: '',
+        matchMode: 'all', sort: 'newest' };
       activityPendingClear = false;
       renderActivityHistory('已恢复显示全部留存历史。');
     });
-    for (const input of [activityAction, activitySource, activityTemplate, activityFrom, activityTo, activitySearch]) {
-      input.addEventListener('change', () => renderActivityHistory());
-      input.addEventListener('input', () => renderActivityHistory());
+    for (const input of [activityAction, activitySource, activityTemplate, activityFrom, activityTo, activitySearch, activityMatch]) {
+      input.addEventListener('change', () => {
+        if (input === activityFrom || input === activityTo) activityWindow.value = 'custom';
+        renderActivityHistory();
+      });
+      input.addEventListener('input', () => {
+        if (input === activityFrom || input === activityTo) activityWindow.value = 'custom';
+        renderActivityHistory();
+      });
     }
+    activitySort.addEventListener('change', () => {
+      if (ready(activitySort)) renderActivityHistory('排序草稿已更改；点击“应用历史筛选”后显示顺序才会改变。');
+    });
     activityRefresh.addEventListener('click', () => {
       if (!ready(activityRefresh)) return;
       readActivityHistory('已重新读取本机分享活动历史；未更改或合并其他标签页数据。');
@@ -8524,7 +8712,7 @@
     const managementTitle = create('legend');
     managementTitle.textContent = '历史批量管理';
     const managementHelp = create('p');
-    managementHelp.textContent = '勾选当前保留的快照后可一次性删除；删除前需二次确认。该操作只影响本机历史，不修改趋势预设或已下载文件。';
+    managementHelp.textContent = '勾选当前保留的快照后可一次性删除或导出选择摘要；删除前需二次确认。摘要包含备注名称、模板、日期和覆盖汇总，不含组名或原始节点明细。该操作只影响本机历史，不修改趋势预设或已下载文件。';
     const managementPresetsSlot = create('div');
     managementPresetsSlot.className = 'source-card-history-management-presets';
     const managementFilters = create('div');
@@ -8605,6 +8793,21 @@
     }
     const managementFrom = managementDate('from', '开始 UTC 日期（含）');
     const managementTo = managementDate('to', '结束 UTC 日期（含）');
+    const managementWindowLabel = create('label');
+    managementWindowLabel.textContent = '快速 UTC 日期范围';
+    const managementWindow = create('select');
+    managementWindow.className = 'input';
+    managementWindow.dataset.sourceCardRead = 'comparison-history-manage-date-window';
+    for (const [value, text] of [['all', '全部日期'], ['7', '最新有效日期起 7 日'],
+      ['30', '最新有效日期起 30 日'], ['custom', '自定义 UTC 日期']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      managementWindow.appendChild(option);
+    }
+    managementWindow.value = 'all';
+    managementWindowLabel.appendChild(managementWindow);
+    managementFilters.appendChild(managementWindowLabel);
     const managementFilterClear = create('button');
     managementFilterClear.type = 'button';
     managementFilterClear.className = 'btn btn-ghost btn-sm';
@@ -8650,7 +8853,18 @@
     managementCancel.className = 'btn btn-ghost btn-sm';
     managementCancel.dataset.sourceCardRead = 'comparison-history-manage-cancel';
     managementCancel.textContent = '取消删除';
-    managementActions.append(managementSelectAll, managementInvert, managementClear, managementDelete, managementCancel);
+    const managementExports = new Map();
+    for (const format of ['json', 'csv']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardRead = `comparison-history-manage-export-${format}`;
+      button.textContent = `导出所选摘要 ${format.toUpperCase()}`;
+      button.addEventListener('click', () => exportManagedHistory(format, button));
+      managementExports.set(format, button);
+    }
+    managementActions.append(managementSelectAll, managementInvert, managementClear,
+      ...managementExports.values(), managementDelete, managementCancel);
     management.append(managementTitle, managementHelp, managementPresetsSlot, managementFilters, managementFilterSummary,
       managementChoices, managementStatus, managementActions);
     const remove = create('button');
@@ -9656,6 +9870,46 @@
       return entries.filter(entry => managedNames.has(entry.name));
     }
 
+    function exportManagedHistory(format, button) {
+      if (!ready(button) || !['json', 'csv'].includes(format) || !historyUnchanged()) {
+        if (button?.isConnected && panel.contains(button)) {
+          managementStatus.textContent = '本机历史已变化或不可用；未导出旧选择，请重新读取并核对。';
+        }
+        return;
+      }
+      const selected = selectedManagedEntries();
+      if (!selected.length) return;
+      const rows = selected.map(entry => {
+        const coverage = historyCoverage(entry);
+        return { name: entry.name, template: entry.template, saved_at_utc: entry.saved_at_utc,
+          observed_at_utc: entry.current.observed_at_utc || null, coverage_state: coverage.state,
+          total_groups: coverage.total_groups, evaluated_groups: coverage.evaluated_groups,
+          pending_groups: coverage.pending_groups, missing_groups: coverage.missing_groups,
+          group_coverage_percent: coverage.group_coverage_percent,
+          assessed_sources: coverage.assessed_sources, unknown_sources: coverage.unknown_sources,
+          source_coverage_percent: coverage.source_coverage_percent };
+      });
+      const report = { schema: 'subhub.report-comparison-history-selected-summary.v1', version: 1,
+        scope: 'explicitly_selected_local_history', selected_entries: rows.length,
+        retained_entries: entries.length, hidden_selections_included: true,
+        records: rows };
+      try {
+        const started = downloadExport(format, report, 'subhub-comparison-history-selected-summary', data => {
+          const columns = ['name', 'template', 'saved_at_utc', 'observed_at_utc', 'coverage_state',
+            'total_groups', 'evaluated_groups', 'pending_groups', 'missing_groups', 'group_coverage_percent',
+            'assessed_sources', 'unknown_sources', 'source_coverage_percent'];
+          return `\ufeffschema,version,scope,selected_entries,retained_entries,hidden_selections_included,${columns.join(',')}\r\n` +
+            data.records.map(row => [data.schema, data.version, data.scope, data.selected_entries, data.retained_entries,
+              data.hidden_selections_included, ...columns.map(column => row[column] ?? '')].map(csvCell).join(',')).join('\r\n') + '\r\n';
+        });
+        managementStatus.textContent = started
+          ? `已发起所选历史摘要 ${format.toUpperCase()} 下载（${rows.length} 份，含筛选隐藏选择）；备注名称会写入文件，不含组名或原始节点明细。`
+          : '当前浏览器不支持历史摘要下载。';
+      } catch {
+        managementStatus.textContent = '历史摘要导出失败；本机选择与存档未改变，请检查下载权限。';
+      }
+    }
+
     function historyManagementFilterData() {
       const template = managementTemplate.value;
       const coverage = managementCoverage.value;
@@ -9741,7 +9995,7 @@
       const filtersLocked = locked || !entries.length;
       managementSearch.disabled = managementTemplate.disabled = managementCoverage.disabled = managementGroupStatus.disabled =
         managementMinimumHealth.disabled = managementMaximumHealth.disabled = managementDateBasis.disabled =
-        managementFrom.disabled = managementTo.disabled = filtersLocked;
+        managementFrom.disabled = managementTo.disabled = managementWindow.disabled = filtersLocked;
       const filtersChanged = Boolean(managementSearch.value || managementTemplate.value !== 'all' ||
         managementCoverage.value !== 'all' || managementGroupStatus.value !== 'all' || managementMinimumHealth.value ||
         managementMaximumHealth.value || managementDateBasis.value !== 'saved_at_utc' || managementFrom.value || managementTo.value);
@@ -9773,6 +10027,7 @@
       managementInvert.disabled = locked || !filters || !visibleEntries.length;
       managementClear.disabled = locked || !selected.length;
       managementDelete.disabled = locked || !filters || !selected.length;
+      for (const button of managementExports.values()) button.disabled = locked || !selected.length;
       managementDelete.textContent = pendingManagement ? '确认删除所选历史' : '删除所选历史';
       managementCancel.hidden = managementCancel.disabled = !pendingManagement;
       managementStatus.textContent = locked ? '历史当前不可读取或账号不可用；不会覆盖旧数据。'
@@ -10856,6 +11111,12 @@
         row[entry.template]++;
         row.total++;
       }
+      for (const [index, row] of rows.entries()) {
+        const rollingRows = rows.slice(Math.max(0, index - 6), index + 1);
+        row.rolling_window_days = rollingRows.length;
+        row.rolling_7_day_average = Math.round(rollingRows.reduce((sum, item) => sum + item.total, 0) /
+          rollingRows.length * 100) / 100;
+      }
       const templateCounts = sourceRows => Object.fromEntries([...REPORT_TEMPLATES.keys()].map(template =>
         [template, sourceRows.filter(entry => entry.template === template).length]));
       const periodSummary = (from, until) => {
@@ -10891,9 +11152,25 @@
         return [template, previous === null || current === null ? null :
           Math.round((current - previous) * 100) / 100];
       }));
-      return { schema: 'subhub.report-template-retention-trend.v3', version: 3, window_days: days, template: filter,
+      const averageDaily = Math.round(rows.reduce((sum, row) => sum + row.total, 0) / rows.length * 100) / 100;
+      const maximumDaily = Math.max(...rows.map(row => row.total));
+      const peakDates = rows.filter(row => row.total === maximumDaily).map(row => row.date_utc);
+      const meanIndex = (rows.length - 1) / 2;
+      const meanCount = rows.reduce((sum, row) => sum + row.total, 0) / rows.length;
+      const slopeDenominator = rows.reduce((sum, _row, index) => sum + (index - meanIndex) ** 2, 0);
+      const slope = slopeDenominator ? rows.reduce((sum, row, index) =>
+        sum + (index - meanIndex) * (row.total - meanCount), 0) / slopeDenominator : null;
+      const latestRolling = rows.at(-1);
+      const seriesSummary = { calendar_days: rows.length, included_snapshots: rows.reduce((sum, row) => sum + row.total, 0),
+        average_per_calendar_day: averageDaily, peak_per_calendar_day: maximumDaily, peak_dates_utc: peakDates,
+        latest_rolling_7_day_average: latestRolling.rolling_7_day_average,
+        latest_rolling_window_days: latestRolling.rolling_window_days,
+        linear_slope_snapshots_per_day: slope === null ? null : Math.round(slope * 10000) / 10000,
+        direction: slope === null ? 'insufficient' : slope > 0.01 ? 'increasing' : slope < -0.01 ? 'decreasing' : 'stable' };
+      return { schema: 'subhub.report-template-retention-trend.v4', version: 4, window_days: days, template: filter,
         start_date_utc: rows[0].date_utc, end_date_utc: rows.at(-1).date_utc,
         retained_snapshots: entries.length, included_snapshots: rows.reduce((sum, row) => sum + row.total, 0),
+        series_summary: seriesSummary,
         matching_outside_window: outside, period_comparison: { window_days: days,
           definition: '相邻 UTC 日窗内当前仍留存的本机快照数量对照；缺少留存日期不代表零次分享或没有使用',
           previous: previousPeriod, current: currentPeriod,
@@ -10920,7 +11197,8 @@
         heading.textContent = `${row.date_utc} UTC · ${row.total} 份`;
         const counts = create('span');
         counts.textContent = [...REPORT_TEMPLATES].filter(([value]) => data.template === 'all' || data.template === value)
-          .map(([value, definition]) => `${definition.label} ${row[value]}`).join(' · ');
+          .map(([value, definition]) => `${definition.label} ${row[value]}`).join(' · ') +
+          ` · ${row.rolling_window_days} 日窗口均值 ${row.rolling_7_day_average}`;
         const bar = create('div');
         bar.className = 'source-card-template-trend-bar';
         bar.setAttribute('aria-hidden', 'true');
@@ -10942,6 +11220,7 @@
       const shareChangeLabel = Object.entries(comparison.changes.template_share_percentage_point_changes).map(([kind, value]) =>
         `${REPORT_TEMPLATES.get(kind).label} ${value === null ? '不可计算' : `${value > 0 ? '+' : ''}${value} 个百分点`}`).join(' · ');
       templateTrendStatus.textContent = `${data.start_date_utc} 至 ${data.end_date_utc} UTC · ${label} · 窗口内 ${data.included_snapshots} 份，窗口外 ${data.matching_outside_window} 份。本机总留存 ${data.retained_snapshots}/${REPORT_COMPARISON_HISTORY_LIMIT} 份；零值表示该日无匹配留存，不代表未使用。` +
+        ` ${data.window_days} 日均值 ${data.series_summary.average_per_calendar_day} 份/日，峰值 ${data.series_summary.peak_per_calendar_day} 份（${data.series_summary.peak_dates_utc.join('、')}）；最近 ${data.series_summary.latest_rolling_window_days} 日滚动均值 ${data.series_summary.latest_rolling_7_day_average}，线性变化 ${data.series_summary.linear_slope_snapshots_per_day ?? '不可计算'} 份/日（${data.series_summary.direction}）。` +
         ` 相邻等长周期 ${comparison.previous.from_date_utc} 至 ${comparison.previous.to_date_utc}（留存 ${comparison.previous.retained_snapshots} 份，${comparison.previous.retained_dates}/${data.window_days} 日有留存；模板份额 ${shareLabel(comparison.previous)}）→ ` +
         `${comparison.current.from_date_utc} 至 ${comparison.current.to_date_utc}（留存 ${comparison.current.retained_snapshots} 份，${comparison.current.retained_dates}/${data.window_days} 日有留存；模板份额 ${shareLabel(comparison.current)}），${change}；份额变化 ${shareChangeLabel}。缺失留存日不补零，也不代表无分享活动。`;
     }
@@ -10952,16 +11231,16 @@
       if (!data?.included_snapshots) return;
       try {
         const started = downloadExport(format, data, 'subhub-report-template-trend', report => {
-          const columns = ['date_utc', 'full', 'summary', 'risk', 'changes', 'total',
+          const columns = ['date_utc', 'full', 'summary', 'risk', 'changes', 'total', 'rolling_window_days', 'rolling_7_day_average',
             'previous_from_date_utc', 'previous_to_date_utc', 'previous_retained_snapshots', 'previous_retained_dates',
             'previous_dates_without_retained_snapshots', 'previous_template_counts_json', 'previous_template_share_percentages_json',
             'current_from_date_utc', 'current_to_date_utc', 'current_retained_snapshots', 'current_retained_dates',
             'current_dates_without_retained_snapshots', 'current_template_counts_json', 'current_template_share_percentages_json', 'change_total',
             'change_percentage', 'template_count_changes_json', 'template_percentage_changes_json', 'template_share_percentage_point_changes_json'];
           const comparison = report.period_comparison;
-          return `\ufefftemplate,window_days,${columns.join(',')}\r\n${report.rows.map(row =>
+          return `\ufefftemplate,window_days,series_summary_json,${columns.join(',')}\r\n${report.rows.map(row =>
             [report.template, report.window_days,
-              ...columns.slice(0, 6).map(column => row[column]),
+              JSON.stringify(report.series_summary), ...columns.slice(0, 8).map(column => row[column]),
               comparison.previous.from_date_utc, comparison.previous.to_date_utc,
               comparison.previous.retained_snapshots, comparison.previous.retained_dates,
               comparison.previous.dates_without_retained_snapshots, JSON.stringify(comparison.previous.template_counts),
@@ -10975,7 +11254,9 @@
               JSON.stringify(comparison.changes.template_share_percentage_point_changes),
             ].map(csvCell).join(',')).join('\r\n')}\r\n`;
         });
-        templateTrendStatus.textContent = started ? '已发起模板留存趋势下载，包含当前筛选的逐日数量与前后等长 UTC 留存对照；不包含名称或健康数据。' : '当前浏览器不支持下载。';
+        templateTrendStatus.textContent = started
+          ? `已发起模板留存趋势下载；最近 ${data.series_summary.latest_rolling_window_days} 日滚动均值 ${data.series_summary.latest_rolling_7_day_average} 份，线性变化 ${data.series_summary.linear_slope_snapshots_per_day ?? '不可计算'} 份/日；文件含逐日数量和前后等长 UTC 留存对照，不含名称或健康明细。`
+          : '当前浏览器不支持下载。';
       } catch {
         templateTrendStatus.textContent = '模板趋势导出失败，请检查下载权限后重试。';
       }
@@ -11680,12 +11961,41 @@
       for (const eventName of control === managementSearch ? ['input', 'change'] : ['change', 'input']) {
         control.addEventListener(eventName, () => {
           if (!ready(control)) return;
+          if (control === managementFrom || control === managementTo || control === managementDateBasis) managementWindow.value = 'custom';
           pendingManagement = '';
           renderHistoryManagement();
           control.focus();
         });
       }
     }
+    managementWindow.addEventListener('change', () => {
+      if (!ready(managementWindow)) return;
+      if (managementWindow.value === 'custom') {
+        managementFrom.focus();
+        managementStatus.textContent = '设置自定义 UTC 日期；已有批量选择保持不变。';
+        return;
+      }
+      if (managementWindow.value === 'all') {
+        managementFrom.value = managementTo.value = '';
+        pendingManagement = '';
+        renderHistoryManagement('已清除日期范围；现有多维条件和批量选择保留。');
+        return;
+      }
+      const days = Number(managementWindow.value);
+      const timestamps = entries.map(entry => Date.parse(managementDateBasis.value === 'saved_at_utc'
+        ? entry.saved_at_utc : entry.current.observed_at_utc || '')).filter(Number.isFinite);
+      if (![7, 30].includes(days) || !timestamps.length) {
+        managementWindow.value = 'all';
+        managementStatus.textContent = '所选日期依据没有有效 UTC 时间；未更改筛选。';
+        return;
+      }
+      const latest = Math.floor(Math.max(...timestamps) / DAY) * DAY;
+      managementFrom.value = new Date(latest - (days - 1) * DAY).toISOString().slice(0, 10);
+      managementTo.value = new Date(latest).toISOString().slice(0, 10);
+      pendingManagement = '';
+      renderHistoryManagement(`已按最新有效 ${managementDateBasis.value === 'saved_at_utc' ? '保存' : '观察'}日期设置 ${days} 日范围；筛选隐藏的选择仍保留。`);
+      managementFrom.focus();
+    });
     managementFilterClear.addEventListener('click', () => {
       if (!ready(managementFilterClear)) return;
       managementSearch.value = '';
@@ -11693,6 +12003,7 @@
       managementMinimumHealth.value = managementMaximumHealth.value = '';
       managementDateBasis.value = 'saved_at_utc';
       managementFrom.value = managementTo.value = '';
+      managementWindow.value = 'all';
       pendingManagement = '';
       renderHistoryManagement('已清除本机历史筛选；批量选择保持不变。');
       managementSearch.focus();

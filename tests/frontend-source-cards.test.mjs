@@ -2126,7 +2126,8 @@ test('saved template history shows a UTC retention trend and exports only daily 
   assert.match(rows.children[2].textContent, /仅风险 1/);
   control('json').click();
   const json = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(json.schema, 'subhub.report-template-retention-trend.v3');
+  assert.equal(json.schema, 'subhub.report-template-retention-trend.v4');
+  assert.equal(json.version, 4);
   assert.equal(json.template, 'risk');
   assert.equal(json.included_snapshots, 2);
   assert.equal(json.rows.length, 7);
@@ -2134,8 +2135,8 @@ test('saved template history shows a UTC retention trend and exports only daily 
   assert.doesNotMatch(JSON.stringify(json), /alice|私有历史|私有组|private-source|健康/);
   control('csv').click();
   const csv = await view.files.at(-1).blob.text();
-  assert.match(csv, /^template,window_days,date_utc,full,summary,risk,changes,total,previous_from_date_utc,/);
-  assert.match(csv, /"risk",7,"2026-10-30",0,0,1,0,1/);
+  assert.match(csv, /^template,window_days,series_summary_json,date_utc,full,summary,risk,changes,total,rolling_window_days,rolling_7_day_average,/);
+  assert.match(csv, /"2026-10-30",0,0,1,0,1,3,0\.33,/);
   assert.doesNotMatch(csv, /私有历史|私有组|private-source/);
 
   const window = control('window');
@@ -6465,8 +6466,8 @@ test('share registry multiword matching and removable filters retain hidden sele
   assert.equal(storage.get(key), saved);
   control('distribution-json').click();
   const distribution = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(distribution.schema, 'subhub.report-share-registry-distribution.v3');
-  assert.equal(distribution.version, 3);
+  assert.equal(distribution.schema, 'subhub.report-share-registry-distribution.v4');
+  assert.equal(distribution.version, 4);
   assert.equal(distribution.selected_scope, 'all');
   assert.equal(distribution.scope, 'current_visible_local_entries');
   assert.equal(distribution.filtered_entries, 3);
@@ -7189,8 +7190,8 @@ test('share activity history exports only applied matches and redacts search tex
   assert.equal(exportJson.disabled, false, reader.control('share-registry-history-status').textContent);
   exportJson.click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(report.schema, 'subhub.report-share-activity-history-export.v2');
-  assert.equal(report.version, 2);
+  assert.equal(report.schema, 'subhub.report-share-activity-history-export.v3');
+  assert.equal(report.version, 3);
   assert.equal(report.filter.search_applied, true);
   assert.equal(report.filter.search_terms_exported, false);
   assert.equal(report.matched_events, 1);
@@ -7205,6 +7206,63 @@ test('share activity history exports only applied matches and redacts search tex
   assert.match(csv.replace(/^\ufeff/, ''), /^schema,version,filter_json,summary_json,retained_events,matched_events,action,source,template,at_utc/);
   assert.match(csv, /"collect","sent","full"/);
   assert.doesNotMatch(csv, /收录|私有备注|alice|private-activity-source|私有活动组|subhub-report-template\.v1:/);
+});
+
+test('share activity quick UTC windows stay draft until apply and sort exports consistently', async () => {
+  const storage = new Map();
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  storage.set('subhub.report-share-registry.v1.events.11ht1wn', JSON.stringify({
+    schema: 'subhub.report-share-event-history.v1', entries: [
+      { action: 'collect', source: 'sent', template: 'full', at_utc: '2026-12-01T08:00:00.000Z' },
+      { action: 'copy', source: 'received', template: 'risk', at_utc: '2026-12-10T08:00:00.000Z' },
+      { action: 'preview', source: 'sent', template: 'summary', at_utc: '2026-12-15T08:00:00.000Z' },
+    ],
+  }));
+  const view = trendDownloads({ localStorage });
+  const box = sourceRows(view, ['activity-window-source']);
+  const reader = trendReader(view);
+  view.api.update(box, [{ id: 'activity-window-source', group: '私有组' }], { user: 'alice' });
+  const rows = reader.control('share-registry-history-list');
+  assert.equal(reader.control('share-registry-history-daily-rows').children.length, 3);
+  const window = reader.control('share-registry-history-window');
+  window.value = '7';
+  window.dispatch('change');
+  assert.equal(reader.control('share-registry-history-from').value, '2026-12-09');
+  assert.equal(reader.control('share-registry-history-to').value, '2026-12-15');
+  assert.equal(rows.children.length, 3);
+  assert.match(reader.control('share-registry-history-status').textContent, /点击“应用历史筛选”后生效/);
+  reader.control('share-registry-history-apply').click();
+  assert.equal(rows.children.length, 2);
+  const sort = reader.control('share-registry-history-sort');
+  sort.value = 'oldest';
+  sort.dispatch('change');
+  reader.control('share-registry-history-apply').click();
+  assert.match(rows.children[0].textContent, /2026-12-10 08:00/);
+  assert.match(rows.children[1].textContent, /2026-12-15 08:00/);
+  reader.control('share-registry-history-export-json').click();
+  const report = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(report.schema, 'subhub.report-share-activity-history-export.v3');
+  assert.equal(report.filter.sort, 'oldest');
+  assert.deepEqual(report.rows.map(row => row.at_utc), ['2026-12-10T08:00:00.000Z', '2026-12-15T08:00:00.000Z']);
+  assert.doesNotMatch(JSON.stringify(report), /activity-window-source|私有组|alice/);
+  const dailyFilter = reader.control('share-registry-history-daily-filter');
+  assert.equal(dailyFilter.dataset.utcDate, '2026-12-10');
+  dailyFilter.click();
+  assert.equal(reader.control('share-registry-history-from').value, '2026-12-10');
+  assert.equal(reader.control('share-registry-history-to').value, '2026-12-10');
+  assert.equal(rows.children.length, 2);
+  const search = reader.control('share-registry-history-search');
+  const match = reader.control('share-registry-history-match');
+  search.value = '复制 不存在';
+  match.value = 'any';
+  reader.control('share-registry-history-apply').click();
+  assert.equal(rows.children.length, 1);
+  assert.match(reader.control('share-registry-history-status').textContent, /查找词匹配任一项/);
+  assert.match(reader.control('share-registry-history-daily-summary').textContent, /1 个有命中活动的 UTC 日期 · 1 条/);
+  reader.control('share-registry-history-export-json').click();
+  const anyWordReport = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(anyWordReport.filter.match_mode, 'any');
+  assert.equal(anyWordReport.matched_events, 1);
 });
 
 test('share registry groups support confirmed cross-filter organization and reusable local views', async () => {
@@ -7346,7 +7404,7 @@ test('share registry analytics exports UTC retained-date trends for the exact fi
   const control = kind => registry.querySelector(`[data-source-card-read="share-registry-${kind}"]`);
   control('distribution-json').click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(report.schema, 'subhub.report-share-registry-distribution.v3');
+  assert.equal(report.schema, 'subhub.report-share-registry-distribution.v4');
   assert.deepEqual(report.daily_summary, { retained_dates: 3, from_date_utc: '2026-12-01', to_date_utc: '2026-12-03',
     included_entries: 4, peak_per_retained_date: 2, peak_dates_utc: ['2026-12-02'],
     average_per_retained_date: 1.33, missing_dates_omitted: true });
@@ -7355,6 +7413,12 @@ test('share registry analytics exports UTC retained-date trends for the exact fi
     { date_utc: '2026-12-01', full: 1, summary: 0, risk: 0, sent: 1, received: 0, active: 1, inactive: 0, total: 1 },
     { date_utc: '2026-12-02', full: 0, summary: 1, risk: 1, sent: 1, received: 1, active: 1, inactive: 1, total: 2 },
     { date_utc: '2026-12-03', full: 1, summary: 0, risk: 0, sent: 1, received: 0, active: 0, inactive: 1, total: 1 },
+  ]);
+  assert.deepEqual(report.daily_rows.map(({ date_utc, previous_retained_date_utc, change_from_previous_retained_date }) =>
+    ({ date_utc, previous_retained_date_utc, change_from_previous_retained_date })), [
+    { date_utc: '2026-12-01', previous_retained_date_utc: null, change_from_previous_retained_date: null },
+    { date_utc: '2026-12-02', previous_retained_date_utc: '2026-12-01', change_from_previous_retained_date: 1 },
+    { date_utc: '2026-12-03', previous_retained_date_utc: '2026-12-02', change_from_previous_retained_date: -1 },
   ]);
   assert.doesNotMatch(JSON.stringify(report), /秘密|私有组|alice|subhub-report-template\.v1:/);
   const groupFilter = control('group-filter');
@@ -7379,6 +7443,12 @@ test('share registry analytics exports UTC retained-date trends for the exact fi
   assert.match(csv, /daily_retention.*2026-12-02/);
   assert.doesNotMatch(csv, /秘密|private-source|alice|subhub-report-template\.v1:/);
   assert.match(control('distribution-trend-summary').textContent, /2 个有留存日期.*峰值 1 份/);
+  const firstDate = control('distribution-day');
+  assert.equal(firstDate.dataset.utcDate, '2026-12-02');
+  firstDate.click();
+  assert.equal(control('from-date').value, '2026-12-02');
+  assert.equal(control('to-date').value, '2026-12-02');
+  assert.match(control('status').textContent, /已将分享码列表下钻到 2026-12-02 UTC/);
 });
 
 test('history management filters dates, coverage and names while retaining hidden selections safely', () => {
@@ -7501,6 +7571,37 @@ test('history management inverts only visible selections and restores them on a 
   assert.deepEqual(picked().sort(), ['alpha', 'beta', 'gamma']);
 });
 
+test('history management exports summaries for all cross-filter selected records without group details', async () => {
+  const first = savedHealthEntry('历史Alpha', '2026-12-10T00:00:00.000Z', [evaluatedHealthGroup]);
+  const second = savedHealthEntry('历史Beta', '2026-12-11T00:00:00.000Z', [evaluatedHealthGroup]);
+  second.groups[0].group = '不能导出的私有组';
+  const { view, control } = healthManagementFixture([first, second]);
+  const dateWindow = control('comparison-history-manage-date-window');
+  dateWindow.value = '7';
+  dateWindow.dispatch('change');
+  assert.equal(control('comparison-history-manage-from').value, '2026-12-05');
+  assert.equal(control('comparison-history-manage-to').value, '2026-12-11');
+  control('comparison-history-manage-select-all').click();
+  const search = control('comparison-history-manage-search');
+  search.value = 'Alpha';
+  search.dispatch('input');
+  assert.match(control('comparison-history-manage-filter-summary').textContent, /已选择 2 份（可见 1、筛选隐藏 1）/);
+  control('comparison-history-manage-export-json').click();
+  const report = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(report.schema, 'subhub.report-comparison-history-selected-summary.v1');
+  assert.equal(report.selected_entries, 2);
+  assert.equal(report.hidden_selections_included, true);
+  assert.deepEqual(report.records.map(row => row.name), ['历史Alpha', '历史Beta']);
+  assert.ok(report.records.every(row => row.group_coverage_percent === 100 && row.evaluated_groups === 1));
+  assert.doesNotMatch(JSON.stringify(report), /不能导出的私有组|management-private-source|alice/);
+  control('comparison-history-manage-export-csv').click();
+  const csv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
+  assert.match(csv, /^schema,version,scope,selected_entries,retained_entries,hidden_selections_included,name,template,/);
+  assert.match(csv, /历史Alpha/);
+  assert.match(csv, /历史Beta/);
+  assert.doesNotMatch(csv, /不能导出的私有组|management-private-source/);
+});
+
 test('template retention trend exports adjacent equal UTC periods with zero-baseline safeguards', async () => {
   const storage = new Map();
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
@@ -7524,7 +7625,8 @@ test('template retention trend exports adjacent equal UTC periods with zero-base
   assert.match(trendStatus.textContent, /相邻等长周期.*变化 \+1 份（\+50%）.*缺失留存日不补零/);
   reader.control('template-trend-json').click();
   const data = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(data.schema, 'subhub.report-template-retention-trend.v3');
+  assert.equal(data.schema, 'subhub.report-template-retention-trend.v4');
+  assert.equal(data.version, 4);
   assert.deepEqual(data.period_comparison.previous, {
     from_date_utc: '2026-12-03', to_date_utc: '2026-12-09', retained_snapshots: 2, retained_dates: 2,
     dates_without_retained_snapshots: 5, template_counts: { full: 1, summary: 0, risk: 1, changes: 0 },
@@ -7539,10 +7641,15 @@ test('template retention trend exports adjacent equal UTC periods with zero-base
     template_counts: { full: 1, summary: 1, risk: -1, changes: 0 },
     template_percentage_changes: { full: 100, summary: null, risk: -100, changes: null },
     template_share_percentage_point_changes: { full: 16.67, summary: 33.33, risk: -50, changes: 0 } });
+  assert.equal(data.series_summary.calendar_days, 7);
+  assert.equal(data.series_summary.latest_rolling_window_days, 7);
+  assert.equal(data.series_summary.latest_rolling_7_day_average, 0.43);
+  assert.equal(data.series_summary.included_snapshots, 3);
   assert.doesNotMatch(JSON.stringify(data), /历史全一|当前摘要|运营|alice|trend-period-source/);
   reader.control('template-trend-csv').click();
+  assert.match(trendStatus.textContent, /最近 7 日滚动均值 0\.43/);
   const csv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
-  assert.match(csv, /^template,window_days,date_utc,full,summary,risk,changes,total,previous_from_date_utc/);
+  assert.match(csv, /^template,window_days,series_summary_json,date_utc,full,summary,risk,changes,total,rolling_window_days,rolling_7_day_average,/);
   assert.match(csv, /previous_template_share_percentages_json/);
   assert.match(csv, /template_share_percentage_point_changes_json/);
   assert.match(csv, /"2026-12-03","2026-12-09",2,2,5,"\{""full"":1/);

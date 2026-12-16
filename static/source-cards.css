@@ -303,6 +303,22 @@
 .source-card-share-distribution-trend ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 5px; max-height: 240px; overflow: auto; margin: 0; padding: 0; list-style: none; }
 .source-card-share-distribution-trend li { display: grid; gap: 3px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-share-distribution-trend li strong { color: var(--text); }
+.source-card-share-distribution-bar { height: 8px; overflow: hidden; border-radius: 999px; background: var(--panel); }
+.source-card-share-distribution-bar span { display: block; height: 100%; min-width: 2px; border-radius: inherit; background: var(--accent); }
+.source-card-share-distribution-trend li .btn { justify-self: start; min-height: 40px; max-width: 100%; white-space: normal; }
+.source-card-share-activity-daily { display: grid; gap: 5px; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-share-activity-daily h4, .source-card-share-activity-daily p { margin: 0; }
+.source-card-share-activity-daily h4 { color: var(--text); font-size: 0.95rem; }
+.source-card-share-activity-daily p { color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-share-activity-daily ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 5px; max-height: 200px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.source-card-share-activity-daily li { display: grid; gap: 4px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.source-card-share-activity-daily li strong { font-variant-numeric: tabular-nums; }
+.source-card-share-activity-daily li .btn { justify-self: start; max-width: 100%; white-space: normal; }
+.source-card-share-registry-history-controls label { display: grid; gap: 4px; min-width: min(100%, 170px); color: var(--text-dim); }
+.source-card-share-registry-history-controls :is(input, select, button) { box-sizing: border-box; min-width: 0; max-width: 100%; font: inherit; }
+.source-card-history-management-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.source-card-history-management-actions .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.source-card-history-management :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-share-registry-history { display: grid; gap: 8px; min-width: 0; margin-block: 4px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-share-registry-history summary { cursor: pointer; color: var(--text); font-weight: 650; }
 .source-card-share-registry-history-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
@@ -519,6 +535,9 @@
   .source-card-trend-report .btn { min-height: 44px; flex: 1 1 auto; }
   .source-card-preference-sync-actions .btn, .source-card-share-registry-controls .btn, .source-card-comparison-history-controls .btn,
   .source-card-history-series-actions .btn, .source-card-history-management-actions .btn { flex: 1 1 100%; min-height: 44px; }
+  .source-card-share-distribution-trend li .btn { justify-self: stretch; min-height: 44px; }
+  .source-card-share-activity-daily li .btn { justify-self: stretch; min-height: 44px; }
+  .source-card-share-registry-history-controls label { flex: 1 1 100%; }
   .source-card-preference-sync :is(input, select, textarea), .source-card-share-registry :is(input, select, textarea), .source-card-comparison-history :is(input, select) { min-height: 44px; }
   .source-card-snapshot-actions .btn, .source-card-history-trend label { flex-basis: 100%; }
   .source-card-history-period-results { grid-template-columns: minmax(0, 1fr); }
