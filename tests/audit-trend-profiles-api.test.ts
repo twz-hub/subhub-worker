@@ -4,7 +4,7 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types';
 import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
-import { auditTrendProfileBundleExport, auditTrendProfileStatistics, readAuditTrendProfiles,
+import { auditTrendProfileBatchStatistics, auditTrendProfileBundleExport, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from '../src/audit-trend-profiles';
 import { auditTrendDownload, auditTrendReport } from '../src/audit-trends';
 import { FINGERPRINT_VERSION } from '../src/parser';
@@ -33,6 +33,8 @@ function fixture(role: 'admin' | 'user') {
   const env = { SESSION_SECRET: secret, CLOUD: {
     auditTrendProfiles: async () => readAuditTrendProfiles(state, now),
     auditTrendProfileStatistics: async () => auditTrendProfileStatistics(state, log, now),
+    auditTrendProfileBatchStatistics: async (profileIds: string[] | null, days: number) =>
+      auditTrendProfileBatchStatistics(state, log, { profileIds, days, format: null }, now),
     updateAuditTrendProfiles: async (command: unknown) => {
       const change = updateAuditTrendProfiles(state, command, now);
       if (change) state = structuredClone(change.state);
@@ -103,7 +105,7 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   const selectedStatistics = await selectedStatisticsResponse.json() as any;
   assert.deepEqual(selectedStatistics.statistics.map((item: any) => item.id), ['failed-imports']);
   assert.deepEqual(selectedStatistics.filters, { days: 2, profileIds: ['failed-imports', 'missing'],
-    minMatchingEntries: 1, partial: null, trendDirection: null, thresholdPercentagePoints: null });
+    minMatchingEntries: 1, partial: null, trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, view: null });
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?profileId=failed-imports&profileId=failed-imports')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minMatchingEntries=201')).status, 400);
   const partialFilter = selectedStatistics.statistics[0].partial ? 'partial' : 'complete';
@@ -122,6 +124,16 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal(statisticsCsv.headers.get('X-Subhub-Audit-Trend-Profile-Statistics-SHA256'),
     createHash('sha256').update(Buffer.from(statisticsCsvBytes)).digest('hex'));
   assert.match(Buffer.from(statisticsCsvBytes).toString('utf8'), /failed-imports/);
+  const compactCsv = await admin.read('/api/audit/trends/profiles/statistics?profileId=failed-imports&format=csv&view=summary');
+  assert.equal(compactCsv.status, 200);
+  const compactCsvText = await compactCsv.text();
+  assert.match(compactCsvText, /""dailyRows"":0/);
+  assert.doesNotMatch(compactCsvText, /\r\ndaily,/);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?view=summary')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?format=csv&view=compact')).status, 400);
+  const metricStatistics = await admin.read('/api/audit/trends/profiles/statistics?trendMetric=success');
+  assert.equal(metricStatistics.status, 200);
+  assert.equal(((await metricStatistics.json() as any).statistics[0].trendEvaluation.outcome), 'success');
   const statisticsJson = await admin.read('/api/audit/trends/profiles/statistics?format=json');
   assert.equal(statisticsJson.status, 200);
   assert.match(statisticsJson.headers.get('Content-Disposition') || '', /subhub-audit-trend-profile-statistics\.json/);
@@ -144,6 +156,21 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.deepEqual(((await noFallingProfiles.json() as any).statistics), []);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?thresholdPercentagePoints=5')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?trendDirection=falling&thresholdPercentagePoints=101')).status, 400);
+  const batch = await admin.read('/api/audit/trends/profiles/batch-statistics?days=2&profileId=failed-imports');
+  assert.equal(batch.status, 200);
+  const batchReport = await batch.json() as any;
+  assert.equal(batchReport.semantics, 'distinct_audit_entry_union');
+  assert.equal(batchReport.selection.profileCount, 1);
+  assert.equal(batchReport.totals.total, 1);
+  const batchNdjson = await admin.read('/api/audit/trends/profiles/batch-statistics?format=ndjson&profileId=failed-imports');
+  assert.equal(batchNdjson.status, 200);
+  assert.match(batchNdjson.headers.get('X-Subhub-Audit-Trend-Profile-Batch-SHA256') || '', /^[0-9a-f]{64}$/);
+  const batchLines = (await batchNdjson.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(batchLines[0].type, 'metadata');
+  assert.ok(batchLines.some((line: any) => line.type === 'daily' && line.total === 1));
+  assert.equal((await admin.read('/api/audit/trends/profiles/batch-statistics?days=8')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/batch-statistics?profileId=bad%20id')).status, 400);
+  assert.equal((await user.read('/api/audit/trends/profiles/batch-statistics')).status, 403);
 
   const applied = await admin.read('/api/audit/trends?profileId=failed-imports');
   assert.equal(applied.status, 200);

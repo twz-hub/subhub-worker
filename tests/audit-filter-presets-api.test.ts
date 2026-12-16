@@ -289,6 +289,31 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.ok(admin.events.some(event => event.action === 'POST /api/audit/filter-presets/shares/update' && event.status === 200));
 });
 
+test('preset batch deletion requires admin confirmation and uses one optimistic state revision', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  for (const [index, id] of ['delete-alpha', 'delete-beta'].entries()) {
+    const created = await admin.request('/api/audit/filter-presets', { action: 'create', expectedStateRevision: index,
+      id, name: `Delete ${id}`, filters: { statusClass: '5xx' } });
+    assert.equal(created.status, 200);
+  }
+  const command = { action: 'delete-many', expectedStateRevision: 2, confirmed: true,
+    presets: [{ id: 'delete-beta', expectedRevision: 1 }, { id: 'delete-alpha', expectedRevision: 1 }] };
+  assert.equal((await user.request('/api/audit/filter-presets', command)).status, 403);
+  const deleted = await admin.request('/api/v1/audit/filter-presets', command);
+  assert.equal(deleted.status, 200);
+  const body = await deleted.json() as any;
+  assert.equal(body.state.revision, 3);
+  assert.equal(body.result.stateRevision, 3);
+  assert.deepEqual(body.result.deleted.map((preset: any) => preset.id), ['delete-beta', 'delete-alpha']);
+  assert.deepEqual((await (await admin.read('/api/audit/filter-presets')).json() as any).state.presets, []);
+  assert.equal((await admin.request('/api/audit/filter-presets', command)).status, 409);
+  assert.equal((await admin.request('/api/audit/filter-presets', { action: 'delete-many', expectedStateRevision: 3,
+    confirmed: true, presets: [{ id: 'missing', expectedRevision: 1 }] })).status, 404);
+  assert.equal((await admin.request('/api/audit/filter-presets', { ...command, expectedStateRevision: 3,
+    confirmed: false })).status, 400);
+});
+
 test('share management enforces confirmed all-target revisions, returns sanitized metadata and audits batch changes', async () => {
   const admin = fixture('admin');
   const path = '/api/audit/filter-presets/shares';

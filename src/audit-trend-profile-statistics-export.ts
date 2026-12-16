@@ -1,6 +1,7 @@
 import { PublicError } from './util';
 
 export type AuditTrendProfileStatisticsFormat = 'json' | 'ndjson' | 'csv';
+export type AuditTrendProfileStatisticsView = 'full' | 'summary' | 'daily';
 
 type StatisticsRecord = Record<string, unknown> & {
   id: string;
@@ -36,44 +37,109 @@ function csvCell(value: unknown): string {
   return `"${safe.replaceAll('"', '""')}"`;
 }
 
-export function auditTrendProfileStatisticsDownload(input: unknown, format: AuditTrendProfileStatisticsFormat) {
-  if (!validReport(input) || !['json', 'ndjson', 'csv'].includes(format)) {
+function statisticsManifest(input: StatisticsReport, view: AuditTrendProfileStatisticsView) {
+  const dailyRows = view === 'summary' ? 0 : input.statistics.reduce((total, profile) => total + profile.dailyTrend.series.length, 0);
+  return { schemaVersion: 1, view, profileCount: input.statistics.length, dailyRows,
+    records: input.statistics.length + dailyRows, omitsEventDetails: view !== 'full' };
+}
+
+function profileProjection(profile: StatisticsRecord, view: AuditTrendProfileStatisticsView): Record<string, unknown> {
+  if (view === 'full') return profile;
+  if (view === 'summary') {
+    const { lastMatch: _lastMatch, dailyTrend, ...metadata } = profile;
+    const { series: _series, ...dailyMetadata } = dailyTrend;
+    return { ...metadata, dailyTrend: dailyMetadata };
+  }
+  return { id: profile.id, name: profile.name, revision: profile.revision, partial: profile.partial,
+    dailyTrend: profile.dailyTrend };
+}
+
+export function auditTrendProfileStatisticsDownload(
+  input: unknown, format: AuditTrendProfileStatisticsFormat, view: AuditTrendProfileStatisticsView = 'full',
+) {
+  if (!validReport(input) || !['json', 'ndjson', 'csv'].includes(format) || !['full', 'summary', 'daily'].includes(view)) {
     throw new PublicError('审计趋势档案统计导出内容无效');
   }
   const base = 'subhub-audit-trend-profile-statistics';
+  const exportManifest = statisticsManifest(input, view);
+  const statistics = input.statistics.map(profile => profileProjection(profile, view));
+  const report = { ...input, exportManifest, statistics };
   if (format === 'json') return { format, filename: `${base}.json`, contentType: 'application/json; charset=utf-8',
-    text: JSON.stringify(input) };
+    text: JSON.stringify(report) };
 
   if (format === 'ndjson') {
-    const { statistics, ...metadata } = input;
+    const { statistics: _statistics, ...metadata } = report;
     const lines = [JSON.stringify({ type: 'metadata', ...metadata })];
     for (const profile of statistics) {
       const { dailyTrend, ...profileMetadata } = profile;
-      const { series, ...trendMetadata } = dailyTrend;
+      const { series = [], ...trendMetadata } = dailyTrend as StatisticsRecord['dailyTrend'];
       lines.push(JSON.stringify({ type: 'profile', ...profileMetadata, dailyTrend: trendMetadata }));
-      for (const row of series) lines.push(JSON.stringify({ type: 'daily', profileId: profile.id, ...row }));
+      if (view !== 'summary') {
+        for (const row of series) lines.push(JSON.stringify({ type: 'daily', profileId: profile.id, ...row }));
+      }
     }
     return { format, filename: `${base}.ndjson`, contentType: 'application/x-ndjson; charset=utf-8',
       text: lines.join('\n') + '\n' };
   }
 
   const columns = ['record_type', 'generated_at', 'scope', 'state_revision', 'audit_retained_entries', 'degraded', 'filters',
-    'profile_id', 'profile_name', 'profile_revision', 'matching_entries', 'partial', 'window', 'daily_window', 'by_outcome',
+    'export_manifest', 'profile_id', 'profile_name', 'profile_revision', 'matching_entries', 'partial', 'window', 'daily_window', 'by_outcome',
     'by_status', 'last_match', 'coverage', 'trend_evaluation', 'period', 'period_from', 'period_through', 'total',
     'daily_outcome', 'daily_status', 'daily_action', 'daily_partial', 'daily_coverage'];
   const row = (record: Record<string, unknown>) => `${columns.map(column => csvCell(record[column])).join(',')}\r\n`;
   const header = `${columns.map(csvCell).join(',')}\r\n`;
   const text = '\uFEFF' + header + row({ record_type: 'metadata', generated_at: input.generatedAt, scope: input.scope,
     state_revision: input.stateRevision, audit_retained_entries: input.auditRetainedEntries, degraded: input.degraded,
-    filters: input.filters }) + input.statistics.flatMap(profile => [
-    row({ record_type: 'profile', profile_id: profile.id, profile_name: profile.name, profile_revision: profile.revision,
+    filters: input.filters, export_manifest: exportManifest }) + input.statistics.flatMap(profileValue => {
+    const profile = profileProjection(profileValue, view);
+    const dailyTrend = profile.dailyTrend as Record<string, unknown> & { series?: Array<Record<string, unknown>> };
+    return [row({ record_type: 'profile', profile_id: profile.id, profile_name: profile.name, profile_revision: profile.revision,
       matching_entries: profile.matchingEntries, partial: profile.partial, window: profile.window,
-      daily_window: profile.dailyTrend.window, by_outcome: profile.byOutcome, by_status: profile.byStatus,
+      daily_window: dailyTrend.window, by_outcome: profile.byOutcome, by_status: profile.byStatus,
       last_match: profile.lastMatch, coverage: profile.coverage, trend_evaluation: profile.trendEvaluation }),
-    ...profile.dailyTrend.series.map(daily => row({ record_type: 'daily', profile_id: profile.id,
+    ...(view === 'summary' ? [] : (dailyTrend.series ?? []).map(daily => row({ record_type: 'daily', profile_id: profile.id,
       profile_name: profile.name, period: daily.period, period_from: daily.from, period_through: daily.through,
       total: daily.total, daily_outcome: daily.byOutcome, daily_status: daily.byStatus,
-      daily_action: daily.byAction, daily_partial: daily.partial, daily_coverage: profile.dailyTrend.coverage })),
-  ]).join('');
+      daily_action: daily.byAction, daily_partial: daily.partial, daily_coverage: dailyTrend.coverage })))];
+  }).join('');
+  return { format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text };
+}
+
+type BatchStatistics = Record<string, unknown> & {
+  scope: 'retained_audit_trend_profile_batch_statistics';
+  series: Array<Record<string, unknown> & { period: string; partial: boolean }>;
+};
+
+function validBatchStatistics(input: unknown): input is BatchStatistics {
+  return isRecord(input) && input.scope === 'retained_audit_trend_profile_batch_statistics' &&
+    Array.isArray(input.series) && input.series.length <= 7 && input.series.every(row => isRecord(row) &&
+      typeof row.period === 'string' && typeof row.partial === 'boolean' && Number.isSafeInteger(row.total) &&
+      Number(row.total) >= 0 && isRecord(row.byOutcome) && Array.isArray(row.byStatus) && Array.isArray(row.byAction));
+}
+
+export function auditTrendProfileBatchStatisticsDownload(input: unknown, format: AuditTrendProfileStatisticsFormat) {
+  if (!validBatchStatistics(input) || !['json', 'ndjson', 'csv'].includes(format)) {
+    throw new PublicError('审计趋势档案批量统计导出内容无效');
+  }
+  const exportManifest = { schemaVersion: 1, records: input.series.length, matchedEntries: input.coverage &&
+    isRecord(input.coverage) ? input.coverage.matchedEntries : null };
+  const base = 'subhub-audit-trend-profile-batch-statistics';
+  if (format === 'json') return { format, filename: `${base}.json`, contentType: 'application/json; charset=utf-8',
+    text: JSON.stringify({ ...input, exportManifest }) };
+  if (format === 'ndjson') {
+    const { series, ...metadata } = input;
+    return { format, filename: `${base}.ndjson`, contentType: 'application/x-ndjson; charset=utf-8',
+      text: [JSON.stringify({ type: 'metadata', ...metadata, exportManifest }),
+        ...series.map(row => JSON.stringify({ type: 'daily', ...row }))].join('\n') + '\n' };
+  }
+  const columns = ['record_type', 'generated_at', 'scope', 'semantics', 'window', 'selection', 'export_manifest',
+    'period', 'from', 'through', 'total', 'by_outcome', 'by_status', 'by_action', 'partial', 'coverage'];
+  const csvRow = (record: Record<string, unknown>) => `${columns.map(column => csvCell(record[column])).join(',')}\r\n`;
+  const text = '\uFEFF' + columns.map(csvCell).join(',') + '\r\n' + csvRow({ record_type: 'metadata',
+    generated_at: input.generatedAt, scope: input.scope, semantics: input.semantics, window: input.window,
+    selection: input.selection, export_manifest: exportManifest, coverage: input.coverage }) + input.series.map(row => csvRow({
+    record_type: 'daily', period: row.period, from: row.from, through: row.through, total: row.total,
+    by_outcome: row.byOutcome, by_status: row.byStatus, by_action: row.byAction, partial: row.partial,
+  })).join('');
   return { format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text };
 }

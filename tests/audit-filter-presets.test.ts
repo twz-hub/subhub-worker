@@ -113,6 +113,50 @@ test('create, update and delete use global and preset revisions and preserve cre
     expectedRevision: 1, id: 'missing' }, now + 3), null);
 });
 
+test('confirmed batch deletion preflights every revision and commits one history revision', () => {
+  let state = updateAuditFilterPresets(null, create(), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: state.revision,
+    id: 'recent-errors', name: 'Recent errors', filters: { outcome: 'failed', lookbackDays: 1 } }, now + 1)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: state.revision,
+    id: 'server-errors', name: 'Server errors', filters: { statusClass: '5xx' } }, now + 2)!.state;
+
+  const deleted = updateAuditFilterPresets(state, { action: 'delete-many', expectedStateRevision: state.revision,
+    confirmed: true, presets: [{ id: 'server-errors', expectedRevision: 1 },
+      { id: 'failed-imports', expectedRevision: 1 }] }, now + 3)!;
+
+  assert.equal(deleted.state.revision, state.revision + 1);
+  assert.deepEqual(deleted.state.presets.map(preset => preset.id), ['recent-errors']);
+  assert.deepEqual(deleted.result.deleted.map(preset => preset.id), ['server-errors', 'failed-imports']);
+  assert.deepEqual(deleted.state.history.slice(-2).map(entry => [entry.id, entry.stateRevision, entry.action, entry.preset]), [
+    ['server-errors', deleted.state.revision, 'deleted', null],
+    ['failed-imports', deleted.state.revision, 'deleted', null],
+  ]);
+  assert.equal(readAuditFilterPresetHistory(deleted.state, 'server-errors', now + 3).currentRevision, null);
+});
+
+test('batch deletion rejects invalid, duplicate, missing and stale targets without partial changes', () => {
+  let state = updateAuditFilterPresets(null, create(), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: state.revision,
+    id: 'recent-errors', name: 'Recent errors', filters: { outcome: 'failed', lookbackDays: 1 } }, now + 1)!.state;
+  const before = structuredClone(state);
+  const base = { action: 'delete-many', expectedStateRevision: state.revision, confirmed: true };
+  const commands = [
+    { ...base, presets: [{ id: 'failed-imports', expectedRevision: 1 }, { id: 'failed-imports', expectedRevision: 1 }] },
+    { ...base, presets: [{ id: 'failed-imports', expectedRevision: 1 }, { id: 'missing', expectedRevision: 1 }] },
+    { ...base, presets: [{ id: 'failed-imports', expectedRevision: 1 }, { id: 'recent-errors', expectedRevision: 2 }] },
+    { ...base, confirmed: false, presets: [{ id: 'failed-imports', expectedRevision: 1 }] },
+    { ...base, presets: [] },
+    { ...base, presets: Array.from({ length: AUDIT_FILTER_PRESET_LIMITS.presets + 1 }, (_value, index) => ({
+      id: `preset-${index}`, expectedRevision: 1,
+    })) },
+  ];
+  const errors = [/无效/, /编号不存在/, /版本冲突/, /无效/, /无效/, /无效/];
+  commands.forEach((command, index) => {
+    assert.throws(() => updateAuditFilterPresets(state, command, now + 2), errors[index]);
+    assert.deepEqual(state, before);
+  });
+});
+
 test('stale global or item revisions and no-op updates reject without changing state', () => {
   const created = updateAuditFilterPresets(null, create(), now)!.state;
   assert.throws(() => updateAuditFilterPresets(created, { action: 'create', expectedStateRevision: 0,

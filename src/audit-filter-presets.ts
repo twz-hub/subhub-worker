@@ -73,7 +73,9 @@ export interface AuditFilterPresetStatisticsQuery {
 type AuditFilterPresetCommand =
   | { action: 'create'; expectedStateRevision: number; id: string; name: string; filters: unknown }
   | { action: 'update'; expectedStateRevision: number; expectedRevision: number; id: string; name?: string; filters?: unknown }
-  | { action: 'delete'; expectedStateRevision: number; expectedRevision: number; id: string };
+  | { action: 'delete'; expectedStateRevision: number; expectedRevision: number; id: string }
+  | { action: 'delete-many'; expectedStateRevision: number; confirmed: true;
+      presets: { id: string; expectedRevision: number }[] };
 
 export interface AuditFilterPresetRestoreCommand {
   action: 'restore';
@@ -95,6 +97,7 @@ const commandKeys: Record<AuditFilterPresetCommand['action'], Set<string>> = {
   create: new Set(['action', 'expectedStateRevision', 'id', 'name', 'filters']),
   update: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'filters']),
   delete: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id']),
+  'delete-many': new Set(['action', 'expectedStateRevision', 'confirmed', 'presets']),
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -579,6 +582,29 @@ export function updateAuditFilterPresets(input: unknown, command: unknown, nowMs
     throw new PublicError('审计筛选预设状态版本冲突');
   }
   if (state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设状态版本已达上限');
+
+  if (action === 'delete-many') {
+    if (command.confirmed !== true || !Array.isArray(command.presets) || command.presets.length < 1 ||
+        command.presets.length > AUDIT_FILTER_PRESET_LIMITS.presets) throw invalid();
+    const targets = command.presets.map(value => {
+      if (!isRecord(value) || !onlyKeys(value, new Set(['id', 'expectedRevision'])) || !validId(value.id) ||
+          !isItemRevision(value.expectedRevision)) throw invalid();
+      return { id: value.id, expectedRevision: Number(value.expectedRevision) };
+    });
+    if (new Set(targets.map(target => target.id)).size !== targets.length) throw invalid();
+
+    const deleted = targets.map(target => {
+      const preset = state.presets.find(candidate => candidate.id === target.id);
+      if (!preset) throw new PublicError('审计筛选预设编号不存在');
+      if (preset.revision !== target.expectedRevision) throw new PublicError('审计筛选预设版本冲突');
+      return preset;
+    });
+    const deletedIds = new Set(deleted.map(preset => preset.id));
+    const nextState = changedState(state, state.presets.filter(preset => !deletedIds.has(preset.id)),
+      deleted.map(preset => ({ id: preset.id, action: 'deleted' as const, preset: null })), nowMs);
+    return { state: nextState, result: { action, deleted: deleted.map(preset => ({ ...preset,
+      filters: { ...preset.filters } })), stateRevision: nextState.revision } };
+  }
 
   if (action === 'create') {
     const id = presetId(command.id);

@@ -50,7 +50,8 @@ import type { redriveReport } from './redrive-history';
 import type { planRedriveMerge, redrivePreviewData, redriveSubscriptionView } from './redrive-subscriptions';
 import type { redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAuditQuery } from './redrive-audit';
 import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './audit-trends';
-import type { auditTrendProfileStatistics, readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
+import type { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
+  updateAuditTrendProfiles } from './audit-trend-profiles';
 import type { filterHealthReportProfiles, HealthReportProfileListQuery, updateHealthReportProfiles } from './health-report-profiles';
 import type { appendImportStatistic, ImportStatisticsQuery, importStatisticsDownload, importStatisticsView } from './import-statistics';
 
@@ -358,6 +359,8 @@ export interface CloudRuntime {
   downloadAuditTrends?(query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv'): Promise<ReturnType<typeof auditTrendDownload>>;
   auditTrendProfiles?(): Promise<ReturnType<typeof readAuditTrendProfiles>>;
   auditTrendProfileStatistics?(): Promise<ReturnType<typeof auditTrendProfileStatistics>>;
+  auditTrendProfileBatchStatistics?(profileIds: string[] | null, days: number):
+    Promise<ReturnType<typeof auditTrendProfileBatchStatistics>>;
   updateAuditTrendProfiles?(command: unknown): Promise<ReturnType<typeof updateAuditTrendProfiles> | null>;
   healthReportProfiles?(query: HealthReportProfileListQuery): Promise<ReturnType<typeof filterHealthReportProfiles>>;
   updateHealthReportProfiles?(command: unknown): Promise<ReturnType<typeof updateHealthReportProfiles> | null>;

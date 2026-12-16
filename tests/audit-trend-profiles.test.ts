@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { auditTrendProfileBundleExport, auditTrendProfileQueryParams, auditTrendProfileStatistics, filterAuditTrendProfiles,
-  evaluateAuditTrendProfileDailyTrend, limitAuditTrendProfileStatisticsDays, normalizeAuditTrendProfileQuery,
+import { auditTrendProfileBatchStatistics, auditTrendProfileBundleExport, auditTrendProfileQueryParams,
+  auditTrendProfileStatistics, filterAuditTrendProfiles, evaluateAuditTrendProfileDailyTrend,
+  limitAuditTrendProfileStatisticsDays, normalizeAuditTrendProfileQuery, parseAuditTrendProfileBatchStatisticsQuery,
   parseAuditTrendProfileBundle, parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsDays,
   parseAuditTrendProfileStatisticsQuery, previewAuditTrendProfileBundleImport,
   readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
@@ -300,31 +301,49 @@ test('trend profile statistics day query is strict and defaults to retention max
 
 test('trend profile statistics query validates a bounded failure-rate direction filter', () => {
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams()), { days: 7, trendFilter: null,
-    profileIds: null, minMatchingEntries: null, partial: null, format: null });
+    trendMetric: null, profileIds: null, minMatchingEntries: null, partial: null, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
     'days=3&trendDirection=rising&thresholdPercentagePoints=25')),
   { days: 3, trendFilter: { direction: 'rising', thresholdPercentagePoints: 25 },
-    profileIds: null, minMatchingEntries: null, partial: null, format: null });
+    trendMetric: null, profileIds: null, minMatchingEntries: null, partial: null, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendDirection=unknown')),
     { days: 7, trendFilter: { direction: 'unknown', thresholdPercentagePoints: 0 },
-      profileIds: null, minMatchingEntries: null, partial: null, format: null });
+      trendMetric: null, profileIds: null, minMatchingEntries: null, partial: null, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
     'profileId=profile_a&profileId=profile-b&minMatchingEntries=0&partial=partial&format=ndjson&trendDirection=falling&thresholdPercentagePoints=10')),
   { days: 7, trendFilter: { direction: 'falling', thresholdPercentagePoints: 10 },
-    profileIds: ['profile_a', 'profile-b'], minMatchingEntries: 0, partial: 'partial', format: 'ndjson' });
+    trendMetric: null, profileIds: ['profile_a', 'profile-b'], minMatchingEntries: 0, partial: 'partial', format: 'ndjson', view: null });
+  assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendMetric=success&format=csv&view=summary')),
+    { days: 7, trendFilter: null, trendMetric: 'success', profileIds: null, minMatchingEntries: null,
+      partial: null, format: 'csv', view: 'summary' });
   assert.equal(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('minMatchingEntries=200&partial=complete&format=csv'))
     .minMatchingEntries, 200);
   for (const value of ['trendDirection=up', 'thresholdPercentagePoints=1', 'trendDirection=stable&thresholdPercentagePoints=101',
     'trendDirection=rising&trendDirection=falling', 'days=2&days=3', 'raw=1',
     'profileId=', 'profileId=bad%20id', 'profileId=profile-a&profileId=profile-a',
     'minMatchingEntries=-1', 'minMatchingEntries=201', 'minMatchingEntries=01',
-    'partial=unknown', 'format=xml', 'format=json&format=csv']) {
+    'partial=unknown', 'format=xml', 'format=json&format=csv', 'trendMetric=timeout', 'view=summary', 'format=csv&view=compact']) {
     assert.throws(() => parseAuditTrendProfileStatisticsQuery(new URLSearchParams(value)));
   }
   const maximumProfileIds = new URLSearchParams(Array.from({ length: 32 }, (_value, index) => ['profileId', `profile-${index}`]));
   assert.equal(parseAuditTrendProfileStatisticsQuery(maximumProfileIds).profileIds?.length, 32);
   maximumProfileIds.append('profileId', 'profile-extra');
   assert.throws(() => parseAuditTrendProfileStatisticsQuery(maximumProfileIds));
+});
+
+test('batch statistics query strictly bounds profile selection and export formats', () => {
+  assert.deepEqual(parseAuditTrendProfileBatchStatisticsQuery(new URLSearchParams()),
+    { days: 7, profileIds: null, format: null });
+  assert.deepEqual(parseAuditTrendProfileBatchStatisticsQuery(new URLSearchParams(
+    'days=3&profileId=profile_a&profileId=profile-b&format=ndjson')),
+  { days: 3, profileIds: ['profile_a', 'profile-b'], format: 'ndjson' });
+  for (const value of ['days=0', 'days=8', 'format=xml', 'profileId=', 'profileId=a&profileId=a', 'raw=1']) {
+    assert.throws(() => parseAuditTrendProfileBatchStatisticsQuery(new URLSearchParams(value)));
+  }
+  const maximumProfileIds = new URLSearchParams(Array.from({ length: 32 }, (_value, index) => ['profileId', `profile-${index}`]));
+  assert.equal(parseAuditTrendProfileBatchStatisticsQuery(maximumProfileIds).profileIds?.length, 32);
+  maximumProfileIds.append('profileId', 'profile-extra');
+  assert.throws(() => parseAuditTrendProfileBatchStatisticsQuery(maximumProfileIds));
 });
 
 test('failure-rate evaluation requires complete sampled endpoints and classifies threshold changes', () => {
@@ -342,6 +361,13 @@ test('failure-rate evaluation requires complete sampled endpoints and classifies
     reason: rising.reason, completeBuckets: rising.completeBuckets },
   { direction: 'rising', change: 100, from: '2026-12-15', through: '2026-12-16', reason: null, completeBuckets: 2 });
   assert.equal(evaluateAuditTrendProfileDailyTrend(dailyTrend, 100).direction, 'stable');
+  const successDecline = evaluateAuditTrendProfileDailyTrend(dailyTrend, 0, 'success');
+  assert.equal(successDecline.direction, 'falling');
+  assert.equal(successDecline.outcome, 'success');
+  assert.equal(successDecline.firstRatePercentage, 100);
+  assert.equal(successDecline.lastRatePercentage, 0);
+  assert.equal(successDecline.firstFailureRatePercentage, 0);
+  assert.equal(successDecline.lastFailureRatePercentage, 100);
   const incomplete = evaluateAuditTrendProfileDailyTrend({ ...dailyTrend,
     series: [{ ...rows[0], partial: true }, rows[1]] }, 0);
   assert.equal(incomplete.direction, 'unknown');
@@ -383,6 +409,33 @@ test('statistics day limiting applies direction filter and returns per-profile e
   assert.deepEqual(unknown.statistics.map(profile => profile.id), ['trend-3']);
   assert.equal(unknown.statistics[0].trendEvaluation?.reason, 'no_samples');
   assert.equal(limitAuditTrendProfileStatisticsDays(statistics, 2, { direction: 'rising', thresholdPercentagePoints: 100 }).statistics.length, 0);
+  const successMetric = limitAuditTrendProfileStatisticsDays(statistics, 7, null, 'success');
+  assert.equal(successMetric.statistics.length, 4);
+  assert.equal(successMetric.statistics[0].trendEvaluation?.outcome, 'success');
+  assert.equal(successMetric.statistics[0].trendEvaluation?.direction, 'falling');
+});
+
+test('batch statistics unions overlapping profile filters without double-counting audit entries', () => {
+  let state: any = null;
+  state = updateAuditTrendProfiles(state, { action: 'create', expectedStateRevision: 0, id: 'node-ops', name: 'Node operations',
+    query: { bucket: 'day', periods: 2, actionPrefix: 'POST /api/nodes' } }, now)!.state;
+  state = updateAuditTrendProfiles(state, { action: 'create', expectedStateRevision: 1, id: 'imports', name: 'Imports',
+    query: { bucket: 'day', periods: 2, action: 'POST /api/nodes/import' } }, now)!.state;
+  const audit = { version: 1, sequence: 3, entries: [
+    { id: 1, at: '2026-12-15T10:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import', status: 200, outcome: 'success' },
+    { id: 2, at: '2026-12-16T10:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import', status: 422, outcome: 'rejected' },
+    { id: 3, at: '2026-12-16T11:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/delete', status: 503, outcome: 'failed' },
+  ] };
+  const result = auditTrendProfileBatchStatistics(state, audit,
+    { days: 2, profileIds: ['node-ops', 'imports', 'missing'], format: null }, now);
+  assert.equal(result.semantics, 'distinct_audit_entry_union');
+  assert.equal(result.selection.profileCount, 2);
+  assert.deepEqual(result.selection.missingProfileIds, ['missing']);
+  assert.equal(result.totals.total, 3);
+  assert.deepEqual(result.totals.byOutcome, { success: 1, rejected: 1, failed: 1 });
+  assert.equal(result.series.length, 2);
+  assert.equal(result.series.reduce((total, row) => total + row.total, 0), 3);
+  assert.equal(result.coverage.matchedEntries, 3);
 });
 
 test('trend profile v1 bundles export only canonical definitions with deterministic JSON and CSV', () => {

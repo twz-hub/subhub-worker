@@ -205,6 +205,7 @@
 | POST | /api/audit/trends/profiles/import/preview | admin | 预览审计趋势档案包导入 |
 | POST | /api/audit/trends/profiles | admin | 以乐观版本管理审计趋势筛选档案 |
 | GET | /api/audit/trends/profiles/statistics | admin | 查询档案对保留审计记录的实际匹配统计 |
+| GET | /api/audit/trends/profiles/batch-statistics | admin | 去重聚合多个档案的审计匹配 |
 | GET | /api/subs/changes/delivery | admin | 查询来源变更通知投递状态 |
 | GET | /api/subs/changes/redrive-budget | admin | 查询死信重投全局预算、来源配额与熔断状态 |
 | GET | /api/subs/changes/redrive-budget/report | admin | 按 UTC 日查询死信重投效果及相邻周期的成功率变化 |
@@ -449,5 +450,9 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 不存在的 API 路径返回 404，已知路径错误方法返回 405。未知路径在鉴权前识别，不能依赖 401 判断接口是否存在。出站策略仍关闭；本文不执行迁移、部署或启用远程抓取。
 
 ## 专项契约
+
+- `POST /api/audit/filter-presets` 另支持 `{action:"delete-many",expectedStateRevision,confirmed:true,presets:[{id,expectedRevision}]}`，一次可删除 1–24 个唯一预设；全局 revision、每项 revision 和所有目标先整体校验，再以单个状态 revision 原子记入删除历史。缺失、冲突、非法或未确认的批量请求整批拒绝，不部分删除；成功响应包含被删预设的脱敏视图。
+- 档案统计可用 `trendMetric=success|rejected|failed` 指定成功、拒绝或失败比率作为趋势指标；缺省仍按失败率，`trendDirection` 与阈值沿用所选指标。仅给 `trendMetric` 时返回逐档方向判定但不剔除其它方向。导出附加 `view=full|summary|daily` 必须同时指定 `format`：`full` 完整导出；`summary` 保留总体和日聚合、不含最后事件详情或逐日明细；`daily` 仅保留档案标识与逐日序列，不含档案命中摘要或事件详情。附件附 `exportManifest` 标识模式和行数，并提供 SHA-256/UTF-8 字节数。
+- 管理员 `GET /api/audit/trends/profiles/batch-statistics?days=7&profileId=<id>` 将最多 32 个所选档案的查询窗口与过滤条件求并集，对重叠档案命中的同一审计事件去重后生成 UTC 日序列及结果/状态/动作统计；不传 `profileId` 时覆盖全部档案。响应标记 `distinct_audit_entry_union`、未找到的档案编号和原始保留完整性，不返回事件明细。可指定 `format=json|ndjson|csv` 下载并复核 SHA-256 与 UTF-8 字节数。
 
 同步见 `source-sync-api.md`、`sync-queue.md`、`source-failover-v2.md`；导出见 `export-compatibility.md`、`export-compatibility-v2.md`；分发/ETag 见 `subscription-distribution.md`；签名见 `signed-subscriptions.md`；节点去重见 `dedup-policy-v2.md`；告警渠道见 `alert-channels-v2.md`；健康趋势/规则/评分解释见 `health-trends-api.md`、`health-alerts-api.md`、`score-explanations-api.md`；来源预检见 `source-preflight.md`；元数据与审计见 `source-labels-api.md`、`regional-probes-api.md`、`audit-log-api.md`；可选备份段见 `metadata-backup.md`；本人设备会话与登录限流审计见 `device-sessions.md`。错误映射见 `api-errors.md`。

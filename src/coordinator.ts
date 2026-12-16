@@ -65,7 +65,8 @@ import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscription
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
 import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './audit-trends';
-import { auditTrendProfileStatistics, readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
+import { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
+  updateAuditTrendProfiles } from './audit-trend-profiles';
 import { filterHealthReportProfiles, updateHealthReportProfiles } from './health-report-profiles';
 import { appendImportStatistic, importStatisticsDownload, importStatisticsView } from './import-statistics';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
@@ -834,6 +835,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
         auditTrendProfileStatistics: async () => {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
           return auditTrendProfileStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog);
+        },
+        auditTrendProfileBatchStatistics: async (profileIds, days) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
+          return auditTrendProfileBatchStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog,
+            { profileIds, days, format: null });
         },
         updateAuditTrendProfiles: async command => {
           const result = await ctx.storage.transaction(async transaction => {
