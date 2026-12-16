@@ -1566,7 +1566,8 @@ test('report share registry manages issued codes locally and makes clear that lo
   bulkDeactivate.click();
   assert.equal(bulkDeactivate.textContent, '确认批量停用');
   bulkDeactivate.click();
-  assert.equal(JSON.parse(storage.get(registryKey)).entries.every(entry => entry.inactive), true);
+  assert.equal(JSON.parse(storage.get(registryKey)).entries.every(entry => entry.inactive), true,
+    JSON.stringify(JSON.parse(storage.get(registryKey)).entries.map(entry => ({ name: entry.name, inactive: entry.inactive }))));
   registryState.value = 'inactive';
   registryState.dispatch('change');
   selectAll.click();
@@ -2047,8 +2048,8 @@ test('comparison history exports a bounded UTC range without names or account id
   jsonButton.click();
   assert.match(control('status').textContent, /已发起历史 JSON 下载/);
   const data = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v3');
-  assert.equal(data.version, 3);
+  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v4');
+  assert.equal(data.version, 4);
   assert.equal(data.retained_entries, 2);
   assert.equal(data.rows.length, 2);
   assert.doesNotMatch(JSON.stringify(data), /私有一|私有二|alice|private-id|private-name|private\.example/);
@@ -2554,14 +2555,16 @@ test('filter preset analytics ranks current matches and exports only preset meta
   exportJson.click();
   const data = JSON.parse(await view.files.at(-1).blob.text());
   assert.equal(data.schema, 'subhub.report-filter-preset-analytics.v1');
-  assert.equal(data.version, 4);
+  assert.equal(data.version, 5);
   assert.equal(data.kind, 'library');
-  assert.deepEqual(data.filters, { match: 'all', usage: 'all', changed_field: 'all' });
+  assert.deepEqual(data.filters, { match: 'all', usage: 'all', recency: 'all', minimum_applications: null,
+    maximum_applications: null, changed_field: 'all' });
   assert.deepEqual(data.rows.map(row => row.name), ['周报预设', '命中日报']);
   assert.deepEqual(data.rows.map(row => row.matches_current), [true, false]);
   assert.deepEqual(data.rows.map(row => [row.use_count, row.last_applied_utc, row.changed_field_labels.length]), [[0, null, 0], [0, null, 1]]);
   assert.deepEqual(data.summary, {
     available_presets: 2, filtered_presets: 2, exact_matches: 1, used_presets: 0, total_applications: 0,
+    average_applications: 0, median_applications: 0, p90_applications: 0, maximum_applications: 0,
     field_distribution: [
       { field: '搜索词', changed_presets: 1, changed_preset_share_percent: 50, applications_on_changed_presets: 0 },
       { field: '仅看收藏', changed_presets: 0, changed_preset_share_percent: 0, applications_on_changed_presets: 0 },
@@ -2572,6 +2575,20 @@ test('filter preset analytics ranks current matches and exports only preset meta
       { changed_field_labels: ['完全命中'], preset_count: 1, applications: 0, preset_share_percent: 50 },
       { changed_field_labels: ['搜索词'], preset_count: 1, applications: 0, preset_share_percent: 50 },
     ],
+    recency_distribution: [
+      { bucket: '7d', label: '最近 7 日', presets: 0, applications: 0 },
+      { bucket: '30d', label: '最近 8–30 日', presets: 0, applications: 0 },
+      { bucket: 'older', label: '超过 30 日', presets: 0, applications: 0 },
+      { bucket: 'never', label: '从未应用', presets: 2, applications: 0 },
+      { bucket: 'future', label: '未来时间', presets: 0, applications: 0 },
+    ],
+    usage_distribution: [
+      { bucket: '0', label: '0 次', presets: 2 },
+      { bucket: '1-2', label: '1–2 次', presets: 0 },
+      { bucket: '3-5', label: '3–5 次', presets: 0 },
+      { bucket: '6-10', label: '6–10 次', presets: 0 },
+      { bucket: '11+', label: '11 次以上', presets: 0 },
+    ],
   });
   const patterns = panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-pattern-rows"]');
   assert.deepEqual([...patterns.children].map(item => item.textContent), [
@@ -2580,7 +2597,7 @@ test('filter preset analytics ranks current matches and exports only preset meta
   assert.doesNotMatch(JSON.stringify(data), /alice|报告数据|private/);
   panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-csv"]').click();
   const csv = await view.files.at(-1).blob.text();
-  assert.match(csv.replace(/^\ufeff/, ''), /^schema,version,kind,filter_match,filter_usage,filter_changed_field,generated_at_utc,summary_available_presets,summary_filtered_presets,summary_exact_matches,summary_used_presets,summary_total_applications,summary_field_distribution_json,summary_difference_patterns_json,name,order,changed_fields,field_count,matches_current,changed_field_labels,use_count,last_applied_utc\r\n/);
+  assert.match(csv.replace(/^\ufeff/, ''), /^schema,version,kind,filter_match,filter_usage,filter_recency,filter_changed_field,filter_minimum_applications,filter_maximum_applications,generated_at_utc,summary_available_presets,summary_filtered_presets,summary_exact_matches,summary_used_presets,summary_total_applications,summary_average_applications,summary_median_applications,summary_p90_applications,summary_maximum_applications,summary_field_distribution_json,summary_difference_patterns_json,summary_recency_distribution_json,summary_usage_distribution_json,name,order,changed_fields,field_count,matches_current,changed_field_labels,use_count,last_applied_utc\r\n/);
   assert.match(csv, /"命中日报",1,/);
   assert.match(csv, /"命中日报",1,1,4,false,"搜索词",0,\r?\n/);
   const matchFilter = panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-match"]');
@@ -2594,7 +2611,8 @@ test('filter preset analytics ranks current matches and exports only preset meta
   panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-json"]').click();
   const filtered = JSON.parse(await view.files.at(-1).blob.text());
   assert.deepEqual(filtered.rows.map(row => row.name), ['命中日报']);
-  assert.deepEqual(filtered.filters, { match: 'changed', usage: 'all', changed_field: '搜索词' });
+  assert.deepEqual(filtered.filters, { match: 'changed', usage: 'all', recency: 'all', minimum_applications: null,
+    maximum_applications: null, changed_field: '搜索词' });
   assert.equal(filtered.summary.filtered_presets, 1);
   assert.equal(filtered.summary.exact_matches, 0);
   assert.deepEqual(filtered.summary.field_distribution[0], {
@@ -2658,18 +2676,41 @@ test('preset analytics filters usage and exports current use metadata after case
   const usage = analytics.querySelector('[data-source-card-read="share-template-filter-preset-analytics-usage"]');
   usage.value = 'used';
   usage.dispatch('change');
+  const recency = analytics.querySelector('[data-source-card-read="share-template-filter-preset-analytics-recency"]');
+  recency.value = '7d';
+  recency.dispatch('change');
+  const minimumUses = analytics.querySelector('[data-source-card-read="share-template-filter-preset-analytics-minimum-uses"]');
+  const maximumUses = analytics.querySelector('[data-source-card-read="share-template-filter-preset-analytics-maximum-uses"]');
+  minimumUses.value = '1';
+  maximumUses.value = '1';
+  minimumUses.dispatch('input');
   const rows = analytics.querySelector('[data-source-card-read="share-template-filter-preset-analytics-rows"]');
   assert.equal(rows.children.length, 1);
   assert.match(rows.textContent, /Alpha.*使用 1 次/);
   analytics.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-json"]').click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
-  assert.deepEqual(report.filters, { match: 'all', usage: 'used', changed_field: 'all' });
+  assert.deepEqual(report.filters, { match: 'all', usage: 'used', recency: '7d', minimum_applications: 1,
+    maximum_applications: 1, changed_field: 'all' });
   assert.deepEqual(report.rows.map(row => [row.name, row.use_count]), [['Alpha', 1]]);
+  assert.equal(report.summary.average_applications, 1);
+  assert.equal(report.summary.median_applications, 1);
+  assert.equal(report.summary.maximum_applications, 1);
+  minimumUses.value = '2';
+  minimumUses.dispatch('input');
+  assert.equal(analytics.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-json"]').disabled, true);
+  assert.match(analytics.querySelector('[data-source-card-read="share-template-filter-preset-analytics-status"]').textContent, /应用次数范围无效/);
+  minimumUses.value = '1';
+  minimumUses.dispatch('input');
   analytics.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-csv"]').click();
   assert.match(await view.files.at(-1).blob.text(), /"Alpha",1,0,4,true,"",1,"\d{4}-\d\d-\d\dT/);
 
   usage.value = 'unused';
   usage.dispatch('change');
+  recency.value = 'all';
+  recency.dispatch('change');
+  minimumUses.value = '';
+  maximumUses.value = '';
+  minimumUses.dispatch('input');
   assert.deepEqual([...rows.children].map(row => row.querySelector('strong').textContent), ['beta']);
 });
 
@@ -5567,7 +5608,7 @@ test('history export filters template and status and supports summary granularit
   control('export-maximum-health').dispatch('input');
   control('export-json').click();
   data = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v3');
+  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v4');
   assert.deepEqual(data.filters, { template: 'all', status: 'all', coverage: 'all', group: null,
     minimum_health_percent: 90, maximum_health_percent: 100 });
   assert.equal(data.matched_entries, 1);
@@ -5643,13 +5684,14 @@ test('history coverage filters, batch deletion and account-local trend presets s
   control('export-granularity').dispatch('change');
   control('export-json').click();
   const filtered = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(filtered.schema, 'subhub.group-health-comparison-history-export.v3');
+  assert.equal(filtered.schema, 'subhub.group-health-comparison-history-export.v4');
   assert.deepEqual(filtered.filters, { template: 'all', status: 'all', coverage: 'partial', group: null,
     minimum_health_percent: null, maximum_health_percent: null });
   assert.deepEqual(filtered.coverage_definition, {
     group_assessment: '已评估组数 / 存档组总数（含省略组）',
     group_source_assessment: '组级已评估来源之和 /（组级已评估来源 + 待评估来源）之和；不跨组或跨快照去重',
   });
+  assert.match(filtered.daily_definition, /日期省略，不代表零活动/);
   assert.deepEqual(filtered.coverage_summary, {
     complete_entries: 0, partial_entries: 1, pending_entries: 0, unobserved_entries: 0,
     total_groups: 2, observed_groups: 1, evaluated_groups: 1, pending_groups: 0, missing_groups: 1,
@@ -5661,7 +5703,7 @@ test('history coverage filters, batch deletion and account-local trend presets s
   control('export-csv').click();
   const csv = await view.files.at(-1).blob.text();
   assert.match(csv, /snapshot_coverage_state,snapshot_group_coverage_percent,snapshot_source_coverage_percent/);
-  assert.match(csv, /coverage_definition_json,coverage_summary_json/);
+  assert.match(csv, /coverage_definition_json,daily_definition,coverage_summary_json/);
   assert.match(csv, /"partial",50,100/);
   assert.doesNotMatch(csv, /完整私有名|部分私有名|未知私有名|private-source/);
 
@@ -5993,10 +6035,35 @@ test('share registry multiword matching and removable filters retain hidden sele
   assert.equal(control('search-mode').value, 'all');
   assert.equal(control('choices').querySelectorAll('input').filter(input => input.checked).length, 3);
   assert.equal(control('clear-filters').disabled, true);
+  control('clear-selection').click();
+  const selectionFilter = control('selection-filter');
+  selectionFilter.value = 'unselected';
+  selectionFilter.dispatch('change');
+  assert.equal(control('choices').querySelectorAll('input').length, 3);
+  const firstPick = control('choices').querySelector('input');
+  firstPick.checked = true;
+  firstPick.dispatch('change');
+  assert.equal(control('choices').querySelectorAll('input').length, 2);
+  assert.match(control('filter-summary').textContent, /仅看未选（总选择 1）/);
+  selectionFilter.value = 'selected';
+  selectionFilter.dispatch('change');
+  assert.deepEqual(control('choices').querySelectorAll('input').map(input => input.value), ['日常 风险']);
+  assert.equal(control('filter-summary').textContent.match(/筛选命中 1\/3/)?.[0], '筛选命中 1/3');
+  control('distribution-json').click();
+  const selectedDistribution = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(selectedDistribution.filtered_entries, 1);
+  assert.equal(selectedDistribution.selected_scope, 'selected');
+  assert.equal(selectedDistribution.filters_applied, true);
+  control('clear-filters').click();
+  assert.equal(selectionFilter.value, 'all');
+  control('clear-selection').click();
+  control('select-all').click();
   assert.equal(storage.get(key), saved);
   control('distribution-json').click();
   const distribution = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(distribution.schema, 'subhub.report-share-registry-distribution.v1');
+  assert.equal(distribution.schema, 'subhub.report-share-registry-distribution.v2');
+  assert.equal(distribution.version, 2);
+  assert.equal(distribution.selected_scope, 'all');
   assert.equal(distribution.scope, 'current_visible_local_entries');
   assert.equal(distribution.filtered_entries, 3);
   assert.deepEqual(distribution.rows, [
@@ -6015,7 +6082,7 @@ test('share registry multiword matching and removable filters retain hidden sele
   control('state-filter').dispatch('change');
   control('distribution-csv').click();
   const distributionCsv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
-  assert.match(distributionCsv, /^schema,version,scope,filtered_entries,retained_entries,filters_applied,counts_only,template,source,state,count\r\n/);
+  assert.match(distributionCsv, /^schema,version,scope,filtered_entries,retained_entries,filters_applied,selected_scope,counts_only,template,source,state,count\r\n/);
   assert.match(distributionCsv, /"full","received","inactive",1/);
   assert.doesNotMatch(distributionCsv, /日常 风险|private-share-source|alice/);
   control('source-filter').value = 'forged';
@@ -6058,6 +6125,45 @@ function healthManagementFixture(entries, presets = [], options = {}) {
 
 const evaluatedHealthGroup = { group: '运营', group_type: '自动', status: '已评估',
   current: { status: '已评估', healthy_sources: 1, assessed_sources: 1, unknown_sources: 1, health_percent: 100 } };
+
+test('daily history export aggregates only filtered UTC dates and omits private snapshot labels', async () => {
+  const dailyEvaluated = { ...evaluatedHealthGroup, current: { ...evaluatedHealthGroup.current, health_percent: 60 } };
+  const pendingGroup = { group: '不导出的待评估组', group_type: '自动', status: '待评估',
+    current: { status: '待评估', healthy_sources: 0, assessed_sources: 0, unknown_sources: 2, health_percent: null } };
+  const missingGroup = { group: '不导出的缺测组', group_type: '自定义', status: '缺测',
+    current: { status: '缺测', healthy_sources: null, assessed_sources: null, unknown_sources: null, health_percent: null } };
+  const entries = [
+    savedHealthEntry('敏感历史甲', '2026-12-01T00:00:00.000Z', [dailyEvaluated]),
+    savedHealthEntry('敏感历史乙', '2026-12-01T23:59:59.999Z', [pendingGroup]),
+    savedHealthEntry('敏感历史丙', '2026-12-03T00:00:00.000Z', [missingGroup]),
+  ];
+  const { view, control } = healthManagementFixture(entries);
+  const exportControl = kind => control(`comparison-history-${kind}`);
+  exportControl('export-granularity').value = 'daily';
+  exportControl('export-granularity').dispatch('change');
+  exportControl('export-json').click();
+  const data = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v4');
+  assert.equal(data.version, 4);
+  assert.equal(data.granularity, 'daily');
+  assert.deepEqual(data.rows, [
+    { date_utc: '2026-12-01', snapshot_count: 2, complete_snapshots: 1, partial_snapshots: 0,
+      pending_snapshots: 1, unobserved_snapshots: 0, total_groups: 2, observed_groups: 2,
+      evaluated_groups: 1, pending_groups: 1, missing_groups: 0, assessed_sources: 1, unknown_sources: 3,
+      group_coverage_percent: 50, source_coverage_percent: 25, average_health_percent: 60 },
+    { date_utc: '2026-12-03', snapshot_count: 1, complete_snapshots: 0, partial_snapshots: 0,
+      pending_snapshots: 0, unobserved_snapshots: 1, total_groups: 1, observed_groups: 0,
+      evaluated_groups: 0, pending_groups: 0, missing_groups: 1, assessed_sources: 0, unknown_sources: 0,
+      group_coverage_percent: 0, source_coverage_percent: null, average_health_percent: null },
+  ]);
+  assert.match(data.daily_definition, /日期省略，不代表零活动/);
+  assert.doesNotMatch(JSON.stringify(data), /敏感历史|不导出|运营|alice/);
+  exportControl('export-csv').click();
+  const csv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
+  assert.match(csv, /^window_days,from_date_utc,to_date_utc,retained_entries,date_utc,snapshot_count,complete_snapshots,/);
+  assert.match(csv, /"2026-12-01",2,1,0,1,0,2,2,1,1,0,1,3,50,25,60/);
+  assert.doesNotMatch(csv, /敏感历史|不导出|alice/);
+});
 
 test('coverage comparison includes both UTC endpoints with weighted denominators and exports no private labels', async () => {
   const pending = { group: '待评估组', group_type: '自动', status: '待评估',
@@ -6196,6 +6302,48 @@ test('trend preset rename and reviewed updates preserve history and cancel stale
   assert.equal(writes.length, 2);
   assert.equal(trend('confirm-update').hidden, true);
   assert.match(trend('status').textContent, /其他标签页更改.*取消/);
+});
+
+test('trend management compares without applying and duplicates into a distinct checked preset', () => {
+  const preset = { name: '周趋势', group: '自动:运营', metric: 'health', window: '7', period: '7', templateWindow: '7', template: 'all' };
+  const { control, storage, writes, presetKey, historyKey, view } = healthManagementFixture([
+    savedHealthEntry('不导出的历史名', '2026-12-15T00:00:00.000Z', [evaluatedHealthGroup]),
+  ], [preset]);
+  const trend = kind => control(`template-trend-preset-${kind}`);
+  const history = storage.get(historyKey);
+  trend('picker').value = preset.name;
+  trend('picker').dispatch('change');
+  trend('name').value = '周趋势副本';
+  trend('name').dispatch('input');
+  assert.equal(trend('duplicate').disabled, false);
+  trend('duplicate').click();
+  assert.equal(trend('picker').value, '周趋势副本');
+  assert.equal(view.document.activeElement, trend('picker'));
+  const saved = JSON.parse(storage.get(presetKey)).entries;
+  assert.deepEqual(saved, [{ ...preset, name: '周趋势副本' }, preset]);
+  assert.equal(storage.get(historyKey), history);
+  assert.equal(writes.length, 1);
+
+  trend('picker').value = '周趋势';
+  trend('picker').dispatch('change');
+  const metric = control('history-trend-metric');
+  metric.value = 'coverage';
+  metric.dispatch('change');
+  trend('compare').click();
+  assert.match(trend('compare-preview').textContent, /2 项不同.*仅供比较/);
+  assert.match(trend('compare-preview').textContent, /已存“健康率” · 当前“来源评估覆盖率” · 不同/);
+  assert.equal(view.document.activeElement, trend('compare-preview'));
+  assert.equal(writes.length, 1);
+  control('history-trend-window').value = '30';
+  control('history-trend-window').dispatch('change');
+  assert.equal(trend('compare-preview').textContent, '');
+  assert.equal(writes.length, 1);
+  const stalePresets = JSON.stringify({ schema: 'subhub.group-health-history-trend-presets.v1', entries: [preset] });
+  storage.set(presetKey, stalePresets);
+  trend('compare').click();
+  assert.equal(trend('compare-preview').textContent, '');
+  assert.match(trend('status').textContent, /其他标签页更改趋势预设/);
+  assert.equal(storage.get(presetKey), stalePresets);
 });
 
 test('trend preset selected or full JSON exports round-trip with review while CSV escapes formula names', async () => {
