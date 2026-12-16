@@ -1976,6 +1976,56 @@ test('health trend chart scales UTC spacing and preserves null gaps without chan
   assert.equal(control('history-trend-rows').children.length, 4);
 });
 
+test('health trend marks robust statistical anomalies only after five distinct evaluated observations', async () => {
+  const measured = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
+    unknown_sources: 0, health_percent: percent });
+  const at = index => new Date(Date.parse('2026-12-01T00:00:00.000Z') + index * 86400000).toISOString();
+  const entries = [50, 51, 49, 50, 100].map((percent, index) => savedHealthEntry(`异常样本${index}`, at(index), [
+    { group: '异常组', group_type: '自动', status: '已评估', current: measured(percent) },
+  ]));
+  const full = healthManagementFixture(entries);
+  full.control('history-trend-group').value = '自动:异常组';
+  full.control('history-trend-group').dispatch('change');
+  const markerStatus = full.control('history-trend-anomaly-status');
+  assert.match(markerStatus.textContent, /统计异常偏离 · 1 点 · 5 个不同 UTC 时刻.*修正 MAD 分数.*不是服务事故或告警/);
+  const plottedAnomalies = full.view.body.querySelectorAll('.source-card-trend-anomaly-point');
+  assert.equal(plottedAnomalies.length, 1);
+  assert.match(plottedAnomalies[0].children.find(child => child.tagName === 'TITLE').textContent,
+    /偏离中位数 \+50 个百分点/);
+  assert.equal(full.control('history-trend-rows').querySelectorAll('.source-card-history-anomaly-badge').length, 1);
+  const locate = full.control('history-trend-anomaly-next');
+  assert.equal(locate.disabled, false);
+  locate.click();
+  assert.equal(full.control('history-trend-rows').parentNode.parentNode.open, true);
+  assert.equal(full.view.document.activeElement.dataset.healthTrendAnomaly, 'true');
+  assert.match(markerStatus.textContent, /已定位第 1\/1 个统计偏离样本/);
+  full.control('history-trend-export-json').click();
+  const report = JSON.parse(await full.view.files.at(-1).blob.text());
+  assert.equal(report.schema, 'subhub.group-health-history-trend.v4');
+  assert.ok(report.rows.every(row => !Object.hasOwn(row, 'anomaly')),
+    'transient UI outlier labels must not silently change the exported v4 schema');
+
+  const duplicatesAndMissing = [50, 51, 100].map((percent, index) => savedHealthEntry(`重复样本${index}`,
+    at(index), [{ group: '重复组', group_type: '自动', status: '已评估', current: measured(percent) }]));
+  duplicatesAndMissing.push(savedHealthEntry('同刻异常副本', at(2), [
+    { group: '重复组', group_type: '自动', status: '已评估', current: measured(100) },
+  ]));
+  duplicatesAndMissing.push(savedHealthEntry('待评估', at(3), [
+    { group: '重复组', group_type: '自动', status: '待评估',
+      current: { status: '待评估', healthy_sources: 0, assessed_sources: 0, unknown_sources: 1, health_percent: null } },
+  ]));
+  duplicatesAndMissing.push(savedHealthEntry('缺测', at(4), [
+    { group: '重复组', group_type: '自动', status: '缺测', current: null },
+  ]));
+  const small = healthManagementFixture(duplicatesAndMissing);
+  small.control('history-trend-group').value = '自动:重复组';
+  small.control('history-trend-group').dispatch('change');
+  assert.match(small.control('history-trend-anomaly-status').textContent, /0 点 · 3 个不同 UTC 时刻.*至少需要 5 个不同 UTC 时刻/);
+  assert.equal(small.view.body.querySelectorAll('.source-card-trend-anomaly-point').length, 0);
+  assert.equal(small.control('history-trend-anomaly-next').disabled, true);
+  assert.equal(small.control('history-trend-rows').children.length, 6);
+});
+
 test('health trend Theil-Sen statistics resist an outlier and exclude equal-time pairs', async () => {
   const measured = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
     unknown_sources: 0, health_percent: percent });
@@ -6691,6 +6741,37 @@ function savedHealthEntry(name, at, groups, omitted = 0) {
     current: { ...meta }, omitted_groups: omitted, groups };
 }
 
+test('history comparison explains template and missing-group scope without treating unknown groups as zero', () => {
+  const evaluated = (group, percent) => ({ group, group_type: '自动', status: '已评估',
+    current: { status: '已评估', healthy_sources: percent, assessed_sources: 100,
+      unknown_sources: 0, health_percent: percent } });
+  const baseline = savedHealthEntry('全量基准', '2026-12-10T00:00:00.000Z', [
+    evaluated('共同组', 70), evaluated('仅基准组', 40),
+  ], 1);
+  baseline.template = 'full';
+  const target = savedHealthEntry('风险目标', '2026-12-11T00:00:00.000Z', [
+    evaluated('共同组', 90), evaluated('仅目标组', 50),
+  ]);
+  target.template = 'risk';
+  const { control, view } = healthManagementFixture([baseline, target]);
+  control('comparison-history-baseline').value = '全量基准';
+  control('comparison-history-target').value = '风险目标';
+  control('comparison-history-compare').click();
+
+  const output = control('comparison-history-result');
+  const scope = output.querySelector('[data-source-card-read="comparison-history-scope"]');
+  assert.match(scope.textContent, /范围提示.*完整报告.*另省略 1 组.*仅风险.*共同已存档组 1.*基准独有 1.*目标独有 1/);
+  const common = output.querySelectorAll('li').find(item => item.textContent.includes('共同组'));
+  assert.match(common.textContent, /\+20 个百分点/);
+  assert.match(common.textContent, /两模板范围不同/);
+  const baselineOnly = output.querySelectorAll('li').find(item => item.textContent.includes('仅基准组'));
+  assert.match(baselineOnly.textContent, /目标侧没有该组.*不按零值计算/);
+  assert.match(baselineOnly.textContent, /原因不可区分/);
+  assert.match(output.textContent, /未保存组名无法对齐/);
+  assert.match(control('comparison-history-status').textContent, /不能据此推断未存档组/);
+  assert.doesNotMatch(view.body.textContent, /<script>/);
+});
+
 function healthManagementFixture(entries, presets = [], options = {}) {
   const historyKey = 'subhub.group-health-comparison-history.v1.11ht1wn';
   const presetKey = `${historyKey}.trend-presets.v1`;
@@ -8070,6 +8151,38 @@ test('comparison history deletion undo restores only an unchanged local snapshot
   assert.match(manage('status').textContent, /其他标签页或操作更改.*撤销记录已作废/);
   assert.notEqual(storage.get(historyKey), original);
   assert.notEqual(deletedSnapshot, externalSnapshot);
+});
+
+test('history bulk-delete confirmation lists visible and cross-filter hidden records before exact deletion', () => {
+  const entries = [
+    savedHealthEntry('留存甲', '2026-12-10T00:00:00.000Z', [evaluatedHealthGroup]),
+    savedHealthEntry('留存乙', '2026-12-11T00:00:00.000Z', [evaluatedHealthGroup]),
+    savedHealthEntry('留存丙', '2026-12-12T00:00:00.000Z', [evaluatedHealthGroup]),
+  ];
+  const { control, storage, historyKey } = healthManagementFixture(entries);
+  const manage = kind => control(`comparison-history-manage-${kind}`);
+  const original = storage.get(historyKey);
+  manage('select-all').click();
+  manage('search').value = '留存甲';
+  manage('search').dispatch('input');
+  manage('delete').click();
+
+  const preview = manage('delete-preview');
+  assert.equal(preview.hidden, false);
+  assert.match(preview.textContent, /再次确认删除 3 份本机历史/);
+  assert.match(preview.textContent, /被当前筛选隐藏的选择也会删除/);
+  assert.match(preview.textContent, /留存乙.*当前筛选隐藏，仍会删除/);
+  assert.equal(preview.querySelectorAll('li').length, 3);
+  assert.equal(storage.get(historyKey), original);
+  manage('cancel').click();
+  assert.equal(preview.hidden, true);
+  assert.equal(storage.get(historyKey), original, 'cancel keeps every original entry');
+
+  manage('delete').click();
+  manage('delete').click();
+  assert.deepEqual(JSON.parse(storage.get(historyKey)).entries, []);
+  assert.equal(preview.hidden, true);
+  assert.match(manage('status').textContent, /已批量删除所选历史/);
 });
 
 test('history management exports summaries for all cross-filter selected records without group details', async () => {

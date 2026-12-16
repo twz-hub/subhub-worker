@@ -1,44 +1,124 @@
 (() => {
   const inputIds = ['authUsername', 'authPassword', 'authConfirmPassword'];
-  let active = false;
+  let active = false, fieldErrorId = '', failureGeneration = 0;
+  let recoveryLoading = false;
+  const field = id => document.getElementById(id);
+  const refreshRecovery = () => {
+    if (recoveryLoading) {
+      field('authGo').disabled = true;
+      return true;
+    }
+    const recovering = globalThis.SubHubAuthRecovery?.refresh?.() === true;
+    if (globalThis.SubHubAuthRecovery && !recovering) field('authGo').disabled = false;
+    return recovering;
+  };
 
   function reset() {
-    const error = document.getElementById('authErr');
-    const warning = document.getElementById('authCapsLock');
-    if (error) {
-      error.hidden = true;
-      error.textContent = '';
+    fieldErrorId = '';
+    failureGeneration++;
+    const error = field('authErr');
+    const warning = field('authCapsLock');
+    const notice = field('authNotice');
+    const recovering = refreshRecovery();
+    error.hidden = true;
+    error.textContent = '';
+    warning.hidden = true;
+    if (!recovering) {
+      notice.hidden = true;
+      notice.textContent = '';
     }
-    if (warning) warning.hidden = true;
-    for (const id of inputIds) document.getElementById(id)?.removeAttribute('aria-invalid');
+    for (const id of inputIds) field(id).removeAttribute('aria-invalid');
   }
 
   function invalid(reason) {
-    const targets = {
-      username: ['authUsername', '请输入用户名'],
-      password: ['authPassword', '请输入密码'],
-      length: ['authPassword', '密码需为 12 至 256 位'],
-      confirm: ['authConfirmPassword', '两次输入的密码不一致'],
-    };
+    const targets = { username: ['authUsername', '请输入用户名'], password: ['authPassword', '请输入密码'],
+      length: ['authPassword', '密码需为 12 至 256 位'], confirm: ['authConfirmPassword', '两次输入的密码不一致'] };
     const [id, message] = targets[reason] || targets.password;
-    const error = document.getElementById('authErr');
-    const field = document.getElementById(id);
     reset();
-    error.hidden = false;
-    error.textContent = message;
-    field.setAttribute('aria-invalid', 'true');
-    field.focus();
+    fieldErrorId = id;
+    field('authErr').hidden = false;
+    field('authErr').textContent = message;
+    field(id).setAttribute('aria-invalid', 'true');
+    field(id).focus();
   }
 
   function clearError(event) {
-    event.currentTarget.removeAttribute('aria-invalid');
-    const error = document.getElementById('authErr');
-    error.hidden = true;
-    error.textContent = '';
+    const target = event.currentTarget;
+    if (fieldErrorId && target.id !== fieldErrorId) return;
+    target.removeAttribute('aria-invalid');
+    field('authErr').hidden = true;
+    field('authErr').textContent = '';
+    fieldErrorId = '';
+    if (!refreshRecovery()) {
+      field('authNotice').hidden = true;
+      field('authNotice').textContent = '';
+    }
+  }
+
+  function markRejected(id) {
+    fieldErrorId = id;
+    field(id).setAttribute('aria-invalid', 'true');
+  }
+
+  function failure(status, data, response, registering = false) {
+    const error = field('authErr');
+    const notice = field('authNotice');
+    const generation = ++failureGeneration;
+    error.hidden = false;
+    error.textContent = typeof data?.error === 'string' ? data.error.slice(0, 240)
+      : Number(status) === 401 ? '用户名或密码不正确' : registering ? '注册请求未完成。' : '登录请求未完成。';
+    notice.hidden = false;
+    const args = { status, data, response, registering };
+    const deliver = () => {
+      if (generation === failureGeneration) globalThis.SubHubAuthRecovery?.failure(args);
+    };
+    if (globalThis.SubHubAuthRecovery) {
+      deliver();
+      return;
+    }
+    recoveryLoading = true;
+    field('authGo').disabled = true;
+    const loadRecovery = globalThis.SubHubPanelDeferredAssets?.loadAsset;
+    if (typeof loadRecovery !== 'function') {
+      recoveryLoading = false;
+      field('authGo').disabled = false;
+      notice.textContent = '恢复提示暂不可用；可检查网络后手动重试。';
+      return;
+    }
+    const finishLoading = loaded => {
+      recoveryLoading = false;
+      if (generation !== failureGeneration) {
+        if (!refreshRecovery()) {
+          field('authGo').disabled = false;
+          notice.hidden = true;
+          notice.textContent = '';
+        }
+        return;
+      }
+      if (loaded && globalThis.SubHubAuthRecovery) deliver();
+      else {
+        field('authGo').disabled = false;
+        notice.textContent = '恢复提示加载失败；可检查网络后手动重试。';
+      }
+    };
+    void Promise.resolve().then(() => loadRecovery.call(globalThis.SubHubPanelDeferredAssets, 'authRecovery'))
+      .then(finishLoading).catch(() => {
+      recoveryLoading = false;
+      if (generation !== failureGeneration) {
+        if (!refreshRecovery()) {
+          field('authGo').disabled = false;
+          notice.hidden = true;
+          notice.textContent = '';
+        }
+        return;
+      }
+      field('authGo').disabled = false;
+      notice.textContent = '恢复提示加载失败；可检查网络后手动重试。';
+    });
   }
 
   function updateCapsLock(event) {
-    const warning = document.getElementById('authCapsLock');
+    const warning = field('authCapsLock');
     const enabled = event.currentTarget.id !== 'authUsername' && Boolean(event.getModifierState?.('CapsLock'));
     warning.hidden = !enabled;
     warning.textContent = enabled ? '大写锁定已开启；密码区分大小写。' : '';
@@ -47,15 +127,19 @@
   function activate() {
     if (!active) {
       active = true;
-      for (const id of inputIds) document.getElementById(id).addEventListener('input', clearError);
+      for (const id of inputIds) field(id).addEventListener('input', clearError);
       for (const id of ['authPassword', 'authConfirmPassword']) {
-        const input = document.getElementById(id);
+        const input = field(id);
         input.addEventListener('keyup', updateCapsLock);
-        input.addEventListener('blur', () => { document.getElementById('authCapsLock').hidden = true; });
+        input.addEventListener('blur', () => { field('authCapsLock').hidden = true; });
       }
     }
     reset();
   }
 
-  globalThis.SubHubAuthUx = { activate, invalid, reset };
+  function afterRequest() {
+    refreshRecovery();
+  }
+
+  globalThis.SubHubAuthUx = { activate, invalid, reset, failure, markRejected, afterRequest };
 })();

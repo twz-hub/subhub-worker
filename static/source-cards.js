@@ -370,8 +370,63 @@
     svg.appendChild(path);
   }
 
-  function healthTrendPlot(rows, metricLabel) {
-    const timed = rows.map(row => ({ time: Date.parse(row.observed_at_utc), value: row.metric_value }));
+  function classifyHealthTrendAnomalies(rows) {
+    const measured = [];
+    const observedTimes = new Set();
+    for (const row of rows) {
+      row.anomaly = false;
+      row.anomaly_delta_percentage_points = null;
+      const time = Date.parse(row.observed_at_utc || '');
+      if (!Number.isFinite(row.metric_value) || !Number.isFinite(time) || observedTimes.has(time)) continue;
+      observedTimes.add(time);
+      measured.push(row);
+    }
+    const values = measured.map(row => row.metric_value).sort((left, right) => left - right);
+    const median = list => {
+      if (!list.length) return null;
+      const middle = Math.floor(list.length / 2);
+      return list.length % 2 ? list[middle] : (list[middle - 1] + list[middle]) / 2;
+    };
+    const quantile = fraction => {
+      if (!values.length) return null;
+      const position = (values.length - 1) * fraction;
+      const lower = Math.floor(position);
+      const upper = Math.ceil(position);
+      return values[lower] + (values[upper] - values[lower]) * (position - lower);
+    };
+    const middle = median(values);
+    const mad = middle === null ? null : median(values.map(value => Math.abs(value - middle)).sort((left, right) => left - right));
+    const firstQuartile = quantile(0.25);
+    const thirdQuartile = quantile(0.75);
+    const iqr = firstQuartile === null ? null : thirdQuartile - firstQuartile;
+    const enoughSamples = measured.length >= 5;
+    const method = !enoughSamples ? 'insufficient' : mad > 0 ? 'modified_mad' : iqr > 0 ? 'iqr_fence' : 'flat_baseline';
+    const anomalies = [];
+    if (enoughSamples) {
+      for (const row of measured) {
+        const delta = row.metric_value - middle;
+        const distance = Math.abs(delta);
+        const outlier = method === 'modified_mad'
+          ? distance >= 5 && 0.6745 * distance / mad >= 3.5
+          : method === 'iqr_fence'
+            ? row.metric_value < firstQuartile - 1.5 * iqr || row.metric_value > thirdQuartile + 1.5 * iqr
+            : method === 'flat_baseline' && distance >= 5;
+        if (!outlier) continue;
+        row.anomaly = true;
+        row.anomaly_delta_percentage_points = delta;
+        anomalies.push(row);
+      }
+    }
+    const definition = method === 'modified_mad' ? '修正 MAD 分数至少 3.5 且偏离中位数至少 5 个百分点'
+      : method === 'iqr_fence' ? '超出 Q1/Q3 的 1.5 倍 IQR 栅栏'
+        : method === 'flat_baseline' ? '平坦基线偏离至少 5 个百分点'
+          : '至少需要 5 个不同 UTC 时刻的有效指标样本';
+    return { count: anomalies.length, sample_count: measured.length, median: middle, mad, iqr, method, definition, rows: anomalies };
+  }
+
+  function healthTrendPlot(rows, metricLabel, anomalySummary = null) {
+    const timed = rows.map(row => ({ time: Date.parse(row.observed_at_utc), value: row.metric_value,
+      anomaly: row.anomaly, anomaly_delta_percentage_points: row.anomaly_delta_percentage_points }));
     const validTimes = timed.map(point => point.time).filter(Number.isFinite);
     if (!validTimes.length) return null;
     const first = Math.min(...validTimes);
@@ -383,7 +438,10 @@
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', '0 0 260 76');
     svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', `${metricLabel}按 UTC 观察时间线性缩放，纵轴 0 至 100%；横轴 ${new Date(first).toISOString()} 至 ${new Date(last).toISOString()}。缺测或无指标的样本处断线。`);
+    const anomalyDescription = anomalySummary?.count
+      ? ` 检出 ${anomalySummary.count} 个统计异常偏离点，采用${anomalySummary.definition}，不是事故告警。`
+      : ` ${anomalySummary?.definition || '异常识别样本不足'}，未标记异常点。`;
+    svg.setAttribute('aria-label', `${metricLabel}按 UTC 观察时间线性缩放，纵轴 0 至 100%；横轴 ${new Date(first).toISOString()} 至 ${new Date(last).toISOString()}。缺测或无指标的样本处断线。${anomalyDescription}`);
     const grid = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     grid.setAttribute('class', 'source-card-trend-axis');
     grid.setAttribute('d', `M ${left} ${top} H ${right} M ${left} ${(top + bottom) / 2} H ${right} M ${left} ${bottom} H ${right}`);
@@ -423,8 +481,16 @@
       const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
       dot.setAttribute('cx', horizontal.toFixed(1));
       dot.setAttribute('cy', vertical.toFixed(1));
-      dot.setAttribute('r', '3');
-      dot.setAttribute('class', 'source-card-trend-point');
+      dot.setAttribute('r', point.anomaly ? '5' : '3');
+      dot.setAttribute('class', point.anomaly ? 'source-card-trend-point source-card-trend-anomaly-point' : 'source-card-trend-point');
+      dot.setAttribute('aria-label', point.anomaly
+        ? `${point.value}%，统计异常偏离中位数 ${point.anomaly_delta_percentage_points > 0 ? '+' : ''}${point.anomaly_delta_percentage_points} 个百分点`
+        : `${point.value}%`);
+      const pointTitle = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+      pointTitle.textContent = point.anomaly
+        ? `${point.value}% · 超出历史统计范围，偏离中位数 ${point.anomaly_delta_percentage_points > 0 ? '+' : ''}${point.anomaly_delta_percentage_points} 个百分点`
+        : `${point.value}%`;
+      dot.appendChild(pointTitle);
       svg.appendChild(dot);
     }
     path.setAttribute('d', commands.join(' '));
@@ -9325,6 +9391,12 @@
     const managementChoices = create('div');
     managementChoices.className = 'source-card-history-management-choices';
     managementChoices.dataset.sourceCardRead = 'comparison-history-manage-choices';
+    const managementDeletePreview = create('section');
+    managementDeletePreview.className = 'source-card-history-delete-preview';
+    managementDeletePreview.dataset.sourceCardRead = 'comparison-history-manage-delete-preview';
+    managementDeletePreview.setAttribute('role', 'region');
+    managementDeletePreview.setAttribute('aria-label', '批量删除确认对象');
+    managementDeletePreview.tabIndex = -1;
     const managementStatus = create('span');
     managementStatus.setAttribute('role', 'status');
     managementStatus.setAttribute('aria-live', 'polite');
@@ -9391,7 +9463,7 @@
       ...managementExports.values(), ...managementDiffExports.values(), managementDelete, managementCancel,
       managementUndo, managementUndoCancel);
     management.append(managementTitle, managementHelp, managementPresetsSlot, managementFilters, managementFilterSummary,
-      managementChoices, managementStatus, managementActions);
+      managementChoices, managementDeletePreview, managementStatus, managementActions);
     const remove = create('button');
     remove.type = 'button';
     remove.className = 'btn btn-ghost btn-sm';
@@ -9818,6 +9890,11 @@
     healthFilterReset.className = 'btn btn-ghost btn-sm';
     healthFilterReset.textContent = '重置分析过滤';
     healthFilterReset.dataset.sourceCardRead = 'history-trend-filter-reset';
+    const healthAnomalyNext = create('button');
+    healthAnomalyNext.type = 'button';
+    healthAnomalyNext.className = 'btn btn-ghost btn-sm';
+    healthAnomalyNext.textContent = '定位异常偏离';
+    healthAnomalyNext.dataset.sourceCardRead = 'history-trend-anomaly-next';
     const healthTrendExports = create('div');
     healthTrendExports.className = 'source-card-history-trend-actions';
     const healthTrendExportButtons = new Map();
@@ -9839,7 +9916,7 @@
     for (const input of [healthFrom, healthTo, healthTemplate]) input.setAttribute('aria-describedby', healthTrendExportStatus.id);
     healthControls.append(healthGroupLabel, healthWindowLabel, healthSampleLimitLabel, healthPeriodLabel, healthMetricLabel,
       healthStateLabel, healthMinimumLabel, healthMaximumLabel, healthFromLabel, healthToLabel, healthTemplateLabel,
-      healthFilterReset, healthTrendExports);
+      healthFilterReset, healthAnomalyNext, healthTrendExports);
     const healthSummary = create('p');
     healthSummary.dataset.sourceCardRead = 'history-trend-summary';
     healthSummary.setAttribute('role', 'status');
@@ -9847,6 +9924,13 @@
     healthTrendStatistics.className = 'source-card-history-trend-statistics';
     healthTrendStatistics.dataset.sourceCardRead = 'history-trend-statistics';
     healthTrendStatistics.setAttribute('role', 'status');
+    const healthAnomalyStatus = create('p');
+    healthAnomalyStatus.className = 'source-card-history-anomaly-status';
+    healthAnomalyStatus.dataset.sourceCardRead = 'history-trend-anomaly-status';
+    healthAnomalyStatus.id = `source-card-health-anomaly-status-${++groupSequence}`;
+    healthAnomalyNext.setAttribute('aria-describedby', healthAnomalyStatus.id);
+    healthAnomalyStatus.setAttribute('role', 'status');
+    healthAnomalyStatus.setAttribute('aria-live', 'polite');
     const healthPeriodSummary = create('p');
     healthPeriodSummary.className = 'source-card-history-period-summary';
     healthPeriodSummary.dataset.sourceCardRead = 'history-trend-period-summary';
@@ -9863,7 +9947,7 @@
     healthTable.setAttribute('aria-label', '已保存健康快照的逐点计数与评估覆盖');
     const healthTableHead = create('thead');
     const healthTableTitles = create('tr');
-    for (const text of ['样本序号 / UTC 观察时间', '组级结果', '评估覆盖']) {
+    for (const text of ['样本序号 / UTC 观察时间', '组级结果', '评估覆盖', '趋势偏离']) {
       const heading = create('th');
       heading.setAttribute('scope', 'col');
       heading.textContent = text;
@@ -9874,8 +9958,20 @@
     healthTableHead.appendChild(healthTableTitles);
     healthTable.append(healthTableHead, healthTableBody);
     healthDetails.append(healthDetailsTitle, healthTable);
+    let healthAnomalyCursor = -1;
+    let healthAnomalyDefinition = '';
+    healthAnomalyNext.addEventListener('click', () => {
+      if (healthAnomalyNext.disabled || !healthDetails.isConnected) return;
+      const markedRows = [...healthTableBody.children].filter(row => row.dataset.healthTrendAnomaly === 'true');
+      if (!markedRows.length) return;
+      healthAnomalyCursor = (healthAnomalyCursor + 1) % markedRows.length;
+      const row = markedRows[healthAnomalyCursor];
+      healthDetails.open = true;
+      row.focus();
+      healthAnomalyStatus.textContent = `已定位第 ${healthAnomalyCursor + 1}/${markedRows.length} 个统计偏离样本：${row.getAttribute('aria-label')}。${healthAnomalyDefinition}；不是服务事故或告警。`;
+    });
     healthTrend.append(healthTitle, healthControls, healthSummary, healthTrendStatistics, healthTrendExportStatus,
-      healthPeriodSummary, healthPeriodRows, healthChart, healthDetails);
+      healthAnomalyStatus, healthPeriodSummary, healthPeriodRows, healthChart, healthDetails);
     const templateTrend = create('details');
     templateTrend.className = 'source-card-template-trend';
     const templateTrendTitle = create('summary');
@@ -10693,6 +10789,7 @@
       const selected = selectedManagedEntries();
       const filters = historyManagementFilterData();
       const visibleEntries = filters ? entries.filter(entry => historyManagementMatches(entry, filters)) : [];
+      const visibleNames = new Set(visibleEntries.map(entry => entry.name));
       const selectedVisible = visibleEntries.filter(entry => managedNames.has(entry.name)).length;
       const selectedHidden = selected.length - selectedVisible;
       const unknownDates = filters?.dateBasis === 'observed_at_utc' && (filters.from !== null || filters.to !== null)
@@ -10735,6 +10832,28 @@
         label.append(checkbox, text);
         return label;
       }));
+      const selectedSignature = JSON.stringify(selected.map(entry => entry.name).sort());
+      if (pendingManagement && pendingManagement !== selectedSignature) pendingManagement = '';
+      const confirmingDelete = Boolean(pendingManagement && pendingManagement === selectedSignature);
+      managementDeletePreview.hidden = !confirmingDelete;
+      managementDeletePreview.replaceChildren();
+      if (confirmingDelete) {
+        const heading = create('strong');
+        heading.textContent = `再次确认删除 ${selected.length} 份本机历史`;
+        const explanation = create('p');
+        explanation.textContent = '下列对象将被精确删除；被当前筛选隐藏的选择也会删除。取消或按 Esc 可保留全部历史。';
+        const preview = create('ol');
+        preview.setAttribute('aria-label', '将删除的对比历史名称与保存日期');
+        const ordered = selected.map((entry, index) => ({ entry, index }))
+          .sort((left, right) => Date.parse(left.entry.saved_at_utc) - Date.parse(right.entry.saved_at_utc) || left.index - right.index);
+        for (const { entry } of ordered) {
+          const item = create('li');
+          const hidden = !visibleNames.has(entry.name);
+          item.textContent = `${entry.name} · ${entry.saved_at_utc.slice(0, 10)} UTC${hidden ? ' · 当前筛选隐藏，仍会删除' : ' · 当前筛选内'}`;
+          preview.appendChild(item);
+        }
+        managementDeletePreview.append(heading, explanation, preview);
+      }
       managementSelectAll.disabled = locked || !filters || !visibleEntries.length || selectedVisible === visibleEntries.length;
       managementInvert.disabled = locked || !filters || !visibleEntries.length;
       managementClear.disabled = locked || !selected.length;
@@ -12539,6 +12658,7 @@
         }
         return true;
       });
+      const anomalySummary = classifyHealthTrendAnomalies(rows);
       const metricValues = rows.map(row => row.metric_value).filter(value => Number.isFinite(value));
       const sortedValues = [...metricValues].sort((left, right) => left - right);
       const median = sortedValues.length ? sortedValues.length % 2
@@ -12648,7 +12768,7 @@
           from_date_utc: filters.fromDate, to_date_utc: filters.toDate, template: filters.template },
         excluded_unknown_time_snapshots: entries.length - timed.length, retained_snapshots: entries.length,
         coverage_definition: '来源评估覆盖率 = 已评估来源数 /（已评估来源数 + 待评估来源数）；缺测、未包含和省略组为 null，不补零',
-        summary, rows };
+        summary, anomalySummary, rows };
     }
 
     function healthTrendCsv(data) {
@@ -12673,7 +12793,8 @@
       }
       const data = healthTrendData();
       if (!data?.rows.length) return;
-      const exportData = { ...data, rows: data.rows.map(({ history_entry, ...row }) => row) };
+      const { anomalySummary, ...rawReport } = data;
+      const exportData = { ...rawReport, rows: data.rows.map(({ history_entry, anomaly, anomaly_delta_percentage_points, ...row }) => row) };
       try {
         const started = downloadExport(format, exportData, 'subhub-group-health-history-trend', healthTrendCsv);
         healthTrendExportStatus.textContent = started
@@ -12707,7 +12828,12 @@
       renderHealthPeriod(timed);
       const data = healthTrendData();
       const locked = !key || snapshot === undefined || !current();
+      healthAnomalyDefinition = data?.anomalySummary.definition || '当前没有有效异常分类样本';
       for (const button of healthTrendExportButtons.values()) button.disabled = locked || !data?.rows.length;
+      healthAnomalyCursor = -1;
+      healthAnomalyNext.disabled = locked || !data?.anomalySummary.count;
+      healthAnomalyNext.textContent = data?.anomalySummary.count
+        ? `定位异常偏离（${data.anomalySummary.count} 个）` : '暂无异常偏离';
       if (!groups.size || !data?.rows.length) {
         const invalidFilters = !filters;
         const timedCount = entries.filter(entry => entry.current.observed_at_utc !== null).length;
@@ -12717,6 +12843,7 @@
             : !groups.size ? '保存或接收快照后可查看组级趋势。'
               : timedCount ? '所选分组在当前窗口没有可用样本；未知观察时间不参与趋势。' : '没有带有效观察时间的快照；未知时间不参与趋势。';
         healthTrendStatistics.textContent = '没有可计算的历史趋势统计；无样本、缺测和未包含状态均不会补成零值。';
+        healthAnomalyStatus.textContent = `异常偏离识别不可用：${data?.anomalySummary.definition || '没有已评估指标样本'}。该提示仅作统计浏览，不构成服务告警。`;
         healthDetails.hidden = true;
         return;
       }
@@ -12748,9 +12875,20 @@
       const largestDrop = data.summary.largest_decrease_percentage_points === null ? '无下降区间'
         : `最大下降 ${data.summary.largest_decrease_percentage_points} 个百分点`;
       healthTrendStatistics.textContent = `${label}统计 · 最小 ${data.summary.minimum_percent ?? '不可计算'}% · 最大 ${data.summary.maximum_percent ?? '不可计算'}% · 平均 ${data.summary.mean_percent ?? '不可计算'}% · 中位 ${data.summary.median_percent ?? '不可计算'}% · Q1/Q3 ${data.summary.lower_quartile_percent ?? '不可计算'}/${data.summary.upper_quartile_percent ?? '不可计算'}% · IQR ${data.summary.interquartile_range_percent ?? '不可计算'} · 总体标准差 ${data.summary.population_standard_deviation_percent ?? '不可计算'} · 线性趋势 ${data.summary.slope_percentage_points_per_day ?? '不可计算'} 个百分点/日（${trendDirection}） · Theil–Sen 稳健趋势 ${data.summary.theil_sen_slope_percentage_points_per_day ?? '不可计算'} 个百分点/日（${robustDirection}，${data.summary.theil_sen_pair_count} 对，斜率 MAD ${data.summary.theil_sen_slope_mad_percentage_points_per_day ?? '不可计算'}） · ${data.summary.improving_intervals} 个上升区间、${data.summary.declining_intervals} 个下降区间、${data.summary.flat_intervals} 个持平区间 · ${largestRise} · ${largestDrop} · 已评估 ${data.summary.evaluated_snapshots} 份 · 待评估 ${data.summary.pending_snapshots} 份 · 缺测 ${data.summary.missing_snapshots} 份 · 未包含/省略 ${data.summary.unobserved_snapshots} 份 · ${intervalText}。只计算有效点。`;
+      const anomaly = data.anomalySummary;
+      const anomalyMethod = anomaly.method === 'modified_mad' ? `中位数 ${anomaly.median}%、MAD ${anomaly.mad}、修正 MAD 分数` :
+        anomaly.method === 'iqr_fence' ? `Q1 ${anomaly.median === null ? '不可计算' : data.summary.lower_quartile_percent}%、Q3 ${data.summary.upper_quartile_percent}%、1.5×IQR 栅栏` :
+          anomaly.method === 'flat_baseline' ? `平坦中位数基线 ${anomaly.median}%、5 个百分点下限` : anomaly.definition;
+      healthAnomalyStatus.textContent = `统计异常偏离 · ${anomaly.count} 点 · ${anomaly.sample_count} 个不同 UTC 时刻 · ${anomalyMethod}。${anomaly.definition}；仅对当前筛选后的已评估指标分类，不是服务事故或告警。`;
       for (const sample of data.rows) {
         const entry = sample.history_entry;
         const row = create('tr');
+        if (sample.anomaly) {
+          row.dataset.healthTrendAnomaly = 'true';
+          row.className = 'source-card-history-anomaly-row';
+          row.tabIndex = -1;
+          row.setAttribute('aria-label', `第 ${sample.sample_index} 点 ${sample.observed_at_utc}：${label} ${sample.metric_value}%，偏离中位数 ${sample.anomaly_delta_percentage_points > 0 ? '+' : ''}${sample.anomaly_delta_percentage_points} 个百分点`);
+        }
         const heading = create('th');
         heading.setAttribute('scope', 'row');
         heading.textContent = `${sample.sample_index} · ${sample.observed_at_utc.replace('T', ' ').replace('Z', ' UTC')}`;
@@ -12761,7 +12899,15 @@
         const total = sample.assessed_sources !== null && sample.unknown_sources !== null
           ? sample.assessed_sources + sample.unknown_sources : null;
         coverage.textContent = total > 0 ? `${sample.assessed_sources}/${total}（${sample.coverage_percent}%）` : '无可计算覆盖';
-        row.append(heading, counts, coverage);
+        const anomalyCell = create('td');
+        if (sample.anomaly) {
+          const badge = create('span');
+          badge.className = 'source-card-history-anomaly-badge';
+          badge.textContent = `偏离中位数 ${sample.anomaly_delta_percentage_points > 0 ? '+' : ''}${sample.anomaly_delta_percentage_points} 个百分点`;
+          badge.setAttribute('aria-label', `统计异常偏离中位数 ${sample.anomaly_delta_percentage_points > 0 ? '+' : ''}${sample.anomaly_delta_percentage_points} 个百分点`);
+          anomalyCell.appendChild(badge);
+        } else anomalyCell.textContent = sample.metric_value === null ? '无可计算指标' : '—';
+        row.append(heading, counts, coverage, anomalyCell);
         healthTableBody.appendChild(row);
       }
       const caption = create('figcaption');
@@ -12769,7 +12915,7 @@
         ? `${label}时间轴按 UTC 观察时刻线性缩放；纵轴 0–100%。空值样本处断线，日期刻度为 UTC。`
         : `当前筛选命中 ${data.rows.length} 个样本，但无可绘制的${label}；待评估、缺测与未包含仍保留在逐点表格和导出中。`;
       healthChart.appendChild(caption);
-      const svg = healthTrendPlot(data.rows, label);
+      const svg = healthTrendPlot(data.rows, label, anomaly);
       if (svg) healthChart.appendChild(svg);
     }
 
@@ -12940,6 +13086,25 @@
       const after = byKey(to);
       const keys = [...new Set([...before.keys(), ...after.keys()])];
       output.replaceChildren();
+      const baselineTemplate = REPORT_TEMPLATES.get(from.template)?.label || from.template;
+      const targetTemplate = REPORT_TEMPLATES.get(to.template)?.label || to.template;
+      const sameTemplate = from.template === to.template;
+      const sameStoredScope = sameTemplate && from.omitted_groups === to.omitted_groups &&
+        before.size === after.size && keys.every(keyName => before.has(keyName) === after.has(keyName));
+      const scopeSummary = create('li');
+      scopeSummary.className = 'source-card-history-comparison-scope';
+      scopeSummary.dataset.sourceCardRead = 'comparison-history-scope';
+      const scopeHeading = create('strong');
+      scopeHeading.textContent = sameStoredScope ? '比较范围一致' : '比较范围提示';
+      const scopeDetails = create('span');
+      const baselineScope = `基准 ${baselineTemplate}（已存档 ${before.size} 组、另省略 ${from.omitted_groups} 组）`;
+      const targetScope = `目标 ${targetTemplate}（已存档 ${after.size} 组、另省略 ${to.omitted_groups} 组）`;
+      const sharedGroups = [...before.keys()].filter(keyName => after.has(keyName)).length;
+      const baselineOnly = [...before.keys()].filter(keyName => !after.has(keyName)).length;
+      const targetOnly = [...after.keys()].filter(keyName => !before.has(keyName)).length;
+      scopeDetails.textContent = `${baselineScope} → ${targetScope} · 共同已存档组 ${sharedGroups} · 基准独有 ${baselineOnly} · 目标独有 ${targetOnly}。不同模板、组集合或省略数只表示留存范围有差异，不代表完整库存差异；未知组不补零。`;
+      scopeSummary.append(scopeHeading, scopeDetails);
+      output.appendChild(scopeSummary);
       for (const keyName of keys) {
         const left = before.get(keyName);
         const right = after.get(keyName);
@@ -12949,25 +13114,27 @@
         const leftValue = left?.current;
         const rightValue = right?.current;
         const details = create('span');
-        const label = value => !value ? '无本页匹配样本' : value.status === '已评估'
+        const label = value => !value ? '本快照未存档此组（可能未包含或省略，原因不可区分）' : value.status === '已评估'
           ? `${value.health_percent}%（健康 ${value.healthy_sources}/${value.assessed_sources}，待评估 ${value.unknown_sources}）`
           : value.status === '缺测' ? '缺测' : `待评估（健康 ${value.healthy_sources}/${value.assessed_sources}，待评估 ${value.unknown_sources}）`;
         const delta = create('span');
         if (leftValue && rightValue && leftValue.status === '已评估' && rightValue.status === '已评估') {
           const points = rightValue.health_percent - leftValue.health_percent;
           const signed = value => value > 0 ? `+${value}` : String(value);
-          delta.textContent = `变化 · 健康率 ${signed(points)} 个百分点 · 健康 ${signed(rightValue.healthy_sources - leftValue.healthy_sources)} · 已评估 ${signed(rightValue.assessed_sources - leftValue.assessed_sources)} · 待评估 ${signed(rightValue.unknown_sources - leftValue.unknown_sources)}`;
-        } else delta.textContent = leftValue && rightValue ? '变化 · 至少一侧待评估，健康率差值不计算。' : '变化 · 一侧没有匹配样本。';
+          const templateCaveat = sameTemplate ? '' : ' · 两模板范围不同，变化仅供同名已存档组局部参考';
+          delta.textContent = `变化 · 健康率 ${signed(points)} 个百分点 · 健康 ${signed(rightValue.healthy_sources - leftValue.healthy_sources)} · 已评估 ${signed(rightValue.assessed_sources - leftValue.assessed_sources)} · 待评估 ${signed(rightValue.unknown_sources - leftValue.unknown_sources)}${templateCaveat}`;
+        } else if (leftValue && rightValue) delta.textContent = '变化 · 至少一侧待评估或缺测，健康率差值不计算。';
+        else delta.textContent = `变化 · ${left ? '目标' : '基准'}侧没有该组的已存档数据，不按零值计算。`;
         details.textContent = `基准 · ${label(leftValue)} → 目标 · ${label(rightValue)}`;
         item.append(heading, details, delta);
         output.appendChild(item);
       }
       if (from.omitted_groups || to.omitted_groups) {
         const note = create('li');
-        note.textContent = `存档范围有限：基准省略 ${from.omitted_groups} 组，目标省略 ${to.omitted_groups} 组。`;
+        note.textContent = `存档范围有限：基准省略 ${from.omitted_groups} 组、目标省略 ${to.omitted_groups} 组；受每份最多 32 组限制，未保存组名无法对齐。`;
         output.appendChild(note);
       }
-      status.textContent = `已比较“${from.name}”与“${to.name}” · ${keys.length} 组；健康率仅在双方均已评估时计算。`;
+      status.textContent = `已比较“${from.name}”与“${to.name}” · ${keys.length} 个已存档组键；健康率仅在双方均已评估时计算，缺组不当作零。${sameStoredScope ? '' : ' 请同时阅读范围提示，不能据此推断未存档组。'}`;
     }
 
     save.addEventListener('click', () => {
