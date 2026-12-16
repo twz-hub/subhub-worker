@@ -194,6 +194,7 @@ function showAuthMask(setup = false) {
   state.nodeQueryKey = null; state.nodeTotal = null;
   applyRole();
   setAuthPasswordVisible(false);
+  globalThis.SubHubAuthUx?.activate();
   renderAuthMode();
   const mask = $('#authMask');
   mask.hidden = false;
@@ -232,6 +233,8 @@ function switchAuthMode(mode) {
   $('#authConfirmPassword').value = '';
   setAuthPasswordVisible(false);
   $('#authErr').hidden = true;
+  $('#authErr').textContent = '';
+  globalThis.SubHubAuthUx?.reset();
   $('#authNotice').hidden = true;
   renderAuthMode();
 }
@@ -242,14 +245,14 @@ async function tryLogin() {
   const username = $('#authUsername').value.trim();
   const pwd = $('#authPassword').value;
   const err = $('#authErr');
-  if (!username) { err.hidden = false; err.textContent = '请输入用户名'; return; }
-  if (!pwd) { err.hidden = false; err.textContent = '请输入密码'; return; }
+  if (!username) { globalThis.SubHubAuthUx?.invalid('username'); return; }
+  if (!pwd) { globalThis.SubHubAuthUx?.invalid('password'); return; }
   const registering = !setupRequired && state.authMode === 'register';
   if (registering && (pwd.length < 12 || pwd.length > 256)) {
-    err.hidden = false; err.textContent = '密码需为 12 至 256 位'; return;
+    globalThis.SubHubAuthUx?.invalid('length'); return;
   }
   if (registering && pwd !== $('#authConfirmPassword').value) {
-    err.hidden = false; err.textContent = '两次输入的密码不一致'; return;
+    globalThis.SubHubAuthUx?.invalid('confirm'); return;
   }
   const epoch = ++authEpoch;
   let restoreRegistrationFocus = false;
