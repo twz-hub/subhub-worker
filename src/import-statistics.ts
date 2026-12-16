@@ -31,6 +31,7 @@ export interface ImportStatisticsQuery {
   kind: ImportKind | null;
   sourceType: ImportSourceType | null;
   outcome: ImportOutcome | null;
+  compare?: 'previous' | null;
   offset: number;
   limit: number;
   cursor?: string;
@@ -53,9 +54,11 @@ export interface ImportStatisticsPrunePlan {
 
 const kinds = new Set<ImportKind>(['base64', 'clash', 'clash-base64', 'empty', 'html', 'links', 'singbox', 'unknown']);
 const outcomes = ['clean', 'skipped', 'errors'] as const satisfies readonly ImportOutcome[];
+const DAY_MS = 86_400_000;
 const utcDayPattern = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
-const importStatisticsCursorKeys = new Set(['version', 'from', 'through', 'kind', 'sourceType', 'outcome', 'limit',
+const legacyImportStatisticsCursorKeys = new Set(['version', 'from', 'through', 'kind', 'sourceType', 'outcome', 'limit',
   'snapshotSequence', 'snapshotFirstId', 'afterId']);
+const importStatisticsCursorKeys = new Set([...legacyImportStatisticsCursorKeys, 'compare']);
 const IMPORT_STATISTICS_CURSOR_MAX_LENGTH = 512;
 const stateKeys = new Set(['version', 'sequence', 'entries']);
 const entryKeys = new Set(['id', 'at', 'kind', 'sourceType', 'added', 'skipped', 'total', 'errorCount']);
@@ -133,6 +136,7 @@ interface ImportStatisticsCursorPayload {
   kind: ImportKind | null;
   sourceType: ImportSourceType | null;
   outcome: ImportOutcome | null;
+  compare: 'previous' | null;
   limit: number;
   snapshotSequence: number;
   snapshotFirstId: number;
@@ -163,13 +167,15 @@ function decodeImportStatisticsCursor(value: string): ImportStatisticsCursorPayl
     const text = atob(base64);
     if (btoa(text).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '') !== encoded) return null;
     const payload: unknown = JSON.parse(text);
-    if (!isRecord(payload) || Object.keys(payload).length !== importStatisticsCursorKeys.size ||
+    if (!isRecord(payload) || Object.keys(payload).length !== importStatisticsCursorKeys.size &&
+        Object.keys(payload).length !== legacyImportStatisticsCursorKeys.size ||
         Object.keys(payload).some(key => !importStatisticsCursorKeys.has(key)) || payload.version !== 1 ||
         typeof payload.from !== 'string' || parseUtcDay(payload.from) === null ||
         typeof payload.through !== 'string' || parseUtcDay(payload.through) === null ||
         payload.kind !== null && (typeof payload.kind !== 'string' || !kinds.has(payload.kind as ImportKind)) ||
         payload.sourceType !== null && payload.sourceType !== 'manual' && payload.sourceType !== 'subscription' ||
         payload.outcome !== null && (typeof payload.outcome !== 'string' || !outcomes.includes(payload.outcome as ImportOutcome)) ||
+        payload.compare !== undefined && payload.compare !== null && payload.compare !== 'previous' ||
         !Number.isSafeInteger(payload.limit) || Number(payload.limit) < 1 || Number(payload.limit) > IMPORT_STATISTICS_PAGE_LIMIT ||
         !isSafeNonNegativeInteger(payload.snapshotSequence) || !isSafeNonNegativeInteger(payload.snapshotFirstId) ||
         !isSafeNonNegativeInteger(payload.afterId) || Number(payload.snapshotFirstId) < 1 || Number(payload.afterId) < Number(payload.snapshotFirstId) ||
@@ -177,7 +183,7 @@ function decodeImportStatisticsCursor(value: string): ImportStatisticsCursorPayl
         (parseUtcDay(payload.through) as number) < (parseUtcDay(payload.from) as number)) return null;
     const days = ((parseUtcDay(payload.through) as number) - (parseUtcDay(payload.from) as number)) / 86_400_000 + 1;
     if (!Number.isSafeInteger(days) || days < 1 || days > IMPORT_STATISTICS_LIMITS.days) return null;
-    return payload as unknown as ImportStatisticsCursorPayload;
+    return { ...payload, compare: payload.compare ?? null } as unknown as ImportStatisticsCursorPayload;
   } catch {
     return null;
   }
@@ -185,11 +191,12 @@ function decodeImportStatisticsCursor(value: string): ImportStatisticsCursorPayl
 
 function cursorMatchesQuery(payload: ImportStatisticsCursorPayload, query: ImportStatisticsQuery): boolean {
   return payload.from === query.from && payload.through === query.through && payload.kind === query.kind &&
-    payload.sourceType === query.sourceType && payload.outcome === query.outcome && payload.limit === query.limit;
+    payload.sourceType === query.sourceType && payload.outcome === query.outcome &&
+    payload.compare === (query.compare ?? null) && payload.limit === query.limit;
 }
 
 export function parseImportStatisticsQuery(params: URLSearchParams, nowMs = Date.now()): ImportStatisticsQuery {
-  const allowed = new Set(['days', 'from', 'through', 'kind', 'sourceType', 'outcome', 'offset', 'limit', 'cursor',
+  const allowed = new Set(['days', 'from', 'through', 'kind', 'sourceType', 'outcome', 'compare', 'offset', 'limit', 'cursor',
     'format', 'download']);
   let invalidQuery = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalidQuery = true; });
@@ -225,6 +232,7 @@ export function parseImportStatisticsQuery(params: URLSearchParams, nowMs = Date
   const kind = params.get('kind');
   const sourceType = params.get('sourceType');
   const outcome = params.get('outcome');
+  const compare = params.get('compare');
   const offsetText = params.get('offset') ?? '0';
   const limitText = params.get('limit') ?? '100';
   const cursor = params.get('cursor');
@@ -234,14 +242,14 @@ export function parseImportStatisticsQuery(params: URLSearchParams, nowMs = Date
   const limit = /^(?:[1-9]\d{0,2})$/.test(limitText) ? Number(limitText) : null;
   if (invalidQuery || days === null || from === null || through === null ||
       kind !== null && !kinds.has(kind as ImportKind) || sourceType !== null && sourceType !== 'manual' && sourceType !== 'subscription' ||
-      outcome !== null && !outcomes.includes(outcome as ImportOutcome) ||
+      outcome !== null && !outcomes.includes(outcome as ImportOutcome) || compare !== null && compare !== 'previous' ||
       offset === null || offset >= IMPORT_STATISTICS_LIMITS.entries || limit === null || limit > IMPORT_STATISTICS_PAGE_LIMIT ||
       cursor !== null && (params.has('offset') || params.has('format') || downloadText === '1') ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv' || downloadText !== '0' && downloadText !== '1') {
     invalid();
   }
   const query: ImportStatisticsQuery = { days, from, through, kind: kind as ImportKind | null, sourceType: sourceType as ImportSourceType | null,
-    outcome: outcome as ImportOutcome | null,
+    outcome: outcome as ImportOutcome | null, compare: compare as 'previous' | null,
     offset, limit, format: format as ImportStatisticsQuery['format'], download: downloadText === '1' };
   if (cursor !== null) {
     const payload = decodeImportStatisticsCursor(cursor);
@@ -255,6 +263,75 @@ function utcDay(at: number) {
   return new Date(at).toISOString().slice(0, 10);
 }
 
+type ImportStatisticsCounts = { batches: number; added: number; skipped: number; total: number; errors: number };
+
+function countImportEntries(entries: ImportStatistic[]): ImportStatisticsCounts {
+  return entries.reduce((result, entry) => {
+    result.batches++;
+    result.added += entry.added;
+    result.skipped += entry.skipped;
+    result.total += entry.total;
+    result.errors += entry.errorCount;
+    return result;
+  }, { batches: 0, added: 0, skipped: 0, total: 0, errors: 0 });
+}
+
+function subtractImportCounts(current: ImportStatisticsCounts, previous: ImportStatisticsCounts): ImportStatisticsCounts {
+  return { batches: current.batches - previous.batches, added: current.added - previous.added,
+    skipped: current.skipped - previous.skipped, total: current.total - previous.total,
+    errors: current.errors - previous.errors };
+}
+
+function dailyImportCounts(entries: ImportStatistic[]) {
+  const daily = new Map<string, ImportStatisticsCounts>();
+  for (const entry of entries) {
+    const day = utcDay(entry.at);
+    const bucket = daily.get(day) ?? { batches: 0, added: 0, skipped: 0, total: 0, errors: 0 };
+    bucket.batches++;
+    bucket.added += entry.added;
+    bucket.skipped += entry.skipped;
+    bucket.total += entry.total;
+    bucket.errors += entry.errorCount;
+    daily.set(day, bucket);
+  }
+  return daily;
+}
+
+function importStatisticsWindowCoverage(entries: ImportStatistic[], snapshotSequence: number, degraded: boolean,
+  startBoundary: number, throughBoundary: number, nowMs: number) {
+  const firstRetained = entries[0];
+  const lastRetained = entries.at(-1);
+  const retainedPrefixMissing = snapshotSequence > 0 && (!firstRetained ||
+    firstRetained.id > 1 && startBoundary < firstRetained.at);
+  const sequenceGapOverlapsWindow = entries.some((entry, index) => {
+    const previous = entries[index - 1];
+    if (!previous || entry.id === previous.id + 1) return false;
+    const gapStart = Math.min(previous.at, entry.at);
+    const gapEnd = Math.max(previous.at, entry.at);
+    return gapStart <= throughBoundary && gapEnd >= startBoundary;
+  });
+  const retainedTailMissing = !!lastRetained && lastRetained.id < snapshotSequence && lastRetained.at <= throughBoundary;
+  const retentionWindowExpired = snapshotSequence > 0 && startBoundary <= nowMs - IMPORT_STATISTICS_LIMITS.maxAgeMs;
+  const partial = degraded || retainedPrefixMissing || sequenceGapOverlapsWindow || retainedTailMissing || retentionWindowExpired;
+  return { partial, coverage: { complete: !partial,
+    oldestRetainedAt: firstRetained ? new Date(firstRetained.at).toISOString() : null,
+    newestRetainedAt: lastRetained ? new Date(lastRetained.at).toISOString() : null,
+    retainedPrefixMissing, sequenceGapOverlapsWindow, retainedTailMissing, retentionWindowExpired } };
+}
+
+type ImportStatisticsCoverage = ReturnType<typeof importStatisticsWindowCoverage>['coverage'];
+type ImportStatisticsComparison = {
+  mode: 'previous';
+  complete: boolean;
+  windows: { current: { from: string; through: string; complete: boolean; coverage: ImportStatisticsCoverage };
+    previous: { from: string; through: string; complete: boolean; coverage: ImportStatisticsCoverage } };
+  current: ImportStatisticsCounts | null;
+  previous: ImportStatisticsCounts | null;
+  delta?: ImportStatisticsCounts;
+  trend: Array<{ relativeDay: number; currentDay: string; previousDay: string;
+    current: ImportStatisticsCounts | null; previous: ImportStatisticsCounts | null; delta?: ImportStatisticsCounts }>;
+};
+
 export function importStatisticsView(input: unknown, query: ImportStatisticsQuery, nowMs = Date.now()) {
   const startAt = query ? parseUtcDay(query.from) : null;
   const throughAt = query ? parseUtcDay(query.through) : null;
@@ -267,6 +344,7 @@ export function importStatisticsView(input: unknown, query: ImportStatisticsQuer
       span !== query.days || throughAt > Date.parse(`${utcDay(nowMs)}T00:00:00.000Z`) ||
       query.kind !== null && !kinds.has(query.kind) || query.sourceType !== null && query.sourceType !== 'manual' && query.sourceType !== 'subscription' ||
       query.outcome !== null && !outcomes.includes(query.outcome) ||
+      query.compare !== undefined && query.compare !== null && query.compare !== 'previous' ||
       query.cursor !== undefined && (typeof query.cursor !== 'string' || !cursor || !cursorMatchesQuery(cursor, query) ||
         query.offset !== 0 || query.format !== 'json' || query.download) ||
       !Number.isSafeInteger(query.offset) || query.offset < 0 || query.offset >= IMPORT_STATISTICS_LIMITS.entries ||
@@ -281,30 +359,16 @@ export function importStatisticsView(input: unknown, query: ImportStatisticsQuer
   const snapshotSequence = cursor?.snapshotSequence ?? read.state.sequence;
   const snapshotEntries = read.state.entries.filter(entry => entry.id <= snapshotSequence);
   const startBoundary = startAt as number;
-  const throughBoundary = (throughAt as number) + 86_400_000 - 1;
-  const entries = snapshotEntries.filter(entry =>
-    entry.at >= startBoundary && entry.at <= throughBoundary && entry.at <= nowMs &&
+  const throughBoundary = (throughAt as number) + DAY_MS - 1;
+  const matchingEntries = (from: number, through: number) => snapshotEntries.filter(entry =>
+    entry.at >= from && entry.at <= through && entry.at <= nowMs &&
     (query.kind === null || entry.kind === query.kind) &&
     (query.sourceType === null || entry.sourceType === query.sourceType) &&
     (query.outcome === null || outcomeOf(entry) === query.outcome));
-  const totals = entries.reduce((result, entry) => {
-    result.batches++;
-    result.added += entry.added;
-    result.skipped += entry.skipped;
-    result.total += entry.total;
-    result.errors += entry.errorCount;
-    return result;
-  }, { batches: 0, added: 0, skipped: 0, total: 0, errors: 0 });
-  const daily = new Map<string, { day: string; batches: number; added: number; skipped: number; total: number }>();
-  for (const entry of entries) {
-    const day = utcDay(entry.at);
-    const bucket = daily.get(day) ?? { day, batches: 0, added: 0, skipped: 0, total: 0 };
-    bucket.batches++;
-    bucket.added += entry.added;
-    bucket.skipped += entry.skipped;
-    bucket.total += entry.total;
-    daily.set(day, bucket);
-  }
+  const entries = matchingEntries(startBoundary, throughBoundary);
+  const totals = countImportEntries(entries);
+  const daily = new Map([...dailyImportCounts(entries)].map(([day, counts]) => [day,
+    { day, batches: counts.batches, added: counts.added, skipped: counts.skipped, total: counts.total }]));
   const afterCursor = cursor === null ? entries : entries.filter(entry => entry.id > cursor.afterId);
   const page = cursor === null ? entries.slice(query.offset, query.offset + query.limit) : afterCursor.slice(0, query.limit);
   const hasMore = cursor === null
@@ -312,21 +376,50 @@ export function importStatisticsView(input: unknown, query: ImportStatisticsQuer
     : afterCursor.length > page.length;
   const nextCursor = hasMore && page.length > 0 ? encodeImportStatisticsCursor({ version: 1,
     from: query.from, through: query.through, kind: query.kind, sourceType: query.sourceType, outcome: query.outcome,
-    limit: query.limit, snapshotSequence,
+    compare: query.compare ?? null, limit: query.limit, snapshotSequence,
     snapshotFirstId: cursor?.snapshotFirstId ?? read.state.entries[0]?.id ?? 0, afterId: page.at(-1)!.id }) : null;
-  const firstRetained = snapshotEntries[0];
-  const lastRetained = snapshotEntries.at(-1);
-  const retainedPrefixOverlapsWindow = snapshotSequence > 0 && (!firstRetained ||
-    firstRetained.id > 1 && startBoundary < firstRetained.at);
-  const sequenceGapsOverlapWindow = snapshotEntries.some((entry, index) => {
-    const previous = snapshotEntries[index - 1];
-    if (!previous || entry.id === previous.id + 1) return false;
-    const gapStart = Math.min(previous.at, entry.at);
-    const gapEnd = Math.max(previous.at, entry.at);
-    return gapStart <= throughBoundary && gapEnd >= startBoundary;
-  });
-  const missingTailOverlapsWindow = !!lastRetained && lastRetained.id < snapshotSequence && lastRetained.at <= throughBoundary;
-  const partial = read.degraded || retainedPrefixOverlapsWindow || sequenceGapsOverlapWindow || missingTailOverlapsWindow;
+  const currentCoverage = importStatisticsWindowCoverage(snapshotEntries, snapshotSequence, read.degraded,
+    startBoundary, throughBoundary, nowMs);
+  let comparison: ImportStatisticsComparison | undefined;
+  if (query.compare === 'previous') {
+    const previousStart = startBoundary - query.days * DAY_MS;
+    const previousThrough = startBoundary - 1;
+    if (!Number.isSafeInteger(previousStart) || previousStart < -8_640_000_000_000_000) {
+      invalid('导入统计比较窗口超出日期边界');
+    }
+    const previousFromText = formatUtcDay(previousStart);
+    const previousThroughText = formatUtcDay(previousThrough);
+    if (parseUtcDay(previousFromText) === null || parseUtcDay(previousThroughText) === null) {
+      invalid('导入统计比较窗口超出日期边界');
+    }
+    const previousEntries = matchingEntries(previousStart, previousThrough);
+    const previousCoverage = importStatisticsWindowCoverage(snapshotEntries, snapshotSequence, read.degraded,
+      previousStart, previousThrough, nowMs);
+    const currentCounts = currentCoverage.coverage.complete ? totals : null;
+    const previousCounts = previousCoverage.coverage.complete ? countImportEntries(previousEntries) : null;
+    const complete = currentCounts !== null && previousCounts !== null;
+    const currentDaily = dailyImportCounts(entries);
+    const previousDaily = dailyImportCounts(previousEntries);
+    const zeroCounts = (): ImportStatisticsCounts => ({ batches: 0, added: 0, skipped: 0, total: 0, errors: 0 });
+    const trend = Array.from({ length: query.days }, (_unused, index) => {
+      const currentDay = formatUtcDay(startBoundary + index * DAY_MS);
+      const previousDay = formatUtcDay(previousStart + index * DAY_MS);
+      const currentDayCounts = currentDaily.get(currentDay) ?? zeroCounts();
+      const previousDayCounts = previousDaily.get(previousDay) ?? zeroCounts();
+      return { relativeDay: index + 1, currentDay, previousDay,
+        current: currentCoverage.coverage.complete ? currentDayCounts : null,
+        previous: previousCoverage.coverage.complete ? previousDayCounts : null,
+        ...(complete ? { delta: subtractImportCounts(currentDayCounts, previousDayCounts) } : {}) };
+    });
+    comparison = { mode: 'previous', complete,
+      windows: { current: { from: query.from, through: query.through, complete: currentCoverage.coverage.complete,
+        coverage: currentCoverage.coverage },
+        previous: { from: previousFromText, through: previousThroughText, complete: previousCoverage.coverage.complete,
+          coverage: previousCoverage.coverage } },
+      current: currentCounts, previous: previousCounts,
+      ...(complete ? { delta: subtractImportCounts(currentCounts!, previousCounts!) } : {}), trend };
+  }
+  const partial = currentCoverage.partial;
   const byOutcome = outcomes.map(outcome => {
     const group = entries.filter(entry => outcomeOf(entry) === outcome);
     return { outcome, batches: group.length, added: group.reduce((sum, entry) => sum + entry.added, 0),
@@ -334,7 +427,8 @@ export function importStatisticsView(input: unknown, query: ImportStatisticsQuer
   });
   return { scope: 'successful_node_import_batches', version: 1, generatedAt: new Date(nowMs).toISOString(),
     window: { from: query.from, through: query.through, days: query.days, timezone: 'UTC' },
-    filters: { kind: query.kind, sourceType: query.sourceType, outcome: query.outcome },
+    filters: { kind: query.kind, sourceType: query.sourceType, outcome: query.outcome,
+      ...(query.compare === 'previous' ? { compare: query.compare } : {}) },
     summary: { ...totals, byKind: [...new Set(entries.map(entry => entry.kind))].sort().map(kind => ({ kind,
       batches: entries.filter(entry => entry.kind === kind).length,
       added: entries.filter(entry => entry.kind === kind).reduce((sum, entry) => sum + entry.added, 0),
@@ -344,13 +438,11 @@ export function importStatisticsView(input: unknown, query: ImportStatisticsQuer
         added: entries.filter(entry => entry.sourceType === sourceType).reduce((sum, entry) => sum + entry.added, 0),
         skipped: entries.filter(entry => entry.sourceType === sourceType).reduce((sum, entry) => sum + entry.skipped, 0) })), byOutcome },
     daily: [...daily.values()].sort((left, right) => left.day.localeCompare(right.day)),
+    ...(comparison ? { comparison } : {}),
     entries: page.map(entry => ({ ...entry, atUtc: new Date(entry.at).toISOString() })),
     totalEntries: entries.length, offset: query.offset, limit: query.limit,
     nextOffset: cursor === null && hasMore ? query.offset + page.length : null, nextCursor,
-    coverage: { complete: !partial, oldestRetainedAt: firstRetained ? new Date(firstRetained.at).toISOString() : null,
-      newestRetainedAt: lastRetained ? new Date(lastRetained.at).toISOString() : null,
-      retainedPrefixMissing: retainedPrefixOverlapsWindow, sequenceGapOverlapsWindow: sequenceGapsOverlapWindow,
-      retainedTailMissing: missingTailOverlapsWindow },
+    coverage: currentCoverage.coverage,
     degraded: read.degraded, partial };
 }
 
@@ -362,6 +454,18 @@ function csvCell(value: unknown) {
 export function importStatisticsDownload(input: unknown, query: ImportStatisticsQuery, nowMs = Date.now()) {
   const report = importStatisticsView(input, { ...query, offset: 0, limit: IMPORT_STATISTICS_LIMITS.entries, download: true }, nowMs);
   if (query.format === 'csv') {
+    if (report.comparison) {
+      const header = ['record_type', 'record_json', 'id', 'at_utc', 'kind', 'source_type', 'added', 'skipped', 'total', 'error_count'];
+      const rows: unknown[][] = [
+        ['metadata', JSON.stringify({ scope: report.scope, generatedAt: report.generatedAt, window: report.window,
+          filters: report.filters, summary: report.summary, coverage: report.coverage, comparison: report.comparison })],
+        ...report.daily.map(row => ['daily', JSON.stringify(row)]),
+        ...report.entries.map(entry => ['batch', '', entry.id, entry.atUtc, entry.kind, entry.sourceType,
+          entry.added, entry.skipped, entry.total, entry.errorCount]),
+      ];
+      return { text: '\uFEFF' + [header, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n',
+        contentType: 'text/csv', filename: 'subhub-import-statistics.csv' };
+    }
     const header = ['id', 'at_utc', 'kind', 'source_type', 'added', 'skipped', 'total', 'error_count'];
     const rows = report.entries.map(entry => [entry.id, entry.atUtc, entry.kind, entry.sourceType, entry.added,
       entry.skipped, entry.total, entry.errorCount]);

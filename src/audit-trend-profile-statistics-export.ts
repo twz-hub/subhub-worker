@@ -86,7 +86,8 @@ export function auditTrendProfileStatisticsDownload(
   }
 
   const columns = ['record_type', 'generated_at', 'scope', 'state_revision', 'audit_retained_entries', 'degraded', 'filters',
-    'export_manifest', 'profile_id', 'profile_name', 'profile_revision', 'matching_entries', 'partial', 'window', 'daily_window', 'by_outcome',
+    'export_manifest', 'profile_id', 'profile_name', 'profile_revision', 'matching_entries', 'failure_rate_percentage',
+    'partial', 'window', 'daily_window', 'by_outcome',
     'by_status', 'last_match', 'coverage', 'trend_evaluation', 'period', 'period_from', 'period_through', 'total',
     'daily_outcome', 'daily_status', 'daily_action', 'daily_partial', 'daily_coverage'];
   const row = (record: Record<string, unknown>) => `${columns.map(column => csvCell(record[column])).join(',')}\r\n`;
@@ -98,6 +99,7 @@ export function auditTrendProfileStatisticsDownload(
     const dailyTrend = profile.dailyTrend as Record<string, unknown> & { series?: Array<Record<string, unknown>> };
     return [row({ record_type: 'profile', profile_id: profile.id, profile_name: profile.name, profile_revision: profile.revision,
       matching_entries: profile.matchingEntries, partial: profile.partial, window: profile.window,
+      failure_rate_percentage: profile.failureRatePercentage,
       daily_window: dailyTrend.window, by_outcome: profile.byOutcome, by_status: profile.byStatus,
       last_match: profile.lastMatch, coverage: profile.coverage, trend_evaluation: profile.trendEvaluation }),
     ...(view === 'summary' ? [] : (dailyTrend.series ?? []).map(daily => row({ record_type: 'daily', profile_id: profile.id,

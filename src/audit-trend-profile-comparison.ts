@@ -13,6 +13,8 @@ export interface AuditTrendProfileComparisonQuery {
   leftId: string;
   rightId: string;
   days: number;
+  fromDay?: string;
+  throughDay?: string;
   metric: AuditTrendProfileComparisonMetric;
   thresholdPercentagePoints: number;
   format: typeof FORMATS[number];
@@ -65,8 +67,14 @@ function requiredParam(params: URLSearchParams, key: string): string {
   return values[0];
 }
 
+function utcDayTimestamp(value: unknown): number | null {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const timestamp = Date.parse(`${value}T00:00:00.000Z`);
+  return Number.isSafeInteger(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value ? timestamp : null;
+}
+
 export function parseAuditTrendProfileComparisonQuery(params: URLSearchParams): AuditTrendProfileComparisonQuery {
-  const allowed = new Set(['leftId', 'rightId', 'days', 'metric', 'thresholdPercentagePoints', 'format']);
+  const allowed = new Set(['leftId', 'rightId', 'days', 'fromDay', 'throughDay', 'metric', 'thresholdPercentagePoints', 'format']);
   params.forEach((_value, key) => {
     if (!allowed.delete(key)) invalid();
   });
@@ -81,7 +89,15 @@ export function parseAuditTrendProfileComparisonQuery(params: URLSearchParams): 
   if (!/^(?:0|[1-9]\d{0,2})$/.test(thresholdText) || Number(thresholdText) > 100) invalid('趋势阈值无效');
   const formatValue = params.get('format') ?? 'json';
   if (!FORMATS.includes(formatValue as typeof FORMATS[number])) invalid('比较导出格式无效');
+  const fromDay = params.get('fromDay');
+  const throughDay = params.get('throughDay');
+  if ((fromDay === null) !== (throughDay === null)) invalid('比较日期范围无效');
+  if (fromDay !== null && throughDay !== null &&
+      (utcDayTimestamp(fromDay) === null || utcDayTimestamp(throughDay) === null || fromDay > throughDay)) {
+    invalid('比较日期范围无效');
+  }
   return { leftId, rightId, days: Number(daysText), metric: metricValue as AuditTrendProfileComparisonMetric,
+    ...(fromDay === null ? {} : { fromDay, throughDay: throughDay! }),
     thresholdPercentagePoints: Number(thresholdText), format: formatValue as typeof FORMATS[number] };
 }
 
@@ -170,6 +186,10 @@ export function auditTrendProfileComparison(
 ): AuditTrendProfileComparisonReport {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 ||
       !Number.isSafeInteger(query.days) || query.days < 1 || query.days > 7 ||
+      (query.fromDay === undefined) !== (query.throughDay === undefined) ||
+      query.fromDay !== undefined && query.throughDay !== undefined &&
+        (utcDayTimestamp(query.fromDay) === null || utcDayTimestamp(query.throughDay) === null ||
+        query.fromDay > query.throughDay) ||
       !PROFILE_ID.test(query.leftId) || !PROFILE_ID.test(query.rightId) || query.leftId === query.rightId ||
       !['success', 'rejected', 'failed', 'total'].includes(query.metric) || !Number.isSafeInteger(query.thresholdPercentagePoints) ||
       query.thresholdPercentagePoints < 0 || query.thresholdPercentagePoints > 100 || !FORMATS.includes(query.format)) invalid();
@@ -183,8 +203,16 @@ export function auditTrendProfileComparison(
   const rightQuery = comparisonQuery(rightProfile, query.days, nowMs);
   const leftReport = auditTrendReport(auditInput, leftQuery, nowMs);
   const rightReport = auditTrendReport(auditInput, rightQuery, nowMs);
-  const series = leftReport.series.map((left, index): ComparisonPeriod => {
-    const right = rightReport.series[index];
+  const fromDay = query.fromDay ?? leftReport.window.from.slice(0, 10);
+  const throughDay = query.throughDay ?? leftReport.window.through.slice(0, 10);
+  if (fromDay < leftReport.window.from.slice(0, 10) || throughDay > leftReport.window.through.slice(0, 10)) {
+    invalid('比较日期范围超出近期窗口');
+  }
+  const selectedLeftRows = leftReport.series.filter(row => row.period >= fromDay && row.period <= throughDay);
+  const selectedRightRows = rightReport.series.filter(row => row.period >= fromDay && row.period <= throughDay);
+  if (selectedLeftRows.length === 0 || selectedLeftRows.length !== selectedRightRows.length) invalid('比较日期范围无效');
+  const series = selectedLeftRows.map((left, index): ComparisonPeriod => {
+    const right = selectedRightRows[index];
     const from = Date.parse(left.from);
     const through = Date.parse(left.through);
     const singleDay = (base: typeof leftQuery) => auditTrendReport(auditInput,
@@ -205,9 +233,9 @@ export function auditTrendProfileComparison(
         ? roundedPercentagePoints(leftRate - rightRate) : null,
       comparable: reason === null, reason };
   });
-  const leftRows = leftReport.series.map(row => ({ ...row,
+  const leftRows = selectedLeftRows.map(row => ({ ...row,
     partial: auditTrendReport(auditInput, { ...leftQuery, periods: 1, from: Date.parse(row.from), through: Date.parse(row.through) }, nowMs).partial }));
-  const rightRows = rightReport.series.map(row => ({ ...row,
+  const rightRows = selectedRightRows.map(row => ({ ...row,
     partial: auditTrendReport(auditInput, { ...rightQuery, periods: 1, from: Date.parse(row.from), through: Date.parse(row.through) }, nowMs).partial }));
   const left = buildSide(leftProfile, leftRows, leftReport.coverage, query.metric, query.thresholdPercentagePoints);
   const right = buildSide(rightProfile, rightRows, rightReport.coverage, query.metric, query.thresholdPercentagePoints);
@@ -218,10 +246,11 @@ export function auditTrendProfileComparison(
     left.totals.total, right.totals.total, query.metric);
   const leftRate = query.metric === 'total' ? null : ratePercentage(leftMetric, left.totals.total);
   const rightRate = query.metric === 'total' ? null : ratePercentage(rightMetric, right.totals.total);
-  const window = leftReport.window;
+  const window = { ...leftReport.window, periods: selectedLeftRows.length,
+    from: selectedLeftRows[0].from, through: selectedLeftRows.at(-1)!.through };
   return { version: 1, scope: 'retained_audit_trend_profile_comparison', generatedAt: new Date(nowMs).toISOString(),
     direction: 'left_minus_right', metric: query.metric, thresholdPercentagePoints: query.thresholdPercentagePoints,
-    window: { bucket: 'day', days: query.days, from: window.from, through: window.through, timezone: 'UTC' },
+    window: { bucket: 'day', days: selectedLeftRows.length, from: window.from, through: window.through, timezone: 'UTC' },
     stateRevision: stored.state.revision, partial: left.coverage.partial || right.coverage.partial,
     sides: { left, right }, summary: { comparableDays: comparable.length, incomparableDays: series.length - comparable.length,
       deltaCount: overallReason === null ? leftMetric - rightMetric : null,

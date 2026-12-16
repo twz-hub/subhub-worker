@@ -72,11 +72,21 @@ test('comparison query strictly binds two distinct profiles to one bounded metri
   assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
     'leftId=imports&rightId=deletes&days=3&metric=rejected&thresholdPercentagePoints=12&format=csv')),
   { leftId: 'imports', rightId: 'deletes', days: 3, metric: 'rejected', thresholdPercentagePoints: 12, format: 'csv' });
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-02&throughDay=2026-06-03')),
+  { leftId: 'imports', rightId: 'deletes', days: 3, fromDay: '2026-06-02', throughDay: '2026-06-03',
+    metric: 'failed', thresholdPercentagePoints: 0, format: 'json' });
   for (const search of [
     'leftId=imports&rightId=imports', 'leftId=bad%2Fid&rightId=deletes',
     'leftId=imports&rightId=deletes&days=8', 'leftId=imports&rightId=deletes&metric=all',
     'leftId=imports&rightId=deletes&thresholdPercentagePoints=101',
     'leftId=imports&rightId=deletes&format=xml', 'leftId=imports&rightId=deletes&days=2&days=3',
+    'leftId=imports&rightId=deletes&fromDay=2026-06-02',
+    'leftId=imports&rightId=deletes&throughDay=2026-06-03',
+    'leftId=imports&rightId=deletes&fromDay=2026-06-02&throughDay=2026-06-02&fromDay=2026-06-03',
+    'leftId=imports&rightId=deletes&fromDay=2026-6-02&throughDay=2026-06-03',
+    'leftId=imports&rightId=deletes&fromDay=2026-02-29&throughDay=2026-03-01',
+    'leftId=imports&rightId=deletes&fromDay=2026-06-03&throughDay=2026-06-02',
     'leftId=imports&rightId=deletes&unexpected=1', 'rightId=deletes',
   ]) assert.throws(() => parseAuditTrendProfileComparisonQuery(new URLSearchParams(search)));
 });
@@ -101,6 +111,30 @@ test('profile comparison shares UTC bucket boundaries, metric, and per-day denom
   assert.equal(report.sides.left.trendEvaluation.direction, 'stable');
   assert.equal(report.sides.right.trendEvaluation.direction, 'rising');
   assert.equal(report.partial, false);
+});
+
+test('inclusive UTC date filtering narrows both sides and recomputes comparison aggregates', () => {
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-02&throughDay=2026-06-03'));
+  const report = auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now);
+  assert.deepEqual(report.window, { bucket: 'day', days: 2,
+    from: '2026-06-02T00:00:00.000Z', through: '2026-06-03T23:59:59.999Z', timezone: 'UTC' });
+  assert.deepEqual(report.series.map(period => period.period), ['2026-06-02', '2026-06-03']);
+  assert.equal(report.sides.left.totals.total, 3);
+  assert.equal(report.sides.left.totals.byOutcome.failed, 1);
+  assert.equal(report.sides.right.totals.total, 2);
+  assert.equal(report.sides.right.totals.byOutcome.failed, 2);
+  assert.equal(report.sides.left.coverage.sampleDays, 2);
+  assert.equal(report.sides.right.coverage.sampleDays, 2);
+  assert.equal(report.summary.deltaCount, -1);
+  assert.equal(report.summary.deltaPercentagePoints, -66.67);
+
+  const outsideWindow = { ...query, fromDay: '2026-05-31' };
+  assert.throws(() => auditTrendProfileComparison(createProfiles(), createAuditLog(), outsideWindow, now), /超出近期窗口/);
+  const singleDay = { ...query, fromDay: '2026-06-03', throughDay: '2026-06-03' };
+  const singleDayReport = auditTrendProfileComparison(createProfiles(), createAuditLog(), singleDay, now);
+  assert.equal(singleDayReport.window.days, 1);
+  assert.deepEqual(singleDayReport.series.map(period => period.period), ['2026-06-03']);
 });
 
 test('comparison fails closed for missing or corrupt profiles and labels empty samples', () => {
@@ -130,6 +164,12 @@ test('sequence gaps and malformed audit evidence suppress affected comparison de
   assert.equal(gapReport.series[0].reason, 'incomplete_both');
   assert.equal(gapReport.series[2].comparable, true);
   assert.equal(gapReport.partial, true);
+  const completeDay = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-03&throughDay=2026-06-03'));
+  const completeDayReport = auditTrendProfileComparison(state, gap, completeDay, now);
+  assert.equal(completeDayReport.partial, false);
+  assert.equal(completeDayReport.sides.left.coverage.incompleteDays, 0);
+  assert.equal(completeDayReport.summary.comparableDays, 1);
 
   const damaged = structuredClone(audit);
   damaged.entries[0].status = 600;
@@ -140,8 +180,10 @@ test('sequence gaps and malformed audit evidence suppress affected comparison de
 
 test('JSON, NDJSON and fixed-column CSV serialize one comparison projection with safe metadata', () => {
   const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
-    'leftId=imports&rightId=deletes&days=3&format=csv'));
+    'leftId=imports&rightId=deletes&days=3&fromDay=2026-06-02&throughDay=2026-06-03&format=csv'));
   const report = auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now);
+  assert.equal(report.window.days, 2);
+  assert.deepEqual(report.series.map(row => row.period), ['2026-06-02', '2026-06-03']);
   const json = auditTrendProfileComparisonDownload(report, 'json');
   assert.deepEqual(JSON.parse(json.text), report);
 

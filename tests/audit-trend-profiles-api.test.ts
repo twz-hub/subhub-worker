@@ -91,6 +91,7 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal(statistics.statistics[0].id, 'failed-imports');
   assert.equal(statistics.statistics[0].matchingEntries, 1);
   assert.deepEqual(statistics.statistics[0].byOutcome, { success: 0, rejected: 1, failed: 0 });
+  assert.equal(statistics.statistics[0].failureRatePercentage, 0);
   assert.equal(statistics.statistics[0].dailyTrend.window.periods, 7);
   assert.equal(statistics.statistics[0].dailyTrend.series.length, 7);
   assert.equal(statistics.statistics[0].dailyTrend.totals.total, 1);
@@ -111,7 +112,7 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.deepEqual([selectedStatistics.offset, selectedStatistics.limit, selectedStatistics.nextOffset], [0, 32, null]);
   assert.deepEqual(selectedStatistics.filters, { days: 2, profileIds: ['failed-imports', 'missing'],
     minMatchingEntries: 1, maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null,
-    minFailedEntries: null, statusClass: null, minStatusEntries: null, partial: null,
+    minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
     trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, trendMethod: 'endpoints', sortBy: null, order: null,
     offset: 0, limit: 32, view: null });
   const analyzedStatistics = await admin.read('/api/audit/trends/profiles/statistics?minRejectedEntries=1&statusClass=4xx&sortBy=name&order=asc&limit=1');
@@ -119,6 +120,12 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   const analyzed = await analyzedStatistics.json() as any;
   assert.equal(analyzed.total, 1);
   assert.deepEqual(analyzed.statistics.map((item: any) => item.id), ['failed-imports']);
+  const rateStatisticsResponse = await admin.read(
+    '/api/audit/trends/profiles/statistics?minFailureRatePercentage=0&sortBy=failureRate&order=desc');
+  assert.equal(rateStatisticsResponse.status, 200);
+  const rateStatistics = await rateStatisticsResponse.json() as any;
+  assert.deepEqual(rateStatistics.statistics.map((item: any) => [item.id, item.failureRatePercentage]), [['failed-imports', 0]]);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minFailureRatePercentage=101')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?minStatusEntries=1')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?sortBy=name&offset=32')).status, 200);
   const emptyPage = await (await admin.read('/api/audit/trends/profiles/statistics?sortBy=name&offset=32')).json() as any;
@@ -141,6 +148,7 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
     String(statisticsCsvBytes.byteLength));
   assert.equal(statisticsCsv.headers.get('X-Subhub-Audit-Trend-Profile-Statistics-SHA256'),
     createHash('sha256').update(Buffer.from(statisticsCsvBytes)).digest('hex'));
+  assert.match(Buffer.from(statisticsCsvBytes).toString('utf8'), /failure_rate_percentage/);
   assert.match(Buffer.from(statisticsCsvBytes).toString('utf8'), /failed-imports/);
   const compactCsv = await admin.read('/api/audit/trends/profiles/statistics?profileId=failed-imports&format=csv&view=summary');
   assert.equal(compactCsv.status, 200);

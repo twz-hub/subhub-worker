@@ -7,6 +7,19 @@ const now = Date.parse('2026-12-16T12:00:00.000Z');
 const event = (overrides: Record<string, unknown> = {}) => ({ kind: 'links' as const, sourceType: 'manual' as const,
   added: 2, skipped: 1, total: 3, errorCount: 0, ...overrides });
 
+function legacyImportStatisticsCursor(cursor: string) {
+  const encoded = cursor.split('.')[0];
+  const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Record<string, unknown>;
+  delete payload.compare;
+  const legacyEncoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  let checksum = 0x811c9dc5;
+  const checksumInput = `subhub-import-statistics-cursor-v1.${legacyEncoded}`;
+  for (let index = 0; index < checksumInput.length; index++) {
+    checksum = Math.imul(checksum ^ checksumInput.charCodeAt(index), 0x01000193);
+  }
+  return `${legacyEncoded}.${(checksum >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 test('import statistics retain bounded, privacy-safe successful batch evidence', () => {
   let state: unknown;
   for (let index = 0; index < IMPORT_STATISTICS_LIMITS.entries + 1; index++) {
@@ -101,6 +114,103 @@ test('import statistics UTC ranges and outcome filters combine with existing fac
   assert.deepEqual(downloaded.filters, { kind: 'clash', sourceType: 'subscription', outcome: 'skipped' });
 });
 
+test('import statistics compare adjacent UTC windows with shared filters and relative-day deltas', () => {
+  let state: unknown;
+  state = appendImportStatistic(state, event({ added: 1, skipped: 0, total: 1 }), Date.parse('2026-12-13T12:00:00.000Z')).state;
+  state = appendImportStatistic(state, event({ added: 2, skipped: 1, total: 3, errorCount: 1 }),
+    Date.parse('2026-12-14T12:00:00.000Z')).state;
+  state = appendImportStatistic(state, event({ kind: 'clash', sourceType: 'subscription', added: 4, skipped: 0,
+    total: 4 }), Date.parse('2026-12-15T12:00:00.000Z')).state;
+  state = appendImportStatistic(state, event({ kind: 'clash', sourceType: 'subscription', added: 3, skipped: 1,
+    total: 4, errorCount: 2 }), now).state;
+
+  const query = parseImportStatisticsQuery(new URLSearchParams(
+    'from=2026-12-15&through=2026-12-16&compare=previous'), now);
+  const report = importStatisticsView(state, query, now);
+  const comparison = report.comparison!;
+  assert.deepEqual(report.filters, { kind: null, sourceType: null, outcome: null, compare: 'previous' });
+  assert.deepEqual({ from: comparison.windows.current.from, through: comparison.windows.current.through,
+    complete: comparison.windows.current.complete },
+  { from: '2026-12-15', through: '2026-12-16', complete: true });
+  assert.deepEqual({ from: comparison.windows.previous.from, through: comparison.windows.previous.through,
+    complete: comparison.windows.previous.complete },
+  { from: '2026-12-13', through: '2026-12-14', complete: true });
+  assert.deepEqual(comparison.current, { batches: 2, added: 7, skipped: 1, total: 8, errors: 2 });
+  assert.deepEqual(comparison.previous, { batches: 2, added: 3, skipped: 1, total: 4, errors: 1 });
+  assert.deepEqual(comparison.delta, { batches: 0, added: 4, skipped: 0, total: 4, errors: 1 });
+  assert.deepEqual(comparison.trend.map(row => [row.relativeDay, row.currentDay, row.previousDay,
+    row.current?.batches, row.previous?.batches, row.delta?.added]), [
+    [1, '2026-12-15', '2026-12-13', 1, 1, 3],
+    [2, '2026-12-16', '2026-12-14', 1, 1, 1],
+  ]);
+
+  const filtered = parseImportStatisticsQuery(new URLSearchParams(
+    'from=2026-12-15&through=2026-12-16&compare=previous&kind=clash&sourceType=subscription&outcome=errors'), now);
+  const filteredReport = importStatisticsView(state, filtered, now);
+  assert.deepEqual(filteredReport.comparison!.current, { batches: 1, added: 3, skipped: 1, total: 4, errors: 2 });
+  assert.deepEqual(filteredReport.comparison!.previous, { batches: 0, added: 0, skipped: 0, total: 0, errors: 0 });
+  assert.deepEqual(filteredReport.comparison!.delta, { batches: 1, added: 3, skipped: 1, total: 4, errors: 2 });
+
+  const csv = importStatisticsDownload(state, { ...query, format: 'csv', download: true }, now).text;
+  assert.match(csv, /"record_type","record_json","id","at_utc"/);
+  assert.ok(csv.includes('"metadata","{""scope""'));
+  assert.ok(csv.includes('""comparison"":{""mode"":""previous""'));
+  assert.ok(csv.includes('"daily","{""day"":'));
+  assert.ok(csv.includes('"batch","","4",'));
+  const ndjson = importStatisticsDownload(state, { ...query, format: 'ndjson', download: true }, now).text
+    .trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjson[0].type, 'metadata');
+  assert.equal(ndjson[0].comparison.delta.added, 4);
+});
+
+test('import statistics compare marks incomplete windows without presenting zero or deltas', () => {
+  const pruned = { version: 1, sequence: 4, entries: [{ ...event(), id: 4, at: now }] };
+  const query = parseImportStatisticsQuery(new URLSearchParams(
+    'from=2026-12-16&through=2026-12-16&compare=previous'), now);
+  const report = importStatisticsView(pruned, query, now);
+  const comparison = report.comparison!;
+  assert.equal(comparison.complete, false);
+  assert.equal(comparison.current, null);
+  assert.equal(comparison.previous, null);
+  assert.equal('delta' in comparison, false);
+  assert.equal(comparison.windows.current.complete, false);
+  assert.equal(comparison.windows.previous.complete, false);
+  assert.equal(comparison.trend[0].current, null);
+  assert.equal(comparison.trend[0].previous, null);
+  assert.equal('delta' in comparison.trend[0], false);
+});
+
+test('import statistics comparison cursors bind the comparison and retain both windows on their snapshot', () => {
+  let state: unknown;
+  state = appendImportStatistic(state, event(), Date.parse('2026-12-15T12:00:00.000Z')).state;
+  state = appendImportStatistic(state, event({ added: 3, skipped: 0, total: 3 }), now).state;
+  const query = parseImportStatisticsQuery(new URLSearchParams(
+    'from=2026-12-15&through=2026-12-16&compare=previous&limit=1'), now);
+  const first = importStatisticsView(state, query, now);
+  assert.equal(first.comparison!.current!.batches, 2);
+  const cursor = first.nextCursor!;
+  state = appendImportStatistic(state, event({ added: 5, skipped: 0, total: 5 }), now).state;
+
+  const secondQuery = parseImportStatisticsQuery(new URLSearchParams({ from: '2026-12-15', through: '2026-12-16',
+    compare: 'previous', limit: '1', cursor }), now);
+  const second = importStatisticsView(state, secondQuery, now);
+  assert.deepEqual(second.entries.map(entry => entry.id), [2]);
+  assert.equal(second.comparison!.current!.batches, 2);
+  assert.equal(second.comparison!.current!.added, 5);
+  assert.throws(() => parseImportStatisticsQuery(new URLSearchParams({ from: '2026-12-15', through: '2026-12-16',
+    limit: '1', cursor }), now));
+});
+
+test('import statistics continues legacy cursors without a comparison field', () => {
+  let state: unknown;
+  for (let index = 0; index < 2; index++) state = appendImportStatistic(state, event(), now).state;
+  const query = parseImportStatisticsQuery(new URLSearchParams('days=1&limit=1'), now);
+  const first = importStatisticsView(state, query, now);
+  const legacyCursor = legacyImportStatisticsCursor(first.nextCursor!);
+  const nextQuery = parseImportStatisticsQuery(new URLSearchParams({ days: '1', limit: '1', cursor: legacyCursor }), now);
+  assert.equal(importStatisticsView(state, nextQuery, now).entries[0].id, 2);
+});
+
 test('import statistics cursor pages retain a bounded snapshot while new batches arrive', () => {
   let state: unknown;
   for (let index = 0; index < 3; index++) state = appendImportStatistic(state, event(), now).state;
@@ -163,7 +273,8 @@ test('import statistics cursors reject query drift, tampering, incompatible mode
 
 test('import statistics query parameters reject duplicates, invalid filters, bounds and formats', () => {
   for (const value of ['days=0', 'days=91', 'days=1&days=2', 'kind=private', 'sourceType=url', 'offset=512',
-    'limit=101', 'format=xml', 'download=true', 'outcome=unknown', 'from=2026-12-01', 'through=2026-12-01',
+    'limit=101', 'format=xml', 'download=true', 'outcome=unknown', 'compare=current', 'compare=previous&compare=previous',
+    'from=2026-12-01', 'through=2026-12-01',
     'days=2&from=2026-12-01&through=2026-12-02', 'from=2026-02-29&through=2026-03-01',
     'from=2026-12-16T00:00:00.000Z&through=2026-12-16', 'from=2026-12-17&through=2026-12-17',
     'from=2026-12-16&through=2026-12-15', 'from=2026-09-17&through=2026-12-16',

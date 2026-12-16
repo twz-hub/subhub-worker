@@ -123,10 +123,11 @@ export interface AuditTrendProfileStatisticsQuery {
   minSuccessEntries: number | null;
   minRejectedEntries: number | null;
   minFailedEntries: number | null;
+  minFailureRatePercentage: number | null;
   statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
   minStatusEntries: number | null;
   partial: 'partial' | 'complete' | null;
-  sortBy: 'id' | 'name' | 'matchingEntries' | 'success' | 'rejected' | 'failed' | null;
+  sortBy: 'id' | 'name' | 'matchingEntries' | 'success' | 'rejected' | 'failed' | 'failureRate' | null;
   order: 'asc' | 'desc' | null;
   offset: number;
   limit: number;
@@ -226,7 +227,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints', 'trendMetric', 'profileId',
     'trendMethod',
     'minMatchingEntries', 'maxMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
-    'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
+    'minFailureRatePercentage', 'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
   let invalidParam = false;
   params.forEach((_value, key) => {
     if (!allowed.has(key) || key !== 'profileId' && params.getAll(key).length !== 1) invalidParam = true;
@@ -270,6 +271,11 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   const minSuccessEntries = parseCountFilter('minSuccessEntries');
   const minRejectedEntries = parseCountFilter('minRejectedEntries');
   const minFailedEntries = parseCountFilter('minFailedEntries');
+  const minFailureRateValue = params.get('minFailureRatePercentage');
+  if (minFailureRateValue !== null && !/^(?:0|[1-9]\d?|100)$/.test(minFailureRateValue)) {
+    invalid('审计趋势档案失败率筛选无效');
+  }
+  const minFailureRatePercentage = minFailureRateValue === null ? null : Number(minFailureRateValue);
   if (maxMatchingEntries !== null && minMatchingEntries !== null && maxMatchingEntries < minMatchingEntries) {
     invalid('审计趋势档案统计匹配数量范围无效');
   }
@@ -284,7 +290,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
     invalid('审计趋势档案统计完整性筛选无效');
   }
   const sortByValue = params.get('sortBy');
-  if (sortByValue !== null && !['id', 'name', 'matchingEntries', 'success', 'rejected', 'failed'].includes(sortByValue)) {
+  if (sortByValue !== null && !['id', 'name', 'matchingEntries', 'success', 'rejected', 'failed', 'failureRate'].includes(sortByValue)) {
     invalid('审计趋势档案统计排序字段无效');
   }
   const orderValue = params.get('order');
@@ -306,7 +312,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
     direction: directionValue as AuditTrendProfileStatisticsDirection, thresholdPercentagePoints,
   }, trendMetric: metricValue as AuditTrendProfileOutcome | null, trendMethod: methodValue as AuditTrendProfileTrendMethod,
   profileIds: profileIdValues.length === 0 ? null : profileIdValues,
-  minMatchingEntries, maxMatchingEntries, minSuccessEntries, minRejectedEntries, minFailedEntries,
+  minMatchingEntries, maxMatchingEntries, minSuccessEntries, minRejectedEntries, minFailedEntries, minFailureRatePercentage,
   statusClass: statusClassValue as AuditTrendProfileStatisticsQuery['statusClass'], minStatusEntries,
   partial: partialValue as AuditTrendProfileStatisticsQuery['partial'], sortBy: sortByValue as AuditTrendProfileStatisticsQuery['sortBy'],
   order: orderValue as AuditTrendProfileStatisticsQuery['order'], offset, limit,
@@ -856,6 +862,8 @@ export function auditTrendProfileStatistics(profileInput: unknown, auditInput: u
     return { id: profile.id, name: profile.name, revision: profile.revision,
       dailyTrend: profileDailyTrend(profile, auditInput, nowMs),
       window: report.window, matchingEntries: report.coverage.matchedEntries,
+      failureRatePercentage: report.coverage.matchedEntries === 0 ? null :
+        roundedPercentage(report.totals.byOutcome.failed / report.coverage.matchedEntries * 100),
       byOutcome: report.totals.byOutcome, byStatus: report.totals.byStatus,
       lastMatch: last ? { id: last.id, at: last.at, action: last.action, status: last.status, outcome: last.outcome } : null,
       partial: report.partial, coverage: { retainedEntries: report.coverage.retainedEntries,
@@ -984,6 +992,8 @@ export function selectAuditTrendProfileStatistics<Profile extends SelectableTren
     (query.minSuccessEntries === null || profile.byOutcome.success >= query.minSuccessEntries) &&
     (query.minRejectedEntries === null || profile.byOutcome.rejected >= query.minRejectedEntries) &&
     (query.minFailedEntries === null || profile.byOutcome.failed >= query.minFailedEntries) &&
+    (query.minFailureRatePercentage === null || profile.matchingEntries > 0 &&
+      profile.byOutcome.failed / profile.matchingEntries * 100 >= query.minFailureRatePercentage) &&
     (query.statusClass === null || profile.byStatus.filter(row => row.key.startsWith(query.statusClass![0]))
       .reduce((total, row) => total + row.count, 0) >= (query.minStatusEntries ?? 1)) &&
     (query.partial === null || profile.partial === (query.partial === 'partial')));
@@ -992,9 +1002,16 @@ export function selectAuditTrendProfileStatistics<Profile extends SelectableTren
     selected.sort((left, right) => {
       const field = query.sortBy!;
       const leftValue = field === 'id' ? left.id : field === 'name' ? left.name :
-        field === 'matchingEntries' ? left.matchingEntries : left.byOutcome[field];
+        field === 'matchingEntries' ? left.matchingEntries : field === 'failureRate' ?
+          left.matchingEntries === 0 ? null : left.byOutcome.failed / left.matchingEntries : left.byOutcome[field];
       const rightValue = field === 'id' ? right.id : field === 'name' ? right.name :
-        field === 'matchingEntries' ? right.matchingEntries : right.byOutcome[field];
+        field === 'matchingEntries' ? right.matchingEntries : field === 'failureRate' ?
+          right.matchingEntries === 0 ? null : right.byOutcome.failed / right.matchingEntries : right.byOutcome[field];
+      if (leftValue === null || rightValue === null) {
+        if (leftValue === null && rightValue !== null) return 1;
+        if (rightValue === null && leftValue !== null) return -1;
+        return left.id.localeCompare(right.id, 'en');
+      }
       const comparison = typeof leftValue === 'string' && typeof rightValue === 'string'
         ? leftValue.localeCompare(rightValue, 'en') : Number(leftValue) - Number(rightValue);
       return comparison === 0 ? left.id.localeCompare(right.id, 'en') : comparison * direction;

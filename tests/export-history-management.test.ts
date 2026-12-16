@@ -69,6 +69,40 @@ test('cleanup supports removing the whole retained prefix without resetting IDs 
   await assert.rejects(manageExportExecutionHistory(input, { action: 'preview', throughId: 1 }, Number.NaN), /存储损坏/);
 });
 
+test('cleanup can preview and atomically apply an age-based prefix without removing the cutoff instant', async () => {
+  const firstAt = now - 3 * 86_400_000;
+  let input = appendExportExecutionHistory(null, event, firstAt).state;
+  input = appendExportExecutionHistory(input, event, firstAt + 1000).state;
+  input = appendExportExecutionHistory(input, event, now - 86_400_000).state;
+  input = appendExportExecutionHistory(input, event, now).state;
+  const cutoff = new Date(now - 2 * 86_400_000).toISOString();
+  const preview = await manageExportExecutionHistory(input, { action: 'preview', before: cutoff }, now);
+  assert.deepEqual(preview.result.plan.selector, { type: 'before', before: cutoff });
+  assert.equal(preview.result.plan.version, 2);
+  assert.equal(preview.result.plan.throughId, 2);
+  assert.equal(preview.result.plan.removeCount, 2);
+  const applied = await manageExportExecutionHistory(input, { action: 'apply', before: cutoff,
+    expectedSequence: preview.result.plan.expectedSequence, fingerprint: preview.result.plan.fingerprint, confirmed: true }, now);
+  assert.deepEqual(applied.state.entries.map(entry => entry.id), [3, 4]);
+  assert.equal(applied.state.sequence, 4);
+  assert.equal(readExportExecutionHistory(applied.state, now).partial, true);
+});
+
+test('age based cleanup refuses fresh, discontinuous, and noncanonical timestamp cutoffs', async () => {
+  const input = history();
+  const recentCutoff = new Date(now + 1).toISOString();
+  assert.equal((await manageExportExecutionHistory(input, { action: 'preview', before: recentCutoff }, now))
+    .result.plan.throughId, 3);
+  await assert.rejects(manageExportExecutionHistory(input, { action: 'preview', before: new Date(now - 5000).toISOString() }, now),
+    /没有达到保留期限/);
+  for (const command of [
+    { action: 'preview', before: '2026-02-30T00:00:00.000Z' },
+    { action: 'preview', before: '2026-12-16T12:00:00Z' },
+    { action: 'preview', before: '2026-12-16T12:00:00.000Z', throughId: 1 },
+    { action: 'preview' },
+  ]) assert.throws(() => parseExportHistoryPruneCommand(command), /清理/);
+});
+
 test('cleanup commands reject unknown properties, unsafe IDs, missing guards and unconfirmed writes', () => {
   for (const command of [null, [], {}, { action: 'delete', throughId: 1 }, { action: 'preview', throughId: 0 },
     { action: 'preview', throughId: '1' }, { action: 'preview', throughId: Number.MAX_SAFE_INTEGER + 1 },

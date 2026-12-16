@@ -118,7 +118,18 @@ test('successful imports feed admin-only, filtered import statistics without per
   assert.deepEqual(exactReport.summary.byOutcome.map((row: any) => [row.outcome, row.batches]), [
     ['clean', 1], ['skipped', 0], ['errors', 0],
   ]);
+  const comparedResponse = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&compare=previous`);
+  assert.equal(comparedResponse.status, 200);
+  const comparedReport = await comparedResponse.json() as any;
+  assert.equal(comparedReport.comparison.mode, 'previous');
+  assert.equal(comparedReport.comparison.complete, true);
+  assert.equal(comparedReport.comparison.current.batches, 1);
+  assert.equal(comparedReport.comparison.previous.batches, 0);
+  assert.equal(comparedReport.comparison.delta.batches, 1);
+  assert.equal(comparedReport.comparison.trend.length, 1);
+  assert.equal(comparedReport.comparison.trend[0].relativeDay, 1);
   assert.equal((await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&days=1`)).status, 400);
+  assert.equal((await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&compare=unsupported`)).status, 400);
 
   const csv = await view.request('/api/nodes/import/statistics?format=csv&kind=links');
   assert.equal(csv.status, 200, await csv.clone().text());
