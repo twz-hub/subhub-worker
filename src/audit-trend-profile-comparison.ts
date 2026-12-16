@@ -48,11 +48,13 @@ interface ComparisonPeriod {
   right: { total: number; metricCount: number; ratePercentage: number | null };
   deltaCount: number | null;
   deltaPercentagePoints: number | null;
-  groups: Array<{ key: string; leftCount: number; rightCount: number; deltaCount: number | null;
-    leftRatePercentage?: number | null; rightRatePercentage?: number | null; deltaPercentagePoints?: number | null }> | null;
+  groups: ComparisonGroup[] | null;
   comparable: boolean;
   reason: 'incomplete_both' | 'incomplete_left' | 'incomplete_right' | 'no_samples_both' | 'no_samples_left' | 'no_samples_right' | null;
 }
+
+type ComparisonGroup = { key: string; leftCount: number; rightCount: number; deltaCount: number | null;
+  leftRatePercentage?: number | null; rightRatePercentage?: number | null; deltaPercentagePoints?: number | null };
 
 export interface AuditTrendProfileComparisonReport {
   version: 1;
@@ -70,6 +72,7 @@ export interface AuditTrendProfileComparisonReport {
   sides: { left: ComparisonSide; right: ComparisonSide };
   summary: { comparableDays: number; incomparableDays: number; deltaCount: number | null;
     deltaPercentagePoints: number | null; reason: ComparisonPeriod['reason'] };
+  windowGroups: ComparisonGroup[] | null;
   series: ComparisonPeriod[];
 }
 
@@ -162,11 +165,12 @@ function metricCount(row: AuditTrendBucketRow, metric: AuditTrendProfileComparis
   return metric === 'total' ? row.total : row.byOutcome[metric];
 }
 
-function comparisonGroups(left: AuditTrendBucketRow, right: AuditTrendBucketRow,
+function comparisonGroups(left: Pick<AuditTrendCounts, 'total' | 'byOutcome' | 'byStatus' | 'byAction'>,
+  right: Pick<AuditTrendCounts, 'total' | 'byOutcome' | 'byStatus' | 'byAction'>,
   groupBy: AuditTrendProfileComparisonGroupBy | null, comparable: boolean, groupKeys: string[] | null,
-  minGroupCount: number | null, groupMetric: AuditTrendProfileComparisonGroupMetric) {
+  minGroupCount: number | null, groupMetric: AuditTrendProfileComparisonGroupMetric): ComparisonGroup[] | null {
   if (groupBy === null) return null;
-  const counts = (row: AuditTrendBucketRow) => {
+  const counts = (row: Pick<AuditTrendCounts, 'total' | 'byOutcome' | 'byStatus' | 'byAction'>) => {
     if (groupBy === 'outcome') return Object.entries(row.byOutcome);
     const dimensions = groupBy === 'status' ? row.byStatus : row.byAction;
     return dimensions.map(item => [item.key, item.count] as [string, number]);
@@ -340,6 +344,8 @@ export function auditTrendProfileComparison(
   const rightRate = query.metric === 'total' ? null : ratePercentage(rightMetric, right.totals.total);
   const window = { ...leftReport.window, periods: selectedLeftRows.length,
     from: selectedLeftRows[0].from, through: selectedLeftRows.at(-1)!.through };
+  const summaryGroups = comparisonGroups(left.totals, right.totals, query.groupBy ?? null,
+    overallReason === null, query.groupKeys ?? null, query.minGroupCount ?? null, query.groupMetric ?? 'count');
   return { version: 1, scope: 'retained_audit_trend_profile_comparison', generatedAt: new Date(nowMs).toISOString(),
     direction: 'left_minus_right', metric: query.metric, groupBy: query.groupBy ?? null, groupMetric: query.groupMetric ?? 'count',
     groupFilter: query.groupBy ? { keys: query.groupKeys ?? null, minCount: query.minGroupCount ?? null } : null,
@@ -349,7 +355,7 @@ export function auditTrendProfileComparison(
     sides: { left, right }, summary: { comparableDays: comparable.length, incomparableDays: series.length - comparable.length,
       deltaCount: overallReason === null ? leftMetric - rightMetric : null,
       deltaPercentagePoints: overallReason === null && leftRate !== null && rightRate !== null
-        ? roundedPercentagePoints(leftRate - rightRate) : null, reason: overallReason }, series };
+        ? roundedPercentagePoints(leftRate - rightRate) : null, reason: overallReason }, windowGroups: summaryGroups, series };
 }
 
 function safeCsvCell(value: unknown): string {
@@ -363,8 +369,9 @@ type AuditTrendProfileComparisonExportSide = Pick<AuditTrendProfileComparisonSid
   Partial<Omit<AuditTrendProfileComparisonSide, 'profile'>>;
 type AuditTrendProfileComparisonExportManifest = { schemaVersion: 1; view: Exclude<AuditTrendProfileComparisonView, 'full'>;
   periodRows: number; grouped: boolean; omitsDailySeries: boolean; omitsSideTotals: boolean; omitsTrendEvaluations: boolean };
-type AuditTrendProfileComparisonExportProjection = Omit<AuditTrendProfileComparisonReport, 'series' | 'sides'> & {
+type AuditTrendProfileComparisonExportProjection = Omit<AuditTrendProfileComparisonReport, 'series' | 'sides' | 'windowGroups'> & {
   exportManifest?: AuditTrendProfileComparisonExportManifest;
+  windowGroups?: AuditTrendProfileComparisonReport['windowGroups'];
   series?: AuditTrendProfileComparisonReport['series'];
   sides: { left: AuditTrendProfileComparisonExportSide; right: AuditTrendProfileComparisonExportSide };
 };
@@ -380,11 +387,11 @@ function projectComparisonSide(side: AuditTrendProfileComparisonSide,
 function comparisonExportProjection(report: AuditTrendProfileComparisonReport,
   view: AuditTrendProfileComparisonView): AuditTrendProfileComparisonExportProjection {
   if (view === 'full') return report;
-  const { series, sides, ...metadata } = report;
+  const { series, sides, windowGroups, ...metadata } = report;
   const exportManifest = { schemaVersion: 1 as const, view, periodRows: view === 'summary' ? 0 : series.length,
     grouped: report.groupBy !== null, omitsDailySeries: view === 'summary',
     omitsSideTotals: view === 'periods', omitsTrendEvaluations: view === 'periods' };
-  return { ...metadata, exportManifest,
+  return { ...metadata, ...(view === 'summary' ? { windowGroups } : {}), exportManifest,
     sides: { left: projectComparisonSide(sides.left, view), right: projectComparisonSide(sides.right, view) },
     ...(view === 'periods' ? { series } : {}) };
 }
@@ -424,7 +431,7 @@ export function auditTrendProfileComparisonDownload(report: AuditTrendProfileCom
     report.summary.deltaCount, report.summary.deltaPercentagePoints, report.summary.comparableDays > 0, report.summary.reason,
     report.summary, projected.sides.left.trendEvaluation === undefined && projected.sides.right.trendEvaluation === undefined
       ? null : { left: projected.sides.left.trendEvaluation, right: projected.sides.right.trendEvaluation },
-    report.groupBy, report.groupFilter, null, metadata].map(safeCsvCell).join(','));
+    report.groupBy, report.groupFilter, projected.windowGroups, metadata].map(safeCsvCell).join(','));
   for (const period of projected.series ?? []) {
     rows.push(['period', report.version, report.generatedAt, report.direction, report.metric, report.thresholdPercentagePoints,
       report.window.from, report.window.through, report.window.days, report.window.timezone,

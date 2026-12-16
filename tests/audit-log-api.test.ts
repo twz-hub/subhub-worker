@@ -147,8 +147,8 @@ test('audit query exposes internal sequence-gap sides consistently on page and e
   view.env.CLOUD!.adminAuditLog = url => auditLogPage(state, url, now);
   view.env.CLOUD!.exportAdminAudit = async url => auditExport(state, url, now);
   for (const prefix of ['/api', '/api/v1']) {
-    const response = await view.read(`${prefix}/audit?gap=before&gapMinMissing=3`);
-    const download = await view.read(`${prefix}/audit/export?gap=before&gapMinMissing=3&scope=entries`);
+    const response = await view.read(`${prefix}/audit?gap=before&gapMinMissing=3&gapMaxMissing=3`);
+    const download = await view.read(`${prefix}/audit/export?gap=before&gapMinMissing=3&gapMaxMissing=3&scope=entries`);
     assert.equal(response.status, 200);
     assert.equal(download.status, 200);
     const page = await response.json() as any;
@@ -159,8 +159,11 @@ test('audit query exposes internal sequence-gap sides consistently on page and e
     assert.equal(exportBody.filters.gap, 'before');
     assert.equal(page.filters.gapMinMissing, 3);
     assert.equal(exportBody.filters.gapMinMissing, 3);
+    assert.equal(page.filters.gapMaxMissing, 3);
+    assert.equal(exportBody.filters.gapMaxMissing, 3);
     const empty = await (await view.read(`${prefix}/audit?gap=after&gapMinMissing=4`)).json() as any;
     assert.deepEqual(empty.entries, []);
+    assert.equal((await view.read(`${prefix}/audit?gap=either&gapMinMissing=4&gapMaxMissing=3`)).status, 400);
     assert.equal((await view.read(`${prefix}/audit?gap=before&gap=after`)).status, 400);
     assert.equal((await view.read(`${prefix}/audit?gapMinMissing=1`)).status, 400);
     assert.equal((await view.read(`${prefix}/audit/export?gap=unknown`)).status, 400);

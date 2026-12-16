@@ -186,7 +186,7 @@ export function auditTimeRange(since: string | null, until: string | null, nowMs
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
   const allowed = new Set(['since', 'until', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
-    'statusClass', 'idFrom', 'idThrough', 'gap', 'gapMinMissing',
+    'statusClass', 'idFrom', 'idThrough', 'gap', 'gapMinMissing', 'gapMaxMissing',
     ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
   url.searchParams.forEach((_value, key) => {
     if (!allowed.delete(key)) throw invalid();
@@ -211,7 +211,9 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   const idFrom = parseIdBound(url.searchParams.get('idFrom'));
   const idThrough = parseIdBound(url.searchParams.get('idThrough'));
   const gapMinMissing = parseIdBound(url.searchParams.get('gapMinMissing'));
-  if (gapMinMissing !== null && gap === null) throw invalid();
+  const gapMaxMissing = parseIdBound(url.searchParams.get('gapMaxMissing'));
+  if ((gapMinMissing !== null || gapMaxMissing !== null) && gap === null ||
+      gapMinMissing !== null && gapMaxMissing !== null && gapMinMissing > gapMaxMissing) throw invalid();
   if (idFrom !== null && idThrough !== null && idFrom > idThrough) throw invalid();
   const { sinceMs, untilMs } = auditTimeRange(since, until, nowMs, invalid);
   const parseSet = <T extends string>(text: string | null, maximum: number, allowedValues: readonly T[]): T[] | null => {
@@ -249,7 +251,8 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   if (gap !== null) for (let index = 1; index < retained.length; index++) {
     const previous = retained[index - 1];
     const current = retained[index];
-    if (current.id - previous.id - 1 < (gapMinMissing ?? 1)) continue;
+    const missing = current.id - previous.id - 1;
+    if (missing < (gapMinMissing ?? 1) || gapMaxMissing !== null && missing > gapMaxMissing) continue;
     if (gap !== 'after') gapEntries.add(previous.id);
     if (gap !== 'before') gapEntries.add(current.id);
   }
@@ -274,6 +277,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
     ...(selectedStatuses === null ? {} : { statuses: selectedStatuses }),
     ...(gap === null ? {} : { gap }),
     ...(gapMinMissing === null ? {} : { gapMinMissing }),
+    ...(gapMaxMissing === null ? {} : { gapMaxMissing }),
     ...(idFrom === null ? {} : { idFrom }), ...(idThrough === null ? {} : { idThrough }),
     ...(expiring === null ? {} : { expiring }) };
   return { retained, entries, filters };

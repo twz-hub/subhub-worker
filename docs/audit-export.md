@@ -33,13 +33,17 @@ contain only the fixed redacted audit fields. Download checksum headers cover
 the exact bytes, including CSV BOM/line endings.
 
 For `scope=statistics`, optional `groupBy` accepts one to three unique values
-from `action,status,outcome,day`. Dimensions are normalized to that canonical
-order and grouped together (for example `groupBy=action,status,day`); each row
-contains only its selected dimensions and `count`. The `day` dimension is the
-UTC calendar date. JSON, NDJSON and CSV represent the same groups, and the
-download cursor binds the grouping and ID/time filters so a later page cannot
-change its projection. Without `groupBy`, the existing statistics projection
-is unchanged. The option is invalid for other scopes.
+from `action,status,outcome,day,hour`. Dimensions are normalized to that
+canonical order and grouped together (for example `groupBy=action,status,hour`);
+each row contains only its selected dimensions and `count`. The `day` dimension
+is the UTC calendar date. The `hour` dimension is the normalized UTC hour with
+the minute, second and millisecond set to zero (for example
+`2026-12-13T01:00:00.000Z`). JSON, NDJSON and CSV represent the same groups, and
+the download cursor binds the grouping and ID/time filters so a later page
+cannot change its projection. CSV appends a `stat_hour` column only when the
+requested grouping contains `hour`, preserving the established columns for
+existing groupings. Without `groupBy`, the existing statistics projection is
+unchanged. The option is invalid for other scopes.
 
 `scope=proof` is a separate chain-evidence projection for offline verification.
 The coordinator verifies the persisted SHA-256 chain, its retention anchor, and

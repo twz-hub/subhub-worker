@@ -453,7 +453,7 @@ test('trend profile statistics day query is strict and defaults to retention max
 test('trend profile statistics query validates a bounded failure-rate direction filter', () => {
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams()), { days: 7, trendFilter: null,
     trendMetric: null, trendMethod: 'endpoints', anomalyDirection: null, anomalyOutcome: 'failed',
-    anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null, minCompleteDays: null,
+    anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null, minCompleteDays: null, dailyRate: null,
     profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
     minRejectedEntries: null, minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
     sortBy: null, order: null, offset: 0, limit: 32, format: null, view: null });
@@ -461,14 +461,14 @@ test('trend profile statistics query validates a bounded failure-rate direction 
     'days=3&trendDirection=rising&thresholdPercentagePoints=25')),
   { days: 3, trendFilter: { direction: 'rising', thresholdPercentagePoints: 25 },
     trendMetric: null, trendMethod: 'endpoints', anomalyDirection: null, anomalyOutcome: 'failed',
-    anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null, minCompleteDays: null,
+    anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null, minCompleteDays: null, dailyRate: null,
     profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
     minRejectedEntries: null, minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
     sortBy: null, order: null, offset: 0, limit: 32, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendDirection=unknown')),
     { days: 7, trendFilter: { direction: 'unknown', thresholdPercentagePoints: 0 },
       trendMetric: null, trendMethod: 'endpoints', anomalyDirection: null, anomalyOutcome: 'failed',
-      anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null, minCompleteDays: null,
+      anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null, minCompleteDays: null, dailyRate: null,
       profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
       minRejectedEntries: null, minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
       sortBy: null, order: null, offset: 0, limit: 32, format: null, view: null });
@@ -476,7 +476,7 @@ test('trend profile statistics query validates a bounded failure-rate direction 
     'profileId=profile_a&profileId=profile-b&minMatchingEntries=0&partial=partial&format=ndjson&trendDirection=falling&thresholdPercentagePoints=10')),
   { days: 7, trendFilter: { direction: 'falling', thresholdPercentagePoints: 10 },
     trendMetric: null, trendMethod: 'endpoints', anomalyDirection: null, anomalyOutcome: 'failed',
-    anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null, minCompleteDays: null,
+    anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null, minCompleteDays: null, dailyRate: null,
     profileIds: ['profile_a', 'profile-b'], minMatchingEntries: 0, maxMatchingEntries: null,
     minSuccessEntries: null, minRejectedEntries: null, minFailedEntries: null, statusClass: null, minStatusEntries: null,
     minFailureRatePercentage: null,
@@ -484,7 +484,7 @@ test('trend profile statistics query validates a bounded failure-rate direction 
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendMetric=success&format=csv&view=summary')),
     { days: 7, trendFilter: null, trendMetric: 'success', trendMethod: 'endpoints', anomalyDirection: null,
       anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null,
-      minCompleteDays: null, profileIds: null, minMatchingEntries: null,
+      minCompleteDays: null, dailyRate: null, profileIds: null, minMatchingEntries: null,
       maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null, minFailedEntries: null,
       minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null, sortBy: null, order: null, offset: 0, limit: 32,
       format: 'csv', view: 'summary' });
@@ -492,7 +492,7 @@ test('trend profile statistics query validates a bounded failure-rate direction 
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendMetric=failed&trendMethod=split-average')),
     { days: 7, trendFilter: null, trendMetric: 'failed', trendMethod: 'split-average', anomalyDirection: null,
       anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, minAnomalies: null, profileIds: null,
-      minCompleteDays: null,
+      minCompleteDays: null, dailyRate: null,
       minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null,
       minFailedEntries: null, statusClass: null, minStatusEntries: null, partial: null, sortBy: null, order: null,
       minFailureRatePercentage: null,
@@ -503,6 +503,9 @@ test('trend profile statistics query validates a bounded failure-rate direction 
     .minAnomalies, 3);
   assert.equal(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('days=4&minCompleteDays=0')).minCompleteDays, 0);
   assert.equal(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('days=4&minCompleteDays=4')).minCompleteDays, 4);
+  assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
+    'days=4&dailyRateOutcome=failed&dailyRateMinPercentage=50&dailyRateMinDays=2')).dailyRate,
+  { outcome: 'failed', minimumPercentage: 50, minimumDays: 2 });
   for (const value of ['trendDirection=up', 'thresholdPercentagePoints=1', 'trendDirection=stable&thresholdPercentagePoints=101',
     'trendDirection=rising&trendDirection=falling', 'days=2&days=3', 'raw=1',
     'profileId=', 'profileId=bad%20id', 'profileId=profile-a&profileId=profile-a',
@@ -517,6 +520,12 @@ test('trend profile statistics query validates a bounded failure-rate direction 
     'anomalyOutcome=success', 'anomalyMinEntries=2', 'anomalyDirection=spike&anomalyDirection=drop',
     'minAnomalies=1', 'anomalyDirection=any&minAnomalies=0', 'anomalyDirection=any&minAnomalies=7',
     'minCompleteDays=-1', 'minCompleteDays=01', 'minCompleteDays=8', 'days=3&minCompleteDays=4',
+    'dailyRateOutcome=failed', 'dailyRateMinPercentage=20', 'dailyRateMinDays=1',
+    'dailyRateOutcome=unknown&dailyRateMinPercentage=20&dailyRateMinDays=1',
+    'dailyRateOutcome=failed&dailyRateMinPercentage=101&dailyRateMinDays=1',
+    'dailyRateOutcome=failed&dailyRateMinPercentage=20&dailyRateMinDays=0',
+    'days=2&dailyRateOutcome=failed&dailyRateMinPercentage=20&dailyRateMinDays=3',
+    'dailyRateOutcome=failed&dailyRateOutcome=success&dailyRateMinPercentage=20&dailyRateMinDays=1',
     'trendMethod=endpoints&trendMethod=split-average', 'view=summary', 'view=changes', 'format=csv&view=compact']) {
     assert.throws(() => parseAuditTrendProfileStatisticsQuery(new URLSearchParams(value)));
   }
@@ -574,6 +583,67 @@ test('trend profile statistics selection combines count, HTTP-class, completenes
   assert.deepEqual(selectAuditTrendProfileStatistics(profiles,
     { ...coverageQuery, minCompleteDays: 0 }).statistics.map(profile => profile.id), ['beta', 'alpha', 'quiet']);
   assert.throws(() => selectAuditTrendProfileStatistics(profiles, { ...coverageQuery, minCompleteDays: 4 }), /完整覆盖日/);
+});
+
+test('daily outcome-rate selection counts only complete sampled days and applies exact percentage bounds', () => {
+  const asOf = Date.parse('2026-12-16T12:00:00.000Z');
+  const profiles = [
+    { id: 'enough', name: 'Enough', matchingEntries: 6, partial: false,
+      byOutcome: { success: 3, rejected: 0, failed: 3 }, byStatus: [], dailyTrend: { series: [
+        { period: '2026-12-13', partial: false, total: 2, byOutcome: { success: 1, rejected: 0, failed: 1 } },
+        { period: '2026-12-14', partial: true, total: 100, byOutcome: { success: 0, rejected: 0, failed: 100 } },
+        { period: '2026-12-15', partial: false, total: 4, byOutcome: { success: 2, rejected: 0, failed: 2 } },
+      ] } },
+    { id: 'one-day', name: 'One day', matchingEntries: 4, partial: false,
+      byOutcome: { success: 2, rejected: 0, failed: 2 }, byStatus: [], dailyTrend: { series: [
+        { period: '2026-12-13', partial: false, total: 2, byOutcome: { success: 1, rejected: 0, failed: 1 } },
+        { period: '2026-12-14', partial: true, total: 20, byOutcome: { success: 0, rejected: 0, failed: 20 } },
+        { period: '2026-12-15', partial: false, total: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } },
+      ] } },
+    { id: 'empty', name: 'Empty', matchingEntries: 0, partial: false,
+      byOutcome: { success: 0, rejected: 0, failed: 0 }, byStatus: [], dailyTrend: { series: [
+        { period: '2026-12-13', partial: false, total: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } },
+        { period: '2026-12-14', partial: false, total: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } },
+        { period: '2026-12-15', partial: false, total: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } },
+      ] } },
+    { id: 'third', name: 'Third', matchingEntries: 3, partial: false,
+      byOutcome: { success: 2, rejected: 0, failed: 1 }, byStatus: [], dailyTrend: { series: [
+        { period: '2026-12-15', partial: false, total: 3, byOutcome: { success: 2, rejected: 0, failed: 1 } },
+      ] } },
+    { id: 'current-day', name: 'Current day', matchingEntries: 1, partial: false,
+      byOutcome: { success: 0, rejected: 0, failed: 1 }, byStatus: [], dailyTrend: { series: [
+        { period: '2026-12-16', partial: false, total: 1, byOutcome: { success: 0, rejected: 0, failed: 1 } },
+      ] } },
+    { id: 'invalid-day', name: 'Invalid day', matchingEntries: 1, partial: false,
+      byOutcome: { success: 0, rejected: 0, failed: 1 }, byStatus: [], dailyTrend: { series: [
+        { period: '2026-02-30', partial: false, total: 1, byOutcome: { success: 0, rejected: 0, failed: 1 } },
+        { partial: false, total: 1, byOutcome: { success: 0, rejected: 0, failed: 1 } },
+      ] } },
+    { id: 'mismatched-through', name: 'Mismatched through', matchingEntries: 1, partial: false,
+      byOutcome: { success: 0, rejected: 0, failed: 1 }, byStatus: [], dailyTrend: { series: [
+        { period: '2026-12-15', through: '2026-12-15T12:00:00.000Z', partial: false, total: 1,
+          byOutcome: { success: 0, rejected: 0, failed: 1 } },
+      ] } },
+  ];
+  const twoDays = parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
+    'days=3&dailyRateOutcome=failed&dailyRateMinPercentage=50&dailyRateMinDays=2&sortBy=name&order=asc'));
+  assert.deepEqual(selectAuditTrendProfileStatistics(profiles, twoDays, asOf).statistics.map(profile => profile.id), ['enough']);
+  const exactBoundary = parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
+    'days=3&dailyRateOutcome=success&dailyRateMinPercentage=50&dailyRateMinDays=1'));
+  assert.deepEqual(selectAuditTrendProfileStatistics(profiles, exactBoundary, asOf).statistics.map(profile => profile.id),
+    ['enough', 'one-day', 'third']);
+  const zeroThreshold = parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
+    'days=3&dailyRateOutcome=failed&dailyRateMinPercentage=0&dailyRateMinDays=1'));
+  const selected = selectAuditTrendProfileStatistics(profiles, zeroThreshold, asOf);
+  assert.deepEqual(selected.statistics.map(profile => profile.id), ['enough', 'one-day', 'third']);
+  assert.deepEqual(selectAuditTrendProfileStatistics(profiles, { ...zeroThreshold, offset: 0, limit: 1 }, asOf), {
+    statistics: [profiles[0]], total: 3, offset: 0, limit: 1, nextOffset: 1,
+  });
+  const belowExactBoundary = parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
+    'days=3&dailyRateOutcome=failed&dailyRateMinPercentage=34&dailyRateMinDays=1'));
+  assert.deepEqual(selectAuditTrendProfileStatistics(profiles, belowExactBoundary, asOf).statistics.map(profile => profile.id), ['enough', 'one-day']);
+  assert.throws(() => selectAuditTrendProfileStatistics(profiles, { ...twoDays, dailyRate: { outcome: 'failed',
+    minimumPercentage: 50, minimumDays: 4 } }), /日结果率筛选无效/);
 });
 
 test('batch statistics query strictly bounds profile selection and export formats', () => {

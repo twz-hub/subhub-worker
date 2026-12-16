@@ -307,6 +307,78 @@ test('audit statistics support each single dimension and stable multi-dimension 
   }
 });
 
+test('hourly audit statistics use UTC buckets across JSON, NDJSON and CSV including empty selections', () => {
+  const now = Date.parse('2026-12-13T02:00:00.000Z');
+  const state = { version: 1, entries: [
+    { id: 1, at: '2026-12-12T23:58:00.000Z', action: 'POST /api/settings', status: 200 },
+    { id: 2, at: '2026-12-12T23:59:59.000Z', action: 'POST /api/settings', status: 500 },
+    { id: 3, at: '2026-12-13T01:00:00+01:00', action: 'POST /api/restore', status: 403 },
+    { id: 4, at: '2026-12-13T00:59:59.000Z', action: 'POST /api/restore', status: 503 },
+    { id: 5, at: '2026-12-13T01:10:00.000Z', action: 'POST /api/settings', status: 200 },
+  ] };
+  const expected = [
+    { dimension: 'hour', hour: '2026-12-12T23:00:00.000Z', count: 2 },
+    { dimension: 'hour', hour: '2026-12-13T00:00:00.000Z', count: 2 },
+    { dimension: 'hour', hour: '2026-12-13T01:00:00.000Z', count: 1 },
+  ];
+  const url = new URL('https://panel.invalid/api/audit/export?scope=statistics&groupBy=hour');
+  const json = JSON.parse(auditExport(state, url, now).text);
+  assert.deepEqual(json.statistics, expected);
+  assert.equal(json.statistics.reduce((total: number, row: { count: number }) => total + row.count, 0), json.count);
+
+  url.searchParams.set('format', 'ndjson');
+  const ndjson = auditExport(state, url, now).text;
+  assert.ok(ndjson.endsWith('\n'));
+  const lines = ndjson.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(lines[0].type, 'metadata');
+  assert.deepEqual(lines.slice(1), expected.map(statistic => ({ type: 'statistic', ...statistic })));
+
+  url.searchParams.set('format', 'csv');
+  const csv = auditExport(state, url, now).text;
+  const csvRows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.ok(csvRows.every(row => row.length === 25));
+  assert.equal(csvRows[0][24], 'stat_hour');
+  assert.equal(csvRows[1][4], '5');
+  assert.deepEqual(csvRows.slice(2).map(row => ({ dimension: row[14], count: Number(row[19]), hour: row[24] })),
+    expected.map(({ dimension, count, hour }) => ({ dimension, count, hour })));
+
+  url.searchParams.set('groupBy', 'action,hour');
+  url.searchParams.set('format', 'json');
+  const groupedJson = JSON.parse(auditExport(state, url, now).text);
+  assert.deepEqual(groupedJson.statistics.map((row: any) => [row.action, row.hour, row.count]), [
+    ['POST /api/restore', '2026-12-13T00:00:00.000Z', 2],
+    ['POST /api/settings', '2026-12-12T23:00:00.000Z', 2],
+    ['POST /api/settings', '2026-12-13T01:00:00.000Z', 1],
+  ]);
+  url.searchParams.set('format', 'csv');
+  url.searchParams.set('pageSize', '2');
+  const pagedCsvRows = auditExport(state, url, now).text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.ok(pagedCsvRows.every(row => row.length === 26));
+  assert.equal(pagedCsvRows[0][24], 'stat_hour');
+  assert.equal(pagedCsvRows[0][25], 'pagination');
+
+  url.searchParams.set('idFrom', '99');
+  url.searchParams.delete('pageSize');
+  for (const format of ['json', 'ndjson', 'csv']) {
+    url.searchParams.set('format', format);
+    const output = auditExport(state, url, now).text;
+    if (format === 'json') {
+      const empty = JSON.parse(output);
+      assert.equal(empty.count, 0);
+      assert.deepEqual(empty.statistics, []);
+    } else if (format === 'ndjson') {
+      const emptyLines = output.trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(emptyLines.length, 1);
+      assert.equal(emptyLines[0].count, 0);
+    } else {
+      const emptyRows = output.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+      assert.equal(emptyRows.length, 2);
+      assert.ok(emptyRows.every(row => row.length === 25));
+      assert.equal(emptyRows[1][4], '0');
+    }
+  }
+});
+
 test('audit statistic grouping rejects unsupported, repeated and out-of-scope dimensions', () => {
   for (const groupBy of ['', 'action,', ',action', 'action,action', 'action,status,outcome,day',
     'Action', 'utc_day', 'action, status', 'PRIVATE', 'action|status']) {
@@ -346,6 +418,21 @@ test('paged grouped statistics bind their history range and grouping to the cont
     changed.searchParams.set(key, value);
     assert.throws(() => auditExport(state, changed, now), /^PublicError: 审计导出续页游标与查询不匹配$/);
   }
+});
+
+test('paged audit exports bind the maximum sequence-gap size to continuation cursors', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z');
+  const state = { version: 1, sequence: 10, entries: [2, 4, 9, 10].map(id => ({
+    id, at: new Date(now - 20 + id).toISOString(), action: 'POST /api/settings', status: 200,
+  })) };
+  const firstUrl = new URL('https://panel.invalid/api/audit/export?scope=entries&gap=either&gapMinMissing=1&gapMaxMissing=4&pageSize=1');
+  const first = JSON.parse(auditExport(state, firstUrl, now).text);
+  assert.deepEqual(first.entries.map((entry: any) => entry.id), [2]);
+  assert.ok(first.pagination.nextCursor);
+  const resumed = new URL(firstUrl);
+  resumed.searchParams.set('cursor', first.pagination.nextCursor);
+  resumed.searchParams.set('gapMaxMissing', '3');
+  assert.throws(() => auditExport(state, resumed, now), /^PublicError: 审计导出续页游标与查询不匹配$/);
 });
 
 test('CSV audit export preserves scoped projections and redacts fixed entry rows', () => {

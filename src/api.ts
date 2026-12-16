@@ -1127,12 +1127,15 @@ const routes: Record<string, Handler> = {
       minEntries: query.anomalyMinEntries };
     const limited = limitAuditTrendProfileStatisticsDays(statistics,
       query.days, query.trendFilter, query.trendMetric, query.trendMethod, anomaly, Date.parse(statistics.generatedAt));
-    const selection = selectAuditTrendProfileStatistics(limited.statistics, query);
+    const selection = selectAuditTrendProfileStatistics(limited.statistics, query, Date.parse(statistics.generatedAt));
     const result = { ...limited, ...selection, filters: { days: query.days, profileIds: query.profileIds,
       minMatchingEntries: query.minMatchingEntries, maxMatchingEntries: query.maxMatchingEntries,
       minSuccessEntries: query.minSuccessEntries, minRejectedEntries: query.minRejectedEntries,
       minFailedEntries: query.minFailedEntries, minFailureRatePercentage: query.minFailureRatePercentage,
       minCompleteDays: query.minCompleteDays,
+      dailyRateOutcome: query.dailyRate?.outcome ?? null,
+      dailyRateMinPercentage: query.dailyRate?.minimumPercentage ?? null,
+      dailyRateMinDays: query.dailyRate?.minimumDays ?? null,
       statusClass: query.statusClass,
       minStatusEntries: query.minStatusEntries, partial: query.partial,
       trendDirection: query.trendFilter?.direction ?? null,

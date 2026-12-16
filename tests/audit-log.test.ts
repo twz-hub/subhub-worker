@@ -311,6 +311,16 @@ test('gap size gates each side independently before applying audit filters, boun
     const page = auditLogPage(state, new URL(`https://panel.invalid/api/audit?gap=${side}&gapMinMissing=4`), now);
     assert.deepEqual(page.entries.map(entry => entry.id), ids);
   }
+  const maximumOnly = auditLogPage(state, new URL('https://panel.invalid/api/audit?gap=before&gapMaxMissing=1'), now);
+  assert.deepEqual(maximumOnly.entries.map(entry => entry.id), [2]);
+  const boundedRange = auditLogPage(state,
+    new URL('https://panel.invalid/api/audit?gap=either&gapMinMissing=1&gapMaxMissing=1'), now);
+  assert.deepEqual(boundedRange.entries.map(entry => entry.id), [4, 2]);
+  assert.deepEqual(boundedRange.filters, { action: null, outcome: null, gap: 'either', gapMinMissing: 1, gapMaxMissing: 1 });
+  const boundedExport = JSON.parse(auditExport(state,
+    new URL('https://panel.invalid/api/audit/export?gap=after&gapMinMissing=2&gapMaxMissing=4'), now).text);
+  assert.deepEqual(boundedExport.entries.map((entry: { id: number }) => entry.id), [9]);
+  assert.equal(boundedExport.filters.gapMaxMissing, 4);
   const query = 'gap=either&gapMinMissing=4&idFrom=4&idThrough=4&outcome=failed';
   const page = auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}&around=4&limit=1`), now);
   assert.deepEqual(page.entries.map(entry => entry.id), [4]);
@@ -333,7 +343,9 @@ test('gap size gates each side independently before applying audit filters, boun
   }
   for (const query of ['gap=', 'gap=before&gap=after', 'gapMinMissing=1', 'gap=either&gapMinMissing=0',
     'gap=either&gapMinMissing=-1', 'gap=either&gapMinMissing=01', 'gap=either&gapMinMissing=1.0',
-    'gap=either&gapMinMissing=9007199254740992', 'gap=either&gapMinMissing=1&gapMinMissing=2']) {
+    'gap=either&gapMinMissing=9007199254740992', 'gap=either&gapMinMissing=1&gapMinMissing=2',
+    'gapMaxMissing=2', 'gap=either&gapMaxMissing=0', 'gap=either&gapMinMissing=4&gapMaxMissing=3',
+    'gap=either&gapMaxMissing=9007199254740992', 'gap=either&gapMaxMissing=2&gapMaxMissing=3']) {
     assert.throws(() => auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}`), now), /审计查询参数无效/);
     assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?${query}`), now), /审计导出参数无效/);
   }

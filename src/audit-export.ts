@@ -50,6 +50,7 @@ interface AuditStatisticsRow {
   status?: number;
   outcome?: string;
   day?: string;
+  hour?: string;
   count?: number;
   success?: number;
   rejected?: number;
@@ -57,7 +58,7 @@ interface AuditStatisticsRow {
   total?: number;
 }
 
-const auditStatisticsDimensions = ['action', 'status', 'outcome', 'day'] as const;
+const auditStatisticsDimensions = ['action', 'status', 'outcome', 'day', 'hour'] as const;
 type AuditStatisticsDimension = typeof auditStatisticsDimensions[number];
 
 function parseAuditStatisticsGrouping(url: URL, scope: string): AuditStatisticsDimension[] | null {
@@ -75,7 +76,8 @@ function parseAuditStatisticsGrouping(url: URL, scope: string): AuditStatisticsD
 function groupedAuditStatisticsRows(entries: AuditEntry[], groupBy: AuditStatisticsDimension[]): AuditStatisticsRow[] {
   const groups = new Map<string, AuditStatisticsRow>();
   for (const entry of entries) {
-    const dimensions = { action: entry.action, status: entry.status, outcome: entry.outcome, day: entry.at.slice(0, 10) };
+    const dimensions = { action: entry.action, status: entry.status, outcome: entry.outcome, day: entry.at.slice(0, 10),
+      hour: `${entry.at.slice(0, 13)}:00:00.000Z` };
     const key = JSON.stringify(groupBy.map(dimension => dimensions[dimension]));
     const group = groups.get(key);
     if (group) group.count = (group.count ?? 0) + 1;
@@ -317,6 +319,7 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
   const summary = scope === 'entries' || scope === 'statistics' ? undefined : computedSummary;
   const statistics = scope === 'statistics' ? groupBy === null
     ? auditStatisticsRows(computedSummary) : groupedAuditStatisticsRows(entries, groupBy) : undefined;
+  const includesHour = groupBy?.includes('hour') ?? false;
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: AUDIT_MAX_ENTRIES, retentionDays: AUDIT_RETENTION_MS / 86_400_000, count: entries.length, completeHistory: false,
     ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters: selected.filters, summary,
@@ -326,10 +329,12 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
     const columns = ['record_type', 'version', 'generated_at', 'scope', 'count', 'complete_history', 'filters', 'summary',
       'entry_id', 'entry_at', 'action', 'status', 'actor', 'outcome', 'stat_dimension', 'stat_action', 'stat_status',
       'stat_outcome', 'stat_day', 'stat_count', 'stat_success', 'stat_rejected', 'stat_failed', 'stat_total'];
+    if (includesHour) columns.push('stat_hour');
     if (page !== null) columns.push('pagination');
     const row = (values: unknown[]) => values.map(auditCsvCell).join(',') + '\r\n';
     const metadataRow = ['metadata', metadata.version, metadata.generatedAt, metadata.scope, metadata.count,
       metadata.completeHistory, metadata.filters, metadata.summary, ...Array(16).fill(null),
+      ...(includesHour ? [null] : []),
       ...(page === null ? [] : [metadata.pagination])];
     const entryRows = (rows ?? []).map(entry => ['entry', null, null, null, null, null, null, null,
       entry.id, entry.at, entry.action, entry.status, entry.actor, entry.outcome, ...Array(10).fill(null),
@@ -337,6 +342,7 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
     const statisticRows = (statistics ?? []).map(statistic => ['statistic', null, null, null, null, null, null, null,
       null, null, null, null, null, null, statistic.dimension, statistic.action, statistic.status,
       statistic.outcome, statistic.day, statistic.count, statistic.success, statistic.rejected, statistic.failed, statistic.total,
+      ...(includesHour ? [statistic.hour] : []),
       ...(page === null ? [] : [null])]);
     const text = '\uFEFF' + row(columns) + row(metadataRow) + [...entryRows, ...statisticRows].map(row).join('');
     return { format, text, contentType: 'text/csv; charset=utf-8' };

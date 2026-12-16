@@ -79,6 +79,8 @@ retained entry is due to expire within that window and does not change cleanup.
 
 二十一期新增 `retention.sequenceGaps`，按审计 ID 升序扫描当前规范化保留项，仅统计相邻保留 ID 之间的间隔。`adjacentGapCount` 为存在间隔的相邻对数量；`omittedIdCount` 为这些 ID 差中间的 ID 数量总和；`largestGap` 为最大的相邻 ID 差（没有间隔时为 `null`）。不推断第一个保留 ID 之前或最后一个之后的间隔。该摘要不受查询筛选、游标或分页影响，且只描述最多 200 条当前保留记录。间隔可能由七天留存淘汰、容量截断或非审计操作造成，不能证明日志丢失或完整性。
 
+审计查询和导出还可用 `gap=before|after|either` 选取内部序号缺口两侧的保留事件。`gapMinMissing` 和 `gapMaxMissing` 可共同形成包含两端的缺失序号数量范围，也可分别使用；只给最大值时最小值默认为 1。两者均要求正十进制安全整数，最大值不能小于最小值，且必须搭配 `gap`。比如 `gap=either&gapMinMissing=2&gapMaxMissing=5` 仅选取恰好缺少 2–5 个 ID 的相邻保留事件。缺口基于筛选前的全部保留样本识别，再与时间、动作、状态、结果及 ID 范围求交集；因此其他条件不会拼造缺口。该筛选不判断缺失原因，也不推断首条或末条记录之外的序号。
+
 若 `expiringThrough` 有值，可将它作为 `GET /api/audit/export?until=<时间>` 的截止时间。只传 `until` 且保留记录未变时，导出的 `summary.byAction` 与 `retention.expiringByAction` 一致。可叠加 `action` 只下载一种操作。`nextExpiryAt` 表示全局最早清理时间；`expiryByAction[].nextExpiryAt` 表示对应动作最早清理时间，用作全局截止时间会选到其他记录。两次请求间仍可能发生过期或容量淘汰。
 
 这是有界运维留痕，不是不可篡改、不可抵赖或完整安全审计。记录处理异常只输出固定 `audit_record_deferred`，不得使已完成业务变成失败响应；DO 持久化整体失败仍沿用既有失败行为。原始错误不进入审计；异常响应沿应用已有错误脱敏逻辑处理。

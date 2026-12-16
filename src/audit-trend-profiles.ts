@@ -119,6 +119,12 @@ export interface AuditTrendProfileStatisticsTrendFilter {
   thresholdPercentagePoints: number;
 }
 
+export interface AuditTrendProfileDailyRateFilter {
+  outcome: AuditTrendProfileOutcome;
+  minimumPercentage: number;
+  minimumDays: number;
+}
+
 export interface AuditTrendProfileStatisticsQuery {
   days: number;
   trendFilter: AuditTrendProfileStatisticsTrendFilter | null;
@@ -127,6 +133,7 @@ export interface AuditTrendProfileStatisticsQuery {
   anomalyDirection: AuditTrendProfileAnomalyDirection | null;
   minAnomalies: number | null;
   minCompleteDays: number | null;
+  dailyRate: AuditTrendProfileDailyRateFilter | null;
   anomalyOutcome: AuditTrendProfileOutcome;
   anomalyThresholdPercentagePoints: number;
   anomalyMinEntries: number;
@@ -261,7 +268,7 @@ export function parseAuditTrendProfileStatisticsDays(params: URLSearchParams): n
 export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): AuditTrendProfileStatisticsQuery {
   const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints', 'trendMetric', 'profileId',
     'trendMethod', 'anomalyDirection', 'anomalyOutcome', 'anomalyThresholdPercentagePoints', 'anomalyMinEntries',
-    'minAnomalies', 'minCompleteDays',
+    'minAnomalies', 'minCompleteDays', 'dailyRateOutcome', 'dailyRateMinPercentage', 'dailyRateMinDays',
     'minMatchingEntries', 'maxMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
     'minFailureRatePercentage', 'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
   let invalidParam = false;
@@ -298,6 +305,16 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   if (minCompleteDaysValue !== null && (minCompleteDays === null || minCompleteDays > days)) {
     invalid('审计趋势档案完整覆盖日筛选无效');
   }
+  const dailyRateOutcomeValue = params.get('dailyRateOutcome');
+  const dailyRateMinPercentageValue = params.get('dailyRateMinPercentage');
+  const dailyRateMinDaysValue = params.get('dailyRateMinDays');
+  const dailyRate = dailyRateOutcomeValue === null && dailyRateMinPercentageValue === null && dailyRateMinDaysValue === null
+    ? null : dailyRateOutcomeValue !== null && ['success', 'rejected', 'failed'].includes(dailyRateOutcomeValue) &&
+      dailyRateMinPercentageValue !== null && /^(?:0|[1-9]\d?|100)$/.test(dailyRateMinPercentageValue) &&
+      dailyRateMinDaysValue !== null && /^[1-7]$/.test(dailyRateMinDaysValue) && Number(dailyRateMinDaysValue) <= days
+      ? { outcome: dailyRateOutcomeValue as AuditTrendProfileOutcome, minimumPercentage: Number(dailyRateMinPercentageValue),
+        minimumDays: Number(dailyRateMinDaysValue) } : undefined;
+  if (dailyRate === undefined) invalid('审计趋势档案日结果率筛选无效');
   if (anomalyDirectionValue !== null && !['spike', 'drop', 'any'].includes(anomalyDirectionValue) ||
       anomalyOutcomeValue !== 'success' && anomalyOutcomeValue !== 'rejected' && anomalyOutcomeValue !== 'failed' ||
       !/^(?:[1-9]\d?|100)$/.test(anomalyThresholdValue) ||
@@ -370,6 +387,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   anomalyDirection: anomalyDirectionValue as AuditTrendProfileAnomalyDirection | null,
   minAnomalies: minAnomaliesValue === null ? null : Number(minAnomaliesValue),
   minCompleteDays,
+  dailyRate,
   anomalyOutcome: anomalyOutcomeValue as AuditTrendProfileOutcome,
   anomalyThresholdPercentagePoints: Number(anomalyThresholdValue), anomalyMinEntries: Number(anomalyMinEntriesValue),
   profileIds: profileIdValues.length === 0 ? null : profileIdValues,
@@ -1260,11 +1278,12 @@ type SelectableTrendProfileStatistics = {
   byOutcome: { success: number; rejected: number; failed: number };
   byStatus: Array<{ key: string; count: number }>;
   anomalies?: Array<{ direction: 'spike' | 'drop' }>;
-  dailyTrend?: { series: Array<{ partial: boolean }> };
+  dailyTrend?: { series: Array<{ period?: string; through?: string; partial: boolean; total?: number;
+    byOutcome?: Record<string, number> }> };
 };
 
 export function selectAuditTrendProfileStatistics<Profile extends SelectableTrendProfileStatistics>(
-  profiles: Profile[], query: AuditTrendProfileStatisticsQuery,
+  profiles: Profile[], query: AuditTrendProfileStatisticsQuery, nowMs = Date.now(),
 ) {
   if (query.anomalyDirection !== null && !['spike', 'drop', 'any'].includes(query.anomalyDirection) ||
       query.minAnomalies !== null && (!Number.isSafeInteger(query.minAnomalies) || query.minAnomalies < 1 ||
@@ -1273,8 +1292,31 @@ export function selectAuditTrendProfileStatistics<Profile extends SelectableTren
   }
   if (query.minCompleteDays !== null && (!Number.isSafeInteger(query.minCompleteDays) || query.minCompleteDays < 0 ||
       query.minCompleteDays > query.days)) invalid('审计趋势档案完整覆盖日筛选无效');
+  if (query.dailyRate !== null && (!query.dailyRate || !['success', 'rejected', 'failed'].includes(query.dailyRate.outcome) ||
+      !Number.isSafeInteger(query.dailyRate.minimumPercentage) || query.dailyRate.minimumPercentage < 0 ||
+      query.dailyRate.minimumPercentage > 100 || !Number.isSafeInteger(query.dailyRate.minimumDays) ||
+      query.dailyRate.minimumDays < 1 || query.dailyRate.minimumDays > query.days)) {
+    invalid('审计趋势档案日结果率筛选无效');
+  }
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000) {
+    invalid('审计趋势档案统计时间无效');
+  }
   const completeDays = (profile: Profile) => Array.isArray(profile.dailyTrend?.series)
     ? profile.dailyTrend.series.filter(day => day.partial === false).length : 0;
+  const dayHasEnded = (day: NonNullable<Profile['dailyTrend']>['series'][number]) => {
+    if (typeof day.period !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day.period)) return false;
+    const start = Date.parse(`${day.period}T00:00:00.000Z`);
+    if (!Number.isFinite(start) || new Date(start).toISOString().slice(0, 10) !== day.period) return false;
+    const through = start + 86_400_000 - 1;
+    if (day.through !== undefined && day.through !== new Date(through).toISOString()) return false;
+    return through <= nowMs;
+  };
+  const matchingDailyRateDays = (profile: Profile) => (profile.dailyTrend?.series ?? []).filter(day => {
+    if (day.partial !== false || !dayHasEnded(day) || !Number.isSafeInteger(day.total) || Number(day.total) <= 0 || !day.byOutcome) return false;
+    const count = day.byOutcome[query.dailyRate!.outcome];
+    return Number.isSafeInteger(count) && Number(count) >= 0 && Number(count) <= Number(day.total) &&
+      Number(count) * 100 >= query.dailyRate!.minimumPercentage * Number(day.total);
+  }).length;
   const selected = profiles.filter(profile =>
     (query.profileIds === null || query.profileIds.includes(profile.id)) &&
     (query.minMatchingEntries === null || profile.matchingEntries >= query.minMatchingEntries) &&
@@ -1288,6 +1330,7 @@ export function selectAuditTrendProfileStatistics<Profile extends SelectableTren
       .reduce((total, row) => total + row.count, 0) >= (query.minStatusEntries ?? 1)) &&
     (query.partial === null || profile.partial === (query.partial === 'partial')) &&
     (query.minCompleteDays === null || completeDays(profile) >= query.minCompleteDays) &&
+    (query.dailyRate === null || matchingDailyRateDays(profile) >= query.dailyRate.minimumDays) &&
     (query.anomalyDirection === null || (profile.anomalies ?? []).filter(anomaly =>
       query.anomalyDirection === 'any' || anomaly.direction === query.anomalyDirection).length >= (query.minAnomalies ?? 1)));
   if (query.sortBy !== null) {
