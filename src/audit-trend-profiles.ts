@@ -126,6 +126,7 @@ export interface AuditTrendProfileStatisticsQuery {
   trendMethod: AuditTrendProfileTrendMethod;
   anomalyDirection: AuditTrendProfileAnomalyDirection | null;
   minAnomalies: number | null;
+  minCompleteDays: number | null;
   anomalyOutcome: AuditTrendProfileOutcome;
   anomalyThresholdPercentagePoints: number;
   anomalyMinEntries: number;
@@ -260,7 +261,7 @@ export function parseAuditTrendProfileStatisticsDays(params: URLSearchParams): n
 export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): AuditTrendProfileStatisticsQuery {
   const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints', 'trendMetric', 'profileId',
     'trendMethod', 'anomalyDirection', 'anomalyOutcome', 'anomalyThresholdPercentagePoints', 'anomalyMinEntries',
-    'minAnomalies',
+    'minAnomalies', 'minCompleteDays',
     'minMatchingEntries', 'maxMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
     'minFailureRatePercentage', 'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
   let invalidParam = false;
@@ -291,6 +292,12 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   const anomalyThresholdValue = params.get('anomalyThresholdPercentagePoints') ?? '20';
   const anomalyMinEntriesValue = params.get('anomalyMinEntries') ?? '5';
   const minAnomaliesValue = params.get('minAnomalies');
+  const minCompleteDaysValue = params.get('minCompleteDays');
+  const minCompleteDays = minCompleteDaysValue === null ? null : /^(?:0|[1-7])$/.test(minCompleteDaysValue)
+    ? Number(minCompleteDaysValue) : null;
+  if (minCompleteDaysValue !== null && (minCompleteDays === null || minCompleteDays > days)) {
+    invalid('审计趋势档案完整覆盖日筛选无效');
+  }
   if (anomalyDirectionValue !== null && !['spike', 'drop', 'any'].includes(anomalyDirectionValue) ||
       anomalyOutcomeValue !== 'success' && anomalyOutcomeValue !== 'rejected' && anomalyOutcomeValue !== 'failed' ||
       !/^(?:[1-9]\d?|100)$/.test(anomalyThresholdValue) ||
@@ -362,6 +369,7 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   }, trendMetric: metricValue as AuditTrendProfileOutcome | null, trendMethod: methodValue as AuditTrendProfileTrendMethod,
   anomalyDirection: anomalyDirectionValue as AuditTrendProfileAnomalyDirection | null,
   minAnomalies: minAnomaliesValue === null ? null : Number(minAnomaliesValue),
+  minCompleteDays,
   anomalyOutcome: anomalyOutcomeValue as AuditTrendProfileOutcome,
   anomalyThresholdPercentagePoints: Number(anomalyThresholdValue), anomalyMinEntries: Number(anomalyMinEntriesValue),
   profileIds: profileIdValues.length === 0 ? null : profileIdValues,
@@ -1252,6 +1260,7 @@ type SelectableTrendProfileStatistics = {
   byOutcome: { success: number; rejected: number; failed: number };
   byStatus: Array<{ key: string; count: number }>;
   anomalies?: Array<{ direction: 'spike' | 'drop' }>;
+  dailyTrend?: { series: Array<{ partial: boolean }> };
 };
 
 export function selectAuditTrendProfileStatistics<Profile extends SelectableTrendProfileStatistics>(
@@ -1262,6 +1271,10 @@ export function selectAuditTrendProfileStatistics<Profile extends SelectableTren
         query.minAnomalies > 6 || query.anomalyDirection === null)) {
     invalid('审计趋势档案异常筛选无效');
   }
+  if (query.minCompleteDays !== null && (!Number.isSafeInteger(query.minCompleteDays) || query.minCompleteDays < 0 ||
+      query.minCompleteDays > query.days)) invalid('审计趋势档案完整覆盖日筛选无效');
+  const completeDays = (profile: Profile) => Array.isArray(profile.dailyTrend?.series)
+    ? profile.dailyTrend.series.filter(day => day.partial === false).length : 0;
   const selected = profiles.filter(profile =>
     (query.profileIds === null || query.profileIds.includes(profile.id)) &&
     (query.minMatchingEntries === null || profile.matchingEntries >= query.minMatchingEntries) &&
@@ -1274,6 +1287,7 @@ export function selectAuditTrendProfileStatistics<Profile extends SelectableTren
     (query.statusClass === null || profile.byStatus.filter(row => row.key.startsWith(query.statusClass![0]))
       .reduce((total, row) => total + row.count, 0) >= (query.minStatusEntries ?? 1)) &&
     (query.partial === null || profile.partial === (query.partial === 'partial')) &&
+    (query.minCompleteDays === null || completeDays(profile) >= query.minCompleteDays) &&
     (query.anomalyDirection === null || (profile.anomalies ?? []).filter(anomaly =>
       query.anomalyDirection === 'any' || anomaly.direction === query.anomalyDirection).length >= (query.minAnomalies ?? 1)));
   if (query.sortBy !== null) {

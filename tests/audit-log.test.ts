@@ -273,6 +273,72 @@ test('inclusive history ID bounds intersect audit filters before pagination and 
   assert.deepEqual(exported.summary, first.matchingSummary);
 });
 
+test('audit gap filters locate retained entries adjacent to internal sequence gaps only', () => {
+  const state = { version: 1, sequence: 8, entries: [
+    { id: 2, at: new Date(now - 4).toISOString(), action: 'POST /api/settings', status: 200 },
+    { id: 3, at: new Date(now - 3).toISOString(), action: 'POST /api/settings', status: 403 },
+    { id: 7, at: new Date(now - 2).toISOString(), action: 'POST /api/restore', status: 500 },
+    { id: 8, at: new Date(now - 1).toISOString(), action: 'POST /api/settings', status: 200 },
+  ] };
+  const before = auditLogPage(state, new URL('https://panel.invalid/api/audit?gap=before'), now);
+  const after = auditLogPage(state, new URL('https://panel.invalid/api/audit?gap=after'), now);
+  const either = auditLogPage(state, new URL('https://panel.invalid/api/audit?gap=either&action=POST%20%2Fapi%2Frestore'), now);
+  assert.deepEqual(before.entries.map(entry => entry.id), [3]);
+  assert.deepEqual(after.entries.map(entry => entry.id), [7]);
+  assert.deepEqual(either.entries.map(entry => entry.id), [7]);
+  assert.deepEqual(either.filters, { action: 'POST /api/restore', outcome: null, gap: 'either' });
+  assert.equal(before.retention.sequenceGaps.omittedIdCount, 3);
+  const threshold = auditLogPage(state, new URL('https://panel.invalid/api/audit?gap=either&gapMinMissing=3&limit=1'), now);
+  assert.deepEqual(threshold.entries.map(entry => entry.id), [7]);
+  assert.equal(threshold.matchingEntries, 2);
+  assert.equal(threshold.nextCursor, '7');
+  assert.equal(threshold.filters.gapMinMissing, 3);
+  const next = auditLogPage(state, new URL('https://panel.invalid/api/audit?gap=either&gapMinMissing=3&before=7&limit=1'), now);
+  assert.deepEqual(next.entries.map(entry => entry.id), [3]);
+  assert.equal(next.matchingEntries, 2);
+  assert.deepEqual(auditLogPage(state, new URL('https://panel.invalid/api/audit?gap=either&gapMinMissing=4'), now).entries, []);
+
+  const noInternalGap = { version: 1, sequence: 20, entries: state.entries.slice(0, 2) };
+  assert.deepEqual(auditLogPage(noInternalGap, new URL('https://panel.invalid/api/audit?gap=either'), now).entries, []);
+  assert.throws(() => auditLogPage(state, new URL('https://panel.invalid/api/audit?gap=unknown'), now), /审计查询参数无效/);
+});
+
+test('gap size gates each side independently before applying audit filters, bounds, and neighborhood pagination', () => {
+  const state = { version: 1, sequence: 20, entries: [2, 4, 9, 10].map(id => ({
+    id, at: new Date(now - 20 + id).toISOString(), action: 'POST /api/settings', status: id === 4 ? 500 : 200,
+  })) };
+  for (const [side, ids] of [['before', [4]], ['after', [9]], ['either', [9, 4]]] as const) {
+    const page = auditLogPage(state, new URL(`https://panel.invalid/api/audit?gap=${side}&gapMinMissing=4`), now);
+    assert.deepEqual(page.entries.map(entry => entry.id), ids);
+  }
+  const query = 'gap=either&gapMinMissing=4&idFrom=4&idThrough=4&outcome=failed';
+  const page = auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}&around=4&limit=1`), now);
+  assert.deepEqual(page.entries.map(entry => entry.id), [4]);
+  assert.equal(page.retention.retainedEntries, 4);
+  for (const format of ['json', 'ndjson', 'csv']) {
+    const result = auditExport(state, new URL(`https://panel.invalid/api/audit/export?${query}&format=${format}`), now);
+    if (format === 'json') {
+      const report = JSON.parse(result.text);
+      assert.deepEqual(report.entries, page.entries);
+      assert.deepEqual(report.summary, page.matchingSummary);
+      assert.deepEqual(report.filters, { since: null, ...page.filters });
+    } else if (format === 'ndjson') {
+      const [metadata, ...entries] = result.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(metadata.filters.gapMinMissing, 4);
+      assert.deepEqual(entries.map(entry => entry.id), [4]);
+    } else {
+      assert.match(result.text, /gapMinMissing/);
+      assert.doesNotMatch(result.text, /2026-12-12T11:59:59\.989Z/);
+    }
+  }
+  for (const query of ['gap=', 'gap=before&gap=after', 'gapMinMissing=1', 'gap=either&gapMinMissing=0',
+    'gap=either&gapMinMissing=-1', 'gap=either&gapMinMissing=01', 'gap=either&gapMinMissing=1.0',
+    'gap=either&gapMinMissing=9007199254740992', 'gap=either&gapMinMissing=1&gapMinMissing=2']) {
+    assert.throws(() => auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}`), now), /审计查询参数无效/);
+    assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?${query}`), now), /审计导出参数无效/);
+  }
+});
+
 test('history ID bounds allow single-sided, empty and maximum-safe-integer selections without rounding', () => {
   const state = { version: 1, sequence: Number.MAX_SAFE_INTEGER, entries: [1, 2, Number.MAX_SAFE_INTEGER].map(id => ({
     id, at: new Date(now).toISOString(), action: 'POST /api/settings', status: 200,

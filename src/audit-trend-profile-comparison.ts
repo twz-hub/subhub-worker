@@ -11,6 +11,7 @@ const FORMATS = ['json', 'ndjson', 'csv'] as const;
 const VIEWS = ['full', 'summary', 'periods'] as const;
 export type AuditTrendProfileComparisonMetric = AuditTrendProfileOutcome | 'total';
 export type AuditTrendProfileComparisonGroupBy = 'outcome' | 'status' | 'action';
+export type AuditTrendProfileComparisonGroupMetric = 'count' | 'rate';
 export type AuditTrendProfileComparisonView = typeof VIEWS[number];
 
 export interface AuditTrendProfileComparisonQuery {
@@ -22,6 +23,7 @@ export interface AuditTrendProfileComparisonQuery {
   throughDay?: string;
   metric: AuditTrendProfileComparisonMetric;
   groupBy?: AuditTrendProfileComparisonGroupBy | null;
+  groupMetric?: AuditTrendProfileComparisonGroupMetric;
   groupKeys?: string[] | null;
   minGroupCount?: number | null;
   thresholdPercentagePoints: number;
@@ -46,7 +48,8 @@ interface ComparisonPeriod {
   right: { total: number; metricCount: number; ratePercentage: number | null };
   deltaCount: number | null;
   deltaPercentagePoints: number | null;
-  groups: Array<{ key: string; leftCount: number; rightCount: number; deltaCount: number | null }> | null;
+  groups: Array<{ key: string; leftCount: number; rightCount: number; deltaCount: number | null;
+    leftRatePercentage?: number | null; rightRatePercentage?: number | null; deltaPercentagePoints?: number | null }> | null;
   comparable: boolean;
   reason: 'incomplete_both' | 'incomplete_left' | 'incomplete_right' | 'no_samples_both' | 'no_samples_left' | 'no_samples_right' | null;
 }
@@ -58,6 +61,7 @@ export interface AuditTrendProfileComparisonReport {
   direction: 'left_minus_right';
   metric: AuditTrendProfileComparisonMetric;
   groupBy: AuditTrendProfileComparisonGroupBy | null;
+  groupMetric: AuditTrendProfileComparisonGroupMetric;
   groupFilter: { keys: string[] | null; minCount: number | null } | null;
   thresholdPercentagePoints: number;
   window: { bucket: 'day'; days: number; from: string; through: string; timezone: 'UTC' };
@@ -81,7 +85,7 @@ function utcDayTimestamp(value: unknown): number | null {
 
 export function parseAuditTrendProfileComparisonQuery(params: URLSearchParams): AuditTrendProfileComparisonQuery {
   const allowed = new Set(['leftId', 'rightId', 'comparisonId', 'days', 'fromDay', 'throughDay', 'metric', 'groupBy',
-    'groupKeys', 'minGroupCount', 'thresholdPercentagePoints', 'format', 'view']);
+    'groupMetric', 'groupKeys', 'minGroupCount', 'thresholdPercentagePoints', 'format', 'view']);
   params.forEach((_value, key) => {
     if (!allowed.delete(key)) invalid();
   });
@@ -105,6 +109,10 @@ export function parseAuditTrendProfileComparisonQuery(params: URLSearchParams): 
   if (!['success', 'rejected', 'failed', 'total'].includes(metricValue)) invalid('趋势指标无效');
   const groupByValue = params.get('groupBy');
   if (groupByValue !== null && !['outcome', 'status', 'action'].includes(groupByValue)) invalid('比较统计维度无效');
+  const groupMetricValue = params.get('groupMetric') ?? 'count';
+  if (groupMetricValue !== 'count' && groupMetricValue !== 'rate' || groupMetricValue === 'rate' && groupByValue === null) {
+    invalid('比较分组指标无效');
+  }
   const groupKeysText = params.get('groupKeys');
   const groupKeys = groupKeysText === null ? null : groupKeysText.split(',');
   const minGroupCountText = params.get('minGroupCount');
@@ -130,7 +138,8 @@ export function parseAuditTrendProfileComparisonQuery(params: URLSearchParams): 
     invalid('比较日期范围无效');
   }
   return { ...(leftId === undefined ? { comparisonId } : { leftId, rightId }), days: Number(daysText), metric: metricValue as AuditTrendProfileComparisonMetric,
-    groupBy: groupByValue as AuditTrendProfileComparisonGroupBy | null, groupKeys,
+    groupBy: groupByValue as AuditTrendProfileComparisonGroupBy | null,
+    groupMetric: groupMetricValue as AuditTrendProfileComparisonGroupMetric, groupKeys,
     minGroupCount,
     ...(fromDay === null ? {} : { fromDay, throughDay: throughDay! }),
     thresholdPercentagePoints: Number(thresholdText), format: formatValue as typeof FORMATS[number],
@@ -155,7 +164,7 @@ function metricCount(row: AuditTrendBucketRow, metric: AuditTrendProfileComparis
 
 function comparisonGroups(left: AuditTrendBucketRow, right: AuditTrendBucketRow,
   groupBy: AuditTrendProfileComparisonGroupBy | null, comparable: boolean, groupKeys: string[] | null,
-  minGroupCount: number | null) {
+  minGroupCount: number | null, groupMetric: AuditTrendProfileComparisonGroupMetric) {
   if (groupBy === null) return null;
   const counts = (row: AuditTrendBucketRow) => {
     if (groupBy === 'outcome') return Object.entries(row.byOutcome);
@@ -169,7 +178,14 @@ function comparisonGroups(left: AuditTrendBucketRow, right: AuditTrendBucketRow,
   return keys.filter(key => groupKeys === null || groupKeys.includes(key)).map(key => {
     const leftCount = leftCounts.get(key) ?? 0;
     const rightCount = rightCounts.get(key) ?? 0;
-    return { key, leftCount, rightCount, deltaCount: comparable ? leftCount - rightCount : null };
+    if (groupMetric === 'count') return { key, leftCount, rightCount, deltaCount: comparable ? leftCount - rightCount : null };
+    const leftRatePercentage = ratePercentage(leftCount, left.total);
+    const rightRatePercentage = ratePercentage(rightCount, right.total);
+    const ratesComparable = comparable && leftRatePercentage !== null && rightRatePercentage !== null;
+    return { key, leftCount, rightCount, leftRatePercentage, rightRatePercentage,
+      deltaCount: null,
+      deltaPercentagePoints: ratesComparable
+        ? roundedPercentagePoints((leftCount * right.total - rightCount * left.total) * 100 / (left.total * right.total)) : null };
   }).filter(group => minGroupCount === null || group.leftCount + group.rightCount >= minGroupCount);
 }
 
@@ -257,6 +273,8 @@ export function auditTrendProfileComparison(
       !PROFILE_ID.test(query.leftId) || !PROFILE_ID.test(query.rightId) || query.leftId === query.rightId ||
       !['success', 'rejected', 'failed', 'total'].includes(query.metric) ||
       query.groupBy !== undefined && query.groupBy !== null && !['outcome', 'status', 'action'].includes(query.groupBy) ||
+      query.groupMetric !== undefined && query.groupMetric !== 'count' && query.groupMetric !== 'rate' ||
+      query.groupMetric === 'rate' && (query.groupBy === undefined || query.groupBy === null) ||
       query.groupKeys !== undefined && query.groupKeys !== null && (!Array.isArray(query.groupKeys) || query.groupKeys.length < 1 ||
         query.groupKeys.length > 24 || query.groupKeys.some(key => !isValidComparisonGroupKey(key, query.groupBy ?? null)) ||
         new Set(query.groupKeys).size !== query.groupKeys.length) ||
@@ -304,7 +322,7 @@ export function auditTrendProfileComparison(
       deltaPercentagePoints: reason === null && leftRate !== null && rightRate !== null
         ? roundedPercentagePoints(leftRate - rightRate) : null,
       groups: comparisonGroups(left, right, query.groupBy ?? null, reason === null, query.groupKeys ?? null,
-        query.minGroupCount ?? null),
+        query.minGroupCount ?? null, query.groupMetric ?? 'count'),
       comparable: reason === null, reason };
   });
   const leftRows = selectedLeftRows.map(row => ({ ...row,
@@ -323,7 +341,7 @@ export function auditTrendProfileComparison(
   const window = { ...leftReport.window, periods: selectedLeftRows.length,
     from: selectedLeftRows[0].from, through: selectedLeftRows.at(-1)!.through };
   return { version: 1, scope: 'retained_audit_trend_profile_comparison', generatedAt: new Date(nowMs).toISOString(),
-    direction: 'left_minus_right', metric: query.metric, groupBy: query.groupBy ?? null,
+    direction: 'left_minus_right', metric: query.metric, groupBy: query.groupBy ?? null, groupMetric: query.groupMetric ?? 'count',
     groupFilter: query.groupBy ? { keys: query.groupKeys ?? null, minCount: query.minGroupCount ?? null } : null,
     thresholdPercentagePoints: query.thresholdPercentagePoints,
     window: { bucket: 'day', days: selectedLeftRows.length, from: window.from, through: window.through, timezone: 'UTC' },
