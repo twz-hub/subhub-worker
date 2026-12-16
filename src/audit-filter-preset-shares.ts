@@ -38,11 +38,12 @@ export interface AuditFilterPresetShareState {
 }
 
 export interface AuditFilterPresetShareEvent {
-  action: 'created' | 'redeemed' | 'revoked';
+  action: 'created' | 'redeemed' | 'revoked' | 'updated';
   shareId: string;
   at: number;
   maxUses: number;
   remainingUses: number;
+  expiresAt?: number;
 }
 
 export interface AuditFilterPresetShareRead {
@@ -88,6 +89,8 @@ export type AuditFilterPresetShareStatisticsGroupBy = 'day' | 'action' | 'shareI
 
 export type AuditFilterPresetShareCommand =
   | { action: 'create'; expectedStateRevision: number; bundle: unknown; ttlMinutes: number; maxUses: number }
+  | { action: 'update'; expectedStateRevision: number; expectedRevision: number; shareId: string;
+      expiresAt?: number; maxUses?: number }
   | { action: 'revoke'; expectedStateRevision: number; expectedRevision: number; shareId: string }
   | { action: 'revoke-many'; expectedStateRevision: number; confirmed: true;
       shares: { shareId: string; expectedRevision: number }[] };
@@ -97,11 +100,13 @@ const stateKeys = new Set(['version', 'revision', 'shares', 'events', 'historyTr
 const shareKeys = new Set(['version', 'shareId', 'tokenHash', 'bundle', 'createdAt', 'expiresAt', 'maxUses',
   'usedCount', 'revokedAt', 'revision']);
 const shareEventKeys = new Set(['action', 'shareId', 'at', 'maxUses', 'remainingUses']);
+const shareUpdatedEventKeys = new Set([...shareEventKeys, 'expiresAt']);
 const bundleKeys = new Set(['version', 'presets']);
 const bundlePresetKeys = new Set(['id', 'name', 'filters']);
 const filterKeys = new Set(['action', 'outcome', 'status', 'lookbackDays']);
 const commandKeys: Record<AuditFilterPresetShareCommand['action'], Set<string>> = {
   create: new Set(['action', 'expectedStateRevision', 'bundle', 'ttlMinutes', 'maxUses']),
+  update: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'shareId', 'expiresAt', 'maxUses']),
   revoke: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'shareId']),
   'revoke-many': new Set(['action', 'expectedStateRevision', 'confirmed', 'shares']),
 };
@@ -187,14 +192,18 @@ function emptyState(): AuditFilterPresetShareState {
 }
 
 function validEvent(value: unknown, nowMs: number): value is AuditFilterPresetShareEvent {
-  return isRecord(value) && exactKeys(value, shareEventKeys) &&
-    (value.action === 'created' || value.action === 'redeemed' || value.action === 'revoked') &&
+  if (!isRecord(value) || (value.action === 'updated'
+    ? !exactKeys(value, shareUpdatedEventKeys) : !exactKeys(value, shareEventKeys))) return false;
+  return (value.action === 'created' || value.action === 'redeemed' || value.action === 'revoked' ||
+      value.action === 'updated') &&
     typeof value.shareId === 'string' && shareIdPattern.test(value.shareId) && isSafeInteger(value.at) &&
     value.at >= 0 && value.at <= nowMs && isSafeInteger(value.maxUses) && value.maxUses >= 1 &&
     value.maxUses <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses && isSafeInteger(value.remainingUses) &&
     value.remainingUses >= 0 && value.remainingUses <= value.maxUses &&
     (value.action !== 'created' || value.remainingUses === value.maxUses) &&
-    (value.action !== 'redeemed' || value.remainingUses < value.maxUses);
+    (value.action !== 'redeemed' || value.remainingUses < value.maxUses) &&
+    (value.action !== 'updated' || isSafeInteger(value.expiresAt) && value.expiresAt > value.at &&
+      value.expiresAt <= value.at + AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes * 60_000);
 }
 
 function appendEvent(state: AuditFilterPresetShareState, event: AuditFilterPresetShareEvent): Pick<AuditFilterPresetShareState,
@@ -387,7 +396,7 @@ export function parseAuditFilterPresetShareStatisticsQuery(params: URLSearchPara
   const groupBy = parseShareStatisticsGroupBy(groupByText);
   if (invalidQuery || !/^(?:[1-9]|[12]\d|30)$/.test(daysText) ||
       shareId !== null && !shareIdPattern.test(shareId) ||
-      action !== null && action !== 'created' && action !== 'redeemed' && action !== 'revoked' ||
+      action !== null && action !== 'created' && action !== 'redeemed' && action !== 'revoked' && action !== 'updated' ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv' ||
       compare !== null && compare !== 'previous' || groupByText !== null && groupBy === null) {
     invalid('预设分享统计查询参数无效');
@@ -414,7 +423,7 @@ function validStatisticsQuery(query: AuditFilterPresetShareStatisticsQuery): boo
     isSafeInteger(query.days) && query.days >= 1 && query.days <= AUDIT_FILTER_PRESET_SHARE_LIMITS.statisticsDays &&
     (query.shareId === null || typeof query.shareId === 'string' && shareIdPattern.test(query.shareId)) &&
     (query.action === undefined || query.action === null || query.action === 'created' || query.action === 'redeemed' ||
-      query.action === 'revoked') &&
+      query.action === 'revoked' || query.action === 'updated') &&
     (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv') &&
     (query.compare === undefined || query.compare === 'previous') &&
     (query.groupBy === undefined || typeof query.groupBy === 'string' && parseShareStatisticsGroupBy(query.groupBy) === query.groupBy);
@@ -430,24 +439,25 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
   const currentDurationMs = nowMs - fromAt + 1;
   const previousFromAt = fromAt - currentDurationMs;
   const previousThroughAt = fromAt - 1;
-  const daily = new Map<string, { day: string; created: number; redeemed: number; revoked: number }>();
+  const daily = new Map<string, { day: string; created: number; redeemed: number; revoked: number; updated: number }>();
   for (let offset = 0; offset < query.days; offset++) {
     const day = new Date(fromAt + offset * DAY_MS).toISOString().slice(0, 10);
-    daily.set(day, { day, created: 0, redeemed: 0, revoked: 0 });
+    daily.set(day, { day, created: 0, redeemed: 0, revoked: 0, updated: 0 });
   }
-  const shares = new Map<string, { shareId: string; created: number; redeemed: number; revoked: number; lastEventAt: number }>();
+  const shares = new Map<string, { shareId: string; created: number; redeemed: number; revoked: number;
+    updated: number; lastEventAt: number }>();
   const groups = new Map<string, { key: string; dimensions?: Record<string, string>; created: number; redeemed: number;
-    revoked: number; lastEventAt: number }>();
+    revoked: number; updated: number; lastEventAt: number }>();
   const groupDimensions = query.groupBy?.split(',') as Array<'day' | 'action' | 'shareId'> | undefined;
   const events = read.state.events.filter(event => event.at >= fromAt && event.at <= nowMs &&
     (query.shareId === null || event.shareId === query.shareId) && (action === null || event.action === action));
-  const totals = { created: 0, redeemed: 0, revoked: 0 };
+  const totals = { created: 0, redeemed: 0, revoked: 0, updated: 0 };
   for (const event of events) {
     const day = new Date(event.at).toISOString().slice(0, 10);
     const dayRow = daily.get(day);
     if (!dayRow) continue;
     const shareRow = shares.get(event.shareId) ?? { shareId: event.shareId, created: 0, redeemed: 0, revoked: 0,
-      lastEventAt: event.at };
+      updated: 0, lastEventAt: event.at };
     dayRow[event.action]++;
     shareRow[event.action]++;
     shareRow.lastEventAt = Math.max(shareRow.lastEventAt, event.at);
@@ -458,7 +468,7 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
         dimension === 'day' ? day : dimension === 'action' ? event.action : event.shareId])) as Record<string, string>;
       const key = groupDimensions.length === 1 ? values[groupDimensions[0]] : JSON.stringify(values);
       const group = groups.get(key) ?? { key, ...(groupDimensions.length === 1 ? {} : { dimensions: values }),
-        created: 0, redeemed: 0, revoked: 0, lastEventAt: event.at };
+        created: 0, redeemed: 0, revoked: 0, updated: 0, lastEventAt: event.at };
       group[event.action]++;
       group.lastEventAt = Math.max(group.lastEventAt, event.at);
       groups.set(key, group);
@@ -467,7 +477,7 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
   const previousEvents = query.compare === 'previous' ? read.state.events.filter(event =>
     event.at >= previousFromAt && event.at <= previousThroughAt &&
     (query.shareId === null || event.shareId === query.shareId) && (action === null || event.action === action)) : [];
-  const previousTotals = { created: 0, redeemed: 0, revoked: 0 };
+  const previousTotals = { created: 0, redeemed: 0, revoked: 0, updated: 0 };
   for (const event of previousEvents) previousTotals[event.action]++;
   const currentPartial = read.degraded || read.state.historyTruncatedThrough !== null &&
     fromAt <= read.state.historyTruncatedThrough;
@@ -484,6 +494,7 @@ export function auditFilterPresetShareStatistics(input: unknown, query: AuditFil
       created: totals.created - previousTotals.created,
       redeemed: totals.redeemed - previousTotals.redeemed,
       revoked: totals.revoked - previousTotals.revoked,
+      updated: totals.updated - previousTotals.updated,
     },
   } : null;
   return { version: 1 as const, scope: 'audit_filter_preset_share_statistics' as const,
@@ -508,19 +519,19 @@ export function auditFilterPresetShareStatisticsDownload(input: unknown, query: 
       daily: undefined, shares: undefined, groups: undefined }), ...report.daily.map(row => JSON.stringify({ type: 'daily', ...row })),
       ...report.shares.map(row => JSON.stringify({ type: 'share', ...row })),
       ...report.groups.map(row => JSON.stringify({ type: 'group', ...row }))].join('\n') + '\n' };
-  const columns = ['record_type', 'day', 'share_id', 'created', 'redeemed', 'revoked', 'last_event_at', 'partial',
+  const columns = ['record_type', 'day', 'share_id', 'created', 'redeemed', 'revoked', 'updated', 'last_event_at', 'partial',
     'comparison', 'group_key', 'group_dimensions', 'filters', 'group_by', 'window'];
   const cell = (value: unknown) => `"${(value === null || value === undefined ? '' :
     typeof value === 'string' ? value : JSON.stringify(value)).replaceAll('"', '""')}"`;
   const row = (values: unknown[]) => `${values.map(cell).join(',')}\r\n`;
   const text = '\uFEFF' + row(columns) + row(['metadata', report.generatedAt, null, report.totals.created,
-    report.totals.redeemed, report.totals.revoked, null, report.partial, report.comparison, null, null,
+    report.totals.redeemed, report.totals.revoked, report.totals.updated, null, report.partial, report.comparison, null, null,
     report.filters, query.groupBy, report.window]) +
-    report.daily.map(item => row(['daily', item.day, null, item.created, item.redeemed, item.revoked, null,
+    report.daily.map(item => row(['daily', item.day, null, item.created, item.redeemed, item.revoked, item.updated, null,
       report.partial, null, null, null, null, null, null])).join('') +
-    report.shares.map(item => row(['share', null, item.shareId, item.created, item.redeemed, item.revoked,
+    report.shares.map(item => row(['share', null, item.shareId, item.created, item.redeemed, item.revoked, item.updated,
       new Date(item.lastEventAt).toISOString(), report.partial, null, null, null, null, null, null])).join('') +
-    report.groups.map(item => row(['group', null, null, item.created, item.redeemed, item.revoked,
+    report.groups.map(item => row(['group', null, null, item.created, item.redeemed, item.revoked, item.updated,
       new Date(item.lastEventAt).toISOString(), report.partial, null, item.key, item.dimensions ?? null,
       null, query.groupBy, null])).join('');
   return { format: query.format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text };
@@ -537,7 +548,7 @@ function expectedShareRevision(value: unknown): number {
 }
 
 function commandAction(value: unknown): value is AuditFilterPresetShareCommand['action'] {
-  return value === 'create' || value === 'revoke' || value === 'revoke-many';
+  return value === 'create' || value === 'update' || value === 'revoke' || value === 'revoke-many';
 }
 
 function makeToken(): string {
@@ -575,6 +586,37 @@ export async function createAuditFilterPresetShare(input: unknown, command: unkn
   const state: AuditFilterPresetShareState = { ...read.state, revision: read.state.revision + 1,
     shares: [share, ...retainedShares], ...eventHistory };
   return { state, token, share: view(share) };
+}
+
+export function updateAuditFilterPresetShare(input: unknown, command: unknown, nowMs = Date.now()) {
+  if (!validNow(nowMs) || !isRecord(command) || command.action !== 'update' ||
+      !exactKeys(command, commandKeys.update) || typeof command.shareId !== 'string' ||
+      !shareIdPattern.test(command.shareId) || !Object.hasOwn(command, 'expiresAt') && !Object.hasOwn(command, 'maxUses') ||
+      Object.hasOwn(command, 'expiresAt') && !isSafeInteger(command.expiresAt) ||
+      Object.hasOwn(command, 'maxUses') && (!isSafeInteger(command.maxUses) || command.maxUses < 1 ||
+        command.maxUses > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses)) invalid();
+  const read = readAuditFilterPresetShares(input, nowMs, true);
+  if (expectedRevision(command.expectedStateRevision) !== read.state.revision) invalid('预设分享状态版本冲突');
+  const current = read.state.shares.find(share => share.shareId === command.shareId);
+  if (!current) invalid('预设分享不存在或已过期');
+  if (current.revision !== expectedShareRevision(command.expectedRevision)) invalid('预设分享版本冲突');
+  if (current.revokedAt !== null || current.usedCount >= current.maxUses) invalid('预设分享已撤销或已耗尽');
+  const expiresAt = Object.hasOwn(command, 'expiresAt') ? Number(command.expiresAt) : current.expiresAt;
+  const maxUses = Object.hasOwn(command, 'maxUses') ? Number(command.maxUses) : current.maxUses;
+  const maximumExpiresAt = current.createdAt + AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes * 60_000;
+  if (expiresAt <= nowMs || expiresAt > maximumExpiresAt || maxUses < current.usedCount) {
+    invalid('预设分享期限或使用上限无效');
+  }
+  if (expiresAt === current.expiresAt && maxUses === current.maxUses) invalid('预设分享没有任何变更');
+  if (read.state.revision >= Number.MAX_SAFE_INTEGER || current.revision >= Number.MAX_SAFE_INTEGER) {
+    invalid('预设分享版本已达上限');
+  }
+  const updated: AuditFilterPresetShare = { ...current, expiresAt, maxUses, revision: current.revision + 1 };
+  const eventHistory = appendEvent(read.state, { action: 'updated', shareId: current.shareId, at: nowMs,
+    expiresAt, maxUses, remainingUses: maxUses - current.usedCount });
+  const state: AuditFilterPresetShareState = { ...read.state, revision: read.state.revision + 1,
+    shares: read.state.shares.map(share => share.shareId === current.shareId ? updated : share), ...eventHistory };
+  return { state, updated: true, share: view(updated) };
 }
 
 export function revokeAuditFilterPresetShare(input: unknown, command: unknown, nowMs = Date.now()) {
@@ -659,6 +701,7 @@ export async function redeemAuditFilterPresetShare(input: unknown, token: unknow
 export async function updateAuditFilterPresetShares(input: unknown, command: unknown, nowMs = Date.now()) {
   if (!isRecord(command) || !commandAction(command.action)) invalid();
   if (command.action === 'create') return createAuditFilterPresetShare(input, command, nowMs);
+  if (command.action === 'update') return updateAuditFilterPresetShare(input, command, nowMs);
   return revokeAuditFilterPresetShare(input, command, nowMs);
 }
 

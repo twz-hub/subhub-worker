@@ -1,4 +1,5 @@
-import { parseAuditTrendQuery, type AuditTrendQuery } from './audit-trends';
+import { AUDIT_RETENTION_MS, isAuditedAction, normalizeAuditLog, type AuditEntry } from './audit-log';
+import { auditTrendReport, parseAuditTrendQuery, type AuditTrendQuery } from './audit-trends';
 import { PublicError } from './util';
 
 export const AUDIT_TREND_PROFILE_LIMITS = Object.freeze({ profiles: 32, idLength: 64, nameLength: 80 });
@@ -259,6 +260,72 @@ export function auditTrendProfileQueryParams(profile: AuditTrendProfile): URLSea
   if (query.seriesBy) params.set('seriesBy', query.seriesBy);
   if (query.seriesLimit !== undefined) params.set('seriesLimit', String(query.seriesLimit));
   return params;
+}
+
+function auditEntryMatchesProfile(entry: AuditEntry, query: AuditTrendQuery): boolean {
+  return (query.action === null || entry.action === query.action) &&
+    (query.actions === null || query.actions.includes(entry.action)) &&
+    (query.actionPrefix === null || entry.action.startsWith(query.actionPrefix)) &&
+    (query.outcome === null || entry.outcome === query.outcome) &&
+    (query.outcomes === null || query.outcomes.includes(entry.outcome)) &&
+    (query.status === null || entry.status === query.status) &&
+    (query.statuses === null || query.statuses.includes(entry.status)) &&
+    (query.statusClass === null || `${Math.floor(entry.status / 100)}xx` === query.statusClass);
+}
+
+function auditEntrySignature(entry: Pick<AuditEntry, 'id' | 'at' | 'action' | 'status' | 'outcome'>): string {
+  return JSON.stringify([entry.id, entry.at, entry.action, entry.status, entry.outcome]);
+}
+
+function verifiedAuditEntrySignatures(input: unknown, nowMs: number): Set<string> {
+  const envelope = isRecord(input) && Object.keys(input).every(key => ['version', 'sequence', 'entries'].includes(key)) &&
+    input.version === 1 && Number.isSafeInteger(input.sequence) && Number(input.sequence) >= 0 && Array.isArray(input.entries);
+  const values = envelope ? (input as { entries: unknown[] }).entries : Array.isArray(input) ? input : [];
+  const allowedKeys = new Set(['id', 'at', 'action', 'status', 'actor', 'outcome']);
+  const verified = new Set<string>();
+  for (const value of values) {
+    if (!isRecord(value) || Object.keys(value).some(key => !allowedKeys.has(key)) ||
+        !Number.isSafeInteger(value.id) || Number(value.id) < 1 || typeof value.at !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.at) ||
+        !Number.isSafeInteger(value.status) || Number(value.status) < 100 || Number(value.status) > 599 ||
+        typeof value.action !== 'string' || !isAuditedAction(value.action) || value.actor !== 'admin') continue;
+    const at = Date.parse(value.at);
+    const expectedOutcome = Number(value.status) < 400 ? 'success' : Number(value.status) < 500 ? 'rejected' : 'failed';
+    if (!Number.isFinite(at) || at > nowMs || at <= nowMs - AUDIT_RETENTION_MS ||
+        new Date(at).toISOString() !== value.at || value.outcome !== expectedOutcome) continue;
+    verified.add(auditEntrySignature({ id: Number(value.id), at: value.at, action: value.action,
+      status: Number(value.status), outcome: value.outcome as AuditEntry['outcome'] }));
+  }
+  return verified;
+}
+
+export function auditTrendProfileStatistics(profileInput: unknown, auditInput: unknown, nowMs = Date.now()) {
+  const profiles = readAuditTrendProfiles(profileInput, nowMs);
+  const audit = normalizeAuditLog(auditInput, nowMs);
+  const verifiedEntries = verifiedAuditEntrySignatures(auditInput, nowMs);
+  const statistics = profiles.state.profiles.map(profile => {
+    const query = parseAuditTrendQuery(auditTrendProfileQueryParams(profile), nowMs);
+    const report = auditTrendReport(auditInput, query, nowMs);
+    const matching = audit.entries.filter(entry => {
+      const at = Date.parse(entry.at);
+      return verifiedEntries.has(auditEntrySignature(entry)) && at >= query.from && at <= query.through &&
+        auditEntryMatchesProfile(entry, query);
+    });
+    const last = matching.reduce<AuditEntry | null>((latest, entry) =>
+      latest === null || entry.id > latest.id ? entry : latest, null);
+    return { id: profile.id, name: profile.name, revision: profile.revision,
+      window: report.window, matchingEntries: report.coverage.matchedEntries,
+      byOutcome: report.totals.byOutcome, byStatus: report.totals.byStatus,
+      lastMatch: last ? { id: last.id, at: last.at, action: last.action, status: last.status, outcome: last.outcome } : null,
+      partial: report.partial, coverage: { retainedEntries: report.coverage.retainedEntries,
+        matchedEntries: report.coverage.matchedEntries, malformed: report.coverage.malformed,
+        truncated: report.coverage.truncated, sequenceGapCount: report.coverage.sequenceGapCount,
+        sampleFrom: report.coverage.sampleFrom, sampleThrough: report.coverage.sampleThrough,
+        retentionDays: report.coverage.retentionDays, maxEntries: report.coverage.maxEntries } };
+  });
+  return { scope: 'retained_audit_trend_profile_statistics' as const,
+    generatedAt: new Date(nowMs).toISOString(), stateRevision: profiles.state.revision,
+    degraded: profiles.degraded, auditRetainedEntries: audit.entries.length, statistics };
 }
 
 function parseStoredProfile(value: unknown, nowMs: number): AuditTrendProfile | null {

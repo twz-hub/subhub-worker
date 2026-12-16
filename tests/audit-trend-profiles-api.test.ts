@@ -4,7 +4,7 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types';
 import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
-import { readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+import { auditTrendProfileStatistics, readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
 import { auditTrendDownload, auditTrendReport } from '../src/audit-trends';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
@@ -31,6 +31,7 @@ function fixture(role: 'admin' | 'user') {
   const events: AdminAuditEvent[] = [];
   const env = { SESSION_SECRET: secret, CLOUD: {
     auditTrendProfiles: async () => readAuditTrendProfiles(state, now),
+    auditTrendProfileStatistics: async () => auditTrendProfileStatistics(state, log, now),
     updateAuditTrendProfiles: async (command: unknown) => {
       const change = updateAuditTrendProfiles(state, command, now);
       if (change) state = structuredClone(change.state);
@@ -76,6 +77,16 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   const profileList = await admin.read('/api/audit/trends/profiles');
   assert.equal(((await profileList.json() as any).state.profiles[0].query.periods), 2);
   assert.equal((await admin.read('/api/audit/trends/profiles?unexpected=1')).status, 400);
+  assert.equal((await user.read('/api/audit/trends/profiles/statistics')).status, 403);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?raw=1')).status, 400);
+  const statisticsResponse = await admin.read('/api/audit/trends/profiles/statistics');
+  assert.equal(statisticsResponse.status, 200);
+  const statistics = await statisticsResponse.json() as any;
+  assert.equal(statistics.statistics[0].id, 'failed-imports');
+  assert.equal(statistics.statistics[0].matchingEntries, 1);
+  assert.deepEqual(statistics.statistics[0].byOutcome, { success: 0, rejected: 1, failed: 0 });
+  assert.equal(statistics.statistics[0].lastMatch.action, 'POST /api/nodes/import');
+  assert.doesNotMatch(JSON.stringify(statistics), /private|session|cookie/i);
 
   const applied = await admin.read('/api/audit/trends?profileId=failed-imports');
   assert.equal(applied.status, 200);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { auditTrendProfileQueryParams, filterAuditTrendProfiles, normalizeAuditTrendProfileQuery,
+import { auditTrendProfileQueryParams, auditTrendProfileStatistics, filterAuditTrendProfiles, normalizeAuditTrendProfileQuery,
   parseAuditTrendProfileListQuery, readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
@@ -117,4 +117,57 @@ test('trend profile list pagination has inclusive time bounds and deterministic 
   assert.equal(second.nextOffset, null);
   assert.equal(filterAuditTrendProfiles(profiles, parseAuditTrendProfileListQuery(new URLSearchParams(
     `createdFrom=${encodeURIComponent(new Date(now).toISOString())}&createdThrough=${encodeURIComponent(new Date(now).toISOString())}&sortBy=name&order=asc`))).total, 2);
+});
+
+test('trend profile statistics apply persisted filters to retained audit evidence', () => {
+  const profiles = [
+    makeProfile('rejected-imports', 'Rejected imports', { bucket: 'day', periods: 3,
+      action: 'POST /api/nodes/import', outcome: 'rejected' }, now - 10_000),
+    makeProfile('node-errors', 'Node failures', { bucket: 'day', periods: 1,
+      actionPrefix: 'POST /api/nodes/', statusClass: '5xx' }, now - 9_000),
+  ];
+  const state = { version: 1, revision: 2, profiles };
+  const audit = { version: 1, sequence: 4, entries: [
+    { id: 1, at: '2026-12-15T18:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import', status: 400, outcome: 'rejected' },
+    { id: 2, at: '2026-12-16T01:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import', status: 200, outcome: 'success' },
+    { id: 3, at: '2026-12-16T10:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/delete', status: 503, outcome: 'failed' },
+    { id: 4, at: '2026-12-16T11:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/delete', status: 204, outcome: 'success' },
+  ] };
+
+  const result = auditTrendProfileStatistics(state, audit, now);
+  assert.equal(result.stateRevision, 2);
+  assert.equal(result.degraded, false);
+  assert.equal(result.auditRetainedEntries, 4);
+  assert.deepEqual(result.statistics.map(item => item.id), ['rejected-imports', 'node-errors']);
+  assert.equal(result.statistics[0].matchingEntries, 1);
+  assert.deepEqual(result.statistics[0].byOutcome, { success: 0, rejected: 1, failed: 0 });
+  assert.deepEqual(result.statistics[0].byStatus, [{ key: '400', count: 1 }]);
+  assert.deepEqual(result.statistics[0].lastMatch,
+    { id: 1, at: '2026-12-15T18:00:00.000Z', action: 'POST /api/nodes/import', status: 400, outcome: 'rejected' });
+  assert.equal(result.statistics[1].matchingEntries, 1);
+  assert.deepEqual(result.statistics[1].byOutcome, { success: 0, rejected: 0, failed: 1 });
+  assert.deepEqual(result.statistics[1].lastMatch,
+    { id: 3, at: '2026-12-16T10:00:00.000Z', action: 'POST /api/nodes/delete', status: 503, outcome: 'failed' });
+  assert.equal(result.statistics[0].partial, false);
+  assert.doesNotMatch(JSON.stringify(result), /server|password|requestBody/i);
+});
+
+test('trend profile statistics mark sequence gaps and malformed audit evidence partial', () => {
+  const state = { version: 1, revision: 1, profiles: [
+    makeProfile('all-current', 'Current audit', { bucket: 'day', periods: 1 }, now - 1_000),
+  ] };
+  const audit = { version: 1, sequence: 5, entries: [
+    { id: 1, at: '2026-12-16T08:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/import', status: 200, outcome: 'success' },
+    { id: 3, at: '2026-12-16T09:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/delete', status: 500, outcome: 'failed' },
+    { id: 5, at: '2026-12-16T10:00:00.000Z', actor: 'admin', action: 'POST /api/nodes/delete', status: 500, outcome: 'failed', body: 'SENSITIVE' },
+  ] };
+
+  const result = auditTrendProfileStatistics(state, audit, now);
+  assert.equal(result.statistics[0].matchingEntries, 2);
+  assert.equal(result.statistics[0].partial, true);
+  assert.equal(result.statistics[0].coverage.truncated, true);
+  assert.ok(result.statistics[0].coverage.sequenceGapCount > 0);
+  assert.deepEqual(result.statistics[0].lastMatch,
+    { id: 3, at: '2026-12-16T09:00:00.000Z', action: 'POST /api/nodes/delete', status: 500, outcome: 'failed' });
+  assert.doesNotMatch(JSON.stringify(result), /SENSITIVE/);
 });

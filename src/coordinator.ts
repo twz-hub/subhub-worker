@@ -11,7 +11,7 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFil
   readAuditFilterPresets, readAuditFilterPresetHistory, restoreAuditFilterPresetRevision, updateAuditFilterPresets,
   type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
 import { auditFilterPresetShareListing, auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare,
-  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
+  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, updateAuditFilterPresetShare } from './audit-filter-preset-shares';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -65,7 +65,7 @@ import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscription
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
 import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './audit-trends';
-import { readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
+import { auditTrendProfileStatistics, readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -754,6 +754,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (result.error) throw new PublicError(result.error);
           return result.change!;
         },
+        updateAuditFilterPresetShare: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
+            try {
+              const change = updateAuditFilterPresetShare(current, command);
+              await transaction.put({ [AUDIT_FILTER_PRESET_SHARES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!;
+        },
         redeemAuditFilterPresetShare: async token => {
           const result = await ctx.storage.transaction(async transaction => {
             const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
@@ -802,6 +817,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
         auditTrendProfiles: async () => {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
           return readAuditTrendProfiles(stored.get(AUDIT_TREND_PROFILES));
+        },
+        auditTrendProfileStatistics: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
+          return auditTrendProfileStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog);
         },
         updateAuditTrendProfiles: async command => {
           const result = await ctx.storage.transaction(async transaction => {

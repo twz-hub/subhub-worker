@@ -27,7 +27,7 @@ const actions = new Set([
   'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'GET /api/audit/export',
   'POST /api/audit/filter-presets/shares', 'POST /api/audit/filter-presets/shares/revoke',
-  'POST /api/audit/filter-presets/shares/redeem',
+  'POST /api/audit/filter-presets/shares/update', 'POST /api/audit/filter-presets/shares/redeem',
   'GET /api/export/validation-rules/audit', 'POST /api/export/validation-rules',
   'POST /api/export/plans/execute',
   'POST /api/export/plans/history/prune',

@@ -194,20 +194,43 @@ export function recordNegotiation(input: NegotiationAuditState | null, report: N
   return boundAudit({ ...state, sequence: entry.id, entries: [...state.entries, entry] }, at);
 }
 
-function parseQuery(params: URLSearchParams, archive = false) {
-  const allowed = new Set(['profileId', 'outcome', 'limit', 'before']);
+function parseQuery(params: URLSearchParams, archive = false, nowMs = Date.now()) {
+  const allowed = new Set(['profileId', 'outcome', 'source', 'strategy', 'download', 'minNodes', 'maxNodes',
+    'minExcluded', 'maxExcluded', 'since', 'until', 'limit', 'before']);
   if (archive) {
     allowed.add('archivedSince');
     allowed.add('archivedUntil');
   }
   params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('导出协商审计查询无效'); });
   const profileId = params.get('profileId'), outcome = params.get('outcome');
+  const source = params.get('source'), strategy = params.get('strategy'), downloadText = params.get('download');
+  const minNodesText = params.get('minNodes'), maxNodesText = params.get('maxNodes');
+  const minExcludedText = params.get('minExcluded'), maxExcludedText = params.get('maxExcluded');
+  const minNodes = minNodesText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(minNodesText) ? Number(minNodesText) : null;
+  const maxNodes = maxNodesText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(maxNodesText) ? Number(maxNodesText) : null;
+  const minExcluded = minExcludedText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(minExcludedText) ? Number(minExcludedText) : null;
+  const maxExcluded = maxExcludedText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(maxExcludedText) ? Number(maxExcludedText) : null;
+  const since = params.get('since'), until = params.get('until');
+  const { sinceMs, untilMs } = auditTimeRange(since, until, nowMs, () => new PublicError('导出协商审计时间范围无效'));
   const limit = params.get('limit') ?? '50', before = params.get('before');
   if (profileId !== null && !profiles.has(profileId) || outcome !== null && !validOutcome(outcome) ||
+      source !== null && source !== 'explicit' && source !== 'user_agent_signature' ||
+      strategy !== null && strategy !== 'strict' && strategy !== 'omit_unsupported' ||
+      downloadText !== null && downloadText !== 'true' && downloadText !== 'false' ||
+      minNodesText !== null && (minNodes === null || minNodes > MAX_NODES) ||
+      maxNodesText !== null && (maxNodes === null || maxNodes > MAX_NODES) ||
+      minExcludedText !== null && (minExcluded === null || minExcluded > MAX_NODES) ||
+      maxExcludedText !== null && (maxExcluded === null || maxExcluded > MAX_NODES) ||
+      minNodes !== null && maxNodes !== null && minNodes > maxNodes ||
+      minExcluded !== null && maxExcluded !== null && minExcluded > maxExcluded ||
+      since !== null && sinceMs === null || until !== null && untilMs === null ||
+      sinceMs !== null && untilMs !== null && sinceMs > untilMs ||
       !/^(?:[1-9]\d?|100)$/.test(limit) || before !== null && (!/^[1-9]\d{0,15}$/.test(before) || !safeInteger(Number(before), 1))) {
     throw new PublicError('导出协商审计查询无效');
   }
-  return { profileId, outcome, limit: Number(limit), before: before === null ? null : Number(before) };
+  return { profileId, outcome, source, strategy, download: downloadText === null ? null : downloadText === 'true',
+    minNodes, maxNodes, minExcluded, maxExcluded, since, until, sinceMs, untilMs,
+    limit: Number(limit), before: before === null ? null : Number(before) };
 }
 
 function aggregate(entries: NegotiationAuditEntry[]) {
@@ -227,31 +250,47 @@ function aggregate(entries: NegotiationAuditEntry[]) {
 }
 
 export function negotiationAuditView(input: unknown, params = new URLSearchParams(), nowMs = Date.now()) {
-  const filters = parseQuery(params);
-  const { profileId, outcome, before, limit } = filters;
+  const filters = parseQuery(params, false, nowMs);
+  const { profileId, outcome, source, strategy, download, minNodes, maxNodes, minExcluded, maxExcluded,
+    sinceMs, untilMs, before, limit } = filters;
   const state = normalizeNegotiationAudit(input, nowMs);
-  const matching = state.entries.filter(entry => (!profileId || entry.profileId === profileId) && (!outcome || entry.outcome === outcome));
+  const matching = state.entries.filter(entry => (!profileId || entry.profileId === profileId) && (!outcome || entry.outcome === outcome) &&
+    (!source || entry.source === source) && (!strategy || entry.strategy === strategy) &&
+    (download === null || entry.download === download) && (minNodes === null || entry.nodeCount >= minNodes) &&
+    (maxNodes === null || entry.nodeCount <= maxNodes) &&
+    (minExcluded === null || entry.excludedCount >= minExcluded) && (maxExcluded === null || entry.excludedCount <= maxExcluded) &&
+    (sinceMs === null || entry.at >= sinceMs) && (untilMs === null || entry.at <= untilMs));
   const older = matching.filter(entry => before === null || entry.id < before);
   const entries = older.slice(-limit).reverse();
-  return { version: 1, scope: 'bounded_export_negotiation_audit', generatedAt: nowMs, filters, entries,
+  const { sinceMs: _sinceMs, untilMs: _untilMs, ...publicFilters } = filters;
+  return { version: 1, scope: 'bounded_export_negotiation_audit', generatedAt: nowMs, filters: publicFilters, entries,
     nextBefore: older.length > limit ? entries.at(-1)!.id : null, summary: aggregate(matching) };
 }
 
 function archiveSelection(input: unknown, params: URLSearchParams, nowMs: number, exporting = false) {
-  const filters = parseQuery(params, true);
+  const filters = parseQuery(params, true, nowMs);
   if (exporting && !params.has('limit')) filters.limit = NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES;
-  const { profileId, outcome, before, limit } = filters;
+  const { profileId, outcome, source, strategy, download, minNodes, maxNodes, minExcluded, maxExcluded,
+    sinceMs, untilMs, before, limit } = filters;
   const archivedSince = params.get('archivedSince');
   const archivedUntil = params.get('archivedUntil');
-  const { sinceMs, untilMs } = auditTimeRange(archivedSince, archivedUntil, nowMs, () => new PublicError('协商归档时间范围无效'));
+  const { sinceMs: archivedSinceMs, untilMs: archivedUntilMs } = auditTimeRange(archivedSince, archivedUntil, nowMs,
+    () => new PublicError('协商归档时间范围无效'));
   const state = normalizeNegotiationAudit(input, nowMs);
   const matching = (state.archive ?? []).filter(entry =>
     (!profileId || entry.profileId === profileId) && (!outcome || entry.outcome === outcome) &&
-    (sinceMs === null || entry.archivedAt >= sinceMs) && (untilMs === null || entry.archivedAt <= untilMs));
+    (!source || entry.source === source) && (!strategy || entry.strategy === strategy) &&
+    (download === null || entry.download === download) && (minNodes === null || entry.nodeCount >= minNodes) &&
+    (maxNodes === null || entry.nodeCount <= maxNodes) &&
+    (minExcluded === null || entry.excludedCount >= minExcluded) && (maxExcluded === null || entry.excludedCount <= maxExcluded) &&
+    (filters.sinceMs === null || entry.at >= filters.sinceMs) && (filters.untilMs === null || entry.at <= filters.untilMs) &&
+    (archivedSinceMs === null || entry.archivedAt >= archivedSinceMs) &&
+    (archivedUntilMs === null || entry.archivedAt <= archivedUntilMs));
+  const { sinceMs: _sinceMs, untilMs: _untilMs, ...publicFilters } = filters;
   const older = matching.filter(entry => before === null || entry.id < before);
   const entries = older.slice(-limit).reverse();
   const metadata = { version: 1, scope: 'bounded_export_negotiation_audit_archive', generatedAt: nowMs,
-    filters: { ...filters, ...(archivedSince ? { archivedSince } : {}), ...(archivedUntil ? { archivedUntil } : {}) },
+    filters: { ...publicFilters, ...(archivedSince ? { archivedSince } : {}), ...(archivedUntil ? { archivedUntil } : {}) },
     nextBefore: older.length > limit ? entries.at(-1)!.id : null, retentionMs: NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS };
   return { entries, metadata, matching };
 }

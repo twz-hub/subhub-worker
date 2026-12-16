@@ -995,6 +995,12 @@ const routes: Record<string, Handler> = {
     return ok({ ...read, state: { ...read.state, profiles: filtered.profiles },
       total: filtered.total, offset: filtered.offset, limit: filtered.limit, nextOffset: filtered.nextOffset });
   },
+  'GET /api/audit/trends/profiles/statistics': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计趋势档案统计不接受查询参数');
+    return ctx.env.CLOUD?.auditTrendProfileStatistics
+      ? ok(await ctx.env.CLOUD.auditTrendProfileStatistics()) : fail('审计趋势档案统计需要云端协调器', 503);
+  },
   'POST /api/audit/trends/profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('审计趋势档案不接受查询参数');
@@ -1266,6 +1272,20 @@ const routes: Record<string, Handler> = {
       return ok({ token: result.token, share: result.share, stateRevision: result.state.revision });
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/audit/filter-presets/shares/update': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('预设分享更新不接受查询参数');
+    if (!ctx.env.CLOUD?.updateAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.updateAuditFilterPresetShare(ctx.data);
+      return ok({ updated: change.updated, share: change.share, stateRevision: change.state.revision });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('不存在或已过期')) return fail(error.message, 404);
       if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
       throw error;
     }
@@ -1961,6 +1981,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/audit/trends/profiles',
   'POST /api/audit/filter-presets/restore',
   'POST /api/audit/filter-presets/import', 'POST /api/audit/filter-presets/shares',
+  'POST /api/audit/filter-presets/shares/update',
   'POST /api/audit/filter-presets/shares/revoke', 'POST /api/audit/filter-presets/shares/redeem',
   'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/export/validation-rules', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
