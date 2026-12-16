@@ -123,6 +123,7 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
     'days=7&days=8', 'outcome=unknown', 'reason=unknown', 'minDurationMs=-1', 'minDurationMs=3600001',
     'maxDurationMs=3600001', 'minDurationMs=20&maxDurationMs=10', 'reason=stale_plan&reason=blocked_plan',
     'groupBy=reason', 'scope=full&groupBy=format', 'scope=statistics&groupBy=unknown',
+    'scope=statistics&groupBy=durationBand,byteBand,durationBand',
     'scope=statistics&groupBy=status,status', 'scope=statistics&groupBy=status,unknown',
     'scope=statistics&groupBy=status,outcome,format,reason', 'scope=statistics&groupBy=',
     'from=2026-06-19T10:00:00.000Z', 'through=2026-06-19T10:00:00.000Z',
@@ -418,4 +419,39 @@ test('statistics supports canonical bounded composite groups consistently across
   assert.equal(filtered.summary.attempts, 1);
   assert.equal(filtered.statistics.groups?.length, 1);
   assert.equal(filtered.statistics.groups?.[0].key, expected[0].key);
+});
+
+test('statistics groups execution duration and output bytes into deterministic bands in every format', () => {
+  let state: unknown = null;
+  state = append(state, { ...completed, durationMs: 9, bytes: 0 }, now - 5_000);
+  state = append(state, { ...completed, durationMs: 10, bytes: 1_024 }, now - 4_000);
+  state = append(state, { ...completed, durationMs: 1_000, bytes: 65_536 }, now - 3_000);
+  state = append(state, { ...completed, durationMs: 60_000, bytes: 16_777_216 }, now - 2_000);
+  state = append(state, { ...rejected, durationMs: 9 }, now - 1_000);
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&scope=statistics&groupBy=byteBand,durationBand'));
+  assert.equal(query.groupBy, 'durationBand,byteBand');
+  const report = exportExecutionHistoryView(state, query, now);
+  const groups = report.statistics.groups!;
+  assert.deepEqual(groups.map(({ dimensions, attempts }) => ({ dimensions, attempts })), [
+    { dimensions: { durationBand: '0-9ms', byteBand: '0-1023B' }, attempts: 1 },
+    { dimensions: { durationBand: '0-9ms', byteBand: 'unavailable' }, attempts: 1 },
+    { dimensions: { durationBand: '1-4s', byteBand: '64-255KiB' }, attempts: 1 },
+    { dimensions: { durationBand: '10-49ms', byteBand: '1-15KiB' }, attempts: 1 },
+    { dimensions: { durationBand: '60s+', byteBand: '16MiB+' }, attempts: 1 },
+  ]);
+
+  const json = JSON.parse(exportExecutionHistoryDownload(state, query, now).text);
+  assert.deepEqual(json.statistics.groups, groups);
+  const ndjson = exportExecutionHistoryDownload(state, { ...query, format: 'ndjson' }, now).text.trimEnd()
+    .split('\n').map(line => JSON.parse(line)).filter(row => row.type === 'statistic');
+  assert.deepEqual(ndjson.map(row => [row.dimension, row.dimensions, row.attempts]), groups.map(row =>
+    ['durationBand,byteBand', row.dimensions, row.attempts]));
+  const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text;
+  const rows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  const headers = rows[0];
+  const statistics = rows.slice(1).filter(row => row[headers.indexOf('record_type')] === 'statistic');
+  assert.equal(statistics.length, groups.length);
+  assert.ok(statistics.every(row => row[headers.indexOf('statistic_dimension')] === 'durationBand,byteBand'));
+  assert.deepEqual(statistics.map(row => JSON.parse(row[headers.indexOf('statistic_dimensions')])), groups.map(row => row.dimensions));
 });

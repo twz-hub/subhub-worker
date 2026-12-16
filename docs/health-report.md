@@ -2,7 +2,9 @@
 
 管理员通过 `GET /api/health/report` 获取 JSON，或 `GET /api/health/report?format=text` 下载固定文件名 `subhub-health-report.txt` 的文本。支持 `/api/v1/health/report` 别名、统一鉴权及重型读限流；没有公开报告地址或自动通知。JSON 成功响应为 `{ok:true,...report}`。
 
-查询 `days` 可为 1、7、14、30，默认 7；`limit` 为 1–100，默认 50；可用 `after` 继续分页，或 `ids` 精确选择最多 100 个节点。`ids` 不能与 `limit`、`after` 混用。重复或未知参数、无效格式均拒绝。JSON 的 `nextCursor` 是继续分页的节点 ID，不是完整库存统计。文本只含聚合结果；需更多分页时使用 JSON 契约。
+查询 `days` 可为 1、7、14、30，默认 7；`limit` 为 1–100，默认 50；可用 `after` 继续分页，或 `ids` 精确选择最多 100 个节点。`ids` 不能与 `limit`、`after` 混用。`country` 使用两位大写国家码或 `OTHER`（未分类），`group` 是 0–40 字符精确分组名（空值选择未分组节点），`disabled=true|false` 选择节点是否已禁用；这些维度可与 `ids` 组合，在读取历史前应用于节点库存，所有条件取交集。重复或未知参数、无效格式均拒绝。JSON 的 `nextCursor` 是继续分页的节点 ID，不是完整库存统计。文本只含聚合结果；需更多分页时使用 JSON 契约。
+
+管理员可按 `country`、`group` 和 `disabled` 将这些稳定筛选保存到健康报告档案。档案导入/导出包使用 `subhub.health-report-profiles.v1`，只携带 id、name 和规范化查询，不携带状态 revision 或时间戳。merge 只新增未冲突档案，replace 显式以包内容替换全部档案；两种操作都要求匹配状态 revision，在一个 DO transaction 中校验并原子提交。
 
 报告复用健康趋势读取及 60 秒 DO 缓存，不发出探测或额外写库。每节点最多处理既有保留的 40 条样本，每条历史正文最多 65,536 字符，每页最多 100 节点，每报告最多 30 日桶。数据缺失、过期清理、重启前未记录等不能由报告补回。日桶使用 UTC。
 

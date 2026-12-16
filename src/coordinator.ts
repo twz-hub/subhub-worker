@@ -11,7 +11,7 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFil
   readAuditFilterPresets, readAuditFilterPresetHistory, restoreAuditFilterPresetRevision, updateAuditFilterPresets,
   type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
 import { auditFilterPresetShareListing, auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare,
-  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
+  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, updateAuditFilterPresetShareCommand } from './audit-filter-preset-shares';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -65,7 +65,10 @@ import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscription
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
 import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './audit-trends';
-import { readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
+import { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
+  updateAuditTrendProfiles } from './audit-trend-profiles';
+import { filterHealthReportProfiles, updateHealthReportProfiles } from './health-report-profiles';
+import { appendImportStatistic, importStatisticsDownload, importStatisticsView, manageImportStatistics } from './import-statistics';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -90,8 +93,10 @@ const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
 const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
+const HEALTH_REPORT_PROFILES = 'health-report-profiles';
 const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
 const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
+const IMPORT_STATISTICS = 'import-statistics';
 
 function exportRuleAuditFailure(error: PublicError): ExportRuleAuditReason {
   if (error.message.includes('版本冲突')) return 'revision_conflict';
@@ -245,7 +250,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
         CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS, AUDIT_FILTER_PRESET_SHARES,
-        AUDIT_TREND_PROFILES]);
+        AUDIT_TREND_PROFILES, HEALTH_REPORT_PROFILES]);
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
       const reviews = stored.get('probe-recovery-reviews');
@@ -469,6 +474,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (next.degraded || !next.appended) return false;
           await transaction.put({ [EXPORT_VALIDATION_STATISTICS]: next.state });
           return true;
+        }),
+        importStatistics: async query => importStatisticsView(await ctx.storage.get(IMPORT_STATISTICS), query),
+        downloadImportStatistics: async query => importStatisticsDownload(await ctx.storage.get(IMPORT_STATISTICS), query),
+        recordImportStatistic: async event => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(IMPORT_STATISTICS);
+          const next = appendImportStatistic(current, event);
+          if (next.degraded || !next.appended) return false;
+          await transaction.put({ [IMPORT_STATISTICS]: next.state });
+          return true;
+        }),
+        manageImportStatistics: async command => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(IMPORT_STATISTICS);
+          const change = await manageImportStatistics(current, command);
+          if (change.changed) await transaction.put({ [IMPORT_STATISTICS]: change.state });
+          return change.result;
         }),
         exportExecutionHistory: async query => {
           const stored = await ctx.storage.get<unknown>([EXPORT_EXECUTION_HISTORY]);
@@ -754,6 +774,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (result.error) throw new PublicError(result.error);
           return result.change!;
         },
+        updateAuditFilterPresetShare: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
+            try {
+              const change = await updateAuditFilterPresetShareCommand(current, command);
+              await transaction.put({ [AUDIT_FILTER_PRESET_SHARES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!;
+        },
         redeemAuditFilterPresetShare: async token => {
           const result = await ctx.storage.transaction(async transaction => {
             const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
@@ -803,6 +838,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
           return readAuditTrendProfiles(stored.get(AUDIT_TREND_PROFILES));
         },
+        auditTrendProfileStatistics: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
+          return auditTrendProfileStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog);
+        },
+        auditTrendProfileBatchStatistics: async (profileIds, days) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
+          return auditTrendProfileBatchStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog,
+            { profileIds, days, format: null, view: null });
+        },
         updateAuditTrendProfiles: async command => {
           const result = await ctx.storage.transaction(async transaction => {
             const current = await transaction.get(AUDIT_TREND_PROFILES);
@@ -810,6 +854,26 @@ export class SubHubCoordinator extends DurableObject<Env> {
               const change = updateAuditTrendProfiles(current, command);
               if (!change) return { change: null, error: null };
               await transaction.put({ [AUDIT_TREND_PROFILES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change;
+        },
+        healthReportProfiles: async query => {
+          const stored = await ctx.storage.get<unknown>([HEALTH_REPORT_PROFILES]);
+          return filterHealthReportProfiles(stored.get(HEALTH_REPORT_PROFILES), query);
+        },
+        updateHealthReportProfiles: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(HEALTH_REPORT_PROFILES);
+            try {
+              const change = updateHealthReportProfiles(current, command);
+              if (!change) return { change: null, error: null };
+              await transaction.put({ [HEALTH_REPORT_PROFILES]: change.state });
               return { change, error: null };
             } catch (error) {
               if (!(error instanceof PublicError)) throw error;

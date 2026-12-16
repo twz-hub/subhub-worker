@@ -24,7 +24,11 @@ export interface ExportValidationStatisticsState {
 
 export interface ExportValidationStatisticsQuery {
   days: number;
+  fromAt?: number;
+  throughAt?: number;
   ruleId: string | null;
+  ruleRevision?: number | null;
+  exportFormat?: ExportCompatibilityFormat | null;
   valid?: 'all' | 'valid' | 'invalid';
   violation?: ExportValidationViolationCode | null;
   format: 'json' | 'ndjson' | 'csv';
@@ -91,24 +95,49 @@ export function appendExportValidationStatistic(input: unknown, event: Omit<Expo
 }
 
 export function parseExportValidationStatisticsQuery(params: URLSearchParams): ExportValidationStatisticsQuery {
-  const allowed = new Set(['days', 'ruleId', 'valid', 'violation', 'format', 'compare']);
+  const allowed = new Set(['days', 'from', 'through', 'ruleId', 'ruleRevision', 'exportFormat', 'valid', 'violation', 'format', 'compare']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const daysText = params.get('days') ?? '7';
+  const fromText = params.get('from');
+  const throughText = params.get('through');
   const ruleId = params.get('ruleId');
+  const ruleRevisionText = params.get('ruleRevision');
+  const exportFormat = params.get('exportFormat');
   const valid = params.get('valid') ?? 'all';
   const violation = params.get('violation');
   const format = params.get('format') ?? 'json';
   const compare = params.get('compare');
-  if (invalid || !/^(?:[1-9]|[12]\d|30)$/.test(daysText) || ruleId !== null && !validRuleId(ruleId) ||
+  const fromAt = parseUtcInstant(fromText);
+  const throughAt = parseUtcInstant(throughText);
+  const exactWindow = fromText !== null || throughText !== null;
+  const days = exactWindow && fromAt !== null && throughAt !== null
+    ? Math.floor(throughAt / 86_400_000) - Math.floor(fromAt / 86_400_000) + 1 : Number(daysText);
+  const ruleRevision = ruleRevisionText === null ? null : /^(?:[1-9]\d{0,8})$/.test(ruleRevisionText)
+    ? Number(ruleRevisionText) : null;
+  if (invalid || exactWindow && (fromAt === null || throughAt === null || fromAt > throughAt || params.has('days') ||
+      throughAt - fromAt + 1 > EXPORT_VALIDATION_STATISTICS_LIMITS.maxAgeMs || days < 1 ||
+      days > EXPORT_VALIDATION_STATISTICS_LIMITS.days) ||
+      !exactWindow && !/^(?:[1-9]|[12]\d|30)$/.test(daysText) || ruleId !== null && !validRuleId(ruleId) ||
+      ruleRevisionText !== null && ruleRevision === null ||
+      exportFormat !== null && !formatSet.has(exportFormat as ExportCompatibilityFormat) ||
       valid !== 'all' && valid !== 'valid' && valid !== 'invalid' ||
       violation !== null && !violationCodes.has(violation as ExportValidationViolationCode) ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv' || compare !== null && compare !== 'previous') {
     throw new PublicError('导出校验统计查询无效');
   }
-  return { days: Number(daysText), ruleId, valid: valid as ExportValidationStatisticsQuery['valid'],
+  return { days, ...(exactWindow ? { fromAt: fromAt!, throughAt: throughAt! } : {}), ruleId,
+    ...(ruleRevision === null ? {} : { ruleRevision }),
+    ...(exportFormat === null ? {} : { exportFormat: exportFormat as ExportCompatibilityFormat }),
+    valid: valid as ExportValidationStatisticsQuery['valid'],
     violation: violation as ExportValidationViolationCode | null, format,
     ...(compare === null ? {} : { compare: compare as 'previous' }) };
+}
+
+function parseUtcInstant(value: string | null): number | null {
+  if (value === null || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return null;
+  const at = Date.parse(value);
+  return Number.isSafeInteger(at) && new Date(at).toISOString() === value ? at : null;
 }
 
 function dayStamp(time: number) {
@@ -132,8 +161,20 @@ const validationActions: Record<ExportValidationViolationCode, { action: string;
 export function exportValidationStatistics(input: unknown, query: ExportValidationStatisticsQuery, nowMs = Date.now()) {
   const validFilter = query?.valid ?? 'all';
   const violationFilter = query?.violation ?? null;
+  const revisionFilter = query?.ruleRevision ?? null;
+  const formatFilter = query?.exportFormat ?? null;
+  const exactWindow = query !== null && query !== undefined &&
+    (Object.hasOwn(query, 'fromAt') || Object.hasOwn(query, 'throughAt'));
+  const fromAt = query?.fromAt;
+  const throughAt = query?.throughAt;
   if (!query || !Number.isSafeInteger(query.days) || query.days < 1 || query.days > EXPORT_VALIDATION_STATISTICS_LIMITS.days ||
       query.ruleId !== null && !validRuleId(query.ruleId) ||
+      revisionFilter !== null && (!Number.isSafeInteger(revisionFilter) || revisionFilter < 1 || revisionFilter > 999_999_999) ||
+      formatFilter !== null && !formatSet.has(formatFilter) ||
+      exactWindow && (!Object.hasOwn(query, 'fromAt') || !Object.hasOwn(query, 'throughAt') ||
+        !Number.isSafeInteger(fromAt) || !Number.isSafeInteger(throughAt) || fromAt! < 0 ||
+        throughAt! < fromAt! || throughAt! > nowMs || throughAt! - fromAt! + 1 > EXPORT_VALIDATION_STATISTICS_LIMITS.maxAgeMs ||
+        Math.floor(throughAt! / 86_400_000) - Math.floor(fromAt! / 86_400_000) + 1 !== query.days) ||
       validFilter !== 'all' && validFilter !== 'valid' && validFilter !== 'invalid' ||
       violationFilter !== null && !violationCodes.has(violationFilter) || !['json', 'ndjson', 'csv'].includes(query.format) ||
       query.compare !== undefined && query.compare !== 'previous' ||
@@ -142,14 +183,18 @@ export function exportValidationStatistics(input: unknown, query: ExportValidati
   }
   const read = readExportValidationStatistics(input, nowMs);
   const endDay = dayStamp(nowMs);
-  const endAt = Date.parse(`${endDay}T00:00:00.000Z`);
-  const startDay = dayStamp(endAt - (query.days - 1) * 86_400_000);
-  const startAt = Date.parse(`${startDay}T00:00:00.000Z`);
+  const calendarEndAt = Date.parse(`${endDay}T00:00:00.000Z`);
+  const startAt = exactWindow ? fromAt! : calendarEndAt - (query.days - 1) * 86_400_000;
+  const windowThroughAt = exactWindow ? throughAt! : nowMs;
+  const startDay = dayStamp(startAt);
+  const windowThroughDay = dayStamp(windowThroughAt);
   const matchesWindow = (from: number, through: number) => read.state.entries.filter(entry => entry.at >= from && entry.at <= through &&
     (query.ruleId === null || entry.ruleId === query.ruleId) &&
+    (revisionFilter === null || entry.ruleRevision === revisionFilter) &&
+    (formatFilter === null || entry.format === formatFilter) &&
     (validFilter === 'all' || validFilter === 'valid' && entry.valid || validFilter === 'invalid' && !entry.valid) &&
     (violationFilter === null || entry.violations.some(item => item.code === violationFilter)));
-  const entries = matchesWindow(startAt, nowMs);
+  const entries = matchesWindow(startAt, windowThroughAt);
   const buckets = new Map<string, { day: string; ruleId: string; format: ExportCompatibilityFormat;
     valid: number; invalid: number; checks: number; violations: Map<string, number> }>();
   for (const entry of entries) {
@@ -186,7 +231,8 @@ export function exportValidationStatistics(input: unknown, query: ExportValidati
   const summary = { checks: entries.length, valid: entries.filter(entry => entry.valid).length,
     invalid: entries.filter(entry => !entry.valid).length,
     violations: issues.reduce((total, issue) => total + issue.count, 0) };
-  const previousStartAt = startAt - query.days * 86_400_000;
+  const currentDurationMs = exactWindow ? windowThroughAt - startAt + 1 : query.days * 86_400_000;
+  const previousStartAt = startAt - currentDurationMs;
   const previousThroughAt = startAt - 1;
   const previousEntries = query.compare === 'previous' ? matchesWindow(previousStartAt, previousThroughAt) : [];
   const previousSummary = { checks: previousEntries.length, valid: previousEntries.filter(entry => entry.valid).length,
@@ -203,9 +249,11 @@ export function exportValidationStatistics(input: unknown, query: ExportValidati
       summary[key as keyof typeof summary] - previousSummary[key as keyof typeof previousSummary]])) : null,
   } : null;
   const report = { version: 1, scope: 'export_validation_statistics', generatedAt: new Date(nowMs).toISOString(),
-    window: { from: startDay, through: endDay }, degraded: read.degraded,
+    window: { from: startDay, through: windowThroughDay, ...(exactWindow ? { fromAt: new Date(startAt).toISOString(),
+      throughAt: new Date(windowThroughAt).toISOString(), durationMs: currentDurationMs } : {}) }, degraded: read.degraded,
     partial: read.degraded || read.state.sequence > read.state.entries.length,
-    filters: { ruleId: query.ruleId, valid: validFilter, violation: violationFilter },
+    filters: { ruleId: query.ruleId, ...(revisionFilter === null ? {} : { ruleRevision: revisionFilter }),
+      ...(formatFilter === null ? {} : { exportFormat: formatFilter }), valid: validFilter, violation: violationFilter },
     retainedEntries: read.state.entries.length, matchingEntries: entries.length, summary, comparison, issues, nextActions, entries, daily };
   const filename = `subhub-export-validation-statistics.${query.format}`;
   if (query.format === 'json') return { format: query.format, filename, contentType: 'application/json; charset=utf-8',

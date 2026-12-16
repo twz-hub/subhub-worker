@@ -338,8 +338,14 @@ test('health report delegates bounded trend selection, shares cached read and va
   assert.equal(report.report.coverage.selectedNodes, 1);
   assert.equal(report.report.status, 'healthy');
   assert.equal(reads, 1);
-  for (const query of ['format=html', 'format=', 'format=json&format=text', 'format=json&unknown=x', 'days=90', 'ids=a&limit=1']) {
+  const ranged = await healthReport(env, new URL('https://panel.invalid/api/health/report?from=2026-12-12&through=2026-12-12'), now);
+  assert.equal(ranged.report.window.days, 1);
+  assert.equal(ranged.report.window.through, '2026-12-12T23:59:59.999Z');
+  assert.equal(ranged.report.statistics.samples, 3);
+  assert.equal(reads, 2);
+  for (const query of ['format=html', 'format=', 'format=json&format=text', 'format=json&unknown=x', 'days=90', 'ids=a&limit=1',
+    'from=2026-12-12', 'days=7&from=2026-12-12&through=2026-12-12', 'from=2026-12-12&through=2026-12-10']) {
     await assert.rejects(healthReport(env, new URL('https://panel.invalid/api/health/report?' + query), now));
   }
-  assert.equal(reads, 1);
+  assert.equal(reads, 2);
 });

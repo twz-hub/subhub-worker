@@ -110,6 +110,47 @@ test('query supports profile, outcome, bounded pages and before cursor', () => {
   assert.deepEqual(older.summary, page.summary);
 });
 
+test('negotiation filters intersect source, strategy, download, node ranges, and occurrence time before paging', () => {
+  const matching = recordNegotiation(null, report({ source: 'user_agent_signature', strategy: 'strict', download: true,
+    eligibleCount: 10, excluded: [{ id: 'one', codes: ['PROTOCOL_NOT_NEGOTIATED'] }], outcome: 'blocked' }), now - 3_600_000).entries[0];
+  const wrongDownload = { ...matching, id: 2, download: false, at: now - 3_000_000 };
+  const wrongSource = { ...matching, id: 3, source: 'explicit' as const, at: now - 2_500_000 };
+  const state = { version: 1, sequence: 3, entries: [matching, wrongDownload, wrongSource] };
+  const params = new URLSearchParams({ source: 'user_agent_signature', strategy: 'strict', download: 'true',
+    minNodes: '9', maxNodes: '11', minExcluded: '1', maxExcluded: '1',
+    since: new Date(now - 4_000_000).toISOString(), until: new Date(now - 2_000_000).toISOString(), limit: '1' });
+  const result = negotiationAuditView(state, params, now);
+  assert.deepEqual(result.entries.map(entry => entry.id), [1]);
+  assert.equal(result.summary.total, 1);
+  assert.equal(result.filters.download, true);
+  assert.equal('sinceMs' in result.filters, false);
+  params.set('before', '1');
+  assert.deepEqual(negotiationAuditView(state, params, now).entries, []);
+});
+
+test('archive occurrence and archive-time filters are independent and portable in downloaded manifests', () => {
+  const template = recordNegotiation(null, report({ source: 'user_agent_signature', strategy: 'strict', download: true,
+    eligibleCount: 10, excluded: [{ id: 'one', codes: ['PROTOCOL_NOT_NEGOTIATED'] }], outcome: 'blocked' }), now - 3_600_000).entries[0];
+  const entries = [
+    { ...template, id: 1, archivedAt: now - 1_800_000 },
+    { ...template, id: 2, at: now - 2_000_000, archivedAt: now - 900_000 },
+    { ...template, id: 3, archivedAt: now - 3_600_000, download: false },
+  ];
+  const state = { version: 1, sequence: 3, entries: [], archive: entries };
+  const params = new URLSearchParams({ source: 'user_agent_signature', strategy: 'strict', download: 'true',
+    minNodes: '9', maxNodes: '11', minExcluded: '1', maxExcluded: '1',
+    since: new Date(now - 4_000_000).toISOString(), until: new Date(now - 2_100_000).toISOString(),
+    archivedSince: new Date(now - 2_000_000).toISOString(), archivedUntil: new Date(now).toISOString() });
+  const page = negotiationAuditArchiveView(state, params, now);
+  assert.deepEqual(page.entries.map(entry => entry.id), [1]);
+  assert.equal(page.summary.total, 1);
+  const downloaded = JSON.parse(negotiationAuditArchiveExport(state, params, now).text);
+  assert.deepEqual(downloaded.entries, page.entries);
+  assert.equal(downloaded.filters.limit, 320);
+  assert.deepEqual({ ...downloaded.filters, limit: page.filters.limit }, page.filters);
+  assert.equal(downloaded.filters.download, true);
+});
+
 test('retains a bounded newest window and rejects untrusted report dimensions', () => {
   let state = normalizeNegotiationAudit(null, now);
   for (let index = 0; index < NEGOTIATION_AUDIT_MAX_ENTRIES + 12; index++) {
@@ -151,6 +192,13 @@ test('URL query rejects invalid, duplicate or unknown parameters', () => {
     'before=9007199254740992', 'before=0', 'limit=']) {
     assert.throws(() => negotiationAuditView(state, new URLSearchParams(query), now), /无效/);
     assert.throws(() => negotiationAuditArchiveView(state, new URLSearchParams(query), now), /无效/);
+  }
+  for (const query of ['source=invalid', 'strategy=', 'download=1', 'minNodes=501', 'maxExcluded=501',
+    'minNodes=4&maxNodes=3', 'minExcluded=4&maxExcluded=3', 'since=2026-12-15',
+    `since=${new Date(now + 1).toISOString()}`, `since=${new Date(now).toISOString()}&until=${new Date(now - 1).toISOString()}`,
+    'source=explicit&source=explicit']) {
+    assert.throws(() => negotiationAuditView(null, new URLSearchParams(query), now), /无效/);
+    assert.throws(() => negotiationAuditArchiveView(null, new URLSearchParams(query), now), /无效/);
   }
 });
 
@@ -211,7 +259,7 @@ test('archive rejects invalid timestamps, resolves duplicates and keeps aggregat
   assert.deepEqual(older.summary, page.summary);
 });
 
-test('JSON and NDJSON downloads include the full retained archive by default and omit active records', () => {
+test('JSON, NDJSON and CSV downloads include the full retained archive by default and omit active records', () => {
   const entry = recordNegotiation(null, report({ outcome: 'accepted', excluded: [], rejected: [] }), now).entries[0];
   const archive = Array.from({ length: 160 }, (_, index) => ({ ...entry, id: index + 1, archivedAt: now }));
   const state = { version: 1, entries: [{ ...entry, id: 161 }], archive };
@@ -231,6 +279,14 @@ test('JSON and NDJSON downloads include the full retained archive by default and
   const [header, ...rows] = ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(header, { type: 'metadata', ...manifest });
   assert.deepEqual(rows, archive.slice().reverse().map(item => ({ type: 'entry', ...item })));
+  const csv = negotiationAuditArchiveExport(state, new URLSearchParams('format=csv'), now);
+  assert.equal(csv.contentType, 'text/csv');
+  assert.equal(csv.filename, 'subhub-negotiation-archive.csv');
+  assert.ok(csv.text.startsWith('\uFEFF"record_type"'));
+  const csvLines = csv.text.slice(1).trimEnd().split('\r\n');
+  assert.equal(csvLines.length, archive.length + 2);
+  assert.match(csvLines[1], /^"metadata"/);
+  assert.match(csvLines[2], /^"entry"/);
 });
 
 test('archive export applies both filters before the exclusive cursor and emits metadata for an empty page', () => {
@@ -267,7 +323,7 @@ test('archive export enforces expiry at the negotiation timestamp and rebuilds r
 });
 
 test('archive export rejects duplicate, unknown and malformed format or selection parameters', () => {
-  for (const query of ['format=', 'format=csv', 'format=JSON', 'format=json&format=json', 'format=json&format=ndjson',
+  for (const query of ['format=', 'format=xml', 'format=JSON', 'format=json&format=json', 'format=json&format=ndjson',
     'limit=101', 'before=1e2', 'profileId=unknown', 'outcome=unknown', 'outcome=accepted&outcome=blocked', 'raw=1']) {
     assert.throws(() => negotiationAuditArchiveExport(null, new URLSearchParams(query), now), /无效/);
   }

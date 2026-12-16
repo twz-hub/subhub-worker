@@ -31,6 +31,7 @@ test('offline checks verify original archive bytes at export time and distinguis
     for (const [query, entries, hasNextPage] of [
       ['limit=1&profileId=singbox-1-12&outcome=degraded&before=3', 1, true],
       ['archivedSince=2025-09-13T08:59:59.999Z&archivedUntil=2025-09-13T09:00:00.000Z', 2, false],
+      ['profileId=singbox-1-12&outcome=degraded&source=explicit&strategy=omit_unsupported&download=false&minNodes=2&maxNodes=2&minExcluded=1&maxExcluded=1&since=2025-09-12T09:00:00.000Z&until=2025-09-13T09:00:00.000Z&archivedSince=2025-09-13T08:59:59.999Z&archivedUntil=2025-09-13T09:00:00.000Z', 2, false],
       ['before=1', 0, false], ['', 3, false],
     ] as const) {
       const bytes = download(`format=${format}&${query}`);
