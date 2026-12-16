@@ -33,13 +33,34 @@ contain only the fixed redacted audit fields. Download checksum headers cover
 the exact bytes, including CSV BOM/line endings.
 
 For `scope=statistics`, optional `groupBy` accepts one to three unique values
-from `action,status,outcome,day`. Dimensions are normalized to that canonical
-order and grouped together (for example `groupBy=action,status,day`); each row
-contains only its selected dimensions and `count`. The `day` dimension is the
-UTC calendar date. JSON, NDJSON and CSV represent the same groups, and the
-download cursor binds the grouping and ID/time filters so a later page cannot
-change its projection. Without `groupBy`, the existing statistics projection
-is unchanged. The option is invalid for other scopes.
+from `action,status,outcome,day,hour`. Dimensions are normalized to that
+canonical order and grouped together (for example `groupBy=action,status,hour`);
+each row contains only its selected dimensions and `count`. The `day` dimension
+is the UTC calendar date. The `hour` dimension is the normalized UTC hour with
+the minute, second and millisecond set to zero (for example
+`2026-12-13T01:00:00.000Z`). JSON, NDJSON and CSV represent the same groups, and
+the download cursor binds the grouping and ID/time filters so a later page
+cannot change its projection. CSV appends a `stat_hour` column only when the
+requested grouping contains `hour`, preserving the established columns for
+existing groupings. Without `groupBy`, the existing statistics projection is
+unchanged. The option is invalid for other scopes.
+
+For grouped statistics that do not include the `outcome` dimension, add
+`includeOutcomeRates=true` to return `success`, `rejected`, and `failed` counts
+and their percentages for each group. Percentages use the group's full count as
+denominator and are rounded to two decimals. The response metadata identifies
+the opt-in projection; CSV appends fixed `stat_*_rate_percentage` columns.
+The switch is invalid without grouped `scope=statistics`, when grouping by
+`outcome`, or when set to anything other than a single `true`/`false` value.
+Cursor fingerprints include this option, so pages cannot resume with a
+different report projection. The default grouped row and CSV shapes remain
+unchanged.
+
+`failureRunMin`/`failureRunMax` select retained 5xx records that belong to a
+contiguous failure run. Segment detection happens against the full retained
+sequence before the other selectors are applied; 4xx and sequence gaps break a
+segment. The minimum defaults to two when only a maximum is given. The same
+filters and bounds apply to `GET /api/audit`, and are echoed in the export.
 
 `scope=proof` is a separate chain-evidence projection for offline verification.
 The coordinator verifies the persisted SHA-256 chain, its retention anchor, and

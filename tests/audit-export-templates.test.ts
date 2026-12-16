@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { auditExportTemplateExecutionUrl, AUDIT_EXPORT_TEMPLATE_LIMITS, readAuditExportTemplates,
+  resolveAuditExportTemplate, updateAuditExportTemplates } from '../src/audit-export-templates';
+
+const now = Date.parse('2026-12-17T12:00:00.000Z');
+const output = { format: 'json', scope: 'statistics', groupBy: ['action'], includeOutcomeRates: true };
+const create = (overrides: Record<string, unknown> = {}) => ({ action: 'create', expectedStateRevision: 0,
+  id: 'failed-imports', name: 'Failed imports', output, filters: { action: 'POST /api/nodes/import', outcome: 'rejected',
+    lookbackDays: 3 }, ...overrides });
+
+test('export templates use bounded optimistic state and item revisions', () => {
+  assert.deepEqual(readAuditExportTemplates(null, now), {
+    state: { version: 1, revision: 0, templates: [] }, degraded: false,
+  });
+  const created = updateAuditExportTemplates(null, create(), now)!;
+  assert.equal(created.state.revision, 1);
+  assert.equal(created.result.template.revision, 1);
+  assert.equal(resolveAuditExportTemplate(created.state, 'failed-imports', now)?.name, 'Failed imports');
+  assert.equal(readAuditExportTemplates(created.state, now).degraded, false);
+  assert.throws(() => updateAuditExportTemplates(created.state, create({ id: 'stale' }), now), /状态版本冲突/);
+  assert.throws(() => updateAuditExportTemplates(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 2, id: 'failed-imports', name: 'Recent imports' }, now), /版本冲突/);
+  const updated = updateAuditExportTemplates(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', name: 'Recent failed imports' }, now + 1)!;
+  assert.equal(updated.state.revision, 2);
+  assert.equal(updated.result.template.revision, 2);
+  const deleted = updateAuditExportTemplates(updated.state, { action: 'delete', expectedStateRevision: 2,
+    expectedRevision: 2, id: 'failed-imports' }, now + 2)!;
+  assert.deepEqual(deleted.state.templates, []);
+  assert.equal(deleted.state.revision, 3);
+});
+
+test('corrupt template state is visible but cannot be overwritten', () => {
+  const malformed = { version: 1, revision: 4, templates: [{ id: 'bad', name: 'Bad', filters: {}, output,
+    revision: 1, createdAt: now, updatedAt: now, extra: true }] };
+  assert.equal(readAuditExportTemplates(malformed, now).degraded, true);
+  assert.throws(() => updateAuditExportTemplates(malformed, create({ expectedStateRevision: 4 }), now), /存储损坏/);
+});
+
+test('template execution freezes output settings and accepts only compatible narrowing filters', () => {
+  const created = updateAuditExportTemplates(null, create({ filters: { actionPrefix: 'POST /api/nodes', lookbackDays: 3 } }), now)!;
+  const url = auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&action=POST%20%2Fapi%2Fnodes%2Fimport&statusClass=4xx&lookbackDays=1'),
+    created.state, now);
+  assert.equal(url.pathname, '/api/audit/export');
+  assert.equal(url.searchParams.get('format'), 'json');
+  assert.equal(url.searchParams.get('scope'), 'statistics');
+  assert.equal(url.searchParams.get('groupBy'), 'action');
+  assert.equal(url.searchParams.get('includeOutcomeRates'), 'true');
+  assert.equal(url.searchParams.get('action'), 'POST /api/nodes/import');
+  assert.equal(url.searchParams.get('actionPrefix'), 'POST /api/nodes');
+  assert.equal(url.searchParams.get('statusClass'), '4xx');
+  assert.equal(url.searchParams.get('lookbackDays'), null);
+  assert.equal(url.searchParams.get('since'), new Date(now - 86_400_000).toISOString());
+  assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&action=POST%20%2Fapi%2Fsettings'),
+    created.state, now), /只能进一步收窄/);
+  assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&scope=entries'),
+    created.state, now), /执行参数无效/);
+  assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&id=failed-imports'),
+    created.state, now), /执行参数无效/);
+});
+
+test('template output validation rejects proof scope and incompatible aggregation options', () => {
+  for (const invalidOutput of [
+    { ...output, scope: 'proof' },
+    { ...output, scope: 'full' },
+    { ...output, scope: 'summary', includeOutcomeRates: false },
+    { ...output, groupBy: ['action', 'action'] },
+    { ...output, groupBy: ['outcome'] },
+    { ...output, groupBy: ['action', 'hour', 'status', 'day'] },
+  ]) {
+    assert.throws(() => updateAuditExportTemplates(null, create({ output: invalidOutput }), now), /内容无效/);
+  }
+});
+
+test('template count remains capped', () => {
+  let state: unknown = null;
+  for (let index = 0; index < AUDIT_EXPORT_TEMPLATE_LIMITS.templates; index++) {
+    const change = updateAuditExportTemplates(state, { action: 'create', expectedStateRevision: index,
+      id: `template-${index}`, name: `Template ${index}`, output: { format: 'csv', scope: 'summary', groupBy: null,
+        includeOutcomeRates: false } }, now + index);
+    assert.ok(change);
+    state = change.state;
+  }
+  assert.throws(() => updateAuditExportTemplates(state, { action: 'create', expectedStateRevision: 24,
+    id: 'over-limit', name: 'Over limit', output: { format: 'csv', scope: 'summary', groupBy: null,
+      includeOutcomeRates: false } }, now + 30), /数量已达上限/);
+});

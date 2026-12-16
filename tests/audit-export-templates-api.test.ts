@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { register } from 'node:module';
+import test from 'node:test';
+import type { Env } from '../src/types';
+import { auditExport } from '../src/audit-export';
+import { auditExportTemplateExecutionUrl, readAuditExportTemplates, updateAuditExportTemplates } from '../src/audit-export-templates';
+import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
+import { FINGERPRINT_VERSION } from '../src/parser';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:sockets') return {
+      url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true
+    };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { applicationFetch } = await import('../src/application');
+
+const secret = 'synthetic-audit-export-templates-secret-at-least-32-characters';
+const now = Date.now() - 60_000;
+function fixture(role: 'admin' | 'user') {
+  let state: unknown;
+  let log = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
+  const events: AdminAuditEvent[] = [];
+  const env = { SESSION_SECRET: secret, CLOUD: {
+    auditExportTemplates: async () => readAuditExportTemplates(state, now),
+    updateAuditExportTemplates: async (command: unknown) => {
+      const change = updateAuditExportTemplates(state, command, now);
+      if (change) state = structuredClone(change.state);
+      return change;
+    },
+    executeAuditExportTemplate: async (url: URL) => auditExport(log,
+      auditExportTemplateExecutionUrl(url, state, now), now),
+    recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event, now); },
+  }, DB: { prepare(sql: string) {
+    const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
+      if (sql.startsWith('SELECT id,username,role,session_version FROM users')) return { id: 'private-id', username: 'private-user', role, session_version: 'v1' };
+      if (sql === 'SELECT value FROM settings WHERE key=?') return { value: JSON.stringify(FINGERPRINT_VERSION) };
+      if (sql === 'SELECT 1 FROM users LIMIT 1') return { '1': 1 };
+      throw new Error('UNEXPECTED_D1');
+    } }; return statement;
+  } } } as unknown as Env;
+  const payload = Buffer.from(JSON.stringify({ id: 'private-id', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
+  const cookie = `__Host-subhub_panel=${payload}.${createHmac('sha256', secret).update(payload).digest('hex')}`;
+  const request = (path: string, data: unknown, authenticated = true) => applicationFetch(new Request('https://panel.invalid' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://panel.invalid', ...(authenticated ? { Cookie: cookie } : {}) },
+    body: JSON.stringify(data),
+  }), env);
+  const read = (path: string, authenticated = true) => applicationFetch(new Request('https://panel.invalid' + path, {
+    headers: authenticated ? { Cookie: cookie } : {},
+  }), env);
+  return { env, events, request, read };
+}
+
+test('export templates are admin-only and downloaded with immutable settings and integrity headers', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  assert.equal((await admin.read('/api/audit/export-templates', false)).status, 401);
+  assert.equal((await user.read('/api/audit/export-templates')).status, 403);
+  assert.equal((await user.request('/api/audit/export-templates', {})).status, 403);
+
+  const created = await admin.request('/api/audit/export-templates', { action: 'create', expectedStateRevision: 0,
+    id: 'failed-imports', name: 'Failed imports', output: { format: 'json', scope: 'statistics', groupBy: ['action'],
+      includeOutcomeRates: true }, filters: { action: 'POST /api/nodes/import', outcome: 'rejected', lookbackDays: 3 } });
+  assert.equal(created.status, 200, await created.clone().text());
+  assert.equal((await created.json() as any).state.revision, 1);
+
+  const download = await admin.read('/api/audit/export-templates/execute?id=failed-imports&statusClass=4xx');
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('Content-Disposition') || '', /subhub-audit-failed-imports\.json/);
+  assert.equal(download.headers.get('X-Subhub-Audit-Bytes'), String(Buffer.byteLength(await download.clone().text())));
+  assert.match(download.headers.get('X-Subhub-Audit-SHA256') || '', /^[a-f0-9]{64}$/);
+  const report = await download.json() as any;
+  assert.equal(report.scope, 'retained_admin_operations');
+  assert.deepEqual(report.filters, { action: 'POST /api/nodes/import', outcome: 'rejected', since: new Date(now - 3 * 86_400_000).toISOString(),
+    statusClass: '4xx' });
+  assert.ok(admin.events.some(event => event.action === 'POST /api/audit/export-templates' && event.status === 200));
+  assert.ok(admin.events.some(event => event.action === 'GET /api/audit/export-templates/execute' && event.status === 200));
+});
+
+test('execution rejects attempts to override a template or broaden its filters', async () => {
+  const admin = fixture('admin');
+  const created = await admin.request('/api/audit/export-templates', { action: 'create', expectedStateRevision: 0,
+    id: 'failed-imports', name: 'Failed imports', output: { format: 'csv', scope: 'summary', groupBy: null,
+      includeOutcomeRates: false }, filters: { status: 422 } });
+  assert.equal(created.status, 200, await created.clone().text());
+  assert.equal((await admin.read('/api/audit/export-templates/execute?id=failed-imports&format=json')).status, 400);
+  assert.equal((await admin.read('/api/audit/export-templates/execute?id=failed-imports&status=500')).status, 400);
+  assert.equal((await admin.read('/api/audit/export-templates/execute?id=failed-imports&groupBy=action')).status, 400);
+  assert.equal((await admin.read('/api/audit/export-templates/execute?id=missing')).status, 404);
+  assert.equal((await admin.read('/api/audit/export-templates/execute?id=failed-imports&id=failed-imports')).status, 400);
+});
+
+test('template CRUD returns stale revisions as conflicts', async () => {
+  const admin = fixture('admin');
+  const body = { action: 'create', expectedStateRevision: 0, id: 'report', name: 'Report',
+    output: { format: 'csv', scope: 'summary', groupBy: null, includeOutcomeRates: false } };
+  const created = await admin.request('/api/audit/export-templates', body);
+  assert.equal(created.status, 200, await created.clone().text());
+  assert.equal((await admin.request('/api/audit/export-templates', { ...body, id: 'stale' })).status, 409);
+  assert.equal((await admin.request('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 2, id: 'report', name: 'Stale report' })).status, 409);
+});

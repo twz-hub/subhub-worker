@@ -64,6 +64,30 @@ test('audit export requires admin, is bounded and returns download headers witho
   assert.equal((await admin.request('/api/audit/export', false)).status, 401);
 });
 
+test('hourly grouped audit export is available through the authenticated download route', async () => {
+  const admin = fixture('admin');
+  const response = await admin.request('/api/audit/export?scope=statistics&groupBy=hour&format=json');
+  assert.equal(response.status, 200);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.equal(response.headers.get('X-Subhub-Audit-SHA256'), createHash('sha256').update(bytes).digest('hex'));
+  const report = JSON.parse(bytes.toString('utf8'));
+  const expectedHour = `${admin.log.entries[0].at.slice(0, 13)}:00:00.000Z`;
+  assert.deepEqual(report.statistics, [{ dimension: 'hour', hour: expectedHour, count: 1 }]);
+  assert.deepEqual(admin.events, [{ action: 'GET /api/audit/export', status: 200 }]);
+});
+
+test('grouped audit downloads expose explicitly requested outcome rates and reject invalid projections', async () => {
+  const admin = fixture('admin');
+  const response = await admin.request('/api/audit/export?scope=statistics&groupBy=action&includeOutcomeRates=true');
+  assert.equal(response.status, 200);
+  const report = JSON.parse(await response.text());
+  assert.equal(report.includeOutcomeRates, true);
+  assert.deepEqual(report.statistics, [{ dimension: 'action', action: 'POST /api/retention', count: 1,
+    success: 1, rejected: 0, failed: 0, total: 1, successRatePercentage: 100,
+    rejectedRatePercentage: 0, failedRatePercentage: 0 }]);
+  assert.equal((await admin.request('/api/audit/export?scope=statistics&groupBy=outcome&includeOutcomeRates=true')).status, 400);
+});
+
 test('audit trend endpoint is admin-only, validates filters and exports integrity-checked reports', async () => {
   const admin = fixture('admin');
   const reportResponse = await admin.request('/api/audit/trends?bucket=day&periods=1&compare=previous');

@@ -22,6 +22,7 @@ import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, Au
 import type { AuditFilterPresetShareListQuery, auditFilterPresetShareListing, createAuditFilterPresetShare,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, AuditFilterPresetShareUpdateResult } from './audit-filter-preset-shares';
 import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
+import type { readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
@@ -360,6 +361,9 @@ export interface CloudRuntime {
   adminAuditLog?(url: URL): Promise<Record<string, unknown>> | Record<string, unknown>;
   verifyAuditChain?(range?: AuditChainVerificationRange): Promise<AuditChainVerificationReport>;
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
+  auditExportTemplates?(): Promise<ReturnType<typeof readAuditExportTemplates>>;
+  updateAuditExportTemplates?(command: unknown): Promise<ReturnType<typeof updateAuditExportTemplates> | null>;
+  executeAuditExportTemplate?(url: URL): Promise<ReturnType<typeof auditExport>>;
   auditTrends?(query: AuditTrendQuery): Promise<ReturnType<typeof auditTrendReport>>;
   downloadAuditTrends?(query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv'): Promise<ReturnType<typeof auditTrendDownload>>;
   auditTrendProfiles?(): Promise<ReturnType<typeof readAuditTrendProfiles>>;

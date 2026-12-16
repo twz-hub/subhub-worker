@@ -128,17 +128,35 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.deepEqual([selectedStatistics.offset, selectedStatistics.limit, selectedStatistics.nextOffset], [0, 32, null]);
   assert.deepEqual(selectedStatistics.filters, { days: 2, profileIds: ['failed-imports', 'missing'],
     minMatchingEntries: 1, maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null,
-    minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
+    minFailedEntries: null, minFailureRatePercentage: null, minReliabilityScore: null, statusClass: null,
+    minStatusEntries: null, partial: null,
     trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, trendMethod: 'endpoints',
     anomalyDirection: null, anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
-    minAnomalies: null, minCompleteDays: null,
+    minAnomalies: null, minCompleteDays: null, dailyRateOutcome: null, dailyRateMinPercentage: null, dailyRateMinDays: null,
     sortBy: null, order: null,
     offset: 0, limit: 32, view: null });
+  const scoreFiltered = await admin.read('/api/audit/trends/profiles/statistics?days=2&minReliabilityScore=0');
+  assert.equal(scoreFiltered.status, 200);
+  const scoreFilteredReport = await scoreFiltered.json() as any;
+  assert.equal(scoreFilteredReport.filters.minReliabilityScore, 0);
+  assert.deepEqual(scoreFilteredReport.statistics, []);
   const coverageFiltered = await admin.read('/api/audit/trends/profiles/statistics?days=2&minCompleteDays=2');
   assert.equal(coverageFiltered.status, 200);
   const coverageReport = await coverageFiltered.json() as any;
   assert.equal(coverageReport.filters.minCompleteDays, 2);
   assert.deepEqual(coverageReport.statistics.map((item: any) => item.id), ['failed-imports']);
+  const dailyRateResponse = await admin.read('/api/audit/trends/profiles/statistics?days=2&dailyRateOutcome=rejected&dailyRateMinPercentage=50&dailyRateMinDays=1');
+  assert.equal(dailyRateResponse.status, 200);
+  const dailyRateReport = await dailyRateResponse.json() as any;
+  assert.deepEqual([dailyRateReport.filters.dailyRateOutcome, dailyRateReport.filters.dailyRateMinPercentage,
+    dailyRateReport.filters.dailyRateMinDays], ['rejected', 50, 1]);
+  assert.deepEqual(dailyRateReport.statistics, []);
+  const dailyRateCsv = await admin.read(
+    '/api/audit/trends/profiles/statistics?days=2&dailyRateOutcome=rejected&dailyRateMinPercentage=50&dailyRateMinDays=1&format=csv&view=daily');
+  assert.equal(dailyRateCsv.status, 200);
+  assert.match(await dailyRateCsv.text(), /dailyRateOutcome/);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?dailyRateOutcome=failed')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?days=2&dailyRateOutcome=failed&dailyRateMinPercentage=50&dailyRateMinDays=3')).status, 400);
   const zeroCoverageThreshold = await admin.read('/api/audit/trends/profiles/statistics?days=2&minCompleteDays=0');
   assert.equal(zeroCoverageThreshold.status, 200);
   assert.deepEqual(((await zeroCoverageThreshold.json() as any).statistics.map((item: any) => item.id)), ['failed-imports']);

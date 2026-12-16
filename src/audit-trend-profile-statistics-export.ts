@@ -8,6 +8,7 @@ type StatisticsRecord = Record<string, unknown> & {
   id: string;
   name: string;
   dailyTrend: Record<string, unknown> & { series: Array<Record<string, unknown>> };
+  reliabilityScore?: Record<string, unknown> & { score: number | null };
 };
 
 type StatisticsReport = Record<string, unknown> & {
@@ -27,6 +28,7 @@ function validReport(input: unknown): input is StatisticsReport {
     if (!isRecord(profile) || typeof profile.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(profile.id) ||
         seen.has(profile.id) || typeof profile.name !== 'string' || profile.name.length > 80 ||
         /[\u0000-\u001f\u007f]/.test(profile.name) || !isRecord(profile.dailyTrend) ||
+        profile.reliabilityScore !== undefined && !validReliabilityScore(profile.reliabilityScore) ||
         !Array.isArray(profile.dailyTrend.series) || profile.dailyTrend.series.length > 30) return false;
     seen.add(profile.id);
     let previousDay = -1;
@@ -64,6 +66,24 @@ function validDimensionCounts(value: unknown[], keyPattern: RegExp): value is Ar
   return true;
 }
 
+function validReliabilityScore(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const sampleEntries = value.sampleEntries;
+  const completeDays = value.completeDays;
+  if (typeof sampleEntries !== 'number' || typeof completeDays !== 'number') return false;
+  if (!isRecord(value) || Object.keys(value).sort().join(',') !== 'completeDays,confidence,from,reason,sampleEntries,score,through' ||
+      value.score !== null && (typeof value.score !== 'number' || !Number.isFinite(value.score) || value.score < 0 || value.score > 100) ||
+      !Number.isSafeInteger(sampleEntries) || sampleEntries < 0 || sampleEntries > 200 ||
+      !Number.isSafeInteger(completeDays) || completeDays < 0 || completeDays > 30 ||
+      !['high', 'medium', 'insufficient'].includes(String(value.confidence)) ||
+      ![null, 'insufficient_complete_days', 'insufficient_samples', 'no_samples'].includes(value.reason as null | string) ||
+      value.from !== null && (typeof value.from !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value.from)) ||
+      value.through !== null && (typeof value.through !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value.through))) return false;
+  if (value.score === null) return value.confidence === 'insufficient' && value.reason !== null;
+  return value.reason === null && completeDays >= 3 && sampleEntries >= 10 &&
+    (value.confidence === 'high' ? sampleEntries >= 50 : value.confidence === 'medium' && sampleEntries < 50);
+}
+
 function csvCell(value: unknown): string {
   const text = value === null || value === undefined ? '' : typeof value === 'string' ? value : JSON.stringify(value);
   const safe = typeof value === 'string' && /^[\u0000-\u0020\uFEFF]*[=+@-]/.test(text) ? `'${text}` : text;
@@ -83,6 +103,7 @@ function statisticsManifest(input: StatisticsReport, view: AuditTrendProfileStat
 function profileProjection(profile: StatisticsRecord, view: AuditTrendProfileStatisticsView): Record<string, unknown> {
   if (view === 'full') return profile;
   if (view === 'changes') return { id: profile.id, name: profile.name, revision: profile.revision,
+    ...(profile.reliabilityScore === undefined ? {} : { reliabilityScore: profile.reliabilityScore }),
     changes: profileDailyChanges(profile) };
   if (view === 'summary') {
     const { lastMatch: _lastMatch, dailyTrend, ...metadata } = profile;
@@ -90,6 +111,7 @@ function profileProjection(profile: StatisticsRecord, view: AuditTrendProfileSta
     return { ...metadata, dailyTrend: dailyMetadata };
   }
   return { id: profile.id, name: profile.name, revision: profile.revision, partial: profile.partial,
+    ...(profile.reliabilityScore === undefined ? {} : { reliabilityScore: profile.reliabilityScore }),
     dailyTrend: profile.dailyTrend,
     ...(profile.anomalies === undefined ? {} : { anomalies: profile.anomalies }),
     ...(profile.anomalyAssessment === undefined ? {} : { anomalyAssessment: profile.anomalyAssessment }) };
@@ -163,6 +185,7 @@ export function auditTrendProfileStatisticsDownload(
 
   const columns = ['record_type', 'generated_at', 'scope', 'state_revision', 'audit_retained_entries', 'degraded', 'filters',
     'export_manifest', 'profile_id', 'profile_name', 'profile_revision', 'matching_entries', 'failure_rate_percentage',
+    'reliability_score', 'score_sample_entries', 'score_complete_days', 'score_confidence', 'score_reason', 'score_from', 'score_through',
     'partial', 'window', 'daily_window', 'by_outcome',
     'by_status', 'last_match', 'coverage', 'trend_evaluation', 'period', 'period_from', 'period_through', 'total',
     'daily_outcome', 'daily_status', 'daily_action', 'daily_partial', 'daily_coverage', 'anomalies', 'anomaly_assessment',
@@ -177,7 +200,13 @@ export function auditTrendProfileStatisticsDownload(
     if (view === 'changes') {
       const changes = profile.changes as Array<Record<string, unknown>>;
       return [row({ record_type: 'profile', profile_id: profile.id, profile_name: profile.name,
-        profile_revision: profile.revision }), ...changes.map(change => row({ record_type: 'change',
+        profile_revision: profile.revision, reliability_score: (profile.reliabilityScore as Record<string, unknown> | undefined)?.score,
+        score_sample_entries: (profile.reliabilityScore as Record<string, unknown> | undefined)?.sampleEntries,
+        score_complete_days: (profile.reliabilityScore as Record<string, unknown> | undefined)?.completeDays,
+        score_confidence: (profile.reliabilityScore as Record<string, unknown> | undefined)?.confidence,
+        score_reason: (profile.reliabilityScore as Record<string, unknown> | undefined)?.reason,
+        score_from: (profile.reliabilityScore as Record<string, unknown> | undefined)?.from,
+        score_through: (profile.reliabilityScore as Record<string, unknown> | undefined)?.through }), ...changes.map(change => row({ record_type: 'change',
         profile_id: profile.id, profile_name: profile.name, previous_period: change.previousPeriod,
         current_period: change.currentPeriod, previous_total: change.previousTotal, current_total: change.currentTotal,
         delta_total: change.deltaTotal, delta_by_outcome: change.deltaByOutcome,
@@ -187,6 +216,13 @@ export function auditTrendProfileStatisticsDownload(
     return [row({ record_type: 'profile', profile_id: profile.id, profile_name: profile.name, profile_revision: profile.revision,
       matching_entries: profile.matchingEntries, partial: profile.partial, window: profile.window,
       failure_rate_percentage: profile.failureRatePercentage,
+      reliability_score: (profile.reliabilityScore as Record<string, unknown> | undefined)?.score,
+      score_sample_entries: (profile.reliabilityScore as Record<string, unknown> | undefined)?.sampleEntries,
+      score_complete_days: (profile.reliabilityScore as Record<string, unknown> | undefined)?.completeDays,
+      score_confidence: (profile.reliabilityScore as Record<string, unknown> | undefined)?.confidence,
+      score_reason: (profile.reliabilityScore as Record<string, unknown> | undefined)?.reason,
+      score_from: (profile.reliabilityScore as Record<string, unknown> | undefined)?.from,
+      score_through: (profile.reliabilityScore as Record<string, unknown> | undefined)?.through,
       daily_window: dailyTrend.window, by_outcome: profile.byOutcome, by_status: profile.byStatus,
       last_match: profile.lastMatch, coverage: profile.coverage, trend_evaluation: profile.trendEvaluation,
       anomalies: profile.anomalies, anomaly_assessment: profile.anomalyAssessment }),

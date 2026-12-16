@@ -8,6 +8,8 @@
 
 管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`after=<递增ID>`、`around=<保留审计ID>`、含首尾的 `idFrom`/`idThrough=<正安全整数>` 历史序号范围、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>`、`status=100..599` 和 `outcome=success|rejected|failed`。未知参数、重复参数、零/超出安全整数及逆序范围会被拒绝。历史范围与动作/状态/时间筛选先取交集，再应用游标分页和统计；只作用于当前保留样本，不恢复已经淘汰的记录。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
 
+查询和导出可加 `failureRunMin=1..200`、`failureRunMax=1..200`，从筛选前的完整保留序列找出相邻审计 ID 的连续 HTTP 5xx 段，再把符合长度条件的记录与其他筛选取交集。只给 `failureRunMax` 时 `failureRunMin` 默认 2；未提供两项时不应用该筛选。HTTP 4xx、其他非失败事件和 ID 缺口会中断一段，缺口两侧不会拼成连续段。随后应用的动作/时间/状态筛选可使返回子集不再连续，这是因为段识别始终按筛选前的证据完成。匹配数、分页及导出 filters 均使用同一筛选结果。
+
 管理员可用 `GET /api/audit/filter-presets` 读取有界预设状态；首次读取返回空 v1 状态。`POST /api/audit/filter-presets` 直接接收变更命令。例如：
 
 ```json
@@ -78,6 +80,8 @@ retained entry is due to expire within that window and does not change cleanup.
 `recentActivity.since` 和 `recentActivity.until` 为包含两端的 UTC 毫秒时间，可直接用作 `GET /api/audit/export` 的同名参数。保留记录不变时，导出的 `count`、`summary.byOutcome` 和 `summary.byAction` 分别与这三项统计一致。两次请求间仍可能发生容量淘汰，时间范围不会冻结记录。
 
 二十一期新增 `retention.sequenceGaps`，按审计 ID 升序扫描当前规范化保留项，仅统计相邻保留 ID 之间的间隔。`adjacentGapCount` 为存在间隔的相邻对数量；`omittedIdCount` 为这些 ID 差中间的 ID 数量总和；`largestGap` 为最大的相邻 ID 差（没有间隔时为 `null`）。不推断第一个保留 ID 之前或最后一个之后的间隔。该摘要不受查询筛选、游标或分页影响，且只描述最多 200 条当前保留记录。间隔可能由七天留存淘汰、容量截断或非审计操作造成，不能证明日志丢失或完整性。
+
+审计查询和导出还可用 `gap=before|after|either` 选取内部序号缺口两侧的保留事件。`gapMinMissing` 和 `gapMaxMissing` 可共同形成包含两端的缺失序号数量范围，也可分别使用；只给最大值时最小值默认为 1。两者均要求正十进制安全整数，最大值不能小于最小值，且必须搭配 `gap`。比如 `gap=either&gapMinMissing=2&gapMaxMissing=5` 仅选取恰好缺少 2–5 个 ID 的相邻保留事件。缺口基于筛选前的全部保留样本识别，再与时间、动作、状态、结果及 ID 范围求交集；因此其他条件不会拼造缺口。该筛选不判断缺失原因，也不推断首条或末条记录之外的序号。
 
 若 `expiringThrough` 有值，可将它作为 `GET /api/audit/export?until=<时间>` 的截止时间。只传 `until` 且保留记录未变时，导出的 `summary.byAction` 与 `retention.expiringByAction` 一致。可叠加 `action` 只下载一种操作。`nextExpiryAt` 表示全局最早清理时间；`expiryByAction[].nextExpiryAt` 表示对应动作最早清理时间，用作全局截止时间会选到其他记录。两次请求间仍可能发生过期或容量淘汰。
 
