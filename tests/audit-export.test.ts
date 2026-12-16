@@ -697,3 +697,61 @@ test('audit export retains only the bounded seven-day evidence window', () => {
   assert.equal(exported.count, 200);
   assert.equal(exported.entries[0].id, 7);
 });
+
+test('grouped report exports can include outcome counts and per-group rates in every format', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 2_000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 500 }, now - 1_000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 403 }, now);
+  const jsonUrl = new URL('https://panel.invalid/api/audit/export?scope=statistics&groupBy=action&includeOutcomeRates=true');
+  const json = JSON.parse(auditExport(state, jsonUrl, now).text);
+  assert.equal(json.includeOutcomeRates, true);
+  assert.deepEqual(json.statistics, [
+    { dimension: 'action', action: 'POST /api/restore', count: 1, success: 0, rejected: 1, failed: 0, total: 1,
+      successRatePercentage: 0, rejectedRatePercentage: 100, failedRatePercentage: 0 },
+    { dimension: 'action', action: 'POST /api/settings', count: 2, success: 1, rejected: 0, failed: 1, total: 2,
+      successRatePercentage: 50, rejectedRatePercentage: 0, failedRatePercentage: 50 },
+  ]);
+
+  const ndjsonUrl = new URL(jsonUrl);
+  ndjsonUrl.searchParams.set('format', 'ndjson');
+  const lines = auditExport(state, ndjsonUrl, now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(lines[0].includeOutcomeRates, true);
+  assert.deepEqual(lines.slice(1).map((line: { type: string; failedRatePercentage: number }) => line),
+    json.statistics.map((statistic: object) => ({ type: 'statistic', ...statistic })));
+
+  const csvUrl = new URL(jsonUrl);
+  csvUrl.searchParams.set('format', 'csv');
+  const rows = auditExport(state, csvUrl, now).text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.equal(rows.every(row => row.length === rows[0].length), true);
+  assert.ok(rows[0].includes('stat_success_rate_percentage'));
+  assert.deepEqual(rows.slice(2).map(row => [row[rows[0].indexOf('stat_action')],
+    row[rows[0].indexOf('stat_success_rate_percentage')], row[rows[0].indexOf('stat_rejected_rate_percentage')],
+    row[rows[0].indexOf('stat_failed_rate_percentage')]]), [
+    ['POST /api/restore', '0', '100', '0'], ['POST /api/settings', '50', '0', '50'],
+  ]);
+
+  for (const query of ['includeOutcomeRates=true', 'scope=full&includeOutcomeRates=true&groupBy=action',
+    'scope=statistics&includeOutcomeRates=yes&groupBy=action', 'scope=statistics&includeOutcomeRates=true&groupBy=outcome']) {
+    assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?${query}`), now), /审计导出/);
+  }
+});
+
+test('paged outcome-rate reports bind their cursor to the exported metrics', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 2_000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now - 1_000);
+  state = appendAuditLog(state, { action: 'POST /api/nodes/clear', status: 403 }, now);
+  const firstUrl = new URL('https://panel.invalid/api/audit/export?scope=statistics&groupBy=action&includeOutcomeRates=true&pageSize=1');
+  const first = JSON.parse(auditExport(state, firstUrl, now).text);
+  assert.equal(first.statistics.length, 1);
+  assert.equal(first.statistics[0].total, 1);
+  assert.equal(first.pagination.hasMore, true);
+  const nextUrl = new URL(firstUrl);
+  nextUrl.searchParams.set('cursor', first.pagination.nextCursor);
+  const next = JSON.parse(auditExport(state, nextUrl, now).text);
+  assert.equal(next.statistics.length, 1);
+  assert.equal(next.statistics[0].total, 1);
+  nextUrl.searchParams.set('includeOutcomeRates', 'false');
+  assert.throws(() => auditExport(state, nextUrl, now), /游标与查询不匹配/);
+});

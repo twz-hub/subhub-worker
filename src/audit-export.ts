@@ -56,6 +56,9 @@ interface AuditStatisticsRow {
   rejected?: number;
   failed?: number;
   total?: number;
+  successRatePercentage?: number;
+  rejectedRatePercentage?: number;
+  failedRatePercentage?: number;
 }
 
 const auditStatisticsDimensions = ['action', 'status', 'outcome', 'day', 'hour'] as const;
@@ -73,16 +76,20 @@ function parseAuditStatisticsGrouping(url: URL, scope: string): AuditStatisticsD
   return auditStatisticsDimensions.filter(dimension => requested.includes(dimension));
 }
 
-function groupedAuditStatisticsRows(entries: AuditEntry[], groupBy: AuditStatisticsDimension[]): AuditStatisticsRow[] {
-  const groups = new Map<string, AuditStatisticsRow>();
+function groupedAuditStatisticsRows(entries: AuditEntry[], groupBy: AuditStatisticsDimension[], includeOutcomeRates: boolean): AuditStatisticsRow[] {
+  const groups = new Map<string, AuditStatisticsRow & { counts: { success: number; rejected: number; failed: number } }>();
   for (const entry of entries) {
     const dimensions = { action: entry.action, status: entry.status, outcome: entry.outcome, day: entry.at.slice(0, 10),
       hour: `${entry.at.slice(0, 13)}:00:00.000Z` };
     const key = JSON.stringify(groupBy.map(dimension => dimensions[dimension]));
     const group = groups.get(key);
-    if (group) group.count = (group.count ?? 0) + 1;
-    else groups.set(key, { dimension: groupBy.join('_'), ...Object.fromEntries(groupBy.map(dimension =>
-      [dimension, dimensions[dimension]])), count: 1 });
+    if (group) {
+      group.count = (group.count ?? 0) + 1;
+      group.counts[entry.outcome]++;
+    } else groups.set(key, { dimension: groupBy.join('_'), ...Object.fromEntries(groupBy.map(dimension =>
+      [dimension, dimensions[dimension]])), count: 1,
+      counts: { success: Number(entry.outcome === 'success'), rejected: Number(entry.outcome === 'rejected'),
+        failed: Number(entry.outcome === 'failed') } });
   }
   return [...groups.values()].sort((first, second) => {
     for (const dimension of groupBy) {
@@ -91,7 +98,11 @@ function groupedAuditStatisticsRows(entries: AuditEntry[], groupBy: AuditStatist
       if (firstValue > secondValue) return 1;
     }
     return 0;
-  });
+  }).map(({ counts, ...row }) => includeOutcomeRates ? { ...row, success: counts.success, rejected: counts.rejected,
+    failed: counts.failed, total: row.count,
+    successRatePercentage: Math.round(counts.success * 10_000 / row.count!) / 100,
+    rejectedRatePercentage: Math.round(counts.rejected * 10_000 / row.count!) / 100,
+    failedRatePercentage: Math.round(counts.failed * 10_000 / row.count!) / 100 } : row);
 }
 
 export interface AuditChainProofExport {
@@ -167,7 +178,7 @@ function decodeAuditExportCursor(value: string): AuditExportCursor {
 function exportSelectorUrl(url: URL): URL {
   const selector = new URL(url.origin + url.pathname);
   url.searchParams.forEach((value, key) => {
-    if (key !== 'cursor' && key !== 'pageSize' && key !== 'groupBy') selector.searchParams.append(key, value);
+    if (key !== 'cursor' && key !== 'pageSize' && key !== 'groupBy' && key !== 'includeOutcomeRates') selector.searchParams.append(key, value);
   });
   return selector;
 }
@@ -291,6 +302,12 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
     return auditChainProofExport(format, proof, nowMs);
   }
   const groupBy = parseAuditStatisticsGrouping(url, scope);
+  const outcomeRateValues = url.searchParams.getAll('includeOutcomeRates');
+  const includeOutcomeRates = outcomeRateValues[0] === 'true';
+  if (outcomeRateValues.length > 1 || outcomeRateValues.length === 1 && outcomeRateValues[0] !== 'true' && outcomeRateValues[0] !== 'false' ||
+      outcomeRateValues.length > 0 && (scope !== 'statistics' || groupBy === null || groupBy.includes('outcome'))) {
+    throw new PublicError('审计导出结果率参数无效');
+  }
   const pageSizeText = pageSizeValues[0] ?? null;
   if (pageSizeText !== null && !/^(?:[1-9]|[1-9]\d|100)$/.test(pageSizeText)) {
     throw new PublicError('审计导出分页参数无效');
@@ -318,30 +335,35 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
   const computedSummary = summarizeAuditEntries(entries);
   const summary = scope === 'entries' || scope === 'statistics' ? undefined : computedSummary;
   const statistics = scope === 'statistics' ? groupBy === null
-    ? auditStatisticsRows(computedSummary) : groupedAuditStatisticsRows(entries, groupBy) : undefined;
+    ? auditStatisticsRows(computedSummary) : groupedAuditStatisticsRows(entries, groupBy, includeOutcomeRates) : undefined;
   const includesHour = groupBy?.includes('hour') ?? false;
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: AUDIT_MAX_ENTRIES, retentionDays: AUDIT_RETENTION_MS / 86_400_000, count: entries.length, completeHistory: false,
     ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters: selected.filters, summary,
+    ...(includeOutcomeRates ? { includeOutcomeRates: true } : {}),
     ...(page === null ? {} : { pagination: page }) };
   const rows = scope === 'summary' || scope === 'statistics' ? undefined : entries;
   if (format === 'csv') {
     const columns = ['record_type', 'version', 'generated_at', 'scope', 'count', 'complete_history', 'filters', 'summary',
       'entry_id', 'entry_at', 'action', 'status', 'actor', 'outcome', 'stat_dimension', 'stat_action', 'stat_status',
       'stat_outcome', 'stat_day', 'stat_count', 'stat_success', 'stat_rejected', 'stat_failed', 'stat_total'];
+    const rateColumns = includeOutcomeRates ? ['stat_success_rate_percentage', 'stat_rejected_rate_percentage',
+      'stat_failed_rate_percentage'] : [];
+    columns.push(...rateColumns);
     if (includesHour) columns.push('stat_hour');
     if (page !== null) columns.push('pagination');
     const row = (values: unknown[]) => values.map(auditCsvCell).join(',') + '\r\n';
     const metadataRow = ['metadata', metadata.version, metadata.generatedAt, metadata.scope, metadata.count,
-      metadata.completeHistory, metadata.filters, metadata.summary, ...Array(16).fill(null),
+      metadata.completeHistory, metadata.filters, metadata.summary, ...Array(16 + rateColumns.length).fill(null),
       ...(includesHour ? [null] : []),
       ...(page === null ? [] : [metadata.pagination])];
     const entryRows = (rows ?? []).map(entry => ['entry', null, null, null, null, null, null, null,
-      entry.id, entry.at, entry.action, entry.status, entry.actor, entry.outcome, ...Array(10).fill(null),
+      entry.id, entry.at, entry.action, entry.status, entry.actor, entry.outcome, ...Array(10 + rateColumns.length).fill(null),
       ...(page === null ? [] : [null])]);
     const statisticRows = (statistics ?? []).map(statistic => ['statistic', null, null, null, null, null, null, null,
       null, null, null, null, null, null, statistic.dimension, statistic.action, statistic.status,
       statistic.outcome, statistic.day, statistic.count, statistic.success, statistic.rejected, statistic.failed, statistic.total,
+      ...(includeOutcomeRates ? [statistic.successRatePercentage, statistic.rejectedRatePercentage, statistic.failedRatePercentage] : []),
       ...(includesHour ? [statistic.hour] : []),
       ...(page === null ? [] : [null])]);
     const text = '\uFEFF' + row(columns) + row(metadataRow) + [...entryRows, ...statisticRows].map(row).join('');

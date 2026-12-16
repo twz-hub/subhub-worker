@@ -76,6 +76,18 @@ test('hourly grouped audit export is available through the authenticated downloa
   assert.deepEqual(admin.events, [{ action: 'GET /api/audit/export', status: 200 }]);
 });
 
+test('grouped audit downloads expose explicitly requested outcome rates and reject invalid projections', async () => {
+  const admin = fixture('admin');
+  const response = await admin.request('/api/audit/export?scope=statistics&groupBy=action&includeOutcomeRates=true');
+  assert.equal(response.status, 200);
+  const report = JSON.parse(await response.text());
+  assert.equal(report.includeOutcomeRates, true);
+  assert.deepEqual(report.statistics, [{ dimension: 'action', action: 'POST /api/retention', count: 1,
+    success: 1, rejected: 0, failed: 0, total: 1, successRatePercentage: 100,
+    rejectedRatePercentage: 0, failedRatePercentage: 0 }]);
+  assert.equal((await admin.request('/api/audit/export?scope=statistics&groupBy=outcome&includeOutcomeRates=true')).status, 400);
+});
+
 test('audit trend endpoint is admin-only, validates filters and exports integrity-checked reports', async () => {
   const admin = fixture('admin');
   const reportResponse = await admin.request('/api/audit/trends?bucket=day&periods=1&compare=previous');

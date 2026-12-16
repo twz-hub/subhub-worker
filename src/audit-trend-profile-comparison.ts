@@ -56,6 +56,31 @@ interface ComparisonPeriod {
 type ComparisonGroup = { key: string; leftCount: number; rightCount: number; deltaCount: number | null;
   leftRatePercentage?: number | null; rightRatePercentage?: number | null; deltaPercentagePoints?: number | null };
 
+type ProfileDifferenceField = keyof AuditTrendProfile['query'];
+type ProfileDifferenceCategory = 'window' | 'action' | 'outcome' | 'status' | 'comparison' | 'breakdown';
+type ProfileDifference = { field: ProfileDifferenceField; category: ProfileDifferenceCategory;
+  appliedDuringComparison: boolean; relation: 'left_only' | 'right_only' | 'changed' | 'set_membership';
+  leftValue: unknown; rightValue: unknown; leftOnly?: unknown[]; rightOnly?: unknown[]; shared?: unknown[] };
+
+const PROFILE_DIFFERENCE_FIELDS: Array<{ field: ProfileDifferenceField; category: ProfileDifferenceCategory;
+  appliedDuringComparison: boolean }> = [
+  { field: 'bucket', category: 'window', appliedDuringComparison: false },
+  { field: 'periods', category: 'window', appliedDuringComparison: false },
+  { field: 'action', category: 'action', appliedDuringComparison: true },
+  { field: 'actions', category: 'action', appliedDuringComparison: true },
+  { field: 'actionPrefix', category: 'action', appliedDuringComparison: true },
+  { field: 'outcome', category: 'outcome', appliedDuringComparison: true },
+  { field: 'outcomes', category: 'outcome', appliedDuringComparison: true },
+  { field: 'status', category: 'status', appliedDuringComparison: true },
+  { field: 'statuses', category: 'status', appliedDuringComparison: true },
+  { field: 'statusClass', category: 'status', appliedDuringComparison: true },
+  { field: 'compare', category: 'comparison', appliedDuringComparison: false },
+  { field: 'deltaDirection', category: 'comparison', appliedDuringComparison: false },
+  { field: 'minDelta', category: 'comparison', appliedDuringComparison: false },
+  { field: 'seriesBy', category: 'breakdown', appliedDuringComparison: false },
+  { field: 'seriesLimit', category: 'breakdown', appliedDuringComparison: false },
+];
+
 export interface AuditTrendProfileComparisonReport {
   version: 1;
   scope: 'retained_audit_trend_profile_comparison';
@@ -70,6 +95,7 @@ export interface AuditTrendProfileComparisonReport {
   stateRevision: number;
   partial: boolean;
   sides: { left: ComparisonSide; right: ComparisonSide };
+  profileDiff: { identical: boolean; differences: ProfileDifference[] };
   summary: { comparableDays: number; incomparableDays: number; deltaCount: number | null;
     deltaPercentagePoints: number | null; reason: ComparisonPeriod['reason'] };
   windowGroups: ComparisonGroup[] | null;
@@ -206,6 +232,32 @@ function ratePercentage(count: number, total: number): number | null {
 
 function roundedPercentagePoints(value: number): number {
   return Math.round(value * 100) / 100;
+}
+
+function profileDefinitionDiff(left: AuditTrendProfile, right: AuditTrendProfile) {
+  const differences: ProfileDifference[] = [];
+  for (const field of PROFILE_DIFFERENCE_FIELDS) {
+    const leftValue = left.query[field.field] ?? null;
+    const rightValue = right.query[field.field] ?? null;
+    if (JSON.stringify(leftValue) === JSON.stringify(rightValue)) continue;
+    if (leftValue === null) {
+      differences.push({ ...field, relation: 'right_only', leftValue, rightValue });
+    } else if (rightValue === null) {
+      differences.push({ ...field, relation: 'left_only', leftValue, rightValue });
+    } else if (Array.isArray(leftValue) && Array.isArray(rightValue)) {
+      const leftItems: unknown[] = leftValue;
+      const rightItems: unknown[] = rightValue;
+      const leftSet = new Set<unknown>(leftItems);
+      const rightSet = new Set<unknown>(rightItems);
+      differences.push({ ...field, relation: 'set_membership', leftValue, rightValue,
+        leftOnly: leftItems.filter(value => !rightSet.has(value)),
+        rightOnly: rightItems.filter(value => !leftSet.has(value)),
+        shared: leftItems.filter(value => rightSet.has(value)) });
+    } else {
+      differences.push({ ...field, relation: 'changed', leftValue, rightValue });
+    }
+  }
+  return { identical: differences.length === 0, differences };
 }
 
 function summarizeCounts(rows: Array<AuditTrendBucketRow & { partial: boolean }>): AuditTrendCounts {
@@ -352,7 +404,8 @@ export function auditTrendProfileComparison(
     thresholdPercentagePoints: query.thresholdPercentagePoints,
     window: { bucket: 'day', days: selectedLeftRows.length, from: window.from, through: window.through, timezone: 'UTC' },
     stateRevision: stored.state.revision, partial: left.coverage.partial || right.coverage.partial,
-    sides: { left, right }, summary: { comparableDays: comparable.length, incomparableDays: series.length - comparable.length,
+    sides: { left, right }, profileDiff: profileDefinitionDiff(leftProfile, rightProfile),
+    summary: { comparableDays: comparable.length, incomparableDays: series.length - comparable.length,
       deltaCount: overallReason === null ? leftMetric - rightMetric : null,
       deltaPercentagePoints: overallReason === null && leftRate !== null && rightRate !== null
         ? roundedPercentagePoints(leftRate - rightRate) : null, reason: overallReason }, windowGroups: summaryGroups, series };
@@ -415,7 +468,7 @@ export function auditTrendProfileComparisonDownload(report: AuditTrendProfileCom
     'left_filters', 'right_profile_id', 'right_profile_name', 'right_profile_revision', 'right_filters', 'period', 'from',
     'through', 'left_partial', 'right_partial', 'left_total', 'left_metric_count', 'left_rate_percentage', 'right_total',
     'right_metric_count', 'right_rate_percentage', 'delta_count', 'delta_percentage_points', 'comparable', 'reason',
-    'summary', 'trend_evaluation', 'group_by', 'group_filter', 'group_statistics', 'metadata'];
+    'summary', 'trend_evaluation', 'group_by', 'group_filter', 'group_statistics', 'profile_diff', 'metadata'];
   const rows = [columns.map(safeCsvCell).join(',')];
   const leftProfile = report.sides.left.profile;
   const rightProfile = report.sides.right.profile;
@@ -431,7 +484,7 @@ export function auditTrendProfileComparisonDownload(report: AuditTrendProfileCom
     report.summary.deltaCount, report.summary.deltaPercentagePoints, report.summary.comparableDays > 0, report.summary.reason,
     report.summary, projected.sides.left.trendEvaluation === undefined && projected.sides.right.trendEvaluation === undefined
       ? null : { left: projected.sides.left.trendEvaluation, right: projected.sides.right.trendEvaluation },
-    report.groupBy, report.groupFilter, projected.windowGroups, metadata].map(safeCsvCell).join(','));
+    report.groupBy, report.groupFilter, projected.windowGroups, report.profileDiff, metadata].map(safeCsvCell).join(','));
   for (const period of projected.series ?? []) {
     rows.push(['period', report.version, report.generatedAt, report.direction, report.metric, report.thresholdPercentagePoints,
       report.window.from, report.window.through, report.window.days, report.window.timezone,
@@ -441,7 +494,7 @@ export function auditTrendProfileComparisonDownload(report: AuditTrendProfileCom
       period.left.total, period.left.metricCount, period.left.ratePercentage,
       period.right.total, period.right.metricCount, period.right.ratePercentage,
       period.deltaCount, period.deltaPercentagePoints, period.comparable, period.reason, null, null, report.groupBy,
-      report.groupFilter, period.groups, null].map(safeCsvCell).join(','));
+      report.groupFilter, period.groups, null, null].map(safeCsvCell).join(','));
   }
   return { format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text: rows.join('\r\n') + '\r\n' };
 }

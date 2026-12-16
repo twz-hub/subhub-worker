@@ -175,6 +175,50 @@ test('profile comparison shares UTC bucket boundaries, metric, and per-day denom
   assert.equal(report.sides.left.trendEvaluation.direction, 'stable');
   assert.equal(report.sides.right.trendEvaluation.direction, 'rising');
   assert.equal(report.partial, false);
+  assert.deepEqual(report.profileDiff, { identical: false, differences: [
+    { field: 'bucket', category: 'window', appliedDuringComparison: false,
+      relation: 'changed', leftValue: 'hour', rightValue: 'week' },
+    { field: 'periods', category: 'window', appliedDuringComparison: false,
+      relation: 'changed', leftValue: 3, rightValue: 2 },
+    { field: 'action', category: 'action', appliedDuringComparison: true,
+      relation: 'changed', leftValue: 'POST /api/nodes/import', rightValue: 'POST /api/nodes/delete' },
+    { field: 'compare', category: 'comparison', appliedDuringComparison: false,
+      relation: 'left_only', leftValue: 'previous', rightValue: null },
+    { field: 'deltaDirection', category: 'comparison', appliedDuringComparison: false,
+      relation: 'left_only', leftValue: 'increase', rightValue: null },
+    { field: 'minDelta', category: 'comparison', appliedDuringComparison: false,
+      relation: 'left_only', leftValue: 1, rightValue: null },
+  ] });
+});
+
+test('profile difference explains set membership and distinguishes active filters from comparison overrides', () => {
+  let state = createProfiles();
+  const left = state.profiles.find(profile => profile.id === 'imports')!;
+  const right = state.profiles.find(profile => profile.id === 'deletes')!;
+  const leftUpdated = updateAuditTrendProfiles(state, { action: 'update', id: left.id,
+    expectedStateRevision: state.revision, expectedRevision: left.revision,
+    query: { ...left.query, action: null, actions: ['POST /api/nodes/delete', 'POST /api/nodes/import'] } }, now);
+  assert.ok(leftUpdated);
+  state = leftUpdated.state;
+  const currentRight = state.profiles.find(profile => profile.id === right.id)!;
+  const rightUpdated = updateAuditTrendProfiles(state, { action: 'update', id: currentRight.id,
+    expectedStateRevision: state.revision, expectedRevision: currentRight.revision,
+    query: { ...currentRight.query, action: null, actions: ['POST /api/nodes/clear', 'POST /api/nodes/delete'] } }, now);
+  assert.ok(rightUpdated);
+  state = rightUpdated.state;
+
+  const report = auditTrendProfileComparison(state, createAuditLog(),
+    parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes&days=3')), now);
+  assert.deepEqual(report.profileDiff.differences.find(difference => difference.field === 'actions'), {
+    field: 'actions', category: 'action', appliedDuringComparison: true, relation: 'set_membership',
+    leftValue: ['POST /api/nodes/delete', 'POST /api/nodes/import'],
+    rightValue: ['POST /api/nodes/clear', 'POST /api/nodes/delete'],
+    leftOnly: ['POST /api/nodes/import'], rightOnly: ['POST /api/nodes/clear'],
+    shared: ['POST /api/nodes/delete'],
+  });
+  assert.equal(report.profileDiff.identical, false);
+  assert.equal(report.profileDiff.differences.some(difference => difference.appliedDuringComparison), true);
+  assert.equal(report.profileDiff.differences.filter(difference => !difference.appliedDuringComparison).length, 5);
 });
 
 test('optional comparison statistics group outcome, status, or action counts and gate deltas on completeness', () => {
@@ -462,6 +506,8 @@ test('JSON, NDJSON and fixed-column CSV serialize one comparison projection with
   const restoredMetadata = JSON.parse(metadata[metadataIndex]);
   assert.equal(restoredMetadata.window.from, report.window.from);
   assert.deepEqual(restoredMetadata.sides, report.sides);
+  assert.deepEqual(restoredMetadata.profileDiff, report.profileDiff);
+  assert.deepEqual(JSON.parse(metadata[header.indexOf('profile_diff')]), report.profileDiff);
   const groupStatisticsIndex = header.indexOf('group_statistics');
   const csvPeriod = parseCsvRow(csv[2]);
   assert.deepEqual(JSON.parse(csvPeriod[groupStatisticsIndex]), report.series[0].groups);
@@ -486,10 +532,12 @@ test('summary and period comparison views preserve shared metadata and omit only
         grouped: true, omitsDailySeries: true, omitsSideTotals: false, omitsTrendEvaluations: false });
       assert.equal(Object.hasOwn(summaryReport, 'series'), false);
       assert.deepEqual(summaryReport.summary, report.summary);
+      assert.deepEqual(summaryReport.profileDiff, report.profileDiff);
       assert.deepEqual(summaryReport.sides.left.totals, report.sides.left.totals);
       assert.deepEqual(periodReport.exportManifest, { schemaVersion: 1, view: 'periods', periodRows: report.series.length,
         grouped: true, omitsDailySeries: false, omitsSideTotals: true, omitsTrendEvaluations: true });
       assert.deepEqual(periodReport.series, report.series);
+      assert.deepEqual(periodReport.profileDiff, report.profileDiff);
       assert.deepEqual(periodReport.sides.left.profile, report.sides.left.profile);
       assert.equal(Object.hasOwn(periodReport.sides.left, 'totals'), false);
       assert.equal(Object.hasOwn(periodReport.sides.left, 'trendEvaluation'), false);

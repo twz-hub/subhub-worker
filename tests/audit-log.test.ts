@@ -649,3 +649,32 @@ test('audit action-prefix and HTTP status-class filters are strict and cursor-st
     assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?${query}`), now), /审计导出参数无效/);
   }
 });
+
+test('audit failure-run filters select contiguous 5xx sequences before other filters and cursors', () => {
+  const state = { version: 1, sequence: 8, entries: [
+    { id: 1, at: new Date(now - 8).toISOString(), action: 'POST /api/settings', status: 500 },
+    { id: 2, at: new Date(now - 7).toISOString(), action: 'POST /api/restore', status: 503 },
+    { id: 3, at: new Date(now - 6).toISOString(), action: 'POST /api/settings', status: 403 },
+    { id: 4, at: new Date(now - 5).toISOString(), action: 'POST /api/settings', status: 502 },
+    { id: 5, at: new Date(now - 4).toISOString(), action: 'POST /api/settings', status: 500 },
+    { id: 7, at: new Date(now - 2).toISOString(), action: 'POST /api/settings', status: 500 },
+    { id: 8, at: new Date(now - 1).toISOString(), action: 'POST /api/settings', status: 500 },
+  ] };
+  const page = auditLogPage(state, new URL('https://panel.invalid/api/audit?failureRunMin=2&limit=2'), now);
+  assert.equal(page.matchingEntries, 6);
+  assert.deepEqual(page.entries.map(entry => entry.id), [8, 7]);
+  assert.equal(page.nextCursor, '7');
+  assert.deepEqual(page.filters, { action: null, outcome: null, failureRunMin: 2 });
+  const next = auditLogPage(state, new URL('https://panel.invalid/api/audit?failureRunMin=2&limit=2&before=7'), now);
+  assert.deepEqual(next.entries.map(entry => entry.id), [5, 4]);
+  const exactLength = auditLogPage(state, new URL('https://panel.invalid/api/audit?failureRunMin=2&failureRunMax=2'), now);
+  assert.deepEqual(exactLength.entries.map(entry => entry.id), [8, 7, 5, 4, 2, 1]);
+  const exported = JSON.parse(auditExport(state, new URL('https://panel.invalid/api/audit/export?failureRunMax=2'), now).text);
+  assert.deepEqual(exported.entries.map((entry: { id: number }) => entry.id), [1, 2, 4, 5, 7, 8]);
+  assert.deepEqual(exported.filters, { since: null, action: null, outcome: null, failureRunMin: 2, failureRunMax: 2 });
+  for (const query of ['failureRunMin=0', 'failureRunMax=1', 'failureRunMax=201', 'failureRunMin=4&failureRunMax=3',
+    'failureRunMin=2&failureRunMin=2']) {
+    assert.throws(() => auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}`), now), /审计查询参数无效/);
+    assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?${query}`), now), /审计导出参数无效/);
+  }
+});

@@ -45,6 +45,23 @@ requested grouping contains `hour`, preserving the established columns for
 existing groupings. Without `groupBy`, the existing statistics projection is
 unchanged. The option is invalid for other scopes.
 
+For grouped statistics that do not include the `outcome` dimension, add
+`includeOutcomeRates=true` to return `success`, `rejected`, and `failed` counts
+and their percentages for each group. Percentages use the group's full count as
+denominator and are rounded to two decimals. The response metadata identifies
+the opt-in projection; CSV appends fixed `stat_*_rate_percentage` columns.
+The switch is invalid without grouped `scope=statistics`, when grouping by
+`outcome`, or when set to anything other than a single `true`/`false` value.
+Cursor fingerprints include this option, so pages cannot resume with a
+different report projection. The default grouped row and CSV shapes remain
+unchanged.
+
+`failureRunMin`/`failureRunMax` select retained 5xx records that belong to a
+contiguous failure run. Segment detection happens against the full retained
+sequence before the other selectors are applied; 4xx and sequence gaps break a
+segment. The minimum defaults to two when only a maximum is given. The same
+filters and bounds apply to `GET /api/audit`, and are echoed in the export.
+
 `scope=proof` is a separate chain-evidence projection for offline verification.
 The coordinator verifies the persisted SHA-256 chain, its retention anchor, and
 the correspondence between retained log entries and the chain before exporting.

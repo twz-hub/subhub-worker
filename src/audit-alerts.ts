@@ -1,9 +1,11 @@
-import { normalizeAuditLog, type AuditLogState } from './audit-log';
+import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, normalizeAuditLog, type AuditLogState } from './audit-log';
 import { PublicError } from './util';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
-export const AUDIT_ALERT_LIMITS = Object.freeze({ maxWindowMs: 7 * DAY_MS, maxSuppressMs: 7 * DAY_MS, maxEvents: 200 });
+export const AUDIT_ALERT_LIMITS = Object.freeze({ maxWindowMs: 7 * DAY_MS, maxTrendWindowMs: AUDIT_RETENTION_MS / 2,
+  maxSuppressMs: 7 * DAY_MS, maxEvents: AUDIT_MAX_ENTRIES,
+  maxTrendEntriesPerWindow: Math.floor(AUDIT_MAX_ENTRIES / 2) });
 
 export interface AuditAlertPolicy {
   version: 1;
@@ -12,32 +14,48 @@ export interface AuditAlertPolicy {
   failureThreshold: number;
   destructiveThreshold: number;
   suppressMs: number;
+  trendWindowMs: number;
+  trendThresholdPercentagePoints: number;
+  trendMinimumEntries: number;
 }
 
 export interface AuditAlertSuppression { version: 1; suppressedUntil: Partial<Record<AuditAlertCode, number>> }
-export type AuditAlertCode = 'REPEATED_ADMIN_FAILURES' | 'REPEATED_DESTRUCTIVE_OPERATIONS';
+export type AuditAlertCode = 'REPEATED_ADMIN_FAILURES' | 'REPEATED_DESTRUCTIVE_OPERATIONS' | 'FAILED_RATE_SPIKE';
 
 const DEFAULT_POLICY: AuditAlertPolicy = Object.freeze({ version: 1, enabled: false, windowMs: HOUR_MS,
-  failureThreshold: 5, destructiveThreshold: 3, suppressMs: HOUR_MS });
-const codes: AuditAlertCode[] = ['REPEATED_ADMIN_FAILURES', 'REPEATED_DESTRUCTIVE_OPERATIONS'];
+  failureThreshold: 5, destructiveThreshold: 3, suppressMs: HOUR_MS, trendWindowMs: 0,
+  trendThresholdPercentagePoints: 20, trendMinimumEntries: 10 });
+const codes: AuditAlertCode[] = ['REPEATED_ADMIN_FAILURES', 'REPEATED_DESTRUCTIVE_OPERATIONS', 'FAILED_RATE_SPIKE'];
 const destructiveActions = new Set([
   'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/subs/delete', 'POST /api/tokens/delete',
   'POST /api/restore', 'POST /api/backups/restore', 'POST /api/users/delete', 'POST /api/users/wipe', 'POST /api/backups/delete',
 ]);
-const exact = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const integer = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
+const legacyPolicyKeys = ['version', 'enabled', 'windowMs', 'failureThreshold', 'destructiveThreshold', 'suppressMs'];
+const policyKeys = [...legacyPolicyKeys, 'trendWindowMs', 'trendThresholdPercentagePoints', 'trendMinimumEntries'];
 
 export function validateAuditAlertPolicy(input: unknown = DEFAULT_POLICY): AuditAlertPolicy {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new PublicError('审计告警策略无效');
   const value = input as Record<string, unknown>;
-  if (!exact(value, ['version', 'enabled', 'windowMs', 'failureThreshold', 'destructiveThreshold', 'suppressMs']) ||
+  const legacy = legacyPolicyKeys.every(key => Object.hasOwn(value, key));
+  if (Object.keys(value).some(key => !policyKeys.includes(key)) || !legacy ||
       value.version !== 1 || typeof value.enabled !== 'boolean' || !integer(value.windowMs) ||
       value.windowMs < 60_000 || value.windowMs > AUDIT_ALERT_LIMITS.maxWindowMs ||
       !integer(value.failureThreshold) || value.failureThreshold < 2 || value.failureThreshold > AUDIT_ALERT_LIMITS.maxEvents ||
       !integer(value.destructiveThreshold) || value.destructiveThreshold < 2 || value.destructiveThreshold > AUDIT_ALERT_LIMITS.maxEvents ||
       !integer(value.suppressMs) || value.suppressMs > AUDIT_ALERT_LIMITS.maxSuppressMs) throw new PublicError('审计告警策略无效');
+  const trendWindowMs = value.trendWindowMs === undefined ? 0 : value.trendWindowMs;
+  const trendThresholdPercentagePoints = value.trendThresholdPercentagePoints === undefined
+    ? DEFAULT_POLICY.trendThresholdPercentagePoints : value.trendThresholdPercentagePoints;
+  const trendMinimumEntries = value.trendMinimumEntries === undefined ? DEFAULT_POLICY.trendMinimumEntries : value.trendMinimumEntries;
+  if (!integer(trendWindowMs) || trendWindowMs !== 0 && (trendWindowMs < 60_000 || trendWindowMs > AUDIT_ALERT_LIMITS.maxTrendWindowMs) ||
+      !integer(trendThresholdPercentagePoints) || trendThresholdPercentagePoints < 1 || trendThresholdPercentagePoints > 100 ||
+      !integer(trendMinimumEntries) || trendMinimumEntries < 2 || trendMinimumEntries > AUDIT_ALERT_LIMITS.maxTrendEntriesPerWindow) {
+    throw new PublicError('审计告警策略无效');
+  }
   return { version: 1, enabled: value.enabled, windowMs: value.windowMs, failureThreshold: value.failureThreshold,
-    destructiveThreshold: value.destructiveThreshold, suppressMs: value.suppressMs };
+    destructiveThreshold: value.destructiveThreshold, suppressMs: value.suppressMs, trendWindowMs,
+    trendThresholdPercentagePoints, trendMinimumEntries };
 }
 
 export function normalizeAuditAlertSuppression(input: unknown, nowMs = Date.now()): AuditAlertSuppression {
@@ -58,17 +76,18 @@ export function evaluateAuditAlerts(logInput: unknown, policyInput: unknown = DE
   const policy = validateAuditAlertPolicy(policyInput), log: AuditLogState = normalizeAuditLog(logInput, nowMs);
   const suppression = normalizeAuditAlertSuppression(suppressionInput, nowMs);
   if (!policy.enabled) return { version: 1 as const, scope: 'bounded_admin_audit_alerts', generatedAt: nowMs,
-    enabled: false, alerts: [], suppression };
+    enabled: false, alerts: [], suppression, trendAssessment: null };
   const cutoff = nowMs - policy.windowMs;
   const entries = log.entries.filter(entry => Date.parse(entry.at) >= cutoff && Date.parse(entry.at) <= nowMs);
   const failureCount = entries.filter(entry => entry.outcome === 'failed' || entry.outcome === 'rejected').length;
   const destructiveCount = entries.filter(entry => destructiveActions.has(entry.action)).length;
   const counts: Record<AuditAlertCode, number> = { REPEATED_ADMIN_FAILURES: failureCount,
-    REPEATED_DESTRUCTIVE_OPERATIONS: destructiveCount };
+    REPEATED_DESTRUCTIVE_OPERATIONS: destructiveCount, FAILED_RATE_SPIKE: 0 };
   const thresholds: Record<AuditAlertCode, number> = { REPEATED_ADMIN_FAILURES: policy.failureThreshold,
-    REPEATED_DESTRUCTIVE_OPERATIONS: policy.destructiveThreshold };
-  const alerts: Array<{ code: AuditAlertCode; severity: 'notice' | 'alert'; count: number; threshold: number; windowMs: number }> = [];
+    REPEATED_DESTRUCTIVE_OPERATIONS: policy.destructiveThreshold, FAILED_RATE_SPIKE: policy.trendThresholdPercentagePoints };
+  const alerts: Array<Record<string, unknown> & { code: AuditAlertCode; severity: 'notice' | 'alert' }> = [];
   for (const code of codes) {
+    if (code === 'FAILED_RATE_SPIKE') continue;
     if (counts[code] < thresholds[code]) continue;
     const mutedUntil = suppression.suppressedUntil[code] || 0;
     if (mutedUntil > nowMs) continue;
@@ -76,8 +95,63 @@ export function evaluateAuditAlerts(logInput: unknown, policyInput: unknown = DE
       count: counts[code], threshold: thresholds[code], windowMs: policy.windowMs });
     if (policy.suppressMs > 0) suppression.suppressedUntil[code] = nowMs + policy.suppressMs;
   }
+  let trendAssessment: Record<string, unknown> | null = null;
+  if (policy.trendWindowMs > 0) {
+    const windowMs = policy.trendWindowMs;
+    const start = nowMs - 2 * windowMs;
+    const middle = nowMs - windowMs;
+    const complete = auditTrendEvidenceComplete(log, start, nowMs);
+    const previousEntries = log.entries.filter(entry => {
+      const at = Date.parse(entry.at);
+      return at > start && at <= middle;
+    });
+    const currentEntries = log.entries.filter(entry => {
+      const at = Date.parse(entry.at);
+      return at > middle && at <= nowMs;
+    });
+    if (!complete) trendAssessment = { state: 'incomplete', windowMs, previousEntries: previousEntries.length,
+      currentEntries: currentEntries.length, minimumEntries: policy.trendMinimumEntries };
+    else if (previousEntries.length < policy.trendMinimumEntries || currentEntries.length < policy.trendMinimumEntries) {
+      trendAssessment = { state: 'insufficient', windowMs, previousEntries: previousEntries.length,
+        currentEntries: currentEntries.length, minimumEntries: policy.trendMinimumEntries };
+    } else {
+      const previousFailed = previousEntries.filter(entry => entry.outcome === 'failed').length;
+      const currentFailed = currentEntries.filter(entry => entry.outcome === 'failed').length;
+      const previousRatePercentage = Math.round(previousFailed * 10_000 / previousEntries.length) / 100;
+      const currentRatePercentage = Math.round(currentFailed * 10_000 / currentEntries.length) / 100;
+      const increasePercentagePoints = Math.round((currentRatePercentage - previousRatePercentage) * 100) / 100;
+      const thresholdPercentagePoints = policy.trendThresholdPercentagePoints;
+      const suppressedUntil = suppression.suppressedUntil.FAILED_RATE_SPIKE || 0;
+      const alerting = increasePercentagePoints >= thresholdPercentagePoints;
+      const suppressed = alerting && suppressedUntil > nowMs;
+      trendAssessment = { state: !alerting ? 'stable' : suppressed ? 'suppressed' : 'alert', windowMs,
+        previousEntries: previousEntries.length, currentEntries: currentEntries.length,
+        previousFailed, currentFailed, previousRatePercentage, currentRatePercentage, increasePercentagePoints,
+        thresholdPercentagePoints, minimumEntries: policy.trendMinimumEntries };
+      if (alerting && !suppressed) {
+        alerts.push({ code: 'FAILED_RATE_SPIKE', severity: 'alert', windowMs, previousEntries: previousEntries.length,
+          currentEntries: currentEntries.length, previousFailed, currentFailed, previousRatePercentage,
+          currentRatePercentage, increasePercentagePoints, thresholdPercentagePoints });
+        if (policy.suppressMs > 0) suppression.suppressedUntil.FAILED_RATE_SPIKE = nowMs + policy.suppressMs;
+      }
+    }
+  }
   return { version: 1 as const, scope: 'bounded_admin_audit_alerts', generatedAt: nowMs,
-    enabled: true, alerts, suppression };
+    enabled: true, alerts, suppression, trendAssessment };
+}
+
+function auditTrendEvidenceComplete(log: AuditLogState, start: number, through: number): boolean {
+  if (log.entries.length === 0) return log.sequence === 0;
+  const oldest = log.entries[0];
+  const newest = log.entries.at(-1)!;
+  if (oldest.id > 1 && Date.parse(oldest.at) > start || log.sequence > newest.id) return false;
+  for (let index = 1; index < log.entries.length; index++) {
+    const previous = log.entries[index - 1];
+    const current = log.entries[index];
+    if (Date.parse(current.at) < Date.parse(previous.at) || current.id !== previous.id + 1 &&
+        Date.parse(current.at) > start && Date.parse(previous.at) <= through) return false;
+  }
+  return true;
 }
 
 export function auditAlertPolicyDefaults(): AuditAlertPolicy { return { ...DEFAULT_POLICY }; }

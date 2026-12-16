@@ -8,6 +8,8 @@
 
 管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`after=<递增ID>`、`around=<保留审计ID>`、含首尾的 `idFrom`/`idThrough=<正安全整数>` 历史序号范围、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>`、`status=100..599` 和 `outcome=success|rejected|failed`。未知参数、重复参数、零/超出安全整数及逆序范围会被拒绝。历史范围与动作/状态/时间筛选先取交集，再应用游标分页和统计；只作用于当前保留样本，不恢复已经淘汰的记录。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
 
+查询和导出可加 `failureRunMin=1..200`、`failureRunMax=1..200`，从筛选前的完整保留序列找出相邻审计 ID 的连续 HTTP 5xx 段，再把符合长度条件的记录与其他筛选取交集。只给 `failureRunMax` 时 `failureRunMin` 默认 2；未提供两项时不应用该筛选。HTTP 4xx、其他非失败事件和 ID 缺口会中断一段，缺口两侧不会拼成连续段。随后应用的动作/时间/状态筛选可使返回子集不再连续，这是因为段识别始终按筛选前的证据完成。匹配数、分页及导出 filters 均使用同一筛选结果。
+
 管理员可用 `GET /api/audit/filter-presets` 读取有界预设状态；首次读取返回空 v1 状态。`POST /api/audit/filter-presets` 直接接收变更命令。例如：
 
 ```json
