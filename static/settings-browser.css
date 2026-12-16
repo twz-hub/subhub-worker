@@ -264,6 +264,33 @@
 }
 .settings-chart-share-exports button { flex: 1 1 8rem; min-width: 0; }
 .settings-chart-share-export-status { min-height: 1.25em; }
+.settings-chart-share-comparison {
+  min-width: 0;
+  margin-block: .625rem;
+  padding: .625rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.settings-chart-share-comparison legend { font-weight: 650; }
+.settings-chart-share-comparison > p { margin-block: .375rem; font-size: .8125rem; overflow-wrap: anywhere; }
+.settings-chart-share-comparison-results {
+  display: grid;
+  grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr);
+  min-width: 0;
+  margin: .5rem 0;
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+}
+.settings-chart-share-comparison-results dt, .settings-chart-share-comparison-results dd {
+  min-width: 0;
+  margin: 0;
+  padding: .375rem;
+  border-block-end: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.settings-chart-share-comparison-results dt { font-weight: 650; }
+.settings-chart-share-comparison-results dd { text-align: end; }
+.settings-chart-share-comparison-status { color: var(--text-dim); }
 .settings-chart-share-filters, .settings-chart-share-template {
   min-width: 0;
   margin-block: .625rem;
@@ -587,6 +614,8 @@
   .settings-chart-share-periods > div { grid-template-columns: minmax(0, 8.5rem) minmax(0, 1fr); gap: .375rem; }
   .settings-chart-share-periods dd { gap: .375rem; }
   .settings-chart-share-activity-controls label, .settings-chart-share-activity-controls button { flex-basis: 100%; width: 100%; }
+  .settings-chart-share-comparison-results { grid-template-columns: minmax(0, 1fr); }
+  .settings-chart-share-comparison-results dd { padding-block-start: 0; text-align: start; }
 }
 .settings-alert-bars {
   display: grid;

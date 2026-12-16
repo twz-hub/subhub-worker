@@ -2444,11 +2444,11 @@ test('chart sharing trend buckets successful sources in UTC hours and days', asy
 
   const counts = () => trend.querySelectorAll('dt').map(term => term.parentNode.querySelector('strong').textContent);
   assert.deepEqual(counts(), ['0 次', '0 次', '0 次', '0 次', '2 次', '2 次']);
-  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /共 4 次，峰值 2 次/);
+  assert.match(trend.querySelector('.settings-chart-share-summary').textContent, /共 4 次，峰值 2 次/);
   metric.value = 'generated';
   metric.dispatch('change');
   assert.deepEqual(counts(), ['0 次', '0 次', '0 次', '0 次', '1 次', '1 次']);
-  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /分享码生成.*共 2 次/);
+  assert.match(trend.querySelector('.settings-chart-share-summary').textContent, /分享码生成.*共 2 次/);
   metric.value = 'compared';
   metric.dispatch('change');
   assert.deepEqual(counts(), ['0 次', '0 次', '0 次', '0 次', '0 次', '1 次']);
@@ -2459,7 +2459,74 @@ test('chart sharing trend buckets successful sources in UTC hours and days', asy
   assert.equal(counts().length, 7);
   assert.deepEqual(counts().slice(0, 6), ['0 次', '0 次', '0 次', '0 次', '0 次', '0 次']);
   assert.equal(counts()[6], '2 次');
-  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /2026-04-25 至 2026-05-01 UTC/);
+  assert.match(trend.querySelector('.settings-chart-share-summary').textContent, /2026-04-25 至 2026-05-01 UTC/);
+});
+
+test('chart sharing trend compares adjacent covered UTC windows and exports privacy-safe aggregates', async () => {
+  const { view, chart, copy } = chartSharing();
+  const trend = chart.editor.querySelector('.settings-chart-share-trend');
+  const [axis, metric] = trend.querySelectorAll('select');
+  const comparison = trend.querySelector('.settings-chart-share-comparison');
+  const status = comparison.querySelector('[role="status"]');
+  const [csv, json] = comparison.querySelectorAll('button');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+
+  assert.equal(csv.disabled, true);
+  assert.match(status.textContent, /连续开启并覆盖前一 6 个 UTC 小时窗口/);
+  await copy.events.click();
+  view.advance(11 * 60 * 60 * 1000, false);
+  await copy.events.click();
+  view.advance(60 * 60 * 1000, false);
+  axis.dispatch('change');
+
+  assert.equal(csv.disabled, false);
+  assert.match(status.textContent, /前期 2026-05-01T00:00:00\.000Z 至 2026-05-01T06:00:00\.000Z/);
+  json.dispatch('click');
+  const hourly = JSON.parse(await view.downloads.at(-1).blob.text());
+  assert.equal(hourly.schema, 'subhub.chart-share-period-comparison.v1');
+  assert.equal(hourly.range, 'hours');
+  assert.equal(hourly.previous_period.total, 2);
+  assert.equal(hourly.current_period.total, 2);
+  assert.deepEqual(hourly.rows.find(row => row.field === 'copiedCurrent'), {
+    field: 'copiedCurrent', operation: '复制成功', source: '本页样式', previous_count: 1, current_count: 1, delta: 0,
+  });
+  assert.doesNotMatch(JSON.stringify(hourly), /subhub-reminder-chart|admin one|incoming|node/);
+
+  csv.dispatch('click');
+  const hourlyCsv = await view.downloads.at(-1).blob.text();
+  assert.match(hourlyCsv.replace(/^\ufeff/, ''), /^schema,range,unit,window_size,metric,source_filter,source_filter_label,period,current_start_utc,current_end_exclusive_utc,previous_start_utc,previous_end_exclusive_utc,field,operation,source,previous_count,current_count,delta\r\n/);
+  assert.match(hourlyCsv, /copiedCurrent,复制成功,本页样式,1,1,0\r\n/);
+
+  metric.value = 'generated';
+  metric.dispatch('change');
+  const source = trend.querySelector('[data-chart-share-filter="source"]');
+  source.value = 'incoming';
+  source.dispatch('change');
+  assert.equal(json.disabled, true);
+  assert.match(status.textContent, /没有匹配操作/);
+
+  source.value = 'all';
+  source.dispatch('change');
+  metric.value = 'all';
+  metric.dispatch('change');
+  axis.value = 'days';
+  axis.dispatch('change');
+  view.advance(13 * 24 * 60 * 60 * 1000, false);
+  await copy.events.click();
+  view.advance(12 * 60 * 60 * 1000, false);
+  axis.dispatch('change');
+  assert.equal(json.disabled, false);
+  json.dispatch('click');
+  const daily = JSON.parse(await view.downloads.at(-1).blob.text());
+  assert.equal(daily.range, 'days');
+  assert.equal(daily.previous_period.start_utc, '2026-05-01T00:00:00.000Z');
+  assert.equal(daily.previous_period.end_exclusive_utc, '2026-05-08T00:00:00.000Z');
+  assert.equal(daily.current_period.start_utc, '2026-05-08T00:00:00.000Z');
+  assert.equal(daily.current_period.end_exclusive_utc, '2026-05-15T00:00:00.000Z');
+  assert.equal(daily.rows.find(row => row.field === 'copiedCurrent').previous_count, 2);
+  assert.equal(daily.rows.find(row => row.field === 'copiedCurrent').current_count, 1);
+  csv.dispatch('click');
+  assert.match(await view.downloads.at(-1).blob.text(), /days,day,7,all,all,全部来源,previous-vs-current,2026-05-08T00:00:00\.000Z,2026-05-15T00:00:00\.000Z,2026-05-01T00:00:00\.000Z,2026-05-08T00:00:00\.000Z/);
 });
 
 test('chart sharing trend JSON export follows the selected metric, fills empty UTC hours and contains aggregates only', async () => {
@@ -2486,7 +2553,7 @@ test('chart sharing trend JSON export follows the selected metric, fills empty U
   assert.deepEqual(report.buckets.map(bucket => bucket.count), [0, 0, 0, 0, 0, 1]);
   assert.ok(report.buckets.every(bucket => Object.keys(bucket).join(',') === 'start_utc,count'));
   assert.doesNotMatch(await view.downloads[0].blob.text(), /admin one|subhub-reminder-chart|incoming|node/);
-  assert.match(trend.querySelector('[role="status"]').textContent, /已导出.*JSON/);
+  assert.match(trend.querySelector('.settings-chart-share-export-status').textContent, /已导出.*JSON/);
   assert.equal(csv.disabled, false);
   assert.equal(axis.value, 'hours');
 });
@@ -2511,7 +2578,7 @@ test('chart sharing trend CSV export uses the selected day range and exports zer
   assert.equal(rows.length, 7);
   assert.ok(rows.every(row => row[0] === 'days' && row[1] === 'compared' && row[3] === 'UTC'));
   assert.deepEqual(rows.map(row => Number(row[5])), [0, 0, 0, 0, 0, 0, 1]);
-  assert.match(trend.querySelector('[role="status"]').textContent, /按日.*CSV/);
+  assert.match(trend.querySelector('.settings-chart-share-export-status').textContent, /按日.*CSV/);
 });
 
 test('chart sharing trend filters UTC dates and minimum counts consistently across chart and downloads', async () => {
@@ -2537,7 +2604,7 @@ test('chart sharing trend filters UTC dates and minimum counts consistently acro
   assert.equal(bars().length, 1);
   assert.equal(bars()[0].querySelector('dt').textContent, '2026-05-01 00:00');
   assert.equal(bars()[0].querySelector('strong').textContent, '2 次');
-  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /筛选后 1\/6 个时段/);
+  assert.match(trend.querySelector('.settings-chart-share-summary').textContent, /筛选后 1\/6 个时段/);
   json.dispatch('click');
   const jsonData = JSON.parse(await view.downloads.at(-1).blob.text());
   assert.deepEqual(jsonData.filters, {
@@ -2557,7 +2624,7 @@ test('chart sharing trend filters UTC dates and minimum counts consistently acro
   start.dispatch('change');
   assert.equal(start.getAttribute('aria-invalid'), 'true');
   assert.equal(csv.disabled, true);
-  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /筛选无效/);
+  assert.match(trend.querySelector('.settings-chart-share-summary').textContent, /筛选无效/);
   start.value = '';
   start.dispatch('change');
   minimum.value = '-1';
@@ -2586,7 +2653,7 @@ test('chart sharing trend filters by operation source and preserves the selectio
 
   source.value = 'incoming';
   source.dispatch('change');
-  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /收到的分享.*共 1 次/);
+  assert.match(trend.querySelector('.settings-chart-share-summary').textContent, /收到的分享.*共 1 次/);
   json.dispatch('click');
   const jsonReport = JSON.parse(await view.downloads.at(-1).blob.text());
   assert.deepEqual(jsonReport.filters, {
@@ -2605,7 +2672,7 @@ test('chart sharing trend filters by operation source and preserves the selectio
   source.value = 'library';
   source.dispatch('change');
   assert.equal(json.disabled, true);
-  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /没有匹配时段/);
+  assert.match(trend.querySelector('.settings-chart-share-summary').textContent, /没有匹配时段/);
   trend.querySelector('[data-chart-share-filter="reset"]').dispatch('click');
   assert.equal(source.value, 'all');
   assert.equal(json.disabled, false);
@@ -2683,12 +2750,12 @@ test('share trend filters reject impossible dates and empty windows while compac
   assert.equal(start.getAttribute('aria-invalid'), 'true');
   json.dispatch('click');
   assert.equal(view.downloads.length, 0);
-  assert.match(trend.querySelector('[role="status"]').textContent, /筛选或字段无效/);
+  assert.match(trend.querySelector('.settings-chart-share-export-status').textContent, /筛选或字段无效/);
   start.value = '2026-05-02';
   end.value = '2026-05-02';
   end.dispatch('change');
   assert.equal(start.getAttribute('aria-invalid'), 'false');
-  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /没有匹配时段/);
+  assert.match(trend.querySelector('.settings-chart-share-summary').textContent, /没有匹配时段/);
   assert.equal(csv.disabled, true);
   csv.dispatch('click');
   assert.equal(view.downloads.length, 0);
@@ -2728,7 +2795,7 @@ test('chart sharing trend exports reject cleared snapshots and remain retryable 
   };
   json.dispatch('click');
   assert.equal(view.downloads.length, 0);
-  assert.match(trend.querySelector('[role="status"]').textContent, /筛选已变化|过期数据/);
+  assert.match(trend.querySelector('.settings-chart-share-export-status').textContent, /筛选已变化|过期数据/);
   assert.equal(json.disabled, true);
 
   view.context.URL.createObjectURL = () => { throw new Error('download unavailable'); };
@@ -2736,12 +2803,12 @@ test('chart sharing trend exports reject cleared snapshots and remain retryable 
   assert.equal(json.disabled, false);
   json.dispatch('click');
   assert.equal(view.downloads.length, 0);
-  assert.match(trend.querySelector('[role="status"]').textContent, /未能下载.*重试/);
+  assert.match(trend.querySelector('.settings-chart-share-export-status').textContent, /未能下载.*重试/);
 
   view.context.URL.createObjectURL = originalCreate;
   json.dispatch('click');
   assert.equal(view.downloads.length, 1);
-  assert.match(trend.querySelector('[role="status"]').textContent, /已导出.*JSON/);
+  assert.match(trend.querySelector('.settings-chart-share-export-status').textContent, /已导出.*JSON/);
 });
 
 test('clearing chart sharing statistics resets trend controls and ignores pending clipboard results', async () => {
@@ -2769,7 +2836,8 @@ test('clearing chart sharing statistics resets trend controls and ignores pendin
   await pending;
   assert.equal(chartShareMetric(stats, '分享码生成'), '0 次本页生成');
   assert.equal(chartShareMetric(stats, '复制成功'), '0 次当前样式 0 · 模板库 0');
-  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /暂无成功操作/);
+  assert.equal(trend.querySelector('.settings-chart-share-comparison').querySelectorAll('button').every(button => button.disabled), true);
+  assert.match(trend.querySelector('.settings-chart-share-summary').textContent, /暂无成功操作/);
 });
 
 test('chart template library preserves drafts, isolates accounts and permits safe edits at its cap', () => {

@@ -793,6 +793,7 @@
         activity: [],
         activityGeneration: 0,
         periods: { hours: new Map(), days: new Map() },
+        startedAt: Date.now(),
         generation: 0,
         render: null,
       };
@@ -810,7 +811,7 @@
       const periods = metrics.periods[key];
       const start = Math.floor(now / unit) * unit;
       const latest = Math.max(start, ...periods.keys());
-      const first = latest - (size - 1) * unit;
+      const first = latest - (size * 2 - 1) * unit;
       if (start < first) continue;
       for (const time of periods.keys()) if (time < first) periods.delete(time);
       if (!periods.has(start)) periods.set(start, emptyChartShareCounts());
@@ -846,6 +847,27 @@
     exportControls.setAttribute('aria-label', '导出当前分享趋势');
     exportControls.append(csvExport, jsonExport);
     controls.append(axis, metric, exportControls);
+    const comparison = document.createElement('fieldset');
+    comparison.className = 'settings-chart-share-comparison';
+    const comparisonTitle = document.createElement('legend');
+    comparisonTitle.textContent = '与前一等长 UTC 窗口对照';
+    const comparisonHint = document.createElement('p');
+    comparisonHint.className = 'hint';
+    comparisonHint.textContent = '按当前小时/日窗口、指标与来源比较相邻两段完整周期。需本页连续打开覆盖前一周期；自定义日期、最低次数和隐藏零次仅影响上方趋势，不改变周期对照。';
+    const comparisonStatus = document.createElement('p');
+    comparisonStatus.className = 'settings-chart-share-comparison-status';
+    comparisonStatus.setAttribute('role', 'status');
+    comparisonStatus.setAttribute('aria-live', 'polite');
+    const comparisonRows = document.createElement('dl');
+    comparisonRows.className = 'settings-chart-share-comparison-results';
+    comparisonRows.setAttribute('aria-label', '分享趋势相邻周期差值');
+    const comparisonControls = document.createElement('div');
+    comparisonControls.className = 'settings-chart-share-exports';
+    comparisonControls.setAttribute('aria-label', '导出相邻周期对照');
+    const comparisonCsv = settingsButton('导出周期对照 CSV');
+    const comparisonJson = settingsButton('导出周期对照 JSON');
+    comparisonControls.append(comparisonCsv, comparisonJson);
+    comparison.append(comparisonTitle, comparisonHint, comparisonStatus, comparisonRows, comparisonControls);
     const filters = document.createElement('details');
     filters.className = 'settings-chart-share-filters';
     const filterTitle = document.createElement('summary');
@@ -933,6 +955,7 @@
     resetTemplate.dataset.chartShareTemplate = 'reset';
     exportTemplate.append(templateTitle, templateHelp, templateLabel, fieldset, templatePreview, resetTemplate);
     const summary = document.createElement('p');
+    summary.className = 'settings-chart-share-summary';
     summary.setAttribute('aria-live', 'polite');
     summary.setAttribute('aria-atomic', 'true');
     const exportStatus = document.createElement('p');
@@ -942,7 +965,7 @@
     exportStatus.setAttribute('aria-atomic', 'true');
     const bars = document.createElement('dl');
     bars.className = 'settings-chart-share-periods';
-    section.append(heading, hint, controls, filters, exportTemplate, summary, exportStatus, bars);
+    section.append(heading, hint, controls, filters, exportTemplate, comparison, summary, exportStatus, bars);
 
     function selectedRange() {
       const choice = chartShareWindows.find(candidate => candidate.key === axis.value) || chartShareWindows[0];
@@ -994,6 +1017,102 @@
       if (template.value !== 'custom') return [];
       return [...fieldChecks].filter(([, check]) => check.checked).map(([field]) => field);
     }
+    function periodComparisonData() {
+      const choice = selectedRange();
+      const fields = comparisonFields(choice);
+      if (chartShareMetricState !== metrics || !fields.length) return null;
+      const anchor = Math.floor(Date.now() / choice.unit) * choice.unit - choice.unit;
+      const currentStart = anchor - (choice.size - 1) * choice.unit;
+      const currentEnd = anchor + choice.unit;
+      const previousStart = currentStart - choice.size * choice.unit;
+      if (previousStart < metrics.startedAt) return null;
+      const aggregate = start => {
+        const counts = Object.fromEntries(fields.map(field => [field, 0]));
+        for (let index = 0; index < choice.size; index++) {
+          const period = choice.periods.get(start + index * choice.unit);
+          if (!period) continue;
+          for (const field of fields) counts[field] += period[field] || 0;
+        }
+        return { start_utc: new Date(start).toISOString(), end_exclusive_utc: new Date(start + choice.size * choice.unit).toISOString(),
+          counts, total: Object.values(counts).reduce((sum, count) => sum + count, 0) };
+      };
+      const previous = aggregate(previousStart);
+      const current = aggregate(currentStart);
+      const rows = fields.map(field => {
+        const descriptor = chartShareActivityFields.get(field);
+        return { field, operation: descriptor.action, source: descriptor.sourceLabel,
+          previous_count: previous.counts[field], current_count: current.counts[field],
+          delta: current.counts[field] - previous.counts[field] };
+      });
+      return { schema: 'subhub.chart-share-period-comparison.v1', version: 1,
+        range: choice.key, unit: choice.key === 'hours' ? 'hour' : 'day', window_size: choice.size,
+        metric: metric.value, metric_label: choice.group.label || '全部分项', source: source.value,
+        source_label: chartShareSourceLabels.get(source.value), exported_at_utc: new Date().toISOString(),
+        sampling: '本页内存数据；仅比较面板连续开启期间完整覆盖的相邻 UTC 窗口，当前尚未结束的时段不计入，也不代表刷新或切换账号前的操作。',
+        previous_period: previous, current_period: current,
+        total_delta: current.total - previous.total, rows };
+    }
+    function comparisonFields(choice = selectedRange()) {
+      return choice.group.fields.filter(field => {
+        const descriptor = chartShareActivityFields.get(field);
+        return descriptor && (choice.group.source === 'all' || descriptor.source === choice.group.source);
+      });
+    }
+    function renderPeriodComparison() {
+      const report = periodComparisonData();
+      comparisonRows.replaceChildren();
+      comparisonCsv.disabled = comparisonJson.disabled = !report;
+      if (!report) {
+        const choice = selectedRange();
+        comparisonStatus.textContent = chartShareMetricState !== metrics
+          ? '账号或页面快照已更改，请重新打开设置页后查看。'
+          : comparisonFields(choice).length
+            ? `需本页连续开启并覆盖前一 ${choice.size} 个 UTC ${choice.key === 'hours' ? '小时' : '日'}窗口后，才可比较等长周期。`
+            : '当前指标与来源没有匹配操作，无法对照。';
+        return;
+      }
+      for (const row of report.rows) {
+        const term = document.createElement('dt');
+        term.textContent = `${row.operation} · ${row.source}`;
+        const value = document.createElement('dd');
+        value.textContent = `${row.previous_count} → ${row.current_count}（${row.delta > 0 ? '+' : ''}${row.delta}）`;
+        comparisonRows.append(term, value);
+      }
+      comparisonStatus.textContent = `前期 ${report.previous_period.start_utc} 至 ${report.previous_period.end_exclusive_utc} · 本期 ${report.current_period.start_utc} 至 ${report.current_period.end_exclusive_utc} · 合计变化 ${report.total_delta > 0 ? '+' : ''}${report.total_delta} 次。`;
+    }
+    function exportPeriodComparison(format) {
+      const button = format === 'csv' ? comparisonCsv : comparisonJson;
+      const report = periodComparisonData();
+      if (!report || button.disabled || chartShareMetricState !== metrics) return;
+      const signature = stateSignature();
+      const columns = ['field', 'operation', 'source', 'previous_count', 'current_count', 'delta'];
+      const rows = report.rows.map(row => columns.map(column => row[column]));
+      const csvCell = value => /[",\r\n]/.test(String(value)) ? `"${String(value).replaceAll('"', '""')}"` : String(value);
+      const content = format === 'csv'
+        ? `\ufeff${['schema', 'range', 'unit', 'window_size', 'metric', 'source_filter', 'source_filter_label', 'period', 'current_start_utc', 'current_end_exclusive_utc', 'previous_start_utc', 'previous_end_exclusive_utc', ...columns].join(',')}\r\n${rows.map(row => [
+          report.schema, report.range, report.unit, report.window_size, report.metric, report.source, report.source_label,
+          'previous-vs-current', report.current_period.start_utc, report.current_period.end_exclusive_utc,
+          report.previous_period.start_utc, report.previous_period.end_exclusive_utc, ...row].map(csvCell).join(',')).join('\r\n')}\r\n`
+        : JSON.stringify(report, null, 2);
+      let url = '';
+      try {
+        const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+        url = URL.createObjectURL(new Blob([content], { type }));
+        if (chartShareMetricState !== metrics || stateSignature() !== signature) {
+          comparisonStatus.textContent = '账号、趋势或周期已变化，未下载过期对照；请重新查看后导出。';
+          return;
+        }
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `subhub-chart-share-period-comparison-${report.range}-${report.metric}-${new Date().toISOString().slice(0, 10)}.${format}`;
+        link.click();
+        comparisonStatus.textContent = `已导出相邻 ${report.window_size} 个 UTC ${report.unit}窗口的 ${format.toUpperCase()} 对照，不含分享码或模板值。`;
+      } catch {
+        comparisonStatus.textContent = '周期对照下载失败，请检查浏览器下载权限后重试。';
+      } finally {
+        if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    }
     function validTemplate(fields) {
       return ['full', 'compact', 'custom'].includes(template.value) && fields.includes('start_utc') && fields.includes('count');
     }
@@ -1006,7 +1125,8 @@
       const choice = selectedRange();
       const periods = [...choice.periods.entries()].sort(([left], [right]) => left - right)
         .map(([start, counts]) => [start, ...chartShareMetricFields.map(field => counts[field])]);
-      return JSON.stringify([chartShareMetricState === metrics, metrics.generation, choice.key, metric.value,
+      return JSON.stringify([chartShareMetricState === metrics, metrics.generation, metrics.startedAt,
+        Math.floor(Date.now() / choice.unit) * choice.unit, choice.key, metric.value,
         source.value, startDate.value, endDate.value, minimum.value, hideEmpty.checked, template.value, templateFields(), periods]);
     }
     function csvValue(value) {
@@ -1097,6 +1217,7 @@
       const selectedBins = filteredBins(choice, filter);
       const hasActivity = binsFor(choice).some(bin => bin.count > 0);
       renderTemplate();
+      renderPeriodComparison();
       csvExport.disabled = jsonExport.disabled = !periods.size || chartShareMetricState !== metrics ||
         !selectedBins.length || !hasActivity || !validTemplate(templateFields());
       if (!filter.valid) {
@@ -1156,6 +1277,8 @@
     });
     csvExport.addEventListener('click', () => exportTrend('csv'));
     jsonExport.addEventListener('click', () => exportTrend('json'));
+    comparisonCsv.addEventListener('click', () => exportPeriodComparison('csv'));
+    comparisonJson.addEventListener('click', () => exportPeriodComparison('json'));
     reset();
     return { section, render, reset };
   }
@@ -1558,6 +1681,7 @@
       metrics.activity.length = 0;
       metrics.activityGeneration++;
       metrics.generation++;
+      metrics.startedAt = Date.now();
       for (const periods of Object.values(metrics.periods)) periods.clear();
       confirmingMetricsClear = false;
       trend.reset();

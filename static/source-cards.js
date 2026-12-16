@@ -732,23 +732,26 @@
   }
 
   function undoExportHistoryCsv({ filters, filtered_totals, generated_at_utc, records }) {
-    const columns = ['schema', 'version', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches', 'filtered_records', 'filtered_total_batches', 'filtered_full_batches', 'filtered_partial_batches', 'filtered_restored_items', 'filtered_skipped_items', 'generated_at_utc', 'format', 'result', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+    const columns = ['schema', 'version', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_time_window', 'filter_window_start_utc', 'filter_window_end_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches', 'filtered_records', 'filtered_total_batches', 'filtered_full_batches', 'filtered_partial_batches', 'filtered_restored_items', 'filtered_skipped_items', 'filtered_partial_rate_percent', 'filtered_average_batches_per_record', 'filtered_average_restored_items_per_record', 'filtered_average_skipped_items_per_record', 'generated_at_utc', 'format', 'result', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
     const metadata = [UNDO_EXPORT_HISTORY_SCHEMA, 2, filters.format, filters.result, filters.from_utc, filters.to_utc,
+      filters.time_window || '', filters.window_start_utc || '', filters.window_end_utc || '',
       filters.min_restored, filters.max_restored, filters.min_skipped, filters.max_skipped,
       filters.min_batches, filters.max_batches, filtered_totals.records, filtered_totals.total_batches,
       filtered_totals.full_batches, filtered_totals.partial_batches, filtered_totals.restored_items,
-      filtered_totals.skipped_items, generated_at_utc];
+      filtered_totals.skipped_items, filtered_totals.partial_rate_percent, filtered_totals.average_batches_per_record,
+      filtered_totals.average_restored_items_per_record, filtered_totals.average_skipped_items_per_record, generated_at_utc];
     const rows = records.map(record => [...metadata, ...columns.slice(metadata.length).map(column => record[column])]
       .map(csvCell).join(','));
     return `\ufeff${columns.join(',')}\r\n${rows.join('\r\n')}\r\n`;
   }
 
   function undoExportTrendCsv({ filters, window_days, anchor_date_utc, metric, rows }) {
-    const columns = ['schema', 'version', 'window_days', 'anchor_date_utc', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches',
+    const columns = ['schema', 'version', 'window_days', 'anchor_date_utc', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_time_window', 'filter_window_start_utc', 'filter_window_end_utc', 'filter_min_restored', 'filter_max_restored', 'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches',
       'metric', 'date_utc', 'json', 'csv', 'full', 'partial', 'total', 'restored_items', 'skipped_items'];
     const metadata = [UNDO_EXPORT_TREND_SCHEMA, 2, window_days, anchor_date_utc, filters.format, filters.result, filters.from_utc, filters.to_utc,
+      filters.time_window || '', filters.window_start_utc || '', filters.window_end_utc || '',
       filters.min_restored, filters.max_restored, filters.min_skipped, filters.max_skipped, filters.min_batches, filters.max_batches, metric];
-    return `\ufeff${columns.join(',')}\r\n${rows.map(row => [...metadata, ...columns.slice(15).map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+    return `\ufeff${columns.join(',')}\r\n${rows.map(row => [...metadata, ...columns.slice(metadata.length).map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
   }
 
   function undoExportHistory({ action, current, beforeClear, presetKey }) {
@@ -758,7 +761,7 @@
     panel.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports';
     const summary = create('summary');
     const help = create('p');
-    help.textContent = `仅在当前账号的本页面板保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次发起的下载，最新的在前。可按格式、撤销结果、下载日期（UTC，含起止两天）及批次/恢复/跳过项目数量范围组合筛选；留空不限。无法确认文件是否已保存。刷新、切换账号或清空批量操作历史后重置。`;
+    help.textContent = `仅在当前账号的本页面板保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次发起的下载，最新的在前。可按格式、撤销结果、UTC 日期、自定义最近时长及批次/恢复/跳过项目数量范围组合筛选。最近时长以当前 UTC 时间滚动计算；自定义日期首尾含日。无法确认文件是否已保存。刷新、切换账号或清空批量操作历史后重置。`;
     const status = create('span');
     status.id = `source-card-undo-exports-status-${++groupSequence}`;
     status.setAttribute('role', 'status');
@@ -789,6 +792,10 @@
     }
     const filter = field('filter', '筛选导出格式', [['', '全部格式'], ['json', 'JSON'], ['csv', 'CSV']]);
     const result = field('result', '导出时的撤销结果', [['', '全部结果'], ['full', '全部完整撤销'], ['partial', '含跳过项']]);
+    const timeWindow = field('time-window', '时间范围', [
+      ['custom', '自定义 UTC 日期'], ['24h', '最近 24 小时'], ['7d', '最近 7 天'], ['30d', '最近 30 天'],
+    ]);
+    timeWindow.value = 'custom';
     const from = field('from', '开始日期（UTC）');
     const to = field('to', '结束日期（UTC）');
     const minRestored = field('restored-min', '恢复项目最少', null, 'number');
@@ -797,7 +804,7 @@
     const maxSkipped = field('skipped-max', '跳过项目最多', null, 'number');
     const minBatches = field('batches-min', '撤销批次最少', null, 'number');
     const maxBatches = field('batches-max', '撤销批次最多', null, 'number');
-    const inputs = [filter, result, from, to, minRestored, maxRestored, minSkipped, maxSkipped, minBatches, maxBatches];
+    const inputs = [filter, result, timeWindow, from, to, minRestored, maxRestored, minSkipped, maxSkipped, minBatches, maxBatches];
     const resetFilters = action('undo-exports-reset', '重置导出筛选', status);
     const list = create('ol');
     list.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-list';
@@ -1023,7 +1030,7 @@
       key: presetKey, scope: 'bulk-history-undo-exports-', label: '导出历史',
       help: '保存格式、撤销结果、UTC 日期范围、恢复/跳过/批次数量范围及趋势窗口/指标；不含下载记录。',
       current: () => current() && records.length > 0,
-      capture: () => ({ format: filter.value, result: result.value,
+      capture: () => ({ format: filter.value, result: result.value, window: timeWindow.value,
         from: from.validity?.badInput ? null : from.value, to: to.validity?.badInput ? null : to.value,
         minRestored: minRestored.validity?.badInput ? null : minRestored.value,
         maxRestored: maxRestored.validity?.badInput ? null : maxRestored.value,
@@ -1037,11 +1044,13 @@
         const keys = Object.keys(values).sort();
         const legacy = keys.join(',') === ['format', 'from', 'result', 'to'].sort().join(',');
         const old = keys.join(',') === ['format', 'from', 'result', 'to', 'minRestored', 'maxRestored', 'minSkipped', 'maxSkipped'].sort().join(',');
-        const currentPreset = keys.join(',') === ['format', 'from', 'result', 'to', 'minRestored', 'maxRestored', 'minSkipped', 'maxSkipped', 'minBatches', 'maxBatches', 'trendWindow', 'trendMetric'].sort().join(',');
+        const currentKeys = ['format', 'from', 'result', 'to', 'minRestored', 'maxRestored', 'minSkipped', 'maxSkipped', 'minBatches', 'maxBatches', 'trendWindow', 'trendMetric'];
+        const currentPreset = keys.join(',') === currentKeys.sort().join(',');
+        const rollingPreset = keys.join(',') === [...currentKeys, 'window'].sort().join(',');
         const countKeys = ['minRestored', 'maxRestored', 'minSkipped', 'maxSkipped'];
         const validCounts = legacy || old && countKeys.every(key =>
           typeof values[key] === 'string' && (values[key] === '' || /^\d{1,15}$/.test(values[key]) && Number.isSafeInteger(Number(values[key])))) ||
-          currentPreset && [...countKeys, 'minBatches', 'maxBatches'].every(key =>
+          (currentPreset || rollingPreset) && [...countKeys, 'minBatches', 'maxBatches'].every(key =>
           typeof values[key] === 'string' && (values[key] === '' || /^\d{1,15}$/.test(values[key]) && Number.isSafeInteger(Number(values[key]))));
         const minRestoredValue = legacy || values.minRestored === '' ? null : Number(values.minRestored);
         const maxRestoredValue = legacy || values.maxRestored === '' ? null : Number(values.maxRestored);
@@ -1055,11 +1064,13 @@
           && (minRestoredValue === null || maxRestoredValue === null || minRestoredValue <= maxRestoredValue)
           && (minSkippedValue === null || maxSkippedValue === null || minSkippedValue <= maxSkippedValue)
           && (minBatchValue === null || maxBatchValue === null || minBatchValue <= maxBatchValue)
-          && (!currentPreset || ['7', '30'].includes(values.trendWindow) && ['total', 'partial', 'restored_items', 'skipped_items'].includes(values.trendMetric));
+          && (!rollingPreset || ['custom', '24h', '7d', '30d'].includes(values.window))
+          && (!(currentPreset || rollingPreset) || ['7', '30'].includes(values.trendWindow) && ['total', 'partial', 'restored_items', 'skipped_items'].includes(values.trendMetric));
       },
-      describe({ format, result, from, to, minRestored = '', maxRestored = '', minSkipped = '', maxSkipped = '', minBatches = '', maxBatches = '', trendWindow = '7', trendMetric = 'total' }) {
+      describe({ format, result, from, to, window = 'custom', minRestored = '', maxRestored = '', minSkipped = '', maxSkipped = '', minBatches = '', maxBatches = '', trendWindow = '7', trendMetric = 'total' }) {
         const outcome = result === 'partial' ? '含跳过项' : result === 'full' ? '全部完整撤销' : '不限';
-        return [['格式', format ? format.toUpperCase() : '不限'], ['撤销结果', outcome], ['UTC 开始', from || '不限'], ['UTC 结束', to || '不限'],
+        const windowLabel = new Map([['custom', '自定义 UTC 日期'], ['24h', '最近 24 小时'], ['7d', '最近 7 天'], ['30d', '最近 30 天']]).get(window) || '自定义 UTC 日期';
+        return [['格式', format ? format.toUpperCase() : '不限'], ['撤销结果', outcome], ['时间范围', windowLabel], ['UTC 开始', from || '不限'], ['UTC 结束', to || '不限'],
           ['恢复项目', `${minRestored || '不限'}–${maxRestored || '不限'}`], ['跳过项目', `${minSkipped || '不限'}–${maxSkipped || '不限'}`],
           ['撤销批次', `${minBatches || '不限'}–${maxBatches || '不限'}`], ['趋势窗口', `${trendWindow} 个留存日`],
           ['趋势指标', new Map([['total', '下载次数'], ['partial', '含跳过下载'], ['restored_items', '恢复项'], ['skipped_items', '跳过项']]).get(trendMetric) || '下载次数']];
@@ -1067,8 +1078,10 @@
       apply(values) {
         filter.value = values.format;
         result.value = values.result;
+        timeWindow.value = values.window ?? 'custom';
         from.value = values.from;
         to.value = values.to;
+        if (timeWindow.value !== 'custom') from.value = to.value = '';
         minRestored.value = values.minRestored ?? '';
         maxRestored.value = values.maxRestored ?? '';
         minSkipped.value = values.minSkipped ?? '';
@@ -1100,7 +1113,12 @@
         const value = Number(input.value);
         return Number.isSafeInteger(value) ? value : NaN;
       };
-      return { format: filter.value, result: result.value, from: utcDay(from), to: utcDay(to),
+      const window = timeWindow.value;
+      const durations = new Map([['24h', DAY], ['7d', 7 * DAY], ['30d', 30 * DAY]]);
+      const now = Date.now();
+      const duration = durations.get(window);
+      return { format: filter.value, result: result.value, window, now, rollingStart: duration ? now - duration : null,
+        from: utcDay(from), to: utcDay(to),
         minRestored: count(minRestored), maxRestored: count(maxRestored),
         minSkipped: count(minSkipped), maxSkipped: count(maxSkipped),
         minBatches: count(minBatches), maxBatches: count(maxBatches) };
@@ -1108,8 +1126,11 @@
 
     function matching(record, criteria) {
       const counts = record.counts;
+      const timeMatches = criteria.window === 'custom'
+        ? (criteria.from === null || record.at >= criteria.from) && (criteria.to === null || record.at < criteria.to + DAY)
+        : record.at >= criteria.rollingStart && record.at <= criteria.now;
       return (!criteria.format || record.format === criteria.format) && (!criteria.result || record.result === criteria.result)
-        && (criteria.from === null || record.at >= criteria.from) && (criteria.to === null || record.at < criteria.to + DAY)
+        && timeMatches
         && (criteria.minRestored === null || counts.total_restored_items >= criteria.minRestored)
         && (criteria.maxRestored === null || counts.total_restored_items <= criteria.maxRestored)
         && (criteria.minSkipped === null || counts.total_skipped_items >= criteria.minSkipped)
@@ -1119,7 +1140,7 @@
     }
 
     function invalidCriteria(criteria) {
-      return Number.isNaN(criteria.from) || Number.isNaN(criteria.to) ||
+      return !['custom', '24h', '7d', '30d'].includes(criteria.window) || Number.isNaN(criteria.from) || Number.isNaN(criteria.to) ||
       [criteria.minRestored, criteria.maxRestored, criteria.minSkipped, criteria.maxSkipped, criteria.minBatches, criteria.maxBatches].some(Number.isNaN) ||
         (criteria.from !== null && criteria.to !== null && criteria.from > criteria.to) ||
         (criteria.minRestored !== null && criteria.maxRestored !== null && criteria.minRestored > criteria.maxRestored) ||
@@ -1130,12 +1151,31 @@
     function criteriaFromPreset(values) {
       const date = value => value ? Date.parse(`${value}T00:00:00.000Z`) : null;
       const count = value => value === undefined || value === '' ? null : Number(value);
+      const window = values.window ?? 'custom';
+      const now = Date.now();
+      const duration = new Map([['24h', DAY], ['7d', 7 * DAY], ['30d', 30 * DAY]]).get(window);
       return {
-        format: values.format || '', result: values.result || '', from: date(values.from), to: date(values.to),
+        format: values.format || '', result: values.result || '', window, now, rollingStart: duration ? now - duration : null,
+        from: date(values.from), to: date(values.to),
         minRestored: count(values.minRestored), maxRestored: count(values.maxRestored),
         minSkipped: count(values.minSkipped), maxSkipped: count(values.maxSkipped),
         minBatches: count(values.minBatches), maxBatches: count(values.maxBatches),
       };
+    }
+
+    function historyFilterExport(criteria) {
+      const filters = { format: criteria.format || 'all', result: criteria.result || 'all',
+        from_utc: criteria.window === 'custom' ? from.value || null : null,
+        to_utc: criteria.window === 'custom' ? to.value || null : null,
+        min_restored_items: criteria.minRestored, max_restored_items: criteria.maxRestored,
+        min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
+        min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches };
+      if (criteria.window !== 'custom') {
+        filters.time_window = criteria.window;
+        filters.window_start_utc = new Date(criteria.rollingStart).toISOString();
+        filters.window_end_utc = new Date(criteria.now).toISOString();
+      }
+      return filters;
     }
 
     function summarizePreset(criteria) {
@@ -1152,7 +1192,7 @@
         if (invalidCriteria(criteria)) return null;
         return {
           kind: 'current',
-          values: { format: filter.value, result: result.value, from: from.value, to: to.value,
+          values: { format: filter.value, result: result.value, window: timeWindow.value, from: from.value, to: to.value,
             minRestored: minRestored.value, maxRestored: maxRestored.value,
             minSkipped: minSkipped.value, maxSkipped: maxSkipped.value,
             minBatches: minBatches.value, maxBatches: maxBatches.value,
@@ -1613,10 +1653,7 @@
         sampling: '仅比较本页面板仍保留且符合筛选的导出记录；无匹配记录的时段计为 0，不表示未保留历史的真实业务结果。',
         current_period: { from_utc: new Date(currentStart).toISOString().slice(0, 10), to_utc: new Date(anchor).toISOString().slice(0, 10), ...current },
         previous_period: { from_utc: new Date(previousStart).toISOString().slice(0, 10), to_utc: new Date(currentStart - DAY).toISOString().slice(0, 10), ...previous },
-        filters: { format: filter.value || 'all', result: result.value || 'all', from_utc: from.value || null, to_utc: to.value || null,
-          min_restored_items: selected().minRestored, max_restored_items: selected().maxRestored,
-          min_skipped_items: selected().minSkipped, max_skipped_items: selected().maxSkipped,
-          min_total_batches: selected().minBatches, max_total_batches: selected().maxBatches },
+        filters: historyFilterExport(selected()),
         comparison: {
           metric_value: { previous: previous[metricField], current: current[metricField], delta: current[metricField] - previous[metricField] },
           deltas: Object.fromEntries(differenceKeys.map(key => [key, current[key] - previous[key]])),
@@ -1661,9 +1698,10 @@
           ['total_restored_items', '恢复项目'], ['total_skipped_items', '跳过项目'],
         ];
         const columns = ['schema', 'version', 'window_days', 'metric', 'period', 'from_utc', 'to_utc', 'measure', 'previous', 'current', 'delta',
-          'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_min_restored', 'filter_max_restored',
+          'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'filter_time_window', 'filter_window_start_utc', 'filter_window_end_utc', 'filter_min_restored', 'filter_max_restored',
           'filter_min_skipped', 'filter_max_skipped', 'filter_min_batches', 'filter_max_batches', 'retention_note'];
         const filterFields = [data.filters.format, data.filters.result, data.filters.from_utc, data.filters.to_utc,
+          data.filters.time_window || '', data.filters.window_start_utc || '', data.filters.window_end_utc || '',
           data.filters.min_restored_items, data.filters.max_restored_items, data.filters.min_skipped_items, data.filters.max_skipped_items,
           data.filters.min_total_batches, data.filters.max_total_batches];
         const rows = metrics.map(([key, label]) => [data.schema, data.version, data.window_days, data.metric, label,
@@ -1680,6 +1718,25 @@
       }
     }
 
+    function historyAggregates(visible) {
+      const recordsCount = visible.length;
+      const fullRecords = visible.filter(record => record.result === 'full').length;
+      const totals = {
+        records: recordsCount,
+        total_batches: visible.reduce((sum, record) => sum + record.counts.total_batches, 0),
+        full_batches: visible.reduce((sum, record) => sum + record.counts.full_batches, 0),
+        partial_batches: visible.reduce((sum, record) => sum + record.counts.partial_batches, 0),
+        restored_items: visible.reduce((sum, record) => sum + record.counts.total_restored_items, 0),
+        skipped_items: visible.reduce((sum, record) => sum + record.counts.total_skipped_items, 0),
+      };
+      const average = value => recordsCount ? Math.round(value / recordsCount * 100) / 100 : 0;
+      return { ...totals,
+        partial_rate_percent: recordsCount ? Math.round((recordsCount - fullRecords) / recordsCount * 10000) / 100 : 0,
+        average_batches_per_record: average(totals.total_batches),
+        average_restored_items_per_record: average(totals.restored_items),
+        average_skipped_items_per_record: average(totals.skipped_items) };
+    }
+
     function exportHistory(format, button) {
       if (!ready(button)) return;
       const criteria = selected();
@@ -1691,16 +1748,8 @@
         version: 2,
         generated_at_utc: new Date().toISOString(),
         retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
-        filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null,
-          min_restored_items: criteria.minRestored, max_restored_items: criteria.maxRestored,
-          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
-          min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches },
-        filtered_totals: { records: visible.length,
-          total_batches: visible.reduce((sum, record) => sum + record.counts.total_batches, 0),
-          full_batches: visible.reduce((sum, record) => sum + record.counts.full_batches, 0),
-          partial_batches: visible.reduce((sum, record) => sum + record.counts.partial_batches, 0),
-          restored_items: visible.reduce((sum, record) => sum + record.counts.total_restored_items, 0),
-          skipped_items: visible.reduce((sum, record) => sum + record.counts.total_skipped_items, 0) },
+        filters: historyFilterExport(criteria),
+        filtered_totals: historyAggregates(visible),
         records: retainedRows(visible),
       };
       try {
@@ -1712,18 +1761,27 @@
     }
 
     function exportBreakdownData(visible) {
+      const summary = historyAggregates(visible);
+      const percent = (part, total) => total ? Math.round(part / total * 10000) / 100 : 0;
       const combinations = [
         ['json', 'full'], ['json', 'partial'], ['csv', 'full'], ['csv', 'partial'],
       ];
       const rows = combinations.map(([format, outcome]) => {
         const matches = visible.filter(record => record.format === format && record.result === outcome);
+        const formatCount = visible.filter(record => record.format === format).length;
+        const totals = historyAggregates(matches);
         return {
           format,
           result: outcome,
           records: matches.length,
-          total_batches: matches.reduce((sum, record) => sum + record.counts.total_batches, 0),
-          total_restored_items: matches.reduce((sum, record) => sum + record.counts.total_restored_items, 0),
-          total_skipped_items: matches.reduce((sum, record) => sum + record.counts.total_skipped_items, 0),
+          total_batches: totals.total_batches,
+          total_restored_items: totals.restored_items,
+          total_skipped_items: totals.skipped_items,
+          filtered_share_percent: percent(matches.length, visible.length),
+          format_share_percent: percent(matches.length, formatCount),
+          average_batches_per_record: totals.average_batches_per_record,
+          average_restored_items_per_record: totals.average_restored_items_per_record,
+          average_skipped_items_per_record: totals.average_skipped_items_per_record,
         };
       });
       const criteria = selected();
@@ -1734,11 +1792,8 @@
         retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
         retained_records_total: records.length,
         filtered_records: visible.length,
-        filters: { format: criteria.format || 'all', result: criteria.result || 'all',
-          from_utc: from.value || null, to_utc: to.value || null,
-          min_restored_items: criteria.minRestored, max_restored_items: criteria.maxRestored,
-          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
-          min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches },
+        summary,
+        filters: historyFilterExport(criteria),
         rows,
       };
     }
@@ -1755,10 +1810,10 @@
         const term = create('dt');
         term.textContent = `${row.format.toUpperCase()} · ${row.result === 'full' ? '完整撤销' : '含跳过项'}`;
         const value = create('dd');
-        value.textContent = `${row.records} 条 · ${row.total_batches} 批 · 恢复 ${row.total_restored_items} 项 · 跳过 ${row.total_skipped_items} 项`;
+        value.textContent = `${row.records} 条（筛选 ${row.filtered_share_percent}% · 格式内 ${row.format_share_percent}%） · ${row.total_batches} 批 · 恢复 ${row.total_restored_items} 项 · 跳过 ${row.total_skipped_items} 项`;
         breakdownRows.append(term, value);
       }
-      breakdownStatus.textContent = `当前筛选 ${visible.length}/${records.length} 条留存记录 · 仅保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次 · 零值不代表已清理或未留存的历史。`;
+      breakdownStatus.textContent = `当前筛选 ${visible.length}/${records.length} 条留存记录 · 含跳过率 ${data.summary.partial_rate_percent}% · 平均每条恢复 ${data.summary.average_restored_items_per_record} 项、跳过 ${data.summary.average_skipped_items_per_record} 项 · 仅保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次。`;
     }
 
     function exportBreakdown(format) {
@@ -1768,10 +1823,14 @@
       if (!ready(button) || !visible.length) return;
       const data = exportBreakdownData(visible);
       const toCsv = report => {
-        const columns = ['schema', 'version', 'format', 'result', 'records', 'total_batches',
-          'total_restored_items', 'total_skipped_items', 'filters_json', 'filtered_records', 'retained_records_total', 'retention_limit'];
+        const columns = ['schema', 'version', 'format', 'result', 'records', 'filtered_share_percent', 'format_share_percent',
+          'total_batches', 'total_restored_items', 'total_skipped_items', 'average_batches_per_record',
+          'average_restored_items_per_record', 'average_skipped_items_per_record', 'summary_json', 'filters_json',
+          'filtered_records', 'retained_records_total', 'retention_limit'];
         return `\ufeff${columns.join(',')}\r\n${report.rows.map(row => [report.schema, report.version, row.format, row.result,
-          row.records, row.total_batches, row.total_restored_items, row.total_skipped_items, JSON.stringify(report.filters),
+          row.records, row.filtered_share_percent, row.format_share_percent, row.total_batches, row.total_restored_items,
+          row.total_skipped_items, row.average_batches_per_record, row.average_restored_items_per_record,
+          row.average_skipped_items_per_record, JSON.stringify(report.summary), JSON.stringify(report.filters),
           report.filtered_records, report.retained_records_total, report.retention_limit].map(csvCell).join(',')).join('\r\n')}\r\n`;
       };
       try {
@@ -1795,10 +1854,7 @@
         window_days: Number(trendWindow.value),
         anchor_date_utc: rows.at(-1).date_utc,
         metric: trendMetric.value,
-        filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null,
-          min_restored_items: criteria.minRestored, max_restored_items: criteria.maxRestored,
-          min_skipped_items: criteria.minSkipped, max_skipped_items: criteria.maxSkipped,
-          min_total_batches: criteria.minBatches, max_total_batches: criteria.maxBatches },
+        filters: historyFilterExport(criteria),
         retained_records: visible.length,
         rows,
       };
@@ -1814,7 +1870,9 @@
       summary.textContent = `撤销统计导出历史 · ${records.length} 条`;
       const criteria = selected();
       const invalidRange = invalidCriteria(criteria);
+      const timeWindowLabel = new Map([['custom', '自定义 UTC 日期'], ['24h', '最近 24 小时'], ['7d', '最近 7 天'], ['30d', '最近 30 天']]).get(criteria.window) || '时间范围无效';
       for (const input of inputs) input.disabled = !records.length;
+      from.disabled = to.disabled = !records.length || criteria.window !== 'custom';
       presets.panel.hidden = !records.length;
       resetFilters.disabled = clear.disabled = !records.length;
       trendWindow.disabled = historyExportStatus.hidden = !records.length;
@@ -1827,7 +1885,7 @@
       for (const button of trendExports.values()) button.disabled = !trendData.length;
       status.textContent = message || (!records.length ? '暂无撤销统计导出记录。'
         : invalidRange ? '日期范围无效或数量范围无效：检查 UTC 日期、非负整数，并确保最小值不大于最大值。'
-          : visible.length ? `显示 ${visible.length}/${records.length} 条导出记录 · 恢复 ${visible.reduce((sum, record) => sum + record.counts.total_restored_items, 0)} 项 · 跳过 ${visible.reduce((sum, record) => sum + record.counts.total_skipped_items, 0)} 项。`
+          : visible.length ? `显示 ${visible.length}/${records.length} 条导出记录 · ${timeWindowLabel} · 恢复 ${visible.reduce((sum, record) => sum + record.counts.total_restored_items, 0)} 项 · 跳过 ${visible.reduce((sum, record) => sum + record.counts.total_skipped_items, 0)} 项。`
             : criteria.format && !criteria.result && criteria.from === null && criteria.to === null &&
               criteria.minRestored === null && criteria.maxRestored === null && criteria.minSkipped === null && criteria.maxSkipped === null &&
               criteria.minBatches === null && criteria.maxBatches === null
@@ -1877,6 +1935,7 @@
     function empty(message) {
       records.length = 0;
       for (const input of inputs) input.value = '';
+      timeWindow.value = 'custom';
       presets.reset();
       render(message);
     }
@@ -1886,8 +1945,14 @@
     }
 
     const ready = control => current() && control.isConnected && panel.contains(control) && !control.disabled;
-    for (const input of inputs) input.addEventListener('change', () => {
+    for (const input of inputs.filter(control => control !== timeWindow)) input.addEventListener('change', () => {
       if (!ready(input)) return;
+      presets.reset();
+      render();
+    });
+    timeWindow.addEventListener('change', () => {
+      if (!ready(timeWindow)) return;
+      if (timeWindow.value !== 'custom') from.value = to.value = '';
       presets.reset();
       render();
     });
@@ -1924,6 +1989,7 @@
     resetFilters.addEventListener('click', () => {
       if (!ready(resetFilters)) return;
       for (const input of inputs) input.value = '';
+      timeWindow.value = 'custom';
       presets.reset();
       render('已重置导出筛选。');
       resetFilters.focus();
@@ -3733,6 +3799,10 @@
     usageSummary.dataset.sourceCardRead = `${prefix}-usage-summary`;
     usageSummary.setAttribute('role', 'status');
     usageSummary.setAttribute('aria-live', 'polite');
+    const analyticsDistribution = create('dl');
+    analyticsDistribution.className = 'source-card-filter-preset-analytics-distribution';
+    analyticsDistribution.dataset.sourceCardRead = `${prefix}-analytics-distribution`;
+    analyticsDistribution.setAttribute('aria-label', `${label}筛选预设差异字段分布`);
     const analyticsRows = create('ol');
     analyticsRows.className = 'source-card-filter-preset-analytics-rows';
     analyticsRows.dataset.sourceCardRead = `${prefix}-analytics-rows`;
@@ -3742,7 +3812,7 @@
     analyticsEmpty.dataset.sourceCardRead = `${prefix}-analytics-empty`;
     analyticsEmpty.setAttribute('role', 'status');
     analyticsEmpty.hidden = true;
-    analytics.append(analyticsTitle, analyticsHelp, analyticsControls, analyticsStatus, usageSummary, analyticsRows, analyticsEmpty);
+    analytics.append(analyticsTitle, analyticsHelp, analyticsControls, analyticsStatus, usageSummary, analyticsDistribution, analyticsRows, analyticsEmpty);
     const transferPanel = create('details');
     transferPanel.className = 'source-card-filter-preset-transfer';
     const transferTitle = create('summary');
@@ -3981,6 +4051,20 @@
       return visible;
     }
 
+    function analyticsSummaryData(rows, allRows, fields) {
+      const fieldDistribution = fields.map(field => {
+        const changed = rows.filter(row => row.changed_field_labels.includes(field));
+        return { field, changed_presets: changed.length,
+          changed_preset_share_percent: rows.length ? Math.round(changed.length / rows.length * 10000) / 100 : 0,
+          applications_on_changed_presets: changed.reduce((sum, row) => sum + row.use_count, 0) };
+      });
+      return { available_presets: allRows.length, filtered_presets: rows.length,
+        exact_matches: rows.filter(row => row.matches_current).length,
+        used_presets: rows.filter(row => row.use_count > 0).length,
+        total_applications: rows.reduce((sum, row) => sum + row.use_count, 0),
+        field_distribution: fieldDistribution };
+    }
+
     function renderAnalytics() {
       let currentValues;
       try { currentValues = capture(); } catch { currentValues = null; }
@@ -3995,6 +4079,15 @@
       analyticsField.value = fields.includes(previousField) ? previousField : 'all';
       const allRows = sortedAnalytics();
       const rows = filteredAnalyticsRows(allRows);
+      const analyticsSummary = analyticsSummaryData(rows, allRows, fields);
+      analyticsDistribution.replaceChildren(...analyticsSummary.field_distribution.map(statistic => {
+        const term = create('dt');
+        term.textContent = statistic.field;
+        const value = create('dd');
+        value.textContent = `${statistic.changed_presets}/${rows.length} 套不同（${statistic.changed_preset_share_percent}%） · 差异预设累计应用 ${statistic.applications_on_changed_presets} 次`;
+        return [term, value];
+      }).flat());
+      analyticsDistribution.hidden = !rows.length || !analyticsSummary.field_distribution.length;
       analyticsRows.replaceChildren(...rows.map(row => {
         const item = create('li');
         item.dataset.sourceCardRead = `${prefix}-analytics-row`;
@@ -4025,8 +4118,12 @@
 
     function analyticsCsvText(data) {
       const columns = ['schema', 'version', 'kind', 'filter_match', 'filter_usage', 'filter_changed_field',
+        'generated_at_utc', 'summary_available_presets', 'summary_filtered_presets', 'summary_exact_matches',
+        'summary_used_presets', 'summary_total_applications', 'summary_field_distribution_json',
         'name', 'order', 'changed_fields', 'field_count', 'matches_current', 'changed_field_labels', 'use_count', 'last_applied_utc'];
-      const metadata = [data.schema, data.version, data.kind, data.filters.match, data.filters.usage, data.filters.changed_field];
+      const metadata = [data.schema, data.version, data.kind, data.filters.match, data.filters.usage, data.filters.changed_field,
+        data.generated_at_utc, data.summary.available_presets, data.summary.filtered_presets, data.summary.exact_matches,
+        data.summary.used_presets, data.summary.total_applications, JSON.stringify(data.summary.field_distribution)];
       return `\ufeff${columns.join(',')}\r\n${data.rows.map(row => [
         ...metadata, row.name, row.order, row.changed_fields, row.field_count, row.matches_current,
         row.changed_field_labels.join('|'), row.use_count, row.last_applied_utc,
@@ -4035,11 +4132,16 @@
 
     function exportAnalytics(format, button) {
       if (!ready(button) || !unchanged()) return;
-      const rows = filteredAnalyticsRows();
+      const allRows = sortedAnalytics();
+      const rows = filteredAnalyticsRows(allRows);
       if (!rows.length) return;
-      const data = { schema: REPORT_FILTER_ANALYTICS_SCHEMA, version: 2,
+      let fields;
+      try { fields = describe(capture()).map(([field]) => field); } catch { return; }
+      const data = { schema: REPORT_FILTER_ANALYTICS_SCHEMA, version: 3,
         kind: scope ? 'exports' : 'library',
-        filters: { match: analyticsMatch.value, usage: analyticsUsage.value, changed_field: analyticsField.value }, rows };
+        generated_at_utc: new Date().toISOString(),
+        filters: { match: analyticsMatch.value, usage: analyticsUsage.value, changed_field: analyticsField.value },
+        summary: analyticsSummaryData(rows, allRows, fields), rows };
       try {
         const started = downloadExport(format, data, `subhub-${data.kind}-filter-preset-analytics`, report =>
           analyticsCsvText(report));
