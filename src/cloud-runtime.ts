@@ -51,6 +51,7 @@ import type { planRedriveMerge, redrivePreviewData, redriveSubscriptionView } fr
 import type { redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAuditQuery } from './redrive-audit';
 import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './audit-trends';
 import type { auditTrendProfileStatistics, readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
+import type { filterHealthReportProfiles, HealthReportProfileListQuery, updateHealthReportProfiles } from './health-report-profiles';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -354,6 +355,8 @@ export interface CloudRuntime {
   auditTrendProfiles?(): Promise<ReturnType<typeof readAuditTrendProfiles>>;
   auditTrendProfileStatistics?(): Promise<ReturnType<typeof auditTrendProfileStatistics>>;
   updateAuditTrendProfiles?(command: unknown): Promise<ReturnType<typeof updateAuditTrendProfiles> | null>;
+  healthReportProfiles?(query: HealthReportProfileListQuery): Promise<ReturnType<typeof filterHealthReportProfiles>>;
+  updateHealthReportProfiles?(command: unknown): Promise<ReturnType<typeof updateHealthReportProfiles> | null>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
   setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;
   forgetSourceLabels?(id: string): void;

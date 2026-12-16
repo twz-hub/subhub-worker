@@ -6,6 +6,7 @@ const actions = new Set([
   'POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy',
   'POST /api/audit/filter-presets', 'POST /api/audit/filter-presets/import', 'GET /api/audit/filter-presets/export',
   'POST /api/audit/trends/profiles',
+  'POST /api/health/report/profiles',
   'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/distribution/groups',
   'POST /api/nodes/import', 'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/nodes/test',

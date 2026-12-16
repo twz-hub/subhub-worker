@@ -52,7 +52,10 @@ import { parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetListQuer
 import { parseAuditFilterPresetShareListQuery, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import { parseAuditTrendQuery } from './audit-trends';
 import { auditTrendProfileQueryParams, filterAuditTrendProfiles, limitAuditTrendProfileStatisticsDays,
-  parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsDays } from './audit-trend-profiles';
+  auditTrendProfileBundleExport, parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsDays,
+  type AuditTrendProfileBundleImportOptions,
+  previewAuditTrendProfileBundleImport } from './audit-trend-profiles';
+import { healthReportProfileQueryParams, parseHealthReportProfileListQuery } from './health-report-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
 import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
@@ -410,11 +413,48 @@ const routes: Record<string, Handler> = {
     return ok(conflictTrendReport(ctx.env.CLOUD.sourceChanges(), query));
   },
   'GET /api/health/report': async ctx => {
-    const result = await healthReport(ctx.env, ctx.url);
+    let reportUrl = ctx.url;
+    const profileIds = ctx.url.searchParams.getAll('profileId');
+    if (profileIds.length) {
+      if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+      let invalidQuery = profileIds.length !== 1 || !/^[A-Za-z0-9_-]{1,64}$/.test(profileIds[0]);
+      ctx.url.searchParams.forEach((_value, key) => { if (key !== 'profileId' && key !== 'format') invalidQuery = true; });
+      if (invalidQuery) throw new PublicError('健康报告档案参数无效');
+      if (!ctx.env.CLOUD?.healthReportProfiles) return fail('健康报告档案需要云端协调器', 503);
+      const stored = await ctx.env.CLOUD.healthReportProfiles(parseHealthReportProfileListQuery(new URLSearchParams()));
+      if (stored.degraded) return fail('健康报告档案存储损坏', 503);
+      const profile = stored.state.profiles.find(item => item.id === profileIds[0]);
+      if (!profile) return fail('健康报告档案不存在', 404);
+      reportUrl = new URL(ctx.url);
+      reportUrl.search = healthReportProfileQueryParams(profile).toString();
+      for (const format of ctx.url.searchParams.getAll('format')) reportUrl.searchParams.append('format', format);
+    }
+    const result = await healthReport(ctx.env, reportUrl);
     if (result.format === 'json') return ok(result.report);
     const response = textResponse(ctx, healthReportText(result.report), 'text/plain', 'subhub-health-report.txt');
     response.headers.set('Content-Disposition', 'attachment; filename="subhub-health-report.txt"');
     return response;
+  },
+  'GET /api/health/report/profiles': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseHealthReportProfileListQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.healthReportProfiles) return fail('健康报告档案需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.healthReportProfiles(query));
+  },
+  'POST /api/health/report/profiles': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('健康报告档案不接受查询参数');
+    if (!ctx.env.CLOUD?.updateHealthReportProfiles) return fail('健康报告档案需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.updateHealthReportProfiles(ctx.data);
+      return change ? ok(change) : fail('健康报告档案不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号已存在'))) {
+        return fail(error.message, 409);
+      }
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
   },
   'GET /api/subs/anomalies': async ctx => {
     if (ctx.url.search) throw new PublicError('订阅异常查询参数无效');
@@ -996,6 +1036,34 @@ const routes: Record<string, Handler> = {
     return ok({ ...read, state: { ...read.state, profiles: filtered.profiles },
       total: filtered.total, offset: filtered.offset, limit: filtered.limit, nextOffset: filtered.nextOffset });
   },
+  'GET /api/audit/trends/profiles/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const formats = ctx.url.searchParams.getAll('format');
+    let invalidQuery = formats.length > 1;
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'format') invalidQuery = true; });
+    const format = formats[0] ?? 'json';
+    if (invalidQuery || format !== 'json' && format !== 'csv') throw new PublicError('审计趋势档案导出参数无效');
+    if (!ctx.env.CLOUD?.auditTrendProfiles) return fail('审计趋势档案需要云端协调器', 503);
+    const stored = await ctx.env.CLOUD.auditTrendProfiles();
+    if (stored.degraded) return fail('审计趋势档案存储损坏，拒绝导出', 503);
+    const stateTime = stored.state.profiles.reduce((time, profile) => Math.max(time, profile.updatedAt), Date.now());
+    const result = auditTrendProfileBundleExport(stored.state, format, stateTime);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Audit-Profile-Bundle-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Audit-Profile-Bundle-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
+  },
+  'POST /api/audit/trends/profiles/import/preview': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计趋势档案导入预览不接受查询参数');
+    if (!ctx.env.CLOUD?.auditTrendProfiles) return fail('审计趋势档案需要云端协调器', 503);
+    const stored = await ctx.env.CLOUD.auditTrendProfiles();
+    if (stored.degraded) return fail('审计趋势档案存储损坏', 503);
+    const { bundle, ...options } = ctx.data;
+    const stateTime = stored.state.profiles.reduce((time, profile) => Math.max(time, profile.updatedAt), Date.now());
+    return ok({ ...previewAuditTrendProfileBundleImport(stored.state, bundle,
+      options as AuditTrendProfileBundleImportOptions, stateTime) });
+  },
   'GET /api/audit/trends/profiles/statistics': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const days = parseAuditTrendProfileStatisticsDays(ctx.url.searchParams);
@@ -1011,7 +1079,8 @@ const routes: Record<string, Handler> = {
       const change = await ctx.env.CLOUD.updateAuditTrendProfiles(ctx.data);
       return change ? ok(change) : fail('审计趋势档案不存在，请刷新后重试', 404);
     } catch (error) {
-      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号已存在'))) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号已存在') ||
+          error.message.includes('编号与现有档案冲突'))) {
         return fail(error.message, 409);
       }
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
@@ -1980,7 +2049,8 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
-  'POST /api/audit/trends/profiles',
+  'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/import/preview',
+  'POST /api/health/report/profiles',
   'POST /api/audit/filter-presets/restore',
   'POST /api/audit/filter-presets/import', 'POST /api/audit/filter-presets/shares',
   'POST /api/audit/filter-presets/shares/update',

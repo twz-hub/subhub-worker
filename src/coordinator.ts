@@ -66,6 +66,7 @@ import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscription
 import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
 import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './audit-trends';
 import { auditTrendProfileStatistics, readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
+import { filterHealthReportProfiles, updateHealthReportProfiles } from './health-report-profiles';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -90,6 +91,7 @@ const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
 const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
+const HEALTH_REPORT_PROFILES = 'health-report-profiles';
 const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
 const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
 
@@ -245,7 +247,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
         CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS, AUDIT_FILTER_PRESET_SHARES,
-        AUDIT_TREND_PROFILES]);
+        AUDIT_TREND_PROFILES, HEALTH_REPORT_PROFILES]);
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
       const reviews = stored.get('probe-recovery-reviews');
@@ -829,6 +831,26 @@ export class SubHubCoordinator extends DurableObject<Env> {
               const change = updateAuditTrendProfiles(current, command);
               if (!change) return { change: null, error: null };
               await transaction.put({ [AUDIT_TREND_PROFILES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change;
+        },
+        healthReportProfiles: async query => {
+          const stored = await ctx.storage.get<unknown>([HEALTH_REPORT_PROFILES]);
+          return filterHealthReportProfiles(stored.get(HEALTH_REPORT_PROFILES), query);
+        },
+        updateHealthReportProfiles: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(HEALTH_REPORT_PROFILES);
+            try {
+              const change = updateHealthReportProfiles(current, command);
+              if (!change) return { change: null, error: null };
+              await transaction.put({ [HEALTH_REPORT_PROFILES]: change.state });
               return { change, error: null };
             } catch (error) {
               if (!(error instanceof PublicError)) throw error;

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { auditTrendProfileQueryParams, auditTrendProfileStatistics, filterAuditTrendProfiles,
-  limitAuditTrendProfileStatisticsDays, normalizeAuditTrendProfileQuery, parseAuditTrendProfileListQuery,
-  parseAuditTrendProfileStatisticsDays, readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+import { auditTrendProfileBundleExport, auditTrendProfileQueryParams, auditTrendProfileStatistics, filterAuditTrendProfiles,
+  limitAuditTrendProfileStatisticsDays, normalizeAuditTrendProfileQuery, parseAuditTrendProfileBundle,
+  parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsDays, previewAuditTrendProfileBundleImport,
+  readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
 const create = (overrides: Record<string, unknown> = {}) => ({ action: 'create', expectedStateRevision: 0,
@@ -211,4 +212,128 @@ test('trend profile statistics day query is strict and defaults to retention max
   for (const value of ['days=0', 'days=8', 'days=01', 'days=1&days=2', 'unexpected=1']) {
     assert.throws(() => parseAuditTrendProfileStatisticsDays(new URLSearchParams(value)));
   }
+});
+
+test('trend profile v1 bundles export only canonical definitions with deterministic JSON and CSV', () => {
+  const buildState = (ids: string[]) => {
+    let state: any = null;
+    for (const id of ids) {
+      const revision = state?.revision ?? 0;
+      state = updateAuditTrendProfiles(state, { action: 'create', expectedStateRevision: revision, id,
+        name: `Profile ${id}`, query: { bucket: 'day', periods: 2, outcomes: ['failed', 'rejected'] } }, now)!.state;
+    }
+    return state;
+  };
+  const first = buildState(['z-last', 'a-first']);
+  const second = buildState(['a-first', 'z-last']);
+  const json = auditTrendProfileBundleExport(first, 'json', now);
+  const sameJson = auditTrendProfileBundleExport(second, 'json', now);
+  const csv = auditTrendProfileBundleExport(first, 'csv', now);
+  const sameCsv = auditTrendProfileBundleExport(second, 'csv', now);
+  assert.equal(json.text, sameJson.text);
+  assert.equal(csv.text, sameCsv.text);
+  assert.equal(json.filename, 'subhub-audit-trend-profiles.json');
+  assert.equal(csv.contentType, 'text/csv; charset=utf-8');
+  assert.ok(csv.text.startsWith('\uFEFFid,name,query_json\r\n'));
+  assert.doesNotMatch(json.text, /revision|createdAt|updatedAt|generatedAt|matchingEntries/);
+  const bundle = parseAuditTrendProfileBundle(json.text, now);
+  assert.deepEqual(bundle.profiles.map(profile => profile.id), ['a-first', 'z-last']);
+  assert.deepEqual(Object.keys(bundle.profiles[0]), ['id', 'name', 'query']);
+  assert.deepEqual(Object.keys(bundle), ['version', 'scope', 'profiles']);
+  assert.equal(bundle.version, 1);
+  const imported = updateAuditTrendProfiles(null, { action: 'import', mode: 'merge', expectedStateRevision: 0, bundle }, now + 1)!;
+  assert.equal(imported.state.revision, 1);
+  assert.deepEqual(imported.state.profiles.map(profile => [profile.id, profile.revision, profile.createdAt, profile.updatedAt]), [
+    ['a-first', 1, now + 1, now + 1], ['z-last', 1, now + 1, now + 1],
+  ]);
+});
+
+test('trend profile v1 bundle parsing validates size, quantity, identities, and query fields', () => {
+  const valid = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    { id: 'one', name: 'One', query: { bucket: 'day', periods: 2, actionPrefix: 'POST /api/' } },
+  ] };
+  assert.deepEqual(parseAuditTrendProfileBundle(JSON.stringify(valid), now).profiles[0].query.actionPrefix, 'POST /api/');
+  for (const bundle of [
+    { ...valid, version: 2 },
+    { ...valid, unexpected: true },
+    { ...valid, profiles: [{ ...valid.profiles[0], revision: 1 }] },
+    { ...valid, profiles: [{ ...valid.profiles[0], query: { bucket: 'day', periods: 2, raw: true } }] },
+    { ...valid, profiles: [{ ...valid.profiles[0], query: { bucket: 'day', periods: 99 } }] },
+    { ...valid, profiles: [valid.profiles[0], valid.profiles[0]] },
+    { ...valid, profiles: Array.from({ length: 33 }, (_value, index) => ({ id: `p${index}`, name: 'P', query: { bucket: 'day', periods: 1 } })) },
+  ]) assert.throws(() => parseAuditTrendProfileBundle(bundle, now));
+  assert.throws(() => parseAuditTrendProfileBundle(' '.repeat(65_537), now), /大小上限/);
+  assert.throws(() => parseAuditTrendProfileBundle({ ...valid, profiles: [{ id: 'bad id', name: 'Bad', query: { bucket: 'day', periods: 1 } }] }, now));
+});
+
+test('trend profile merge preview reports collisions and import rejects the whole batch', () => {
+  const current = updateAuditTrendProfiles(null, create(), now)!.state;
+  const bundle = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    { id: 'failed-imports', name: 'Collision', query: { bucket: 'day', periods: 1 } },
+    { id: 'new-profile', name: 'New profile', query: { bucket: 'week', periods: 2 } },
+  ] };
+  const preview = previewAuditTrendProfileBundleImport(current, bundle,
+    { mode: 'merge', expectedStateRevision: current.revision }, now + 1);
+  assert.equal(preview.canApply, false);
+  assert.deepEqual(preview.issues, ['merge_id_collision']);
+  assert.deepEqual(preview.conflictingIds, ['failed-imports']);
+  assert.deepEqual(preview.addedIds, ['new-profile']);
+  assert.throws(() => updateAuditTrendProfiles(current, { action: 'import', mode: 'merge',
+    expectedStateRevision: current.revision, bundle }, now + 1), /编号与现有档案冲突/);
+  assert.deepEqual(current.profiles.map(profile => profile.id), ['failed-imports']);
+
+  const uniqueBundle = { ...bundle, profiles: [bundle.profiles[1]] };
+  const merged = updateAuditTrendProfiles(current, { action: 'import', mode: 'merge',
+    expectedStateRevision: current.revision, bundle: uniqueBundle }, now + 2)!;
+  assert.equal(merged.state.revision, current.revision + 1);
+  assert.deepEqual((merged.result as { action: 'import'; addedIds: string[] }).addedIds, ['new-profile']);
+  assert.equal(merged.state.profiles.find(profile => profile.id === 'failed-imports')?.revision, 1);
+  const added = merged.state.profiles.find(profile => profile.id === 'new-profile')!;
+  assert.equal(added.revision, 1);
+  assert.equal(added.createdAt, now + 2);
+  assert.equal(added.updatedAt, now + 2);
+  assert.deepEqual(added.query, normalizeAuditTrendProfileQuery(uniqueBundle.profiles[0].query, now + 2));
+});
+
+test('trend profile replace import requires confirmation and resets timestamps in one revision', () => {
+  let current: any = updateAuditTrendProfiles(null, create({ id: 'keep', name: 'Old keep' }), now)!.state;
+  current = updateAuditTrendProfiles(current, { action: 'create', expectedStateRevision: current.revision,
+    id: 'remove-me', name: 'Remove me', query: { bucket: 'hour', periods: 2 } }, now + 1)!.state;
+  const bundle = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    { id: 'keep', name: 'New keep', query: { bucket: 'week', periods: 3 } },
+    { id: 'added', name: 'Added', query: { bucket: 'day', periods: 1 } },
+  ] };
+  const options = { mode: 'replace' as const, expectedStateRevision: current.revision };
+  const unconfirmed = previewAuditTrendProfileBundleImport(current, bundle, options, now + 10);
+  assert.equal(unconfirmed.canApply, false);
+  assert.deepEqual(unconfirmed.issues, ['replace_confirmation_required']);
+  assert.deepEqual(unconfirmed.addedIds, ['added']);
+  assert.deepEqual(unconfirmed.updatedIds, ['keep']);
+  assert.deepEqual(unconfirmed.removedIds, ['remove-me']);
+  assert.throws(() => updateAuditTrendProfiles(current, { action: 'import', ...options, bundle }, now + 10), /显式确认/);
+  assert.throws(() => updateAuditTrendProfiles(current, { action: 'import', mode: 'replace', confirmed: true,
+    expectedStateRevision: current.revision - 1, bundle }, now + 10), /状态版本冲突/);
+
+  const changed = updateAuditTrendProfiles(current, { action: 'import', ...options, confirmed: true, bundle }, now + 10)!;
+  assert.equal(changed.state.revision, current.revision + 1);
+  assert.deepEqual(changed.result, { action: 'import', mode: 'replace', addedIds: ['added'],
+    updatedIds: ['keep'], removedIds: ['remove-me'], stateRevision: current.revision + 1 });
+  assert.deepEqual(changed.state.profiles.map(profile => [profile.id, profile.revision, profile.createdAt, profile.updatedAt]), [
+    ['added', 1, now + 10, now + 10], ['keep', 1, now + 10, now + 10],
+  ]);
+});
+
+test('trend profile bundle preview and import fail closed on corrupt stored state', () => {
+  const corrupt = { version: 1, revision: 4, profiles: [{ id: 'broken', name: 'Broken', query: { bucket: 'day', periods: 90 },
+    revision: 1, createdAt: now, updatedAt: now }] };
+  const bundle = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    { id: 'fresh', name: 'Fresh', query: { bucket: 'day', periods: 1 } },
+  ] };
+  const preview = previewAuditTrendProfileBundleImport(corrupt, bundle, { mode: 'merge', expectedStateRevision: 4 }, now);
+  assert.equal(preview.canApply, false);
+  assert.deepEqual(preview.issues, ['stored_state_degraded']);
+  assert.equal(preview.stateRevision, null);
+  assert.throws(() => updateAuditTrendProfiles(corrupt, { action: 'import', mode: 'merge',
+    expectedStateRevision: 4, bundle }, now), /存储损坏/);
+  assert.throws(() => auditTrendProfileBundleExport(corrupt, 'json', now), /存储损坏/);
 });

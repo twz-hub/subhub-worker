@@ -614,6 +614,95 @@ test('share statistics CSV preserves query metadata and identifies single-dimens
   assert.equal(group.group_dimensions, '');
 });
 
+test('created cohorts count unique redeemed shares and compare only complete mature conversion rates', async () => {
+  const dayMs = 86_400_000;
+  const createdAt = now - 9 * dayMs;
+  const first = await createAuditFilterPresetShare(null, { action: 'create', expectedStateRevision: 0,
+    bundle, ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes, maxUses: 3 }, createdAt);
+  const second = await createAuditFilterPresetShare(first.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes, maxUses: 2 }, createdAt + 1000);
+  const firstRedeemed = await redeemAuditFilterPresetShare(second.state, first.token, createdAt + dayMs);
+  const redeemedAgain = await redeemAuditFilterPresetShare(firstRedeemed.state, first.token, createdAt + 2 * dayMs);
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=30&cohort=created'));
+  const report = auditFilterPresetShareStatistics(redeemedAgain.state, query, now);
+  const cohortDay = new Date(createdAt).toISOString().slice(0, 10);
+  const expectedRow = { day: cohortDay, createdShares: 2, redeemedShares: 1, conversionRate: 0.5,
+    mature: true, partial: false };
+  assert.deepEqual(report.cohort?.cohorts, [expectedRow]);
+  assert.deepEqual(report.cohort?.comparable, { matureCohorts: 1, completeCohorts: 1, createdShares: 2,
+    redeemedShares: 1, conversionRate: 0.5, partial: false });
+  assert.equal(report.cohort?.partial, false);
+  assert.equal(report.partial, false);
+
+  const json = JSON.parse(auditFilterPresetShareStatisticsDownload(redeemedAgain.state,
+    { ...query, format: 'json' }, now).text);
+  assert.deepEqual(json.cohort, report.cohort);
+  const ndjson = auditFilterPresetShareStatisticsDownload(redeemedAgain.state,
+    { ...query, format: 'ndjson' }, now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson[0].cohort.comparable, report.cohort?.comparable);
+  assert.deepEqual(ndjson.filter(line => line.type === 'cohort'), [{ type: 'cohort', ...expectedRow }]);
+  const csv = auditFilterPresetShareStatisticsDownload(redeemedAgain.state,
+    { ...query, format: 'csv' }, now).text;
+  const [columns, ...rows] = shareStatisticsCsvRows(csv);
+  assert.ok(rows.every(row => row.length === columns.length));
+  const records = rows.map(row => Object.fromEntries(columns.map((column, index) => [column, row[index]])));
+  const metadata = records.find(record => record.record_type === 'metadata')!;
+  assert.deepEqual(JSON.parse(metadata.cohort_report), { maturityDays: 7, partial: false,
+    comparable: report.cohort?.comparable });
+  const csvCohort = records.find(record => record.record_type === 'cohort')!;
+  assert.equal(csvCohort.day, cohortDay);
+  assert.equal(csvCohort.created, '2');
+  assert.equal(csvCohort.redeemed, '1');
+  assert.equal(csvCohort.cohort_conversion_rate, '0.5');
+  assert.equal(csvCohort.cohort_mature, 'true');
+});
+
+test('created cohorts mark missing, truncated and immature evidence as partial without inventing a rate', async () => {
+  const immature = await created();
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=7&cohort=created'));
+  const immatureReport = auditFilterPresetShareStatistics(immature.state, query, now + 1);
+  assert.deepEqual(immatureReport.cohort?.cohorts, [{ day: new Date(now).toISOString().slice(0, 10),
+    createdShares: 1, redeemedShares: 0, conversionRate: null, mature: false, partial: true }]);
+  assert.equal(immatureReport.cohort?.comparable.conversionRate, null);
+  assert.equal(immatureReport.partial, true);
+
+  const missingCreation = { ...immature.state, events: [] };
+  const missingReport = auditFilterPresetShareStatistics(missingCreation, query, now + 1);
+  assert.deepEqual(missingReport.cohort?.cohorts, [{ day: new Date(now).toISOString().slice(0, 10),
+    createdShares: null, redeemedShares: null, conversionRate: null, mature: false, partial: true }]);
+  assert.equal(missingReport.cohort?.comparable.conversionRate, null);
+  assert.equal(missingReport.partial, true);
+
+  const truncated = { ...immature.state, historyTruncatedThrough: Math.floor(now / 86_400_000) * 86_400_000 };
+  const truncatedReport = auditFilterPresetShareStatistics(truncated, query, now + 1);
+  assert.equal(truncatedReport.cohort?.cohorts[0].partial, true);
+  assert.equal(truncatedReport.cohort?.cohorts[0].createdShares, null);
+  assert.equal(truncatedReport.cohort?.cohorts[0].redeemedShares, null);
+  assert.equal(truncatedReport.cohort?.cohorts[0].conversionRate, null);
+  assert.equal(truncatedReport.cohort?.comparable.partial, true);
+  assert.equal(truncatedReport.cohort?.comparable.conversionRate, null);
+
+  const corrupt = { ...immature.state, events: [{ ...immature.state.events[0], extra: 'invalid' }] };
+  const corruptReport = auditFilterPresetShareStatistics(corrupt, query, now + 1);
+  assert.equal(corruptReport.degraded, true);
+  assert.equal(corruptReport.partial, true);
+  assert.deepEqual(corruptReport.cohort?.cohorts, []);
+  assert.equal(corruptReport.cohort?.comparable.createdShares, null);
+  assert.equal(corruptReport.cohort?.comparable.redeemedShares, null);
+  assert.equal(corruptReport.cohort?.comparable.conversionRate, null);
+  assert.equal(corruptReport.cohort?.comparable.partial, true);
+});
+
+test('created cohort query rejects filters that would make the conversion denominator ambiguous', () => {
+  for (const value of ['cohort=unknown', 'cohort=created&action=redeemed', 'cohort=created&compare=previous',
+    'cohort=created&groupBy=day', 'cohort=created&cohort=created']) {
+    assert.throws(() => parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams(value)), /查询参数无效/);
+  }
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=1&cohort=created'));
+  assert.throws(() => auditFilterPresetShareStatistics(null, { ...query, action: 'redeemed' }, now), /查询参数无效/);
+  assert.throws(() => auditFilterPresetShareStatistics(null, { ...query, unrecognized: true } as never, now), /查询参数无效/);
+});
+
 test('share comparison suppresses deltas if either event window is truncated', async () => {
   const result = await created();
   const todayStart = Math.floor(now / 86_400_000) * 86_400_000;

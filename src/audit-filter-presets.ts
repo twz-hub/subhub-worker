@@ -60,6 +60,9 @@ export interface AuditFilterPresetListQuery {
 export interface AuditFilterPresetStatisticsQuery {
   q: string | null;
   minMatchingEntries: number | null;
+  minSuccessEntries?: number | null;
+  minRejectedEntries?: number | null;
+  minFailedEntries?: number | null;
   outcome: AuditFilterOutcome | null;
   statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
   since: string | null;
@@ -250,19 +253,29 @@ export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditF
 }
 
 export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, nowMs = Date.now()): AuditFilterPresetStatisticsQuery {
-  const allowed = new Set(['q', 'minMatchingEntries', 'outcome', 'statusClass', 'since', 'until', 'format']);
+  const allowed = new Set(['q', 'minMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
+    'outcome', 'statusClass', 'since', 'until', 'format']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const q = params.get('q');
   const minText = params.get('minMatchingEntries');
+  const minSuccessText = params.get('minSuccessEntries');
+  const minRejectedText = params.get('minRejectedEntries');
+  const minFailedText = params.get('minFailedEntries');
   const outcome = params.get('outcome');
   const statusClass = params.get('statusClass');
   const since = params.get('since');
   const until = params.get('until');
   const format = params.get('format') ?? 'json';
   const minMatchingEntries = minText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(minText) ? Number(minText) : null;
+  const parseMinimum = (value: string | null) => value === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(value)
+    ? Number(value) : null;
+  const minSuccessEntries = parseMinimum(minSuccessText);
+  const minRejectedEntries = parseMinimum(minRejectedText);
+  const minFailedEntries = parseMinimum(minFailedText);
   if (invalid || q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
-      minText !== null && minMatchingEntries === null || outcome !== null &&
+      minText !== null && minMatchingEntries === null || minSuccessText !== null && minSuccessEntries === null ||
+      minRejectedText !== null && minRejectedEntries === null || minFailedText !== null && minFailedEntries === null || outcome !== null &&
       outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
       statusClass !== null && !/^[2-5]xx$/.test(statusClass) ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv') {
@@ -273,7 +286,8 @@ export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, n
   if (since !== null && sinceMs === null || until !== null && untilMs === null) {
     throw new PublicError('审计筛选预设统计查询参数无效');
   }
-  return { q, minMatchingEntries, outcome: outcome as AuditFilterOutcome | null,
+  return { q, minMatchingEntries, minSuccessEntries, minRejectedEntries, minFailedEntries,
+    outcome: outcome as AuditFilterOutcome | null,
     statusClass: statusClass as AuditFilterPresetStatisticsQuery['statusClass'], since, until,
     format: format as AuditFilterPresetStatisticsQuery['format'] };
 }
@@ -718,10 +732,14 @@ export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.no
 }
 
 function validStatisticsQuery(query: AuditFilterPresetStatisticsQuery): boolean {
-  return isRecord(query) && Object.keys(query).every(key => ['q', 'minMatchingEntries', 'outcome', 'statusClass', 'since', 'until', 'format'].includes(key)) &&
+  const validMinimum = (value: unknown) => value === undefined || value === null ||
+    Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 999;
+  return isRecord(query) && Object.keys(query).every(key => ['q', 'minMatchingEntries', 'minSuccessEntries',
+    'minRejectedEntries', 'minFailedEntries', 'outcome', 'statusClass', 'since', 'until', 'format'].includes(key)) &&
     (query.q === null || typeof query.q === 'string' && query.q.trim() === query.q && query.q.length >= 1 && query.q.length <= 64 &&
       !/[\u0000-\u001f\u007f]/.test(query.q)) &&
     (query.minMatchingEntries === null || Number.isSafeInteger(query.minMatchingEntries) && query.minMatchingEntries >= 0 && query.minMatchingEntries <= 999) &&
+    validMinimum(query.minSuccessEntries) && validMinimum(query.minRejectedEntries) && validMinimum(query.minFailedEntries) &&
     (query.outcome === null || query.outcome === 'success' || query.outcome === 'rejected' || query.outcome === 'failed') &&
     (query.statusClass === null || /^[2-5]xx$/.test(query.statusClass)) &&
     (query.since === null || typeof query.since === 'string') && (query.until === null || typeof query.until === 'string') &&
@@ -773,11 +791,19 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
         outcome: latest.outcome } : null };
   }).filter(report => (needle === null || report.id.toLocaleLowerCase('en-US').includes(needle) || report.name.toLocaleLowerCase('en-US').includes(needle)) &&
     (query?.minMatchingEntries === null || query?.minMatchingEntries === undefined || report.matchingEntries >= query.minMatchingEntries) &&
+    (query?.minSuccessEntries === null || query?.minSuccessEntries === undefined ||
+      report.byOutcome.success >= query.minSuccessEntries) &&
+    (query?.minRejectedEntries === null || query?.minRejectedEntries === undefined ||
+      report.byOutcome.rejected >= query.minRejectedEntries) &&
+    (query?.minFailedEntries === null || query?.minFailedEntries === undefined ||
+      report.byOutcome.failed >= query.minFailedEntries) &&
     (query?.outcome === null || query?.outcome === undefined || report.byOutcome[query.outcome] > 0) &&
     (statusClass === null || report.byStatus.some(row => Math.floor(row.status / 100) === Number(statusClass[0]))));
   return { scope: 'audit_filter_preset_statistics' as const, generatedAt: new Date(nowMs).toISOString(),
     degraded: presets.degraded, auditRetainedEntries: audit.entries.length,
     ...(query === undefined ? {} : { filters: { q: query.q, minMatchingEntries: query.minMatchingEntries,
+      minSuccessEntries: query.minSuccessEntries ?? null, minRejectedEntries: query.minRejectedEntries ?? null,
+      minFailedEntries: query.minFailedEntries ?? null,
       outcome: query.outcome, statusClass: query.statusClass, since: query.since, until: query.until },
       matchedPresets: reports.length }), statistics: reports };
 }

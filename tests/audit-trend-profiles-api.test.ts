@@ -4,7 +4,8 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types';
 import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
-import { auditTrendProfileStatistics, readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+import { auditTrendProfileBundleExport, auditTrendProfileStatistics, readAuditTrendProfiles,
+  updateAuditTrendProfiles } from '../src/audit-trend-profiles';
 import { auditTrendDownload, auditTrendReport } from '../src/audit-trends';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
@@ -23,7 +24,7 @@ const { applicationFetch } = await import('../src/application');
 const { SubHubCoordinator } = await import('../src/coordinator');
 
 const secret = 'synthetic-audit-trend-profiles-secret-at-least-32-characters';
-const now = Date.parse('2026-12-16T12:00:00.000Z');
+const now = Date.now() - 60_000;
 
 function fixture(role: 'admin' | 'user') {
   let state: unknown;
@@ -145,6 +146,56 @@ test('profile listing combines stored query constraints and stable pagination wi
   const report = await (await admin.read('/api/audit/trends?profileId=alpha')).json() as any;
   assert.equal(report.breakdown.dimension, 'status');
   assert.equal(report.breakdown.limit, 2);
+});
+
+test('profile definitions export portably and import preview/merge/replace use optimistic revisions', async () => {
+  const admin = fixture('admin');
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'create', expectedStateRevision: 0,
+    id: 'portable-one', name: 'Portable one', query: { bucket: 'day', periods: 2, outcome: 'rejected' } })).status, 200);
+
+  const exported = await admin.read('/api/audit/trends/profiles/export');
+  assert.equal(exported.status, 200);
+  assert.match(exported.headers.get('Content-Disposition') || '', /subhub-audit-trend-profiles\.json/);
+  assert.ok(exported.headers.get('X-Subhub-Audit-Profile-Bundle-SHA256'));
+  const bundle = await exported.json() as any;
+  assert.deepEqual(Object.keys(bundle), ['version', 'scope', 'profiles']);
+  assert.deepEqual(Object.keys(bundle.profiles[0]), ['id', 'name', 'query']);
+  assert.doesNotMatch(JSON.stringify(bundle), /createdAt|updatedAt|revision|matchingEntries/);
+
+  const importBundle = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    { id: 'portable-two', name: 'Portable two', query: { bucket: 'week', periods: 2, actionPrefix: 'POST /api/' } },
+  ] };
+  const preview = await admin.request('/api/audit/trends/profiles/import/preview', { mode: 'merge',
+    expectedStateRevision: 1, bundle: importBundle });
+  assert.equal(preview.status, 200);
+  assert.equal(((await preview.json() as any).canApply), true);
+  const merged = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
+    expectedStateRevision: 1, bundle: importBundle });
+  assert.equal(merged.status, 200);
+  assert.deepEqual(((await merged.json() as any).result.addedIds), ['portable-two']);
+
+  const collisionBundle = { ...importBundle, profiles: [
+    { id: 'portable-one', name: 'Conflict', query: { bucket: 'day', periods: 1 } },
+  ] };
+  const collision = await admin.request('/api/audit/trends/profiles/import/preview', { mode: 'merge',
+    expectedStateRevision: 2, bundle: collisionBundle });
+  assert.equal(((await collision.json() as any).canApply), false);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
+    expectedStateRevision: 2, bundle: collisionBundle })).status, 409);
+
+  const unconfirmedReplace = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'replace',
+    expectedStateRevision: 2, bundle: collisionBundle });
+  assert.equal(unconfirmedReplace.status, 400);
+  const replaced = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'replace', confirmed: true,
+    expectedStateRevision: 2, bundle: collisionBundle });
+  assert.equal(replaced.status, 200);
+  assert.deepEqual(((await replaced.json() as any).result.removedIds), ['portable-two']);
+
+  const csv = await admin.read('/api/audit/trends/profiles/export?format=csv');
+  assert.equal(csv.status, 200);
+  assert.match(csv.headers.get('Content-Disposition') || '', /subhub-audit-trend-profiles\.csv/);
+  assert.match(await csv.text(), /portable-one/);
+  assert.ok(csv.headers.get('X-Subhub-Audit-Profile-Bundle-Bytes'));
 });
 
 test('trend profiles persist atomically in Durable Object storage and survive coordinator restart', async () => {
