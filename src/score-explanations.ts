@@ -58,6 +58,7 @@ export function explainHealthScores(trends: Trends, history: ReturnType<typeof s
     const previous = prior[0];
     const snapshotComparison = previous ? {
       state: scoreChange(node.score, previous.score), previousObservedThrough: previous.observedThrough,
+      observationIntervalMs: observedThrough - previous.observedThrough,
       previousScore: previous.score, previousSamples: previous.samples, sampleDelta: node.samples - previous.samples,
       scoreDelta: node.score === null || previous.score === null ? null : node.score - previous.score,
     } as const : null;
@@ -71,6 +72,12 @@ export function explainHealthScores(trends: Trends, history: ReturnType<typeof s
         successRatePercent: node.successRatePercent, skippedSamples: node.coverage.skippedSamples,
         invalidSamples: node.coverage.invalidSamples, historyOversized: node.coverage.historyOversized,
         firstMeasuredAt: node.coverage.firstMeasuredAt, lastMeasuredAt: node.coverage.lastMeasuredAt },
+      scoreDerivation: { numerator: node.successes, denominator: node.samples,
+        unroundedSuccessRatePercent: node.samples ? node.successes * 100 / node.samples : null,
+        roundedSuccessRatePercent: node.successRatePercent, integerScore: node.score,
+        integerRoundingDelta: node.score === null || node.successRatePercent === null ? null :
+          Math.round((node.score - node.successRatePercent) * 10) / 10,
+        roundingRule: 'Math.round_non_negative_half_up' },
       explanation: node.score === null ? 'INSUFFICIENT_MEASURED_SAMPLES' : 'RETAINED_TCP_SUCCESS_PERCENTAGE',
       trend: { direction: node.trend.direction, deltaPercentagePoints: node.trend.deltaPercentagePoints,
         explanation: node.trend.deltaPercentagePoints === null ? 'INSUFFICIENT_TREND_SAMPLES' : 'EARLY_LATE_SUCCESS_RATE_COMPARISON' } };

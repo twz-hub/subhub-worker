@@ -31,6 +31,58 @@ test('export templates use bounded optimistic state and item revisions', () => {
   assert.equal(deleted.state.revision, 3);
 });
 
+test('template revisions retain bounded immutable definitions and restore as a new revision', () => {
+  const created = updateAuditExportTemplates(null, create({ output: { format: 'csv', scope: 'summary', groupBy: null,
+    includeOutcomeRates: false }, filters: { statusClass: '5xx' } }), 1000)!;
+  const updated = updateAuditExportTemplates(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', name: 'Weekly', filters: { statusClass: '4xx' } }, 2000)!;
+  assert.equal(updated.result.template.history.length, 1);
+  assert.equal(updated.result.template.history[0].revision, 1);
+  assert.equal(updated.result.template.history[0].name, 'Failed imports');
+  assert.equal(updated.result.template.history[0].filters?.statusClass, '5xx');
+  const restored = updateAuditExportTemplates(updated.state, { action: 'restore', expectedStateRevision: 2,
+    expectedRevision: 2, targetRevision: 1, id: 'failed-imports' }, 3000)!;
+  assert.equal(restored.result.action, 'restored');
+  assert.equal(restored.result.restoredFromRevision, 1);
+  assert.equal(restored.result.template.revision, 3);
+  assert.equal(restored.result.template.name, 'Failed imports');
+  assert.equal(restored.result.template.filters?.statusClass, '5xx');
+  assert.deepEqual(restored.result.template.history.map(item => item.revision), [1, 2]);
+  assert.throws(() => updateAuditExportTemplates(restored.state, { action: 'restore', expectedStateRevision: 3,
+    expectedRevision: 3, targetRevision: 9, id: 'failed-imports' }, 4000), /历史版本不存在/);
+  assert.throws(() => updateAuditExportTemplates(restored.state, { action: 'restore', expectedStateRevision: 3,
+    expectedRevision: 3, targetRevision: 1, id: 'failed-imports' }, 4000), /没有任何变更/);
+  assert.throws(() => updateAuditExportTemplates(restored.state, { action: 'restore', expectedStateRevision: 2,
+    expectedRevision: 2, targetRevision: 1, id: 'failed-imports' }, 4000), /状态版本冲突/);
+});
+
+test('legacy templates normalize without history and malformed revision snapshots degrade safely', () => {
+  const legacyOutput = { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false };
+  const legacy = { version: 1, revision: 2, templates: [{ id: 'legacy', name: 'Legacy', filters: null,
+    output: legacyOutput, revision: 2, createdAt: 1000, updatedAt: 2000 }] };
+  const migrated = readAuditExportTemplates(legacy, 3000);
+  assert.equal(migrated.degraded, false);
+  assert.deepEqual(migrated.state.templates[0].history, []);
+  const corrupt = readAuditExportTemplates({ ...legacy, templates: [{ ...legacy.templates[0], history: [
+    { revision: 2, name: 'same', filters: null, output: legacyOutput, updatedAt: 1500 },
+  ] }] }, 3000);
+  assert.equal(corrupt.degraded, true);
+});
+
+test('template revision history stays capped and returned definitions are detached copies', () => {
+  let current = updateAuditExportTemplates(null, create(), now)!;
+  for (let revision = 1; revision <= 12; revision++) {
+    current = updateAuditExportTemplates(current.state, { action: 'update', expectedStateRevision: revision,
+      expectedRevision: revision, id: 'failed-imports', name: `Revision ${revision}` }, now + revision)!;
+  }
+  assert.equal(current.result.template.history.length, 8);
+  assert.deepEqual(current.result.template.history.map(item => item.revision), [5, 6, 7, 8, 9, 10, 11, 12]);
+  current.result.template.history[0].name = 'mutated response';
+  current.result.template.output.groupBy?.push('hour');
+  assert.equal(readAuditExportTemplates(current.state, now + 20).state.templates[0].history[0].name, 'Revision 4');
+  assert.deepEqual(readAuditExportTemplates(current.state, now + 20).state.templates[0].output.groupBy, ['action']);
+});
+
 test('corrupt template state is visible but cannot be overwritten', () => {
   const malformed = { version: 1, revision: 4, templates: [{ id: 'bad', name: 'Bad', filters: {}, output,
     revision: 1, createdAt: now, updatedAt: now, extra: true }] };
@@ -58,6 +110,27 @@ test('template execution freezes output settings and accepts only compatible nar
     created.state, now), /执行参数无效/);
   assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&id=failed-imports'),
     created.state, now), /执行参数无效/);
+});
+
+test('authenticated execution requires an explicit grant and can expose only aggregate scopes', () => {
+  const created = updateAuditExportTemplates(null, create({ id: 'shared-summary', access: 'authenticated-summary',
+    output: { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false } }), now)!;
+  const request = new URL('https://panel.invalid/api/audit/export-templates/execute?id=shared-summary');
+  const exportUrl = auditExportTemplateExecutionUrl(request, created.state, now, 'user');
+  assert.equal(exportUrl.searchParams.get('scope'), 'summary');
+  const adminOnly = updateAuditExportTemplates(created.state, { action: 'create', expectedStateRevision: 1,
+    id: 'admin-only', name: 'Admin only', output: { format: 'json', scope: 'summary', groupBy: null,
+      includeOutcomeRates: false } }, now)!;
+  assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=admin-only'),
+    adminOnly.state, now, 'user'), /权限不足/);
+  assert.throws(() => updateAuditExportTemplates(null, create({ id: 'shared-entries', access: 'authenticated-summary',
+    output: { format: 'json', scope: 'entries', groupBy: null, includeOutcomeRates: false } }), now), /权限/);
+  const changed = updateAuditExportTemplates(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'shared-summary', access: 'admin' }, now + 1)!;
+  assert.equal(changed.result.template.access, 'admin');
+  const restored = updateAuditExportTemplates(changed.state, { action: 'restore', expectedStateRevision: 2,
+    expectedRevision: 2, targetRevision: 1, id: 'shared-summary' }, now + 2)!;
+  assert.equal(restored.result.template.access, 'authenticated-summary');
 });
 
 test('template output validation rejects proof scope and incompatible aggregation options', () => {

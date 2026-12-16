@@ -69,6 +69,8 @@ import { canTokenReadTarget, normalizeTokenTier, tokenAllowedTargets } from './t
 import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
+import type { AuditAlertCode } from './audit-alerts';
+import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
@@ -1097,14 +1099,15 @@ const routes: Record<string, Handler> = {
     }
   },
   'GET /api/audit/export-templates/execute': async ctx => {
-    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.session) return fail('请先登录', 401);
     if (!ctx.env.CLOUD?.executeAuditExportTemplate) return fail('审计导出模板需要云端协调器', 503);
     let result: Awaited<ReturnType<NonNullable<typeof ctx.env.CLOUD.executeAuditExportTemplate>>>;
     try {
-      result = await ctx.env.CLOUD.executeAuditExportTemplate(ctx.url);
+      result = await ctx.env.CLOUD.executeAuditExportTemplate(ctx.url, ctx.session.role);
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('模板不存在')) return fail(error.message, 404);
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      if (error instanceof PublicError && error.message.includes('权限不足')) return fail(error.message, 403);
       throw error;
     }
     const id = ctx.url.searchParams.get('id') ?? 'template';
@@ -1578,6 +1581,37 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
     ? ok(await ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
+  'GET /api/audit/retention-policy': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const values = ctx.url.searchParams.getAll('maxAgeDays');
+    if (ctx.url.searchParams.size && (values.length !== 1 || ctx.url.searchParams.size !== 1)) {
+      throw new PublicError('审计保留策略查询参数无效');
+    }
+    if (!ctx.env.CLOUD?.auditRetentionPolicy) return fail('审计保留策略需要云端协调器', 503);
+    if (!values.length) return ok(ctx.env.CLOUD.auditRetentionPolicy());
+    const maxAgeDays = /^(?:1|3|7)$/.test(values[0]) ? Number(values[0]) : NaN;
+    if (!Number.isInteger(maxAgeDays)) throw new PublicError('审计保留策略查询参数无效');
+    if (!ctx.env.CLOUD.previewAuditRetentionPolicy) return fail('审计保留预览需要云端协调器', 503);
+    try {
+      return ok({ dryRun: true, ...ctx.env.CLOUD.previewAuditRetentionPolicy(maxAgeDays) });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/audit/retention-policy': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计保留策略更新不接受查询参数');
+    if (!ctx.env.CLOUD?.updateAuditRetentionPolicy) return fail('审计保留策略需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.updateAuditRetentionPolicy(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突') || error.message.includes('预览已过期')) return fail(error.message, 409);
+      if (error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'GET /api/audit/chain/verify': async ctx => {
     const allowed = new Set(['fromId', 'throughId']);
     ctx.url.searchParams.forEach((_value, key) => {
@@ -1610,6 +1644,68 @@ const routes: Record<string, Handler> = {
   'GET /api/audit/alerts': async ctx => {
     if (ctx.url.search) throw new PublicError('审计告警查询参数无效');
     return ctx.env.CLOUD?.auditAlerts ? ok(ctx.env.CLOUD.auditAlerts()) : fail('审计告警需要云端协调器', 503);
+  },
+  'GET /api/audit/alerts/history': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const params = ctx.url.searchParams;
+    const allowed = new Set(['beforeId', 'code', 'from', 'through', 'limit']);
+    let invalid = false;
+    params.forEach((_value, key) => {
+      if (!allowed.has(key) || params.getAll(key).length !== 1) invalid = true;
+    });
+    const beforeText = params.get('beforeId');
+    const beforeId = beforeText === null ? null : /^[1-9]\d{0,15}$/.test(beforeText) && Number.isSafeInteger(Number(beforeText))
+      ? Number(beforeText) : undefined;
+    const codeText = params.get('code');
+    const codes: AuditAlertCode[] = ['REPEATED_ADMIN_FAILURES', 'REPEATED_DESTRUCTIVE_OPERATIONS',
+      'FAILED_RATE_SPIKE', 'ACTION_FAILURE_THRESHOLD'];
+    const code = codeText === null ? null : codes.includes(codeText as AuditAlertCode) ? codeText as AuditAlertCode : undefined;
+    const parseTime = (value: string | null) => {
+      if (value === null) return null;
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return undefined;
+      const at = Date.parse(value);
+      return Number.isSafeInteger(at) && new Date(at).toISOString() === value && at <= Date.now() ? at : undefined;
+    };
+    const fromAt = parseTime(params.get('from'));
+    const throughAt = parseTime(params.get('through'));
+    const limitText = params.get('limit') ?? '50';
+    const limit = /^(?:[1-9]|[1-9]\d|100)$/.test(limitText) ? Number(limitText) : undefined;
+    if (invalid || beforeId === undefined || code === undefined || fromAt === undefined || throughAt === undefined ||
+        limit === undefined || fromAt !== null && throughAt !== null && fromAt > throughAt) {
+      throw new PublicError('审计告警历史查询无效');
+    }
+    if (limit > AUDIT_ALERT_HISTORY_LIMITS.maxPage) throw new PublicError('审计告警历史查询无效');
+    return ctx.env.CLOUD?.auditAlertHistory ? ok(ctx.env.CLOUD.auditAlertHistory({ beforeId, code, fromAt, throughAt, limit }))
+      : fail('审计告警历史需要云端协调器', 503);
+  },
+  'GET /api/audit/alerts/history/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const params = ctx.url.searchParams;
+    const allowed = new Set(['code', 'fromAt', 'throughAt', 'format']);
+    let invalid = false;
+    params.forEach((_value, key) => {
+      if (!allowed.has(key) || params.getAll(key).length !== 1) invalid = true;
+    });
+    const codeText = params.get('code');
+    const codes: AuditAlertCode[] = ['REPEATED_ADMIN_FAILURES', 'REPEATED_DESTRUCTIVE_OPERATIONS',
+      'FAILED_RATE_SPIKE', 'ACTION_FAILURE_THRESHOLD'];
+    const code = codeText === null ? null : codes.includes(codeText as AuditAlertCode) ? codeText as AuditAlertCode : undefined;
+    const parseTime = (value: string | null) => {
+      if (value === null) return null;
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return undefined;
+      const at = Date.parse(value);
+      return Number.isSafeInteger(at) && new Date(at).toISOString() === value && at <= Date.now() ? at : undefined;
+    };
+    const fromAt = parseTime(params.get('fromAt'));
+    const throughAt = parseTime(params.get('throughAt'));
+    const format = params.get('format') ?? 'json';
+    if (invalid || code === undefined || fromAt === undefined || throughAt === undefined ||
+        fromAt !== null && throughAt !== null && fromAt > throughAt || !['json', 'ndjson', 'csv'].includes(format)) {
+      throw new PublicError('审计告警历史导出参数无效');
+    }
+    if (!ctx.env.CLOUD?.exportAuditAlertHistory) return fail('审计告警历史导出需要云端协调器', 503);
+    const result = ctx.env.CLOUD.exportAuditAlertHistory({ code, fromAt, throughAt }, format as 'json' | 'ndjson' | 'csv');
+    return auditAttachment(ctx, result.text, result.contentType, result.filename);
   },
   'POST /api/subscriptions/signed-link': async ctx => {
     if (!ctx.env.CLOUD?.registerSignedLink) return fail('签名订阅需要云端协调器', 503);
@@ -2255,7 +2351,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
-  'POST /api/audit/export-templates',
+  'POST /api/audit/export-templates', 'POST /api/audit/retention-policy',
   'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',
   'POST /api/health/report/profiles',

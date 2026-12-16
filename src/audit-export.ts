@@ -304,7 +304,7 @@ function auditStatisticsRows(summary: ReturnType<typeof summarizeAuditEntries>):
   ];
 }
 
-export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?: AuditChainProofExport) {
+export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?: AuditChainProofExport, retentionMs = AUDIT_RETENTION_MS) {
   const format = url.searchParams.get('format') || 'json';
   const scope = url.searchParams.get('scope') ?? 'full';
   const cursorValues = url.searchParams.getAll('cursor');
@@ -370,8 +370,8 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
       pageSize !== null && pageSize !== cursor.pageSize)) {
     throw new PublicError('审计导出续页游标与查询不匹配');
   }
-  const selected = selectAuditEntries(input, selector, nowMs, 'export');
-  const normalized = normalizeAuditLog(input, nowMs);
+  const selected = selectAuditEntries(input, selector, nowMs, 'export', retentionMs);
+  const normalized = normalizeAuditLog(input, nowMs, retentionMs);
   const paginationEnabled = pageSize !== null || cursor !== null;
   let entries = selected.entries;
   let page: AuditExportPage | null = null;
@@ -390,7 +390,7 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
       rankBy: rankBy ?? null, order: order ?? 'desc', limit: limit ?? null }) : undefined;
   const includesHour = groupBy?.includes('hour') ?? false;
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
-    maxEntries: AUDIT_MAX_ENTRIES, retentionDays: AUDIT_RETENTION_MS / 86_400_000, count: entries.length, completeHistory: false,
+    maxEntries: AUDIT_MAX_ENTRIES, retentionDays: retentionMs / 86_400_000, count: entries.length, completeHistory: false,
     ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters: aggregation === null ? selected.filters : {
       ...selected.filters, aggregation }, summary,
     ...(includeOutcomeRates ? { includeOutcomeRates: true } : {}),

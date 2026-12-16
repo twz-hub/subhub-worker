@@ -265,19 +265,19 @@ export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()
     from, through: currentStart + periodMs - 1 };
 }
 
-function validEntry(value: unknown, nowMs: number): value is AuditEntry {
+function validEntry(value: unknown, nowMs: number, retentionMs: number): value is AuditEntry {
   if (!isRecord(value) || Object.keys(value).some(key => !['id', 'at', 'action', 'status', 'actor', 'outcome'].includes(key))) return false;
   if (!Number.isSafeInteger(value.id) || Number(value.id) < 1 || typeof value.at !== 'string' ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.at)) return false;
   const at = Date.parse(value.at);
-  if (!Number.isFinite(at) || at > nowMs || at <= nowMs - AUDIT_RETENTION_MS || new Date(at).toISOString() !== value.at) return false;
+  if (!Number.isFinite(at) || at > nowMs || at <= nowMs - retentionMs || new Date(at).toISOString() !== value.at) return false;
   if (typeof value.action !== 'string' || !isAuditedAction(value.action) || value.actor !== 'admin') return false;
   if (!Number.isSafeInteger(value.status) || Number(value.status) < 100 || Number(value.status) > 599) return false;
   const expectedOutcome: AuditOutcome = Number(value.status) < 400 ? 'success' : Number(value.status) < 500 ? 'rejected' : 'failed';
   return value.outcome === expectedOutcome;
 }
 
-function cleanEntries(raw: unknown, nowMs: number): CleanEntries {
+function cleanEntries(raw: unknown, nowMs: number, retentionMs: number): CleanEntries {
   const envelope = isRecord(raw) && Object.keys(raw).every(key => ['version', 'sequence', 'entries'].includes(key))
     ? raw : null;
   const values = envelope && envelope.version === 1 && Number.isSafeInteger(envelope.sequence) && Number(envelope.sequence) >= 0 &&
@@ -290,7 +290,7 @@ function cleanEntries(raw: unknown, nowMs: number): CleanEntries {
   const ids = new Set<number>();
   const candidates = values.slice(-AUDIT_MAX_ENTRIES);
   for (const value of candidates) {
-    if (!validEntry(value, nowMs)) {
+    if (!validEntry(value, nowMs, retentionMs)) {
       malformed = true;
       continue;
     }
@@ -400,9 +400,9 @@ function reportCountInWindow(entries: AuditEntry[], window: TrendWindow): number
   }).length;
 }
 
-function windowPartial(clean: CleanEntries, window: TrendWindow, nowMs: number): boolean {
+function windowPartial(clean: CleanEntries, window: TrendWindow, nowMs: number, retentionMs: number): boolean {
   if (clean.malformed) return true;
-  if (window.from <= nowMs - AUDIT_RETENTION_MS) return true;
+  if (window.from <= nowMs - retentionMs) return true;
   if (clean.truncated && (clean.oldestIdAt === null || window.from <= clean.oldestIdAt)) return true;
   if (clean.tailGap && (clean.latestIdAt === null || window.through >= clean.latestIdAt)) return true;
   if (clean.sequenceGaps.some(gap => gap.from <= window.through && gap.through >= window.from)) return true;
@@ -451,8 +451,9 @@ function matchesPeriod(row: AuditTrendBucketRow, query: AuditTrendQuery): boolea
     (maxFailureRate === null || failedRateNumerator <= maxFailureRate * row.total);
 }
 
-export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = Date.now()): AuditTrendReport {
+export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = Date.now(), retentionMs = AUDIT_RETENTION_MS): AuditTrendReport {
   if (!validNow(nowMs) || !validNow(query.from) || !validNow(query.through) ||
+      !Number.isSafeInteger(retentionMs) || retentionMs <= 0 ||
       query.from > query.through || query.periods < 1 || query.periodMs <= 0) invalid('审计趋势时间无效');
   if (query.compare !== null && query.compare !== 'previous' ||
       query.deltaDirection !== null && !['increase', 'decrease', 'unchanged'].includes(query.deltaDirection) ||
@@ -477,7 +478,7 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
   if (query.seriesBy !== undefined && !['action', 'outcome', 'status'].includes(query.seriesBy) ||
       query.seriesLimit !== undefined && (query.seriesBy === undefined || !Number.isSafeInteger(query.seriesLimit) ||
         query.seriesLimit < 1 || query.seriesLimit > MAX_TREND_SERIES)) invalid('审计趋势分解参数无效');
-  const clean = cleanEntries(raw, nowMs);
+  const clean = cleanEntries(raw, nowMs, retentionMs);
   const selected = matchingEntries(clean.entries, query);
   const currentWindow = { from: query.from, through: query.through };
   const allCurrentSeries = windowBuckets(currentWindow, query, selected);
@@ -491,7 +492,7 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
       minFailureRatePercentage, maxFailureRatePercentage,
     }),
     matchedPeriods: currentSeries.length, availablePeriods: allCurrentSeries.length };
-  const currentPartial = windowPartial(clean, currentWindow, nowMs);
+  const currentPartial = windowPartial(clean, currentWindow, nowMs, retentionMs);
   const sampleFrom = clean.oldestIdAt === null ? null : new Date(clean.oldestIdAt).toISOString();
   const sampleThrough = clean.latestIdAt === null ? null : new Date(clean.latestIdAt).toISOString();
   const report = {
@@ -513,14 +514,14 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
     coverage: { retainedEntries: clean.entries.length, matchedEntries: reportCountInWindow(selected, currentWindow), malformed: clean.malformed,
       truncated: clean.truncated, sequenceGapCount: clean.sequenceGapCount, sampleFrom, sampleThrough,
       sampleSpanMs: clean.oldestIdAt !== null && clean.latestIdAt !== null ? clean.latestIdAt - clean.oldestIdAt : null,
-      retentionDays: AUDIT_RETENTION_MS / DAY_MS, maxEntries: AUDIT_MAX_ENTRIES },
+      retentionDays: retentionMs / DAY_MS, maxEntries: AUDIT_MAX_ENTRIES },
     limits: { maxHourlyPeriods: MAX_HOURLY_PERIODS, maxDailyPeriods: MAX_DAILY_PERIODS, maxWeeklyPeriods: MAX_WEEKLY_PERIODS },
   };
   if (query.compare !== 'previous') return { ...report, comparison: null,
     breakdown: trendBreakdown(query, currentSeries, null, !currentPartial) };
   const previousWindow = { from: query.from - query.periods * query.periodMs, through: query.from - 1 };
   const previousSeries = windowBuckets(previousWindow, query, selected);
-  const previousPartial = windowPartial(clean, previousWindow, nowMs);
+  const previousPartial = windowPartial(clean, previousWindow, nowMs, retentionMs);
   const currentTotals = report.totals;
   const previousTotals = countEntries(selected.filter(entry => { const at = Date.parse(entry.at); return at >= previousWindow.from && at <= previousWindow.through; }));
   const complete = !currentPartial && !previousPartial;
@@ -553,8 +554,9 @@ function csvCell(value: unknown): string {
   return `"${text.replaceAll('"', '""')}"`;
 }
 
-export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv', nowMs = Date.now()) {
-  const report = auditTrendReport(raw, query, nowMs);
+export function auditTrendDownload(raw: unknown, query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv', nowMs = Date.now(),
+  retentionMs = AUDIT_RETENTION_MS) {
+  const report = auditTrendReport(raw, query, nowMs, retentionMs);
   const base = 'subhub-audit-trends';
   if (format === 'json') return { format, filename: `${base}.json`, contentType: 'application/json; charset=utf-8', text: JSON.stringify(report) };
   if (format === 'ndjson') {

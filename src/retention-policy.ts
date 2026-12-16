@@ -1,5 +1,5 @@
 import type { Env } from './types';
-import { normalizeAuditLog } from './audit-log';
+import { AUDIT_RETENTION_MS, normalizeAuditLog } from './audit-log';
 import { normalizeRegionalProbes } from './regional-probes';
 import { normalizeScoreSnapshots } from './score-explanations';
 import { normalizeSignedLinks } from './signed-link-state';
@@ -37,9 +37,10 @@ export interface RetainedMetadataInput {
   deviceSessions: unknown;
 }
 
-export function pruneRetainedMetadata(input: RetainedMetadataInput, policy: unknown = DEFAULT_RETENTION_POLICY, nowMs = Date.now()) {
+export function pruneRetainedMetadata(input: RetainedMetadataInput, policy: unknown = DEFAULT_RETENTION_POLICY, nowMs = Date.now(),
+  auditRetentionMs = AUDIT_RETENTION_MS) {
   const limits = retentionLimits(policy);
-  const auditLog = normalizeAuditLog(input.auditLog, nowMs);
+  const auditLog = normalizeAuditLog(input.auditLog, nowMs, auditRetentionMs);
   const regionalProbes = normalizeRegionalProbes(input.regionalProbes, nowMs);
   regionalProbes.observations = regionalProbes.observations.filter(row => row.observedAt >= nowMs - limits.regionalDays * DAY_MS);
   const scoreSnapshots = normalizeScoreSnapshots(input.scoreSnapshots, nowMs);

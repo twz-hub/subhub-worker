@@ -94,9 +94,10 @@ the page size and cursor. The export lists entries in ascending audit ID order,
 while the query returns the highest IDs first.
 
 Use `expiring=24h` to export every retained entry that will age out under the
-seven-day policy within the next 24 hours. It composes with `since`, `until`,
-`action` and `outcome`; its selection boundary is inclusive at six days old
-and excludes entries already past the seven-day retention boundary. The
+currently configured audit TTL within the next 24 hours. It composes with
+`since`, `until`, `action` and `outcome`; its selection boundary is inclusive
+at `maxAgeDays - 1` days old and excludes entries already past the configured
+retention boundary. The
 parameter is export-only and does not change retention or query pagination.
 Because this coordinator retains at most 200 entries, archive externally if
 the evidence must outlive the local window.
