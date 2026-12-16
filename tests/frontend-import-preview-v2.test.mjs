@@ -5,8 +5,11 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/import-preview-v2.js', import.meta.url), 'utf8');
 const componentSource = readFileSync(new URL('../static/panel-components.js', import.meta.url), 'utf8');
 class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.disabled = false; this.inert = false; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
-function createApi(withComponents = false) { const document = { activeElement: null, createElement: tag => new Element(tag, document) }; const window = {}; const context = { document, window, globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; if (withComponents) runInNewContext(componentSource, context); runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document }; }
+function createApi(withComponents = false) { const document = { activeElement: null, createElement: tag => new Element(tag, document) }; const window = {}; const blobs = [], revoked = []; const context = { document, window, Blob, URL: { createObjectURL: blob => { blobs.push(blob); return `blob:conflict-${blobs.length}`; }, revokeObjectURL: url => revoked.push(url) }, setTimeout: callback => callback(), globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; context.globalThis.Blob = Blob; context.globalThis.URL = context.URL; context.globalThis.setTimeout = context.setTimeout; if (withComponents) runInNewContext(componentSource, context); runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document, blobs, revoked, window }; }
 const flatten = node => node.textContent;
+const descendant = (node, predicate) => predicate(node) ? node : node.children?.map(child => descendant(child, predicate)).find(Boolean);
+const metric = (section, text) => descendant(section, node => node.className === 'import-preview-conflict-statistics')
+  .children.find(node => node.attributes.role === 'list').children.find(node => node.attributes.role === 'listitem' && node.textContent.startsWith(text));
 const duplicatePreview = (duplicates, overrides = {}) => ({
   count: duplicates.length, dup_count: duplicates.filter(Boolean).length, new_count: duplicates.filter(value => !value).length,
   kind: 'links', errors: [], items: duplicates.slice(0, 60).map((dup, index) => ({ name: `Item-${index}`, type: 'ss', dup })), ...overrides,
@@ -72,6 +75,97 @@ test('conflict choices follow original line numbers across filters and bulk chan
   view.destroy(); selectOption(batch, 'skip'); apply.click();
   assert.equal(view.resolve(payload.value), '');
   assert.equal(confirm.disabled, false);
+});
+
+test('conflict statistics track preview decisions and export redacted JSON and CSV', async () => {
+  const { api, document, blobs } = createApi(); const parent = new Element('main', document);
+  const lines = [
+    'ss://private-user:secret@host#Seed',
+    'ss://private-user:secret@host#Private%20one',
+    'ss://private-user:secret@host#Private%20two',
+    'ss://private-user:secret@host#Private%20three',
+  ];
+  const preview = duplicatePreview([false, true, true, true], { count: 4, new_count: 1, dup_count: 3 });
+  const view = api.render(parent, preview, {}, { mode: 'text', value: lines.join('\n') });
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const stats = descendant(section, node => node.className === 'import-preview-conflict-statistics');
+  assert.equal(stats.attributes.role, 'region');
+  assert.equal(metric(section, '接口报告重复总数').textContent, '接口报告重复总数 · 3');
+  assert.equal(metric(section, '当前预览列出的重复').textContent, '当前预览列出的重复 · 3');
+  assert.equal(metric(section, '保留原行').textContent, '保留原行 · 3');
+  assert.equal(metric(section, '接口总数减预览列出数').textContent, '接口总数减预览列出数 · 0');
+
+  selectOption(view.list.children[1].children.at(-1), 'overwrite');
+  selectOption(view.list.children[2].children.at(-1), 'skip');
+  const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(node => node.children || []).find(node => node.type === 'search');
+  search.value = 'Item-2'; search.events.input();
+  assert.equal(metric(section, '保留原行').textContent, '保留原行 · 1');
+  assert.equal(metric(section, '跳过').textContent, '跳过 · 1');
+  assert.equal(metric(section, '本批名称覆盖').textContent, '本批名称覆盖 · 1');
+  assert.equal(metric(section, '筛选隐藏的已编辑项').textContent, '筛选隐藏的已编辑项 · 1');
+
+  const json = stats.children[2].children[0];
+  const csv = stats.children[2].children[1];
+  assert.equal(json.className, 'btn btn-ghost import-preview-conflict-report-json');
+  assert.equal(csv.className, 'btn btn-ghost import-preview-conflict-report-csv');
+  view.setBusy(true);
+  assert.equal(json.disabled, true);
+  json.click();
+  assert.equal(blobs.length, 0);
+  view.setBusy(false);
+  json.click();
+  const report = JSON.parse(await blobs[0].text());
+  assert.deepEqual(report, {
+    schema: 'subhub.import-conflict-summary.v1', version: 1, editable: true,
+    api_reported_duplicate_total: 3, preview_listed_duplicate_total: 3, duplicate_count_difference: 0,
+    decisions: { kept: 1, skipped: 1, renamed_in_batch: 1, hidden_edited: 1 },
+  });
+  assert.doesNotMatch(await blobs[0].text(), /ss:\/\/|secret|Private|Seed|Item-/);
+  csv.click();
+  const csvText = await blobs[1].text();
+  assert.match(csvText, /api_reported_duplicate_total,preview_listed_duplicate_total,duplicate_count_difference/);
+  assert.match(csvText, /"subhub\.import-conflict-summary\.v1","1","true","3","3","0","1","1","1","1"/);
+  assert.doesNotMatch(csvText, /ss:\/\/|secret|Private|Seed|Item-/);
+  assert.equal(stats.children[4].tagName, 'a');
+  assert.equal(stats.children[4].attributes.download, 'subhub-import-conflicts.csv');
+  assert.match(stats.textContent, /报告仅含计数/);
+  view.destroy();
+  json.click();
+  assert.equal(blobs.length, 2);
+});
+
+test('conflict reports keep API gaps unknown and report unlisted preview differences', async () => {
+  const { api, document, blobs, window } = createApi(); const parent = new Element('main', document);
+  const items = Array.from({ length: 4 }, (_, index) => ({ name: `Private-${index}`, type: 'ss', dup: index > 0 }));
+  const view = api.render(parent, { kind: 'links', count: 10, new_count: 2, dup_count: 8, errors: [], items });
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const stats = descendant(section, node => node.className === 'import-preview-conflict-statistics');
+  assert.equal(metric(section, '接口报告重复总数').textContent, '接口报告重复总数 · 8');
+  assert.equal(metric(section, '当前预览列出的重复').textContent, '当前预览列出的重复 · 3');
+  assert.equal(metric(section, '接口总数减预览列出数').textContent, '接口总数减预览列出数 · 5');
+  assert.match(metric(section, '保留原行').textContent, /未知\/不适用/);
+  const reportButton = stats.children[2].children[0];
+  window.Blob = undefined;
+  reportButton.click();
+  assert.match(stats.children[3].textContent, /下载失败或当前浏览器不支持/);
+  assert.equal(blobs.length, 0);
+  window.Blob = Blob;
+  reportButton.click();
+  const report = JSON.parse(await blobs[0].text());
+  assert.equal(report.editable, false);
+  assert.equal(report.api_reported_duplicate_total, 8);
+  assert.equal(report.preview_listed_duplicate_total, 3);
+  assert.equal(report.duplicate_count_difference, 5);
+  assert.deepEqual(report.decisions, { kept: null, skipped: null, renamed_in_batch: null, hidden_edited: null });
+  assert.doesNotMatch(await blobs[0].text(), /Private-|ss:\/\//);
+  view.destroy();
+
+  const nextParent = new Element('main', document);
+  api.render(nextParent, { kind: 'links', count: 2, new_count: 1, errors: [], items: [{ name: 'Secret name', type: 'ss', dup: true }] });
+  const incomplete = nextParent.children.find(node => node.className === 'import-preview-conflicts');
+  assert.match(metric(incomplete, '接口报告重复总数').textContent, /未知\/不适用/);
+  assert.match(metric(incomplete, '接口总数减预览列出数').textContent, /未知\/不适用/);
 });
 
 test('replacement choices expose their visible name diff to assistive technology', () => {
