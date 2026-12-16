@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { appendAuditLog } from '../src/audit-log';
+import { auditTrendProfileComparison, auditTrendProfileComparisonDownload,
+  parseAuditTrendProfileComparisonQuery } from '../src/audit-trend-profile-comparison';
+import { updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+
+const now = Date.UTC(2026, 5, 3, 12);
+
+function createProfiles(includeEmpty = false) {
+  let state: any = null;
+  const definitions = [
+    { id: 'imports', name: '=Left, "CSV"', query: { bucket: 'hour', periods: 3, compare: 'previous',
+      deltaDirection: 'increase', minDelta: 1, action: 'POST /api/nodes/import' } },
+    { id: 'deletes', name: 'Deletes', query: { bucket: 'week', periods: 2, action: 'POST /api/nodes/delete' } },
+    ...(includeEmpty ? [{ id: 'empty', name: 'No matches', query: { bucket: 'day', periods: 2,
+      action: 'POST /api/nodes/import', status: 418 } }] : []),
+  ];
+  for (const definition of definitions) {
+    state = updateAuditTrendProfiles(state, { action: 'create', expectedStateRevision: state?.revision ?? 0,
+      id: definition.id, name: definition.name, query: definition.query }, now)!.state;
+  }
+  return state;
+}
+
+function createAuditLog() {
+  let audit: any = null;
+  const rows: Array<[number, string, number]> = [
+    [1, 'POST /api/nodes/import', 500],
+    [1, 'POST /api/nodes/delete', 200],
+    [2, 'POST /api/nodes/import', 200],
+    [2, 'POST /api/nodes/delete', 503],
+    [2, 'POST /api/nodes/import', 400],
+    [3, 'POST /api/nodes/import', 500],
+    [3, 'POST /api/nodes/delete', 500],
+  ];
+  const times = [
+    Date.UTC(2026, 5, 1, 23, 59, 59, 999), Date.UTC(2026, 5, 1, 23, 59, 59, 999),
+    Date.UTC(2026, 5, 2, 0, 0, 0), Date.UTC(2026, 5, 2, 0, 0, 0),
+    Date.UTC(2026, 5, 2, 23, 59, 59, 999), Date.UTC(2026, 5, 3, 11, 59, 59, 999),
+    Date.UTC(2026, 5, 3, 11, 59, 59, 999),
+  ];
+  rows.forEach(([day, action, status], index) => {
+    assert.ok(day > 0);
+    audit = appendAuditLog(audit, { action, status }, times[index]);
+  });
+  return audit;
+}
+
+function parseCsvRow(line: string): string[] {
+  const values: string[] = [];
+  let value = '';
+  let quoted = false;
+  for (let index = 0; index < line.length; index++) {
+    const character = line[index];
+    if (quoted && character === '"' && line[index + 1] === '"') {
+      value += '"';
+      index++;
+    } else if (character === '"') quoted = !quoted;
+    else if (character === ',' && !quoted) {
+      values.push(value);
+      value = '';
+    } else value += character;
+  }
+  values.push(value);
+  return values;
+}
+
+test('comparison query strictly binds two distinct profiles to one bounded metric and export format', () => {
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes')),
+    { leftId: 'imports', rightId: 'deletes', days: 7, metric: 'failed', thresholdPercentagePoints: 0, format: 'json' });
+  assert.deepEqual(parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&metric=rejected&thresholdPercentagePoints=12&format=csv')),
+  { leftId: 'imports', rightId: 'deletes', days: 3, metric: 'rejected', thresholdPercentagePoints: 12, format: 'csv' });
+  for (const search of [
+    'leftId=imports&rightId=imports', 'leftId=bad%2Fid&rightId=deletes',
+    'leftId=imports&rightId=deletes&days=8', 'leftId=imports&rightId=deletes&metric=all',
+    'leftId=imports&rightId=deletes&thresholdPercentagePoints=101',
+    'leftId=imports&rightId=deletes&format=xml', 'leftId=imports&rightId=deletes&days=2&days=3',
+    'leftId=imports&rightId=deletes&unexpected=1', 'rightId=deletes',
+  ]) assert.throws(() => parseAuditTrendProfileComparisonQuery(new URLSearchParams(search)));
+});
+
+test('profile comparison shares UTC bucket boundaries, metric, and per-day denominator', () => {
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&metric=failed&thresholdPercentagePoints=10'));
+  const report = auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now);
+  assert.equal(report.scope, 'retained_audit_trend_profile_comparison');
+  assert.deepEqual(report.window, { bucket: 'day', days: 3,
+    from: '2026-06-01T00:00:00.000Z', through: '2026-06-03T23:59:59.999Z', timezone: 'UTC' });
+  assert.deepEqual(report.series.map(period => [period.period, period.left.total, period.left.metricCount,
+    period.right.total, period.right.metricCount, period.deltaPercentagePoints]), [
+    ['2026-06-01', 1, 1, 1, 0, 100],
+    ['2026-06-02', 2, 0, 1, 1, -100],
+    ['2026-06-03', 1, 1, 1, 1, 0],
+  ]);
+  assert.equal(report.summary.deltaPercentagePoints, -16.67);
+  assert.equal(report.summary.comparableDays, 3);
+  assert.equal(report.sides.left.profile.filters.action, 'POST /api/nodes/import');
+  assert.equal('bucket' in report.sides.left.profile.filters, false);
+  assert.equal(report.sides.left.trendEvaluation.direction, 'stable');
+  assert.equal(report.sides.right.trendEvaluation.direction, 'rising');
+  assert.equal(report.partial, false);
+});
+
+test('comparison fails closed for missing or corrupt profiles and labels empty samples', () => {
+  const audit = createAuditLog();
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes&days=3'));
+  assert.throws(() => auditTrendProfileComparison(createProfiles(), audit,
+    { ...query, rightId: 'missing' }, now), /编号不存在/);
+  assert.throws(() => auditTrendProfileComparison({ version: 1, revision: 1, profiles: [{ id: 'imports' }] }, audit,
+    query, now), /存储损坏/);
+  const emptyQuery = { ...query, leftId: 'empty' };
+  const result = auditTrendProfileComparison(createProfiles(true), audit, emptyQuery, now);
+  assert.equal(result.series[0].left.total, 0);
+  assert.equal(result.series[0].left.ratePercentage, null);
+  assert.equal(result.series[0].deltaPercentagePoints, null);
+  assert.equal(result.series[0].reason, 'no_samples_left');
+  assert.equal(result.series[0].comparable, false);
+  assert.equal(result.summary.deltaPercentagePoints, null);
+});
+
+test('sequence gaps and malformed audit evidence suppress affected comparison deltas', () => {
+  const state = createProfiles();
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams('leftId=imports&rightId=deletes&days=3'));
+  const audit = createAuditLog();
+  const gap = { ...audit, entries: audit.entries.filter((entry: { id: number }) => entry.id !== 2) };
+  const gapReport = auditTrendProfileComparison(state, gap, query, now);
+  assert.equal(gapReport.series[0].deltaPercentagePoints, null);
+  assert.equal(gapReport.series[0].reason, 'incomplete_both');
+  assert.equal(gapReport.series[2].comparable, true);
+  assert.equal(gapReport.partial, true);
+
+  const damaged = structuredClone(audit);
+  damaged.entries[0].status = 600;
+  const damagedReport = auditTrendProfileComparison(state, damaged, query, now);
+  assert.ok(damagedReport.series.every(period => period.deltaPercentagePoints === null && period.partial.either));
+  assert.equal(damagedReport.summary.deltaPercentagePoints, null);
+});
+
+test('JSON, NDJSON and fixed-column CSV serialize one comparison projection with safe metadata', () => {
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=3&format=csv'));
+  const report = auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now);
+  const json = auditTrendProfileComparisonDownload(report, 'json');
+  assert.deepEqual(JSON.parse(json.text), report);
+
+  const ndjson = auditTrendProfileComparisonDownload(report, 'ndjson').text.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjson[0].type, 'metadata');
+  assert.equal(ndjson[0].window.from, report.window.from);
+  assert.deepEqual(ndjson.slice(1).map(row => row.period), report.series.map(row => row.period));
+
+  const csv = auditTrendProfileComparisonDownload(report, 'csv').text.trimEnd().split('\r\n');
+  const header = parseCsvRow(csv[0]);
+  const metadata = parseCsvRow(csv[1]);
+  assert.equal(header.at(-1), 'metadata');
+  const metadataIndex = header.indexOf('metadata');
+  const restoredMetadata = JSON.parse(metadata[metadataIndex]);
+  assert.equal(restoredMetadata.window.from, report.window.from);
+  assert.deepEqual(restoredMetadata.sides, report.sides);
+  assert.match(csv[1], /'=Left, ""CSV""/);
+  assert.equal(csv.length, report.series.length + 2);
+  assert.equal(header.length, parseCsvRow(csv.at(-1)!).length);
+});

@@ -109,6 +109,17 @@ test('successful imports feed admin-only, filtered import statistics without per
   assert.equal(report.entries[0].sourceType, 'manual');
   assert.doesNotMatch(JSON.stringify({ report, state: view.state() }), /synthetic-password|private-node|example\.invalid|Private-node/);
 
+  const day = new Date().toISOString().slice(0, 10);
+  const exactWindow = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&outcome=clean`);
+  assert.equal(exactWindow.status, 200);
+  const exactReport = await exactWindow.json() as any;
+  assert.deepEqual(exactReport.window, { from: day, through: day, days: 1, timezone: 'UTC' });
+  assert.equal(exactReport.summary.batches, 1);
+  assert.deepEqual(exactReport.summary.byOutcome.map((row: any) => [row.outcome, row.batches]), [
+    ['clean', 1], ['skipped', 0], ['errors', 0],
+  ]);
+  assert.equal((await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&days=1`)).status, 400);
+
   const csv = await view.request('/api/nodes/import/statistics?format=csv&kind=links');
   assert.equal(csv.status, 200, await csv.clone().text());
   assert.match(csv.headers.get('Content-Type') ?? '', /text\/csv/);

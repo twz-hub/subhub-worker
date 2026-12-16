@@ -33,7 +33,8 @@ test('import statistics reject malformed evidence and prune records older than t
   const mismatch = appendImportStatistic(undefined, event({ total: 4 }), now);
   assert.equal(mismatch.appended, false);
   const report = importStatisticsView({ version: 1, sequence: 1, entries: [{ ...event(), id: 1, at: now, address: 'private.invalid' }] },
-    { days: 30, kind: null, sourceType: null, offset: 0, limit: 100, format: 'json', download: false }, now);
+    { days: 30, from: '2026-11-17', through: '2026-12-16', kind: null, sourceType: null, outcome: null,
+      offset: 0, limit: 100, format: 'json', download: false }, now);
   assert.equal(report.degraded, true);
   assert.deepEqual(report.entries, []);
   assert.doesNotMatch(JSON.stringify(report), /private\.invalid/);
@@ -45,17 +46,22 @@ test('import statistics aggregate filters and provide stable JSON, NDJSON, CSV d
   state = appendImportStatistic(state, event({ kind: 'singbox', sourceType: 'subscription', added: 1, skipped: 0,
     total: 1, errorCount: 2 }), now - 1000).state;
   state = appendImportStatistic(state, event({ kind: 'clash', added: 0, skipped: 2, total: 2 }), now).state;
-  const query = parseImportStatisticsQuery(new URLSearchParams('days=2&offset=0&limit=2'));
+  const query = parseImportStatisticsQuery(new URLSearchParams('days=2&offset=0&limit=2'), now);
   const view = importStatisticsView(state, query, now);
   assert.deepEqual(view.summary, { batches: 3, added: 3, skipped: 3, total: 6, errors: 2,
     byKind: [{ kind: 'clash', batches: 1, added: 0, skipped: 2 }, { kind: 'links', batches: 1, added: 2, skipped: 1 },
       { kind: 'singbox', batches: 1, added: 1, skipped: 0 }],
     bySourceType: [{ sourceType: 'manual', batches: 2, added: 2, skipped: 3 },
-      { sourceType: 'subscription', batches: 1, added: 1, skipped: 0 }] });
+      { sourceType: 'subscription', batches: 1, added: 1, skipped: 0 }],
+    byOutcome: [{ outcome: 'clean', batches: 0, added: 0, skipped: 0, errors: 0 },
+      { outcome: 'skipped', batches: 2, added: 2, skipped: 3, errors: 0 },
+      { outcome: 'errors', batches: 1, added: 1, skipped: 0, errors: 2 }] });
   assert.equal(view.entries.length, 2);
   assert.equal(view.nextOffset, 2);
-  const filtered = importStatisticsView(state, { ...query, kind: 'singbox', sourceType: 'subscription' }, now);
+  const filtered = importStatisticsView(state, { ...query, kind: 'singbox', sourceType: 'subscription', outcome: 'errors' }, now);
   assert.equal(filtered.totalEntries, 1);
+  assert.equal(filtered.entries[0].kind, 'singbox');
+  assert.deepEqual(filtered.filters, { kind: 'singbox', sourceType: 'subscription', outcome: 'errors' });
   const json = importStatisticsDownload(state, { ...query, format: 'json' }, now);
   assert.equal(JSON.parse(json.text).entries.length, 3);
   const ndjson = importStatisticsDownload(state, { ...query, format: 'ndjson' }, now).text.trimEnd().split('\n');
@@ -66,12 +72,70 @@ test('import statistics aggregate filters and provide stable JSON, NDJSON, CSV d
   assert.equal(csv.split('\r\n').length, 5);
 });
 
+test('import statistics UTC ranges and outcome filters combine with existing facets and stable pagination', () => {
+  let state: unknown;
+  state = appendImportStatistic(state, event(), now - 2 * 86_400_000).state;
+  state = appendImportStatistic(state, event({ kind: 'clash', sourceType: 'subscription', added: 4, skipped: 0,
+    total: 4 }), Date.parse('2026-12-15T23:59:59.999Z')).state;
+  state = appendImportStatistic(state, event({ kind: 'clash', sourceType: 'subscription', added: 3, skipped: 2,
+    total: 5 }), Date.parse('2026-12-16T00:00:00.000Z')).state;
+  state = appendImportStatistic(state, event({ kind: 'clash', sourceType: 'subscription', added: 2, skipped: 0,
+    total: 2, errorCount: 1 }), now).state;
+  const query = parseImportStatisticsQuery(new URLSearchParams('from=2026-12-15&through=2026-12-16&kind=clash&sourceType=subscription'), now);
+  assert.equal(query.days, 2);
+  assert.equal(query.from, '2026-12-15');
+  assert.equal(query.through, '2026-12-16');
+  const firstPage = importStatisticsView(state, { ...query, limit: 1 }, now);
+  const secondPage = importStatisticsView(state, { ...query, offset: 1, limit: 1 }, now);
+  assert.equal(firstPage.totalEntries, 3);
+  assert.equal(firstPage.entries[0].id, 2);
+  assert.equal(firstPage.nextOffset, 1);
+  assert.equal(secondPage.entries[0].id, 3);
+  assert.equal(secondPage.nextOffset, 2);
+  assert.equal(importStatisticsView(state, { ...query, outcome: 'clean' }, now).entries[0].id, 2);
+  assert.deepEqual(importStatisticsView(state, { ...query, outcome: 'skipped' }, now).entries.map(entry => entry.id), [3]);
+  assert.deepEqual(importStatisticsView(state, { ...query, outcome: 'errors' }, now).entries.map(entry => entry.id), [4]);
+  const downloaded = JSON.parse(importStatisticsDownload(state, { ...query, outcome: 'skipped', format: 'json' }, now).text);
+  assert.deepEqual(downloaded.entries.map((entry: { id: number }) => entry.id), [3]);
+  assert.deepEqual(downloaded.window, { from: '2026-12-15', through: '2026-12-16', days: 2, timezone: 'UTC' });
+  assert.deepEqual(downloaded.filters, { kind: 'clash', sourceType: 'subscription', outcome: 'skipped' });
+});
+
 test('import statistics query parameters reject duplicates, invalid filters, bounds and formats', () => {
   for (const value of ['days=0', 'days=91', 'days=1&days=2', 'kind=private', 'sourceType=url', 'offset=512',
-    'limit=101', 'format=xml', 'download=true', 'unknown=1']) {
-    assert.throws(() => parseImportStatisticsQuery(new URLSearchParams(value)), /参数无效/);
+    'limit=101', 'format=xml', 'download=true', 'outcome=unknown', 'from=2026-12-01', 'through=2026-12-01',
+    'days=2&from=2026-12-01&through=2026-12-02', 'from=2026-02-29&through=2026-03-01',
+    'from=2026-12-16T00:00:00.000Z&through=2026-12-16', 'from=2026-12-17&through=2026-12-17',
+    'from=2026-12-16&through=2026-12-15', 'from=2026-09-17&through=2026-12-16',
+    'from=2026-12-01&from=2026-12-02&through=2026-12-03', 'outcome=clean&outcome=errors', 'unknown=1']) {
+    assert.throws(() => parseImportStatisticsQuery(new URLSearchParams(value), now), /参数无效|日期范围/);
   }
-  assert.equal(parseImportStatisticsQuery(new URLSearchParams('kind=clash&sourceType=manual&format=csv&download=1')).download, true);
+  const defaultQuery = parseImportStatisticsQuery(new URLSearchParams('kind=clash&sourceType=manual&format=csv&download=1'), now);
+  assert.equal(defaultQuery.download, true);
+  assert.deepEqual({ from: defaultQuery.from, through: defaultQuery.through, days: defaultQuery.days },
+    { from: '2026-11-17', through: '2026-12-16', days: 30 });
+});
+
+test('import statistics reports when a requested window overlaps discarded or missing sequence evidence', () => {
+  const pruned = { version: 1, sequence: 3, entries: [{ ...event(), id: 3, at: now }] };
+  const query = parseImportStatisticsQuery(new URLSearchParams('from=2026-12-16&through=2026-12-16'), now);
+  const partial = importStatisticsView(pruned, query, now);
+  assert.equal(partial.partial, true);
+  assert.equal(partial.coverage.complete, false);
+  assert.equal(partial.coverage.retainedPrefixMissing, true);
+
+  const full = { version: 1, sequence: 1, entries: [{ ...event(), id: 1, at: Date.parse('2026-12-16T00:00:00.000Z') }] };
+  const complete = importStatisticsView(full, query, now);
+  assert.equal(complete.partial, false);
+  assert.equal(complete.coverage.complete, true);
+
+  const gap = { version: 1, sequence: 3, entries: [
+    { ...event(), id: 1, at: Date.parse('2026-12-16T01:00:00.000Z') },
+    { ...event(), id: 3, at: Date.parse('2026-12-16T02:00:00.000Z') },
+  ] };
+  const gapReport = importStatisticsView(gap, query, now);
+  assert.equal(gapReport.partial, true);
+  assert.equal(gapReport.coverage.sequenceGapOverlapsWindow, true);
 });
 
 test('import statistics pruning previews an exact prefix and commits only with current sequence and fingerprint', async () => {

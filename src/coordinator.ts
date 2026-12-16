@@ -67,6 +67,7 @@ import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAudi
 import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './audit-trends';
 import { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from './audit-trend-profiles';
+import { auditTrendProfileComparison } from './audit-trend-profile-comparison';
 import { filterHealthReportProfiles, updateHealthReportProfiles } from './health-report-profiles';
 import { appendImportStatistic, importStatisticsDownload, importStatisticsView, manageImportStatistics } from './import-statistics';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
@@ -846,6 +847,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
           return auditTrendProfileBatchStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog,
             { profileIds, days, format: null, view: null });
+        },
+        auditTrendProfileComparison: async query => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
+          return auditTrendProfileComparison(stored.get(AUDIT_TREND_PROFILES), this.auditLog, query);
         },
         updateAuditTrendProfiles: async command => {
           const result = await ctx.storage.transaction(async transaction => {

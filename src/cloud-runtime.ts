@@ -52,6 +52,7 @@ import type { redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAud
 import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './audit-trends';
 import type { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
   updateAuditTrendProfiles } from './audit-trend-profiles';
+import type { auditTrendProfileComparison, AuditTrendProfileComparisonQuery } from './audit-trend-profile-comparison';
 import type { filterHealthReportProfiles, HealthReportProfileListQuery, updateHealthReportProfiles } from './health-report-profiles';
 import type { appendImportStatistic, ImportStatisticsQuery, importStatisticsDownload, importStatisticsView,
   manageImportStatistics } from './import-statistics';
@@ -363,6 +364,8 @@ export interface CloudRuntime {
   auditTrendProfileStatistics?(): Promise<ReturnType<typeof auditTrendProfileStatistics>>;
   auditTrendProfileBatchStatistics?(profileIds: string[] | null, days: number):
     Promise<ReturnType<typeof auditTrendProfileBatchStatistics>>;
+  auditTrendProfileComparison?(query: AuditTrendProfileComparisonQuery):
+    Promise<ReturnType<typeof auditTrendProfileComparison>>;
   updateAuditTrendProfiles?(command: unknown): Promise<ReturnType<typeof updateAuditTrendProfiles> | null>;
   healthReportProfiles?(query: HealthReportProfileListQuery): Promise<ReturnType<typeof filterHealthReportProfiles>>;
   updateHealthReportProfiles?(command: unknown): Promise<ReturnType<typeof updateHealthReportProfiles> | null>;
