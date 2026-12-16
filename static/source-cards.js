@@ -917,7 +917,7 @@
     const breakdownTitle = create('legend');
     breakdownTitle.textContent = '筛选结果二维统计';
     const breakdownHelp = create('p');
-    breakdownHelp.textContent = '按下载格式与撤销结果交叉汇总当前筛选内留存记录；空格为 0 仅代表这批本机留存记录没有命中，不推断已过期记录。';
+    breakdownHelp.textContent = '按格式、撤销结果和 UTC 日期统计当前筛选内的留存下载；日统计仅列出有匹配记录的日期，不把未留存日期解释为真实零活动。';
     const breakdownStatus = create('span');
     breakdownStatus.setAttribute('role', 'status');
     breakdownStatus.setAttribute('aria-live', 'polite');
@@ -1929,15 +1929,51 @@
           average_skipped_items_per_record: totals.average_skipped_items_per_record,
         };
       });
+      const byDate = new Map();
+      for (const record of visible) {
+        const date = new Date(record.at).toISOString().slice(0, 10);
+        const day = byDate.get(date) || { date_utc: date, records: 0, json: 0, csv: 0, full: 0, partial: 0,
+          total_batches: 0, restored_items: 0, skipped_items: 0 };
+        day.records++;
+        day[record.format]++;
+        day[record.result]++;
+        day.total_batches += record.counts.total_batches;
+        day.restored_items += record.counts.total_restored_items;
+        day.skipped_items += record.counts.total_skipped_items;
+        byDate.set(date, day);
+      }
+      const dailyBreakdown = [...byDate.values()].sort((left, right) => left.date_utc.localeCompare(right.date_utc));
+      const dailyCounts = dailyBreakdown.map(day => day.records).sort((left, right) => left - right);
+      const medianDailyRecords = dailyCounts.length ? dailyCounts.length % 2
+        ? dailyCounts[(dailyCounts.length - 1) / 2]
+        : Math.round((dailyCounts[dailyCounts.length / 2 - 1] + dailyCounts[dailyCounts.length / 2]) / 2 * 100) / 100 : 0;
+      const peakDailyRecords = Math.max(0, ...dailyCounts);
+      const dailySummary = {
+        date_basis: 'exported_at_utc',
+        observed_days: dailyBreakdown.length,
+        first_date_utc: dailyBreakdown[0]?.date_utc || null,
+        last_date_utc: dailyBreakdown.at(-1)?.date_utc || null,
+        span_days: dailyBreakdown.length
+          ? Math.floor((Date.parse(`${dailyBreakdown.at(-1).date_utc}T00:00:00.000Z`) -
+            Date.parse(`${dailyBreakdown[0].date_utc}T00:00:00.000Z`)) / DAY) + 1 : 0,
+        average_records_per_observed_day: dailyBreakdown.length
+          ? Math.round(visible.length / dailyBreakdown.length * 100) / 100 : 0,
+        median_records_per_observed_day: medianDailyRecords,
+        peak_records_per_observed_day: peakDailyRecords,
+        peak_dates_utc: dailyBreakdown.filter(day => day.records === peakDailyRecords).map(day => day.date_utc),
+        sampling: '仅统计筛选内仍留存的下载；未列日期可能因留存上限或筛选而缺少记录，不代表真实零活动。',
+      };
       const criteria = selected();
       return {
-        schema: 'subhub.report-template-undo-export-breakdown.v1',
-        version: 1,
+        schema: 'subhub.report-template-undo-export-breakdown.v2',
+        version: 2,
         generated_at_utc: new Date().toISOString(),
         retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
         retained_records_total: records.length,
         filtered_records: visible.length,
         summary,
+        daily_summary: dailySummary,
+        daily_breakdown: dailyBreakdown,
         filters: historyFilterExport(criteria),
         rows,
       };
@@ -1958,7 +1994,18 @@
         value.textContent = `${row.records} 条（筛选 ${row.filtered_share_percent}% · 格式内 ${row.format_share_percent}%） · ${row.total_batches} 批 · 恢复 ${row.total_restored_items} 项 · 跳过 ${row.total_skipped_items} 项`;
         breakdownRows.append(term, value);
       }
-      breakdownStatus.textContent = `当前筛选 ${visible.length}/${records.length} 条留存记录 · 含跳过率 ${data.summary.partial_rate_percent}% · 平均每条恢复 ${data.summary.average_restored_items_per_record} 项、跳过 ${data.summary.average_skipped_items_per_record} 项 · 仅保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次。`;
+      const daily = data.daily_summary;
+      for (const [label, valueText] of [
+        ['UTC 日期分布', `${daily.observed_days} 个有记录日 / ${daily.span_days} 日跨度 · ${daily.first_date_utc} 至 ${daily.last_date_utc}`],
+        ['日记录量', `活跃日均 ${daily.average_records_per_observed_day} 条 · 中位 ${daily.median_records_per_observed_day} 条 · 峰值 ${daily.peak_records_per_observed_day} 条（${daily.peak_dates_utc.join('、')}）`],
+      ]) {
+        const term = create('dt');
+        term.textContent = label;
+        const value = create('dd');
+        value.textContent = valueText;
+        breakdownRows.append(term, value);
+      }
+      breakdownStatus.textContent = `当前筛选 ${visible.length}/${records.length} 条留存记录 · 含跳过率 ${data.summary.partial_rate_percent}% · 平均每条恢复 ${data.summary.average_restored_items_per_record} 项、跳过 ${data.summary.average_skipped_items_per_record} 项 · 日统计只比较有留存记录日期，不代表缺失日期为零 · 最多保留 ${UNDO_EXPORT_HISTORY_LIMIT} 次。`;
     }
 
     function exportBreakdown(format) {
@@ -1971,11 +2018,12 @@
         const columns = ['schema', 'version', 'format', 'result', 'records', 'filtered_share_percent', 'format_share_percent',
           'total_batches', 'total_restored_items', 'total_skipped_items', 'average_batches_per_record',
           'average_restored_items_per_record', 'average_skipped_items_per_record', 'summary_json', 'filters_json',
-          'filtered_records', 'retained_records_total', 'retention_limit'];
+          'daily_summary_json', 'daily_breakdown_json', 'filtered_records', 'retained_records_total', 'retention_limit'];
         return `\ufeff${columns.join(',')}\r\n${report.rows.map(row => [report.schema, report.version, row.format, row.result,
           row.records, row.filtered_share_percent, row.format_share_percent, row.total_batches, row.total_restored_items,
           row.total_skipped_items, row.average_batches_per_record, row.average_restored_items_per_record,
           row.average_skipped_items_per_record, JSON.stringify(report.summary), JSON.stringify(report.filters),
+          JSON.stringify(report.daily_summary), JSON.stringify(report.daily_breakdown),
           report.filtered_records, report.retained_records_total, report.retention_limit].map(csvCell).join(',')).join('\r\n')}\r\n`;
       };
       try {
@@ -5343,23 +5391,44 @@
     groupFilter.dataset.sourceCardRead = 'share-template-group-filter';
     groupFilter.setAttribute('aria-describedby', results.id);
     groupFilterLabel.appendChild(groupFilter);
-    filters.append(searchLabel, clearSearch, favorites, groupFilterLabel);
+    const templateFilterLabel = create('label');
+    templateFilterLabel.textContent = '筛选模板类型';
+    const templateFilter = create('select');
+    templateFilter.className = 'input';
+    templateFilter.dataset.sourceCardRead = 'share-template-type-filter';
+    templateFilter.setAttribute('aria-describedby', results.id);
+    templateFilter.appendChild(option('all', '全部类型'));
+    for (const [value, definition] of REPORT_TEMPLATES) templateFilter.appendChild(option(value, definition.label));
+    templateFilter.value = 'all';
+    templateFilterLabel.appendChild(templateFilter);
+    const clearFilters = create('button');
+    clearFilters.type = 'button';
+    clearFilters.className = 'btn btn-ghost btn-sm';
+    clearFilters.dataset.sourceCardRead = 'share-template-filters-clear';
+    clearFilters.textContent = '清除全部筛选';
+    clearFilters.setAttribute('aria-describedby', results.id);
+    filters.append(searchLabel, clearSearch, favorites, groupFilterLabel, templateFilterLabel, clearFilters);
     let entries;
     const presetKey = key ? `${REPORT_FILTER_PRESET_SCHEMA}.${layout.userKey}` : '';
     const presets = savedFilters({
       key: presetKey, label: '模板库',
-      help: '只保存搜索文本、收藏开关和分组，不含模板或报告数据。请勿在筛选中填写敏感内容。',
+      help: '只保存搜索文本、收藏开关、分组和模板类型，不含模板内容或报告数据。请勿在筛选中填写敏感内容。',
       current: () => current() && !library.disabled && layout.trendFile && entries,
-      capture: () => ({ search: search.value, favorites: favoritesOnly, group: groupFilter.value }),
+      capture: () => ({ search: search.value, favorites: favoritesOnly, group: groupFilter.value, template: templateFilter.value }),
       valid(values) {
         const { search, favorites, group } = values;
-        return Object.keys(values).length === 3 && typeof search === 'string' && search.length <= 80 &&
+        const template = values.template ?? 'all';
+        const fields = Object.keys(values).sort().join(',');
+        return [ 'favorites,group,search', 'favorites,group,search,template' ].includes(fields) &&
+          typeof search === 'string' && search.length <= 80 &&
           !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(search) && typeof favorites === 'boolean' && typeof group === 'string' &&
+          (template === 'all' || REPORT_TEMPLATES.has(template)) &&
           (!group || favorites && (group === 'ungrouped' || /^group:.{1,40}$/u.test(group) && safeReportTemplateName(group.slice(6)) === group.slice(6)));
       },
-      describe({ search, favorites, group }) {
+      describe({ search, favorites, group, template = 'all' }) {
         const groupName = group === 'ungrouped' ? '未分组收藏' : group ? `分组 · ${group.slice(6)}` : '不限';
-        return [['搜索词', search ? `“${search}”` : '不限'], ['仅看收藏', favorites ? '是' : '否'], ['分组', groupName]];
+        const templateName = template === 'all' ? '全部类型' : REPORT_TEMPLATES.get(template)?.label || '类型无效';
+        return [['搜索词', search ? `“${search}”` : '不限'], ['仅看收藏', favorites ? '是' : '否'], ['分组', groupName], ['类型', templateName]];
       },
       apply(values) {
         if (!unchangedLibrary()) return '模板库已变化，请核对最新列表后重试。';
@@ -5369,6 +5438,7 @@
         search.value = values.search;
         favoritesOnly = values.favorites;
         groupFilter.value = values.group;
+        templateFilter.value = values.template || 'all';
         render(selected()?.name || '', '', name.value, groupName.value);
       },
     });
@@ -5808,8 +5878,9 @@
       const locked = library.disabled || !entries;
       const invalidBulkGroup = syncBulk(locked);
       const entry = selected();
-      name.disabled = search.disabled = favorites.disabled = groupFilter.disabled = locked;
+      name.disabled = search.disabled = favorites.disabled = groupFilter.disabled = templateFilter.disabled = locked;
       clearSearch.disabled = locked || !search.value;
+      clearFilters.disabled = locked || !search.value && !favoritesOnly && !groupFilter.value && templateFilter.value === 'all';
       favorites.setAttribute('aria-pressed', String(favoritesOnly));
       favorites.textContent = favoritesOnly ? '★ 仅看收藏' : '☆ 仅看收藏';
       list.disabled = locked || !visible.length;
@@ -5869,6 +5940,7 @@
       const query = search.value.normalize('NFC').trim().toLowerCase();
       return (entries || []).filter(entry => (!favoritesOnly || entry.favorite) &&
         (!groupFilter.value || groupKey(entry.group) === groupFilter.value) &&
+        (templateFilter.value === 'all' || entry.template === templateFilter.value) &&
         (entry.name.toLowerCase().includes(query) || entry.template.includes(query) || REPORT_TEMPLATES.get(entry.template).label.includes(query)));
     }
 
@@ -6024,6 +6096,15 @@
       presets.reset();
       render(selected()?.name || '', '', name.value, groupName.value);
     };
+    clearFilters.addEventListener('click', () => {
+      if (!current() || library.disabled || clearFilters.disabled) return;
+      search.value = '';
+      favoritesOnly = false;
+      groupFilter.value = '';
+      templateFilter.value = 'all';
+      filter();
+      search.focus();
+    });
     search.addEventListener('input', filter);
     clearSearch.addEventListener('click', () => {
       search.value = '';
@@ -6039,6 +6120,7 @@
       if (groupFilter.value) favoritesOnly = true;
       filter();
     });
+    templateFilter.addEventListener('change', filter);
     list.addEventListener('change', () => {
       list.value = name.value = selected()?.name || '';
       groupName.value = selected()?.group || '';
@@ -6256,6 +6338,46 @@
     }
     activitySource.value = 'all';
     activitySourceLabel.appendChild(activitySource);
+    const activityTemplateLabel = create('label');
+    activityTemplateLabel.textContent = '模板类别';
+    const activityTemplate = create('select');
+    activityTemplate.className = 'input';
+    activityTemplate.dataset.sourceCardRead = 'share-registry-history-template';
+    for (const [value, definition] of [['all', '全部模板'], ...[...REPORT_TEMPLATES].map(([key, item]) => [key, item.label])]) {
+      const item = create('option');
+      item.value = value;
+      item.textContent = definition;
+      activityTemplate.appendChild(item);
+    }
+    activityTemplate.value = 'all';
+    activityTemplateLabel.appendChild(activityTemplate);
+    const activityFromLabel = create('label');
+    activityFromLabel.textContent = '开始日期 UTC（含）';
+    const activityFrom = create('input');
+    activityFrom.type = 'date';
+    activityFrom.value = '';
+    activityFrom.className = 'input';
+    activityFrom.dataset.sourceCardRead = 'share-registry-history-from';
+    activityFromLabel.appendChild(activityFrom);
+    const activityToLabel = create('label');
+    activityToLabel.textContent = '结束日期 UTC（含）';
+    const activityTo = create('input');
+    activityTo.type = 'date';
+    activityTo.value = '';
+    activityTo.className = 'input';
+    activityTo.dataset.sourceCardRead = 'share-registry-history-to';
+    activityToLabel.appendChild(activityTo);
+    const activitySearchLabel = create('label');
+    activitySearchLabel.textContent = '历史动作/类别/日期查找';
+    const activitySearch = create('input');
+    activitySearch.type = 'search';
+    activitySearch.value = '';
+    activitySearch.className = 'input';
+    activitySearch.maxLength = 64;
+    activitySearch.autocomplete = 'off';
+    activitySearch.placeholder = '例如：复制 CSV 2026-12-16';
+    activitySearch.dataset.sourceCardRead = 'share-registry-history-search';
+    activitySearchLabel.appendChild(activitySearch);
     const activityApply = create('button');
     activityApply.type = 'button';
     activityApply.className = 'btn btn-ghost btn-sm';
@@ -6282,16 +6404,20 @@
     activityCancel.dataset.sourceCardRead = 'share-registry-history-cancel';
     activityCancel.textContent = '取消清空';
     activityCancel.hidden = true;
-    activityControls.append(activityActionLabel, activitySourceLabel, activityApply, activityReset,
-      activityRefresh, activityClear, activityCancel);
+    activityControls.append(activityActionLabel, activitySourceLabel, activityTemplateLabel, activityFromLabel,
+      activityToLabel, activitySearchLabel, activityApply, activityReset, activityRefresh, activityClear, activityCancel);
     const activityRows = create('ol');
     activityRows.className = 'source-card-share-registry-history-list';
     activityRows.dataset.sourceCardRead = 'share-registry-history-list';
     activityRows.setAttribute('aria-label', '本机分享活动历史');
     const activityStatus = create('span');
+    activityStatus.id = `source-card-share-activity-status-${++groupSequence}`;
     activityStatus.setAttribute('role', 'status');
     activityStatus.setAttribute('aria-live', 'polite');
     activityStatus.dataset.sourceCardRead = 'share-registry-history-status';
+    for (const input of [activityAction, activitySource, activityTemplate, activityFrom, activityTo, activitySearch]) {
+      input.setAttribute('aria-describedby', activityStatus.id);
+    }
     activity.append(activitySummary, activityHelp, activityControls, activityRows, activityStatus);
     const makeButton = (kind, text, callback) => {
       const button = create('button');
@@ -6309,7 +6435,7 @@
     let activityEntries = [];
     let activitySnapshot;
     let activityPendingClear = false;
-    let appliedActivityFilter = { action: 'all', source: 'all' };
+    let appliedActivityFilter = { action: 'all', source: 'all', template: 'all', from: '', to: '', search: '' };
     const selected = () => entries.find(entry => entry.name === list.value);
     const add = makeButton('add', '收录当前有效分享码', () => {
       const share = candidate();
@@ -6450,15 +6576,51 @@
       return { action, source: entry.source, template, at_utc: new Date().toISOString() };
     }
 
+    function activityFilterDescription(criteria) {
+      const labels = [];
+      if (criteria.action !== 'all') labels.push(`动作：${activityActions.get(criteria.action) || '无效'}`);
+      if (criteria.source !== 'all') labels.push(`来源：${criteria.source === 'sent' ? '本机生成' : '收到的'}`);
+      if (criteria.template !== 'all') labels.push(`模板：${REPORT_TEMPLATES.get(criteria.template)?.label || '无效'}`);
+      if (criteria.from || criteria.to) labels.push(`UTC 日期：${criteria.from || '不限'} 至 ${criteria.to || '不限'}`);
+      if (criteria.search.trim()) labels.push('已应用动作/类别/时间查找词');
+      return labels.length ? labels.join(' · ') : '全部条件';
+    }
+
     function renderActivityHistory(message = '') {
       const locked = !activityKey || activitySnapshot === undefined || !current();
       const validAction = appliedActivityFilter.action === 'all' || activityActions.has(appliedActivityFilter.action);
       const validSource = ['all', 'sent', 'received'].includes(appliedActivityFilter.source);
-      const valid = validAction && validSource;
+      const validTemplate = appliedActivityFilter.template === 'all' || REPORT_TEMPLATES.has(appliedActivityFilter.template);
+      const from = registryDateValue(appliedActivityFilter.from);
+      const to = registryDateValue(appliedActivityFilter.to);
+      const validDates = !Number.isNaN(from) && !Number.isNaN(to) && !(from !== null && to !== null && from > to);
+      const validSearch = typeof appliedActivityFilter.search === 'string' && appliedActivityFilter.search.length <= 64 &&
+        !/[\u0000-\u001f\u007f]/.test(appliedActivityFilter.search);
+      const valid = validAction && validSource && validTemplate && validDates && validSearch;
+      const draftFrom = registryDateValue(activityFrom.value);
+      const draftTo = registryDateValue(activityTo.value);
+      const invalidDraftDates = Number.isNaN(draftFrom) || Number.isNaN(draftTo) ||
+        draftFrom !== null && draftTo !== null && draftFrom > draftTo;
+      activityFrom.setAttribute('aria-invalid', String(invalidDraftDates && Boolean(activityFrom.value || activityTo.value)));
+      activityTo.setAttribute('aria-invalid', String(invalidDraftDates && Boolean(activityFrom.value || activityTo.value)));
+      activitySearch.setAttribute('aria-invalid', String(activitySearch.value.length > 64 || /[\u0000-\u001f\u007f]/.test(activitySearch.value)));
       const visible = !locked && valid ? activityEntries.filter(entry =>
         (appliedActivityFilter.action === 'all' || entry.action === appliedActivityFilter.action) &&
-        (appliedActivityFilter.source === 'all' || entry.source === appliedActivityFilter.source)) : [];
-      activityAction.disabled = activitySource.disabled = activityApply.disabled = activityReset.disabled = locked;
+        (appliedActivityFilter.source === 'all' || entry.source === appliedActivityFilter.source) &&
+        (appliedActivityFilter.template === 'all' || entry.template === appliedActivityFilter.template) &&
+        (from === null || Date.parse(entry.at_utc) >= from) && (to === null || Date.parse(entry.at_utc) < to + DAY) &&
+        appliedActivityFilter.search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean).every(term => {
+          const searchable = `${activityActions.get(entry.action)} ${entry.source === 'sent' ? '本机生成' : '收到的'} ` +
+            `${REPORT_TEMPLATES.get(entry.template)?.label || ''} ${entry.at_utc}`;
+          return searchable.toLocaleLowerCase().includes(term);
+        })) : [];
+      const actionCounts = visible.reduce((counts, entry) => {
+        counts.set(entry.action, (counts.get(entry.action) || 0) + 1);
+        return counts;
+      }, new Map());
+      const activityDistribution = [...actionCounts].map(([kind, count]) => `${activityActions.get(kind)} ${count}`).join(' · ') || '无命中操作';
+      activityAction.disabled = activitySource.disabled = activityTemplate.disabled = activityFrom.disabled =
+        activityTo.disabled = activitySearch.disabled = activityApply.disabled = activityReset.disabled = locked;
       activityRefresh.disabled = !activityKey || !current();
       activityClear.disabled = locked || !activityEntries.length;
       activityCancel.hidden = !activityPendingClear;
@@ -6477,9 +6639,9 @@
       }));
       activityStatus.textContent = locked ? '本机活动历史不可用、格式无效或当前账号不可用；原存档保留且不会被覆盖。'
         : !valid ? '历史筛选值无效；请重置筛选后再查看。'
-          : message || (activityPendingClear ? `即将清空 ${activityEntries.length} 条本机历史；请再次确认或取消。`
+            : message || (activityPendingClear ? `即将清空 ${activityEntries.length} 条本机历史；请再次确认或取消。`
             : !activityEntries.length ? `暂无本机活动；最多留存 ${activityLimit} 项，超出的旧记录会自动移除。`
-              : `显示 ${visible.length}/${activityEntries.length} 条留存活动。筛选必须显式应用；这些记录只反映本机记录的操作，不代表远端状态。`);
+              : `显示 ${visible.length}/${activityEntries.length} 条留存活动 · ${activityFilterDescription(appliedActivityFilter)} · 操作分布 ${activityDistribution}。筛选包含动作、来源、模板类别、UTC 日期和脱敏文本，必须显式应用；仅搜索本机记录的动作/类别/时间，不扫描分享码或备注，也不代表远端状态。`);
     }
 
     function readActivityHistory(message = '') {
@@ -6779,7 +6941,14 @@
       if (!ready(activityApply)) return;
       const action = activityAction.value;
       const source = activitySource.value;
-      if (!(action === 'all' || activityActions.has(action)) || !['all', 'sent', 'received'].includes(source)) {
+      const template = activityTemplate.value;
+      const from = registryDateValue(activityFrom.value);
+      const to = registryDateValue(activityTo.value);
+      const search = activitySearch.value.trim();
+      const datesValid = !Number.isNaN(from) && !Number.isNaN(to) && !(from !== null && to !== null && from > to);
+      if (!(action === 'all' || activityActions.has(action)) || !['all', 'sent', 'received'].includes(source) ||
+          !(template === 'all' || REPORT_TEMPLATES.has(template)) || !datesValid || search.length > 64 ||
+          /[\u0000-\u001f\u007f]/.test(search)) {
         renderActivityHistory('历史筛选无效；未应用筛选。');
         return;
       }
@@ -6792,17 +6961,22 @@
         renderActivityHistory('无法确认本机活动历史版本；筛选未应用。');
         return;
       }
-      appliedActivityFilter = { action, source };
+      appliedActivityFilter = { action, source, template, from: activityFrom.value, to: activityTo.value, search };
       activityPendingClear = false;
-      renderActivityHistory('已明确应用历史筛选；筛选条件仅作用于本机显示。');
+      renderActivityHistory(`已明确应用历史筛选（${activityFilterDescription(appliedActivityFilter)}）；筛选条件仅作用于本机显示。`);
     });
     activityReset.addEventListener('click', () => {
       if (!ready(activityReset)) return;
-      activityAction.value = activitySource.value = 'all';
-      appliedActivityFilter = { action: 'all', source: 'all' };
+      activityAction.value = activitySource.value = activityTemplate.value = 'all';
+      activityFrom.value = activityTo.value = activitySearch.value = '';
+      appliedActivityFilter = { action: 'all', source: 'all', template: 'all', from: '', to: '', search: '' };
       activityPendingClear = false;
       renderActivityHistory('已恢复显示全部留存历史。');
     });
+    for (const input of [activityAction, activitySource, activityTemplate, activityFrom, activityTo, activitySearch]) {
+      input.addEventListener('change', () => renderActivityHistory());
+      input.addEventListener('input', () => renderActivityHistory());
+    }
     activityRefresh.addEventListener('click', () => {
       if (!ready(activityRefresh)) return;
       readActivityHistory('已重新读取本机分享活动历史；未更改或合并其他标签页数据。');
@@ -7536,6 +7710,18 @@
     }
     trendPresetShareMode.value = 'keep';
     trendPresetShareModeLabel.appendChild(trendPresetShareMode);
+    const trendPresetShareSelectAll = create('button');
+    trendPresetShareSelectAll.type = 'button';
+    trendPresetShareSelectAll.className = 'btn btn-ghost btn-sm';
+    trendPresetShareSelectAll.textContent = '全选分享预设';
+    trendPresetShareSelectAll.dataset.sourceCardRead = 'template-trend-share-select-all';
+    trendPresetShareSelectAll.disabled = true;
+    const trendPresetShareSelectNone = create('button');
+    trendPresetShareSelectNone.type = 'button';
+    trendPresetShareSelectNone.className = 'btn btn-ghost btn-sm';
+    trendPresetShareSelectNone.textContent = '清空导入选择';
+    trendPresetShareSelectNone.dataset.sourceCardRead = 'template-trend-share-select-none';
+    trendPresetShareSelectNone.disabled = true;
     const trendPresetSharePreviewButton = create('button');
     trendPresetSharePreviewButton.type = 'button';
     trendPresetSharePreviewButton.className = 'btn btn-ghost btn-sm';
@@ -7553,13 +7739,14 @@
     trendPresetSharePreview.setAttribute('role', 'region');
     trendPresetSharePreview.setAttribute('aria-label', '健康趋势预设导入差异');
     trendPresetSharePreview.setAttribute('aria-live', 'polite');
+    trendPresetSharePreview.tabIndex = -1;
     const trendPresetShareStatus = create('span');
     trendPresetShareStatus.dataset.sourceCardRead = 'template-trend-share-status';
     trendPresetShareStatus.setAttribute('role', 'status');
     trendPresetShareStatus.setAttribute('aria-live', 'polite');
     trendPresetSharingControls.append(trendPresetShareSelected, trendPresetShareAll, trendPresetShareOutputLabel,
-      trendPresetShareCopy, trendPresetShareInputLabel, trendPresetShareModeLabel, trendPresetSharePreviewButton,
-      trendPresetShareApplyButton);
+      trendPresetShareCopy, trendPresetShareInputLabel, trendPresetShareModeLabel, trendPresetShareSelectAll,
+      trendPresetShareSelectNone, trendPresetSharePreviewButton, trendPresetShareApplyButton);
     trendPresetSharing.append(trendPresetSharingTitle, trendPresetSharingHelp, trendPresetSharingControls,
       trendPresetSharePreview, trendPresetShareStatus);
     const templateTrendStatus = create('p');
@@ -7933,6 +8120,9 @@
       trendPresetShareAll.disabled = locked || !trendPresets.length;
       trendPresetShareCopy.disabled = locked || !trendPresetShareCode || trendPresetShareOutput.value !== trendPresetShareCode;
       trendPresetSharePreviewButton.disabled = locked || !trendPresetShareInput.value.trim();
+      trendPresetShareSelectAll.disabled = locked || !trendPresetSharePreviewData ||
+        trendPresetSharePreviewData.selectedNames.length === trendPresetSharePreviewData.incoming.length;
+      trendPresetShareSelectNone.disabled = locked || !trendPresetSharePreviewData || !trendPresetSharePreviewData.selectedNames.length;
       trendPresetShareApplyButton.disabled = locked || !trendPresetSharePreviewCurrent() ||
         !trendPresetSharePreviewData?.hasChanges || !trendPresetSharePreviewData?.valid;
       trendPresetStatus.textContent = locked ? '趋势预设不可读取或账号不可用；原存档保留且不覆盖。'
@@ -8037,9 +8227,80 @@
     }
 
     function trendPresetSharePreviewCurrent() {
-      return Boolean(trendPresetSharePreviewData && trendPresetSharePreviewData.code === trendPresetShareInput.value.trim() &&
+      const selectedNames = [...trendPresetSharePreview.querySelectorAll('[data-source-card-read="template-trend-share-choice"]')]
+        .filter(choice => choice.checked).map(choice => choice.value);
+      return Boolean(trendPresetSharePreviewData && JSON.stringify(selectedNames) === JSON.stringify(trendPresetSharePreviewData.selectedNames) &&
+        trendPresetSharePreviewData.code === trendPresetShareInput.value.trim() &&
         trendPresetSharePreviewData.mode === trendPresetShareMode.value &&
         trendPresetSharePreviewData.snapshot === trendPresetSnapshot && trendPresetSharePreviewData.snapshot !== undefined);
+    }
+
+    function renderTrendPresetSharePreview(incoming, code, selectedNames) {
+      const selectedSet = new Set(incoming.filter(item => selectedNames.includes(item.name)).map(item => item.name));
+      const selected = incoming.filter(item => selectedSet.has(item.name));
+      const mode = trendPresetShareMode.value;
+      const next = trendPresets.map(item => ({ ...item }));
+      let added = 0;
+      let replaced = 0;
+      const availableGroups = new Set(entries.flatMap(entry => entry.groups.map(group => `${group.group_type}:${group.group}`)));
+      const lines = [];
+      for (const item of incoming) {
+        const included = selectedSet.has(item.name);
+        const existing = trendPresets.find(record => record.name.toLocaleLowerCase() === item.name.toLocaleLowerCase());
+        const index = next.findIndex(record => record.name.toLocaleLowerCase() === item.name.toLocaleLowerCase());
+        let outcome = '未选择，不导入';
+        if (included && index < 0) {
+          next.push({ ...item });
+          added++;
+          outcome = '新增';
+        } else if (included && mode === 'replace') {
+          next[index] = { ...item };
+          replaced++;
+          outcome = '替换本机同名项';
+        } else if (included && existing) outcome = '保留本机同名项';
+        const groupStatus = availableGroups.has(item.group) ? '分组可用' : '分组未在本机历史中；应用时会提示回退';
+        const condition = value => `分组 ${value.group} · 指标 ${value.metric === 'coverage' ? '来源评估覆盖率' : '健康率'} · 历史 ${value.window === '0' ? '全部' : value.window} 日 · 周期 ${value.period} 日 · 模板趋势 ${value.templateWindow} 日 · 模板 ${value.template}`;
+        const choiceLabel = create('label');
+        choiceLabel.className = 'source-card-template-trend-share-choice';
+        const choice = create('input');
+        choice.type = 'checkbox';
+        choice.checked = included;
+        choice.value = item.name;
+        choice.dataset.sourceCardRead = 'template-trend-share-choice';
+        choice.setAttribute('aria-label', `导入趋势预设 ${item.name}`);
+        const detail = create('span');
+        detail.textContent = `${item.name} · ${outcome} · 分享条件：${condition(item)}${existing ? ` · 本机条件：${condition(existing)}` : ''} · ${groupStatus}`;
+        choiceLabel.append(choice, detail);
+        choice.addEventListener('change', () => {
+          if (!ready(choice)) return;
+          const focusName = choice.value;
+          const names = [...trendPresetSharePreview.querySelectorAll('[data-source-card-read="template-trend-share-choice"]')]
+            .filter(input => input.checked).map(input => input.value);
+          renderTrendPresetSharePreview(incoming, code, names);
+          trendPresetSharePreview.querySelectorAll('[data-source-card-read="template-trend-share-choice"]')
+            .find(input => input.value === focusName)?.focus();
+        });
+        lines.push(choiceLabel);
+      }
+      const serialized = JSON.stringify({ schema: REPORT_HISTORY_TREND_PRESET_SCHEMA, entries: next });
+      const valid = selected.length > 0 && validTrendPresetList(next) && serialized.length <= REPORT_HISTORY_TREND_PRESET_SIZE;
+      const heading = create('strong');
+      heading.textContent = `选择导入 ${selected.length}/${incoming.length} 份 · 本机 ${trendPresets.length} 份 · 导入后 ${next.length} 份 · 新增 ${added} · 替换 ${replaced}`;
+      const choices = create('fieldset');
+      choices.className = 'source-card-template-trend-share-choices';
+      const legend = create('legend');
+      legend.textContent = '逐项选择本次导入内容';
+      choices.append(legend, ...lines);
+      trendPresetSharePreview.replaceChildren(heading, choices);
+      trendPresetSharePreviewData = { code, mode, snapshot: trendPresetSnapshot, incoming,
+        selectedNames: incoming.filter(item => selectedSet.has(item.name)).map(item => item.name), next,
+        imported: added + replaced, hasChanges: added + replaced > 0, valid };
+      if (!selected.length) trendPresetShareStatus.textContent = '至少选择一份趋势预设后才能继续；本机未更改。';
+      else if (!valid) trendPresetShareStatus.textContent = `导入后超过 ${REPORT_HISTORY_TREND_PRESET_LIMIT} 份或存储容量；请减少选择或清理本机预设后重试。`;
+      else if (!added && !replaced) trendPresetShareStatus.textContent = '所选同名取舍不会改变本机预设；可改为替换同名项或调整选择。';
+      else trendPresetShareStatus.textContent = `请核对 ${selected.length} 份已选条件和同名处理；未选项不会导入，组键可能敏感，确认前不会写入本机。`;
+      renderTrendPresets();
+      trendPresetShareApplyButton.disabled = !valid || !added && !replaced || !trendPresetSharePreviewCurrent();
     }
 
     function previewTrendPresetShare() {
@@ -8070,42 +8331,7 @@
         trendPresetShareStatus.textContent = '同名取舍方式无效；本机预设未更改。';
         return;
       }
-      const next = trendPresets.map(item => ({ ...item }));
-      let added = 0;
-      let replaced = 0;
-      const availableGroups = new Set(entries.flatMap(entry => entry.groups.map(group => `${group.group_type}:${group.group}`)));
-      const lines = [];
-      for (const item of incoming) {
-        const existing = trendPresets.find(record => record.name.toLocaleLowerCase() === item.name.toLocaleLowerCase());
-        const index = next.findIndex(record => record.name.toLocaleLowerCase() === item.name.toLocaleLowerCase());
-        const outcome = index < 0 ? '新增' : mode === 'keep' ? '保留本机同名项' : '替换本机同名项';
-        if (index < 0) {
-          next.push({ ...item });
-          added++;
-        } else if (mode === 'replace') {
-          next[index] = { ...item };
-          replaced++;
-        }
-        const groupStatus = availableGroups.has(item.group) ? '分组可用' : '分组未在本机历史中；应用时会提示回退';
-        const condition = value => `分组 ${value.group} · 指标 ${value.metric === 'coverage' ? '来源评估覆盖率' : '健康率'} · 历史 ${value.window === '0' ? '全部' : value.window} 日 · 周期 ${value.period} 日 · 模板趋势 ${value.templateWindow} 日 · 模板 ${value.template}`;
-        lines.push(`${item.name} · ${outcome} · 分享条件：${condition(item)}${existing ? ` · 本机条件：${condition(existing)}` : ''} · ${groupStatus}`);
-      }
-      const serialized = JSON.stringify({ schema: REPORT_HISTORY_TREND_PRESET_SCHEMA, entries: next });
-      const valid = validTrendPresetList(next) && serialized.length <= REPORT_HISTORY_TREND_PRESET_SIZE;
-      const heading = create('strong');
-      heading.textContent = `分享 ${incoming.length} 份 · 本机 ${trendPresets.length} 份 · 导入后 ${next.length} 份 · 新增 ${added} · 替换 ${replaced}`;
-      trendPresetSharePreview.replaceChildren(heading, ...lines.map(text => {
-        const item = create('span');
-        item.textContent = text;
-        return item;
-      }));
-      trendPresetSharePreviewData = { code, mode, snapshot: trendPresetSnapshot, incoming, next,
-        imported: added + replaced, hasChanges: added + replaced > 0, valid };
-      if (!valid) trendPresetShareStatus.textContent = `导入后超过 ${REPORT_HISTORY_TREND_PRESET_LIMIT} 份或存储容量；请清理本机预设后重试。`;
-      else if (!added && !replaced) trendPresetShareStatus.textContent = '所选同名取舍不会改变本机预设；可改为替换同名项。';
-      else trendPresetShareStatus.textContent = '请核对名称、分组和同名处理；组键可能敏感，确认前不会写入本机。';
-      renderTrendPresets();
-      trendPresetShareApplyButton.disabled = !valid || !added && !replaced || !trendPresetSharePreviewCurrent();
+      renderTrendPresetSharePreview(incoming, code, incoming.map(item => item.name));
       trendPresetShareApplyButton.focus();
     }
 
@@ -8778,6 +9004,18 @@
       clearTrendPresetSharePreview('同名处理方式已变化，请重新预览。');
     });
     trendPresetSharePreviewButton.addEventListener('click', previewTrendPresetShare);
+    trendPresetShareSelectAll.addEventListener('click', () => {
+      const preview = trendPresetSharePreviewData;
+      if (!ready(trendPresetShareSelectAll) || !preview) return;
+      renderTrendPresetSharePreview(preview.incoming, preview.code, preview.incoming.map(item => item.name));
+      trendPresetSharePreview.focus();
+    });
+    trendPresetShareSelectNone.addEventListener('click', () => {
+      const preview = trendPresetSharePreviewData;
+      if (!ready(trendPresetShareSelectNone) || !preview) return;
+      renderTrendPresetSharePreview(preview.incoming, preview.code, []);
+      trendPresetSharePreview.focus();
+    });
     trendPresetShareApplyButton.addEventListener('click', () => {
       const pendingImport = trendPresetSharePreviewData;
       if (!ready(trendPresetShareApplyButton) || !pendingImport || !pendingImport.valid || !pendingImport.hasChanges) return;
