@@ -94,6 +94,35 @@ test('policy APIs deny anonymous and ordinary users before reading inventory or 
   assert.equal(view.stored.has('backend-policies'), true);
 });
 
+test('preset share batch updates persist through one coordinator transaction', async context => {
+  const view = fixture(context);
+  const created = await view.call('/api/audit/filter-presets/shares', { account: 'admin', body: {
+    action: 'create', expectedStateRevision: 0, ttlMinutes: 60, maxUses: 2,
+    bundle: { version: 1, presets: [{ id: 'shared', name: 'Shared preset', filters: { status: 500 } }] },
+  } });
+  assert.equal(created.status, 200);
+  const createdBody = await created.json() as any;
+  const expiresAt = createdBody.share.createdAt + 2 * 60 * 60_000;
+  const updated = await view.call('/api/audit/filter-presets/shares/update', { account: 'admin', body: {
+    action: 'update-many', expectedStateRevision: 1, confirmed: true,
+    shares: [{ shareId: createdBody.share.shareId, expectedRevision: 1, expiresAt }],
+  } });
+  assert.equal(updated.status, 200);
+  const updatedBody = await updated.json() as any;
+  assert.equal(updatedBody.stateRevision, 2);
+  assert.equal(updatedBody.shares[0].revision, 2);
+  assert.equal(updatedBody.shares[0].expiresAt, expiresAt);
+  assert.doesNotMatch(JSON.stringify(updatedBody), /"(?:token|tokenHash|bundle|filters)"\s*:/);
+  const persisted = view.stored.get('audit-filter-preset-shares') as any;
+  assert.equal(persisted.revision, 2);
+  assert.deepEqual(persisted.events.map((event: any) => event.action), ['created', 'updated']);
+  view.restart();
+  const listed = await view.call('/api/audit/filter-presets/shares', { account: 'admin' });
+  assert.equal(listed.status, 200);
+  const listedBody = await listed.json() as any;
+  assert.equal(listedBody.stateRevision, 2, JSON.stringify(listedBody));
+});
+
 test('export history cleanup requires admin preview confirmation, detects concurrent writes and persists an audited prefix deletion', async context => {
   const view = fixture(context);
   const before = view.changes();

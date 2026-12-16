@@ -31,8 +31,8 @@ function measuredSuccessRates(measured: Trends['nodes']) {
     below80Nodes: ordered.filter(node => node.successes * 5 < node.samples * 4).length };
 }
 
-function completedPeriodComparison(buckets: Trends['buckets']) {
-  const completedDays = buckets.slice(0, -1);
+function completedPeriodComparison(buckets: Trends['buckets'], lastDayIsPartial: boolean) {
+  const completedDays = lastDayIsPartial ? buckets.slice(0, -1) : buckets;
   const daysPerPeriod = Math.floor(completedDays.length / 2);
   if (daysPerPeriod < 1) return null;
   const summarize = (days: Trends['buckets']) => {
@@ -91,6 +91,7 @@ export function buildHealthReport(trends: Trends) {
     ? Math.round(usablePredictions.reduce((sum, prediction) => sum + prediction.projectedSuccessRatePercent!, 0) /
       usablePredictions.length * 10) / 10 : null;
   const dailyBuckets = trends.buckets.slice(0, 30);
+  const lastDayIsPartial = dailyBuckets.at(-1)?.day === trends.generatedAt.slice(0, 10);
   const sampledDays = dailyBuckets.filter(bucket => bucket.samples > 0);
   const latestDay = sampledDays.at(-1);
   const allFailedDays = sampledDays.filter(bucket => bucket.failures === bucket.samples);
@@ -164,7 +165,7 @@ export function buildHealthReport(trends: Trends) {
       meanProjectedSuccessRatePercent: projectedSuccessRatePercent, reportOnly: true },
     dailyCoverage,
     dailyChange,
-    completedPeriodComparison: completedPeriodComparison(dailyBuckets),
+    completedPeriodComparison: completedPeriodComparison(dailyBuckets, lastDayIsPartial),
     buckets: dailyBuckets.map(bucket => ({ day: bucket.day, samples: bucket.samples,
       successes: bucket.successes, failures: bucket.failures, successRatePercent: bucket.successRatePercent,
       medianLatencyMs: bucket.medianLatencyMs })),

@@ -19,7 +19,7 @@ import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, Au
   exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, readAuditFilterPresetHistory,
   restoreAuditFilterPresetRevision, updateAuditFilterPresets } from './audit-filter-presets';
 import type { AuditFilterPresetShareListQuery, auditFilterPresetShareListing, createAuditFilterPresetShare,
-  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
+  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, AuditFilterPresetShareUpdateResult } from './audit-filter-preset-shares';
 import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
@@ -50,7 +50,11 @@ import type { redriveReport } from './redrive-history';
 import type { planRedriveMerge, redrivePreviewData, redriveSubscriptionView } from './redrive-subscriptions';
 import type { redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAuditQuery } from './redrive-audit';
 import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './audit-trends';
-import type { readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
+import type { auditTrendProfileBatchStatistics, auditTrendProfileStatistics, readAuditTrendProfiles,
+  updateAuditTrendProfiles } from './audit-trend-profiles';
+import type { filterHealthReportProfiles, HealthReportProfileListQuery, updateHealthReportProfiles } from './health-report-profiles';
+import type { appendImportStatistic, ImportStatisticsQuery, importStatisticsDownload, importStatisticsView,
+  manageImportStatistics } from './import-statistics';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -260,6 +264,10 @@ export interface CloudRuntime {
   downloadExportValidationRuleAudit?(query: ReturnType<typeof exportRuleAuditQuery>): Promise<ReturnType<typeof exportRuleAuditDownload>>;
   exportValidationStatistics?(query: Parameters<typeof exportValidationStatistics>[1]): Promise<ReturnType<typeof exportValidationStatistics>>;
   recordExportValidationStatistic?(event: Parameters<typeof appendExportValidationStatistic>[1]): Promise<boolean>;
+  importStatistics?(query: ImportStatisticsQuery): Promise<ReturnType<typeof importStatisticsView>>;
+  downloadImportStatistics?(query: ImportStatisticsQuery): Promise<ReturnType<typeof importStatisticsDownload>>;
+  recordImportStatistic?(event: Parameters<typeof appendImportStatistic>[1]): Promise<boolean>;
+  manageImportStatistics?(command: unknown): Promise<Awaited<ReturnType<typeof manageImportStatistics>>['result']>;
   exportExecutionHistory?(query: Parameters<typeof exportExecutionHistoryView>[1]): Promise<ReturnType<typeof exportExecutionHistoryView>>;
   downloadExportExecutionHistory?(query: Parameters<typeof exportExecutionHistoryDownload>[1]): Promise<ReturnType<typeof exportExecutionHistoryDownload>>;
   recordExportExecutionHistory?(event: Parameters<typeof appendExportExecutionHistory>[1]): Promise<boolean>;
@@ -338,6 +346,7 @@ export interface CloudRuntime {
   auditFilterPresetShares?(query?: AuditFilterPresetShareListQuery): Promise<ReturnType<typeof auditFilterPresetShareListing>>;
   downloadAuditFilterPresetShareStatistics?(query: AuditFilterPresetShareStatisticsQuery): Promise<ReturnType<typeof auditFilterPresetShareStatisticsDownload>>;
   createAuditFilterPresetShare?(command: unknown): Promise<Awaited<ReturnType<typeof createAuditFilterPresetShare>>>;
+  updateAuditFilterPresetShare?(command: unknown): Promise<AuditFilterPresetShareUpdateResult>;
   revokeAuditFilterPresetShare?(command: unknown): Promise<ReturnType<typeof revokeAuditFilterPresetShare>>;
   redeemAuditFilterPresetShare?(token: string): Promise<Awaited<ReturnType<typeof redeemAuditFilterPresetShare>>>;
   tokenPermissionTier?(id: string): string | undefined;
@@ -351,7 +360,12 @@ export interface CloudRuntime {
   auditTrends?(query: AuditTrendQuery): Promise<ReturnType<typeof auditTrendReport>>;
   downloadAuditTrends?(query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv'): Promise<ReturnType<typeof auditTrendDownload>>;
   auditTrendProfiles?(): Promise<ReturnType<typeof readAuditTrendProfiles>>;
+  auditTrendProfileStatistics?(): Promise<ReturnType<typeof auditTrendProfileStatistics>>;
+  auditTrendProfileBatchStatistics?(profileIds: string[] | null, days: number):
+    Promise<ReturnType<typeof auditTrendProfileBatchStatistics>>;
   updateAuditTrendProfiles?(command: unknown): Promise<ReturnType<typeof updateAuditTrendProfiles> | null>;
+  healthReportProfiles?(query: HealthReportProfileListQuery): Promise<ReturnType<typeof filterHealthReportProfiles>>;
+  updateHealthReportProfiles?(command: unknown): Promise<ReturnType<typeof updateHealthReportProfiles> | null>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
   setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;
   forgetSourceLabels?(id: string): void;

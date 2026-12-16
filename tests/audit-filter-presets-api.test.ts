@@ -11,7 +11,7 @@ import { applyAuditFilterPreset, auditFilterPresetBundleDownload, auditFilterPre
   updateAuditFilterPresets } from '../src/audit-filter-presets';
 import { auditFilterPresetShareListing, createAuditFilterPresetShare, listAuditFilterPresetShares, parseAuditFilterPresetShareListQuery,
   auditFilterPresetShareStatisticsDownload, redeemAuditFilterPresetShare,
-  revokeAuditFilterPresetShare } from '../src/audit-filter-preset-shares';
+  revokeAuditFilterPresetShare, updateAuditFilterPresetShares } from '../src/audit-filter-preset-shares';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -25,7 +25,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 const { applicationFetch } = await import('../src/application');
 
 const secret = 'synthetic-audit-presets-secret-at-least-32-characters';
-const now = Date.parse('2026-12-16T12:00:00.000Z');
+const now = Date.now() - 60_000;
 function fixture(role: 'admin' | 'user') {
   let state: unknown;
   let shareState: unknown;
@@ -69,6 +69,11 @@ function fixture(role: 'admin' | 'user') {
       auditFilterPresetShareStatisticsDownload(shareState, query, now),
     createAuditFilterPresetShare: async (command: unknown) => {
       const change = await createAuditFilterPresetShare(shareState, command, now);
+      shareState = structuredClone(change.state);
+      return change;
+    },
+    updateAuditFilterPresetShare: async (command: unknown) => {
+      const change = await updateAuditFilterPresetShares(shareState, command, now);
       shareState = structuredClone(change.state);
       return change;
     },
@@ -128,7 +133,7 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.match(bundleResponse.headers.get('Content-Disposition') || '', /subhub-audit-filter-presets-v1\.json/);
   assert.equal(bundleResponse.headers.get('X-Subhub-Preset-Bundle-Bytes'), String(Buffer.byteLength(await bundleResponse.clone().text())));
   const bundle = await bundleResponse.json() as any;
-  assert.deepEqual(bundle.presets[0].filters, create.filters);
+  assert.deepEqual(bundle.presets[0].filters, { ...create.filters, actionPrefix: null, statusClass: null });
   assert.equal('revision' in bundle.presets[0], false);
   const selectedCsv = await admin.read('/api/audit/filter-presets/export?id=failed-imports&action=POST%20%2Fapi%2Fnodes%2Fimport&status=422&format=csv');
   assert.equal(selectedCsv.status, 200);
@@ -169,6 +174,20 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.equal(statisticsLines[0].type, 'metadata');
   assert.ok(statisticsLines.length > 1 && statisticsLines.slice(1).every(line => line.type === 'statistic'));
   assert.ok(statisticsLines.slice(1).some(line => line.id === 'failed-imports' && line.matchingEntries === 1));
+  const compareParams = new URLSearchParams({ since: new Date(now - 1000).toISOString(), until: new Date(now).toISOString(),
+    compare: 'previous' });
+  const comparedStatistics = await admin.read(`/api/audit/filter-presets/statistics?${compareParams}`);
+  assert.equal(comparedStatistics.status, 200);
+  const comparedReport = await comparedStatistics.json() as any;
+  assert.equal(comparedReport.filters.compare, 'previous');
+  assert.equal(comparedReport.statistics[0].comparison.complete, true);
+  assert.deepEqual(comparedReport.statistics[0].comparison.delta, { matchingEntries: 1,
+    byOutcome: { success: 0, rejected: 1, failed: 0 } });
+  const comparedCsv = await admin.read(`/api/audit/filter-presets/statistics?${new URLSearchParams({
+    since: new Date(now - 1000).toISOString(), until: new Date(now).toISOString(), compare: 'previous', format: 'csv' })}`);
+  assert.equal(comparedCsv.status, 200);
+  assert.match(await comparedCsv.text(), /"comparison"/);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?compare=previous')).status, 400);
   assert.equal((await user.read('/api/audit/filter-presets/statistics')).status, 403);
   assert.equal((await admin.read('/api/audit/filter-presets/statistics?unexpected=1')).status, 400);
 
@@ -211,14 +230,59 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.match(shareBody.token, /^[0-9a-f]{64}$/);
   assert.equal('state' in shareBody, false);
   assert.equal('tokenHash' in shareBody.share, false);
+  const updatedShare = await admin.request('/api/audit/filter-presets/shares/update', {
+    action: 'update', expectedStateRevision: 1, expectedRevision: 1, shareId: shareBody.share.shareId,
+    expiresAt: now + 2 * 60 * 60_000, maxUses: 2,
+  });
+  assert.equal(updatedShare.status, 200);
+  const updatedShareBody = await updatedShare.json() as any;
+  assert.equal(updatedShareBody.stateRevision, 2);
+  assert.equal(updatedShareBody.share.expiresAt, now + 2 * 60 * 60_000);
+  assert.equal(updatedShareBody.share.maxUses, 2);
+  assert.doesNotMatch(JSON.stringify(updatedShareBody), /"(?:token|tokenHash|bundle|filters)"\s*:/);
+  assert.equal((await admin.request('/api/audit/filter-presets/shares/update', {
+    action: 'update', expectedStateRevision: 1, expectedRevision: 1, shareId: shareBody.share.shareId,
+    maxUses: 3,
+  })).status, 409);
+  const updatedShares = await admin.request('/api/audit/filter-presets/shares/update', {
+    action: 'update-many', expectedStateRevision: 2, confirmed: true,
+    shares: [{ shareId: shareBody.share.shareId, expectedRevision: 2, expiresAt: now + 3 * 60 * 60_000 }],
+  });
+  assert.equal(updatedShares.status, 200);
+  const updatedSharesBody = await updatedShares.json() as any;
+  assert.equal(updatedSharesBody.stateRevision, 3);
+  assert.equal(updatedSharesBody.updated, true);
+  assert.equal(updatedSharesBody.shares.length, 1);
+  assert.equal(updatedSharesBody.shares[0].revision, 3);
+  assert.equal(updatedSharesBody.shares[0].expiresAt, now + 3 * 60 * 60_000);
+  assert.doesNotMatch(JSON.stringify(updatedSharesBody), /"(?:token|tokenHash|bundle|filters)"\s*:/);
+  assert.equal((await admin.request('/api/audit/filter-presets/shares/update', {
+    action: 'update-many', expectedStateRevision: 2, confirmed: true,
+    shares: [{ shareId: shareBody.share.shareId, expectedRevision: 2, maxUses: 4 }],
+  })).status, 409);
   const shareList = await admin.read('/api/audit/filter-presets/shares');
   assert.equal((await shareList.json() as any).shares.length, 1);
   const filteredShareList = await admin.read(`/api/audit/filter-presets/shares?q=${shareBody.share.shareId.slice(0, 8)}&status=active&minRemainingUses=1`);
   assert.equal((await filteredShareList.json() as any).shares.length, 1);
   assert.equal((await admin.read('/api/audit/filter-presets/shares?status=active&status=revoked')).status, 400);
+  assert.equal((await user.read('/api/audit/filter-presets/shares/export')).status, 403);
+  const shareExportJson = await admin.read(`/api/audit/filter-presets/shares/export?q=${shareBody.share.shareId.slice(0, 8)}&status=active`);
+  assert.equal(shareExportJson.status, 200);
+  const shareExport = await shareExportJson.json() as any;
+  assert.equal(shareExport.schema, 'subhub.audit-filter-preset-shares.v1');
+  assert.equal(shareExport.shares.length, 1);
+  assert.doesNotMatch(JSON.stringify(shareExport), /tokenHash|"bundle"|"token"/);
+  assert.match(shareExportJson.headers.get('X-Subhub-Share-Export-SHA256') || '', /^[0-9a-f]{64}$/);
+  assert.match(shareExportJson.headers.get('X-Subhub-Share-Export-Bytes') || '', /^\d+$/);
+  const shareExportCsv = await admin.read('/api/audit/filter-presets/shares/export?status=active&format=csv');
+  assert.equal(shareExportCsv.status, 200);
+  assert.match(shareExportCsv.headers.get('Content-Disposition') || '', /subhub-audit-filter-preset-shares\.csv/);
+  assert.match(await shareExportCsv.text(), /"share_id","status","created_at_utc","expires_at_utc"/);
+  assert.equal((await admin.read('/api/audit/filter-presets/shares/export?format=xml')).status, 400);
   const redeemed = await admin.request('/api/audit/filter-presets/shares/redeem', { token: shareBody.token });
   assert.equal(redeemed.status, 200);
   assert.equal((await redeemed.json() as any).bundle.presets[0].id, 'failed-imports');
+  assert.equal((await admin.request('/api/audit/filter-presets/shares/redeem', { token: shareBody.token })).status, 200);
   assert.equal((await admin.read('/api/audit/filter-presets/shares?status=exhausted')).status, 200);
   assert.equal(((await (await admin.read('/api/audit/filter-presets/shares?status=exhausted')).json() as any).shares).length, 1);
   const shareStatisticsPath = `/api/audit/filter-presets/shares/statistics?days=1&shareId=${shareBody.share.shareId}&format=csv`;
@@ -228,14 +292,40 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.match(shareStatistics.headers.get('Content-Disposition') || '', /subhub-audit-filter-preset-share-statistics\.csv/);
   assert.match(shareStatistics.headers.get('X-Subhub-Share-Statistics-SHA256') || '', /^[0-9a-f]{64}$/);
   assert.match(shareStatistics.headers.get('X-Subhub-Share-Statistics-Bytes') || '', /^\d+$/);
-  assert.match(await shareStatistics.text(), /"share".*"1","1","0"/);
+  assert.match(await shareStatistics.text(), /"share".*"1","2","0","2"/);
   assert.equal((await admin.read('/api/audit/filter-presets/shares/statistics?days=0')).status, 400);
   const shareComparisonResponse = await admin.read('/api/audit/filter-presets/shares/statistics?days=1&compare=previous&format=json');
   assert.equal(shareComparisonResponse.status, 200);
   const shareComparison = JSON.parse(await shareComparisonResponse.text());
-  assert.deepEqual(shareComparison.comparison.delta, { created: 1, redeemed: 1, revoked: 0 });
+  assert.deepEqual(shareComparison.comparison.delta, { created: 1, redeemed: 2, revoked: 0, updated: 2 });
   assert.equal(shareComparison.comparison.partial, false);
   assert.equal((await admin.request('/api/audit/filter-presets/shares/redeem', { token: shareBody.token })).status, 404);
+  assert.ok(admin.events.some(event => event.action === 'POST /api/audit/filter-presets/shares/update' && event.status === 200));
+});
+
+test('preset batch deletion requires admin confirmation and uses one optimistic state revision', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  for (const [index, id] of ['delete-alpha', 'delete-beta'].entries()) {
+    const created = await admin.request('/api/audit/filter-presets', { action: 'create', expectedStateRevision: index,
+      id, name: `Delete ${id}`, filters: { statusClass: '5xx' } });
+    assert.equal(created.status, 200);
+  }
+  const command = { action: 'delete-many', expectedStateRevision: 2, confirmed: true,
+    presets: [{ id: 'delete-beta', expectedRevision: 1 }, { id: 'delete-alpha', expectedRevision: 1 }] };
+  assert.equal((await user.request('/api/audit/filter-presets', command)).status, 403);
+  const deleted = await admin.request('/api/v1/audit/filter-presets', command);
+  assert.equal(deleted.status, 200);
+  const body = await deleted.json() as any;
+  assert.equal(body.state.revision, 3);
+  assert.equal(body.result.stateRevision, 3);
+  assert.deepEqual(body.result.deleted.map((preset: any) => preset.id), ['delete-beta', 'delete-alpha']);
+  assert.deepEqual((await (await admin.read('/api/audit/filter-presets')).json() as any).state.presets, []);
+  assert.equal((await admin.request('/api/audit/filter-presets', command)).status, 409);
+  assert.equal((await admin.request('/api/audit/filter-presets', { action: 'delete-many', expectedStateRevision: 3,
+    confirmed: true, presets: [{ id: 'missing', expectedRevision: 1 }] })).status, 404);
+  assert.equal((await admin.request('/api/audit/filter-presets', { ...command, expectedStateRevision: 3,
+    confirmed: false })).status, 400);
 });
 
 test('share management enforces confirmed all-target revisions, returns sanitized metadata and audits batch changes', async () => {

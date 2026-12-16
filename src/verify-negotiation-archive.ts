@@ -49,7 +49,9 @@ function archivePage(filters: Fields, entries: unknown[], generatedAt: number) {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(filters)) {
     if (value === null || key === 'limit' && value === NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES) continue;
-    if (typeof value !== 'string' && typeof value !== 'number') throw new IntegrityError('INVALID_FILTERS');
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+      throw new IntegrityError('INVALID_FILTERS');
+    }
     query.set(key, String(value));
   }
   try {

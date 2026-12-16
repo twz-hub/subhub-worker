@@ -72,6 +72,23 @@ test('bounded history ignores stale/future/malformed evidence and handles Shangh
   assert.equal(report.nodes[0].coverage.firstMeasuredAt, '2026-12-12T00:01:00.000Z');
 });
 
+test('custom UTC date windows include both selected days and exclude surrounding observations', () => {
+  const rows = [{ id: 'bounded', history: [
+    { t: '2026-12-09T23:59:59.999Z', ok: 1 },
+    { t: '2026-12-10T00:00:00.000Z', ok: 1 },
+    { t: '2026-12-11T12:00:00.000Z', ok: 0 },
+    { t: '2026-12-12T00:00:00.000Z', ok: 1 },
+  ] }];
+  const report = buildHealthTrends(rows, 2, now, {
+    fromAt: Date.parse('2026-12-10T00:00:00.000Z'), throughAt: Date.parse('2026-12-11T00:00:00.000Z'),
+  });
+  assert.deepEqual(report.buckets.map(bucket => [bucket.day, bucket.samples]), [['2026-12-10', 1], ['2026-12-11', 1]]);
+  assert.equal(report.summary.samples, 2);
+  assert.equal(report.window.days, 2);
+  assert.equal(report.window.from, '2026-12-10T00:00:00.000Z');
+  assert.equal(report.window.through, '2026-12-11T23:59:59.999Z');
+});
+
 test('real SQLite trend selection is bounded, paginated, credential-free and read-only', async t => {
   const database = new DatabaseSync(':memory:');
   t.after(() => database.close());
@@ -96,15 +113,29 @@ test('real SQLite trend selection is bounded, paginated, credential-free and rea
   assert.equal(second.nodes[0].coverage.historyOversized, true);
   const selected = await healthTrends(env, new URL('https://panel.invalid/api/health/trends?ids=c,a'), now);
   assert.deepEqual(selected.nodes.map(node => node.id), ['a', 'c']);
-  assert.equal(database.prepare('SELECT total_changes() AS n').get()!.n, before);
-  assert.doesNotMatch(JSON.stringify([first, second, selected]), /PRIVATE|password|server/);
+  database.prepare("UPDATE nodes SET country='JP',node_group='edge-east',disabled=1 WHERE id='c'").run();
+  const changesAfterFixtureUpdate = database.prepare('SELECT total_changes() AS n').get()!.n;
+  const dimensions = await healthTrends(env, new URL('https://panel.invalid/api/health/trends?country=JP&group=edge-east&disabled=true'), now);
+  assert.deepEqual(dimensions.nodes.map(node => node.id), ['c']);
+  assert.equal(dimensions.summary.nodeCount, 1);
+  const intersected = await healthTrends(env, new URL('https://panel.invalid/api/health/trends?ids=a,c&country=JP'), now);
+  assert.deepEqual(intersected.nodes.map(node => node.id), ['c']);
+  const ranged = await healthTrends(env, new URL('https://panel.invalid/api/health/trends?from=2026-12-12&through=2026-12-12'), now);
+  assert.equal(ranged.window.days, 1);
+  assert.equal(ranged.window.through, '2026-12-12T23:59:59.999Z');
+  assert.equal(database.prepare('SELECT total_changes() AS n').get()!.n, changesAfterFixtureUpdate);
+  assert.doesNotMatch(JSON.stringify([first, second, selected, dimensions, intersected]), /PRIVATE|password|server/);
   assert.ok(sql.every(query => !/detail|name|server|SELECT \*/.test(query)));
 });
 
 test('invalid or unbounded selection is rejected before D1', async () => {
   const env = { DB: { prepare() { throw new Error('unexpected DB'); } } } as unknown as Env;
   for (const query of ['limit=101', 'limit=0', 'days=365', 'ids=', 'ids=a,a', 'ids=a&limit=1', 'after=',
-    'days=7&days=1', 'unknown=x', 'ids=' + Array.from({ length: 101 }, (_, index) => 'id-' + index).join(',')]) {
+    'days=7&days=1', 'from=2026-12-12', 'from=2026-12-12&through=2026-12-10',
+    'from=2026-11-01&through=2026-12-12', 'from=2026-12-13&through=2026-12-14',
+    'days=7&from=2026-12-10&through=2026-12-11', 'from=2026-12-10&through=2026-12-11&from=2026-12-10',
+    'country=jp', 'group=%20edge', 'disabled=1',
+    'unknown=x', 'ids=' + Array.from({ length: 101 }, (_, index) => 'id-' + index).join(',')]) {
     await assert.rejects(healthTrends(env, new URL('https://panel.invalid/api/health/trends?' + query), now), /健康趋势/);
   }
 });
