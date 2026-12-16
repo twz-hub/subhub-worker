@@ -1887,11 +1887,12 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   const report = JSON.parse(await view.files.at(-1).blob.text());
   assert.equal(report.schema, 'subhub.group-health-history-trend.v3');
   assert.deepEqual(report.filters, { coverage_state: '缺测', minimum_percent: null, maximum_percent: null,
-    from_date_utc: null, to_date_utc: null, template: 'all' });
+    sample_limit: 'all', from_date_utc: null, to_date_utc: null, template: 'all' });
   assert.deepEqual(report.group, { name: '=危险组', type: '自动' });
   assert.deepEqual(report.rows.map(row => [row.coverage_state, row.metric_value]), [['缺测', null]]);
   assert.deepEqual(report.summary, {
-    sample_count: 1, metric_samples: 0, window_sample_count: 3, excluded_by_analysis_filters: 2,
+    sample_count: 1, metric_samples: 0, sample_limit: 'all', date_template_sample_count: 3, excluded_by_sample_limit: 0,
+    window_sample_count: 3, excluded_by_analysis_filters: 2,
     excluded_by_date_template_filters: 0, excluded_outside_window: 0,
     window_status_counts: { '已评估': 2, '缺测': 1 },
     evaluated_snapshots: 0, pending_snapshots: 0, missing_snapshots: 1, unobserved_snapshots: 0,
@@ -1911,7 +1912,7 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   assert.match(csv, /来源评估覆盖率 = 已评估来源数/);
   assert.match(csv, /"'=危险组","自动","coverage"/);
   assert.doesNotMatch(csv, /健康记录|private-source-id|alice/);
-  assert.match(csv, /"\{""coverage_state"":""缺测"",""minimum_percent"":null,""maximum_percent"":null,""from_date_utc"":null,""to_date_utc"":null,""template"":""all""\}"/);
+  assert.match(csv, /"\{""sample_limit"":""all"",""coverage_state"":""缺测"",""minimum_percent"":null,""maximum_percent"":null,""from_date_utc"":null,""to_date_utc"":null,""template"":""all""\}"/);
   stateFilter.value = '已评估';
   minimum.value = '60';
   maximum.value = '100';
@@ -1926,7 +1927,8 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   select('export-json').click();
   const unfilteredReport = JSON.parse(await view.files.at(-1).blob.text());
   assert.deepEqual(unfilteredReport.summary, {
-    sample_count: 3, metric_samples: 2, window_sample_count: 3, excluded_by_analysis_filters: 0,
+    sample_count: 3, metric_samples: 2, sample_limit: 'all', date_template_sample_count: 3, excluded_by_sample_limit: 0,
+    window_sample_count: 3, excluded_by_analysis_filters: 0,
     excluded_by_date_template_filters: 0, excluded_outside_window: 0,
     window_status_counts: { '已评估': 2, '缺测': 1 },
     evaluated_snapshots: 2, pending_snapshots: 0, missing_snapshots: 1, unobserved_snapshots: 0,
@@ -1969,6 +1971,30 @@ test('health trend chart scales UTC spacing and preserves null gaps without chan
   assert.equal(control('history-trend-rows').children.length, 4);
 });
 
+test('health trend sample cap keeps the latest chronological points and records exclusions', async () => {
+  const evaluated = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
+    unknown_sources: 0, health_percent: percent });
+  const entries = [20, 50, 80].map((percent, index) => savedHealthEntry(`私有点${index}`,
+    `2026-12-0${index + 1}T00:00:00.000Z`, [{ group: '上限组', group_type: '自动', status: '已评估', current: evaluated(percent) }]));
+  const { view, control } = healthManagementFixture(entries);
+  control('history-trend-group').value = '自动:上限组';
+  const limit = control('history-trend-sample-limit');
+  limit.value = '2';
+  limit.dispatch('change');
+  const rows = control('history-trend-rows');
+  assert.equal(rows.children.length, 2);
+  assert.match(rows.children[0].textContent, /2026-12-02/);
+  assert.match(rows.children[1].textContent, /2026-12-03/);
+  assert.match(control('history-trend-summary').textContent, /最新样本上限 2.*样本上限排除 1/);
+  control('history-trend-export-json').click();
+  const report = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(report.filters.sample_limit, '2');
+  assert.equal(report.summary.date_template_sample_count, 3);
+  assert.equal(report.summary.window_sample_count, 2);
+  assert.equal(report.summary.excluded_by_sample_limit, 1);
+  assert.deepEqual(report.rows.map(row => [row.sample_index, row.metric_value]), [[2, 50], [3, 80]]);
+});
+
 test('health trend UTC date and template filters apply identically to chart rows, statistics and downloads', async () => {
   const evaluated = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
     unknown_sources: 0, health_percent: percent });
@@ -2004,7 +2030,7 @@ test('health trend UTC date and template filters apply identically to chart rows
   trend('export-json').click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
   assert.equal(report.schema, 'subhub.group-health-history-trend.v3');
-  assert.deepEqual(report.filters, { coverage_state: 'all', minimum_percent: null, maximum_percent: null,
+  assert.deepEqual(report.filters, { sample_limit: 'all', coverage_state: 'all', minimum_percent: null, maximum_percent: null,
     from_date_utc: '2026-12-14', to_date_utc: '2026-12-15', template: 'risk' });
   assert.equal(report.summary.window_sample_count, 2);
   assert.equal(report.summary.excluded_by_date_template_filters, 2);
@@ -2012,7 +2038,7 @@ test('health trend UTC date and template filters apply identically to chart rows
   assert.deepEqual(report.rows.map(row => [row.coverage_state, row.metric_value]), [['已评估', 50], ['缺测', null]]);
   trend('export-csv').click();
   const csv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
-  assert.match(csv, /"\{\"\"coverage_state\"\":\"\"all\"\",\"\"minimum_percent\"\":null,\"\"maximum_percent\"\":null,\"\"from_date_utc\"\":\"\"2026-12-14\"\",\"\"to_date_utc\"\":\"\"2026-12-15\"\",\"\"template\"\":\"\"risk\"\"\}"/);
+  assert.match(csv, /"\{\"\"sample_limit\"\":\"\"all\"\",\"\"coverage_state\"\":\"\"all\"\",\"\"minimum_percent\"\":null,\"\"maximum_percent\"\":null,\"\"from_date_utc\"\":\"\"2026-12-14\"\",\"\"to_date_utc\"\":\"\"2026-12-15\"\",\"\"template\"\":\"\"risk\"\"\}\"/);
   trend('from').value = '2026-12-16';
   trend('to').value = '2026-12-15';
   trend('to').dispatch('change');
@@ -6626,7 +6652,7 @@ test('history exports and longitudinal group statistics use inclusive UTC dates 
 
   control('comparison-history-statistics-json').click();
   const statistics = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(statistics.schema, 'subhub.group-health-history-statistics.v1');
+  assert.equal(statistics.schema, 'subhub.group-health-history-statistics.v2');
   assert.equal(statistics.date_basis, 'observed_at_utc');
   assert.deepEqual(statistics.filters, { template: 'all', status: 'all', coverage: 'all', group: null,
     minimum_health_percent: null, maximum_health_percent: null, date_basis: 'observed_at_utc',
@@ -6640,10 +6666,20 @@ test('history exports and longitudinal group statistics use inclusive UTC dates 
   assert.equal(pendingStatistics.not_present_in_retained_group_rows, 1);
   assert.equal(pendingStatistics.mean_health_percent, null);
   assert.equal(statistics.rows.find(row => row.group === '缺测组').missing_samples, 1);
+  assert.deepEqual(statistics.daily_rows.map(row => [row.date_utc, row.snapshots, row.evaluated_groups,
+    row.pending_groups, row.missing_groups, row.source_coverage_percent, row.mean_health_percent]), [
+    ['2026-12-15', 1, 1, 1, 0, 98, 40], ['2026-12-16', 1, 1, 0, 1, 100, 80],
+  ]);
+  assert.deepEqual(statistics.daily_rows.map(row => [row.previous_date_utc, row.snapshot_change,
+    row.health_change_percentage_points, row.source_coverage_change_percentage_points]), [
+    [null, null, null, null], ['2026-12-15', 0, 40, 2],
+  ]);
+  assert.equal(control('comparison-history-statistics-timeline-rows').children.length, 2);
   assert.doesNotMatch(JSON.stringify(statistics), /私有旧名|alice/);
   control('comparison-history-statistics-csv').click();
   const csv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
-  assert.match(csv, /^schema,version,date_basis,from_date_utc,to_date_utc,matched_snapshots,window_snapshots,excluded_unknown_date_entries,definition,filters_json,group,/);
+  assert.match(csv, /^schema,version,date_basis,from_date_utc,to_date_utc,matched_snapshots,window_snapshots,excluded_unknown_date_entries,definition,filters_json,row_type,group_group,/);
+  assert.match(csv, /"2026-12-15",1,1,1,0,100,2,98,40/);
   assert.match(csv, /"observed_at_utc","2026-12-15","2026-12-16"/);
 
   const before = view.files.length;
@@ -6654,6 +6690,30 @@ test('history exports and longitudinal group statistics use inclusive UTC dates 
   assert.equal(exportControl('from').getAttribute('aria-invalid'), 'true');
   exportControl('json').click();
   assert.equal(view.files.length, before);
+});
+
+test('history daily statistics do not compare across missing UTC dates', async () => {
+  const group = { group: '工作组', group_type: '自动', status: '已评估', current: {
+    status: '已评估', healthy_sources: 8, assessed_sources: 10, unknown_sources: 0, health_percent: 80,
+  } };
+  const entries = [
+    savedHealthEntry('私有日期一', '2026-12-15T12:00:00.000Z', [group]),
+    savedHealthEntry('私有日期二', '2026-12-17T12:00:00.000Z', [group]),
+  ];
+  const { view, control } = healthManagementFixture(entries);
+  const exportControl = kind => control(`comparison-history-export-${kind}`);
+  exportControl('window').value = 'custom';
+  exportControl('window').dispatch('change');
+  exportControl('from').value = '2026-12-15';
+  exportControl('to').value = '2026-12-17';
+  exportControl('to').dispatch('change');
+  control('comparison-history-statistics-json').click();
+  const report = JSON.parse(await view.files.at(-1).blob.text());
+  assert.deepEqual(report.daily_rows.map(row => [row.date_utc, row.previous_date_utc,
+    row.snapshot_change, row.health_change_percentage_points, row.source_coverage_change_percentage_points]), [
+    ['2026-12-15', null, null, null, null], ['2026-12-17', null, null, null, null],
+  ]);
+  assert.equal(control('comparison-history-statistics-timeline-rows').children.length, 2);
 });
 
 test('coverage comparison includes both UTC endpoints with weighted denominators and exports no private labels', async () => {
@@ -7129,16 +7189,20 @@ test('share activity history exports only applied matches and redacts search tex
   assert.equal(exportJson.disabled, false, reader.control('share-registry-history-status').textContent);
   exportJson.click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
-  assert.equal(report.schema, 'subhub.report-share-activity-history-export.v1');
+  assert.equal(report.schema, 'subhub.report-share-activity-history-export.v2');
+  assert.equal(report.version, 2);
   assert.equal(report.filter.search_applied, true);
   assert.equal(report.filter.search_terms_exported, false);
   assert.equal(report.matched_events, 1);
+  assert.deepEqual(report.summary, { action_counts: { collect: 1, rename: 0, copy: 0, preview: 0, deactivate: 0, activate: 0, group: 0, delete: 0 },
+    source_counts: { sent: 1, received: 0 }, template_counts: { full: 1, summary: 0, risk: 0, changes: 0 },
+    daily_counts: [{ date_utc: report.rows[0].at_utc.slice(0, 10), events: 1 }] });
   assert.deepEqual(report.rows.map(({ action, source }) => [action, source]), [['collect', 'sent']]);
   assert.ok(report.rows.every(row => Object.keys(row).sort().join(',') === 'action,at_utc,source,template'));
   assert.doesNotMatch(JSON.stringify(report), /收录|私有备注|alice|private-activity-source|私有活动组|subhub-report-template\.v1:/);
   reader.control('share-registry-history-export-csv').click();
   const csv = await view.files.at(-1).blob.text();
-  assert.match(csv.replace(/^\ufeff/, ''), /^schema,version,filter_json,retained_events,matched_events,action,source,template,at_utc/);
+  assert.match(csv.replace(/^\ufeff/, ''), /^schema,version,filter_json,summary_json,retained_events,matched_events,action,source,template,at_utc/);
   assert.match(csv, /"collect","sent","full"/);
   assert.doesNotMatch(csv, /收录|私有备注|alice|private-activity-source|私有活动组|subhub-report-template\.v1:/);
 });
@@ -7330,7 +7394,8 @@ test('history management filters dates, coverage and names while retaining hidde
   second.file.observed_at_utc = null;
   const third = savedHealthEntry('周报Gamma', '2026-12-12T00:00:00.000Z', [missing]);
   third.template = 'summary';
-  const { control } = healthManagementFixture([first, second, third]);
+  const { control, view } = healthManagementFixture([first, second, third]);
+  const history = view.body.querySelector('.source-card-comparison-history');
   const choices = control('comparison-history-manage-choices');
   const visibleNames = () => choices.querySelectorAll('input').map(input => input.value);
   const filterSummary = control('comparison-history-manage-filter-summary');
@@ -7383,6 +7448,24 @@ test('history management filters dates, coverage and names while retaining hidde
   control('comparison-history-manage-clear-filters').click();
   assert.equal(control('comparison-history-manage-search').value, '');
   assert.deepEqual(visibleNames().sort(), ['日报Alpha', '周报Gamma', '风险Beta'].sort());
+  const filterPreset = kind => history.querySelector(`[data-source-card-read="share-template-comparison-history-manage-filter-preset${kind ? `-${kind}` : ''}"]`);
+  search.value = '风险';
+  search.dispatch('input');
+  control('comparison-history-manage-template').value = 'risk';
+  control('comparison-history-manage-template').dispatch('change');
+  filterPreset('name').value = '风险日期视图';
+  filterPreset('name').dispatch('input');
+  filterPreset('save').click();
+  assert.match(filterPreset('status').textContent, /已保存/);
+  control('comparison-history-manage-clear-filters').click();
+  filterPreset('').value = '风险日期视图';
+  filterPreset('').dispatch('change');
+  filterPreset('preview').click();
+  assert.match(filterPreset('preview-result').textContent, /名称\/组查找.*含本机搜索词.*模板 · 全部模板 → 仅风险/);
+  filterPreset('apply').click();
+  assert.equal(search.value, '风险');
+  assert.equal(control('comparison-history-manage-template').value, 'risk');
+  assert.deepEqual(visibleNames(), ['风险Beta']);
 });
 
 test('history management inverts only visible selections and restores them on a second invert', () => {

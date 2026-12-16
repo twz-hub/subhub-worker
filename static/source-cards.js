@@ -7176,16 +7176,27 @@
         renderActivityHistory('当前已应用筛选没有留存活动；未生成空导出。');
         return;
       }
-      const data = { schema: 'subhub.report-share-activity-history-export.v1', version: 1,
+      const countBy = (field, labels) => Object.fromEntries(labels.map(value => [value, rows.filter(row => row[field] === value).length]));
+      const byDay = new Map();
+      for (const row of rows) {
+        const date = row.at_utc.slice(0, 10);
+        byDay.set(date, (byDay.get(date) || 0) + 1);
+      }
+      const summary = { action_counts: countBy('action', [...activityActions.keys()]),
+        source_counts: countBy('source', ['sent', 'received']),
+        template_counts: countBy('template', [...REPORT_TEMPLATES.keys()]),
+        daily_counts: [...byDay].sort(([left], [right]) => left.localeCompare(right))
+          .map(([date_utc, events]) => ({ date_utc, events })) };
+      const data = { schema: 'subhub.report-share-activity-history-export.v2', version: 2,
         filter: { action, source, template, from_date_utc: fromValue || null, to_date_utc: toValue || null,
           search_applied: Boolean(terms.length), search_terms_exported: false },
-        retained_events: activityEntries.length, matched_events: rows.length, rows };
+        retained_events: activityEntries.length, matched_events: rows.length, summary, rows };
       try {
         const started = downloadExport(format, data, 'subhub-report-share-activity-history', report => {
           const columns = ['action', 'source', 'template', 'at_utc'];
-          const header = ['schema', 'version', 'filter_json', 'retained_events', 'matched_events', ...columns];
+          const header = ['schema', 'version', 'filter_json', 'summary_json', 'retained_events', 'matched_events', ...columns];
           return `\ufeff${header.join(',')}\r\n${report.rows.map(row => [report.schema, report.version,
-            JSON.stringify(report.filter), report.retained_events, report.matched_events,
+            JSON.stringify(report.filter), JSON.stringify(report.summary), report.retained_events, report.matched_events,
             ...columns.map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
         });
         renderActivityHistory(started
@@ -8514,6 +8525,8 @@
     managementTitle.textContent = '历史批量管理';
     const managementHelp = create('p');
     managementHelp.textContent = '勾选当前保留的快照后可一次性删除；删除前需二次确认。该操作只影响本机历史，不修改趋势预设或已下载文件。';
+    const managementPresetsSlot = create('div');
+    managementPresetsSlot.className = 'source-card-history-management-presets';
     const managementFilters = create('div');
     managementFilters.className = 'source-card-history-management-filters';
     function managementFilterSelect(kind, title, options) {
@@ -8638,7 +8651,7 @@
     managementCancel.dataset.sourceCardRead = 'comparison-history-manage-cancel';
     managementCancel.textContent = '取消删除';
     managementActions.append(managementSelectAll, managementInvert, managementClear, managementDelete, managementCancel);
-    management.append(managementTitle, managementHelp, managementFilters, managementFilterSummary,
+    management.append(managementTitle, managementHelp, managementPresetsSlot, managementFilters, managementFilterSummary,
       managementChoices, managementStatus, managementActions);
     const remove = create('button');
     remove.type = 'button';
@@ -8853,6 +8866,14 @@
     const historyStatisticsRows = create('ol');
     historyStatisticsRows.dataset.sourceCardRead = 'comparison-history-statistics-rows';
     historyStatisticsRows.setAttribute('aria-label', '导出筛选内各组的样本覆盖与纵向统计');
+    const historyStatisticsTimelineTitle = create('h4');
+    historyStatisticsTimelineTitle.textContent = '筛选历史的 UTC 日期汇总';
+    const historyStatisticsTimelineHelp = create('p');
+    historyStatisticsTimelineHelp.textContent = '沿用同一日期、模板、覆盖和组条件；日期轴遵循当前日期依据。仅列有匹配留存快照的日期，来源覆盖按筛选组明细加总，不跨快照去重。';
+    const historyStatisticsTimelineRows = create('ol');
+    historyStatisticsTimelineRows.className = 'source-card-history-statistics-timeline';
+    historyStatisticsTimelineRows.dataset.sourceCardRead = 'comparison-history-statistics-timeline-rows';
+    historyStatisticsTimelineRows.setAttribute('aria-label', '筛选历史的 UTC 日期健康与来源覆盖统计');
     const historyStatisticsStatus = create('p');
     historyStatisticsStatus.dataset.sourceCardRead = 'comparison-history-statistics-status';
     historyStatisticsStatus.setAttribute('role', 'status');
@@ -8870,6 +8891,7 @@
       historyStatisticsActions.appendChild(button);
     }
     historyStatistics.append(historyStatisticsTitle, historyStatisticsHelp, historyStatisticsRows,
+      historyStatisticsTimelineTitle, historyStatisticsTimelineHelp, historyStatisticsTimelineRows,
       historyStatisticsActions, historyStatisticsStatus);
     const sharing = create('details');
     sharing.className = 'source-card-snapshot-sharing';
@@ -8968,6 +8990,19 @@
     }
     healthWindow.value = '0';
     healthWindowLabel.appendChild(healthWindow);
+    const healthSampleLimitLabel = create('label');
+    healthSampleLimitLabel.textContent = '图表与趋势导出样本上限';
+    const healthSampleLimit = create('select');
+    healthSampleLimit.className = 'input';
+    healthSampleLimit.dataset.sourceCardRead = 'history-trend-sample-limit';
+    for (const [value, text] of [['all', '全部窗口样本'], ['1', '最新 1 份'], ['2', '最新 2 份'], ['4', '最新 4 份'], ['8', '最新 8 份']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      healthSampleLimit.appendChild(option);
+    }
+    healthSampleLimit.value = 'all';
+    healthSampleLimitLabel.appendChild(healthSampleLimit);
     const healthPeriodLabel = create('label');
     healthPeriodLabel.textContent = '前后周期长度';
     const healthPeriodWindow = create('select');
@@ -9063,7 +9098,7 @@
     healthTrendExportStatus.setAttribute('role', 'status');
     healthTrendExportStatus.setAttribute('aria-live', 'polite');
     for (const input of [healthFrom, healthTo, healthTemplate]) input.setAttribute('aria-describedby', healthTrendExportStatus.id);
-    healthControls.append(healthGroupLabel, healthWindowLabel, healthPeriodLabel, healthMetricLabel,
+    healthControls.append(healthGroupLabel, healthWindowLabel, healthSampleLimitLabel, healthPeriodLabel, healthMetricLabel,
       healthStateLabel, healthMinimumLabel, healthMaximumLabel, healthFromLabel, healthToLabel, healthTemplateLabel,
       healthFilterReset, healthTrendExports);
     const healthSummary = create('p');
@@ -9352,6 +9387,65 @@
     let pending = '';
     const managedNames = new Set();
     let pendingManagement = '';
+    const managementPresets = savedFilters({
+      key: key ? `${key}.management-filter-presets.v1` : '',
+      scope: 'comparison-history-manage-',
+      label: '历史管理',
+      help: '仅保存本机历史管理筛选，不保存快照内容。搜索词、组名和日期可能敏感；预设分享/导出也会包含这些条件，请先审查。',
+      current: () => current() && Boolean(key) && snapshot !== undefined,
+      capture: () => ({
+        query: managementSearch.value.trim().normalize('NFC'),
+        template: managementTemplate.value,
+        coverage: managementCoverage.value,
+        group_status: managementGroupStatus.value,
+        minimum_health_percent: managementMinimumHealth.value === '' ? null : Number(managementMinimumHealth.value),
+        maximum_health_percent: managementMaximumHealth.value === '' ? null : Number(managementMaximumHealth.value),
+        date_basis: managementDateBasis.value,
+        from_date_utc: managementFrom.value,
+        to_date_utc: managementTo.value,
+      }),
+      valid(values) {
+        const fields = Object.keys(values || {}).sort().join(',');
+        const expected = 'coverage,date_basis,from_date_utc,group_status,maximum_health_percent,minimum_health_percent,query,template,to_date_utc';
+        const from = typeof values?.from_date_utc === 'string' ? historyDateValue(values.from_date_utc) : NaN;
+        const to = typeof values?.to_date_utc === 'string' ? historyDateValue(values.to_date_utc) : NaN;
+        const minimum = values?.minimum_health_percent;
+        const maximum = values?.maximum_health_percent;
+        const validPercent = value => value === null || Number.isSafeInteger(value) && value >= 0 && value <= 100;
+        return fields === expected && typeof values.query === 'string' && values.query.length <= 64 &&
+          values.query === values.query.normalize('NFC') && !/[\u0000-\u001f\u007f]/.test(values.query) &&
+          (values.template === 'all' || REPORT_TEMPLATES.has(values.template)) &&
+          ['all', 'complete', 'partial', 'pending', 'unobserved'].includes(values.coverage) &&
+          ['all', '已评估', '待评估', '缺测'].includes(values.group_status) &&
+          validPercent(minimum) && validPercent(maximum) && !(minimum !== null && maximum !== null && minimum > maximum) &&
+          ['saved_at_utc', 'observed_at_utc'].includes(values.date_basis) && !Number.isNaN(from) && !Number.isNaN(to) &&
+          !(from !== null && to !== null && from > to);
+      },
+      describe(values) {
+        const template = values.template === 'all' ? '全部模板' : REPORT_TEMPLATES.get(values.template)?.label || '无效模板';
+        const coverage = { all: '全部覆盖', complete: '完整评估', partial: '部分评估', pending: '仅待评估', unobserved: '无已评估组' }[values.coverage];
+        const dates = values.from_date_utc || values.to_date_utc
+          ? `${values.from_date_utc || '不限'} 至 ${values.to_date_utc || '不限'} UTC` : '不限日期';
+        return [['名称/组查找', values.query ? '含本机搜索词' : '不限'], ['模板', template], ['覆盖', coverage],
+          ['组状态', values.group_status], ['健康率', `${values.minimum_health_percent ?? '不限'}–${values.maximum_health_percent ?? '不限'}%`],
+          ['日期依据', values.date_basis], ['UTC 日期', dates]];
+      },
+      apply(values) {
+        if (!historyUnchanged()) return '本机历史已变化；未应用筛选预设，请重新读取后重试。';
+        managementSearch.value = values.query;
+        managementTemplate.value = values.template;
+        managementCoverage.value = values.coverage;
+        managementGroupStatus.value = values.group_status;
+        managementMinimumHealth.value = values.minimum_health_percent ?? '';
+        managementMaximumHealth.value = values.maximum_health_percent ?? '';
+        managementDateBasis.value = values.date_basis;
+        managementFrom.value = values.from_date_utc;
+        managementTo.value = values.to_date_utc;
+        pendingManagement = '';
+        renderHistoryManagement('已应用本机历史管理筛选；已有批量选择保持不变。');
+      },
+    });
+    managementPresetsSlot.appendChild(managementPresets.panel);
     const trendPresetKey = key ? `${key}.trend-presets.v1` : '';
     let trendPresets = [];
     let trendPresetSnapshot;
@@ -9685,6 +9779,7 @@
         : message || (pendingManagement ? `待删除 ${selected.length} 份历史；再次确认后仅影响本机留存。按 Esc 可取消。`
           : filters ? `批量管理范围 ${visibleEntries.length}/${entries.length} 份 · 已选择 ${selected.length} 份，其中 ${selectedHidden} 份被当前筛选隐藏。删除仍作用于全部已选项；确认前请核对选择。最多保留 ${REPORT_COMPARISON_HISTORY_LIMIT} 份。`
             : '筛选无效；批量删除已锁定，原选择保留。');
+      managementPresets.refresh();
     }
 
     function validTrendPresetList(value) {
@@ -10259,14 +10354,54 @@
           last_health_percent: last?.value.current.health_percent ?? null,
           change_percentage_points: elapsed ? last.value.current.health_percent - first.value.current.health_percent : null };
       });
-      return { schema: 'subhub.group-health-history-statistics.v1', version: 1,
+      const daily = new Map();
+      for (const item of matched) {
+        const date = new Date(selection.timeOf(item.entry)).toISOString().slice(0, 10);
+        const day = daily.get(date) || { entries: new Set(), evaluated: 0, pending: 0, missing: 0,
+          assessed: 0, unknown: 0, health: [] };
+        day.entries.add(item.entry);
+        for (const group of item.groups) {
+          if (group.status === '已评估' && group.current?.status === '已评估' && Number.isFinite(group.current.health_percent)) {
+            day.evaluated++;
+            day.health.push(group.current.health_percent);
+          } else if (group.status === '待评估' && group.current?.status === '待评估') day.pending++;
+          else if (group.status === '缺测') day.missing++;
+          if (group.current && group.current.status === group.status && ['已评估', '待评估'].includes(group.status)) {
+            day.assessed += group.current.assessed_sources;
+            day.unknown += group.current.unknown_sources;
+          }
+        }
+        daily.set(date, day);
+      }
+      const dailyRows = [...daily].sort(([left], [right]) => left.localeCompare(right)).map(([date, day]) => {
+        const denominator = day.assessed + day.unknown;
+        return { date_utc: date, snapshots: day.entries.size, evaluated_groups: day.evaluated,
+          pending_groups: day.pending, missing_groups: day.missing, assessed_sources: day.assessed,
+          unknown_sources: day.unknown,
+          source_coverage_percent: Number.isSafeInteger(denominator) && denominator > 0
+            ? Math.round(day.assessed * 100 / denominator) : null,
+          mean_health_percent: day.health.length
+            ? Math.round(day.health.reduce((sum, value) => sum + value, 0) / day.health.length * 100) / 100 : null };
+      });
+      const dailyByDate = new Map(dailyRows.map(row => [row.date_utc, row]));
+      const dailyComparisons = dailyRows.map(row => {
+        const previousDate = new Date(Date.parse(`${row.date_utc}T00:00:00.000Z`) - DAY).toISOString().slice(0, 10);
+        const previous = dailyByDate.get(previousDate);
+        return { ...row, previous_date_utc: previous ? previousDate : null,
+          snapshot_change: previous ? row.snapshots - previous.snapshots : null,
+          health_change_percentage_points: previous && row.mean_health_percent !== null && previous.mean_health_percent !== null
+            ? Math.round((row.mean_health_percent - previous.mean_health_percent) * 100) / 100 : null,
+          source_coverage_change_percentage_points: previous && row.source_coverage_percent !== null && previous.source_coverage_percent !== null
+            ? row.source_coverage_percent - previous.source_coverage_percent : null };
+      });
+      return { schema: 'subhub.group-health-history-statistics.v2', version: 2,
         date_basis: filters.date_basis, from_date_utc: selection.fromDate, to_date_utc: selection.toDate,
         matched_snapshots: matched.length, window_snapshots: selection.selectedEntries.length,
         excluded_unknown_date_entries: selection.unknownTimeEntries,
         definition: '分布只统计通过导出组条件的已评估组；首末按有效观察时间排序且需不同时间，不足时为 null；未包含/省略与被组过滤排除分别计数；不跨组或跨快照去重来源',
         filters: { template: filters.template, status: filters.status, coverage: filters.coverage, group: filters.group,
           minimum_health_percent: filters.minimum_health_percent, maximum_health_percent: filters.maximum_health_percent,
-          date_basis: filters.date_basis, from_date_utc: selection.fromDate, to_date_utc: selection.toDate }, rows };
+          date_basis: filters.date_basis, from_date_utc: selection.fromDate, to_date_utc: selection.toDate }, rows, daily_rows: dailyComparisons };
     }
 
     function renderHistoryStatistics(locked) {
@@ -10285,8 +10420,24 @@
         item.append(title, distribution, coverage, chronology);
         return item;
       }));
+      historyStatisticsTimelineRows.replaceChildren(...(!locked && data ? data.daily_rows : []).map(row => {
+        const item = create('li');
+        const title = create('strong');
+        title.textContent = `${row.date_utc} UTC · ${row.snapshots} 份留存快照`;
+        const coverage = create('span');
+        coverage.textContent = `组状态：已评估 ${row.evaluated_groups} · 待评估 ${row.pending_groups} · 缺测 ${row.missing_groups}；来源 ${row.assessed_sources}/${row.assessed_sources + row.unknown_sources} · ${row.source_coverage_percent ?? '不可计算'}%`;
+        const health = create('span');
+        health.textContent = `筛选组平均健康率 ${row.mean_health_percent ?? '不可计算'}%`;
+        const comparison = create('span');
+        const signed = value => value === null ? '不可计算' : `${value > 0 ? '+' : ''}${value}`;
+        comparison.textContent = row.previous_date_utc
+          ? `较 ${row.previous_date_utc} UTC：留存快照 ${signed(row.snapshot_change)} · 平均健康率 ${signed(row.health_change_percentage_points)} 个百分点 · 来源覆盖 ${signed(row.source_coverage_change_percentage_points)} 个百分点`
+          : '无连续前一 UTC 日；不计算日环比。';
+        item.append(title, coverage, health, comparison);
+        return item;
+      }));
       historyStatisticsStatus.textContent = locked ? '本机历史不可用；组级统计不计算。' : !data
-        ? '导出筛选无效；组级统计未计算。' : `当前日期窗 ${data.window_snapshots} 份，筛选命中 ${data.matched_snapshots} 份、${data.rows.length} 组；未知日期排除 ${data.excluded_unknown_date_entries} 份。只代表仍留存的本机快照，不推断实时健康。`;
+        ? '导出筛选无效；组级统计未计算。' : `当前日期窗 ${data.window_snapshots} 份，筛选命中 ${data.matched_snapshots} 份、${data.rows.length} 组、${data.daily_rows.length} 个 UTC 收录日；未知日期排除 ${data.excluded_unknown_date_entries} 份。只代表仍留存的本机快照，不推断实时健康。`;
     }
 
     function exportHistoryStatistics(format, button) {
@@ -10296,10 +10447,18 @@
       try {
         const started = downloadExport(format, data, 'subhub-group-health-history-statistics', report => {
           const columns = Object.keys(report.rows[0]);
+          const dailyColumns = Object.keys(report.daily_rows[0] || { date_utc: '', snapshots: 0, evaluated_groups: 0,
+            pending_groups: 0, missing_groups: 0, assessed_sources: 0, unknown_sources: 0,
+            source_coverage_percent: null, mean_health_percent: null });
           const metadata = ['schema', 'version', 'date_basis', 'from_date_utc', 'to_date_utc',
             'matched_snapshots', 'window_snapshots', 'excluded_unknown_date_entries', 'definition'];
-          return `\ufeff${[...metadata, 'filters_json', ...columns].join(',')}\r\n${report.rows.map(row =>
-            [...metadata.map(key => report[key]), JSON.stringify(report.filters), ...columns.map(key => row[key])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+          const header = [...metadata, 'filters_json', 'row_type', ...columns.map(key => `group_${key}`),
+            ...dailyColumns.map(key => `daily_${key}`)];
+          const groupRows = report.rows.map(row => [...metadata.map(key => report[key]), JSON.stringify(report.filters), 'group',
+            ...columns.map(key => row[key]), ...dailyColumns.map(() => '')]);
+          const dailyRows = report.daily_rows.map(row => [...metadata.map(key => report[key]), JSON.stringify(report.filters), 'daily',
+            ...columns.map(() => ''), ...dailyColumns.map(key => row[key])]);
+          return `\ufeff${header.join(',')}\r\n${[...groupRows, ...dailyRows].map(row => row.map(csvCell).join(',')).join('\r\n')}\r\n`;
         });
         historyStatisticsStatus.textContent = started ? `已发起组级统计 ${format.toUpperCase()} 下载；包含组名和汇总数字，不含历史名、账号或来源/节点明细。`
           : '当前浏览器不支持文件下载。';
@@ -10956,6 +11115,7 @@
       if (!ready(trendPresetApply) || !entry || !historyUnchanged()) return;
       healthGroup.value = entry.group;
       healthWindow.value = entry.window;
+      healthSampleLimit.value = 'all';
       healthPeriodWindow.value = entry.period;
       healthMetric.value = entry.metric || 'health';
       templateTrendWindow.value = entry.templateWindow;
@@ -11073,8 +11233,9 @@
       const groupKey = healthGroup.value;
       const metric = healthMetric.value;
       const days = ['0', '7', '30'].includes(healthWindow.value) ? Number(healthWindow.value) : null;
+      const sampleLimit = ['all', '1', '2', '4', '8'].includes(healthSampleLimit.value) ? healthSampleLimit.value : null;
       const filters = healthTrendFilters();
-      if (!group || !groupKey || days === null || !['health', 'coverage'].includes(metric) || !filters) return null;
+      if (!group || !groupKey || days === null || sampleLimit === null || !['health', 'coverage'].includes(metric) || !filters) return null;
       const timed = entries.filter(entry => entry.current.observed_at_utc !== null)
         .sort((left, right) => Date.parse(left.current.observed_at_utc) - Date.parse(right.current.observed_at_utc));
       const latest = timed.length ? Date.parse(timed.at(-1).current.observed_at_utc) : 0;
@@ -11086,7 +11247,10 @@
           (filters.template === 'all' || entry.template === filters.template);
       });
       const visible = dateTemplateRows.filter(entry => !days || Date.parse(entry.current.observed_at_utc) >= latest - days * DAY);
-      const windowRows = visible.map((entry, index) => {
+      const maximumSamples = sampleLimit === 'all' ? Infinity : Number(sampleLimit);
+      const selectedVisible = visible.slice(-maximumSamples);
+      const sampleOffset = visible.length - selectedVisible.length;
+      const windowRows = selectedVisible.map((entry, index) => {
         const savedGroup = entry.groups.find(item => `${item.group_type}:${item.group}` === groupKey);
         const value = savedGroup?.current;
         const status = savedGroup ? value?.status || savedGroup.status
@@ -11098,7 +11262,7 @@
         const denominator = assessed !== null && unknown !== null && integer(assessed + unknown) ? assessed + unknown : null;
         const healthPercent = status === '已评估' ? value.health_percent : null;
         const coveragePercent = denominator > 0 ? Math.round(assessed * 100 / denominator) : null;
-        return { sample_index: index + 1, observed_at_utc: entry.current.observed_at_utc,
+        return { sample_index: sampleOffset + index + 1, observed_at_utc: entry.current.observed_at_utc,
           coverage_state: status, healthy_sources: healthy, assessed_sources: assessed, unknown_sources: unknown,
           health_percent: healthPercent, coverage_percent: coveragePercent,
           metric_value: metric === 'health' ? healthPercent : coveragePercent, history_entry: entry };
@@ -11166,9 +11330,11 @@
       const averageObservedChangePerDay = observedChanges.length
         ? observedChanges.reduce((sum, change) => sum + change.delta / change.elapsedDays, 0) / observedChanges.length : null;
       const summary = { sample_count: rows.length, metric_samples: metricValues.length,
+        sample_limit: sampleLimit, date_template_sample_count: visible.length,
+        excluded_by_sample_limit: visible.length - windowRows.length,
         window_sample_count: windowRows.length, excluded_by_analysis_filters: windowRows.length - rows.length,
         excluded_by_date_template_filters: timed.length - dateTemplateRows.length,
-        excluded_outside_window: dateTemplateRows.length - windowRows.length,
+        excluded_outside_window: dateTemplateRows.length - visible.length,
         window_status_counts: windowStatuses,
         evaluated_snapshots: statuses['已评估'] || 0, pending_snapshots: statuses['待评估'] || 0,
         missing_snapshots: statuses['缺测'] || 0, unobserved_snapshots: (statuses['未包含'] || 0) + (statuses['省略未存档'] || 0),
@@ -11192,7 +11358,7 @@
       return { schema: 'subhub.group-health-history-trend.v3', version: 3,
         group: { name: group.group, type: group.group_type }, metric, metric_label: metric === 'health' ? '健康率' : '来源评估覆盖率',
         window_days: days || null, window_definition: days ? `从最新有效 UTC 观察时间回看 ${days} 日` : '全部保留历史',
-        filters: { coverage_state: filters.state, minimum_percent: filters.minimum, maximum_percent: filters.maximum,
+        filters: { sample_limit: sampleLimit, coverage_state: filters.state, minimum_percent: filters.minimum, maximum_percent: filters.maximum,
           from_date_utc: filters.fromDate, to_date_utc: filters.toDate, template: filters.template },
         excluded_unknown_time_snapshots: entries.length - timed.length, retained_snapshots: entries.length,
         coverage_definition: '来源评估覆盖率 = 已评估来源数 /（已评估来源数 + 待评估来源数）；缺测、未包含和省略组为 null，不补零',
@@ -11242,7 +11408,7 @@
         return option;
       }));
       healthGroup.value = groups.has(chosen) ? chosen : groups.keys().next().value || '';
-      healthGroup.disabled = healthWindow.disabled = healthPeriodWindow.disabled = healthMetric.disabled =
+      healthGroup.disabled = healthWindow.disabled = healthSampleLimit.disabled = healthPeriodWindow.disabled = healthMetric.disabled =
         healthStateFilter.disabled = healthMinimum.disabled = healthMaximum.disabled = healthFrom.disabled = healthTo.disabled =
         healthTemplate.disabled = !groups.size;
       const filters = healthTrendFilters();
@@ -11283,7 +11449,7 @@
         ? `${data.filters.from_date_utc || '不限'} 至 ${data.filters.to_date_utc || '不限'} UTC` : '不限 UTC 日期';
       const templateLabel = data.filters.template === 'all' ? '全部模板' : REPORT_TEMPLATES.get(data.filters.template)?.label || '无效模板';
       const windowCoverage = Object.entries(data.summary.window_status_counts).map(([state, count]) => `${state} ${count}`).join(' · ') || '无状态样本';
-      healthSummary.textContent = `${description} · 覆盖筛选 ${filterLabel} · 指标范围 ${rangeLabel} · 观察日期 ${dateLabel} · 模板 ${templateLabel} · 窗口状态 ${windowCoverage} · 分析排除 ${data.summary.excluded_by_analysis_filters}/${data.summary.window_sample_count}、日期/模板排除 ${data.summary.excluded_by_date_template_filters}、窗口外 ${data.summary.excluded_outside_window}。另有 ${data.excluded_unknown_time_snapshots} 份观察时间未知。按 UTC 观察时间排序，同一时刻保留保存顺序；趋势图横轴按实际 UTC 时间缩放，缺测、待评估和未包含处断线，成员可能不同。`;
+      healthSummary.textContent = `${description} · 最新样本上限 ${data.filters.sample_limit === 'all' ? '不限' : data.filters.sample_limit} · 覆盖筛选 ${filterLabel} · 指标范围 ${rangeLabel} · 观察日期 ${dateLabel} · 模板 ${templateLabel} · 窗口状态 ${windowCoverage} · 样本上限排除 ${data.summary.excluded_by_sample_limit}、分析排除 ${data.summary.excluded_by_analysis_filters}/${data.summary.window_sample_count}、日期/模板排除 ${data.summary.excluded_by_date_template_filters}、窗口外 ${data.summary.excluded_outside_window}。另有 ${data.excluded_unknown_time_snapshots} 份观察时间未知。按 UTC 观察时间排序，同一时刻保留保存顺序；趋势图横轴按实际 UTC 时间缩放，缺测、待评估和未包含处断线，成员可能不同。`;
       const intervalText = data.summary.mean_interval_hours === null ? '间隔不可计算'
         : `平均间隔 ${data.summary.mean_interval_hours} 小时，最大间隔 ${data.summary.maximum_interval_hours} 小时`;
       const trendDirection = data.summary.direction === 'improving' ? '改善' : data.summary.direction === 'declining' ? '下降'
@@ -11718,6 +11884,11 @@
       renderHealthTrend();
       renderTrendPresets();
     });
+    healthSampleLimit.addEventListener('change', () => {
+      if (!ready(healthSampleLimit)) return;
+      healthTrendExportStatus.textContent = '趋势样本上限已更新；统计和下载仅使用所选的最新样本数。';
+      renderHealthTrend();
+    });
     healthPeriodWindow.addEventListener('change', () => {
       if (!ready(healthPeriodWindow)) return;
       renderHealthTrend();
@@ -11740,6 +11911,7 @@
       if (!ready(healthFilterReset)) return;
       healthStateFilter.value = 'all';
       healthMinimum.value = healthMaximum.value = '';
+      healthSampleLimit.value = 'all';
       healthFrom.value = healthTo.value = '';
       healthTemplate.value = 'all';
       healthTrendExportStatus.textContent = '已重置趋势过滤；恢复当前分组和时间窗的全部样本。';
