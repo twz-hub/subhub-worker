@@ -754,6 +754,7 @@ body[data-auth-state="unauthenticated"] > :not(#authMask) {
 }
 .auth-boot-retry { width: 100%; margin-top: 18px; }
 .auth-boot-foot { font-size: 11.5px !important; color: var(--text-faint) !important; }
+.auth-caps-lock { margin: 8px 0 0; color: var(--warning); font-size: 12px; }
 
 @media (max-width: 420px) {
   .auth-boot-panel { padding: 16px; }

@@ -1111,17 +1111,18 @@
       <label class="auth-label" for="authUsername">用户名</label>
       <div class="pw-wrap">
         <span class="pw-ic"><svg class="ic" aria-hidden="true"><use href="#t-user"/></svg></span>
-        <input class="input" id="authUsername" type="text" placeholder="用户名" autocomplete="username">
+        <input class="input" id="authUsername" type="text" placeholder="用户名" autocomplete="username" aria-describedby="authErr">
       </div>
       <label class="auth-label" for="authPassword">访问密码</label>
       <div class="pw-wrap">
         <span class="pw-ic"><svg class="ic" aria-hidden="true"><use href="#t-lock"/></svg></span>
-        <input class="input" id="authPassword" type="password" placeholder="请输入访问密码" autocomplete="current-password">
+        <input class="input" id="authPassword" type="password" placeholder="请输入访问密码" autocomplete="current-password" maxlength="256" aria-describedby="authCapsLock authErr">
         <button class="pw-toggle" id="authTogglePw" type="button" title="显示密码" aria-label="显示密码" aria-controls="authPassword"><svg class="ic" aria-hidden="true"><use href="#t-eye"/></svg></button>
       </div>
+      <p class="auth-caps-lock" id="authCapsLock" role="status" aria-live="polite" hidden>大写锁定已开启；密码区分大小写。</p>
       <div id="authConfirmRow" hidden>
         <label class="auth-label" for="authConfirmPassword">确认密码</label>
-        <input class="input" id="authConfirmPassword" type="password" placeholder="再次输入密码" autocomplete="new-password" maxlength="256">
+        <input class="input" id="authConfirmPassword" type="password" placeholder="再次输入密码" autocomplete="new-password" maxlength="256" aria-describedby="authErr">
       </div>
       <button class="btn btn-primary auth-submit" id="authGo"><svg class="ic" aria-hidden="true"><use href="#t-lock-open"/></svg>解锁面板</button>
       <div class="auth-err" id="authErr" role="alert" hidden></div>
@@ -1203,6 +1204,7 @@
 <script defer src="/panel-account-switch.js"></script>
 <script defer src="/panel-deferred-assets.js"></script>
 <script defer src="/panel-accessibility.js"></script>
+<script defer src="/auth-ux.js"></script>
 <script defer src="/app.js"></script>
 <script defer src="/node-batch.js"></script>
 </body>

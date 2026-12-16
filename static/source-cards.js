@@ -59,7 +59,7 @@
   const FILTER_BUNDLE_SHARE_PREFIX = 'subhub-filter-preset-bundle.v1:';
   const FILTER_BUNDLE_SHARE_LIMIT = 32768;
   const FILTER_COMPARISON_SCHEMA = 'subhub.filter-preset-comparison.v1';
-  const TREND_STATISTICS_SCHEMA = 'subhub.group-health-trend-statistics.v3';
+  const TREND_STATISTICS_SCHEMA = 'subhub.group-health-trend-statistics.v4';
   const BULK_HISTORY_SCHEMA = 'subhub.report-template-bulk-history.v1';
   const BULK_HISTORY_LIMIT = 10;
   const BULK_HISTORY_SIZE = 24 * 1024;
@@ -524,6 +524,24 @@
       const elapsedDays = timed.length > 1 ? timed.at(-1).day - timed[0].day : null;
       const maximumGapDays = timed.length > 1 ? Math.max(...timed.slice(1).map((sample, index) => sample.day - timed[index].day)) : null;
       const direction = slope === null ? 'insufficient' : Math.abs(slope) <= 0.25 ? 'stable' : slope > 0 ? 'improving' : 'declining';
+      const intervalRates = [];
+      for (let index = 1; index < timed.length; index++) {
+        const previous = timed[index - 1];
+        const current = timed[index];
+        const days = current.day - previous.day;
+        if (days > 0) intervalRates.push((current.value - previous.value) / days);
+      }
+      const orderedIntervalRates = [...intervalRates].sort((left, right) => left - right);
+      const median = sorted => sorted.length ? sorted.length % 2
+        ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2 : null;
+      const medianIntervalRate = median(orderedIntervalRates);
+      const orderedIntervalDeviations = medianIntervalRate === null ? []
+        : orderedIntervalRates.map(value => Math.abs(value - medianIntervalRate)).sort((left, right) => left - right);
+      const intervalCategories = intervalRates.map(rate => Math.abs(rate) <= 0.25 ? 'stable' : rate > 0 ? 'improving' : 'declining');
+      const intervalDirectionCounts = { improving: 0, declining: 0, stable: 0 };
+      for (const category of intervalCategories) intervalDirectionCounts[category]++;
+      const directionConsistency = direction === 'insufficient' || !intervalCategories.length ? null
+        : round(intervalDirectionCounts[direction] * 100 / intervalCategories.length);
       return {
         group: group?.name || '',
         group_type: group?.custom ? '自定义' : '自动',
@@ -544,6 +562,14 @@
         longest_evaluated_streak: longestEvaluatedRun,
         observation_span_days: elapsedDays === null ? null : round(elapsedDays),
         maximum_evaluated_gap_days: maximumGapDays === null ? null : round(maximumGapDays),
+        evaluated_interval_count: intervalRates.length,
+        improving_intervals: intervalDirectionCounts.improving,
+        declining_intervals: intervalDirectionCounts.declining,
+        stable_intervals: intervalDirectionCounts.stable,
+        median_interval_slope_percentage_points_per_utc_day: medianIntervalRate === null ? null : round(medianIntervalRate),
+        median_absolute_interval_slope_deviation_percentage_points_per_utc_day: medianIntervalRate === null
+          ? null : round(median(orderedIntervalDeviations)),
+        direction_consistency_percent: directionConsistency,
         first_percent: first,
         last_percent: last,
         change_percent: first === null || last === null ? null : last - first,
@@ -571,7 +597,10 @@
       'minimum_percent', 'maximum_percent', 'average_percent', 'median_percent', 'lower_quartile_percent',
       'upper_quartile_percent', 'interquartile_range_percent', 'median_absolute_deviation_percent',
       'population_standard_deviation_percent', 'longest_evaluated_streak', 'observation_span_days',
-      'maximum_evaluated_gap_days', 'first_percent', 'last_percent', 'change_percent',
+      'maximum_evaluated_gap_days', 'evaluated_interval_count', 'improving_intervals', 'declining_intervals',
+      'stable_intervals', 'median_interval_slope_percentage_points_per_utc_day',
+      'median_absolute_interval_slope_deviation_percentage_points_per_utc_day', 'direction_consistency_percent',
+      'first_percent', 'last_percent', 'change_percent',
       'slope_percentage_points_per_utc_day', 'direction'];
     const header = ['window', 'sample_count', ...columns, 'sampling', 'metric'];
     const rows = groups.map(group => [window, sample_count, ...columns.map(column => group[column]), sampling, metric]
@@ -9417,7 +9446,7 @@
     const exportGranularity = create('select');
     exportGranularity.className = 'input';
     exportGranularity.dataset.sourceCardRead = 'comparison-history-export-granularity';
-    for (const [value, text] of [['group', '按组明细（默认）'], ['summary', '按历史汇总'], ['daily', '按 UTC 日汇总']]) {
+    for (const [value, text] of [['group', '按组明细（默认）'], ['summary', '按历史汇总'], ['daily', '按 UTC 日汇总'], ['weekly', '按 UTC 周汇总']]) {
       const option = create('option');
       option.value = value;
       option.textContent = text;
@@ -9525,7 +9554,7 @@
           ['saved_at_utc', 'observed_at_utc'].includes(values.dateBasis) &&
           (values.window !== 'custom' ? values.from === '' && values.to === '' :
             Number.isFinite(from) && Number.isFinite(to) && from <= to) &&
-          ['group', 'summary', 'daily'].includes(values.granularity) &&
+          ['group', 'summary', 'daily', 'weekly'].includes(values.granularity) &&
           (values.template === 'all' || REPORT_TEMPLATES.has(values.template)) &&
           ['all', '已评估', '待评估', '缺测'].includes(values.status) &&
           ['all', 'complete', 'partial', 'pending', 'unobserved'].includes(values.coverage) &&
@@ -9952,13 +9981,38 @@
     trendPresetCompareMinimum.inputMode = 'numeric';
     trendPresetCompareMinimum.dataset.sourceCardRead = 'template-trend-preset-compare-minimum';
     trendPresetCompareMinimumLabel.appendChild(trendPresetCompareMinimum);
+    const trendPresetCompareChangeMinimumLabel = create('label');
+    trendPresetCompareChangeMinimumLabel.textContent = '最低百分点变化';
+    const trendPresetCompareChangeMinimum = create('input');
+    trendPresetCompareChangeMinimum.type = 'number';
+    trendPresetCompareChangeMinimum.className = 'input';
+    trendPresetCompareChangeMinimum.min = '-100';
+    trendPresetCompareChangeMinimum.max = '100';
+    trendPresetCompareChangeMinimum.step = '0.1';
+    trendPresetCompareChangeMinimum.value = '';
+    trendPresetCompareChangeMinimum.inputMode = 'decimal';
+    trendPresetCompareChangeMinimum.dataset.sourceCardRead = 'template-trend-preset-compare-change-minimum';
+    trendPresetCompareChangeMinimumLabel.appendChild(trendPresetCompareChangeMinimum);
+    const trendPresetCompareChangeMaximumLabel = create('label');
+    trendPresetCompareChangeMaximumLabel.textContent = '最高百分点变化';
+    const trendPresetCompareChangeMaximum = create('input');
+    trendPresetCompareChangeMaximum.type = 'number';
+    trendPresetCompareChangeMaximum.className = 'input';
+    trendPresetCompareChangeMaximum.min = '-100';
+    trendPresetCompareChangeMaximum.max = '100';
+    trendPresetCompareChangeMaximum.step = '0.1';
+    trendPresetCompareChangeMaximum.value = '';
+    trendPresetCompareChangeMaximum.inputMode = 'decimal';
+    trendPresetCompareChangeMaximum.dataset.sourceCardRead = 'template-trend-preset-compare-change-maximum';
+    trendPresetCompareChangeMaximumLabel.appendChild(trendPresetCompareChangeMaximum);
     const trendPresetCompareFilterClear = create('button');
     trendPresetCompareFilterClear.type = 'button';
     trendPresetCompareFilterClear.className = 'btn btn-ghost btn-sm';
     trendPresetCompareFilterClear.textContent = '清除复盘筛选';
     trendPresetCompareFilterClear.dataset.sourceCardRead = 'template-trend-preset-compare-filter-clear';
     trendPresetCompareFilters.append(trendPresetCompareSearchLabel, trendPresetCompareMetricLabel,
-      trendPresetCompareDirectionLabel, trendPresetCompareMinimumLabel, trendPresetCompareFilterClear);
+      trendPresetCompareDirectionLabel, trendPresetCompareMinimumLabel, trendPresetCompareChangeMinimumLabel,
+      trendPresetCompareChangeMaximumLabel, trendPresetCompareFilterClear);
     const trendPresetCompareActions = create('div');
     trendPresetCompareActions.className = 'source-card-comparison-history-controls';
     const trendPresetCompareSelect = create('button');
@@ -10762,17 +10816,31 @@
       const direction = trendPresetCompareDirection.value;
       const rawMinimum = trendPresetCompareMinimum.value;
       const minimum = rawMinimum === '' ? 0 : Number(rawMinimum);
+      const signedChange = input => {
+        const raw = String(input.value || '');
+        if (input.validity?.badInput) return NaN;
+        if (!raw) return null;
+        if (!/^-?(?:0|[1-9]\d?|100)(?:\.\d)?$/.test(raw)) return NaN;
+        const value = Number(raw);
+        return value >= -100 && value <= 100 ? value : NaN;
+      };
+      const minimumChange = signedChange(trendPresetCompareChangeMinimum);
+      const maximumChange = signedChange(trendPresetCompareChangeMaximum);
       const validQuery = rawQuery.length <= 64 && !/[\u0000-\u001f\u007f]/.test(rawQuery);
       const validMetric = ['all', 'health', 'coverage'].includes(metric);
       const validDirection = ['all', 'improving', 'declining', 'stable', 'insufficient'].includes(direction);
       const validMinimum = !trendPresetCompareMinimum.validity?.badInput && /^\d{1,2}$/.test(rawMinimum || '0') &&
         Number.isSafeInteger(minimum) && minimum >= 0 && minimum <= REPORT_COMPARISON_HISTORY_LIMIT;
+      const validChangeRange = !Number.isNaN(minimumChange) && !Number.isNaN(maximumChange) &&
+        !(minimumChange !== null && maximumChange !== null && minimumChange > maximumChange);
       trendPresetCompareSearch.setAttribute('aria-invalid', String(!validQuery));
       trendPresetCompareMetric.setAttribute('aria-invalid', String(!validMetric));
       trendPresetCompareDirection.setAttribute('aria-invalid', String(!validDirection));
       trendPresetCompareMinimum.setAttribute('aria-invalid', String(!validMinimum));
-      return validQuery && validMetric && validDirection && validMinimum
-        ? { query, metric, direction, minimum } : null;
+      trendPresetCompareChangeMinimum.setAttribute('aria-invalid', String(!validChangeRange));
+      trendPresetCompareChangeMaximum.setAttribute('aria-invalid', String(!validChangeRange));
+      return validQuery && validMetric && validDirection && validMinimum && validChangeRange
+        ? { query, metric, direction, minimum, minimumChange, maximumChange } : null;
     }
 
     function renderTrendPresetComparison() {
@@ -10782,11 +10850,11 @@
       const locked = !current() || trendPresetSnapshot === undefined || snapshot === undefined;
       const selectedCount = trendPresetCompareSelection.size;
       trendPresetCompareSearch.disabled = trendPresetCompareMetric.disabled = trendPresetCompareDirection.disabled =
-        trendPresetCompareMinimum.disabled = locked;
+        trendPresetCompareMinimum.disabled = trendPresetCompareChangeMinimum.disabled = trendPresetCompareChangeMaximum.disabled = locked;
       const filters = trendPresetComparisonFilterData();
       const hasFilterValues = Boolean(String(trendPresetCompareSearch.value || '').trim()) ||
         trendPresetCompareMetric.value !== 'all' || trendPresetCompareDirection.value !== 'all' ||
-        trendPresetCompareMinimum.value !== '0';
+        trendPresetCompareMinimum.value !== '0' || trendPresetCompareChangeMinimum.value !== '' || trendPresetCompareChangeMaximum.value !== '';
       trendPresetCompareFilterClear.disabled = locked || !hasFilterValues;
       trendPresetCompareChoices.replaceChildren(...trendPresets.map(entry => {
         const label = create('label');
@@ -10815,7 +10883,7 @@
       trendPresetCompareClear.disabled = locked || !selectedCount;
       trendPresetCompareRun.disabled = locked || selectedCount < 2 || selectedCount > 4;
       if (!filters) {
-        trendPresetCompareStatus.textContent = '复盘筛选无效；请修正查找词、指标、方向和有效点数。';
+        trendPresetCompareStatus.textContent = '复盘筛选无效；请修正查找词、指标、方向、有效点数和百分点变化范围。';
         trendPresetCompareRows.replaceChildren();
         return;
       }
@@ -10838,12 +10906,14 @@
         return (!filters.query || searchable.includes(filters.query)) &&
           (filters.metric === 'all' || row.metric_key === filters.metric) &&
           (filters.direction === 'all' || row.direction === filters.direction) &&
-          row.metric_samples >= filters.minimum;
+          row.metric_samples >= filters.minimum &&
+          (filters.minimumChange === null || Number.isFinite(row.change) && row.change >= filters.minimumChange) &&
+          (filters.maximumChange === null || Number.isFinite(row.change) && row.change <= filters.maximumChange);
       });
       trendPresetCompareStatus.textContent = `复盘筛选命中 ${rows.length}/${trendPresetCompareData.rows.length} 份预设 · ` +
         `指标 ${filters.metric === 'all' ? '全部' : filters.metric === 'health' ? '健康率' : '来源评估覆盖率'} · ` +
         `稳健方向 ${filters.direction === 'all' ? '全部' : { improving: '改善', declining: '下降', stable: '稳定', insufficient: '样本不足' }[filters.direction]} · ` +
-        `至少 ${filters.minimum} 个有效指标点。` +
+        `至少 ${filters.minimum} 个有效指标点 · 变化 ${filters.minimumChange ?? '不限'} 至 ${filters.maximumChange ?? '不限'} 个百分点。` +
         '复盘仅包含本机留存历史；缺测、待评估和未知指标不补成零。';
       if (!rows.length) {
         trendPresetCompareRows.replaceChildren();
@@ -11221,7 +11291,7 @@
       const valid = (template === 'all' || REPORT_TEMPLATES.has(template)) &&
         (statusFilter === 'all' || ['已评估', '待评估', '缺测'].includes(statusFilter)) &&
         ['all', 'complete', 'partial', 'pending', 'unobserved'].includes(coverageFilter) &&
-        ['group', 'summary', 'daily'].includes(exportGranularity.value) && validHealthRange && validDates &&
+        ['group', 'summary', 'daily', 'weekly'].includes(exportGranularity.value) && validHealthRange && validDates &&
         ['0', '7', '30', 'custom'].includes(exportWindow.value) &&
         ['saved_at_utc', 'observed_at_utc'].includes(exportDateBasis.value);
       return valid ? { template, status: statusFilter, coverage: coverageFilter, group: groupQuery || null,
@@ -11305,26 +11375,32 @@
             snapshot_source_coverage_percent: coverage.source_coverage_percent,
             average_health_percent: percentages.length ? Math.round(percentages.reduce((sum, value) => sum + value, 0) / percentages.length) : null };
         });
-      } else if (exportGranularity.value === 'daily') {
-        const byDate = new Map();
+      } else if (['daily', 'weekly'].includes(exportGranularity.value)) {
+        const weekly = exportGranularity.value === 'weekly';
+        const byPeriod = new Map();
         for (const item of matched) {
           const date = new Date(timeOf(item.entry)).toISOString().slice(0, 10);
-          const day = byDate.get(date) || { entries: [], groups: [], healthValues: [] };
-          day.entries.push(item.entry);
-          day.groups.push(...item.groups);
+          const dayTimestamp = Date.parse(`${date}T00:00:00.000Z`);
+          const offset = (new Date(dayTimestamp).getUTCDay() + 6) % 7;
+          const weekStart = new Date(dayTimestamp - offset * DAY).toISOString().slice(0, 10);
+          const periodStart = weekly ? weekStart : date;
+          const periodEnd = weekly ? new Date(Date.parse(`${weekStart}T00:00:00.000Z`) + 6 * DAY).toISOString().slice(0, 10) : date;
+          const bucket = byPeriod.get(periodStart) || { entries: [], groups: [], healthValues: [], end: periodEnd };
+          bucket.entries.push(item.entry);
+          bucket.groups.push(...item.groups);
           for (const group of item.groups) {
             if (group.status === '已评估' && Number.isFinite(group.current?.health_percent)) {
-              day.healthValues.push(group.current.health_percent);
+              bucket.healthValues.push(group.current.health_percent);
             }
           }
-          byDate.set(date, day);
+          byPeriod.set(periodStart, bucket);
         }
-        rows = [...byDate].sort(([left], [right]) => left.localeCompare(right)).map(([date, day]) => {
-          const coverage = historyCoverageSummary(day.entries);
-          const filteredCoverage = filteredGroupCoverage(day.groups);
-          const averageHealth = day.healthValues.length
-            ? Math.round(day.healthValues.reduce((sum, value) => sum + value, 0) / day.healthValues.length) : null;
-          return { date_utc: date, snapshot_count: day.entries.length,
+        rows = [...byPeriod].sort(([left], [right]) => left.localeCompare(right)).map(([periodStart, bucket]) => {
+          const coverage = historyCoverageSummary(bucket.entries);
+          const filteredCoverage = filteredGroupCoverage(bucket.groups);
+          const averageHealth = bucket.healthValues.length
+            ? Math.round(bucket.healthValues.reduce((sum, value) => sum + value, 0) / bucket.healthValues.length) : null;
+          const aggregate = { snapshot_count: bucket.entries.length,
             complete_snapshots: coverage.complete_entries, partial_snapshots: coverage.partial_entries,
             pending_snapshots: coverage.pending_entries, unobserved_snapshots: coverage.unobserved_entries,
             total_groups: coverage.total_groups, observed_groups: coverage.observed_groups,
@@ -11343,6 +11419,8 @@
             filtered_source_coverage_percent: filteredCoverage.source_coverage_percent,
             filtered_coverage_overflowed: filteredCoverage.overflowed,
             average_health_percent: averageHealth };
+          return weekly ? { week_start_utc: periodStart, week_end_utc: bucket.end, ...aggregate }
+            : { date_utc: periodStart, ...aggregate };
         });
       } else {
         rows = matched.flatMap(({ entry, groups, coverage }) => groups.map(group => ({
@@ -11363,7 +11441,8 @@
         })));
       }
       const unknownSavedAt = selectedEntries.filter(entry => !Number.isFinite(Date.parse(entry.saved_at_utc))).length;
-      return { schema: 'subhub.group-health-comparison-history-export.v6', version: 6,
+      const weekly = exportGranularity.value === 'weekly';
+      return { schema: 'subhub.group-health-comparison-history-export.v7', version: 7,
         window_days: days, date_basis: filters.date_basis, from_date_utc: selection.fromDate,
         to_date_utc: selection.toDate, excluded_unknown_date_entries: selection.unknownTimeEntries,
         retained_entries: selectedEntries.length, matched_entries: matched.length,
@@ -11375,6 +11454,7 @@
           group_source_assessment: '已留存组中已评估来源之和 /（已留存组中已评估来源 + 待评估来源）之和；不跨组或跨快照去重；省略组无来源明细，不计入来源覆盖' },
         group_scope_definition: 'total_groups、group_coverage_percent 等原组覆盖字段表示完整快照范围（含省略组）；原 assessed_sources、unknown_sources 与 source_coverage_percent 只能汇总有明细的已留存组，无法计入省略组；filtered_*_group 与 filtered_*_sources 只统计通过状态、组名和健康率条件的已留存组；分母分别是匹配留存组数与匹配组已评估来源加待评估来源',
         daily_definition: `每日按 ${filters.date_basis} 汇总，仅包含至少一份命中筛选的留存快照的 UTC 日期；未出现的日期省略，不代表零活动。原组数/组覆盖率包含省略组，原来源计数和来源覆盖率仅汇总已留存组明细；filtered_* 列仅覆盖通过组条件的留存组`,
+        ...(weekly ? { weekly_definition: `每周按 ${filters.date_basis} 汇总，周一至周日为 UTC 周界；只列至少一份命中筛选的留存快照所在周，缺少的周省略且不代表零活动。组覆盖保留完整快照口径，筛选组统计仅覆盖匹配的已留存组` } : {}),
         coverage_summary: historyCoverageSummary(matched.map(item => item.entry)), rows };
     }
 
@@ -11676,7 +11756,15 @@
     }
 
     function historyExportCsv(data) {
-      const columns = data.granularity === 'daily'
+      const columns = data.granularity === 'weekly'
+        ? ['week_start_utc', 'week_end_utc', 'snapshot_count', 'complete_snapshots', 'partial_snapshots', 'pending_snapshots',
+          'unobserved_snapshots', 'total_groups', 'observed_groups', 'evaluated_groups', 'pending_groups',
+          'missing_groups', 'assessed_sources', 'unknown_sources', 'group_coverage_percent',
+          'source_coverage_percent', 'filtered_group_count', 'filtered_evaluated_group_count',
+          'filtered_pending_group_count', 'filtered_missing_group_count', 'filtered_other_status_group_count',
+          'filtered_assessed_sources', 'filtered_unknown_sources', 'filtered_group_coverage_percent',
+          'filtered_source_coverage_percent', 'filtered_coverage_overflowed', 'average_health_percent']
+        : data.granularity === 'daily'
         ? ['date_utc', 'snapshot_count', 'complete_snapshots', 'partial_snapshots', 'pending_snapshots',
           'unobserved_snapshots', 'total_groups', 'observed_groups', 'evaluated_groups', 'pending_groups',
           'missing_groups', 'assessed_sources', 'unknown_sources', 'group_coverage_percent',
@@ -11695,7 +11783,7 @@
       const metadata = ['granularity', 'template_filter', 'status_filter', 'coverage_filter', 'group_filter',
         'minimum_health_percent', 'maximum_health_percent', 'matched_entries', 'excluded_entries', 'date_basis',
         'excluded_unknown_date_entries', 'unknown_saved_at_entries', 'coverage_definition_json', 'group_scope_definition',
-        'daily_definition', 'coverage_summary_json'];
+        'daily_definition', ...(data.weekly_definition ? ['weekly_definition'] : []), 'coverage_summary_json'];
       const header = ['window_days', 'from_date_utc', 'to_date_utc', 'retained_entries', ...columns, ...metadata];
       return `\ufeff${header.join(',')}\r\n${data.rows.map(row => {
         const values = [data.window_days, data.from_date_utc, data.to_date_utc, data.retained_entries,
@@ -11703,6 +11791,7 @@
           data.filters.coverage, data.filters.group, data.filters.minimum_health_percent, data.filters.maximum_health_percent,
           data.matched_entries, data.excluded_entries, data.date_basis, data.excluded_unknown_date_entries,
           data.unknown_saved_at_entries, JSON.stringify(data.coverage_definition), data.group_scope_definition, data.daily_definition,
+          ...(data.weekly_definition ? [data.weekly_definition] : []),
           JSON.stringify(data.coverage_summary)];
         return values.map(csvCell).join(',');
       }).join('\r\n')}\r\n`;
@@ -13184,8 +13273,9 @@
       });
     }
     for (const control of [trendPresetCompareSearch, trendPresetCompareMetric, trendPresetCompareDirection,
-      trendPresetCompareMinimum]) {
-      for (const eventName of control === trendPresetCompareSearch || control === trendPresetCompareMinimum
+      trendPresetCompareMinimum, trendPresetCompareChangeMinimum, trendPresetCompareChangeMaximum]) {
+      for (const eventName of control === trendPresetCompareSearch || control === trendPresetCompareMinimum ||
+          control === trendPresetCompareChangeMinimum || control === trendPresetCompareChangeMaximum
         ? ['input', 'change'] : ['change']) {
         control.addEventListener(eventName, () => {
           if (ready(control)) renderTrendPresetComparison();
@@ -13198,6 +13288,8 @@
       trendPresetCompareMetric.value = 'all';
       trendPresetCompareDirection.value = 'all';
       trendPresetCompareMinimum.value = '0';
+      trendPresetCompareChangeMinimum.value = '';
+      trendPresetCompareChangeMaximum.value = '';
       renderTrendPresetComparison();
       trendPresetCompareSearch.focus();
     });
@@ -13783,13 +13875,14 @@
     const detailsTitle = create('summary');
     detailsTitle.textContent = '趋势统计（分位、实际 UTC 日斜率与连续性）';
     const explanation = create('p');
-    explanation.textContent = '四分位数采用线性插值，标准差为总体标准差，MAD 为中位绝对偏差。斜率按有效 UTC 观察日做最小二乘，单位为百分点/日；缺测、待评估及无效时间不当作零。评估覆盖率、连续评估最长段和最大有效观测间隔用于显示样本稀疏程度；少于两个不同有效时刻时斜率不可计算，绝对值不超过 0.25 个百分点/日标记为稳定。';
+    explanation.textContent = '四分位数采用线性插值，标准差为总体标准差，MAD 为中位绝对偏差。斜率按有效 UTC 观察日做最小二乘，单位为百分点/日；相邻有效观察区间另报告稳健斜率中位数、MAD 和方向一致率。缺测、待评估及无效时间不当作零；同刻快照不生成区间，绝对斜率不超过 0.25 个百分点/日标记为稳定。';
     const table = create('table');
     table.setAttribute('aria-label', '所选分组健康趋势统计');
     const head = create('thead');
     const heading = create('tr');
     for (const title of ['分组', '样本', '已评估', '评估覆盖', '缺测', '待评估', '最小', '最大', '平均', '中位', 'Q1', 'Q3',
-      'IQR', 'MAD', '总体标准差', '最长连续评估', '观察跨度（日）', '最大有效间隔（日）', '首末变化', '斜率/UTC 日', '方向']) {
+      'IQR', 'MAD', '总体标准差', '最长连续评估', '观察跨度（日）', '最大有效间隔（日）', '有效区间', '改善/稳定/下降区间',
+      '相邻斜率中位', '相邻斜率 MAD', '总体方向一致率', '首末变化', '斜率/UTC 日', '方向']) {
       const cell = create('th');
       cell.scope = 'col';
       cell.textContent = title;
@@ -13818,6 +13911,13 @@
         row.longest_evaluated_streak,
         row.observation_span_days === null ? '—' : row.observation_span_days,
         row.maximum_evaluated_gap_days === null ? '—' : row.maximum_evaluated_gap_days,
+        row.evaluated_interval_count,
+        `${row.improving_intervals}/${row.stable_intervals}/${row.declining_intervals}`,
+        row.median_interval_slope_percentage_points_per_utc_day === null ? '—'
+          : `${row.median_interval_slope_percentage_points_per_utc_day} 个百分点/日`,
+        row.median_absolute_interval_slope_deviation_percentage_points_per_utc_day === null ? '—'
+          : `${row.median_absolute_interval_slope_deviation_percentage_points_per_utc_day} 个百分点/日`,
+        row.direction_consistency_percent === null ? '—' : `${row.direction_consistency_percent}%`,
         row.change_percent === null ? '—' : `${row.change_percent > 0 ? '+' : ''}${row.change_percent} 个百分点`,
         row.slope_percentage_points_per_utc_day === null ? '—'
           : `${row.slope_percentage_points_per_utc_day > 0 ? '+' : ''}${row.slope_percentage_points_per_utc_day} 个百分点/日`,

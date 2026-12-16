@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const authUx = readFileSync(new URL('../static/auth-ux.js', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 function section(startMarker, endMarker) {
   const start = app.indexOf(startMarker), end = app.indexOf(endMarker, start);
@@ -19,6 +20,7 @@ function fixture() {
   }
   const document = {
     activeElement: null,
+    getElementById(id) { return element('#' + id); },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(fn);
@@ -30,9 +32,12 @@ function fixture() {
     const item = {
       id, tagName: tagName.toUpperCase(), parentElement, children: [],
       hidden: false, inert: false, disabled: false, isConnected: true,
-      href: '', tabIndex: controls.has(tagName.toUpperCase()) || options.href ? 0 : -1,
+      href: '', tabIndex: controls.has(tagName.toUpperCase()) || options.href ? 0 : -1, attributes: {},
       classList: { add() {}, remove() {} }, style: {}, handlers: {},
       addEventListener(type, handler) { item.handlers[type] = handler; },
+      setAttribute(name, value) { item.attributes[name] = String(value); },
+      getAttribute(name) { return item.attributes[name] ?? null; },
+      removeAttribute(name) { delete item.attributes[name]; },
       focus() {
         if (item.disabled || item.closest('[hidden], [inert]')) return;
         document.activeElement = item;
@@ -108,6 +113,7 @@ function fixture() {
   const confirmRow = node('authConfirmRow', 'div', panel, { hidden: true });
   const confirmPassword = node('authConfirmPassword', 'input', confirmRow);
   const submit = node('authGo', 'button', panel);
+  const capsWarning = node('authCapsLock', 'p', panel, { hidden: true });
   const disabledAction = node('disabledAction', 'button', panel, { disabled: true });
   const negativeTabindex = node('negativeTabindex', 'button', panel, { tabIndex: -1 });
   const formTitle = node('authFormTitle', 'h2', panel);
@@ -120,7 +126,7 @@ function fixture() {
     ['#authPassword', password], ['#authUsername', username], ['#authTogglePw', reveal],
     ['#authGo', submit], ['#authConfirmRow', confirmRow], ['#authConfirmPassword', confirmPassword],
     ['#authModes', authModes], ['#authModeLogin', modeLogin], ['#authModeRegister', modeRegister],
-    ['#authNotice', authNotice], ['#authErr', authErr], ['#toasts', [...toastRoot.children][0]],
+    ['#authNotice', authNotice], ['#authErr', authErr], ['#authCapsLock', capsWarning], ['#toasts', [...toastRoot.children][0]],
     ['.auth-form-title', formTitle], ['.auth-form-sub', formSub],
   ]);
   const element = selector => {
@@ -132,6 +138,7 @@ function fixture() {
   const state = { authMode: 'login', me: { authenticated: true, role: 'admin' }, nodes: [], tokens: [], subs: [], users: [],
     selected: new Set(), countries: [], filters: { q: '', status: '', country: '' } };
   const actions = runInNewContext(`(() => {
+    ${authUx}
     let authEpoch = 0, setupRequired = false, cancelActiveModal = null, cancelImportPreview = null;
     let nodeLoadRequest = 0, subLoadRequest = 0, tokenLoadRequest = 0;
     ${section('const dialogFocusStack = [];', '/* 带输入框的弹窗')}
@@ -139,7 +146,7 @@ function fixture() {
     ${section('function showAuthMask(', 'function setAuthPasswordVisible(')}
     ${section('function renderAuthMode()', 'function switchAuthMode(')}
     ${authKeyHandlers}
-    return { showAuthMask, closeDialogFocus, dialogFocusStack, invalidateAuthEpoch: () => authEpoch++ };
+    return { showAuthMask, closeDialogFocus, dialogFocusStack, authUx: globalThis.SubHubAuthUx, invalidateAuthEpoch: () => authEpoch++ };
   })()`, {
     state, document, $: selector => selector.startsWith('.') ? element(selector) : element(selector),
     $$: (selector, root) => root.querySelectorAll(selector),
@@ -151,7 +158,7 @@ function fixture() {
   });
   return { ...actions, document, listeners, dispatchDocument, main, opener, outside, toastRoot, modalMask,
     mask, setupRow, setupToken, password, username, reveal, submit, theme, modeLogin, modeRegister,
-    confirmRow, disabledAction, negativeTabindex,
+    confirmRow, disabledAction, negativeTabindex, capsWarning, authErr,
     get submits() { return submits; } };
 }
 
@@ -159,6 +166,7 @@ test('authentication overlay has a named modal dialog and traps keyboard and pro
   assert.match(html, /class="auth-panel" role="dialog" aria-modal="true" aria-labelledby="authTitle" aria-describedby="authSub"/);
   assert.match(html, /class="auth-form-title" id="authTitle"/);
   assert.match(html, /class="auth-form-sub" id="authSub"/);
+  assert.ok(html.indexOf('/auth-ux.js') < html.indexOf('/app.js'), 'authentication feedback must be ready before app.js');
 
   const view = fixture();
   view.showAuthMask();
@@ -245,4 +253,42 @@ test('setup Enter advances token to username to password without submitting earl
 
   view.password.handlers.keydown({ key: 'Enter' });
   assert.equal(view.submits, 1);
+});
+
+test('password inputs announce Caps Lock without exposing or changing credentials', () => {
+  const view = fixture();
+  view.showAuthMask();
+  const caps = { currentTarget: view.password, getModifierState: key => key === 'CapsLock' };
+  view.password.handlers.keyup(caps);
+  assert.equal(view.capsWarning.hidden, false);
+  assert.match(view.capsWarning.textContent, /大写锁定已开启/);
+
+  const clear = { currentTarget: view.password, getModifierState: () => false };
+  view.password.handlers.keyup(clear);
+  assert.equal(view.capsWarning.hidden, true);
+  view.password.value = 'not-rendered-in-warning';
+  view.password.handlers.keyup(caps);
+  assert.doesNotMatch(view.capsWarning.textContent, /not-rendered-in-warning/);
+  view.password.handlers.blur();
+  assert.equal(view.capsWarning.hidden, true);
+  assert.match(html, /id="authPassword"[^>]*maxlength="256"[^>]*aria-describedby="authCapsLock authErr"/);
+});
+
+test('authentication validation marks and focuses the missing field, then clears stale errors while editing', () => {
+  const view = fixture();
+  view.showAuthMask();
+  view.authUx.invalid('username');
+  assert.equal(view.authErr.hidden, false);
+  assert.equal(view.username.getAttribute('aria-invalid'), 'true');
+  assert.equal(view.document.activeElement, view.username);
+
+  view.username.handlers.input({ currentTarget: view.username });
+  assert.equal(view.authErr.hidden, true);
+  assert.equal(view.username.getAttribute('aria-invalid'), null);
+
+  view.authUx.invalid('password');
+  assert.equal(view.password.getAttribute('aria-invalid'), 'true');
+  assert.equal(view.document.activeElement, view.password);
+  assert.match(html, /id="authUsername"[^>]*aria-describedby="authErr"/);
+  assert.match(html, /id="authConfirmPassword"[^>]*aria-describedby="authErr"/);
 });
