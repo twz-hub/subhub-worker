@@ -4021,6 +4021,7 @@
     const favoriteOnly = field('button', '仅显示置顶预设', '-favorites-only');
     favoriteOnly.setAttribute('aria-pressed', 'false');
     const favoriteToggle = field('button', '置顶所选预设', '-favorite-toggle');
+    const selectVisiblePresets = field('button', '将当前筛选结果加入批量整理', '-select-visible');
     const favoriteSummary = create('span');
     favoriteSummary.className = 'source-card-filter-preset-favorites-summary';
     favoriteSummary.dataset.sourceCardRead = `${prefix}-favorites-summary`;
@@ -4030,7 +4031,7 @@
     presetSearchResults.className = 'source-card-filter-preset-search-results';
     presetSearchResults.dataset.sourceCardRead = `${prefix}-search-results`;
     presetSearchResults.setAttribute('aria-live', 'polite');
-    controls.append(favoriteOnly, favoriteToggle, favoriteSummary, presetSearchResults);
+    controls.append(favoriteOnly, favoriteToggle, selectVisiblePresets, favoriteSummary, presetSearchResults);
     const name = field('input', '预设名称（最多 32 字）', '-name');
     name.maxLength = 32;
     const save = field('button', '保存当前筛选', '-save');
@@ -4977,6 +4978,9 @@
       favoriteOnly.textContent = favoritesOnly ? '显示全部预设' : '仅显示置顶预设';
       favoriteOnly.setAttribute('aria-pressed', String(favoritesOnly));
       favoriteSummary.textContent = `${favorites.size}/${REPORT_FILTER_FAVORITES_LIMIT} 套已置顶，置顶项优先显示。${favoritesWarning ? ` ${favoritesWarning}` : ''}`;
+      const visiblePresets = matchingPresets();
+      selectVisiblePresets.disabled = locked || !visiblePresets.length ||
+        visiblePresets.every(item => shareBundleSelectionState.has(item.name));
       transferExport.disabled = locked || !records.length;
       transferInput.disabled = transferMode.disabled = locked;
       transferPreviewButton.disabled = locked || !transferInput.value.trim();
@@ -5111,6 +5115,29 @@
     });
     analyticsSelectVisible.addEventListener('click', selectAnalyticsRows);
     analyticsClearSelection.addEventListener('click', clearAnalyticsSelection);
+    selectVisiblePresets.addEventListener('click', () => {
+      if (!ready(selectVisiblePresets) || !unchanged()) return;
+      const visible = matchingPresets();
+      if (!visible.length) return;
+      pendingShareBundleDeletion = null;
+      let added = 0;
+      for (const record of visible) {
+        if (!shareBundleSelectionState.has(record.name)) {
+          shareBundleSelectionState.add(record.name);
+          added++;
+        }
+      }
+      if (!added) return;
+      shareBundleCode = '';
+      shareBundleOutput.value = '';
+      clearShareBundlePreview('批量选择已变化，请重新生成或预览。');
+      renderShareBundleChoices();
+      shareBundle.open = true;
+      const message = `已将当前筛选的 ${visible.length} 套预设加入批量整理；新增 ${added} 套，筛选隐藏的既有选择保留。`;
+      sync(message);
+      transferStatus.textContent = message;
+      selectVisiblePresets.focus();
+    });
     shareBundleSelectVisible.addEventListener('click', () => {
       if (!ready(shareBundleSelectVisible) || !unchanged()) return;
       pendingShareBundleDeletion = null;
@@ -6401,6 +6428,20 @@
     const distributionRows = create('ol');
     distributionRows.dataset.sourceCardRead = 'share-registry-distribution-rows';
     distributionRows.setAttribute('aria-label', '本机报告分享码按模板来源和状态的分布');
+    const distributionTrend = create('section');
+    distributionTrend.className = 'source-card-share-distribution-trend';
+    const distributionTrendTitle = create('h4');
+    distributionTrendTitle.textContent = 'UTC 收录日留存趋势';
+    const distributionTrendHelp = create('p');
+    distributionTrendHelp.textContent = '按当前筛选统计本机仍保留分享码的收录日期；只列有留存码的日期，未列日期不代表零次分享或无人使用。';
+    const distributionTrendSummary = create('p');
+    distributionTrendSummary.dataset.sourceCardRead = 'share-registry-distribution-trend-summary';
+    distributionTrendSummary.setAttribute('role', 'status');
+    distributionTrendSummary.setAttribute('aria-live', 'polite');
+    const distributionTrendRows = create('ol');
+    distributionTrendRows.dataset.sourceCardRead = 'share-registry-distribution-trend-rows';
+    distributionTrendRows.setAttribute('aria-label', '按 UTC 收录日期统计的本机分享码留存数量');
+    distributionTrend.append(distributionTrendTitle, distributionTrendHelp, distributionTrendSummary, distributionTrendRows);
     const distributionActions = create('div');
     distributionActions.className = 'source-card-share-registry-controls';
     const distributionExports = new Map();
@@ -6418,7 +6459,8 @@
     distributionStatus.setAttribute('role', 'status');
     distributionStatus.setAttribute('aria-live', 'polite');
     distributionStatus.dataset.sourceCardRead = 'share-registry-distribution-status';
-    distribution.append(distributionSummary, distributionHelp, distributionRows, distributionActions, distributionStatus);
+    distribution.append(distributionSummary, distributionHelp, distributionRows, distributionTrend,
+      distributionActions, distributionStatus);
     const bulkSelection = create('fieldset');
     bulkSelection.className = 'source-card-share-registry-selection';
     const bulkLegend = create('legend');
@@ -7053,13 +7095,33 @@
           }
         }
       }
-      return { schema: 'subhub.report-share-registry-distribution.v2', version: 2,
+      const daily = new Map();
+      for (const entry of visible) {
+        const date = entry.saved_at_utc.slice(0, 10);
+        const row = daily.get(date) || { date_utc: date, full: 0, summary: 0, risk: 0, changes: 0,
+          sent: 0, received: 0, active: 0, inactive: 0, total: 0 };
+        row[registryTemplate(entry)]++;
+        row[entry.source]++;
+        row[entry.inactive ? 'inactive' : 'active']++;
+        row.total++;
+        daily.set(date, row);
+      }
+      const dailyRows = [...daily.values()].sort((left, right) => left.date_utc.localeCompare(right.date_utc));
+      const peak = dailyRows.length ? Math.max(...dailyRows.map(row => row.total)) : null;
+      const dailySummary = { retained_dates: dailyRows.length,
+        from_date_utc: dailyRows[0]?.date_utc || null, to_date_utc: dailyRows.at(-1)?.date_utc || null,
+        included_entries: dailyRows.reduce((sum, row) => sum + row.total, 0), peak_per_retained_date: peak,
+        peak_dates_utc: peak === null ? [] : dailyRows.filter(row => row.total === peak).map(row => row.date_utc),
+        average_per_retained_date: dailyRows.length
+          ? Math.round(dailyRows.reduce((sum, row) => sum + row.total, 0) / dailyRows.length * 100) / 100 : null,
+        missing_dates_omitted: true };
+      return { schema: 'subhub.report-share-registry-distribution.v3', version: 3,
         scope: 'current_visible_local_entries', filtered_entries: visible.length, retained_entries: entries.length,
         filters_applied: Boolean(search.value.trim() || sourceFilter.value !== 'all' || stateFilter.value !== 'all' ||
           templateFilter.value !== 'all' || selectionFilter.value !== 'all' || searchMode.value !== 'all' ||
           sortFilter.value !== 'saved' || fromDate.value || toDate.value),
-        selected_scope: selectionFilter.value,
-        counts_only: true, rows };
+        selected_scope: selectionFilter.value, counts_only: true, rows,
+        daily_summary: dailySummary, daily_rows: dailyRows };
     }
 
     function renderDistribution() {
@@ -7090,6 +7152,22 @@
         item.append(description, selectBucket);
         return item;
       }));
+      distributionTrendRows.replaceChildren(...report.daily_rows.map(row => {
+        const item = create('li');
+        const heading = create('strong');
+        heading.textContent = `${row.date_utc} UTC · 留存 ${row.total} 份`;
+        const detail = create('span');
+        detail.textContent = `本机生成 ${row.sent} · 收到 ${row.received} · 有效 ${row.active} · 停用 ${row.inactive} · ` +
+          [...REPORT_TEMPLATES].map(([kind, definition]) => `${definition.label} ${row[kind]}`).join(' · ');
+        item.append(heading, detail);
+        return item;
+      }));
+      distributionTrendSummary.textContent = report.daily_summary.retained_dates
+        ? `${report.daily_summary.from_date_utc} 至 ${report.daily_summary.to_date_utc} UTC · ` +
+          `${report.daily_summary.retained_dates} 个有留存日期 · ${report.daily_summary.included_entries} 份本机留存码 · ` +
+          `峰值 ${report.daily_summary.peak_per_retained_date} 份（${report.daily_summary.peak_dates_utc.join('、')}）· ` +
+          `有留存日期均值 ${report.daily_summary.average_per_retained_date}。`
+        : '当前筛选没有可统计的留存日期。';
       for (const button of distributionExports.values()) button.disabled = locked || !report.rows.length;
       distributionStatus.textContent = locked ? '本机分布不可用或筛选无效；原存档保持不变。'
         : `当前筛选 ${report.filtered_entries}/${report.retained_entries} 项 · ${report.rows.length} 个非零分布单元；该报告仅汇总本机留存副本。`;
@@ -7101,13 +7179,22 @@
       if (!report.rows.length || !registryFilterState()) return;
       try {
         const started = downloadExport(format, report, 'subhub-report-share-registry-distribution', data => {
-          const columns = ['template', 'source', 'state', 'count'];
-          const rows = data.rows.map(row => columns.map(column => csvCell(row[column])).join(','));
-          return `\ufeff${['schema', 'version', 'scope', 'filtered_entries', 'retained_entries', 'filters_applied', 'selected_scope', 'counts_only', ...columns].join(',')}\r\n` +
-            rows.map(row => `${csvCell(data.schema)},${data.version},${data.scope},${data.filtered_entries},${data.retained_entries},${data.filters_applied},${data.selected_scope},${data.counts_only},${row}`).join('\r\n') + '\r\n';
+          const columns = ['row_type', 'template', 'source', 'state', 'count', 'date_utc',
+            'full', 'summary', 'risk', 'changes', 'sent', 'received', 'active', 'inactive', 'total'];
+          const rows = [
+            ...data.rows.map(row => ({ row_type: 'distribution', ...row })),
+            ...data.daily_rows.map(row => ({ row_type: 'daily_retention', ...row })),
+          ];
+          const metadata = ['schema', 'version', 'scope', 'filtered_entries', 'retained_entries',
+            'filters_applied', 'selected_scope', 'counts_only', 'daily_summary_json'];
+          return `\ufeff${[...metadata, ...columns].join(',')}\r\n` + rows.map(row => [
+            data.schema, data.version, data.scope, data.filtered_entries, data.retained_entries,
+            data.filters_applied, data.selected_scope, data.counts_only, JSON.stringify(data.daily_summary),
+            ...columns.map(column => row[column] ?? ''),
+          ].map(csvCell).join(',')).join('\r\n') + '\r\n';
         });
         distributionStatus.textContent = started
-          ? `已发起 ${format.toUpperCase()} 分布下载；只含模板、来源、状态和计数。`
+          ? `已发起 ${format.toUpperCase()} 分布及 UTC 留存日趋势下载；仅含当前筛选的分类与计数，不含备注、分享码或账号。`
           : '当前浏览器不支持文件下载。';
       } catch {
         distributionStatus.textContent = '分布统计导出失败，请检查浏览器下载权限后重试。';
@@ -7617,6 +7704,73 @@
     managementTitle.textContent = '历史批量管理';
     const managementHelp = create('p');
     managementHelp.textContent = '勾选当前保留的快照后可一次性删除；删除前需二次确认。该操作只影响本机历史，不修改趋势预设或已下载文件。';
+    const managementFilters = create('div');
+    managementFilters.className = 'source-card-history-management-filters';
+    function managementFilterSelect(kind, title, options) {
+      const label = create('label');
+      label.textContent = title;
+      const select = create('select');
+      select.className = 'input';
+      select.dataset.sourceCardRead = `comparison-history-manage-${kind}`;
+      for (const [value, text] of options) {
+        const option = create('option');
+        option.value = value;
+        option.textContent = text;
+        select.appendChild(option);
+      }
+      label.appendChild(select);
+      managementFilters.appendChild(label);
+      return select;
+    }
+    const managementSearchLabel = create('label');
+    managementSearchLabel.textContent = '本机历史名称、组名或模板查找';
+    const managementSearch = create('input');
+    managementSearch.type = 'search';
+    managementSearch.className = 'input';
+    managementSearch.value = '';
+    managementSearch.maxLength = 64;
+    managementSearch.autocomplete = 'off';
+    managementSearch.dataset.sourceCardRead = 'comparison-history-manage-search';
+    managementSearchLabel.appendChild(managementSearch);
+    managementFilters.appendChild(managementSearchLabel);
+    const managementTemplate = managementFilterSelect('template', '历史模板', [
+      ['all', '全部模板'], ...[...REPORT_TEMPLATES].map(([value, definition]) => [value, definition.label]),
+    ]);
+    managementTemplate.value = 'all';
+    const managementCoverage = managementFilterSelect('coverage', '快照覆盖', [
+      ['all', '全部覆盖状态'], ['complete', '完整评估'], ['partial', '部分评估'],
+      ['pending', '仅待评估'], ['unobserved', '无已评估组'],
+    ]);
+    managementCoverage.value = 'all';
+    const managementDateBasis = managementFilterSelect('date-basis', '日期依据', [
+      ['saved_at_utc', '本机保存 UTC 日期'], ['observed_at_utc', '快照观察 UTC 日期'],
+    ]);
+    managementDateBasis.value = 'saved_at_utc';
+    function managementDate(kind, title) {
+      const label = create('label');
+      label.textContent = title;
+      const input = create('input');
+      input.type = 'date';
+      input.className = 'input';
+      input.value = '';
+      input.dataset.sourceCardRead = `comparison-history-manage-${kind}`;
+      label.appendChild(input);
+      managementFilters.appendChild(label);
+      return input;
+    }
+    const managementFrom = managementDate('from', '开始 UTC 日期（含）');
+    const managementTo = managementDate('to', '结束 UTC 日期（含）');
+    const managementFilterClear = create('button');
+    managementFilterClear.type = 'button';
+    managementFilterClear.className = 'btn btn-ghost btn-sm';
+    managementFilterClear.dataset.sourceCardRead = 'comparison-history-manage-clear-filters';
+    managementFilterClear.textContent = '清除历史筛选';
+    managementFilters.appendChild(managementFilterClear);
+    const managementFilterSummary = create('p');
+    managementFilterSummary.className = 'source-card-history-management-filter-summary';
+    managementFilterSummary.dataset.sourceCardRead = 'comparison-history-manage-filter-summary';
+    managementFilterSummary.setAttribute('role', 'status');
+    managementFilterSummary.setAttribute('aria-live', 'polite');
     const managementChoices = create('div');
     managementChoices.className = 'source-card-history-management-choices';
     managementChoices.dataset.sourceCardRead = 'comparison-history-manage-choices';
@@ -7630,7 +7784,7 @@
     managementSelectAll.type = 'button';
     managementSelectAll.className = 'btn btn-ghost btn-sm';
     managementSelectAll.dataset.sourceCardRead = 'comparison-history-manage-select-all';
-    managementSelectAll.textContent = '选择全部历史';
+    managementSelectAll.textContent = '选择当前筛选历史';
     const managementClear = create('button');
     managementClear.type = 'button';
     managementClear.className = 'btn btn-ghost btn-sm';
@@ -7647,7 +7801,8 @@
     managementCancel.dataset.sourceCardRead = 'comparison-history-manage-cancel';
     managementCancel.textContent = '取消删除';
     managementActions.append(managementSelectAll, managementClear, managementDelete, managementCancel);
-    management.append(managementTitle, managementHelp, managementChoices, managementStatus, managementActions);
+    management.append(managementTitle, managementHelp, managementFilters, managementFilterSummary,
+      managementChoices, managementStatus, managementActions);
     const remove = create('button');
     remove.type = 'button';
     remove.className = 'btn btn-ghost btn-sm';
@@ -8514,15 +8669,72 @@
       return entries.filter(entry => managedNames.has(entry.name));
     }
 
+    function historyManagementFilterData() {
+      const template = managementTemplate.value;
+      const coverage = managementCoverage.value;
+      const dateBasis = managementDateBasis.value;
+      const from = historyDateValue(managementFrom.value);
+      const to = historyDateValue(managementTo.value);
+      const query = managementSearch.value.trim().normalize('NFC').toLocaleLowerCase();
+      const validQuery = query.length <= 64 && !/[\u0000-\u001f\u007f]/.test(query);
+      const validTemplate = template === 'all' || REPORT_TEMPLATES.has(template);
+      const validCoverage = ['all', 'complete', 'partial', 'pending', 'unobserved'].includes(coverage);
+      const validDateBasis = ['saved_at_utc', 'observed_at_utc'].includes(dateBasis);
+      const validDates = !Number.isNaN(from) && !Number.isNaN(to) &&
+        !(from !== null && to !== null && from > to);
+      managementSearch.setAttribute('aria-invalid', String(!validQuery));
+      managementDateBasis.setAttribute('aria-invalid', String(!validDateBasis));
+      managementFrom.setAttribute('aria-invalid', String(Number.isNaN(from) || from !== null && to !== null && from > to));
+      managementTo.setAttribute('aria-invalid', String(Number.isNaN(to) || from !== null && to !== null && from > to));
+      return validQuery && validTemplate && validCoverage && validDateBasis && validDates
+        ? { template, coverage, dateBasis, from, to, query } : null;
+    }
+
+    function historyManagementMatches(entry, filters) {
+      if (filters.template !== 'all' && entry.template !== filters.template) return false;
+      const coverage = historyCoverage(entry);
+      if (filters.coverage !== 'all' && coverage.state !== filters.coverage) return false;
+      if (filters.from !== null || filters.to !== null) {
+        const rawTime = filters.dateBasis === 'saved_at_utc' ? entry.saved_at_utc : entry.current.observed_at_utc;
+        const timestamp = Date.parse(rawTime || '');
+        if (!Number.isFinite(timestamp) || filters.from !== null && timestamp < filters.from ||
+            filters.to !== null && timestamp >= filters.to + DAY) return false;
+      }
+      if (filters.query) {
+        const templateName = REPORT_TEMPLATES.get(entry.template)?.label || '';
+        const text = [entry.name, templateName, entry.saved_at_utc, entry.current.observed_at_utc || '',
+          ...entry.groups.map(group => group.group)].join(' ').normalize('NFC').toLocaleLowerCase();
+        if (!filters.query.split(/\s+/).every(word => text.includes(word))) return false;
+      }
+      return true;
+    }
+
     function renderHistoryManagement(message = '') {
       const locked = !current() || !key || snapshot === undefined;
       const retainedNames = new Set(entries.map(entry => entry.name));
       for (const selectedName of managedNames) if (!retainedNames.has(selectedName)) managedNames.delete(selectedName);
       const selected = selectedManagedEntries();
-      managementChoices.replaceChildren(...entries.map(entry => {
+      const filters = historyManagementFilterData();
+      const visibleEntries = filters ? entries.filter(entry => historyManagementMatches(entry, filters)) : [];
+      const selectedVisible = visibleEntries.filter(entry => managedNames.has(entry.name)).length;
+      const selectedHidden = selected.length - selectedVisible;
+      const unknownDates = filters?.dateBasis === 'observed_at_utc' && (filters.from !== null || filters.to !== null)
+        ? entries.filter(entry => !Number.isFinite(Date.parse(entry.current.observed_at_utc || ''))).length : 0;
+      managementFilterSummary.textContent = !filters
+        ? '历史筛选值无效；列表为空，不能选择筛选结果。修正或清除日期与条件后重试。'
+        : `显示 ${visibleEntries.length}/${entries.length} 份 · 当前已选择 ${selected.length} 份（可见 ${selectedVisible}、筛选隐藏 ${selectedHidden}）。选择匹配项会追加到既有选择，筛选不会清除隐藏项。` +
+          (unknownDates ? ` ${unknownDates} 份观察时间未知且不会匹配日期范围。` : '');
+      const filtersLocked = locked || !entries.length;
+      managementSearch.disabled = managementTemplate.disabled = managementCoverage.disabled = managementDateBasis.disabled =
+        managementFrom.disabled = managementTo.disabled = filtersLocked;
+      const filtersChanged = Boolean(managementSearch.value || managementTemplate.value !== 'all' ||
+        managementCoverage.value !== 'all' || managementDateBasis.value !== 'saved_at_utc' || managementFrom.value || managementTo.value);
+      managementFilterClear.disabled = filtersLocked || !filtersChanged;
+      managementChoices.replaceChildren(...visibleEntries.map(entry => {
         const label = create('label');
         const checkbox = create('input');
         checkbox.type = 'checkbox';
+        checkbox.disabled = locked || !filters;
         checkbox.checked = managedNames.has(entry.name);
         checkbox.dataset.sourceCardRead = 'comparison-history-manage-pick';
         checkbox.value = entry.name;
@@ -8532,6 +8744,7 @@
           if (checkbox.checked) managedNames.add(entry.name);
           else managedNames.delete(entry.name);
           renderHistoryManagement();
+          [...managementChoices.querySelectorAll('input')].find(input => input.value === entry.name)?.focus();
         });
         const text = create('span');
         const coverage = historyCoverage(entry);
@@ -8540,14 +8753,15 @@
         label.append(checkbox, text);
         return label;
       }));
-      managementSelectAll.disabled = locked || !entries.length || selected.length === entries.length;
+      managementSelectAll.disabled = locked || !filters || !visibleEntries.length || selectedVisible === visibleEntries.length;
       managementClear.disabled = locked || !selected.length;
-      managementDelete.disabled = locked || !selected.length;
+      managementDelete.disabled = locked || !filters || !selected.length;
       managementDelete.textContent = pendingManagement ? '确认删除所选历史' : '删除所选历史';
       managementCancel.hidden = managementCancel.disabled = !pendingManagement;
       managementStatus.textContent = locked ? '历史当前不可读取或账号不可用；不会覆盖旧数据。'
         : message || (pendingManagement ? `待删除 ${selected.length} 份历史；再次确认后仅影响本机留存。按 Esc 可取消。`
-          : `已选择 ${selected.length}/${entries.length} 份历史；最多保留 ${REPORT_COMPARISON_HISTORY_LIMIT} 份。`);
+          : filters ? `批量管理范围 ${visibleEntries.length}/${entries.length} 份 · 已选择 ${selected.length} 份，其中 ${selectedHidden} 份被当前筛选隐藏。删除仍作用于全部已选项；确认前请核对选择。最多保留 ${REPORT_COMPARISON_HISTORY_LIMIT} 份。`
+            : '筛选无效；批量删除已锁定，原选择保留。');
     }
 
     function validTrendPresetList(value) {
@@ -9498,22 +9712,56 @@
       if (!entries.length || ![7, 30].includes(days) || filter !== 'all' && !REPORT_TEMPLATES.has(filter)) return null;
       const end = Math.floor(Math.max(...entries.map(entry => Date.parse(entry.saved_at_utc))) / DAY) * DAY;
       const start = end - (days - 1) * DAY;
+      const currentEnd = end + DAY;
+      const previousStart = start - days * DAY;
       const rows = Array.from({ length: days }, (_, index) => ({
         date_utc: new Date(start + index * DAY).toISOString().slice(0, 10), full: 0, summary: 0, risk: 0, changes: 0, total: 0,
       }));
       const dates = new Map(rows.map(row => [row.date_utc, row]));
       let outside = 0;
+      const matchingEntries = [];
       for (const entry of entries) {
         if (filter !== 'all' && entry.template !== filter) continue;
+        matchingEntries.push(entry);
         const row = dates.get(entry.saved_at_utc.slice(0, 10));
         if (!row) { outside++; continue; }
         row[entry.template]++;
         row.total++;
       }
-      return { schema: 'subhub.report-template-retention-trend.v1', version: 1, window_days: days, template: filter,
+      const templateCounts = sourceRows => Object.fromEntries([...REPORT_TEMPLATES.keys()].map(template =>
+        [template, sourceRows.filter(entry => entry.template === template).length]));
+      const periodSummary = (from, until) => {
+        const periodEntries = matchingEntries.filter(entry => {
+          const time = Date.parse(entry.saved_at_utc);
+          return time >= from && time < until;
+        });
+        const retainedDates = new Set(periodEntries.map(entry => entry.saved_at_utc.slice(0, 10)));
+        const counts = templateCounts(periodEntries);
+        return { from_date_utc: new Date(from).toISOString().slice(0, 10),
+          to_date_utc: new Date(until - DAY).toISOString().slice(0, 10),
+          retained_snapshots: periodEntries.length, retained_dates: retainedDates.size,
+          dates_without_retained_snapshots: days - retainedDates.size, template_counts: counts,
+          total: Object.values(counts).reduce((sum, count) => sum + count, 0) };
+      };
+      const previousPeriod = periodSummary(previousStart, start);
+      const currentPeriod = periodSummary(start, currentEnd);
+      const deltaCounts = Object.fromEntries([...REPORT_TEMPLATES.keys()].map(template =>
+        [template, currentPeriod.template_counts[template] - previousPeriod.template_counts[template]]));
+      const percentChanges = Object.fromEntries([...REPORT_TEMPLATES.keys()].map(template => [template,
+        previousPeriod.template_counts[template] > 0
+          ? Math.round((currentPeriod.template_counts[template] - previousPeriod.template_counts[template]) /
+            previousPeriod.template_counts[template] * 10000) / 100 : null]));
+      const comparisonDelta = currentPeriod.total - previousPeriod.total;
+      const comparisonPercent = previousPeriod.total > 0
+        ? Math.round(comparisonDelta / previousPeriod.total * 10000) / 100 : null;
+      return { schema: 'subhub.report-template-retention-trend.v2', version: 2, window_days: days, template: filter,
         start_date_utc: rows[0].date_utc, end_date_utc: rows.at(-1).date_utc,
         retained_snapshots: entries.length, included_snapshots: rows.reduce((sum, row) => sum + row.total, 0),
-        matching_outside_window: outside, rows };
+        matching_outside_window: outside, period_comparison: { window_days: days,
+          definition: '相邻 UTC 日窗内当前仍留存的本机快照数量对照；缺少留存日期不代表零次分享或没有使用',
+          previous: previousPeriod, current: currentPeriod,
+          changes: { total: comparisonDelta, percentage: comparisonPercent, template_counts: deltaCounts,
+            template_percentage_changes: percentChanges } }, rows };
     }
 
     function renderTemplateTrend() {
@@ -9548,7 +9796,12 @@
         return item;
       }));
       const label = data.template === 'all' ? '全部模板' : REPORT_TEMPLATES.get(data.template).label;
-      templateTrendStatus.textContent = `${data.start_date_utc} 至 ${data.end_date_utc} UTC · ${label} · 窗口内 ${data.included_snapshots} 份，窗口外 ${data.matching_outside_window} 份。本机总留存 ${data.retained_snapshots}/${REPORT_COMPARISON_HISTORY_LIMIT} 份；零值表示该日无匹配留存，不代表未使用。`;
+      const comparison = data.period_comparison;
+      const change = comparison.changes.percentage === null ? '百分比不可计算（前期基线为 0）'
+        : `变化 ${comparison.changes.total > 0 ? '+' : ''}${comparison.changes.total} 份（${comparison.changes.percentage > 0 ? '+' : ''}${comparison.changes.percentage}%）`;
+      templateTrendStatus.textContent = `${data.start_date_utc} 至 ${data.end_date_utc} UTC · ${label} · 窗口内 ${data.included_snapshots} 份，窗口外 ${data.matching_outside_window} 份。本机总留存 ${data.retained_snapshots}/${REPORT_COMPARISON_HISTORY_LIMIT} 份；零值表示该日无匹配留存，不代表未使用。` +
+        ` 相邻等长周期 ${comparison.previous.from_date_utc} 至 ${comparison.previous.to_date_utc}（留存 ${comparison.previous.retained_snapshots} 份，${comparison.previous.retained_dates}/${data.window_days} 日有留存）→ ` +
+        `${comparison.current.from_date_utc} 至 ${comparison.current.to_date_utc}（留存 ${comparison.current.retained_snapshots} 份，${comparison.current.retained_dates}/${data.window_days} 日有留存），${change}。缺失留存日不补零，也不代表无分享活动。`;
     }
 
     function exportTemplateTrend(format, button) {
@@ -9557,11 +9810,27 @@
       if (!data?.included_snapshots) return;
       try {
         const started = downloadExport(format, data, 'subhub-report-template-trend', report => {
-          const columns = ['date_utc', 'full', 'summary', 'risk', 'changes', 'total'];
+          const columns = ['date_utc', 'full', 'summary', 'risk', 'changes', 'total',
+            'previous_from_date_utc', 'previous_to_date_utc', 'previous_retained_snapshots', 'previous_retained_dates',
+            'previous_dates_without_retained_snapshots', 'previous_template_counts_json',
+            'current_from_date_utc', 'current_to_date_utc', 'current_retained_snapshots', 'current_retained_dates',
+            'current_dates_without_retained_snapshots', 'current_template_counts_json', 'change_total',
+            'change_percentage', 'template_count_changes_json', 'template_percentage_changes_json'];
+          const comparison = report.period_comparison;
           return `\ufefftemplate,window_days,${columns.join(',')}\r\n${report.rows.map(row =>
-            [report.template, report.window_days, ...columns.map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+            [report.template, report.window_days,
+              ...columns.slice(0, 6).map(column => row[column]),
+              comparison.previous.from_date_utc, comparison.previous.to_date_utc,
+              comparison.previous.retained_snapshots, comparison.previous.retained_dates,
+              comparison.previous.dates_without_retained_snapshots, JSON.stringify(comparison.previous.template_counts),
+              comparison.current.from_date_utc, comparison.current.to_date_utc,
+              comparison.current.retained_snapshots, comparison.current.retained_dates,
+              comparison.current.dates_without_retained_snapshots, JSON.stringify(comparison.current.template_counts),
+              comparison.changes.total, comparison.changes.percentage,
+              JSON.stringify(comparison.changes.template_counts), JSON.stringify(comparison.changes.template_percentage_changes),
+            ].map(csvCell).join(',')).join('\r\n')}\r\n`;
         });
-        templateTrendStatus.textContent = started ? '已发起模板留存趋势下载，仅包含日期、模板类型和数量。' : '当前浏览器不支持下载。';
+        templateTrendStatus.textContent = started ? '已发起模板留存趋势下载，包含当前筛选的逐日数量与前后等长 UTC 留存对照；不包含名称或健康数据。' : '当前浏览器不支持下载。';
       } catch {
         templateTrendStatus.textContent = '模板趋势导出失败，请检查下载权限后重试。';
       }
@@ -10252,12 +10521,34 @@
     compareSeries.addEventListener('click', renderHistorySeries);
     seriesJson.addEventListener('click', () => exportHistorySeries('json'));
     seriesCsv.addEventListener('click', () => exportHistorySeries('csv'));
-    managementSelectAll.addEventListener('click', () => {
-      if (!ready(managementSelectAll)) return;
-      managedNames.clear();
-      for (const entry of entries) managedNames.add(entry.name);
+    for (const control of [managementSearch, managementTemplate, managementCoverage, managementDateBasis,
+      managementFrom, managementTo]) {
+      for (const eventName of control === managementSearch ? ['input', 'change'] : ['change', 'input']) {
+        control.addEventListener(eventName, () => {
+          if (!ready(control)) return;
+          pendingManagement = '';
+          renderHistoryManagement();
+          control.focus();
+        });
+      }
+    }
+    managementFilterClear.addEventListener('click', () => {
+      if (!ready(managementFilterClear)) return;
+      managementSearch.value = '';
+      managementTemplate.value = managementCoverage.value = 'all';
+      managementDateBasis.value = 'saved_at_utc';
+      managementFrom.value = managementTo.value = '';
       pendingManagement = '';
-      renderHistoryManagement('已选择全部当前留存历史。');
+      renderHistoryManagement('已清除本机历史筛选；批量选择保持不变。');
+      managementSearch.focus();
+    });
+    managementSelectAll.addEventListener('click', () => {
+      const filters = historyManagementFilterData();
+      if (!ready(managementSelectAll) || !filters) return;
+      const visibleEntries = entries.filter(entry => historyManagementMatches(entry, filters));
+      for (const entry of visibleEntries) managedNames.add(entry.name);
+      pendingManagement = '';
+      renderHistoryManagement(`已选择当前筛选的 ${visibleEntries.length} 份历史；筛选隐藏的既有选择保留。`);
     });
     managementClear.addEventListener('click', () => {
       if (!ready(managementClear)) return;
