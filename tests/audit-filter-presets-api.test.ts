@@ -342,6 +342,46 @@ test('preset batch deletion requires admin confirmation and uses one optimistic 
     confirmed: false })).status, 400);
 });
 
+test('preset batch creation is confirmed, admin-only and filters statistics by selected IDs and dimensions', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  const presets = [
+    { id: 'server-errors', name: 'Server errors', filters: { statusClass: '5xx' } },
+    { id: 'window-errors', name: 'Window errors', filters: { outcome: 'failed', lookbackDays: 2 } },
+  ];
+  const command = { action: 'create-many', expectedStateRevision: 0, confirmed: true, presets };
+  assert.equal((await user.request('/api/audit/filter-presets', command)).status, 403);
+  assert.equal((await admin.request('/api/audit/filter-presets', { ...command, confirmed: false })).status, 400);
+  const created = await admin.request('/api/audit/filter-presets', command);
+  assert.equal(created.status, 200);
+  const createdBody = await created.json() as any;
+  assert.equal(createdBody.state.revision, 1);
+  assert.deepEqual(createdBody.result.created.map((preset: any) => [preset.id, preset.revision]), [
+    ['server-errors', 1], ['window-errors', 1],
+  ]);
+  const duplicate = await admin.request('/api/audit/filter-presets', { action: 'create-many',
+    expectedStateRevision: 1, confirmed: true, presets: [presets[0], { ...presets[1], id: 'server-errors' }] });
+  assert.equal(duplicate.status, 400);
+  const afterDuplicate = await (await admin.read('/api/audit/filter-presets')).json() as any;
+  assert.equal(afterDuplicate.state.revision, 1);
+  assert.deepEqual(afterDuplicate.state.presets.map((preset: any) => preset.id), ['server-errors', 'window-errors']);
+
+  const selected = await admin.read('/api/audit/filter-presets/statistics?presetId=server-errors&presetId=window-errors&requires=status&excludes=window');
+  assert.equal(selected.status, 200);
+  const report = await selected.json() as any;
+  assert.deepEqual(report.statistics.map((item: any) => item.id), ['server-errors']);
+  assert.deepEqual(report.filters.presetIds, ['server-errors', 'window-errors']);
+  assert.deepEqual(report.filters.requires, ['status']);
+  assert.deepEqual(report.filters.excludes, ['window']);
+  const selectedCsv = await admin.read('/api/audit/filter-presets/statistics?presetId=server-errors&presetId=window-errors&requires=status&excludes=window&format=csv');
+  assert.equal(selectedCsv.status, 200);
+  const selectedCsvText = await selectedCsv.text();
+  assert.match(selectedCsvText, /server-errors/);
+  assert.doesNotMatch(selectedCsvText, /failed-imports/);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?presetId=server-errors&presetId=server-errors')).status, 400);
+  assert.equal((await admin.read('/api/audit/filter-presets/statistics?requires=action&excludes=action')).status, 400);
+});
+
 test('share management enforces confirmed all-target revisions, returns sanitized metadata and audits batch changes', async () => {
   const admin = fixture('admin');
   const path = '/api/audit/filter-presets/shares';

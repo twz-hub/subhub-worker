@@ -94,6 +94,40 @@ test('managed statistics views produce deterministic redacted and daily-only pro
   assert.throws(() => auditTrendProfileStatisticsDownload(input, 'json', 'compact' as 'full'), /导出内容无效/);
 });
 
+test('anomaly assessments remain visible in JSON, NDJSON and CSV statistics views', () => {
+  const base = report();
+  const anomaly = { previousPeriod: '2026-12-14', currentPeriod: '2026-12-15', outcome: 'failed',
+    previousEntries: 10, currentEntries: 10, previousRatePercentage: 0, currentRatePercentage: 80,
+    changePercentagePoints: 80, direction: 'spike' };
+  const assessment = { direction: 'any', outcome: 'failed', thresholdPercentagePoints: 50,
+    minEntries: 5, evaluatedPairs: 1,
+    skippedPairs: { missingDay: 0, incompleteEvidence: 1, insufficientSamples: 2 } };
+  const input = { ...base, statistics: base.statistics.map(profile => ({ ...profile,
+    anomalies: [anomaly], anomalyAssessment: assessment })) };
+  const formats = ['json', 'ndjson', 'csv'] as const;
+  for (const view of ['full', 'summary', 'daily'] as const) {
+    const expectedProfile = JSON.parse(auditTrendProfileStatisticsDownload(input, 'json', view).text).statistics[0];
+    assert.deepEqual(expectedProfile.anomalies, [anomaly]);
+    assert.deepEqual(expectedProfile.anomalyAssessment, assessment);
+    for (const format of formats) {
+      const download = auditTrendProfileStatisticsDownload(input, format, view);
+      if (format === 'json') continue;
+      if (format === 'ndjson') {
+        const profile = download.text.trimEnd().split('\n').map(line => JSON.parse(line))
+          .find(record => record.type === 'profile');
+        assert.deepEqual(profile.anomalies, expectedProfile.anomalies);
+        assert.deepEqual(profile.anomalyAssessment, expectedProfile.anomalyAssessment);
+        continue;
+      }
+      const rows = parseCsv(download.text);
+      const profileRow = rows.find(row => row[0] === 'profile')!;
+      const columns = rows[0];
+      assert.deepEqual(JSON.parse(profileRow[columns.indexOf('anomalies')]), expectedProfile.anomalies);
+      assert.deepEqual(JSON.parse(profileRow[columns.indexOf('anomaly_assessment')]), expectedProfile.anomalyAssessment);
+    }
+  }
+});
+
 test('batch statistics exports preserve the distinct-event union and integrity projection', () => {
   const state = updateAuditTrendProfiles(null, { action: 'create', expectedStateRevision: 0,
     id: 'batch-profile', name: 'Batch profile', query: { bucket: 'day', periods: 2 } }, now - 1000)!.state;

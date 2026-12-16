@@ -121,6 +121,10 @@ export interface AuditTrendProfileStatisticsQuery {
   trendFilter: AuditTrendProfileStatisticsTrendFilter | null;
   trendMetric: AuditTrendProfileOutcome | null;
   trendMethod: AuditTrendProfileTrendMethod;
+  anomalyDirection: AuditTrendProfileAnomalyDirection | null;
+  anomalyOutcome: AuditTrendProfileOutcome;
+  anomalyThresholdPercentagePoints: number;
+  anomalyMinEntries: number;
   profileIds: string[] | null;
   minMatchingEntries: number | null;
   maxMatchingEntries: number | null;
@@ -141,6 +145,26 @@ export interface AuditTrendProfileStatisticsQuery {
 
 export type AuditTrendProfileOutcome = 'success' | 'rejected' | 'failed';
 export type AuditTrendProfileTrendMethod = 'endpoints' | 'split-average';
+export type AuditTrendProfileAnomalyDirection = 'spike' | 'drop' | 'any';
+
+export interface AuditTrendProfileAnomaly {
+  previousPeriod: string;
+  currentPeriod: string;
+  outcome: AuditTrendProfileOutcome;
+  previousEntries: number;
+  currentEntries: number;
+  previousRatePercentage: number;
+  currentRatePercentage: number;
+  changePercentagePoints: number;
+  direction: 'spike' | 'drop';
+}
+
+export interface AuditTrendProfileAnomalyOptions {
+  direction: AuditTrendProfileAnomalyDirection;
+  outcome: AuditTrendProfileOutcome;
+  thresholdPercentagePoints: number;
+  minEntries: number;
+}
 
 export interface AuditTrendProfileBatchStatisticsQuery {
   days: number;
@@ -231,7 +255,7 @@ export function parseAuditTrendProfileStatisticsDays(params: URLSearchParams): n
 
 export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): AuditTrendProfileStatisticsQuery {
   const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints', 'trendMetric', 'profileId',
-    'trendMethod',
+    'trendMethod', 'anomalyDirection', 'anomalyOutcome', 'anomalyThresholdPercentagePoints', 'anomalyMinEntries',
     'minMatchingEntries', 'maxMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
     'minFailureRatePercentage', 'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
   let invalidParam = false;
@@ -257,6 +281,16 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   }
   const methodValue = params.get('trendMethod') ?? 'endpoints';
   if (methodValue !== 'endpoints' && methodValue !== 'split-average') invalid('审计趋势档案趋势分析方法无效');
+  const anomalyDirectionValue = params.get('anomalyDirection');
+  const anomalyOutcomeValue = params.get('anomalyOutcome') ?? 'failed';
+  const anomalyThresholdValue = params.get('anomalyThresholdPercentagePoints') ?? '20';
+  const anomalyMinEntriesValue = params.get('anomalyMinEntries') ?? '5';
+  if (anomalyDirectionValue !== null && !['spike', 'drop', 'any'].includes(anomalyDirectionValue) ||
+      anomalyOutcomeValue !== 'success' && anomalyOutcomeValue !== 'rejected' && anomalyOutcomeValue !== 'failed' ||
+      !/^(?:[1-9]\d?|100)$/.test(anomalyThresholdValue) ||
+      !/^(?:[1-9]\d{0,2})$/.test(anomalyMinEntriesValue) || Number(anomalyMinEntriesValue) > 200 ||
+      anomalyDirectionValue === null && (params.has('anomalyOutcome') || params.has('anomalyThresholdPercentagePoints') ||
+        params.has('anomalyMinEntries'))) invalid('审计趋势档案异常筛选无效');
   const profileIdValues = params.getAll('profileId');
   if (profileIdValues.length > AUDIT_TREND_PROFILE_LIMITS.profiles || profileIdValues.some(value => !idPattern.test(value)) ||
       new Set(profileIdValues).size !== profileIdValues.length) invalid('审计趋势档案统计编号筛选无效');
@@ -317,6 +351,9 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   return { days, trendFilter: directionValue === null ? null : {
     direction: directionValue as AuditTrendProfileStatisticsDirection, thresholdPercentagePoints,
   }, trendMetric: metricValue as AuditTrendProfileOutcome | null, trendMethod: methodValue as AuditTrendProfileTrendMethod,
+  anomalyDirection: anomalyDirectionValue as AuditTrendProfileAnomalyDirection | null,
+  anomalyOutcome: anomalyOutcomeValue as AuditTrendProfileOutcome,
+  anomalyThresholdPercentagePoints: Number(anomalyThresholdValue), anomalyMinEntries: Number(anomalyMinEntriesValue),
   profileIds: profileIdValues.length === 0 ? null : profileIdValues,
   minMatchingEntries, maxMatchingEntries, minSuccessEntries, minRejectedEntries, minFailedEntries, minFailureRatePercentage,
   statusClass: statusClassValue as AuditTrendProfileStatisticsQuery['statusClass'], minStatusEntries,
@@ -1097,12 +1134,26 @@ export function limitAuditTrendProfileStatisticsDays(
   statistics: ReturnType<typeof auditTrendProfileStatistics>, days: number,
   trendFilter: AuditTrendProfileStatisticsTrendFilter | null = null, trendMetric: AuditTrendProfileOutcome | null = null,
   trendMethod: AuditTrendProfileTrendMethod = 'endpoints',
+  anomaly: AuditTrendProfileAnomalyOptions | null = null,
+  nowMs = Date.now(),
 ): ReturnType<typeof auditTrendProfileStatistics> & { trendFilter?: AuditTrendProfileStatisticsTrendFilter;
-  statistics: Array<ReturnType<typeof auditTrendProfileStatistics>['statistics'][number] & { trendEvaluation?: AuditTrendProfileTrendEvaluation }> } {
+  statistics: Array<ReturnType<typeof auditTrendProfileStatistics>['statistics'][number] & {
+    trendEvaluation?: AuditTrendProfileTrendEvaluation;
+    anomalies?: AuditTrendProfileAnomaly[];
+    anomalyAssessment?: { direction: AuditTrendProfileAnomalyDirection; outcome: AuditTrendProfileOutcome;
+      thresholdPercentagePoints: number; minEntries: number; evaluatedPairs: number;
+      skippedPairs: { missingDay: number; incompleteEvidence: number; insufficientSamples: number } };
+  }> } {
   validateStatisticsDays(days);
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000) invalid('审计趋势档案统计时间无效');
   if (trendFilter !== null && (!trendFilter || !['rising', 'falling', 'stable', 'unknown'].includes(trendFilter.direction) ||
       !Number.isSafeInteger(trendFilter.thresholdPercentagePoints) || trendFilter.thresholdPercentagePoints < 0 ||
       trendFilter.thresholdPercentagePoints > 100)) invalid('审计趋势档案趋势筛选无效');
+  if (anomaly !== null && (!anomaly || !['spike', 'drop', 'any'].includes(anomaly.direction) ||
+      !['success', 'rejected', 'failed'].includes(anomaly.outcome) ||
+      !Number.isSafeInteger(anomaly.thresholdPercentagePoints) || anomaly.thresholdPercentagePoints < 1 ||
+      anomaly.thresholdPercentagePoints > 100 || !Number.isSafeInteger(anomaly.minEntries) ||
+      anomaly.minEntries < 1 || anomaly.minEntries > 200)) invalid('审计趋势档案异常筛选无效');
   type StatisticsEntry = ReturnType<typeof auditTrendProfileStatistics>['statistics'][number] &
     { trendEvaluation?: AuditTrendProfileTrendEvaluation };
   const evaluated: StatisticsEntry[] = statistics.statistics.map(profile => {
@@ -1115,14 +1166,54 @@ export function limitAuditTrendProfileStatisticsDays(
       window: { ...profile.dailyTrend.window, periods: series.length, from: first.from, through: last.through },
       series, totals, partial: series.some(row => row.partial),
       coverage: { ...profile.dailyTrend.coverage, matchedEntries: totals.total } };
-    if (trendFilter === null && trendMetric === null && trendMethod === 'endpoints') return { ...profile, dailyTrend };
-    const trendEvaluation = evaluateAuditTrendProfileDailyTrend(dailyTrend,
-      trendFilter?.thresholdPercentagePoints ?? 0, trendMetric ?? 'failed', trendMethod);
-    return { ...profile, dailyTrend, trendEvaluation };
+    const trendEvaluation = trendFilter === null && trendMetric === null && trendMethod === 'endpoints' ? undefined :
+      evaluateAuditTrendProfileDailyTrend(dailyTrend, trendFilter?.thresholdPercentagePoints ?? 0,
+        trendMetric ?? 'failed', trendMethod);
+    const anomalies = anomaly === null ? null : evaluateAdjacentDayAnomalies(series, anomaly, nowMs);
+    return { ...profile, dailyTrend, ...(trendEvaluation ? { trendEvaluation } : {}),
+      ...(anomalies === null ? {} : { anomalies: anomalies.matches, anomalyAssessment: anomalies.assessment }) };
   });
   const result = trendFilter === null ? evaluated : evaluated.filter(profile =>
     profile.trendEvaluation?.direction === trendFilter.direction);
   return { ...statistics, ...(trendFilter === null ? {} : { trendFilter: { ...trendFilter } }), statistics: result };
+}
+
+function evaluateAdjacentDayAnomalies(series: Array<AuditTrendBucketRow & { partial: boolean }>,
+  options: AuditTrendProfileAnomalyOptions, nowMs: number) {
+  const anomalies: AuditTrendProfileAnomaly[] = [];
+  const skippedPairs = { missingDay: 0, incompleteEvidence: 0, insufficientSamples: 0 };
+  let evaluatedPairs = 0;
+  for (let index = 1; index < series.length; index++) {
+    const previous = series[index - 1];
+    const current = series[index];
+    if (Date.parse(current.from) - Date.parse(previous.from) !== 86_400_000) {
+      skippedPairs.missingDay++;
+      continue;
+    }
+    if (previous.partial || current.partial || Date.parse(previous.through) > nowMs || Date.parse(current.through) > nowMs) {
+      skippedPairs.incompleteEvidence++;
+      continue;
+    }
+    if (previous.total < options.minEntries || current.total < options.minEntries) {
+      skippedPairs.insufficientSamples++;
+      continue;
+    }
+    evaluatedPairs++;
+    const previousRate = previous.byOutcome[options.outcome] / previous.total * 100;
+    const currentRate = current.byOutcome[options.outcome] / current.total * 100;
+    const previousRatePercentage = roundedPercentage(previousRate);
+    const currentRatePercentage = roundedPercentage(currentRate);
+    const changePercentagePoints = roundedPercentage(currentRate - previousRate);
+    const direction = changePercentagePoints >= options.thresholdPercentagePoints ? 'spike' :
+      changePercentagePoints <= -options.thresholdPercentagePoints ? 'drop' : null;
+    if (direction === null || options.direction !== 'any' && options.direction !== direction) continue;
+    anomalies.push({ previousPeriod: previous.period, currentPeriod: current.period, outcome: options.outcome,
+      previousEntries: previous.total, currentEntries: current.total, previousRatePercentage, currentRatePercentage,
+      changePercentagePoints, direction });
+  }
+  return { matches: anomalies, assessment: { direction: options.direction, outcome: options.outcome,
+    thresholdPercentagePoints: options.thresholdPercentagePoints, minEntries: options.minEntries,
+    evaluatedPairs, skippedPairs } };
 }
 
 type SelectableTrendProfileStatistics = {

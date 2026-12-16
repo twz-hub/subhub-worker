@@ -162,6 +162,10 @@ test('export format sets normalize to canonical order and filter comparisons and
   assert.deepEqual(report.comparison?.current, report.summary);
   assert.deepEqual(report.comparison?.previous, { attempts: 2, completed: 1, rejected: 1, selectedCount: 6,
     bytes: 2048, averageDurationMs: 22 });
+  assert.deepEqual(report.comparison?.byFormat.map(row => [row.format, row.current.attempts, row.previous.attempts,
+    row.delta?.attempts]), [['clash', 1, 0, 1], ['singbox', 1, 2, -1]]);
+  assert.deepEqual(report.comparison?.daily.map(row => [row.period, row.current.summary.attempts,
+    row.previous.summary.attempts, row.delta?.attempts]), [[1, 2, 2, 0]]);
   assert.deepEqual(report.statistics.groups?.map(row => [row.key, row.attempts]), [['clash', 1], ['singbox', 1]]);
   assert.deepEqual(report.entries, []);
   assert.deepEqual(report.daily, []);
@@ -223,6 +227,10 @@ test('exact UTC report windows filter inclusively and compare the preceding equa
   assert.deepEqual(report.window, { from: '2026-06-19', through: '2026-06-20', days: 2,
     fromAt: '2026-06-19T11:00:00.000Z', throughAt: '2026-06-20T10:00:00.000Z' });
   assert.equal(report.daily.reduce((total, row) => total + row.attempts, 0), 2);
+  assert.equal(report.comparison?.daily.length, 2);
+  assert.ok(report.comparison?.daily.every(row =>
+    Date.parse(row.current.through) - Date.parse(row.current.from) ===
+      Date.parse(row.previous.through) - Date.parse(row.previous.from)));
   assert.throws(() => exportExecutionHistoryView(state, query, through - 1), /查询无效/);
 });
 
@@ -250,6 +258,44 @@ test('summary scopes and previous-window comparison export complete real aggrega
   for (const query of ['compare=last', 'scope=xml', 'compare=previous&before=2', 'scope=full&scope=summary']) {
     assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(query)), /查询无效/);
   }
+});
+
+test('comparison daily and per-format slices agree across formats and suppress incomplete deltas', () => {
+  const previousDay = Date.UTC(2026, 5, 19);
+  let state: unknown = null;
+  state = append(state, completed, previousDay + 60 * 60_000);
+  state = append(state, rejected, previousDay + 2 * 60 * 60_000);
+  state = append(state, { ...completed, format: 'clash', selectedCount: 3 }, Date.UTC(2026, 5, 20) + 60 * 60_000);
+  state = append(state, { ...rejected, format: 'singbox', selectedCount: 1 }, Date.UTC(2026, 5, 20) + 2 * 60 * 60_000);
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&compare=previous&scope=summary&exportFormats=clash,singbox'));
+  const json = JSON.parse(exportExecutionHistoryDownload(state, query, now).text);
+  const ndjson = exportExecutionHistoryDownload(state, { ...query, format: 'ndjson' }, now).text.trimEnd()
+    .split('\n').map(line => JSON.parse(line));
+  const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text.slice(1)
+    .trimEnd().split('\r\n').map(parseCsvRow);
+  const csvHeaders = csv[0];
+  const csvMetadata = csv[1];
+  assert.deepEqual(ndjson[0].comparison, json.comparison);
+  assert.deepEqual(JSON.parse(csvMetadata[csvHeaders.indexOf('comparison')]), json.comparison);
+  assert.deepEqual(json.comparison.byFormat.map((row: any) => [row.format, row.current.attempts, row.previous.attempts,
+    row.delta.attempts]), [['clash', 1, 1, 0], ['singbox', 1, 1, 0]]);
+  assert.equal(json.comparison.daily.length, 1);
+  assert.equal(json.comparison.daily[0].current.summary.attempts, 2);
+  assert.equal(json.comparison.daily[0].previous.summary.attempts, 2);
+
+  const incomplete = { version: 1, sequence: 2, entries: [{ ...completed, id: 2, at: now - 1000 }] };
+  const incompleteJson = JSON.parse(exportExecutionHistoryDownload(incomplete, query, now).text);
+  assert.equal(incompleteJson.comparison.complete, false);
+  assert.equal(incompleteJson.comparison.delta, null);
+  assert.ok(incompleteJson.comparison.byFormat.every((row: any) => row.delta === null));
+  assert.ok(incompleteJson.comparison.daily.every((row: any) => row.delta === null));
+  const incompleteNdjson = exportExecutionHistoryDownload(incomplete, { ...query, format: 'ndjson' }, now).text
+    .trimEnd().split('\n').map(line => JSON.parse(line));
+  const incompleteCsv = exportExecutionHistoryDownload(incomplete, { ...query, format: 'csv' }, now).text.slice(1)
+    .trimEnd().split('\r\n').map(parseCsvRow);
+  assert.deepEqual(incompleteNdjson[0].comparison, incompleteJson.comparison);
+  assert.deepEqual(JSON.parse(incompleteCsv[1][incompleteCsv[0].indexOf('comparison')]), incompleteJson.comparison);
 });
 
 test('comparison accepts a complete log whose first event is in the current window', () => {

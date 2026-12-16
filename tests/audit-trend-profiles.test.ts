@@ -423,34 +423,45 @@ test('trend profile statistics day query is strict and defaults to retention max
 
 test('trend profile statistics query validates a bounded failure-rate direction filter', () => {
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams()), { days: 7, trendFilter: null,
-    trendMetric: null, trendMethod: 'endpoints', profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
+    trendMetric: null, trendMethod: 'endpoints', anomalyDirection: null, anomalyOutcome: 'failed',
+    anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
+    profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
     minRejectedEntries: null, minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
     sortBy: null, order: null, offset: 0, limit: 32, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
     'days=3&trendDirection=rising&thresholdPercentagePoints=25')),
   { days: 3, trendFilter: { direction: 'rising', thresholdPercentagePoints: 25 },
-    trendMetric: null, trendMethod: 'endpoints', profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
+    trendMetric: null, trendMethod: 'endpoints', anomalyDirection: null, anomalyOutcome: 'failed',
+    anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
+    profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
     minRejectedEntries: null, minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
     sortBy: null, order: null, offset: 0, limit: 32, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendDirection=unknown')),
     { days: 7, trendFilter: { direction: 'unknown', thresholdPercentagePoints: 0 },
-      trendMetric: null, trendMethod: 'endpoints', profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
+      trendMetric: null, trendMethod: 'endpoints', anomalyDirection: null, anomalyOutcome: 'failed',
+      anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
+      profileIds: null, minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null,
       minRejectedEntries: null, minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
       sortBy: null, order: null, offset: 0, limit: 32, format: null, view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams(
     'profileId=profile_a&profileId=profile-b&minMatchingEntries=0&partial=partial&format=ndjson&trendDirection=falling&thresholdPercentagePoints=10')),
   { days: 7, trendFilter: { direction: 'falling', thresholdPercentagePoints: 10 },
-    trendMetric: null, trendMethod: 'endpoints', profileIds: ['profile_a', 'profile-b'], minMatchingEntries: 0, maxMatchingEntries: null,
+    trendMetric: null, trendMethod: 'endpoints', anomalyDirection: null, anomalyOutcome: 'failed',
+    anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
+    profileIds: ['profile_a', 'profile-b'], minMatchingEntries: 0, maxMatchingEntries: null,
     minSuccessEntries: null, minRejectedEntries: null, minFailedEntries: null, statusClass: null, minStatusEntries: null,
     minFailureRatePercentage: null,
     partial: 'partial', sortBy: null, order: null, offset: 0, limit: 32, format: 'ndjson', view: null });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendMetric=success&format=csv&view=summary')),
-    { days: 7, trendFilter: null, trendMetric: 'success', trendMethod: 'endpoints', profileIds: null, minMatchingEntries: null,
+    { days: 7, trendFilter: null, trendMetric: 'success', trendMethod: 'endpoints', anomalyDirection: null,
+      anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
+      profileIds: null, minMatchingEntries: null,
       maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null, minFailedEntries: null,
       minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null, sortBy: null, order: null, offset: 0, limit: 32,
       format: 'csv', view: 'summary' });
   assert.deepEqual(parseAuditTrendProfileStatisticsQuery(new URLSearchParams('trendMetric=failed&trendMethod=split-average')),
-    { days: 7, trendFilter: null, trendMetric: 'failed', trendMethod: 'split-average', profileIds: null,
+    { days: 7, trendFilter: null, trendMetric: 'failed', trendMethod: 'split-average', anomalyDirection: null,
+      anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5, profileIds: null,
       minMatchingEntries: null, maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null,
       minFailedEntries: null, statusClass: null, minStatusEntries: null, partial: null, sortBy: null, order: null,
       minFailureRatePercentage: null,
@@ -466,6 +477,9 @@ test('trend profile statistics query validates a bounded failure-rate direction 
     'statusClass=6xx', 'statusClass=4xx&minStatusEntries=201', 'order=desc', 'sortBy=unknown',
     'offset=33', 'limit=0',
     'partial=unknown', 'format=xml', 'format=json&format=csv', 'trendMetric=timeout', 'trendMethod=invalid',
+    'anomalyDirection=rise', 'anomalyOutcome=unexpected', 'anomalyThresholdPercentagePoints=0',
+    'anomalyThresholdPercentagePoints=101', 'anomalyMinEntries=0', 'anomalyMinEntries=201',
+    'anomalyOutcome=success', 'anomalyMinEntries=2', 'anomalyDirection=spike&anomalyDirection=drop',
     'trendMethod=endpoints&trendMethod=split-average', 'view=summary', 'format=csv&view=compact']) {
     assert.throws(() => parseAuditTrendProfileStatisticsQuery(new URLSearchParams(value)));
   }
@@ -627,6 +641,42 @@ test('statistics day limiting applies direction filter and returns per-profile e
   assert.equal(successMetric.statistics.length, 4);
   assert.equal(successMetric.statistics[0].trendEvaluation?.outcome, 'success');
   assert.equal(successMetric.statistics[0].trendEvaluation?.direction, 'falling');
+});
+
+test('adjacent-day anomaly analysis requires complete full-day evidence and enough samples', () => {
+  const state = updateAuditTrendProfiles(null, create({ query: { bucket: 'day', periods: 7 } }), now)!.state;
+  const base = auditTrendProfileStatistics(state, { version: 1, sequence: 0, entries: [] }, now);
+  const row = (day: number, failed: number, total = 10, partial = false) => {
+    const period = `2026-12-${String(day).padStart(2, '0')}`;
+    return { period, from: `${period}T00:00:00.000Z`, through: `${period}T23:59:59.999Z`, total,
+      byOutcome: { success: total - failed, rejected: 0, failed }, byStatus: [], byAction: [], partial };
+  };
+  const analyze = (series: ReturnType<typeof row>[], options = { direction: 'any' as const, outcome: 'failed' as const,
+    thresholdPercentagePoints: 50, minEntries: 5 }) => limitAuditTrendProfileStatisticsDays({ ...base,
+    statistics: base.statistics.map(profile => ({ ...profile, dailyTrend: { ...profile.dailyTrend,
+      window: { ...profile.dailyTrend.window, periods: series.length, from: series[0].from,
+        through: series.at(-1)!.through }, series } })) }, series.length, null, null, 'endpoints', options, now);
+
+  const evaluated = analyze([row(12, 0), row(13, 10), row(14, 0), row(15, 0), row(16, 10)]);
+  assert.deepEqual(evaluated.statistics[0].anomalies?.map(anomaly => [anomaly.previousPeriod, anomaly.currentPeriod,
+    anomaly.direction, anomaly.changePercentagePoints]), [
+    ['2026-12-12', '2026-12-13', 'spike', 100], ['2026-12-13', '2026-12-14', 'drop', -100],
+  ]);
+  assert.deepEqual(evaluated.statistics[0].anomalyAssessment, { direction: 'any', outcome: 'failed',
+    thresholdPercentagePoints: 50, minEntries: 5, evaluatedPairs: 3,
+    skippedPairs: { missingDay: 0, incompleteEvidence: 1, insufficientSamples: 0 } });
+  assert.equal(analyze([row(12, 0), row(13, 10)], { direction: 'spike', outcome: 'failed',
+    thresholdPercentagePoints: 50, minEntries: 5 }).statistics[0].anomalies?.length, 1);
+
+  const incomplete = analyze([row(12, 0, 10, true), row(13, 10)]).statistics[0];
+  assert.deepEqual(incomplete.anomalies, []);
+  assert.equal(incomplete.anomalyAssessment?.skippedPairs.incompleteEvidence, 1);
+  const missing = analyze([row(12, 0), row(14, 10)]).statistics[0];
+  assert.equal(missing.anomalies?.length, 0);
+  assert.equal(missing.anomalyAssessment?.skippedPairs.missingDay, 1);
+  const insufficient = analyze([row(12, 0, 4), row(13, 4)]).statistics[0];
+  assert.equal(insufficient.anomalies?.length, 0);
+  assert.equal(insufficient.anomalyAssessment?.skippedPairs.insufficientSamples, 1);
 });
 
 test('batch statistics unions overlapping profile filters without double-counting audit entries', () => {

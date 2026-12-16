@@ -54,7 +54,9 @@ function profileProjection(profile: StatisticsRecord, view: AuditTrendProfileSta
     return { ...metadata, dailyTrend: dailyMetadata };
   }
   return { id: profile.id, name: profile.name, revision: profile.revision, partial: profile.partial,
-    dailyTrend: profile.dailyTrend };
+    dailyTrend: profile.dailyTrend,
+    ...(profile.anomalies === undefined ? {} : { anomalies: profile.anomalies }),
+    ...(profile.anomalyAssessment === undefined ? {} : { anomalyAssessment: profile.anomalyAssessment }) };
 }
 
 export function auditTrendProfileStatisticsDownload(
@@ -89,7 +91,7 @@ export function auditTrendProfileStatisticsDownload(
     'export_manifest', 'profile_id', 'profile_name', 'profile_revision', 'matching_entries', 'failure_rate_percentage',
     'partial', 'window', 'daily_window', 'by_outcome',
     'by_status', 'last_match', 'coverage', 'trend_evaluation', 'period', 'period_from', 'period_through', 'total',
-    'daily_outcome', 'daily_status', 'daily_action', 'daily_partial', 'daily_coverage'];
+    'daily_outcome', 'daily_status', 'daily_action', 'daily_partial', 'daily_coverage', 'anomalies', 'anomaly_assessment'];
   const row = (record: Record<string, unknown>) => `${columns.map(column => csvCell(record[column])).join(',')}\r\n`;
   const header = `${columns.map(csvCell).join(',')}\r\n`;
   const text = '\uFEFF' + header + row({ record_type: 'metadata', generated_at: input.generatedAt, scope: input.scope,
@@ -101,7 +103,8 @@ export function auditTrendProfileStatisticsDownload(
       matching_entries: profile.matchingEntries, partial: profile.partial, window: profile.window,
       failure_rate_percentage: profile.failureRatePercentage,
       daily_window: dailyTrend.window, by_outcome: profile.byOutcome, by_status: profile.byStatus,
-      last_match: profile.lastMatch, coverage: profile.coverage, trend_evaluation: profile.trendEvaluation }),
+      last_match: profile.lastMatch, coverage: profile.coverage, trend_evaluation: profile.trendEvaluation,
+      anomalies: profile.anomalies, anomaly_assessment: profile.anomalyAssessment }),
     ...(view === 'summary' ? [] : (dailyTrend.series ?? []).map(daily => row({ record_type: 'daily', profile_id: profile.id,
       profile_name: profile.name, period: daily.period, period_from: daily.from, period_through: daily.through,
       total: daily.total, daily_outcome: daily.byOutcome, daily_status: daily.byStatus,

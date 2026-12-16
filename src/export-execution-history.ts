@@ -432,6 +432,53 @@ function executionDelta(current: ReturnType<typeof executionSummary>, previous: 
     Number(current[key as keyof typeof current]) - Number(previous[key as keyof typeof previous])])) as ReturnType<typeof executionSummary>;
 }
 
+interface ComparisonDailySlice {
+  period: number;
+  current: { from: string; through: string; summary: ReturnType<typeof executionSummary> };
+  previous: { from: string; through: string; summary: ReturnType<typeof executionSummary> };
+  delta: ReturnType<typeof executionSummary> | null;
+}
+
+function daySlices(fromAt: number, throughAt: number, days: number) {
+  return Array.from({ length: days }, (_value, index) => {
+    const dayStart = Date.parse(`${dayStamp(fromAt + index * 86_400_000)}T00:00:00.000Z`);
+    const dayEnd = dayStart + 86_400_000 - 1;
+    const sliceFrom = Math.max(fromAt, dayStart);
+    const sliceThrough = Math.min(throughAt, dayEnd);
+    return { fromAt: sliceFrom, throughAt: sliceThrough };
+  });
+}
+
+function comparisonDailySlices(currentFromAt: number, currentThroughAt: number, previousFromAt: number,
+  previousThroughAt: number, days: number, currentEntries: ExportExecutionHistoryEntry[],
+  previousEntries: ExportExecutionHistoryEntry[], complete: boolean): ComparisonDailySlice[] {
+  const currentSlices = daySlices(currentFromAt, currentThroughAt, days);
+  const offset = previousFromAt - currentFromAt;
+  return currentSlices.map((currentSlice, index) => {
+    const previousSlice = { fromAt: currentSlice.fromAt + offset, throughAt: currentSlice.throughAt + offset };
+    if (previousSlice.fromAt < previousFromAt || previousSlice.throughAt > previousThroughAt) {
+      throw new PublicError('导出执行记录比较窗口无效');
+    }
+    const currentSummary = executionSummary(executionTotals(currentEntries.filter(entry =>
+      entry.at >= currentSlice.fromAt && entry.at <= currentSlice.throughAt)));
+    const previousSummary = executionSummary(executionTotals(previousEntries.filter(entry =>
+      entry.at >= previousSlice.fromAt && entry.at <= previousSlice.throughAt)));
+    return { period: index + 1,
+      current: { from: new Date(currentSlice.fromAt).toISOString(), through: new Date(currentSlice.throughAt).toISOString(), summary: currentSummary },
+      previous: { from: new Date(previousSlice.fromAt).toISOString(), through: new Date(previousSlice.throughAt).toISOString(), summary: previousSummary },
+      delta: complete ? executionDelta(currentSummary, previousSummary) : null };
+  });
+}
+
+function comparisonFormatBreakdown(currentEntries: ExportExecutionHistoryEntry[], previousEntries: ExportExecutionHistoryEntry[],
+  complete: boolean, selectedFormats: readonly ExportCompatibilityFormat[]) {
+  return selectedFormats.map(format => {
+    const current = executionSummary(executionTotals(currentEntries.filter(entry => entry.format === format)));
+    const previous = executionSummary(executionTotals(previousEntries.filter(entry => entry.format === format)));
+    return { format, current, previous, delta: complete ? executionDelta(current, previous) : null };
+  });
+}
+
 function filterExecutionEntries(entries: ExportExecutionHistoryEntry[], query: ExportExecutionHistoryQuery,
   fromAt: number, throughAt: number) {
   const selectedFormats = selectedExportFormats(query);
@@ -560,6 +607,9 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
   const comparison = query.compare === 'previous' ? {
     mode: 'previous' as const, complete: previousComplete, current: summary, previous: previousSummary,
     delta: previousComplete ? executionDelta(summary, previousSummary) : null,
+    byFormat: comparisonFormatBreakdown(matching, previousEntries, previousComplete, selectedFormats),
+    daily: comparisonDailySlices(fromAt, throughAt, previousFromAt, previousThroughAt, query.days,
+      matching, previousEntries, previousComplete),
   } : null;
   return { version: 1 as const, scope: 'export_execution_history' as const, reportScope,
     generatedAt: new Date(nowMs).toISOString(),

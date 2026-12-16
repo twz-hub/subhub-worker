@@ -1121,8 +1121,12 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseAuditTrendProfileStatisticsQuery(ctx.url.searchParams);
     if (!ctx.env.CLOUD?.auditTrendProfileStatistics) return fail('审计趋势档案统计需要云端协调器', 503);
-    const limited = limitAuditTrendProfileStatisticsDays(await ctx.env.CLOUD.auditTrendProfileStatistics(),
-      query.days, query.trendFilter, query.trendMetric, query.trendMethod);
+    const statistics = await ctx.env.CLOUD.auditTrendProfileStatistics();
+    const anomaly = query.anomalyDirection === null ? null : { direction: query.anomalyDirection,
+      outcome: query.anomalyOutcome, thresholdPercentagePoints: query.anomalyThresholdPercentagePoints,
+      minEntries: query.anomalyMinEntries };
+    const limited = limitAuditTrendProfileStatisticsDays(statistics,
+      query.days, query.trendFilter, query.trendMetric, query.trendMethod, anomaly, Date.parse(statistics.generatedAt));
     const selection = selectAuditTrendProfileStatistics(limited.statistics, query);
     const result = { ...limited, ...selection, filters: { days: query.days, profileIds: query.profileIds,
       minMatchingEntries: query.minMatchingEntries, maxMatchingEntries: query.maxMatchingEntries,
@@ -1133,6 +1137,8 @@ const routes: Record<string, Handler> = {
       trendDirection: query.trendFilter?.direction ?? null,
       thresholdPercentagePoints: query.trendFilter?.thresholdPercentagePoints ?? null,
       trendMetric: query.trendMetric, trendMethod: query.trendMethod, sortBy: query.sortBy, order: query.order,
+      anomalyDirection: query.anomalyDirection, anomalyOutcome: query.anomalyOutcome,
+      anomalyThresholdPercentagePoints: query.anomalyThresholdPercentagePoints, anomalyMinEntries: query.anomalyMinEntries,
       offset: query.offset, limit: query.limit, view: query.view } };
     if (query.format === null) return ok(result);
     const download = auditTrendProfileStatisticsDownload(result, query.format, query.view ?? 'full');

@@ -129,7 +129,9 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.deepEqual(selectedStatistics.filters, { days: 2, profileIds: ['failed-imports', 'missing'],
     minMatchingEntries: 1, maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null,
     minFailedEntries: null, minFailureRatePercentage: null, statusClass: null, minStatusEntries: null, partial: null,
-    trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, trendMethod: 'endpoints', sortBy: null, order: null,
+    trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, trendMethod: 'endpoints',
+    anomalyDirection: null, anomalyOutcome: 'failed', anomalyThresholdPercentagePoints: 20, anomalyMinEntries: 5,
+    sortBy: null, order: null,
     offset: 0, limit: 32, view: null });
   const analyzedStatistics = await admin.read('/api/audit/trends/profiles/statistics?minRejectedEntries=1&statusClass=4xx&sortBy=name&order=asc&limit=1');
   assert.equal(analyzedStatistics.status, 200);
@@ -183,6 +185,15 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal(splitAverageReport.statistics[0].trendEvaluation.method, 'split-average');
   assert.ok(Object.hasOwn(splitAverageReport.statistics[0].trendEvaluation, 'baselineRatePercentage'));
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?trendMethod=bogus')).status, 400);
+  const anomalyStatistics = await admin.read('/api/audit/trends/profiles/statistics?days=7&anomalyDirection=any&anomalyOutcome=failed&anomalyThresholdPercentagePoints=40&anomalyMinEntries=1');
+  assert.equal(anomalyStatistics.status, 200);
+  const anomalyReport = await anomalyStatistics.json() as any;
+  assert.deepEqual({ direction: anomalyReport.filters.anomalyDirection, outcome: anomalyReport.filters.anomalyOutcome,
+    threshold: anomalyReport.filters.anomalyThresholdPercentagePoints, minEntries: anomalyReport.filters.anomalyMinEntries },
+  { direction: 'any', outcome: 'failed', threshold: 40, minEntries: 1 });
+  assert.equal(anomalyReport.statistics[0].anomalyAssessment.direction, 'any');
+  assert.deepEqual(anomalyReport.statistics[0].anomalies, []);
+  assert.equal(anomalyReport.statistics[0].anomalyAssessment.skippedPairs.incompleteEvidence, 1);
   const statisticsJson = await admin.read('/api/audit/trends/profiles/statistics?format=json');
   assert.equal(statisticsJson.status, 200);
   assert.match(statisticsJson.headers.get('Content-Disposition') || '', /subhub-audit-trend-profile-statistics\.json/);
