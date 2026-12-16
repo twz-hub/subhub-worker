@@ -27,6 +27,7 @@
 .source-card-trend-note { display: block; color: var(--text-dim); font-size: 11px; overflow-wrap: anywhere; }
 .source-card-trend-axis { fill: none; stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 3; }
 .source-card-trend-line { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.source-card-trend-label { fill: var(--text-dim); font: 8px system-ui, sans-serif; }
 .source-card-trend-point { fill: var(--accent); stroke: var(--panel); stroke-width: 1; }
 .source-card-comparison { min-width: 0; margin: 0 0 10px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-comparison legend, .source-card-comparison figcaption { font-weight: 650; color: var(--text); }
@@ -271,6 +272,15 @@
 .source-card-share-registry [role="status"], .source-card-comparison-history [role="status"] { min-width: 0; color: var(--text); overflow-wrap: anywhere; }
 .source-card-share-registry-selection { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-share-registry-selection legend { padding-inline: 4px; font-weight: 600; }
+.source-card-share-rename-rules { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-share-rename-rules legend { padding-inline: 4px; font-weight: 600; }
+.source-card-share-rename-rules label { display: grid; flex: 1 1 160px; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-share-rename-rules input { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; min-height: 44px; font: inherit; }
+.source-card-share-rename-rules [aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 35%, transparent); }
+.source-card-share-rename-rules ol { display: grid; gap: 4px; max-height: 16rem; overflow: auto; margin: 0; padding-inline-start: 1.5rem; }
+.source-card-share-rename-rules li { min-width: 0; padding: 5px 0; color: var(--text); overflow-wrap: anywhere; }
+.source-card-share-rename-rules [role="status"] { min-width: 0; color: var(--text); overflow-wrap: anywhere; }
+.source-card-share-rename-rules :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-share-registry-selection [data-source-card-read="share-registry-choices"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 4px; }
 .source-card-share-registry-selection label { display: flex; align-items: center; gap: 8px; min-height: 44px; overflow-wrap: anywhere; }
 .source-card-share-registry-selection input[type="checkbox"] { flex: 0 0 auto; width: 20px; height: 20px; }
@@ -286,6 +296,29 @@
 .source-card-share-distribution li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; color: var(--text); overflow-wrap: anywhere; }
 .source-card-share-distribution li .btn { min-height: 40px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .source-card-share-distribution :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.source-card-share-distribution-trend { display: grid; gap: 5px; min-width: 0; padding-block-start: 8px; border-block-start: 1px solid var(--border); }
+.source-card-share-distribution-trend h4, .source-card-share-distribution-trend p { margin: 0; }
+.source-card-share-distribution-trend h4 { color: var(--text); font-size: 0.95rem; }
+.source-card-share-distribution-trend p { color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-share-distribution-trend ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 5px; max-height: 240px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.source-card-share-distribution-trend li { display: grid; gap: 3px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.source-card-share-distribution-trend li strong { color: var(--text); }
+.source-card-share-distribution-bar { height: 8px; overflow: hidden; border-radius: 999px; background: var(--panel); }
+.source-card-share-distribution-bar span { display: block; height: 100%; min-width: 2px; border-radius: inherit; background: var(--accent); }
+.source-card-share-distribution-trend li .btn { justify-self: start; min-height: 40px; max-width: 100%; white-space: normal; }
+.source-card-share-activity-daily { display: grid; gap: 5px; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-share-activity-daily h4, .source-card-share-activity-daily p { margin: 0; }
+.source-card-share-activity-daily h4 { color: var(--text); font-size: 0.95rem; }
+.source-card-share-activity-daily p { color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-share-activity-daily ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 5px; max-height: 200px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.source-card-share-activity-daily li { display: grid; gap: 4px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.source-card-share-activity-daily li strong { font-variant-numeric: tabular-nums; }
+.source-card-share-activity-daily li .btn { justify-self: start; max-width: 100%; white-space: normal; }
+.source-card-share-registry-history-controls label { display: grid; gap: 4px; min-width: min(100%, 170px); color: var(--text-dim); }
+.source-card-share-registry-history-controls :is(input, select, button) { box-sizing: border-box; min-width: 0; max-width: 100%; font: inherit; }
+.source-card-history-management-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.source-card-history-management-actions .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.source-card-history-management :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-share-registry-history { display: grid; gap: 8px; min-width: 0; margin-block: 4px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-share-registry-history summary { cursor: pointer; color: var(--text); font-weight: 650; }
 .source-card-share-registry-history-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
@@ -320,6 +353,15 @@
 .source-card-history-series-table :is(th, td) { padding: 7px; border: 1px solid var(--border); text-align: start; vertical-align: top; overflow-wrap: anywhere; }
 .source-card-history-series-table th { color: var(--text); }
 .source-card-history-series [data-source-card-read="comparison-history-series-status"] { display: block; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-history-statistics { display: grid; gap: 6px; min-width: 0; margin-block: 8px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-history-statistics summary { min-height: 44px; cursor: pointer; color: var(--text); font-weight: 650; }
+.source-card-history-statistics p { margin: 0; color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
+.source-card-history-statistics ol { display: grid; gap: 6px; max-height: 20rem; overflow: auto; margin: 0; padding-inline-start: 1.5rem; }
+.source-card-history-statistics-timeline { border-block-start: 1px solid var(--border); padding-block-start: 8px !important; }
+.source-card-history-statistics li { display: grid; gap: 3px; min-width: 0; padding: 6px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.source-card-history-statistics li strong { color: var(--text); }
+.source-card-history-statistics li span { color: var(--text-dim); }
+.source-card-history-statistics :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-comparison-history ol { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
 .source-card-comparison-history li { display: grid; gap: 3px; min-width: 0; padding: 7px; border-radius: var(--radius-sm); background: var(--panel); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-comparison-history li strong { color: var(--text); }
@@ -330,6 +372,14 @@
 .source-card-history-management { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-history-management legend { padding-inline: 4px; font-weight: 650; }
 .source-card-history-management p { margin: 0; color: var(--text-dim); line-height: 1.5; }
+.source-card-history-management-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
+.source-card-history-management-presets { min-width: 0; }
+.source-card-history-management-filters label { display: grid; flex: 1 1 170px; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-history-management-filters :is(input, select, button) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; font: inherit; }
+.source-card-history-management-filters .btn { flex: 1 1 150px; }
+.source-card-history-management-filters [aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 35%, transparent); }
+.source-card-history-management-filter-summary { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.source-card-history-management :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-history-management-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 4px; }
 .source-card-history-management-choices label { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; padding: 4px 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-history-management-choices input { flex: 0 0 auto; width: 20px; height: 20px; }
@@ -346,6 +396,7 @@
 .source-card-snapshot-preview { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }
 .source-card-history-trend h4 { margin: 0 0 8px; color: var(--text); }
 .source-card-history-trend figure { margin: 8px 0; }
+.source-card-history-trend figcaption { margin-block-end: 4px; color: var(--text-dim); line-height: 1.4; overflow-wrap: anywhere; }
 .source-card-history-trend svg { display: block; width: 100%; max-height: 160px; }
 .source-card-history-trend-actions { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .source-card-history-trend-actions .btn { min-height: 44px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
@@ -394,6 +445,7 @@
 .source-card-comparison .source-card-trend-point { fill: currentColor; }
 @media (forced-colors: active) {
   .source-card-trend-axis { stroke: GrayText; }
+  .source-card-trend-label { fill: CanvasText; }
   .source-card-trend-line { stroke: CanvasText; }
   .source-card-trend-point { fill: CanvasText; stroke: Canvas; }
 }
@@ -448,6 +500,16 @@
 .source-card-share-filter-chips { display: flex; min-width: 0; flex-wrap: wrap; gap: 6px; }
 .source-card-share-filter-chips .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .source-card-share-registry-filters [role="status"], .source-card-coverage-comparison [role="status"] { flex: 1 1 100%; }
+.source-card-share-filter-views { display: grid; flex: 1 1 100%; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); align-items: end; gap: 6px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-share-filter-views legend { padding-inline: 4px; color: var(--text); font-weight: 600; }
+.source-card-share-filter-views p, .source-card-share-filter-views [role="status"] { grid-column: 1 / -1; margin: 0; color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
+.source-card-share-filter-views label { display: grid; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-share-filter-views :is(input, select, button) { box-sizing: border-box; min-width: 0; min-height: 44px; max-width: 100%; font: inherit; }
+.source-card-share-filter-views textarea { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; min-height: 72px; font: inherit; overflow-wrap: anywhere; }
+.source-card-share-filter-views [aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 35%, transparent); }
+.source-card-share-filter-views :is(p, span) { overflow-wrap: anywhere; }
+.source-card-share-filter-views .source-card-share-registry-controls { grid-column: 1 / -1; }
+.source-card-share-filter-views :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-coverage-comparison { margin: 8px 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-coverage-comparison > summary { min-height: 36px; cursor: pointer; font-weight: 700; }
 .source-card-coverage-comparison .source-card-history-period-results { margin-block: 8px; }
@@ -473,6 +535,9 @@
   .source-card-trend-report .btn { min-height: 44px; flex: 1 1 auto; }
   .source-card-preference-sync-actions .btn, .source-card-share-registry-controls .btn, .source-card-comparison-history-controls .btn,
   .source-card-history-series-actions .btn, .source-card-history-management-actions .btn { flex: 1 1 100%; min-height: 44px; }
+  .source-card-share-distribution-trend li .btn { justify-self: stretch; min-height: 44px; }
+  .source-card-share-activity-daily li .btn { justify-self: stretch; min-height: 44px; }
+  .source-card-share-registry-history-controls label { flex: 1 1 100%; }
   .source-card-preference-sync :is(input, select, textarea), .source-card-share-registry :is(input, select, textarea), .source-card-comparison-history :is(input, select) { min-height: 44px; }
   .source-card-snapshot-actions .btn, .source-card-history-trend label { flex-basis: 100%; }
   .source-card-history-period-results { grid-template-columns: minmax(0, 1fr); }
