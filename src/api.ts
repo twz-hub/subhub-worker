@@ -1121,7 +1121,7 @@ const routes: Record<string, Handler> = {
     const query = parseAuditTrendProfileStatisticsQuery(ctx.url.searchParams);
     if (!ctx.env.CLOUD?.auditTrendProfileStatistics) return fail('审计趋势档案统计需要云端协调器', 503);
     const limited = limitAuditTrendProfileStatisticsDays(await ctx.env.CLOUD.auditTrendProfileStatistics(),
-      query.days, query.trendFilter, query.trendMetric);
+      query.days, query.trendFilter, query.trendMetric, query.trendMethod);
     const selection = selectAuditTrendProfileStatistics(limited.statistics, query);
     const result = { ...limited, ...selection, filters: { days: query.days, profileIds: query.profileIds,
       minMatchingEntries: query.minMatchingEntries, maxMatchingEntries: query.maxMatchingEntries,
@@ -1130,7 +1130,7 @@ const routes: Record<string, Handler> = {
       minStatusEntries: query.minStatusEntries, partial: query.partial,
       trendDirection: query.trendFilter?.direction ?? null,
       thresholdPercentagePoints: query.trendFilter?.thresholdPercentagePoints ?? null,
-      trendMetric: query.trendMetric, sortBy: query.sortBy, order: query.order,
+      trendMetric: query.trendMetric, trendMethod: query.trendMethod, sortBy: query.sortBy, order: query.order,
       offset: query.offset, limit: query.limit, view: query.view } };
     if (query.format === null) return ok(result);
     const download = auditTrendProfileStatisticsDownload(result, query.format, query.view ?? 'full');

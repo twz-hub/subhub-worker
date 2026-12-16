@@ -116,6 +116,7 @@ export interface AuditTrendProfileStatisticsQuery {
   days: number;
   trendFilter: AuditTrendProfileStatisticsTrendFilter | null;
   trendMetric: AuditTrendProfileOutcome | null;
+  trendMethod: AuditTrendProfileTrendMethod;
   profileIds: string[] | null;
   minMatchingEntries: number | null;
   maxMatchingEntries: number | null;
@@ -134,6 +135,7 @@ export interface AuditTrendProfileStatisticsQuery {
 }
 
 export type AuditTrendProfileOutcome = 'success' | 'rejected' | 'failed';
+export type AuditTrendProfileTrendMethod = 'endpoints' | 'split-average';
 
 export interface AuditTrendProfileBatchStatisticsQuery {
   days: number;
@@ -151,12 +153,15 @@ export interface AuditTrendProfileBundleExportQuery {
 export interface AuditTrendProfileTrendEvaluation {
   direction: AuditTrendProfileStatisticsDirection;
   outcome: AuditTrendProfileOutcome;
+  method: AuditTrendProfileTrendMethod;
   thresholdPercentagePoints: number;
   completeBuckets: number;
   from: string | null;
   through: string | null;
   firstRatePercentage: number | null;
   lastRatePercentage: number | null;
+  baselineRatePercentage: number | null;
+  comparisonRatePercentage: number | null;
   firstFailureRatePercentage: number | null;
   lastFailureRatePercentage: number | null;
   changePercentagePoints: number | null;
@@ -219,6 +224,7 @@ export function parseAuditTrendProfileStatisticsDays(params: URLSearchParams): n
 
 export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): AuditTrendProfileStatisticsQuery {
   const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints', 'trendMetric', 'profileId',
+    'trendMethod',
     'minMatchingEntries', 'maxMatchingEntries', 'minSuccessEntries', 'minRejectedEntries', 'minFailedEntries',
     'statusClass', 'minStatusEntries', 'partial', 'sortBy', 'order', 'offset', 'limit', 'format', 'view']);
   let invalidParam = false;
@@ -242,6 +248,8 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   if (metricValue !== null && !['success', 'rejected', 'failed'].includes(metricValue)) {
     invalid('审计趋势档案趋势指标无效');
   }
+  const methodValue = params.get('trendMethod') ?? 'endpoints';
+  if (methodValue !== 'endpoints' && methodValue !== 'split-average') invalid('审计趋势档案趋势分析方法无效');
   const profileIdValues = params.getAll('profileId');
   if (profileIdValues.length > AUDIT_TREND_PROFILE_LIMITS.profiles || profileIdValues.some(value => !idPattern.test(value)) ||
       new Set(profileIdValues).size !== profileIdValues.length) invalid('审计趋势档案统计编号筛选无效');
@@ -296,7 +304,8 @@ export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): 
   const thresholdPercentagePoints = thresholdValue === null ? 0 : Number(thresholdValue);
   return { days, trendFilter: directionValue === null ? null : {
     direction: directionValue as AuditTrendProfileStatisticsDirection, thresholdPercentagePoints,
-  }, trendMetric: metricValue as AuditTrendProfileOutcome | null, profileIds: profileIdValues.length === 0 ? null : profileIdValues,
+  }, trendMetric: metricValue as AuditTrendProfileOutcome | null, trendMethod: methodValue as AuditTrendProfileTrendMethod,
+  profileIds: profileIdValues.length === 0 ? null : profileIdValues,
   minMatchingEntries, maxMatchingEntries, minSuccessEntries, minRejectedEntries, minFailedEntries,
   statusClass: statusClassValue as AuditTrendProfileStatisticsQuery['statusClass'], minStatusEntries,
   partial: partialValue as AuditTrendProfileStatisticsQuery['partial'], sortBy: sortByValue as AuditTrendProfileStatisticsQuery['sortBy'],
@@ -927,6 +936,7 @@ function totalDailyTrendRows(rows: Array<AuditTrendBucketRow & { partial: boolea
 export function limitAuditTrendProfileStatisticsDays(
   statistics: ReturnType<typeof auditTrendProfileStatistics>, days: number,
   trendFilter: AuditTrendProfileStatisticsTrendFilter | null = null, trendMetric: AuditTrendProfileOutcome | null = null,
+  trendMethod: AuditTrendProfileTrendMethod = 'endpoints',
 ): ReturnType<typeof auditTrendProfileStatistics> & { trendFilter?: AuditTrendProfileStatisticsTrendFilter;
   statistics: Array<ReturnType<typeof auditTrendProfileStatistics>['statistics'][number] & { trendEvaluation?: AuditTrendProfileTrendEvaluation }> } {
   validateStatisticsDays(days);
@@ -945,9 +955,9 @@ export function limitAuditTrendProfileStatisticsDays(
       window: { ...profile.dailyTrend.window, periods: series.length, from: first.from, through: last.through },
       series, totals, partial: series.some(row => row.partial),
       coverage: { ...profile.dailyTrend.coverage, matchedEntries: totals.total } };
-    if (trendFilter === null && trendMetric === null) return { ...profile, dailyTrend };
+    if (trendFilter === null && trendMetric === null && trendMethod === 'endpoints') return { ...profile, dailyTrend };
     const trendEvaluation = evaluateAuditTrendProfileDailyTrend(dailyTrend,
-      trendFilter?.thresholdPercentagePoints ?? 0, trendMetric ?? 'failed');
+      trendFilter?.thresholdPercentagePoints ?? 0, trendMetric ?? 'failed', trendMethod);
     return { ...profile, dailyTrend, trendEvaluation };
   });
   const result = trendFilter === null ? evaluated : evaluated.filter(profile =>
@@ -1002,34 +1012,53 @@ function roundedPercentage(value: number): number {
 
 export function evaluateAuditTrendProfileDailyTrend(
   dailyTrend: AuditTrendProfileDailyTrend, thresholdPercentagePoints: number, outcome: AuditTrendProfileOutcome = 'failed',
+  method: AuditTrendProfileTrendMethod = 'endpoints',
 ): AuditTrendProfileTrendEvaluation {
   if (!Number.isSafeInteger(thresholdPercentagePoints) || thresholdPercentagePoints < 0 || thresholdPercentagePoints > 100 ||
-      !['success', 'rejected', 'failed'].includes(outcome)) {
+      !['success', 'rejected', 'failed'].includes(outcome) || !['endpoints', 'split-average'].includes(method)) {
     invalid('审计趋势档案趋势阈值无效');
   }
   const series = dailyTrend.series;
   const complete = series.filter(row => !row.partial);
-  const base = { outcome, thresholdPercentagePoints, completeBuckets: complete.length,
+  const base = { outcome, method, thresholdPercentagePoints, completeBuckets: complete.length,
     from: complete[0]?.period ?? null, through: complete.at(-1)?.period ?? null };
   const unknown = (reason: NonNullable<AuditTrendProfileTrendEvaluation['reason']>): AuditTrendProfileTrendEvaluation => ({
     direction: 'unknown', ...base, firstRatePercentage: null, lastRatePercentage: null,
+    baselineRatePercentage: null, comparisonRatePercentage: null,
     firstFailureRatePercentage: null, lastFailureRatePercentage: null,
     changePercentagePoints: null, reason,
   });
   if (series.some(row => row.partial)) return unknown('incomplete_bucket');
-  if (complete.length < 2) return unknown('insufficient_complete_days');
+  if (complete.length < (method === 'split-average' ? 4 : 2)) return unknown('insufficient_complete_days');
   if (complete.every(row => row.total === 0)) return unknown('no_samples');
   const first = complete[0];
   const last = complete.at(-1)!;
-  if (first.total === 0 || last.total === 0) return unknown('zero_denominator');
-  const firstRate = roundedPercentage(first.byOutcome[outcome] * 100 / first.total);
-  const lastRate = roundedPercentage(last.byOutcome[outcome] * 100 / last.total);
-  const firstFailureRate = roundedPercentage(first.byOutcome.failed * 100 / first.total);
-  const lastFailureRate = roundedPercentage(last.byOutcome.failed * 100 / last.total);
-  const change = roundedPercentage(lastRate - firstRate);
+  if (method === 'endpoints' && (first.total === 0 || last.total === 0)) return unknown('zero_denominator');
+  const dailyRate = (row: typeof first, selectedOutcome: AuditTrendProfileOutcome) => row.total === 0
+    ? null : roundedPercentage(row.byOutcome[selectedOutcome] * 100 / row.total);
+  const firstRate = dailyRate(first, outcome);
+  const lastRate = dailyRate(last, outcome);
+  const firstFailureRate = dailyRate(first, 'failed');
+  const lastFailureRate = dailyRate(last, 'failed');
+  const splitIndex = method === 'split-average' ? Math.floor(complete.length / 2) : complete.length - 1;
+  const baselineRows = method === 'split-average' ? complete.slice(0, splitIndex) : [first];
+  const comparisonRows = method === 'split-average' ? complete.slice(splitIndex) : [last];
+  const rateFor = (rows: typeof complete) => {
+    const total = rows.reduce((sum, row) => sum + row.total, 0);
+    return total === 0 ? null : roundedPercentage(rows.reduce((sum, row) => sum + row.byOutcome[outcome], 0) * 100 / total);
+  };
+  const baselineRate = rateFor(baselineRows);
+  const comparisonRate = rateFor(comparisonRows);
+  if (baselineRate === null || comparisonRate === null) return { direction: 'unknown', ...base,
+    firstRatePercentage: firstRate, lastRatePercentage: lastRate,
+    baselineRatePercentage: baselineRate, comparisonRatePercentage: comparisonRate,
+    firstFailureRatePercentage: firstFailureRate, lastFailureRatePercentage: lastFailureRate,
+    changePercentagePoints: null, reason: 'zero_denominator' };
+  const change = roundedPercentage(comparisonRate - baselineRate);
   const direction: AuditTrendProfileStatisticsDirection = change > thresholdPercentagePoints ? 'rising' :
     change < -thresholdPercentagePoints ? 'falling' : 'stable';
   return { direction, ...base, firstRatePercentage: firstRate, lastRatePercentage: lastRate,
+    baselineRatePercentage: baselineRate, comparisonRatePercentage: comparisonRate,
     firstFailureRatePercentage: firstFailureRate, lastFailureRatePercentage: lastFailureRate,
     changePercentagePoints: change, reason: null };
 }

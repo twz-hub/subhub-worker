@@ -1,6 +1,7 @@
 import { PublicError, sha256 } from './util';
 
 export const IMPORT_STATISTICS_LIMITS = Object.freeze({ entries: 512, days: 90, maxAgeMs: 90 * 86_400_000 });
+const IMPORT_STATISTICS_PAGE_LIMIT = 100;
 
 export type ImportKind = 'base64' | 'clash' | 'clash-base64' | 'empty' | 'html' | 'links' | 'singbox' | 'unknown';
 export type ImportSourceType = 'manual' | 'subscription';
@@ -32,6 +33,7 @@ export interface ImportStatisticsQuery {
   outcome: ImportOutcome | null;
   offset: number;
   limit: number;
+  cursor?: string;
   format: 'json' | 'ndjson' | 'csv';
   download: boolean;
 }
@@ -52,6 +54,9 @@ export interface ImportStatisticsPrunePlan {
 const kinds = new Set<ImportKind>(['base64', 'clash', 'clash-base64', 'empty', 'html', 'links', 'singbox', 'unknown']);
 const outcomes = ['clean', 'skipped', 'errors'] as const satisfies readonly ImportOutcome[];
 const utcDayPattern = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
+const importStatisticsCursorKeys = new Set(['version', 'from', 'through', 'kind', 'sourceType', 'outcome', 'limit',
+  'snapshotSequence', 'snapshotFirstId', 'afterId']);
+const IMPORT_STATISTICS_CURSOR_MAX_LENGTH = 512;
 const stateKeys = new Set(['version', 'sequence', 'entries']);
 const entryKeys = new Set(['id', 'at', 'kind', 'sourceType', 'added', 'skipped', 'total', 'errorCount']);
 const emptyState = (): ImportStatisticsState => ({ version: 1, sequence: 0, entries: [] });
@@ -121,8 +126,71 @@ function outcomeOf(entry: Pick<ImportStatistic, 'skipped' | 'errorCount'>): Impo
   return entry.skipped > 0 ? 'skipped' : 'clean';
 }
 
+interface ImportStatisticsCursorPayload {
+  version: 1;
+  from: string;
+  through: string;
+  kind: ImportKind | null;
+  sourceType: ImportSourceType | null;
+  outcome: ImportOutcome | null;
+  limit: number;
+  snapshotSequence: number;
+  snapshotFirstId: number;
+  afterId: number;
+}
+
+function cursorChecksum(value: string): string {
+  let checksum = 0x811c9dc5;
+  for (let index = 0; index < value.length; index++) checksum = Math.imul(checksum ^ value.charCodeAt(index), 0x01000193);
+  return (checksum >>> 0).toString(16).padStart(8, '0');
+}
+
+function encodeImportStatisticsCursor(payload: ImportStatisticsCursorPayload): string {
+  const encoded = btoa(JSON.stringify(payload)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+  const cursor = `${encoded}.${cursorChecksum(`subhub-import-statistics-cursor-v1.${encoded}`)}`;
+  if (cursor.length > IMPORT_STATISTICS_CURSOR_MAX_LENGTH) invalid('导入统计分页游标超出大小限制');
+  return cursor;
+}
+
+function decodeImportStatisticsCursor(value: string): ImportStatisticsCursorPayload | null {
+  if (value.length < 10 || value.length > IMPORT_STATISTICS_CURSOR_MAX_LENGTH ||
+      !/^[A-Za-z0-9_-]+\.[0-9a-f]{8}$/.test(value)) return null;
+  const separator = value.lastIndexOf('.');
+  const encoded = value.slice(0, separator);
+  if (value.slice(separator + 1) !== cursorChecksum(`subhub-import-statistics-cursor-v1.${encoded}`)) return null;
+  try {
+    const base64 = encoded.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - encoded.length % 4) % 4);
+    const text = atob(base64);
+    if (btoa(text).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '') !== encoded) return null;
+    const payload: unknown = JSON.parse(text);
+    if (!isRecord(payload) || Object.keys(payload).length !== importStatisticsCursorKeys.size ||
+        Object.keys(payload).some(key => !importStatisticsCursorKeys.has(key)) || payload.version !== 1 ||
+        typeof payload.from !== 'string' || parseUtcDay(payload.from) === null ||
+        typeof payload.through !== 'string' || parseUtcDay(payload.through) === null ||
+        payload.kind !== null && (typeof payload.kind !== 'string' || !kinds.has(payload.kind as ImportKind)) ||
+        payload.sourceType !== null && payload.sourceType !== 'manual' && payload.sourceType !== 'subscription' ||
+        payload.outcome !== null && (typeof payload.outcome !== 'string' || !outcomes.includes(payload.outcome as ImportOutcome)) ||
+        !Number.isSafeInteger(payload.limit) || Number(payload.limit) < 1 || Number(payload.limit) > IMPORT_STATISTICS_PAGE_LIMIT ||
+        !isSafeNonNegativeInteger(payload.snapshotSequence) || !isSafeNonNegativeInteger(payload.snapshotFirstId) ||
+        !isSafeNonNegativeInteger(payload.afterId) || Number(payload.snapshotFirstId) < 1 || Number(payload.afterId) < Number(payload.snapshotFirstId) ||
+        Number(payload.afterId) > Number(payload.snapshotSequence) ||
+        (parseUtcDay(payload.through) as number) < (parseUtcDay(payload.from) as number)) return null;
+    const days = ((parseUtcDay(payload.through) as number) - (parseUtcDay(payload.from) as number)) / 86_400_000 + 1;
+    if (!Number.isSafeInteger(days) || days < 1 || days > IMPORT_STATISTICS_LIMITS.days) return null;
+    return payload as unknown as ImportStatisticsCursorPayload;
+  } catch {
+    return null;
+  }
+}
+
+function cursorMatchesQuery(payload: ImportStatisticsCursorPayload, query: ImportStatisticsQuery): boolean {
+  return payload.from === query.from && payload.through === query.through && payload.kind === query.kind &&
+    payload.sourceType === query.sourceType && payload.outcome === query.outcome && payload.limit === query.limit;
+}
+
 export function parseImportStatisticsQuery(params: URLSearchParams, nowMs = Date.now()): ImportStatisticsQuery {
-  const allowed = new Set(['days', 'from', 'through', 'kind', 'sourceType', 'outcome', 'offset', 'limit', 'format', 'download']);
+  const allowed = new Set(['days', 'from', 'through', 'kind', 'sourceType', 'outcome', 'offset', 'limit', 'cursor',
+    'format', 'download']);
   let invalidQuery = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalidQuery = true; });
   const daysText = params.get('days');
@@ -159,6 +227,7 @@ export function parseImportStatisticsQuery(params: URLSearchParams, nowMs = Date
   const outcome = params.get('outcome');
   const offsetText = params.get('offset') ?? '0';
   const limitText = params.get('limit') ?? '100';
+  const cursor = params.get('cursor');
   const format = params.get('format') ?? 'json';
   const downloadText = params.get('download') ?? '0';
   const offset = /^(?:0|[1-9]\d{0,2})$/.test(offsetText) ? Number(offsetText) : null;
@@ -166,13 +235,20 @@ export function parseImportStatisticsQuery(params: URLSearchParams, nowMs = Date
   if (invalidQuery || days === null || from === null || through === null ||
       kind !== null && !kinds.has(kind as ImportKind) || sourceType !== null && sourceType !== 'manual' && sourceType !== 'subscription' ||
       outcome !== null && !outcomes.includes(outcome as ImportOutcome) ||
-      offset === null || offset >= IMPORT_STATISTICS_LIMITS.entries || limit === null || limit > 100 ||
+      offset === null || offset >= IMPORT_STATISTICS_LIMITS.entries || limit === null || limit > IMPORT_STATISTICS_PAGE_LIMIT ||
+      cursor !== null && (params.has('offset') || params.has('format') || downloadText === '1') ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv' || downloadText !== '0' && downloadText !== '1') {
     invalid();
   }
-  return { days, from, through, kind: kind as ImportKind | null, sourceType: sourceType as ImportSourceType | null,
+  const query: ImportStatisticsQuery = { days, from, through, kind: kind as ImportKind | null, sourceType: sourceType as ImportSourceType | null,
     outcome: outcome as ImportOutcome | null,
     offset, limit, format: format as ImportStatisticsQuery['format'], download: downloadText === '1' };
+  if (cursor !== null) {
+    const payload = decodeImportStatisticsCursor(cursor);
+    if (!payload || !cursorMatchesQuery(payload, query)) invalid('导入统计分页游标无效或筛选条件已变更');
+    query.cursor = cursor;
+  }
+  return query;
 }
 
 function utcDay(at: number) {
@@ -184,19 +260,30 @@ export function importStatisticsView(input: unknown, query: ImportStatisticsQuer
   const throughAt = query ? parseUtcDay(query.through) : null;
   const span = startAt !== null && throughAt !== null
     ? (throughAt - startAt) / 86_400_000 + 1 : null;
+  const cursor = typeof query?.cursor === 'string' ? decodeImportStatisticsCursor(query.cursor) : null;
   if (!query || !Number.isSafeInteger(query.days) || query.days < 1 || query.days > IMPORT_STATISTICS_LIMITS.days ||
       !Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 ||
       startAt === null || throughAt === null || throughAt < startAt ||
       span !== query.days || throughAt > Date.parse(`${utcDay(nowMs)}T00:00:00.000Z`) ||
       query.kind !== null && !kinds.has(query.kind) || query.sourceType !== null && query.sourceType !== 'manual' && query.sourceType !== 'subscription' ||
       query.outcome !== null && !outcomes.includes(query.outcome) ||
+      query.cursor !== undefined && (typeof query.cursor !== 'string' || !cursor || !cursorMatchesQuery(cursor, query) ||
+        query.offset !== 0 || query.format !== 'json' || query.download) ||
       !Number.isSafeInteger(query.offset) || query.offset < 0 || query.offset >= IMPORT_STATISTICS_LIMITS.entries ||
-      !Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > IMPORT_STATISTICS_LIMITS.entries ||
+      !Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > (query.download ? IMPORT_STATISTICS_LIMITS.entries : IMPORT_STATISTICS_PAGE_LIMIT) ||
       !['json', 'ndjson', 'csv'].includes(query.format) || typeof query.download !== 'boolean') invalid();
   const read = readImportStatistics(input, nowMs);
+  if (cursor !== null && (cursor.snapshotSequence > read.state.sequence ||
+      (read.state.entries[0]?.id ?? 0) !== cursor.snapshotFirstId ||
+      !read.state.entries.some(entry => entry.id === cursor.afterId && entry.id <= cursor.snapshotSequence))) {
+    invalid('导入统计分页游标已过期，请重新查询');
+  }
+  const snapshotSequence = cursor?.snapshotSequence ?? read.state.sequence;
+  const snapshotEntries = read.state.entries.filter(entry => entry.id <= snapshotSequence);
   const startBoundary = startAt as number;
   const throughBoundary = (throughAt as number) + 86_400_000 - 1;
-  const entries = read.state.entries.filter(entry => entry.at >= startBoundary && entry.at <= throughBoundary && entry.at <= nowMs &&
+  const entries = snapshotEntries.filter(entry =>
+    entry.at >= startBoundary && entry.at <= throughBoundary && entry.at <= nowMs &&
     (query.kind === null || entry.kind === query.kind) &&
     (query.sourceType === null || entry.sourceType === query.sourceType) &&
     (query.outcome === null || outcomeOf(entry) === query.outcome));
@@ -218,19 +305,27 @@ export function importStatisticsView(input: unknown, query: ImportStatisticsQuer
     bucket.total += entry.total;
     daily.set(day, bucket);
   }
-  const page = entries.slice(query.offset, query.offset + query.limit);
-  const firstRetained = read.state.entries[0];
-  const lastRetained = read.state.entries[read.state.entries.length - 1];
-  const retainedPrefixOverlapsWindow = read.state.sequence > 0 && (!firstRetained ||
+  const afterCursor = cursor === null ? entries : entries.filter(entry => entry.id > cursor.afterId);
+  const page = cursor === null ? entries.slice(query.offset, query.offset + query.limit) : afterCursor.slice(0, query.limit);
+  const hasMore = cursor === null
+    ? query.offset + page.length < entries.length
+    : afterCursor.length > page.length;
+  const nextCursor = hasMore && page.length > 0 ? encodeImportStatisticsCursor({ version: 1,
+    from: query.from, through: query.through, kind: query.kind, sourceType: query.sourceType, outcome: query.outcome,
+    limit: query.limit, snapshotSequence,
+    snapshotFirstId: cursor?.snapshotFirstId ?? read.state.entries[0]?.id ?? 0, afterId: page.at(-1)!.id }) : null;
+  const firstRetained = snapshotEntries[0];
+  const lastRetained = snapshotEntries.at(-1);
+  const retainedPrefixOverlapsWindow = snapshotSequence > 0 && (!firstRetained ||
     firstRetained.id > 1 && startBoundary < firstRetained.at);
-  const sequenceGapsOverlapWindow = read.state.entries.some((entry, index) => {
-    const previous = read.state.entries[index - 1];
+  const sequenceGapsOverlapWindow = snapshotEntries.some((entry, index) => {
+    const previous = snapshotEntries[index - 1];
     if (!previous || entry.id === previous.id + 1) return false;
     const gapStart = Math.min(previous.at, entry.at);
     const gapEnd = Math.max(previous.at, entry.at);
     return gapStart <= throughBoundary && gapEnd >= startBoundary;
   });
-  const missingTailOverlapsWindow = !!lastRetained && lastRetained.id < read.state.sequence && lastRetained.at <= throughBoundary;
+  const missingTailOverlapsWindow = !!lastRetained && lastRetained.id < snapshotSequence && lastRetained.at <= throughBoundary;
   const partial = read.degraded || retainedPrefixOverlapsWindow || sequenceGapsOverlapWindow || missingTailOverlapsWindow;
   const byOutcome = outcomes.map(outcome => {
     const group = entries.filter(entry => outcomeOf(entry) === outcome);
@@ -251,7 +346,7 @@ export function importStatisticsView(input: unknown, query: ImportStatisticsQuer
     daily: [...daily.values()].sort((left, right) => left.day.localeCompare(right.day)),
     entries: page.map(entry => ({ ...entry, atUtc: new Date(entry.at).toISOString() })),
     totalEntries: entries.length, offset: query.offset, limit: query.limit,
-    nextOffset: query.offset + page.length < entries.length ? query.offset + page.length : null,
+    nextOffset: cursor === null && hasMore ? query.offset + page.length : null, nextCursor,
     coverage: { complete: !partial, oldestRetainedAt: firstRetained ? new Date(firstRetained.at).toISOString() : null,
       newestRetainedAt: lastRetained ? new Date(lastRetained.at).toISOString() : null,
       retainedPrefixMissing: retainedPrefixOverlapsWindow, sequenceGapOverlapsWindow: sequenceGapsOverlapWindow,

@@ -7,12 +7,13 @@ import { PublicError } from './util';
 const PROFILE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const COMPARISON_DAYS = 7;
 const FORMATS = ['json', 'ndjson', 'csv'] as const;
+export type AuditTrendProfileComparisonMetric = AuditTrendProfileOutcome | 'total';
 
 export interface AuditTrendProfileComparisonQuery {
   leftId: string;
   rightId: string;
   days: number;
-  metric: AuditTrendProfileOutcome;
+  metric: AuditTrendProfileComparisonMetric;
   thresholdPercentagePoints: number;
   format: typeof FORMATS[number];
 }
@@ -21,7 +22,7 @@ interface ComparisonSide {
   profile: { id: string; name: string; revision: number;
     filters: Omit<AuditTrendProfile['query'], 'bucket' | 'periods' | 'compare' | 'deltaDirection' | 'minDelta' | 'seriesBy' | 'seriesLimit'> };
   totals: AuditTrendCounts;
-  trendEvaluation: AuditTrendProfileTrendEvaluation;
+  trendEvaluation: AuditTrendProfileTrendEvaluation | null;
   coverage: { partial: boolean; incompleteDays: number; sampleDays: number };
 }
 
@@ -32,6 +33,7 @@ interface ComparisonPeriod {
   partial: { left: boolean; right: boolean; either: boolean };
   left: { total: number; metricCount: number; ratePercentage: number | null };
   right: { total: number; metricCount: number; ratePercentage: number | null };
+  deltaCount: number | null;
   deltaPercentagePoints: number | null;
   comparable: boolean;
   reason: 'incomplete_both' | 'incomplete_left' | 'incomplete_right' | 'no_samples_both' | 'no_samples_left' | 'no_samples_right' | null;
@@ -42,13 +44,14 @@ export interface AuditTrendProfileComparisonReport {
   scope: 'retained_audit_trend_profile_comparison';
   generatedAt: string;
   direction: 'left_minus_right';
-  metric: AuditTrendProfileOutcome;
+  metric: AuditTrendProfileComparisonMetric;
   thresholdPercentagePoints: number;
   window: { bucket: 'day'; days: number; from: string; through: string; timezone: 'UTC' };
   stateRevision: number;
   partial: boolean;
   sides: { left: ComparisonSide; right: ComparisonSide };
-  summary: { comparableDays: number; incomparableDays: number; deltaPercentagePoints: number | null; reason: ComparisonPeriod['reason'] };
+  summary: { comparableDays: number; incomparableDays: number; deltaCount: number | null;
+    deltaPercentagePoints: number | null; reason: ComparisonPeriod['reason'] };
   series: ComparisonPeriod[];
 }
 
@@ -73,12 +76,12 @@ export function parseAuditTrendProfileComparisonQuery(params: URLSearchParams): 
   const daysText = params.get('days') ?? '7';
   if (!/^[1-7]$/.test(daysText)) invalid('比较窗口无效');
   const metricValue = params.get('metric') ?? 'failed';
-  if (!['success', 'rejected', 'failed'].includes(metricValue)) invalid('趋势指标无效');
+  if (!['success', 'rejected', 'failed', 'total'].includes(metricValue)) invalid('趋势指标无效');
   const thresholdText = params.get('thresholdPercentagePoints') ?? '0';
   if (!/^(?:0|[1-9]\d{0,2})$/.test(thresholdText) || Number(thresholdText) > 100) invalid('趋势阈值无效');
   const formatValue = params.get('format') ?? 'json';
   if (!FORMATS.includes(formatValue as typeof FORMATS[number])) invalid('比较导出格式无效');
-  return { leftId, rightId, days: Number(daysText), metric: metricValue as AuditTrendProfileOutcome,
+  return { leftId, rightId, days: Number(daysText), metric: metricValue as AuditTrendProfileComparisonMetric,
     thresholdPercentagePoints: Number(thresholdText), format: formatValue as typeof FORMATS[number] };
 }
 
@@ -94,8 +97,8 @@ function comparisonQuery(profile: AuditTrendProfile, days: number, nowMs: number
   return parseAuditTrendQuery(params, nowMs);
 }
 
-function metricCount(row: AuditTrendBucketRow, metric: AuditTrendProfileOutcome): number {
-  return row.byOutcome[metric];
+function metricCount(row: AuditTrendBucketRow, metric: AuditTrendProfileComparisonMetric): number {
+  return metric === 'total' ? row.total : row.byOutcome[metric];
 }
 
 function ratePercentage(count: number, total: number): number | null {
@@ -133,25 +136,28 @@ function dailyTrend(rows: Array<AuditTrendBucketRow & { partial: boolean }>,
     series: rows, totals, partial: rows.some(row => row.partial), coverage: { ...coverage, matchedEntries: totals.total } };
 }
 
-function comparePeriodReason(leftPartial: boolean, rightPartial: boolean, leftTotal: number, rightTotal: number): ComparisonPeriod['reason'] {
+function comparePeriodReason(leftPartial: boolean, rightPartial: boolean, leftTotal: number, rightTotal: number,
+  metric: AuditTrendProfileComparisonMetric): ComparisonPeriod['reason'] {
   if (leftPartial && rightPartial) return 'incomplete_both';
   if (leftPartial) return 'incomplete_left';
   if (rightPartial) return 'incomplete_right';
-  if (leftTotal === 0 && rightTotal === 0) return 'no_samples_both';
-  if (leftTotal === 0) return 'no_samples_left';
-  if (rightTotal === 0) return 'no_samples_right';
+  if (metric !== 'total') {
+    if (leftTotal === 0 && rightTotal === 0) return 'no_samples_both';
+    if (leftTotal === 0) return 'no_samples_left';
+    if (rightTotal === 0) return 'no_samples_right';
+  }
   return null;
 }
 
 function buildSide(profile: AuditTrendProfile, rows: Array<AuditTrendBucketRow & { partial: boolean }>,
-  coverage: AuditTrendProfileDailyTrend['coverage'], metric: AuditTrendProfileOutcome,
+  coverage: AuditTrendProfileDailyTrend['coverage'], metric: AuditTrendProfileComparisonMetric,
   thresholdPercentagePoints: number): ComparisonSide {
   const trend = dailyTrend(rows, coverage);
   const { bucket: storedBucket, periods: storedPeriods, compare: storedCompare, deltaDirection: storedDirection,
     minDelta: storedMinimumDelta, seriesBy: storedSeriesBy, seriesLimit: storedSeriesLimit, ...filters } = structuredClone(profile.query);
   return { profile: { id: profile.id, name: profile.name, revision: profile.revision, filters },
     totals: trend.totals,
-    trendEvaluation: evaluateAuditTrendProfileDailyTrend(trend, thresholdPercentagePoints, metric),
+    trendEvaluation: metric === 'total' ? null : evaluateAuditTrendProfileDailyTrend(trend, thresholdPercentagePoints, metric),
     coverage: { partial: trend.partial, incompleteDays: rows.filter(row => row.partial).length,
       sampleDays: rows.filter(row => row.total > 0).length } };
 }
@@ -165,7 +171,7 @@ export function auditTrendProfileComparison(
   if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 ||
       !Number.isSafeInteger(query.days) || query.days < 1 || query.days > 7 ||
       !PROFILE_ID.test(query.leftId) || !PROFILE_ID.test(query.rightId) || query.leftId === query.rightId ||
-      !['success', 'rejected', 'failed'].includes(query.metric) || !Number.isSafeInteger(query.thresholdPercentagePoints) ||
+      !['success', 'rejected', 'failed', 'total'].includes(query.metric) || !Number.isSafeInteger(query.thresholdPercentagePoints) ||
       query.thresholdPercentagePoints < 0 || query.thresholdPercentagePoints > 100 || !FORMATS.includes(query.format)) invalid();
   const stored = readAuditTrendProfiles(profileInput, nowMs);
   if (stored.degraded) throw new PublicError('审计趋势档案存储损坏，拒绝比较');
@@ -185,15 +191,16 @@ export function auditTrendProfileComparison(
       { ...base, periods: 1, from, through }, nowMs);
     const leftPartial = singleDay(leftQuery).partial;
     const rightPartial = singleDay(rightQuery).partial;
-    const reason = comparePeriodReason(leftPartial, rightPartial, left.total, right.total);
+    const reason = comparePeriodReason(leftPartial, rightPartial, left.total, right.total, query.metric);
     const leftMetric = metricCount(left, query.metric);
     const rightMetric = metricCount(right, query.metric);
-    const leftRate = ratePercentage(leftMetric, left.total);
-    const rightRate = ratePercentage(rightMetric, right.total);
+    const leftRate = query.metric === 'total' ? null : ratePercentage(leftMetric, left.total);
+    const rightRate = query.metric === 'total' ? null : ratePercentage(rightMetric, right.total);
     return { period: left.period, from: left.from, through: left.through,
       partial: { left: leftPartial, right: rightPartial, either: leftPartial || rightPartial },
       left: { total: left.total, metricCount: leftMetric, ratePercentage: leftRate },
       right: { total: right.total, metricCount: rightMetric, ratePercentage: rightRate },
+      deltaCount: reason === null ? leftMetric - rightMetric : null,
       deltaPercentagePoints: reason === null && leftRate !== null && rightRate !== null
         ? roundedPercentagePoints(leftRate - rightRate) : null,
       comparable: reason === null, reason };
@@ -205,15 +212,19 @@ export function auditTrendProfileComparison(
   const left = buildSide(leftProfile, leftRows, leftReport.coverage, query.metric, query.thresholdPercentagePoints);
   const right = buildSide(rightProfile, rightRows, rightReport.coverage, query.metric, query.thresholdPercentagePoints);
   const comparable = series.filter(row => row.comparable);
-  const overallReason = comparePeriodReason(left.coverage.partial, right.coverage.partial, left.totals.total, right.totals.total);
-  const leftRate = ratePercentage(left.totals.byOutcome[query.metric], left.totals.total);
-  const rightRate = ratePercentage(right.totals.byOutcome[query.metric], right.totals.total);
+  const leftMetric = query.metric === 'total' ? left.totals.total : left.totals.byOutcome[query.metric];
+  const rightMetric = query.metric === 'total' ? right.totals.total : right.totals.byOutcome[query.metric];
+  const overallReason = comparePeriodReason(left.coverage.partial, right.coverage.partial,
+    left.totals.total, right.totals.total, query.metric);
+  const leftRate = query.metric === 'total' ? null : ratePercentage(leftMetric, left.totals.total);
+  const rightRate = query.metric === 'total' ? null : ratePercentage(rightMetric, right.totals.total);
   const window = leftReport.window;
   return { version: 1, scope: 'retained_audit_trend_profile_comparison', generatedAt: new Date(nowMs).toISOString(),
     direction: 'left_minus_right', metric: query.metric, thresholdPercentagePoints: query.thresholdPercentagePoints,
     window: { bucket: 'day', days: query.days, from: window.from, through: window.through, timezone: 'UTC' },
     stateRevision: stored.state.revision, partial: left.coverage.partial || right.coverage.partial,
     sides: { left, right }, summary: { comparableDays: comparable.length, incomparableDays: series.length - comparable.length,
+      deltaCount: overallReason === null ? leftMetric - rightMetric : null,
       deltaPercentagePoints: overallReason === null && leftRate !== null && rightRate !== null
         ? roundedPercentagePoints(leftRate - rightRate) : null, reason: overallReason }, series };
 }
@@ -239,7 +250,8 @@ export function auditTrendProfileComparisonDownload(report: AuditTrendProfileCom
     'window_from', 'window_through', 'days', 'timezone', 'left_profile_id', 'left_profile_name', 'left_profile_revision',
     'left_filters', 'right_profile_id', 'right_profile_name', 'right_profile_revision', 'right_filters', 'period', 'from',
     'through', 'left_partial', 'right_partial', 'left_total', 'left_metric_count', 'left_rate_percentage', 'right_total',
-    'right_metric_count', 'right_rate_percentage', 'delta_percentage_points', 'comparable', 'reason', 'summary', 'trend_evaluation', 'metadata'];
+    'right_metric_count', 'right_rate_percentage', 'delta_count', 'delta_percentage_points', 'comparable', 'reason',
+    'summary', 'trend_evaluation', 'metadata'];
   const rows = [columns.map(safeCsvCell).join(',')];
   const leftProfile = report.sides.left.profile;
   const rightProfile = report.sides.right.profile;
@@ -248,9 +260,9 @@ export function auditTrendProfileComparisonDownload(report: AuditTrendProfileCom
     leftProfile.id, leftProfile.name, leftProfile.revision, leftProfile.filters,
     rightProfile.id, rightProfile.name, rightProfile.revision, rightProfile.filters,
     null, null, null, report.sides.left.coverage.partial, report.sides.right.coverage.partial,
-    report.sides.left.totals.total, report.sides.left.totals.byOutcome[report.metric], null,
-    report.sides.right.totals.total, report.sides.right.totals.byOutcome[report.metric], null,
-    report.summary.deltaPercentagePoints, report.summary.comparableDays > 0, report.summary.reason,
+    report.sides.left.totals.total, report.metric === 'total' ? report.sides.left.totals.total : report.sides.left.totals.byOutcome[report.metric], null,
+    report.sides.right.totals.total, report.metric === 'total' ? report.sides.right.totals.total : report.sides.right.totals.byOutcome[report.metric], null,
+    report.summary.deltaCount, report.summary.deltaPercentagePoints, report.summary.comparableDays > 0, report.summary.reason,
     report.summary, { left: report.sides.left.trendEvaluation, right: report.sides.right.trendEvaluation }, metadata].map(safeCsvCell).join(','));
   for (const period of report.series) {
     rows.push(['period', report.version, report.generatedAt, report.direction, report.metric, report.thresholdPercentagePoints,
@@ -260,7 +272,7 @@ export function auditTrendProfileComparisonDownload(report: AuditTrendProfileCom
       period.period, period.from, period.through, period.partial.left, period.partial.right,
       period.left.total, period.left.metricCount, period.left.ratePercentage,
       period.right.total, period.right.metricCount, period.right.ratePercentage,
-      period.deltaPercentagePoints, period.comparable, period.reason, null, null, null].map(safeCsvCell).join(','));
+      period.deltaCount, period.deltaPercentagePoints, period.comparable, period.reason, null, null, null].map(safeCsvCell).join(','));
   }
   return { format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text: rows.join('\r\n') + '\r\n' };
 }

@@ -120,6 +120,9 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
     minDurationMs: 5, maxDurationMs: 25, format: 'json' });
   for (const input of [
     'days=0', 'days=91', 'limit=101', 'before=0', 'exportFormat=raw', 'status=success', 'format=xml', 'unknown=1',
+    'exportFormats=', 'exportFormats=raw', 'exportFormats=clash,clash', 'exportFormats=clash, singbox',
+    'exportFormats=clash,mihomo,singbox,links,base64,clash', 'exportFormat=clash&exportFormats=singbox',
+    'exportFormats=clash&exportFormats=singbox',
     'days=7&days=8', 'outcome=unknown', 'reason=unknown', 'minDurationMs=-1', 'minDurationMs=3600001',
     'maxDurationMs=3600001', 'minDurationMs=20&maxDurationMs=10', 'reason=stale_plan&reason=blocked_plan',
     'groupBy=reason', 'scope=full&groupBy=format', 'scope=statistics&groupBy=unknown',
@@ -133,6 +136,65 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
     'from=2025-01-01T00:00:00.000Z&through=2026-06-19T10:00:00.000Z',
     'from=2026-06-19T10:00:00.000Z&from=2026-06-19T11:00:00.000Z&through=2026-06-19T12:00:00.000Z',
   ]) assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(input)), /查询无效/);
+});
+
+test('export format sets normalize to canonical order and filter comparisons and aggregates', () => {
+  assert.deepEqual(parseExportExecutionHistoryQuery(new URLSearchParams('exportFormats=singbox,clash')).exportFormats,
+    ['clash', 'singbox']);
+
+  const previousFrom = Date.UTC(2026, 5, 19, 0, 0, 0);
+  let state: unknown = null;
+  state = append(state, completed, previousFrom);
+  state = append(state, { ...rejected, format: 'singbox' }, previousFrom + 1_000);
+  state = append(state, { ...completed, format: 'mihomo' }, previousFrom + 2_000);
+  state = append(state, rejected, Date.UTC(2026, 5, 20, 10, 0, 0));
+  state = append(state, { ...completed, format: 'singbox' }, now - 1_000);
+  state = append(state, { ...completed, format: 'mihomo' }, now);
+
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&exportFormats=singbox,clash&compare=previous&scope=statistics&groupBy=format'));
+  const report = exportExecutionHistoryView(state, query, now);
+  assert.deepEqual(report.filters, { exportFormat: null, exportFormats: ['clash', 'singbox'], status: null, outcome: null,
+    reason: null, minDurationMs: null, maxDurationMs: null });
+  assert.equal(report.matchingEntries, 2);
+  assert.deepEqual(report.summary, { attempts: 2, completed: 1, rejected: 1, selectedCount: 6, bytes: 2048,
+    averageDurationMs: 22 });
+  assert.deepEqual(report.comparison?.current, report.summary);
+  assert.deepEqual(report.comparison?.previous, { attempts: 2, completed: 1, rejected: 1, selectedCount: 6,
+    bytes: 2048, averageDurationMs: 22 });
+  assert.deepEqual(report.statistics.groups?.map(row => [row.key, row.attempts]), [['clash', 1], ['singbox', 1]]);
+  assert.deepEqual(report.entries, []);
+  assert.deepEqual(report.daily, []);
+
+  const downloadQuery = parseExportExecutionHistoryQuery(new URLSearchParams('days=1&exportFormats=singbox,clash'));
+  const view = exportExecutionHistoryView(state, downloadQuery, now);
+  const json = JSON.parse(exportExecutionHistoryDownload(state, downloadQuery, now).text);
+  const ndjsonRows = exportExecutionHistoryDownload(state, { ...downloadQuery, format: 'ndjson' }, now).text.trim()
+    .split('\n').map(line => JSON.parse(line));
+  const csvLines = exportExecutionHistoryDownload(state, { ...downloadQuery, format: 'csv' }, now).text.slice(1)
+    .trimEnd().split('\r\n').map(parseCsvRow);
+  const csvHeaders = csvLines[0];
+  const csvEntries = csvLines.slice(1).filter(row => row[csvHeaders.indexOf('record_type')] === 'entry');
+  const expectedEntries = [[5, 'singbox'], [4, 'clash']];
+  assert.deepEqual(view.entries.map(entry => [entry.id, entry.format]), expectedEntries);
+  assert.deepEqual(json.entries.map((entry: { id: number; format: string }) => [entry.id, entry.format]), expectedEntries);
+  assert.deepEqual(ndjsonRows.filter(row => row.type === 'entry').map(row => [row.id, row.format]), expectedEntries);
+  assert.deepEqual(csvEntries.map(row => [Number(row[csvHeaders.indexOf('id')]), row[csvHeaders.indexOf('export_format')]]),
+    expectedEntries);
+  const expectedFormats = [['clash', 1], ['singbox', 1]];
+  assert.deepEqual(view.daily.map(row => [row.format, row.attempts]), expectedFormats);
+  assert.deepEqual(view.byFormat.map(row => [row.format, row.attempts]), expectedFormats);
+  assert.deepEqual(json.daily.map((row: { format: string; attempts: number }) => [row.format, row.attempts]), expectedFormats);
+  assert.deepEqual(json.byFormat.map((row: { format: string; attempts: number }) => [row.format, row.attempts]),
+    expectedFormats);
+  assert.deepEqual(ndjsonRows.filter(row => row.type === 'daily').map(row => [row.format, row.attempts]), expectedFormats);
+  assert.deepEqual(ndjsonRows.filter(row => row.type === 'format').map(row => [row.format, row.attempts]), expectedFormats);
+  const csvFormats = (type: string) => csvLines.slice(1).filter(row => row[csvHeaders.indexOf('record_type')] === type)
+    .map(row => [row[csvHeaders.indexOf('export_format')], Number(row[csvHeaders.indexOf('attempts')])]);
+  assert.deepEqual(csvFormats('daily'), expectedFormats);
+  assert.deepEqual(csvFormats('format'), expectedFormats);
+  assert.deepEqual(json.filters.exportFormats, ['clash', 'singbox']);
+  assert.deepEqual(ndjsonRows[0].filters.exportFormats, ['clash', 'singbox']);
 });
 
 test('exact UTC report windows filter inclusively and compare the preceding equal-duration interval', () => {

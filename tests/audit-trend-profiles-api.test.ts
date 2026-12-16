@@ -112,7 +112,7 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.deepEqual(selectedStatistics.filters, { days: 2, profileIds: ['failed-imports', 'missing'],
     minMatchingEntries: 1, maxMatchingEntries: null, minSuccessEntries: null, minRejectedEntries: null,
     minFailedEntries: null, statusClass: null, minStatusEntries: null, partial: null,
-    trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, sortBy: null, order: null,
+    trendDirection: null, thresholdPercentagePoints: null, trendMetric: null, trendMethod: 'endpoints', sortBy: null, order: null,
     offset: 0, limit: 32, view: null });
   const analyzedStatistics = await admin.read('/api/audit/trends/profiles/statistics?minRejectedEntries=1&statusClass=4xx&sortBy=name&order=asc&limit=1');
   assert.equal(analyzedStatistics.status, 200);
@@ -152,6 +152,13 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   const metricStatistics = await admin.read('/api/audit/trends/profiles/statistics?trendMetric=success');
   assert.equal(metricStatistics.status, 200);
   assert.equal(((await metricStatistics.json() as any).statistics[0].trendEvaluation.outcome), 'success');
+  const splitAverageStatistics = await admin.read('/api/audit/trends/profiles/statistics?trendMetric=failed&trendMethod=split-average');
+  assert.equal(splitAverageStatistics.status, 200);
+  const splitAverageReport = await splitAverageStatistics.json() as any;
+  assert.equal(splitAverageReport.filters.trendMethod, 'split-average');
+  assert.equal(splitAverageReport.statistics[0].trendEvaluation.method, 'split-average');
+  assert.ok(Object.hasOwn(splitAverageReport.statistics[0].trendEvaluation, 'baselineRatePercentage'));
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?trendMethod=bogus')).status, 400);
   const statisticsJson = await admin.read('/api/audit/trends/profiles/statistics?format=json');
   assert.equal(statisticsJson.status, 200);
   assert.match(statisticsJson.headers.get('Content-Disposition') || '', /subhub-audit-trend-profile-statistics\.json/);
@@ -374,6 +381,7 @@ test('trend profile comparisons are admin-only, share a window, and export integ
   assert.equal(report.window.days, 2);
   assert.deepEqual(report.sides.left.profile.filters, report.sides.right.profile.filters);
   assert.equal(report.summary.deltaPercentagePoints, 0);
+  assert.equal(report.summary.deltaCount, 0);
   const ndjsonResponse = await admin.read(path + '&format=ndjson');
   assert.equal(ndjsonResponse.status, 200);
   const lines = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
@@ -384,6 +392,27 @@ test('trend profile comparisons are admin-only, share a window, and export integ
   assert.equal(csvResponse.status, 200);
   assert.match(csvResponse.headers.get('Content-Disposition') || '', /subhub-audit-trend-profile-comparison\.csv/);
   assert.match(await csvResponse.text(), /left_profile_id.*right_profile_id.*delta_percentage_points/);
+
+  for (const [index, id] of ['empty-left', 'empty-right'].entries()) {
+    const response = await admin.request('/api/audit/trends/profiles', { action: 'create', expectedStateRevision: index + 2,
+      id, name: id, query: { bucket: 'day', periods: 2, status: 599 } });
+    assert.equal(response.status, 200);
+  }
+  const emptyComparisonResponse = await admin.read(
+    '/api/audit/trends/profiles/compare?leftId=empty-left&rightId=empty-right&days=2&metric=total');
+  assert.equal(emptyComparisonResponse.status, 200);
+  const emptyComparison = await emptyComparisonResponse.json() as any;
+  assert.equal(emptyComparison.metric, 'total');
+  assert.equal(emptyComparison.summary.reason, null);
+  assert.equal(emptyComparison.summary.deltaCount, 0);
+  assert.equal(emptyComparison.summary.deltaPercentagePoints, null);
+  assert.ok(emptyComparison.series.every((period: any) => period.comparable && period.deltaCount === 0 &&
+    period.deltaPercentagePoints === null));
+  assert.equal(emptyComparison.sides.left.trendEvaluation, null);
+  const emptyComparisonCsv = await admin.read(
+    '/api/audit/trends/profiles/compare?leftId=empty-left&rightId=empty-right&days=2&metric=total&format=csv');
+  assert.equal(emptyComparisonCsv.status, 200);
+  assert.match(await emptyComparisonCsv.text(), /delta_count.*delta_percentage_points/);
   assert.equal((await admin.read('/api/audit/trends/profiles/compare?leftId=left-profile')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/compare?leftId=left-profile&rightId=missing')).status, 404);
 });

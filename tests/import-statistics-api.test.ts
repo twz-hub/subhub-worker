@@ -127,6 +127,33 @@ test('successful imports feed admin-only, filtered import statistics without per
   assert.match(await csv.text(), /"links","manual","1","0","1","0"/);
 });
 
+test('import statistics API cursor pages exclude batches committed after the first page', async t => {
+  const view = fixture(t);
+  for (const value of ['trojan://first@first.example.invalid:443', 'trojan://second@second.example.invalid:443']) {
+    const imported = await view.request('/api/nodes/import', { method: 'POST', body: { mode: 'text', value } });
+    assert.equal(imported.status, 200);
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  const firstResponse = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&limit=1`);
+  assert.equal(firstResponse.status, 200);
+  const firstPage = await firstResponse.json() as any;
+  assert.equal(firstPage.totalEntries, 2);
+  assert.equal(firstPage.entries[0].id, 1);
+  assert.equal(typeof firstPage.nextCursor, 'string');
+
+  const laterImport = await view.request('/api/nodes/import', { method: 'POST', body: { mode: 'text',
+    value: 'trojan://later@later.example.invalid:443' } });
+  assert.equal(laterImport.status, 200);
+  const secondResponse = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&limit=1&cursor=${encodeURIComponent(firstPage.nextCursor)}`);
+  assert.equal(secondResponse.status, 200);
+  const secondPage = await secondResponse.json() as any;
+  assert.equal(secondPage.totalEntries, 2);
+  assert.equal(secondPage.summary.batches, 2);
+  assert.deepEqual(secondPage.entries.map((entry: any) => entry.id), [2]);
+  assert.equal(secondPage.nextOffset, null);
+  assert.equal(secondPage.nextCursor, null);
+});
+
 test('import statistics write failure does not disguise a committed node import', async t => {
   const view = fixture(t);
   view.setWriteFailure(true);

@@ -101,6 +101,66 @@ test('import statistics UTC ranges and outcome filters combine with existing fac
   assert.deepEqual(downloaded.filters, { kind: 'clash', sourceType: 'subscription', outcome: 'skipped' });
 });
 
+test('import statistics cursor pages retain a bounded snapshot while new batches arrive', () => {
+  let state: unknown;
+  for (let index = 0; index < 3; index++) state = appendImportStatistic(state, event(), now).state;
+  const query = parseImportStatisticsQuery(new URLSearchParams('days=1&limit=1'), now);
+  const first = importStatisticsView(state, query, now);
+  assert.equal(first.entries[0].id, 1);
+  assert.equal(first.totalEntries, 3);
+  assert.equal(first.nextOffset, 1);
+  assert.equal(typeof first.nextCursor, 'string');
+
+  state = appendImportStatistic(state, event({ sourceType: 'subscription' }), now).state;
+  const secondQuery = parseImportStatisticsQuery(new URLSearchParams({ days: '1', limit: '1', cursor: first.nextCursor! }), now);
+  const second = importStatisticsView(state, secondQuery, now);
+  assert.equal(second.entries[0].id, 2);
+  assert.equal(second.totalEntries, 3);
+  assert.equal(second.summary.batches, 3);
+  assert.equal(second.nextOffset, null);
+  assert.equal(typeof second.nextCursor, 'string');
+
+  const thirdQuery = parseImportStatisticsQuery(new URLSearchParams({ days: '1', limit: '1', cursor: second.nextCursor! }), now);
+  const third = importStatisticsView(state, thirdQuery, now);
+  assert.equal(third.entries[0].id, 3);
+  assert.equal(third.totalEntries, 3);
+  assert.equal(third.nextCursor, null);
+});
+
+test('import statistics cursors reject query drift, tampering, incompatible modes and changed retention', async () => {
+  let state: unknown;
+  for (let index = 0; index < 3; index++) state = appendImportStatistic(state, event(), now).state;
+  const query = parseImportStatisticsQuery(new URLSearchParams('days=1&limit=1'), now);
+  const first = importStatisticsView(state, query, now);
+  const cursor = first.nextCursor!;
+
+  for (const value of [
+    `days=1&limit=2&cursor=${cursor}`,
+    `days=1&limit=1&kind=clash&cursor=${cursor}`,
+    `days=1&limit=1&offset=0&cursor=${cursor}`,
+    `days=1&limit=1&format=json&cursor=${cursor}`,
+    `days=1&limit=1&download=1&cursor=${cursor}`,
+    `days=1&limit=1&cursor=${cursor}&cursor=${cursor}`,
+    `days=1&limit=1&cursor=${'a'.repeat(513)}`,
+  ]) assert.throws(() => parseImportStatisticsQuery(new URLSearchParams(value), now));
+  const changedChecksum = `${cursor.slice(0, -1)}${cursor.endsWith('0') ? '1' : '0'}`;
+  assert.throws(() => parseImportStatisticsQuery(new URLSearchParams({ days: '1', limit: '1', cursor: changedChecksum }), now));
+  assert.throws(() => importStatisticsView(state, { ...query, cursor, offset: 1 }, now));
+  assert.throws(() => importStatisticsView(state, { ...query, cursor, format: 'csv' }, now));
+
+  const prunePreview = await manageImportStatistics(state, { action: 'preview', throughId: 1 }, now);
+  const pruned = await manageImportStatistics(state, { action: 'apply', throughId: 1,
+    expectedSequence: prunePreview.result.plan.expectedSequence, fingerprint: prunePreview.result.plan.fingerprint,
+    confirmed: true }, now);
+  assert.throws(() => importStatisticsView(pruned.state, { ...query, cursor }, now), /游标已过期/);
+
+  let rotated = state;
+  for (let index = 0; index < IMPORT_STATISTICS_LIMITS.entries; index++) {
+    rotated = appendImportStatistic(rotated, event(), now + index + 1).state;
+  }
+  assert.throws(() => importStatisticsView(rotated, { ...query, cursor }, now + IMPORT_STATISTICS_LIMITS.entries), /游标已过期/);
+});
+
 test('import statistics query parameters reject duplicates, invalid filters, bounds and formats', () => {
   for (const value of ['days=0', 'days=91', 'days=1&days=2', 'kind=private', 'sourceType=url', 'offset=512',
     'limit=101', 'format=xml', 'download=true', 'outcome=unknown', 'from=2026-12-01', 'through=2026-12-01',
