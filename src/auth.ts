@@ -75,7 +75,8 @@ async function loginResponse(ctx: Context, user: any) {
   return json({ ok: true, username: user.username, role: user.role }, 200, { 'Set-Cookie': cookie(ctx, payload + '.' + await signature(payload, secret(ctx))) });
 }
 const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup', '/api/register']);
-const readPaths = new Set(['/api/my/subscription', '/api/me/sessions', '/api/my/overview', '/api/my/nodes', '/api/my/subscription/check']);
+const readPaths = new Set(['/api/my/subscription', '/api/me/sessions', '/api/my/overview', '/api/my/nodes', '/api/my/subscription/check',
+  '/api/audit/export-templates/execute']);
 export async function authorize(ctx: Context): Promise<Response | null> {
   if (publicPaths.has(ctx.url.pathname)) return null;
   ctx.session = await getSession(ctx) || undefined;

@@ -12,7 +12,7 @@ operational samples, not a complete monitoring archive or SLA record.
 | D1 node TCP history | 30 days | 7 days | Existing 40 samples per node |
 | DO regional observations | 7 days | 1 day | 500 observations / 100 nodes |
 | DO explicit score snapshots | 30 days | 7 days | 500 snapshots / 100 nodes |
-| DO administrator audit | 7 days | 7 days | 200 entries |
+| DO administrator audit | 1, 3, or 7 days (default 7) | 1, 3, or 7 days (default 7) | 200 entries |
 | Device sessions | Original signed expiry | Original signed expiry | 2,000 global / 20 owner |
 | Signed subscription nonces | Original signed expiry | Original signed expiry | 1,024 active |
 | Source sync summaries | Source lifetime | Source lifetime | Existing 100-source bound |
@@ -23,8 +23,10 @@ managed session or signed nonce keeps authorization closed; cleanup does not rot
 session versions, refresh expiries, clear live limit windows or reactivate access.
 Source sync counters and last-success times are intentionally retained while the
 source exists: resetting stale summaries would conceal unhealthy synchronization
-and invalidate the hash-hit denominator. Audit retention and sequence IDs keep
-their original policy, independent of the monitoring retention mode.
+and invalidate the hash-hit denominator. Audit TTL is separately configurable
+by administrators through `GET/POST /api/audit/retention-policy`; the monitoring
+mode never changes it. The audit sequence remains monotonic when old records are
+removed, and increasing the TTL does not restore previously deleted entries.
 
 管理员通过 `GET /api/retention` 查看当前策略和 TTL，通过 `POST /api/retention` 提交唯一字段 `{policy:{mode:"standard"|"compact"}}`。默认是 `standard`；`compact` 会永久删除更早证据，不能通过切回 standard 恢复。策略写入 DO，不产生 D1 写。
 

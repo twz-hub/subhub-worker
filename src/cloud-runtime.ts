@@ -24,6 +24,8 @@ import type { AuditFilterPresetShareListQuery, auditFilterPresetShareListing, cr
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, AuditFilterPresetShareUpdateResult } from './audit-filter-preset-shares';
 import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import type { readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
+import type { AuditRetentionPolicy, auditRetentionStatus, previewAuditRetention } from './audit-retention';
+import type { AuditAlertHistoryExportFilters, auditAlertHistoryDownload } from './audit-alert-history-export';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
@@ -325,6 +327,11 @@ export interface CloudRuntime {
   setDistributionOrder?(policy: DistributionOrderPolicy): void;
   retentionPolicy?(): RetentionPolicy;
   setRetentionPolicy?(policy: RetentionPolicy): void;
+  auditRetentionPolicy?(): ReturnType<typeof auditRetentionStatus>;
+  previewAuditRetentionPolicy?(maxAgeDays: number): ReturnType<typeof previewAuditRetention>;
+  updateAuditRetentionPolicy?(command: unknown): Promise<{ policy: AuditRetentionPolicy;
+    status: ReturnType<typeof auditRetentionStatus>['status']; previousMaxAgeDays: number; maxAgeDays: number;
+    prunedEntries: number; retainedEntries: number; irreversible: boolean }>;
   previewRetentionCleanup?(): Promise<{ version: number; policy: RetentionPolicy; createdAt: number; digest: string; affectedNodes: number;
     removedSamples: number; rollbackBytes: number; expiresAt: number; scanned: number; complete: boolean }>;
   applyRetentionCleanup?(digest: string): Promise<{ changed: number; digest: string; expiresAt: number; scanned: number; complete: boolean }>;
@@ -365,7 +372,9 @@ export interface CloudRuntime {
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
   auditExportTemplates?(): Promise<ReturnType<typeof readAuditExportTemplates>>;
   updateAuditExportTemplates?(command: unknown): Promise<ReturnType<typeof updateAuditExportTemplates> | null>;
-  executeAuditExportTemplate?(url: URL): Promise<ReturnType<typeof auditExport>>;
+  executeAuditExportTemplate?(url: URL, requesterRole?: 'admin' | 'user'): Promise<ReturnType<typeof auditExport>>;
+  exportAuditAlertHistory?(filters: AuditAlertHistoryExportFilters, format: 'json' | 'ndjson' | 'csv'):
+    ReturnType<typeof auditAlertHistoryDownload>;
   auditTrends?(query: AuditTrendQuery): Promise<ReturnType<typeof auditTrendReport>>;
   downloadAuditTrends?(query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv'): Promise<ReturnType<typeof auditTrendDownload>>;
   auditTrendProfiles?(): Promise<ReturnType<typeof readAuditTrendProfiles>>;

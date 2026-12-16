@@ -114,9 +114,9 @@ export function normalizeAuditAlertSuppression(input: unknown, nowMs = Date.now(
 }
 
 export function evaluateAuditAlerts(logInput: unknown, policyInput: unknown = DEFAULT_POLICY,
-  suppressionInput?: unknown, nowMs = Date.now()) {
+  suppressionInput?: unknown, nowMs = Date.now(), retentionMs = AUDIT_RETENTION_MS) {
   if (!integer(nowMs) || nowMs > 8_640_000_000_000_000) throw new PublicError('审计告警时间无效');
-  const policy = validateAuditAlertPolicy(policyInput), log: AuditLogState = normalizeAuditLog(logInput, nowMs);
+  const policy = validateAuditAlertPolicy(policyInput), log: AuditLogState = normalizeAuditLog(logInput, nowMs, retentionMs);
   const suppression = normalizeAuditAlertSuppression(suppressionInput, nowMs, policy.actionRules.map(rule => rule.id));
   if (!policy.enabled) return { version: 1 as const, scope: 'bounded_admin_audit_alerts', generatedAt: nowMs,
     enabled: false, alerts: [], suppression, trendAssessment: null };

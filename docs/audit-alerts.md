@@ -15,6 +15,8 @@
 `GET /api/audit/alerts/history` 提供当前 coordinator 的脱敏告警事件账本。评估告警时，仅在固定告警键从未激活变为激活时追加；相同告警重复读取不重复写入，抑制期间告警暂时消失，之后重新激活可形成新事件。事件只保留告警码、规则 ID（如适用）、固定动作/结果和阈值/窗口计数，不保存审计正文、身份、请求参数或原始错误。告警历史与激活键写入 DO，不增加 D1 写入。
 
 账本最多保留 128 项、64 KiB 或 30 天，较早项目优先淘汰且序号不回绕；响应的 `partial` 表示已因保留淘汰产生序号前缀缺失，不能据此推断丢失。损坏状态返回 `degraded:true`、空明细并拒绝覆盖，以免破坏证据。管理员可按 `code`、含首尾的 UTC 毫秒 `from`/`through` 与排他 `beforeId` 筛选，默认最多返回 50 项、最多 100 项，按 ID 倒序；`total` 统计过滤后的当前保留项，`nextBefore` 可继续向旧事件分页并绑定相同筛选条件。接口只读，不重新计算告警或追加审计事件。
+
+管理员也可用 `GET /api/audit/alerts/history/export?format=json|ndjson|csv` 下载告警历史。可选 `code`、`fromAt`、`throughAt` 与列表接口使用相同告警码及含首尾 UTC 毫秒边界；不接受分页游标或页长，导出全部匹配的当前保留项目并按 ID 升序。JSON 返回完整 metadata 与 `entries`；NDJSON 首行是 metadata，随后每条匹配告警各占一行，空结果仍包含 metadata；CSV 含 BOM、CRLF 和覆盖所有告警类型的固定列，metadata 与事件行列宽一致。事件字段来自固定脱敏投影，不含请求正文、身份或错误详情。若账本状态损坏或输出超出大小限制，下载拒绝而不伪造空结果。附件使用 UTF-8 字节计算 SHA-256 与字节数。
 # API 接入
 
 管理员可从 `GET/POST /api/audit/alerts/policy` 查询/替换 `{policy}`；`GET /api/audit/alerts` 评估当前有界审计摘要；`GET /api/audit/alerts/history` 查询持久化告警事件。策略默认关闭。有限抑制状态和首次激活/再次激活事件保存在 DO，触发评估的 GET 在新告警时可能产生一次 DO 状态持久化，不产生 D1 写入。接口不发送 webhook，也不自动封禁或回滚。

@@ -331,6 +331,21 @@ test('malformed, duplicate, oversized and retention-expired samples are marked p
   assert.equal(expired.comparison!.delta, null);
 });
 
+test('short audit retention fails closed for trend comparisons at one- and three-day TTLs', () => {
+  const query = parseAuditTrendQuery(new URLSearchParams('periods=2&compare=previous'), now);
+  const oneDay = auditTrendReport(state([]), query, now, day);
+  assert.equal(oneDay.coverage.retentionDays, 1);
+  assert.equal(oneDay.comparison!.partial.current, true);
+  assert.equal(oneDay.comparison!.partial.previous, true);
+  assert.equal(oneDay.comparison!.delta, null);
+
+  const threeDay = auditTrendReport(state([]), query, now, 3 * day);
+  assert.equal(threeDay.coverage.retentionDays, 3);
+  assert.equal(threeDay.comparison!.partial.current, false);
+  assert.equal(threeDay.comparison!.partial.previous, true);
+  assert.equal(threeDay.comparison!.delta, null);
+});
+
 test('sequence gaps and state tails mark only affected windows incomplete', () => {
   const query = parseAuditTrendQuery(new URLSearchParams('periods=2&compare=previous'), now);
   const current = Date.parse('2026-12-15T01:00:00.000Z');

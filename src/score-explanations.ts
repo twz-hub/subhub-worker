@@ -58,6 +58,7 @@ export function explainHealthScores(trends: Trends, history: ReturnType<typeof s
     const previous = prior[0];
     const snapshotComparison = previous ? {
       state: scoreChange(node.score, previous.score), previousObservedThrough: previous.observedThrough,
+      observationIntervalMs: observedThrough - previous.observedThrough,
       previousScore: previous.score, previousSamples: previous.samples, sampleDelta: node.samples - previous.samples,
       scoreDelta: node.score === null || previous.score === null ? null : node.score - previous.score,
     } as const : null;

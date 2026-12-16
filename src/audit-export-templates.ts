@@ -6,6 +6,7 @@ export const AUDIT_EXPORT_TEMPLATE_LIMITS = Object.freeze({ templates: 24, idLen
 export type AuditExportTemplateFormat = 'json' | 'ndjson' | 'csv';
 export type AuditExportTemplateScope = 'full' | 'summary' | 'entries' | 'statistics';
 export type AuditExportTemplateGroup = 'action' | 'status' | 'outcome' | 'day' | 'hour';
+export type AuditExportTemplateAccess = 'admin' | 'authenticated-summary';
 
 export interface AuditExportTemplateOutput {
   format: AuditExportTemplateFormat;
@@ -19,6 +20,7 @@ export interface AuditExportTemplate {
   name: string;
   filters: AuditFilterPresetFilters | null;
   output: AuditExportTemplateOutput;
+  access: AuditExportTemplateAccess;
   revision: number;
   createdAt: number;
   updatedAt: number;
@@ -30,6 +32,7 @@ export interface AuditExportTemplateRevision {
   name: string;
   filters: AuditFilterPresetFilters | null;
   output: AuditExportTemplateOutput;
+  access: AuditExportTemplateAccess;
   updatedAt: number;
 }
 
@@ -48,18 +51,19 @@ export const AUDIT_EXPORT_TEMPLATE_HISTORY_LIMIT = 8;
 
 type AuditExportTemplateCommand =
   | { action: 'create'; expectedStateRevision: number; id: string; name: string; output: AuditExportTemplateOutput;
-      filters: AuditFilterPresetFilters | null }
+      filters: AuditFilterPresetFilters | null; access: AuditExportTemplateAccess }
   | { action: 'update'; expectedStateRevision: number; expectedRevision: number; id: string; name?: string;
-      output?: AuditExportTemplateOutput; filters?: AuditFilterPresetFilters | null }
+      output?: AuditExportTemplateOutput; filters?: AuditFilterPresetFilters | null; access?: AuditExportTemplateAccess }
   | { action: 'restore'; expectedStateRevision: number; expectedRevision: number; targetRevision: number; id: string }
   | { action: 'delete'; expectedStateRevision: number; expectedRevision: number; id: string };
 
-const templateKeys = new Set(['id', 'name', 'filters', 'output', 'revision', 'createdAt', 'updatedAt', 'history']);
-const revisionKeys = new Set(['revision', 'name', 'filters', 'output', 'updatedAt']);
+const templateKeys = new Set(['id', 'name', 'filters', 'output', 'access', 'revision', 'createdAt', 'updatedAt', 'history']);
+const revisionKeys = new Set(['revision', 'name', 'filters', 'output', 'access', 'updatedAt']);
 const outputKeys = new Set(['format', 'scope', 'groupBy', 'includeOutcomeRates']);
 const filterKeys = new Set(['action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'lookbackDays']);
 const outputDimensions: AuditExportTemplateGroup[] = ['action', 'status', 'outcome', 'day', 'hour'];
 const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
+const accessModes: AuditExportTemplateAccess[] = ['admin', 'authenticated-summary'];
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
@@ -121,7 +125,9 @@ function parseStoredTemplate(value: unknown, nowMs: number): AuditExportTemplate
       Number(value.updatedAt) < Number(value.createdAt) || Number(value.updatedAt) > nowMs) return null;
   const filters = normalizeFilters(value.filters);
   const output = normalizeOutput(value.output);
-  if (filters === undefined || !output) return null;
+  const access = value.access === undefined ? 'admin' : value.access;
+  if (filters === undefined || !output || !accessModes.includes(access as AuditExportTemplateAccess) ||
+      access === 'authenticated-summary' && !['summary', 'statistics'].includes(output.scope)) return null;
   const rawHistory = value.history === undefined ? [] : value.history;
   if (!Array.isArray(rawHistory) || rawHistory.length > AUDIT_EXPORT_TEMPLATE_HISTORY_LIMIT) return null;
   const history: AuditExportTemplateRevision[] = [];
@@ -132,12 +138,15 @@ function parseStoredTemplate(value: unknown, nowMs: number): AuditExportTemplate
         Number(candidate.updatedAt) > Number(value.updatedAt) || history.some(item => item.revision === candidate.revision)) return null;
     const historicalFilters = normalizeFilters(candidate.filters);
     const historicalOutput = normalizeOutput(candidate.output);
-    if (historicalFilters === undefined || !historicalOutput) return null;
+    const historicalAccess = candidate.access === undefined ? 'admin' : candidate.access;
+    if (historicalFilters === undefined || !historicalOutput || !accessModes.includes(historicalAccess as AuditExportTemplateAccess) ||
+        historicalAccess === 'authenticated-summary' && !['summary', 'statistics'].includes(historicalOutput.scope)) return null;
     history.push({ revision: Number(candidate.revision), name: candidate.name,
-      filters: copyFilters(historicalFilters ?? null), output: copyOutput(historicalOutput), updatedAt: Number(candidate.updatedAt) });
+      filters: copyFilters(historicalFilters ?? null), output: copyOutput(historicalOutput),
+      access: historicalAccess as AuditExportTemplateAccess, updatedAt: Number(candidate.updatedAt) });
   }
   history.sort((first, second) => first.revision - second.revision);
-  return { id: value.id, name: value.name, filters, output, revision: Number(value.revision),
+  return { id: value.id, name: value.name, filters, output, access: access as AuditExportTemplateAccess, revision: Number(value.revision),
     createdAt: Number(value.createdAt), updatedAt: Number(value.updatedAt), history };
 }
 
@@ -166,25 +175,34 @@ function parseCommand(command: unknown): AuditExportTemplateCommand {
   const expectedStateRevision = command.expectedStateRevision;
   if (!isRevision(expectedStateRevision)) throw new PublicError('审计导出模板状态版本无效');
   if (action === 'create') {
-    if (!onlyKeys(command, new Set(['action', 'expectedStateRevision', 'id', 'name', 'output', 'filters'])) ||
+    if (!onlyKeys(command, new Set(['action', 'expectedStateRevision', 'id', 'name', 'output', 'filters', 'access'])) ||
         !validId(command.id) || !validName(command.name)) throw new PublicError('审计导出模板命令无效');
     const output = normalizeOutput(command.output);
     const filters = normalizeFilters(command.filters);
-    if (!output || filters === undefined) throw new PublicError('审计导出模板内容无效');
-    return { action, expectedStateRevision, id: command.id, name: command.name, output, filters: filters ?? null };
+    const access = command.access === undefined ? 'admin' : command.access;
+    if (!output || filters === undefined || !accessModes.includes(access as AuditExportTemplateAccess) ||
+        access === 'authenticated-summary' && !['summary', 'statistics'].includes(output.scope)) {
+      throw new PublicError('审计导出模板内容无效或权限无效');
+    }
+    return { action, expectedStateRevision, id: command.id, name: command.name, output, filters: filters ?? null,
+      access: access as AuditExportTemplateAccess };
   }
   if (action === 'update') {
-    if (!onlyKeys(command, new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'output', 'filters'])) ||
+    if (!onlyKeys(command, new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'output', 'filters', 'access'])) ||
         !validId(command.id) || !isItemRevision(command.expectedRevision) ||
-        command.name !== undefined && !validName(command.name)) throw new PublicError('审计导出模板命令无效');
+        command.name !== undefined && !validName(command.name) || command.access !== undefined &&
+        !accessModes.includes(command.access as AuditExportTemplateAccess)) throw new PublicError('审计导出模板命令无效');
     const output = command.output === undefined ? undefined : normalizeOutput(command.output);
     const filters = command.filters === undefined ? undefined : normalizeFilters(command.filters);
     if (output === null || filters === undefined && command.filters !== undefined) {
       throw new PublicError('审计导出模板内容无效');
     }
+    if (command.access === 'authenticated-summary' && output?.scope !== undefined &&
+        !['summary', 'statistics'].includes(output.scope)) throw new PublicError('认证用户模板只能导出汇总范围');
     return { action, expectedStateRevision, expectedRevision: command.expectedRevision, id: command.id,
       ...(command.name === undefined ? {} : { name: command.name as string }),
-      ...(output === undefined ? {} : { output }), ...(command.filters === undefined ? {} : { filters: filters ?? null }) };
+      ...(output === undefined ? {} : { output }), ...(command.filters === undefined ? {} : { filters: filters ?? null }),
+      ...(command.access === undefined ? {} : { access: command.access as AuditExportTemplateAccess }) };
   }
   if (action === 'restore') {
     if (!onlyKeys(command, new Set(['action', 'expectedStateRevision', 'expectedRevision', 'targetRevision', 'id'])) ||
@@ -216,7 +234,7 @@ function copyRevision(revision: AuditExportTemplateRevision): AuditExportTemplat
 
 function revisionOf(template: AuditExportTemplate): AuditExportTemplateRevision {
   return { revision: template.revision, name: template.name, filters: copyFilters(template.filters),
-    output: copyOutput(template.output), updatedAt: template.updatedAt };
+    output: copyOutput(template.output), access: template.access, updatedAt: template.updatedAt };
 }
 
 function retainHistory(history: AuditExportTemplateRevision[], revision: AuditExportTemplateRevision) {
@@ -237,7 +255,7 @@ export function updateAuditExportTemplates(input: unknown, inputCommand: unknown
     if (state.templates.length >= AUDIT_EXPORT_TEMPLATE_LIMITS.templates) throw new PublicError('审计导出模板数量已达上限');
     const template: AuditExportTemplate = { id: command.id, name: command.name, filters: copyFilters(command.filters ?? null),
       output: { ...command.output, groupBy: command.output.groupBy ? [...command.output.groupBy] : null },
-      revision: 1, createdAt: nowMs, updatedAt: nowMs, history: [] };
+      access: command.access, revision: 1, createdAt: nowMs, updatedAt: nowMs, history: [] };
     return { state: { version: 1 as const, revision: state.revision + 1,
       templates: [...state.templates.map(copyTemplate), template] },
     result: { action: 'created' as const, template: copyTemplate(template) } };
@@ -252,9 +270,11 @@ export function updateAuditExportTemplates(input: unknown, inputCommand: unknown
     const target = current.history.find(item => item.revision === command.targetRevision);
     if (!target) throw new PublicError('审计导出模板历史版本不存在');
     if (target.name === current.name && JSON.stringify(target.filters) === JSON.stringify(current.filters) &&
-        JSON.stringify(target.output) === JSON.stringify(current.output)) throw new PublicError('审计导出模板没有任何变更');
+        JSON.stringify(target.output) === JSON.stringify(current.output) && target.access === current.access) {
+      throw new PublicError('审计导出模板没有任何变更');
+    }
     const restored: AuditExportTemplate = { ...current, name: target.name, filters: copyFilters(target.filters),
-      output: copyOutput(target.output), revision: current.revision + 1, updatedAt: nowMs,
+      output: copyOutput(target.output), access: target.access, revision: current.revision + 1, updatedAt: nowMs,
       history: retainHistory(current.history, revisionOf(current)) };
     return { state: { version: 1 as const, revision: state.revision + 1,
       templates: state.templates.map(item => item.id === command.id ? restored : copyTemplate(item)) },
@@ -266,9 +286,15 @@ export function updateAuditExportTemplates(input: unknown, inputCommand: unknown
     output: command.output === undefined ? { ...current.output,
       groupBy: current.output.groupBy ? [...current.output.groupBy] : null } :
       { ...command.output, groupBy: command.output.groupBy ? [...command.output.groupBy] : null },
+    access: command.access ?? current.access,
     revision: current.revision + 1, updatedAt: nowMs, history: retainHistory(current.history, revisionOf(current)) };
+  if (template.access === 'authenticated-summary' && !['summary', 'statistics'].includes(template.output.scope)) {
+    throw new PublicError('认证用户模板只能导出汇总范围');
+  }
   if (template.name === current.name && JSON.stringify(template.filters) === JSON.stringify(current.filters) &&
-      JSON.stringify(template.output) === JSON.stringify(current.output)) throw new PublicError('审计导出模板没有任何变更');
+      JSON.stringify(template.output) === JSON.stringify(current.output) && template.access === current.access) {
+    throw new PublicError('审计导出模板没有任何变更');
+  }
   return { state: { version: 1 as const, revision: state.revision + 1,
     templates: state.templates.map(item => item.id === command.id ? template : copyTemplate(item)) },
   result: { action: 'updated' as const, template: copyTemplate(template) } };
@@ -306,7 +332,7 @@ function mergeFilters(base: AuditFilterPresetFilters | null, added: AuditFilterP
       ? base.lookbackDays : Math.min(base.lookbackDays, added.lookbackDays) };
 }
 
-export function auditExportTemplateExecutionUrl(requestUrl: URL, input: unknown, nowMs = Date.now()): URL {
+export function auditExportTemplateExecutionUrl(requestUrl: URL, input: unknown, nowMs = Date.now(), requesterRole: 'admin' | 'user' = 'admin'): URL {
   const allowedKeys = new Set(['id', ...filterKeys]);
   let invalid = false;
   requestUrl.searchParams.forEach((_value, key) => {
@@ -316,6 +342,8 @@ export function auditExportTemplateExecutionUrl(requestUrl: URL, input: unknown,
   if (invalid || !id || !validId(id)) throw new PublicError('审计导出模板执行参数无效');
   const template = resolveAuditExportTemplate(input, id, nowMs);
   if (!template) throw new PublicError('审计导出模板不存在');
+  if (requesterRole !== 'admin' && (template.access !== 'authenticated-summary' ||
+      !['summary', 'statistics'].includes(template.output.scope))) throw new PublicError('审计导出模板权限不足');
   const addedValues: Record<string, string> = {};
   for (const key of filterKeys) {
     const value = requestUrl.searchParams.get(key);

@@ -4,6 +4,7 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types';
 import { appendAuditAlertHistory, queryAuditAlertHistory } from '../src/audit-alert-history';
+import { auditAlertHistoryDownload } from '../src/audit-alert-history-export';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -27,6 +28,8 @@ function fixture(role: 'admin' | 'user') {
   const history = appendAuditAlertHistory(null, alerts, now).state;
   const env = { SESSION_SECRET: secret, CLOUD: {
     auditAlertHistory: (query: Parameters<typeof queryAuditAlertHistory>[1]) => queryAuditAlertHistory(history, query, now),
+    exportAuditAlertHistory: (filters: Parameters<typeof auditAlertHistoryDownload>[1], format: Parameters<typeof auditAlertHistoryDownload>[2]) =>
+      auditAlertHistoryDownload(history, filters, format, now),
   }, DB: { prepare(sql: string) {
     const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
       if (sql.startsWith('SELECT id,username,role,session_version FROM users')) return { id: 'private-id', username: 'private-user', role, session_version: 'v1' };
@@ -66,5 +69,23 @@ test('alert history rejects duplicate, unknown, malformed and reversed selectors
   ]) {
     const response = await admin.read('/api/audit/alerts/history?' + query);
     assert.equal(response.status, 400, query);
+  }
+});
+
+test('alert history export is admin-only, complete and integrity-stamped', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  assert.equal((await admin.read('/api/audit/alerts/history/export', false)).status, 401);
+  assert.equal((await user.read('/api/audit/alerts/history/export')).status, 403);
+  const response = await admin.read('/api/audit/alerts/history/export?format=json&code=ACTION_FAILURE_THRESHOLD');
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.match(response.headers.get('Content-Disposition') || '', /subhub-audit-alert-history\.json/);
+  assert.equal(response.headers.get('X-Subhub-Audit-Bytes'), String(Buffer.byteLength(await response.clone().text())));
+  assert.match(response.headers.get('X-Subhub-Audit-SHA256') || '', /^[a-f0-9]{64}$/);
+  const body = await response.json() as any;
+  assert.equal(body.total, 1);
+  assert.deepEqual(body.entries.map((entry: { id: number }) => entry.id), [2]);
+  for (const query of ['format=xml', 'format=json&format=csv', 'beforeId=2', 'fromAt=tomorrow']) {
+    assert.equal((await admin.read('/api/audit/alerts/history/export?' + query)).status, 400, query);
   }
 });

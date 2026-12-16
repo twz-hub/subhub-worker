@@ -818,6 +818,20 @@ test('preset statistics evaluate recent complete UTC outcome-rate trends and ser
   }
 });
 
+test('preset trend completeness follows the active one- and three-day audit TTL', () => {
+  const presetState = updateAuditFilterPresets(null, create({ filters: { action: 'POST /api/nodes/import', actionPrefix: null,
+    outcome: null, status: null, statusClass: null, lookbackDays: null } }), now)!.state;
+  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams('trendDays=3'));
+  const oneDay = auditFilterPresetStatistics(presetState, { version: 1, sequence: 0, entries: [] }, now, query, 86_400_000);
+  assert.equal(oneDay.statistics[0].dailyTrend.direction, 'unknown');
+  assert.ok(oneDay.statistics[0].dailyTrend.series.every(dayBucket => dayBucket.reason === 'outside_retention'));
+
+  const threeDay = auditFilterPresetStatistics(presetState, { version: 1, sequence: 0, entries: [] }, now, query, 3 * 86_400_000);
+  assert.equal(threeDay.statistics[0].dailyTrend.direction, 'unknown');
+  assert.equal(threeDay.statistics[0].dailyTrend.series[0].reason, 'outside_retention');
+  assert.equal(threeDay.statistics[0].dailyTrend.series[1].partial, false);
+});
+
 test('preset trend direction fails closed on sequence gaps, malformed evidence and empty samples', () => {
   const utcToday = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
   const state = updateAuditFilterPresets(null, create({ filters: { action: 'POST /api/nodes/import', actionPrefix: null,

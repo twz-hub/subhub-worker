@@ -112,6 +112,27 @@ test('template execution freezes output settings and accepts only compatible nar
     created.state, now), /执行参数无效/);
 });
 
+test('authenticated execution requires an explicit grant and can expose only aggregate scopes', () => {
+  const created = updateAuditExportTemplates(null, create({ id: 'shared-summary', access: 'authenticated-summary',
+    output: { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false } }), now)!;
+  const request = new URL('https://panel.invalid/api/audit/export-templates/execute?id=shared-summary');
+  const exportUrl = auditExportTemplateExecutionUrl(request, created.state, now, 'user');
+  assert.equal(exportUrl.searchParams.get('scope'), 'summary');
+  const adminOnly = updateAuditExportTemplates(created.state, { action: 'create', expectedStateRevision: 1,
+    id: 'admin-only', name: 'Admin only', output: { format: 'json', scope: 'summary', groupBy: null,
+      includeOutcomeRates: false } }, now)!;
+  assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=admin-only'),
+    adminOnly.state, now, 'user'), /权限不足/);
+  assert.throws(() => updateAuditExportTemplates(null, create({ id: 'shared-entries', access: 'authenticated-summary',
+    output: { format: 'json', scope: 'entries', groupBy: null, includeOutcomeRates: false } }), now), /权限/);
+  const changed = updateAuditExportTemplates(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'shared-summary', access: 'admin' }, now + 1)!;
+  assert.equal(changed.result.template.access, 'admin');
+  const restored = updateAuditExportTemplates(changed.state, { action: 'restore', expectedStateRevision: 2,
+    expectedRevision: 2, targetRevision: 1, id: 'shared-summary' }, now + 2)!;
+  assert.equal(restored.result.template.access, 'authenticated-summary');
+});
+
 test('template output validation rejects proof scope and incompatible aggregation options', () => {
   for (const invalidOutput of [
     { ...output, scope: 'proof' },

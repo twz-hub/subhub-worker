@@ -86,6 +86,7 @@ test('snapshot comparisons use only the most recent strictly earlier report with
   const original = structuredClone(history);
   const output = explainHealthScores(report(), history);
   assert.deepEqual(output.nodes[0].snapshotComparison, { state: 'higher', previousObservedThrough: baseline - 1000,
+    observationIntervalMs: now - (baseline - 1000),
     previousScore: 0, previousSamples: 4, sampleDelta: -1, scoreDelta: 67 });
   assert.deepEqual(output.nodes[0].snapshotHistory, { priorSnapshots: 2, scoredSnapshots: 2,
     minimumScore: 0, maximumScore: 100, consecutiveDrops: 0, consecutiveGains: 1 });
@@ -96,6 +97,7 @@ test('snapshot comparisons use only the most recent strictly earlier report with
   assert.deepEqual(history, original);
   const oneDay = explainHealthScores(buildHealthTrends([{ id: 'measured', history: [] }], 1, now), history);
   assert.equal(oneDay.nodes[0].snapshotComparison?.previousScore, 75);
+  assert.equal(oneDay.nodes[0].snapshotComparison?.observationIntervalMs, now - (now - hour - 1000));
   assert.equal(oneDay.nodes[0].snapshotComparison?.scoreDelta, null);
   assert.deepEqual(oneDay.nodes[0].snapshotHistory, { priorSnapshots: 1, scoredSnapshots: 1,
     minimumScore: 75, maximumScore: 75, consecutiveDrops: 0, consecutiveGains: 0 });

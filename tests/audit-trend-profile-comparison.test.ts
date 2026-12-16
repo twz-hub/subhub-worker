@@ -191,6 +191,17 @@ test('profile comparison shares UTC bucket boundaries, metric, and per-day denom
   ] });
 });
 
+test('profile comparison applies the active one-day audit TTL before calculating deltas', () => {
+  const query = parseAuditTrendProfileComparisonQuery(new URLSearchParams(
+    'leftId=imports&rightId=deletes&days=2'));
+  const report = auditTrendProfileComparison(createProfiles(), createAuditLog(), query, now, 86_400_000);
+  assert.equal(report.partial, true);
+  const expiredDay = report.series.find(period => period.period === '2026-06-02');
+  assert.equal(expiredDay?.partial.either, true);
+  assert.equal(expiredDay?.deltaCount, null);
+  assert.equal(report.sides.left.coverage.partial, true);
+});
+
 test('profile difference explains set membership and distinguishes active filters from comparison overrides', () => {
   let state = createProfiles();
   const left = state.profiles.find(profile => profile.id === 'imports')!;

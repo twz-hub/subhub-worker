@@ -6,6 +6,8 @@ import { SubscriptionDownloads, type DownloadBudget } from './subscription-downl
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
+import { auditRetentionDuration, auditRetentionStatus, previewAuditRetention, readAuditRetentionPolicy,
+  updateAuditRetentionPolicy, DEFAULT_AUDIT_RETENTION_POLICY, type AuditRetentionPolicy } from './audit-retention';
 import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFilterPresetBundle as exportPresetsBundle,
   auditFilterPresetStatistics, auditFilterPresetStatisticsDownload, filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle,
   readAuditFilterPresets, readAuditFilterPresetHistory, restoreAuditFilterPresetRevision, updateAuditFilterPresets,
@@ -15,6 +17,7 @@ import { auditFilterPresetShareListing, auditFilterPresetShareStatisticsDownload
 import { auditExportTemplateExecutionUrl, readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
 import { appendAuditAlertHistory, queryAuditAlertHistory, readAuditAlertHistory, type AuditAlertHistoryQuery,
   type AuditAlertHistoryState } from './audit-alert-history';
+import { auditAlertHistoryDownload, type AuditAlertHistoryExportFilters } from './audit-alert-history-export';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -100,6 +103,7 @@ const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
 const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
 const AUDIT_EXPORT_TEMPLATES = 'audit-export-templates';
 const AUDIT_ALERT_HISTORY = 'audit-alert-history';
+const AUDIT_RETENTION_POLICY = 'audit-retention-policy';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
 const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
@@ -128,10 +132,10 @@ function exportRuleCommandId(command: unknown): string | null {
   return typeof id === 'string' && /^[\w-]{1,64}$/.test(id) ? id : null;
 }
 
-function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState, nowMs = Date.now()) {
+function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState, nowMs = Date.now(), retentionMs = AUDIT_RETENTION_MS) {
   const offset = chain.length - auditLog.entries.length;
   if (offset < 0) return false;
-  const expiredBefore = nowMs - AUDIT_RETENTION_MS;
+  const expiredBefore = nowMs - retentionMs;
   for (let index = 0; index < offset; index++) {
     const at = Date.parse(chain[index]?.at);
     if (auditLog.entries.length < AUDIT_MAX_ENTRIES && (!Number.isFinite(at) || at > expiredBefore)) return false;
@@ -144,10 +148,10 @@ function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLo
 }
 
 function retainedAuditChainRangeMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState,
-  fromIndex: number, throughIndex: number, nowMs = Date.now()) {
+  fromIndex: number, throughIndex: number, nowMs = Date.now(), retentionMs = AUDIT_RETENTION_MS) {
   const offset = chain.length - auditLog.entries.length;
   if (offset < 0) return false;
-  const expiredBefore = nowMs - AUDIT_RETENTION_MS;
+  const expiredBefore = nowMs - retentionMs;
   for (let index = fromIndex; index <= throughIndex; index++) {
     const auditIndex = index - offset;
     if (auditIndex < 0) {
@@ -239,6 +243,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private auditChainAnchor = AUDIT_CHAIN_GENESIS;
   private auditChainHead = AUDIT_CHAIN_GENESIS;
   private auditChainHealthy = true;
+  private auditRetentionPolicy: AuditRetentionPolicy = { ...DEFAULT_AUDIT_RETENTION_POLICY };
+  private auditRetentionPolicyDegraded = false;
   private sourceLabelState!: SourceLabelsState;
   private regionalState!: RegionalProbesState;
   private savedSourceLabels = '';
@@ -280,7 +286,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'probe-fairness', 'probe-source-ledger', 'download-budget',
         'sync-observations', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
-        'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes',
+        'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', AUDIT_RETENTION_POLICY,
+        'source-labels', 'regional-probes',
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
         AUDIT_ALERT_HISTORY, 'audit-alert-active',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
@@ -349,7 +356,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
       });
       this.sourceLabelState = normalizeSourceLabels(stored.get('source-labels'));
       this.regionalState = normalizeRegionalProbes(stored.get('regional-probes'));
-      this.auditLog = normalizeAuditLog(stored.get('audit-log'));
+      const auditRetentionRead = readAuditRetentionPolicy(stored.get(AUDIT_RETENTION_POLICY));
+      this.auditRetentionPolicy = auditRetentionRead.policy;
+      this.auditRetentionPolicyDegraded = auditRetentionRead.degraded;
+      this.auditLog = normalizeAuditLog(stored.get('audit-log'), Date.now(),
+        auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
       this.configRollbackAudits = normalizeConfigRollbackAudit(stored.get('config-rollback-audit'));
       this.savedConfigRollbackAudits = JSON.stringify(this.configRollbackAudits);
       const lastRecoveryAuditId = this.recoveryReviews.entries.at(-1)?.auditId ?? 0;
@@ -363,7 +374,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         this.auditChainHead = expectedHead;
         this.auditChainHealthy = await verifyAuditChain(this.auditChainEntries, expectedHead, this.auditChainAnchor) &&
           this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
-          retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+          retainedAuditChainMatches(this.auditChainEntries, this.auditLog, Date.now(),
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         if (this.auditChainHealthy) {
           if (!this.auditLog.entries.length) {
             this.auditChainAnchor = this.auditChainEntries.at(-1)?.hash ?? this.auditChainAnchor;
@@ -636,6 +648,33 @@ export class SubHubCoordinator extends DurableObject<Env> {
         setDistributionOrder: policy => this.changePolicies({ ...this.policyBundle(), distributionOrder: policy }),
         retentionPolicy: () => ({ ...this.retention }),
         setRetentionPolicy: policy => this.changePolicies({ ...this.policyBundle(), retention: policy }),
+        auditRetentionPolicy: () => auditRetentionStatus(this.auditRetentionPolicy, this.auditLog),
+        previewAuditRetentionPolicy: maxAgeDays => previewAuditRetention(this.auditRetentionPolicy, this.auditLog, maxAgeDays),
+        updateAuditRetentionPolicy: async command => {
+          if (this.auditRetentionPolicyDegraded) throw new PublicError('审计保留策略存储损坏');
+          await this.auditPersistence;
+          const committed = await ctx.storage.transaction(async transaction => {
+            const storedPolicy = readAuditRetentionPolicy(await transaction.get(AUDIT_RETENTION_POLICY));
+            if (storedPolicy.degraded || storedPolicy.policy.revision !== this.auditRetentionPolicy.revision) {
+              throw new PublicError('审计保留策略版本冲突');
+            }
+            const updated = updateAuditRetentionPolicy(this.auditRetentionPolicy, this.auditLog, command);
+            const compacted = this.auditChainHealthy && updated.auditLog.entries.length === 0;
+            await transaction.put({ [AUDIT_RETENTION_POLICY]: updated.policy, 'audit-log': updated.auditLog,
+              ...(compacted ? { 'audit-chain': { anchor: this.auditChainHead, entries: [] },
+                'audit-chain-head': this.auditChainHead, 'audit-chain-initialized': true } : {}) });
+            return { updated, compacted };
+          });
+          const { updated: change, compacted } = committed;
+          this.auditRetentionPolicy = change.policy;
+          this.auditLog = change.auditLog;
+          this.savedAuditLog = JSON.stringify(change.auditLog);
+          if (compacted) {
+            this.auditChainAnchor = this.auditChainHead;
+            this.auditChainEntries = [];
+          }
+          return { ...change.result, policy: change.policy, status: auditRetentionStatus(change.policy, change.auditLog).status };
+        },
         previewRetentionCleanup: () => this.previewRetentionCleanup(),
         applyRetentionCleanup: digest => this.applyRetentionCleanup(digest),
         rollbackRetentionCleanup: digest => this.rollbackRetentionCleanup(digest),
@@ -656,7 +695,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         updateAuditAlertPolicy: policy => { this.auditAlertPolicy = policy; },
         setAuditAlertPolicy: policy => { this.auditAlertPolicy = policy; },
         auditAlerts: () => {
-          const result = evaluateAuditAlerts(this.auditLog, this.auditAlertPolicy, this.auditAlertSuppression);
+          const result = evaluateAuditAlerts(this.auditLog, this.auditAlertPolicy, this.auditAlertSuppression, Date.now(),
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
           this.auditAlertSuppression = result.suppression;
           if (!this.auditAlertHistoryDegraded) {
             const activeKeys = result.alerts.map(alert => `${alert.code}${'ruleId' in alert ? `:${alert.ruleId}` : ''}`);
@@ -673,6 +713,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const result = queryAuditAlertHistory(this.auditAlertHistory, query);
           return this.auditAlertHistoryDegraded ? { ...result, degraded: true, entries: [], nextBefore: null } : result;
         },
+        exportAuditAlertHistory: (filters: AuditAlertHistoryExportFilters, format: 'json' | 'ndjson' | 'csv') =>
+          auditAlertHistoryDownload(this.auditAlertHistory, filters, format),
         compareConfigSnapshots: (fromRevision, toRevision) => {
           const from = this.policyHistory.entries.find(entry => entry.revision === fromRevision);
           const to = this.policyHistory.entries.find(entry => entry.revision === toRevision);
@@ -711,7 +753,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return { remaining: Math.max(0, usage.write_soft_limit - usage.rows_written), limit: usage.write_soft_limit };
         },
         recordAdminAudit: event => {
-          this.auditLog = appendAuditLog(this.auditLog, event);
+          this.auditLog = appendAuditLog(this.auditLog, event, Date.now(), auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
           this.persistAuditLog();
         },
         tokenPermissionTier: id => this.tokenPermissionTiers[id],
@@ -735,11 +777,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         auditFilterPresetStatistics: async (query?: AuditFilterPresetStatisticsQuery) => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
-          return auditFilterPresetStatistics(stored.get(AUDIT_FILTER_PRESETS), this.auditLog, Date.now(), query);
+          return auditFilterPresetStatistics(stored.get(AUDIT_FILTER_PRESETS), this.auditLog, Date.now(), query,
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         },
         downloadAuditFilterPresetStatistics: async (query: AuditFilterPresetStatisticsQuery) => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
-          return auditFilterPresetStatisticsDownload(stored.get(AUDIT_FILTER_PRESETS), this.auditLog, query);
+          return auditFilterPresetStatisticsDownload(stored.get(AUDIT_FILTER_PRESETS), this.auditLog, query, Date.now(),
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         },
         updateAuditFilterPresets: async command => {
           const result = await ctx.storage.transaction(async transaction => {
@@ -866,7 +910,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         adminAuditLog: async url => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
           const urlWithPreset = applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS));
-          return { ...auditLogPage(this.auditLog, urlWithPreset), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' };
+          return { ...auditLogPage(this.auditLog, urlWithPreset, Date.now(),
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays)), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' };
         },
         verifyAuditChain: async range => {
           if (range) {
@@ -874,13 +919,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
               range.fromId, range.throughId, AUDIT_CHAIN_MAX_ENTRIES);
             if (!verification) throw new PublicError('审计链校验范围无效');
             const retainedMatches = retainedAuditChainRangeMatches(this.auditChainEntries, this.auditLog,
-              verification.fromIndex, verification.throughIndex);
+              verification.fromIndex, verification.throughIndex, Date.now(), auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
             const rangeIntegrity = verification.prefixVerified && retainedMatches ? 'verified' : 'invalid';
             const globalHeadChecked = verification.globalHeadChecked;
             const fullIntegrity = globalHeadChecked && rangeIntegrity === 'verified' && verification.globalHeadMatches &&
               this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
               (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
-              retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+              retainedAuditChainMatches(this.auditChainEntries, this.auditLog, Date.now(),
+                auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
             return { integrity: globalHeadChecked ? (fullIntegrity ? 'verified' : 'invalid') :
               rangeIntegrity === 'verified' ? 'partial' : 'invalid',
             rangeIntegrity, globalHeadChecked, range: { fromId: range.fromId, throughId: range.throughId,
@@ -891,23 +937,27 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const consistent = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
             this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
             (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
-            retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+            retainedAuditChainMatches(this.auditChainEntries, this.auditLog, Date.now(),
+              auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
           return { integrity: consistent ? 'verified' : 'invalid', chainEntries: this.auditChainEntries.length,
             retainedEntries: this.auditLog.entries.length, head: this.auditChainHead };
         },
         exportAdminAudit: async url => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
           const exportUrl = applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS));
-          if (exportUrl.searchParams.get('scope') !== 'proof') return auditExport(this.auditLog, exportUrl);
+          if (exportUrl.searchParams.get('scope') !== 'proof') return auditExport(this.auditLog, exportUrl, Date.now(), undefined,
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
           const integrity = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
             this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
             (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
-            retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+            retainedAuditChainMatches(this.auditChainEntries, this.auditLog, Date.now(),
+              auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
           const retainedCount = Math.min(this.auditLog.entries.length, this.auditChainEntries.length);
           return auditExport(this.auditLog, exportUrl, Date.now(), { integrity: integrity ? 'verified' : 'invalid',
             globalHead: this.auditChainHead, chainEntries: this.auditChainEntries.length,
             expectedRetainedEntries: this.auditLog.entries.length,
-            entries: retainedCount ? this.auditChainEntries.slice(-retainedCount) : [] });
+            entries: retainedCount ? this.auditChainEntries.slice(-retainedCount) : [] },
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         },
         auditExportTemplates: async () => {
           const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
@@ -929,33 +979,38 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (result.error) throw new PublicError(result.error);
           return result.change;
         },
-        executeAuditExportTemplate: async url => {
+        executeAuditExportTemplate: async (url, requesterRole = 'admin') => {
           const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
-          const exportUrl = auditExportTemplateExecutionUrl(url, stored.get(AUDIT_EXPORT_TEMPLATES));
-          return auditExport(this.auditLog, exportUrl);
+          const exportUrl = auditExportTemplateExecutionUrl(url, stored.get(AUDIT_EXPORT_TEMPLATES), Date.now(), requesterRole);
+          return auditExport(this.auditLog, exportUrl, Date.now(), undefined,
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         },
-        auditTrends: async (query: AuditTrendQuery) => auditTrendReport(this.auditLog, query),
+        auditTrends: async (query: AuditTrendQuery) => auditTrendReport(this.auditLog, query, Date.now(),
+          auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays)),
         downloadAuditTrends: async (query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv') =>
-          auditTrendDownload(this.auditLog, query, format),
+          auditTrendDownload(this.auditLog, query, format, Date.now(), auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays)),
         auditTrendProfiles: async () => {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
           return readAuditTrendProfiles(stored.get(AUDIT_TREND_PROFILES));
         },
         auditTrendProfileStatistics: async () => {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
-          return auditTrendProfileStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog);
+          return auditTrendProfileStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog, Date.now(),
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         },
         auditTrendProfileBatchStatistics: async (profileIds, days) => {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
           return auditTrendProfileBatchStatistics(stored.get(AUDIT_TREND_PROFILES), this.auditLog,
-            { profileIds, days, format: null, view: null });
+            { profileIds, days, format: null, view: null }, Date.now(),
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         },
         auditTrendProfileComparison: async query => {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES, AUDIT_TREND_COMPARISONS]);
           const comparison = query.comparisonId === undefined ? null :
             findAuditTrendComparison(stored.get(AUDIT_TREND_COMPARISONS), query.comparisonId);
           const resolved = comparison === null ? query : { ...query, leftId: comparison.leftId, rightId: comparison.rightId };
-          return auditTrendProfileComparison(stored.get(AUDIT_TREND_PROFILES), this.auditLog, resolved);
+          return auditTrendProfileComparison(stored.get(AUDIT_TREND_PROFILES), this.auditLog, resolved, Date.now(),
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         },
         auditTrendProfileComparisons: async query => {
           const stored = await ctx.storage.get<unknown>([AUDIT_TREND_COMPARISONS]);
@@ -1277,10 +1332,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
             }
           }
           while (chainEntries.length > AUDIT_CHAIN_MAX_ENTRIES) chainAnchor = chainEntries.shift()!.hash;
-          const expected = chainEntries.at(-1)?.hash ?? chainAnchor;
+          let expected = chainEntries.at(-1)?.hash ?? chainAnchor;
           chainHealthy = chainHealthy && await verifyAuditChain(chainEntries, expected, chainAnchor) &&
-            retainedAuditChainMatches(chainEntries, { ...this.auditLog, entries: snapshot.entries });
+            retainedAuditChainMatches(chainEntries, { ...this.auditLog, entries: snapshot.entries }, Date.now(),
+              auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
           if (chainHealthy) {
+            if (!snapshot.entries.length && chainEntries.length) {
+              chainAnchor = expected;
+              chainEntries = [];
+              expected = chainAnchor;
+            }
             this.auditChainEntries = chainEntries;
             this.auditChainAnchor = chainAnchor;
             this.auditChainHead = expected;
@@ -1351,10 +1412,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
     try {
       await this.persistScheduledState({}, this.scheduler.probeFairness, reviews);
       this.calibrationRetryAt = 0;
-      this.auditLog = appendAuditLog(this.auditLog, { action, status: 200 }, nowMs);
+      this.auditLog = appendAuditLog(this.auditLog, { action, status: 200 }, nowMs,
+        auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
     } catch {
       this.calibrationRetryAt = nowMs + 60_000;
-      this.auditLog = appendAuditLog(this.auditLog, { action, status: 500 }, nowMs);
+      this.auditLog = appendAuditLog(this.auditLog, { action, status: 500 }, nowMs,
+        auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
     }
     void this.persistAuditLog().catch(() => console.error('calibration_audit_failed'));
   }
@@ -1684,7 +1747,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         const current = Date.now();
         if (this.cleanupState.metadataAt <= current) {
           const pruned = pruneRetainedMetadata({ auditLog: this.auditLog, regionalProbes: this.regionalState,
-            scoreSnapshots: this.scoreSnapshots, signedLinks: this.signedLinks, deviceSessions: this.deviceSessionState }, this.retention, current);
+            scoreSnapshots: this.scoreSnapshots, signedLinks: this.signedLinks, deviceSessions: this.deviceSessionState }, this.retention, current,
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
           this.auditLog = pruned.auditLog; this.regionalState = pruned.regionalProbes; this.scoreSnapshots = pruned.scoreSnapshots;
           this.signedLinks = pruned.signedLinks; this.deviceSessionState = pruned.deviceSessions;
           this.cleanupState.metadataAt = current + RETENTION_SCAN_INTERVAL_MS;
@@ -1697,10 +1761,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
         if (applyPlan) {
           try {
             const result = await this.applyRetentionCleanup(applyPlan.plan.digest);
-            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 200 });
+            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 200 }, Date.now(),
+              auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
             if (result.changed) cacheInvalidated = true;
           } catch {
-            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 500 });
+            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 500 }, Date.now(),
+              auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
             this.cleanupState.nextAt = current + 60_000;
           }
         } else if (this.cleanupState.nextAt <= current && allowance.rows_written < allowance.write_soft_limit - 1000 &&
@@ -1708,9 +1774,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
           try {
             await this.scheduleRetentionCleanup();
             this.cleanupState.nextAt = current + 60_000;
-            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 200 });
+            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 200 }, Date.now(),
+              auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
           } catch {
-            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 500 });
+            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 500 }, Date.now(),
+              auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
             this.cleanupState.nextAt = current + 3600_000;
           }
         }

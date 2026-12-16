@@ -1,4 +1,4 @@
-import { AUDIT_MAX_ENTRIES, isAuditedAction } from './audit-log';
+import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction } from './audit-log';
 import { auditTrendReport, parseAuditTrendQuery, type AuditTrendBucketRow, type AuditTrendCounts } from './audit-trends';
 import { auditTrendProfileQueryParams, evaluateAuditTrendProfileDailyTrend, readAuditTrendProfiles,
   type AuditTrendProfile, type AuditTrendProfileDailyTrend, type AuditTrendProfileOutcome,
@@ -318,8 +318,10 @@ export function auditTrendProfileComparison(
   auditInput: unknown,
   query: AuditTrendProfileComparisonQuery,
   nowMs = Date.now(),
+  retentionMs = AUDIT_RETENTION_MS,
 ): AuditTrendProfileComparisonReport {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 ||
+      !Number.isSafeInteger(retentionMs) || retentionMs <= 0 ||
       !Number.isSafeInteger(query.days) || query.days < 1 || query.days > 7 ||
       (query.fromDay === undefined) !== (query.throughDay === undefined) ||
       query.fromDay !== undefined && query.throughDay !== undefined &&
@@ -347,8 +349,8 @@ export function auditTrendProfileComparison(
 
   const leftQuery = comparisonQuery(leftProfile, query.days, nowMs);
   const rightQuery = comparisonQuery(rightProfile, query.days, nowMs);
-  const leftReport = auditTrendReport(auditInput, leftQuery, nowMs);
-  const rightReport = auditTrendReport(auditInput, rightQuery, nowMs);
+  const leftReport = auditTrendReport(auditInput, leftQuery, nowMs, retentionMs);
+  const rightReport = auditTrendReport(auditInput, rightQuery, nowMs, retentionMs);
   const fromDay = query.fromDay ?? leftReport.window.from.slice(0, 10);
   const throughDay = query.throughDay ?? leftReport.window.through.slice(0, 10);
   if (fromDay < leftReport.window.from.slice(0, 10) || throughDay > leftReport.window.through.slice(0, 10)) {
@@ -362,7 +364,7 @@ export function auditTrendProfileComparison(
     const from = Date.parse(left.from);
     const through = Date.parse(left.through);
     const singleDay = (base: typeof leftQuery) => auditTrendReport(auditInput,
-      { ...base, periods: 1, from, through }, nowMs);
+      { ...base, periods: 1, from, through }, nowMs, retentionMs);
     const leftPartial = singleDay(leftQuery).partial;
     const rightPartial = singleDay(rightQuery).partial;
     const reason = comparePeriodReason(leftPartial, rightPartial, left.total, right.total, query.metric);
@@ -382,9 +384,11 @@ export function auditTrendProfileComparison(
       comparable: reason === null, reason };
   });
   const leftRows = selectedLeftRows.map(row => ({ ...row,
-    partial: auditTrendReport(auditInput, { ...leftQuery, periods: 1, from: Date.parse(row.from), through: Date.parse(row.through) }, nowMs).partial }));
+    partial: auditTrendReport(auditInput, { ...leftQuery, periods: 1, from: Date.parse(row.from), through: Date.parse(row.through) },
+      nowMs, retentionMs).partial }));
   const rightRows = selectedRightRows.map(row => ({ ...row,
-    partial: auditTrendReport(auditInput, { ...rightQuery, periods: 1, from: Date.parse(row.from), through: Date.parse(row.through) }, nowMs).partial }));
+    partial: auditTrendReport(auditInput, { ...rightQuery, periods: 1, from: Date.parse(row.from), through: Date.parse(row.through) },
+      nowMs, retentionMs).partial }));
   const left = buildSide(leftProfile, leftRows, leftReport.coverage, query.metric, query.thresholdPercentagePoints);
   const right = buildSide(rightProfile, rightRows, rightReport.coverage, query.metric, query.thresholdPercentagePoints);
   const comparable = series.filter(row => row.comparable);

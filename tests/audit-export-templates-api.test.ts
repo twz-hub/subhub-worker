@@ -31,8 +31,8 @@ function fixture(role: 'admin' | 'user') {
       if (change) state = structuredClone(change.state);
       return change;
     },
-    executeAuditExportTemplate: async (url: URL) => auditExport(log,
-      auditExportTemplateExecutionUrl(url, state, now), now),
+    executeAuditExportTemplate: async (url: URL, role: 'admin' | 'user' = 'admin') => auditExport(log,
+      auditExportTemplateExecutionUrl(url, state, now, role), now),
     recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event, now); },
   }, DB: { prepare(sql: string) {
     const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
@@ -51,7 +51,7 @@ function fixture(role: 'admin' | 'user') {
   const read = (path: string, authenticated = true) => applicationFetch(new Request('https://panel.invalid' + path, {
     headers: authenticated ? { Cookie: cookie } : {},
   }), env);
-  return { env, events, request, read };
+  return { env, events, request, read, seed: (value: unknown) => { state = structuredClone(value); } };
 }
 
 test('export templates are admin-only and downloaded with immutable settings and integrity headers', async () => {
@@ -65,7 +65,10 @@ test('export templates are admin-only and downloaded with immutable settings and
     id: 'failed-imports', name: 'Failed imports', output: { format: 'json', scope: 'statistics', groupBy: ['action'],
       includeOutcomeRates: true }, filters: { action: 'POST /api/nodes/import', outcome: 'rejected', lookbackDays: 3 } });
   assert.equal(created.status, 200, await created.clone().text());
-  assert.equal((await created.json() as any).state.revision, 1);
+  const state = (await created.json() as any).state;
+  user.seed(state);
+  assert.equal(state.revision, 1);
+  assert.equal((await user.read('/api/audit/export-templates/execute?id=failed-imports')).status, 403);
 
   const download = await admin.read('/api/audit/export-templates/execute?id=failed-imports&statusClass=4xx');
   assert.equal(download.status, 200);
@@ -120,4 +123,25 @@ test('template history restore is audited and creates a new optimistic revision'
   assert.equal(result.result.template.revision, 3);
   assert.equal(result.result.template.filters.statusClass, '5xx');
   assert.equal(admin.events.filter(event => event.action === 'POST /api/audit/export-templates').length, 3);
+});
+
+test('authenticated users can execute only explicitly permissioned summary templates', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  const created = await admin.request('/api/audit/export-templates', { action: 'create', expectedStateRevision: 0,
+    id: 'shared-summary', name: 'Shared summary', access: 'authenticated-summary',
+    output: { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false },
+    filters: { action: 'POST /api/nodes/import' } });
+  assert.equal(created.status, 200, await created.clone().text());
+  const sharedState = (await created.json() as any).state;
+  const adminOnly = await admin.request('/api/audit/export-templates', { action: 'create', expectedStateRevision: 1,
+    id: 'admin-only', name: 'Admin only', output: { format: 'json', scope: 'summary', groupBy: null,
+      includeOutcomeRates: false }, filters: null });
+  assert.equal(adminOnly.status, 200, await adminOnly.clone().text());
+  user.seed((await adminOnly.json() as any).state);
+  const download = await user.read('/api/audit/export-templates/execute?id=shared-summary');
+  assert.equal(download.status, 200, await download.clone().text());
+  assert.equal((await download.json() as any).scope, 'retained_admin_operations');
+  assert.equal((await user.read('/api/audit/export-templates/execute?id=admin-only')).status, 403);
+  assert.equal((await user.read('/api/audit/export-templates')).status, 403);
 });

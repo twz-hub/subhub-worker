@@ -5,6 +5,7 @@ import test from 'node:test';
 import type { Env } from '../src/types.ts';
 import { auditExport } from '../src/audit-export.ts';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log.ts';
+import { auditRetentionStatus, DEFAULT_AUDIT_RETENTION_POLICY, previewAuditRetention, updateAuditRetentionPolicy } from '../src/audit-retention.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -79,6 +80,39 @@ test('audit query exposes inclusive since and matching counts only to administra
     assert.doesNotMatch(await rejected.text(), /PRIVATE/);
   }
   assert.deepEqual(view.events, []);
+});
+
+test('audit retention API previews exact pruning and atomically applies only the confirmed current sequence', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  const now = Date.now() - 60_000;
+  let policy: unknown = { ...DEFAULT_AUDIT_RETENTION_POLICY };
+  let state: unknown = null;
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 5 * 86_400_000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 2 * 86_400_000);
+  admin.env.CLOUD!.auditRetentionPolicy = () => auditRetentionStatus(policy, state, now);
+  admin.env.CLOUD!.previewAuditRetentionPolicy = days => previewAuditRetention(policy, state, days, now);
+  admin.env.CLOUD!.updateAuditRetentionPolicy = async command => {
+    const change = updateAuditRetentionPolicy(policy, state, command, now);
+    policy = change.policy;
+    state = change.auditLog;
+    return { ...change.result, policy: change.policy, status: auditRetentionStatus(policy, state, now).status };
+  };
+  assert.equal((await user.read('/api/audit/retention-policy?maxAgeDays=3')).status, 403);
+  assert.equal((await user.request('/api/audit/retention-policy', {})).status, 403);
+  const previewResponse = await admin.read('/api/audit/retention-policy?maxAgeDays=3');
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.dryRun, true);
+  assert.equal(preview.entriesToPrune, 1);
+  const applied = await admin.request('/api/audit/retention-policy', { expectedRevision: preview.policy.revision,
+    maxAgeDays: 3, expectedSequence: preview.expectedSequence, expectedPrunedEntries: preview.entriesToPrune, confirmed: true });
+  assert.equal(applied.status, 200, await applied.clone().text());
+  assert.equal((await applied.json() as any).prunedEntries, 1);
+  assert.equal(auditRetentionStatus(policy, state, now).status.retainedEntries, 1);
+  const stale = await admin.request('/api/audit/retention-policy', { expectedRevision: 0, maxAgeDays: 1,
+    expectedSequence: preview.expectedSequence, expectedPrunedEntries: 1, confirmed: true });
+  assert.equal(stale.status, 409);
 });
 
 test('audit API supports an after cursor for newer entries while preserving the full match count', async () => {
