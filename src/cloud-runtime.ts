@@ -14,11 +14,21 @@ import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
+import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, AuditFilterPresetStatisticsQuery,
+  auditFilterPresetBundleDownload, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
+  exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, readAuditFilterPresetHistory,
+  restoreAuditFilterPresetRevision, updateAuditFilterPresets } from './audit-filter-presets';
+import type { AuditFilterPresetShareListQuery, auditFilterPresetShareListing, createAuditFilterPresetShare,
+  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
+import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
 import type { configRollbackAuditExport, configRollbackAuditQuery, configRollbackAuditView } from './config-rollback-audit';
 import type { readExportValidationRules, updateExportValidationRules } from './export-validation-rules';
+import type { appendExportValidationStatistic, exportValidationStatistics } from './export-validation-statistics';
+import type { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
+import type { manageExportExecutionHistory } from './export-history-management';
 import type { exportRuleAuditDownload, exportRuleAuditQuery, exportRuleAuditView } from './export-rule-audit';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
@@ -39,6 +49,8 @@ import type { replaySourceDeadLetter, sourceRedriveBudgetView } from './source-c
 import type { redriveReport } from './redrive-history';
 import type { planRedriveMerge, redrivePreviewData, redriveSubscriptionView } from './redrive-subscriptions';
 import type { redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAuditQuery } from './redrive-audit';
+import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './audit-trends';
+import type { readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -246,6 +258,12 @@ export interface CloudRuntime {
   updateExportValidationRules?(command: unknown): Promise<ReturnType<typeof updateExportValidationRules>>;
   exportValidationRuleAudit?(query: ReturnType<typeof exportRuleAuditQuery>): Promise<ReturnType<typeof exportRuleAuditView>>;
   downloadExportValidationRuleAudit?(query: ReturnType<typeof exportRuleAuditQuery>): Promise<ReturnType<typeof exportRuleAuditDownload>>;
+  exportValidationStatistics?(query: Parameters<typeof exportValidationStatistics>[1]): Promise<ReturnType<typeof exportValidationStatistics>>;
+  recordExportValidationStatistic?(event: Parameters<typeof appendExportValidationStatistic>[1]): Promise<boolean>;
+  exportExecutionHistory?(query: Parameters<typeof exportExecutionHistoryView>[1]): Promise<ReturnType<typeof exportExecutionHistoryView>>;
+  downloadExportExecutionHistory?(query: Parameters<typeof exportExecutionHistoryDownload>[1]): Promise<ReturnType<typeof exportExecutionHistoryDownload>>;
+  recordExportExecutionHistory?(event: Parameters<typeof appendExportExecutionHistory>[1]): Promise<boolean>;
+  manageExportExecutionHistory?(command: unknown): Promise<Awaited<ReturnType<typeof manageExportExecutionHistory>>['result']>;
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
   setOperationsPolicy?(policy: unknown): OperationsPolicy;
@@ -308,14 +326,32 @@ export interface CloudRuntime {
   captureScoreSnapshots?(trends: ReturnType<typeof buildHealthTrends>): Pick<ReturnType<typeof captureScoreSnapshots>, 'captured' | 'skipped'>;
   syncWriteBudget?(): { remaining: number; limit: number };
   recordAdminAudit?(event: { action: string; status: number }): void;
+  auditFilterPresets?(query?: AuditFilterPresetListQuery): Promise<ReturnType<typeof readAuditFilterPresets>>;
+  auditFilterPresetStatistics?(query?: AuditFilterPresetStatisticsQuery): Promise<ReturnType<typeof auditFilterPresetStatistics>>;
+  downloadAuditFilterPresetStatistics?(query: AuditFilterPresetStatisticsQuery): Promise<ReturnType<typeof auditFilterPresetStatisticsDownload>>;
+  auditFilterPresetHistory?(id: string): Promise<ReturnType<typeof readAuditFilterPresetHistory>>;
+  updateAuditFilterPresets?(command: unknown): Promise<ReturnType<typeof updateAuditFilterPresets> | null>;
+  restoreAuditFilterPresetRevision?(command: unknown): Promise<ReturnType<typeof restoreAuditFilterPresetRevision> | null>;
+  exportAuditFilterPresetBundle?(): Promise<ReturnType<typeof exportAuditFilterPresetBundle>>;
+  downloadAuditFilterPresetBundle?(query: AuditFilterPresetBundleExportQuery): Promise<ReturnType<typeof auditFilterPresetBundleDownload>>;
+  importAuditFilterPresetBundle?(command: unknown): Promise<ReturnType<typeof importAuditFilterPresetBundle>['result']>;
+  auditFilterPresetShares?(query?: AuditFilterPresetShareListQuery): Promise<ReturnType<typeof auditFilterPresetShareListing>>;
+  downloadAuditFilterPresetShareStatistics?(query: AuditFilterPresetShareStatisticsQuery): Promise<ReturnType<typeof auditFilterPresetShareStatisticsDownload>>;
+  createAuditFilterPresetShare?(command: unknown): Promise<Awaited<ReturnType<typeof createAuditFilterPresetShare>>>;
+  revokeAuditFilterPresetShare?(command: unknown): Promise<ReturnType<typeof revokeAuditFilterPresetShare>>;
+  redeemAuditFilterPresetShare?(token: string): Promise<Awaited<ReturnType<typeof redeemAuditFilterPresetShare>>>;
   tokenPermissionTier?(id: string): string | undefined;
   setTokenPermissionTier?(id: string, tier: string): void;
   forgetTokenPermissionTier?(id: string): void;
   resetTokenPermissionTiers?(tokenIds: string[]): void;
   recordApiSecurityOutcome?(owner: string, status: number): void;
-  adminAuditLog?(url: URL): Record<string, unknown>;
+  adminAuditLog?(url: URL): Promise<Record<string, unknown>> | Record<string, unknown>;
   verifyAuditChain?(): Promise<{ integrity: 'verified' | 'invalid'; chainEntries: number; retainedEntries: number; head: string }>;
-  exportAdminAudit?(url: URL): ReturnType<typeof auditExport>;
+  exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
+  auditTrends?(query: AuditTrendQuery): Promise<ReturnType<typeof auditTrendReport>>;
+  downloadAuditTrends?(query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv'): Promise<ReturnType<typeof auditTrendDownload>>;
+  auditTrendProfiles?(): Promise<ReturnType<typeof readAuditTrendProfiles>>;
+  updateAuditTrendProfiles?(command: unknown): Promise<ReturnType<typeof updateAuditTrendProfiles> | null>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
   setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;
   forgetSourceLabels?(id: string): void;

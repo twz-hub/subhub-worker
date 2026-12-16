@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { FINGERPRINT_VERSION } from '../src/parser';
 import { createSchedulerState } from '../src/scheduler';
+import { appendExportExecutionHistory } from '../src/export-execution-history';
 import type { Env } from '../src/types';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -93,6 +94,47 @@ test('policy APIs deny anonymous and ordinary users before reading inventory or 
   assert.equal(view.stored.has('backend-policies'), true);
 });
 
+test('export history cleanup requires admin preview confirmation, detects concurrent writes and persists an audited prefix deletion', async context => {
+  const view = fixture(context);
+  const before = view.changes();
+  const at = Date.now() - 10_000;
+  const event = { format: 'singbox' as const, status: 'completed' as const, outcome: 'ready' as const,
+    selectedCount: 2, bytes: 100, durationMs: 10 };
+  let history = appendExportExecutionHistory(null, event, at).state;
+  history = appendExportExecutionHistory(history, event, at + 1).state;
+  view.stored.set('export-execution-history', history);
+  const path = '/api/export/plans/history/prune';
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call(path, { account, body: { action: 'preview', throughId: 1 } })).status, account ? 403 : 401);
+  }
+  const preview = await view.call('/api/v1/export/plans/history/prune', { account: 'admin', body: { action: 'preview', throughId: 1 } });
+  assert.equal(preview.status, 200);
+  const plan = (await preview.json() as any).plan;
+  assert.equal(plan.removeCount, 1);
+  assert.equal((view.stored.get('export-execution-history') as any).entries.length, 2);
+  const command = { action: 'apply', throughId: 1, expectedSequence: plan.expectedSequence,
+    fingerprint: plan.fingerprint, confirmed: true };
+  assert.equal((await view.call(path, { account: 'admin', body: { ...command, confirmed: false } })).status, 400);
+  history = appendExportExecutionHistory(history, event, at + 2).state;
+  view.stored.set('export-execution-history', history);
+  assert.equal((await view.call(path, { account: 'admin', body: command })).status, 409);
+  const latest = (await (await view.call(path, { account: 'admin', body: { action: 'preview', throughId: 1 } })).json() as any).plan;
+  const apply = await view.call(path, { account: 'admin', body: { ...command, expectedSequence: latest.expectedSequence,
+    fingerprint: latest.fingerprint } });
+  assert.equal(apply.status, 200);
+  assert.equal((await apply.json() as any).removedCount, 1);
+  view.restart();
+  const report = await (await view.call('/api/export/plans/history?days=1', { account: 'admin' })).json() as any;
+  assert.deepEqual(report.entries.map((entry: any) => entry.id), [3, 2]);
+  assert.equal(report.partial, true);
+  const audit = await (await view.call('/api/audit', { account: 'admin' })).json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.action === 'POST /api/export/plans/history/prune' && entry.status === 200));
+  assert.equal(view.changes(), before);
+  assert.equal((await view.call(path + '?unexpected=1', { account: 'admin', body: command })).status, 400);
+  view.stored.set('export-execution-history', { version: 99 });
+  assert.equal((await view.call(path, { account: 'admin', body: { action: 'preview', throughId: 1 } })).status, 503);
+});
+
 test('admin policies persist across coordinator restart with no D1 mutations and reject malformed or missing node configuration', async context => {
   const view = fixture(context), before = view.changes();
   assert.equal((await view.call('/api/distribution/order', { account: 'admin', body: { policy } })).status, 200);
@@ -116,13 +158,19 @@ test('admin policies persist across coordinator restart with no D1 mutations and
 
 test('export validation rule changes and audit evidence persist atomically across restart', async context => {
   const view = fixture(context), before = view.changes();
-  const command = { action: 'create', id: 'strict-rule', name: 'Strict rule', formats: ['singbox'],
-    requireExpected: true, maxNodes: 20, rejectLossy: true };
+  const command = { action: 'create', id: 'strict-rule', name: 'Strict rule', formats: ['links'],
+    requireExpected: true, maxNodes: 20, rejectLossy: true, rejectDuplicates: true };
   assert.equal((await view.call('/api/export/validation-rules/audit', { account: 'admin' })).status, 200);
   for (const account of [undefined, 'reader']) {
     assert.equal((await view.call('/api/export/validation-rules/audit', { account })).status, account ? 403 : 401);
   }
   assert.equal((await view.call('/api/export/validation-rules', { account: 'admin', body: command })).status, 200);
+  const duplicateBody = { format: 'links', text: 'trojan://private-password@edge.example.invalid:443#one\ntrojan://private-password@edge.example.invalid:443#two',
+    expected: [{ detail: { type: 'trojan', server: 'edge.example.invalid', port: 443, password: 'private-password' } },
+      { detail: { type: 'trojan', server: 'edge.example.invalid', port: 443, password: 'private-password' } }], ruleId: 'strict-rule' };
+  const checked = await (await view.call('/api/export/validate', { account: 'admin', body: duplicateBody })).json() as any;
+  assert.equal(checked.valid, false);
+  assert.deepEqual(checked.rule.violations, [{ code: 'RULE_DUPLICATE_REJECTED', count: 1 }]);
   assert.equal((await view.call('/api/export/validation-rules', { account: 'admin', body: { action: 'update', id: 'strict-rule',
     expectedRevision: 99, name: 'Stale name' } })).status, 409);
   const audit = await (await view.call('/api/export/validation-rules/audit?ruleId=strict-rule', { account: 'admin' })).json() as any;
@@ -142,6 +190,7 @@ test('export validation rule changes and audit evidence persist atomically acros
   view.restart();
   const restored = await (await view.call('/api/export/validation-rules', { account: 'admin' })).json() as any;
   assert.equal(restored.state.rules[0].id, 'strict-rule');
+  assert.equal(restored.state.rules[0].rejectDuplicates, true);
   const persisted = await (await view.call('/api/export/validation-rules/audit', { account: 'admin' })).json() as any;
   assert.equal(persisted.matchingEntries, 2);
   assert.equal(view.changes(), before);
@@ -163,6 +212,27 @@ test('corrupt export rule audit fails closed without overwriting retained bytes 
   assert.equal(audit.matchingEntries, 0);
 });
 
+test('audit filter presets persist through the coordinator and corrupt storage cannot be overwritten', async context => {
+  const view = fixture(context);
+  const command = { action: 'create', expectedStateRevision: 0, id: 'rejected-exports', name: 'Rejected exports',
+    filters: { action: 'POST /api/export/plans/execute', outcome: 'rejected', lookbackDays: 2 } };
+  assert.equal((await view.call('/api/audit/filter-presets', { account: 'reader' })).status, 403);
+  assert.equal((await view.call('/api/audit/filter-presets', { account: 'admin', body: command })).status, 200);
+  view.restart();
+  const restored = await (await view.call('/api/audit/filter-presets', { account: 'admin' })).json() as any;
+  assert.equal(restored.state.revision, 1);
+  assert.equal(restored.state.presets[0].filters.action, command.filters.action);
+  assert.equal((await view.call('/api/audit/filter-presets', { account: 'admin', body: command })).status, 409);
+  const corrupt = { version: 1, revision: 1, presets: [{ id: 'private', value: 'must not be replaced' }] };
+  view.stored.set('audit-filter-presets', structuredClone(corrupt));
+  assert.equal((await view.call('/api/audit/filter-presets', { account: 'admin' })).status, 200);
+  const degraded = await (await view.call('/api/audit/filter-presets', { account: 'admin' })).json() as any;
+  assert.equal(degraded.degraded, true);
+  const attempted = await view.call('/api/audit/filter-presets', { account: 'admin', body: { ...command, expectedStateRevision: 1, id: 'another' } });
+  assert.equal(attempted.status, 503);
+  assert.deepEqual(view.stored.get('audit-filter-presets'), corrupt);
+});
+
 test('export plan API revalidates current inventory before returning attachment bytes', async context => {
   const view = fixture(context), before = view.changes();
   const intent = { format: 'singbox', limit: 1, offset: 0 };
@@ -176,7 +246,17 @@ test('export plan API revalidates current inventory before returning attachment 
   assert.equal(plan.outcome, 'ready');
   assert.equal(plan.executable, true);
   assert.equal(plan.selectedNodeIds.length, 1);
+  assert.equal(typeof plan.nextCursor, 'string');
   assert.doesNotMatch(JSON.stringify(plan), /synthetic-only|example\.invalid/);
+  const nextPlanResponse = await view.call('/api/export/plans', { account: 'admin', body: {
+    ...intent, offset: plan.nextOffset, cursor: plan.nextCursor,
+  } });
+  assert.equal(nextPlanResponse.status, 200);
+  const nextPlan = (await nextPlanResponse.json() as any).plan;
+  assert.equal(nextPlan.selectedCount, 2);
+  assert.equal(nextPlan.selectedNodeIds.length, 1);
+  assert.notDeepEqual(nextPlan.selectedNodeIds, plan.selectedNodeIds);
+  assert.doesNotMatch(JSON.stringify(nextPlan), /synthetic-only|example\.invalid/);
   const download = await view.call('/api/export/plans/execute', { account: 'admin', body: { plan } });
   assert.equal(download.status, 200);
   const bytes = Buffer.from(await download.arrayBuffer());
@@ -190,6 +270,38 @@ test('export plan API revalidates current inventory before returning attachment 
   const stale = await view.call('/api/export/plans/execute', { account: 'admin', body: { plan } });
   assert.equal(stale.status, 400);
   assert.doesNotMatch(await stale.text(), /changed\.example\.invalid|synthetic-only/);
+  view.restart();
+  const history = await view.call('/api/export/plans/history?days=1', { account: 'admin' });
+  assert.equal(history.status, 200);
+  const report = await history.json() as any;
+  assert.equal(report.matchingEntries, 2);
+  assert.deepEqual(report.entries.map((entry: any) => entry.status), ['rejected', 'completed']);
+  assert.equal(report.summary.attempts, 2);
+  assert.equal(report.summary.completed, 1);
+  assert.equal(report.summary.rejected, 1);
+  assert.equal(report.daily.find((row: any) => row.format === 'singbox').attempts, 2);
+  assert.doesNotMatch(JSON.stringify(report), /node-us|node-jp|changed\.example|synthetic-only|password/);
+  const firstAt = new Date(report.entries[1].at).toISOString();
+  const lastAt = new Date(report.entries[0].at).toISOString();
+  const exactWindow = await view.call(`/api/export/plans/history?from=${encodeURIComponent(firstAt)}&through=${encodeURIComponent(lastAt)}&scope=summary`,
+    { account: 'admin' });
+  assert.equal(exactWindow.status, 200);
+  const exactReport = await exactWindow.json() as any;
+  assert.equal(exactReport.matchingEntries, 2);
+  assert.deepEqual(exactReport.window, { from: firstAt.slice(0, 10), through: lastAt.slice(0, 10), days: 1,
+    fromAt: firstAt, throughAt: lastAt });
+  const reasonStats = await view.call('/api/export/plans/history?days=1&scope=statistics&groupBy=reason', { account: 'admin' });
+  assert.equal(reasonStats.status, 200);
+  const reasonReport = await reasonStats.json() as any;
+  assert.equal(reasonReport.statistics.groupBy, 'reason');
+  assert.deepEqual(reasonReport.statistics.groups.map((row: any) => row.key), ['completed', 'stale_plan']);
+  assert.deepEqual(reasonReport.entries, []);
+  const historyCsv = await view.call('/api/export/plans/history?days=1&format=csv', { account: 'admin' });
+  const historyBytes = Buffer.from(await historyCsv.arrayBuffer());
+  assert.match(historyCsv.headers.get('Content-Disposition') || '', /subhub-export-execution-history\.csv/);
+  assert.equal(historyCsv.headers.get('X-Subhub-History-Bytes'), String(historyBytes.length));
+  assert.equal(historyCsv.headers.get('X-Subhub-History-SHA256'), createHash('sha256').update(historyBytes).digest('hex'));
+  assert.equal((await view.call('/api/export/plans/history', { account: 'reader' })).status, 403);
   assert.equal((await view.call('/api/export/plans?unexpected=1', { account: 'admin', body: intent })).status, 400);
   assert.equal(view.changes(), before + 1);
 });

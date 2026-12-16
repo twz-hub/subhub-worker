@@ -99,6 +99,24 @@ test('audit API supports an after cursor for newer entries while preserving the 
   assert.equal((await view.read('/api/audit?after=3&before=3')).status, 400);
 });
 
+test('audit endpoint applies action prefix and status class before pagination', async () => {
+  const view = fixture('admin');
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 4);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 503 }, now - 3);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now - 2);
+  state = appendAuditLog(state, { action: 'GET /api/backup', status: 404 }, now - 1);
+  view.env.CLOUD!.adminAuditLog = url => auditLogPage(state, url, now);
+  const response = await view.read('/api/v1/audit?actionPrefix=POST%20%2Fapi%2F&statusClass=5xx&limit=1');
+  assert.equal(response.status, 200);
+  const report = await response.json() as any;
+  assert.deepEqual(report.entries.map((entry: { id: number }) => entry.id), [3]);
+  assert.equal(report.matchingEntries, 2);
+  assert.equal(report.nextCursor, '3');
+  assert.equal((await view.read('/api/audit?actionPrefix=GET%20%2Fapi%2Fabsent')).status, 400);
+  assert.equal((await view.read('/api/audit?statusClass=6xx')).status, 400);
+});
+
 test('only authenticated admin actions are audited, without request bodies or identities', async () => {
   const view = fixture('admin');
   assert.equal((await view.request('/api/users/wipe', { password: 'PRIVATE_PASSWORD' })).status, 409);

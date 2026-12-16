@@ -1,0 +1,703 @@
+import { auditTimeRange, isAuditedAction, normalizeAuditLog } from './audit-log';
+import { PublicError } from './util';
+
+export const AUDIT_FILTER_PRESET_LIMITS = Object.freeze({ presets: 24, idLength: 64, nameLength: 80, lookbackDays: 7,
+  bundleBytes: 16 * 1024, historyEntries: 256 });
+
+export type AuditFilterOutcome = 'success' | 'rejected' | 'failed';
+
+export interface AuditFilterPresetFilters {
+  action: string | null;
+  outcome: AuditFilterOutcome | null;
+  status: number | null;
+  lookbackDays: number | null;
+}
+
+export interface AuditFilterPreset {
+  id: string;
+  name: string;
+  filters: AuditFilterPresetFilters;
+  revision: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AuditFilterPresetsState {
+  version: 2;
+  revision: number;
+  presets: AuditFilterPreset[];
+  history: AuditFilterPresetHistoryEntry[];
+  historyTruncatedBefore: number | null;
+}
+
+export interface AuditFilterPresetHistoryEntry {
+  id: string;
+  stateRevision: number;
+  action: 'baseline' | 'created' | 'updated' | 'deleted' | 'imported' | 'restored';
+  recordedAt: number;
+  preset: AuditFilterPreset | null;
+}
+
+export interface AuditFilterPresetsRead {
+  state: AuditFilterPresetsState;
+  degraded: boolean;
+  migrated: boolean;
+}
+
+export interface AuditFilterPresetListQuery {
+  q: string | null;
+  action: string | null;
+  outcome: AuditFilterOutcome | null;
+  status: number | null;
+  lookbackDays: number | null;
+}
+
+export interface AuditFilterPresetStatisticsQuery {
+  q: string | null;
+  minMatchingEntries: number | null;
+  outcome: AuditFilterOutcome | null;
+  statusClass: '2xx' | '3xx' | '4xx' | '5xx' | null;
+  since: string | null;
+  until: string | null;
+  format: 'json' | 'ndjson' | 'csv';
+}
+
+type AuditFilterPresetCommand =
+  | { action: 'create'; expectedStateRevision: number; id: string; name: string; filters: unknown }
+  | { action: 'update'; expectedStateRevision: number; expectedRevision: number; id: string; name?: string; filters?: unknown }
+  | { action: 'delete'; expectedStateRevision: number; expectedRevision: number; id: string };
+
+export interface AuditFilterPresetRestoreCommand {
+  action: 'restore';
+  expectedStateRevision: number;
+  expectedRevision: number | null;
+  targetStateRevision: number;
+  id: string;
+}
+
+const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
+const legacyStateKeys = new Set(['version', 'revision', 'presets']);
+const stateKeys = new Set(['version', 'revision', 'presets', 'history', 'historyTruncatedBefore']);
+const presetKeys = new Set(['id', 'name', 'filters', 'revision', 'createdAt', 'updatedAt']);
+const historyEntryKeys = new Set(['id', 'stateRevision', 'action', 'recordedAt', 'preset']);
+const bundlePresetKeys = new Set(['id', 'name', 'filters']);
+const bundleKeys = new Set(['version', 'presets']);
+const filterKeys = new Set(['action', 'outcome', 'status', 'lookbackDays']);
+const commandKeys: Record<AuditFilterPresetCommand['action'], Set<string>> = {
+  create: new Set(['action', 'expectedStateRevision', 'id', 'name', 'filters']),
+  update: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'filters']),
+  delete: new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id']),
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const isRevision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
+const isItemRevision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 1;
+const emptyState = (): AuditFilterPresetsState => ({ version: 2, revision: 0, presets: [], history: [],
+  historyTruncatedBefore: null });
+
+function onlyKeys(value: Record<string, unknown>, allowed: Set<string>) {
+  return Object.keys(value).every(key => allowed.has(key));
+}
+
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= AUDIT_FILTER_PRESET_LIMITS.idLength && idPattern.test(value);
+}
+
+function validName(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= AUDIT_FILTER_PRESET_LIMITS.nameLength &&
+    value.trim() === value && value.length > 0 && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function parseFilters(value: unknown): AuditFilterPresetFilters | null {
+  if (!isRecord(value) || !onlyKeys(value, filterKeys)) return null;
+  const action = value.action === undefined || value.action === null ? null : value.action;
+  const outcome = value.outcome === undefined || value.outcome === null ? null : value.outcome;
+  const status = value.status === undefined || value.status === null ? null : value.status;
+  const lookbackDays = value.lookbackDays === undefined || value.lookbackDays === null ? null : value.lookbackDays;
+  if (action !== null && (typeof action !== 'string' || !isAuditedAction(action)) ||
+      outcome !== null && !['success', 'rejected', 'failed'].includes(String(outcome)) ||
+      status !== null && (!Number.isSafeInteger(status) || Number(status) < 100 || Number(status) > 599) ||
+      lookbackDays !== null && (!Number.isSafeInteger(lookbackDays) || Number(lookbackDays) < 1 ||
+        Number(lookbackDays) > AUDIT_FILTER_PRESET_LIMITS.lookbackDays) ||
+      action === null && outcome === null && status === null && lookbackDays === null) return null;
+  return { action: action as string | null, outcome: outcome as AuditFilterOutcome | null,
+    status: status as number | null, lookbackDays: lookbackDays as number | null };
+}
+
+function parseStoredPreset(value: unknown, nowMs: number): AuditFilterPreset | null {
+  if (!isRecord(value) || !onlyKeys(value, presetKeys) || !validId(value.id) || !validName(value.name) ||
+      !isItemRevision(value.revision) || !Number.isSafeInteger(value.createdAt) || Number(value.createdAt) < 0 ||
+      Number(value.createdAt) > nowMs || !Number.isSafeInteger(value.updatedAt) ||
+      Number(value.updatedAt) < Number(value.createdAt) || Number(value.updatedAt) > nowMs) return null;
+  const filters = parseFilters(value.filters);
+  if (!filters) return null;
+  return { id: value.id, name: value.name, filters, revision: Number(value.revision),
+    createdAt: Number(value.createdAt), updatedAt: Number(value.updatedAt) };
+}
+
+function parseHistoryEntry(value: unknown, stateRevision: number, nowMs: number): AuditFilterPresetHistoryEntry | null {
+  if (!isRecord(value) || !onlyKeys(value, historyEntryKeys) || !validId(value.id) ||
+      !Number.isSafeInteger(value.stateRevision) || Number(value.stateRevision) < 1 ||
+      Number(value.stateRevision) > stateRevision || !Number.isSafeInteger(value.recordedAt) ||
+      Number(value.recordedAt) < 0 || Number(value.recordedAt) > nowMs ||
+      !['baseline', 'created', 'updated', 'deleted', 'imported', 'restored'].includes(String(value.action))) return null;
+  const preset = value.preset === null ? null : parseStoredPreset(value.preset, nowMs);
+  if (value.preset !== null && (!preset || preset.id !== value.id ||
+      Number(value.stateRevision) < preset.revision || preset.updatedAt > Number(value.recordedAt))) return null;
+  if (value.action === 'deleted' ? preset !== null : preset === null) return null;
+  return { id: value.id, stateRevision: Number(value.stateRevision),
+    action: value.action as AuditFilterPresetHistoryEntry['action'], recordedAt: Number(value.recordedAt),
+    preset: preset ? { ...preset, filters: { ...preset.filters } } : null };
+}
+
+export function readAuditFilterPresets(input: unknown, nowMs = Date.now()): AuditFilterPresetsRead {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) return { state: emptyState(), degraded: true, migrated: false };
+  if (input === null || input === undefined) return { state: emptyState(), degraded: false, migrated: false };
+  const legacy = isRecord(input) && input.version === 1 && onlyKeys(input, legacyStateKeys);
+  const current = isRecord(input) && input.version === 2 && onlyKeys(input, stateKeys) &&
+    Array.isArray(input.history) && input.history.length <= AUDIT_FILTER_PRESET_LIMITS.historyEntries &&
+    (input.historyTruncatedBefore === null || isRevision(input.historyTruncatedBefore) &&
+      Number(input.historyTruncatedBefore) <= Number(input.revision));
+  if (!isRecord(input) || (!legacy && !current) || !isRevision(input.revision) ||
+      !Array.isArray(input.presets) || input.presets.length > AUDIT_FILTER_PRESET_LIMITS.presets) {
+    return { state: emptyState(), degraded: true, migrated: false };
+  }
+  const presets: AuditFilterPreset[] = [];
+  for (const value of input.presets) {
+    const preset = parseStoredPreset(value, nowMs);
+    if (!preset || presets.some(item => item.id === preset.id) || preset.revision > Number(input.revision)) {
+      return { state: emptyState(), degraded: true, migrated: false };
+    }
+    presets.push(preset);
+  }
+  const revision = Number(input.revision);
+  const history: AuditFilterPresetHistoryEntry[] = [];
+  let previousStateRevision = 0;
+  const seenHistory = new Set<string>();
+  if (current && Array.isArray(input.history)) {
+    for (const candidate of input.history) {
+      const entry = parseHistoryEntry(candidate, revision, nowMs);
+      if (!entry || entry.stateRevision < previousStateRevision || seenHistory.has(`${entry.stateRevision}:${entry.id}`)) {
+        return { state: emptyState(), degraded: true, migrated: false };
+      }
+      history.push(entry);
+      seenHistory.add(`${entry.stateRevision}:${entry.id}`);
+      previousStateRevision = entry.stateRevision;
+    }
+  } else {
+    history.push(...presets.map(preset => ({ id: preset.id, stateRevision: revision, action: 'baseline' as const,
+      recordedAt: preset.updatedAt, preset: { ...preset, filters: { ...preset.filters } } })));
+  }
+  return { state: { version: 2, revision, presets, history,
+    historyTruncatedBefore: current ? input.historyTruncatedBefore as number | null : revision > 0 ? revision : null },
+    degraded: false, migrated: legacy };
+}
+
+export function normalizeAuditFilterPresets(input: unknown, nowMs = Date.now()): AuditFilterPresetsState {
+  return readAuditFilterPresets(input, nowMs).state;
+}
+
+export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditFilterPresetListQuery {
+  const allowed = new Set(['q', 'action', 'outcome', 'status', 'lookbackDays']);
+  let invalid = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
+  const q = params.get('q');
+  const action = params.get('action');
+  const outcome = params.get('outcome');
+  const statusText = params.get('status');
+  const lookbackText = params.get('lookbackDays');
+  const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
+  const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
+  if (invalid || q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
+      action !== null && !isAuditedAction(action) || outcome !== null &&
+      outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
+      statusText !== null && status === null || lookbackText !== null && lookbackDays === null) {
+    throw new PublicError('审计筛选预设查询参数无效');
+  }
+  return { q, action, outcome: outcome as AuditFilterOutcome | null, status, lookbackDays };
+}
+
+export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams, nowMs = Date.now()): AuditFilterPresetStatisticsQuery {
+  const allowed = new Set(['q', 'minMatchingEntries', 'outcome', 'statusClass', 'since', 'until', 'format']);
+  let invalid = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
+  const q = params.get('q');
+  const minText = params.get('minMatchingEntries');
+  const outcome = params.get('outcome');
+  const statusClass = params.get('statusClass');
+  const since = params.get('since');
+  const until = params.get('until');
+  const format = params.get('format') ?? 'json';
+  const minMatchingEntries = minText === null ? null : /^(?:0|[1-9]\d{0,2})$/.test(minText) ? Number(minText) : null;
+  if (invalid || q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
+      minText !== null && minMatchingEntries === null || outcome !== null &&
+      outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
+      statusClass !== null && !/^[2-5]xx$/.test(statusClass) ||
+      format !== 'json' && format !== 'ndjson' && format !== 'csv') {
+    throw new PublicError('审计筛选预设统计查询参数无效');
+  }
+  const { sinceMs, untilMs } = auditTimeRange(since, until, nowMs,
+    () => new PublicError('审计筛选预设统计查询参数无效'));
+  if (since !== null && sinceMs === null || until !== null && untilMs === null) {
+    throw new PublicError('审计筛选预设统计查询参数无效');
+  }
+  return { q, minMatchingEntries, outcome: outcome as AuditFilterOutcome | null,
+    statusClass: statusClass as AuditFilterPresetStatisticsQuery['statusClass'], since, until,
+    format: format as AuditFilterPresetStatisticsQuery['format'] };
+}
+
+export interface AuditFilterPresetBundleExportQuery {
+  ids: string[] | null;
+  q: string | null;
+  action: string | null;
+  outcome: AuditFilterOutcome | null;
+  status: number | null;
+  lookbackDays: number | null;
+  format: 'json' | 'csv';
+}
+
+export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams): AuditFilterPresetBundleExportQuery {
+  const ids: string[] = [];
+  const formats = params.getAll('format');
+  const singletonKeys = new Set(['q', 'action', 'outcome', 'status', 'lookbackDays']);
+  let invalid = formats.length > 1;
+  params.forEach((_value, key) => {
+    if (key === 'id') return;
+    if (!singletonKeys.delete(key) && key !== 'format') invalid = true;
+  });
+  for (const id of params.getAll('id')) {
+    if (!validId(id) || ids.includes(id)) invalid = true;
+    ids.push(id);
+  }
+  const q = params.get('q');
+  const action = params.get('action');
+  const outcome = params.get('outcome');
+  const statusText = params.get('status');
+  const lookbackText = params.get('lookbackDays');
+  const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
+  const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
+  const format = formats[0] ?? 'json';
+  if (invalid || ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
+      q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
+      action !== null && !isAuditedAction(action) || outcome !== null &&
+      outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
+      statusText !== null && status === null || lookbackText !== null && lookbackDays === null ||
+      format !== 'json' && format !== 'csv') {
+    throw new PublicError('审计筛选预设导出查询参数无效');
+  }
+  return { ids: ids.length ? ids : null, q, action, outcome: outcome as AuditFilterOutcome | null,
+    status, lookbackDays, format: format as 'json' | 'csv' };
+}
+
+export function filterAuditFilterPresets(input: unknown, query: AuditFilterPresetListQuery, nowMs = Date.now()): AuditFilterPresetsRead {
+  if (!query || Object.keys(query).some(key => !['q', 'action', 'outcome', 'status', 'lookbackDays'].includes(key)) ||
+      query.q !== null && (typeof query.q !== 'string' || query.q.trim() !== query.q || !query.q.length || query.q.length > 64 ||
+        /[\u0000-\u001f\u007f]/.test(query.q)) ||
+      query.action !== null && !isAuditedAction(query.action) || query.outcome !== null &&
+      query.outcome !== 'success' && query.outcome !== 'rejected' && query.outcome !== 'failed' ||
+      query.status !== null && (!Number.isSafeInteger(query.status) || query.status < 100 || query.status > 599) ||
+      query.lookbackDays !== null && (!Number.isSafeInteger(query.lookbackDays) || query.lookbackDays < 1 || query.lookbackDays > 7)) {
+    throw new PublicError('审计筛选预设查询参数无效');
+  }
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) return read;
+  const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
+  const presets = read.state.presets.filter(preset =>
+    (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) ||
+      preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
+    (query.action === null || preset.filters.action === query.action) &&
+    (query.outcome === null || preset.filters.outcome === query.outcome) &&
+    (query.status === null || preset.filters.status === query.status) &&
+    (query.lookbackDays === null || preset.filters.lookbackDays === query.lookbackDays));
+  return { ...read, state: { ...read.state, presets } };
+}
+
+function invalid() {
+  return new PublicError('审计筛选预设请求无效');
+}
+
+function expectedRevision(value: unknown) {
+  if (!isRevision(value)) throw new PublicError('审计筛选预设状态版本无效');
+  return value;
+}
+
+function expectedItemRevision(value: unknown) {
+  if (!isItemRevision(value)) throw new PublicError('审计筛选预设版本无效');
+  return value;
+}
+
+function commandAction(value: unknown): value is AuditFilterPresetCommand['action'] {
+  return typeof value === 'string' && Object.hasOwn(commandKeys, value);
+}
+
+function presetId(value: unknown) {
+  if (!validId(value)) throw invalid();
+  return value;
+}
+
+function normalizeCommandFilters(value: unknown): AuditFilterPresetFilters {
+  const filters = parseFilters(value);
+  if (!filters) throw invalid();
+  return filters;
+}
+
+function serializedBytes(value: unknown) {
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? Number.POSITIVE_INFINITY : new TextEncoder().encode(serialized).byteLength;
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+function readAuditFilterPresetBundle(value: unknown): Array<Pick<AuditFilterPreset, 'id' | 'name' | 'filters'>> | null {
+  if (!isRecord(value) || !onlyKeys(value, bundleKeys) || value.version !== 1 || !Array.isArray(value.presets) ||
+      value.presets.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
+      serializedBytes(value) > AUDIT_FILTER_PRESET_LIMITS.bundleBytes) return null;
+  const presets: Array<Pick<AuditFilterPreset, 'id' | 'name' | 'filters'>> = [];
+  for (const candidate of value.presets) {
+    if (!isRecord(candidate) || !onlyKeys(candidate, bundlePresetKeys) || !validId(candidate.id) || !validName(candidate.name)) return null;
+    const filters = parseFilters(candidate.filters);
+    if (!filters || presets.some(preset => preset.id === candidate.id)) return null;
+    presets.push({ id: candidate.id, name: candidate.name, filters });
+  }
+  return presets;
+}
+
+export interface AuditFilterPresetBundle {
+  version: 1;
+  presets: Array<Pick<AuditFilterPreset, 'id' | 'name' | 'filters'>>;
+}
+
+export function exportAuditFilterPresetBundle(input: unknown, nowMs = Date.now()): AuditFilterPresetBundle {
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏，拒绝导出');
+  return { version: 1, presets: read.state.presets.map(({ id, name, filters }) => ({ id, name, filters: { ...filters } })) };
+}
+
+function presetBundleCsvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : typeof value === 'string' ? value : String(value);
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilterPresetBundleExportQuery, nowMs = Date.now()) {
+  if (!query || Object.keys(query).some(key => !['ids', 'q', 'action', 'outcome', 'status', 'lookbackDays', 'format'].includes(key)) ||
+      query.format !== 'json' && query.format !== 'csv' || query.q !== null &&
+      (typeof query.q !== 'string' || query.q.trim() !== query.q || query.q.length < 1 || query.q.length > 64 ||
+        /[\u0000-\u001f\u007f]/.test(query.q)) ||
+      query.action !== null && (typeof query.action !== 'string' || !isAuditedAction(query.action)) ||
+      query.outcome !== null && query.outcome !== 'success' && query.outcome !== 'rejected' && query.outcome !== 'failed' ||
+      query.status !== null && (!Number.isSafeInteger(query.status) || query.status < 100 || query.status > 599) ||
+      query.lookbackDays !== null && (!Number.isSafeInteger(query.lookbackDays) || query.lookbackDays < 1 || query.lookbackDays > 7) ||
+      query.ids !== null &&
+      (!Array.isArray(query.ids) || !query.ids.length || query.ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
+        query.ids.some((id, index) => !validId(id) || query.ids!.indexOf(id) !== index))) {
+    throw new PublicError('审计筛选预设导出查询参数无效');
+  }
+  const bundle = exportAuditFilterPresetBundle(input, nowMs);
+  const idSelected = query.ids === null ? bundle.presets : query.ids.map(id => {
+    const preset = bundle.presets.find(candidate => candidate.id === id);
+    if (!preset) throw new PublicError('审计筛选预设编号不存在');
+    return preset;
+  });
+  const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
+  const selected = idSelected.filter(preset =>
+    (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) || preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
+    (query.action === null || preset.filters.action === query.action) &&
+    (query.outcome === null || preset.filters.outcome === query.outcome) &&
+    (query.status === null || preset.filters.status === query.status) &&
+    (query.lookbackDays === null || preset.filters.lookbackDays === query.lookbackDays));
+  const selectedBundle = { version: 1 as const, presets: selected };
+  if (query.format === 'json') return { format: query.format, filename: 'subhub-audit-filter-presets-v1.json',
+    contentType: 'application/json; charset=utf-8', text: JSON.stringify(selectedBundle) };
+  const columns = ['preset_id', 'preset_name', 'action', 'outcome', 'status', 'lookback_days'];
+  const row = (values: unknown[]) => values.map(presetBundleCsvCell).join(',') + '\r\n';
+  const text = '\uFEFF' + row(columns) + selected.map(preset => row([preset.id, preset.name, preset.filters.action,
+    preset.filters.outcome, preset.filters.status, preset.filters.lookbackDays])).join('');
+  return { format: query.format, filename: 'subhub-audit-filter-presets.csv', contentType: 'text/csv; charset=utf-8', text };
+}
+
+type PendingHistoryEntry = Pick<AuditFilterPresetHistoryEntry, 'id' | 'action' | 'preset'>;
+
+function changedState(state: AuditFilterPresetsState, presets: AuditFilterPreset[], entries: PendingHistoryEntry[],
+  nowMs: number): AuditFilterPresetsState {
+  const revision = state.revision + 1;
+  const history = [...state.history, ...entries.map(entry => ({ id: entry.id, stateRevision: revision,
+    action: entry.action, recordedAt: nowMs,
+    preset: entry.preset ? { ...entry.preset, filters: { ...entry.preset.filters } } : null }))];
+  let historyTruncatedBefore = state.historyTruncatedBefore;
+  while (history.length > AUDIT_FILTER_PRESET_LIMITS.historyEntries) {
+    const removed = history.shift()!;
+    historyTruncatedBefore = Math.max(historyTruncatedBefore ?? 0, removed.stateRevision);
+  }
+  return { version: 2, revision, presets, history, historyTruncatedBefore };
+}
+
+export function importAuditFilterPresetBundle(input: unknown, command: unknown, nowMs = Date.now()) {
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏，拒绝写入');
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 || !isRecord(command) ||
+      !onlyKeys(command, new Set(['mode', 'expectedStateRevision', 'bundle'])) ||
+      command.mode !== 'merge' && command.mode !== 'replace') throw invalid();
+  const expected = expectedRevision(command.expectedStateRevision);
+  const state = read.state;
+  if (expected !== state.revision) throw new PublicError('审计筛选预设状态版本冲突');
+  if (state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设状态版本已达上限');
+  const incoming = readAuditFilterPresetBundle(command.bundle);
+  if (!incoming) throw new PublicError('审计筛选预设导入包无效');
+
+  if (command.mode === 'merge') {
+    if (incoming.length + state.presets.length > AUDIT_FILTER_PRESET_LIMITS.presets) {
+      throw new PublicError('审计筛选预设数量已达上限');
+    }
+    if (incoming.some(candidate => state.presets.some(preset => preset.id === candidate.id))) {
+      throw new PublicError('审计筛选预设编号冲突');
+    }
+    if (!incoming.length) throw new PublicError('审计筛选预设导入包没有任何变更');
+    const imported = incoming.map(preset => ({ ...preset, revision: 1, createdAt: nowMs, updatedAt: nowMs }));
+    const nextPresets = [...state.presets, ...imported];
+    return { state: changedState(state, nextPresets, imported.map(preset => ({ id: preset.id, action: 'imported', preset })), nowMs),
+      result: { action: 'import' as const, mode: 'merge' as const, imported: imported.length } };
+  }
+
+  const replacement = incoming.map(preset => ({ ...preset, revision: 1, createdAt: nowMs, updatedAt: nowMs }));
+  const unchanged = replacement.length === state.presets.length && replacement.every((preset, index) => {
+    const current = state.presets[index];
+    return current && current.id === preset.id && current.name === preset.name &&
+      JSON.stringify(current.filters) === JSON.stringify(preset.filters);
+  });
+  if (unchanged) throw new PublicError('审计筛选预设导入包没有任何变更');
+  const replacementIds = new Set(replacement.map(preset => preset.id));
+  const removed = state.presets.filter(preset => !replacementIds.has(preset.id));
+  const historyEntries: PendingHistoryEntry[] = [
+    ...removed.map(preset => ({ id: preset.id, action: 'deleted' as const, preset: null })),
+    ...replacement.map(preset => ({ id: preset.id, action: 'imported' as const, preset })),
+  ];
+  return { state: changedState(state, replacement, historyEntries, nowMs),
+    result: { action: 'import' as const, mode: 'replace' as const, imported: replacement.length } };
+}
+
+export function updateAuditFilterPresets(input: unknown, command: unknown, nowMs = Date.now()) {
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏，拒绝写入');
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 || !isRecord(command) ||
+      !commandAction(command.action) || !onlyKeys(command, commandKeys[command.action])) throw invalid();
+  const action = command.action;
+  const state = read.state;
+  if (expectedRevision(command.expectedStateRevision) !== state.revision) {
+    throw new PublicError('审计筛选预设状态版本冲突');
+  }
+  if (state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设状态版本已达上限');
+
+  if (action === 'create') {
+    const id = presetId(command.id);
+    if (!validName(command.name)) throw invalid();
+    if (state.presets.some(preset => preset.id === id)) throw new PublicError('审计筛选预设编号已存在');
+    if (state.presets.length >= AUDIT_FILTER_PRESET_LIMITS.presets) throw new PublicError('审计筛选预设数量已达上限');
+    const preset: AuditFilterPreset = { id, name: command.name, filters: normalizeCommandFilters(command.filters),
+      revision: 1, createdAt: nowMs, updatedAt: nowMs };
+    return { state: changedState(state, [...state.presets, preset], [{ id, action: 'created', preset }], nowMs),
+      result: { action, preset } };
+  }
+
+  const id = presetId(command.id);
+  const current = state.presets.find(preset => preset.id === id);
+  if (!current) return null;
+  if (current.revision !== expectedItemRevision(command.expectedRevision)) {
+    throw new PublicError('审计筛选预设版本冲突');
+  }
+  if (action === 'delete') return { state: changedState(state, state.presets.filter(preset => preset.id !== current.id),
+    [{ id, action: 'deleted', preset: null }], nowMs), result: { action, preset: current } };
+
+  const name = Object.hasOwn(command, 'name') ? command.name : current.name;
+  const filters = Object.hasOwn(command, 'filters') ? normalizeCommandFilters(command.filters) : current.filters;
+  if (!validName(name) || !Object.hasOwn(command, 'name') && !Object.hasOwn(command, 'filters')) throw invalid();
+  if (name === current.name && JSON.stringify(filters) === JSON.stringify(current.filters)) {
+    throw new PublicError('审计筛选预设没有任何变更');
+  }
+  if (current.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设版本已达上限');
+  const updated: AuditFilterPreset = { ...current, name, filters, revision: current.revision + 1, updatedAt: nowMs };
+  return { state: changedState(state, state.presets.map(preset => preset.id === id ? updated : preset),
+    [{ id, action: 'updated', preset: updated }], nowMs), result: { action, preset: updated } };
+}
+
+export function readAuditFilterPresetHistory(input: unknown, id: string, nowMs = Date.now()) {
+  if (!validId(id)) throw new PublicError('审计筛选预设编号无效');
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏');
+  const current = read.state.presets.find(preset => preset.id === id) ?? null;
+  const history = read.state.history.filter(entry => entry.id === id).slice().reverse().map(entry => ({
+    ...entry, preset: entry.preset ? { ...entry.preset, filters: { ...entry.preset.filters } } : null,
+  }));
+  return { id, stateRevision: read.state.revision, currentRevision: current?.revision ?? null,
+    partial: read.state.historyTruncatedBefore !== null, historyTruncatedBefore: read.state.historyTruncatedBefore, history };
+}
+
+export function restoreAuditFilterPresetRevision(input: unknown, command: unknown, nowMs = Date.now()) {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 || !isRecord(command) ||
+      !onlyKeys(command, new Set(['action', 'expectedStateRevision', 'expectedRevision', 'targetStateRevision', 'id'])) ||
+      command.action !== 'restore' || !validId(command.id) || !isRevision(command.expectedStateRevision) ||
+      command.expectedRevision !== null && !isItemRevision(command.expectedRevision) ||
+      !isItemRevision(command.targetStateRevision)) throw invalid();
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏，拒绝恢复');
+  const state = read.state;
+  if (state.revision !== command.expectedStateRevision) throw new PublicError('审计筛选预设状态版本冲突');
+  if (state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设状态版本已达上限');
+  if (command.targetStateRevision > state.revision) throw new PublicError('审计筛选预设历史版本无效');
+  const current = state.presets.find(preset => preset.id === command.id) ?? null;
+  if (current ? current.revision !== command.expectedRevision : command.expectedRevision !== null) {
+    throw new PublicError('审计筛选预设版本冲突');
+  }
+  const target = state.history.find(entry => entry.id === command.id &&
+    entry.stateRevision === command.targetStateRevision && entry.preset !== null)?.preset;
+  if (!target) throw new PublicError('审计筛选预设历史版本不存在或已淘汰');
+  if (current && current.name === target.name && JSON.stringify(current.filters) === JSON.stringify(target.filters)) {
+    throw new PublicError('审计筛选预设没有任何变更');
+  }
+  if (!current && state.presets.length >= AUDIT_FILTER_PRESET_LIMITS.presets) {
+    throw new PublicError('审计筛选预设数量已达上限');
+  }
+  const previousItemRevision = Math.max(current?.revision ?? 0, ...state.history
+    .filter(entry => entry.id === command.id && entry.preset !== null).map(entry => entry.preset!.revision));
+  if (previousItemRevision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设版本已达上限');
+  const restored: AuditFilterPreset = { id: target.id, name: target.name, filters: { ...target.filters },
+    revision: previousItemRevision + 1, createdAt: target.createdAt, updatedAt: nowMs };
+  const presets = current
+    ? state.presets.map(preset => preset.id === command.id ? restored : preset)
+    : [...state.presets, restored];
+  return { state: changedState(state, presets, [{ id: command.id, action: 'restored', preset: restored }], nowMs),
+    result: { action: 'restore' as const, preset: restored, restoredFromStateRevision: command.targetStateRevision } };
+}
+
+export function resolveAuditFilterPreset(input: unknown, id: string, nowMs = Date.now()): AuditFilterPreset | null {
+  if (!validId(id)) return null;
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏');
+  return read.state.presets.find(preset => preset.id === id) ?? null;
+}
+
+export function applyAuditFilterPreset(url: URL, input: unknown, nowMs = Date.now()): URL {
+  const applied = new URL(url.toString());
+  const presetIds = applied.searchParams.getAll('presetId');
+  if (!presetIds.length) return applied;
+  if (presetIds.length > AUDIT_FILTER_PRESET_LIMITS.presets || presetIds.some(id => !validId(id)) ||
+      new Set(presetIds).size !== presetIds.length) throw new PublicError('审计筛选预设查询无效');
+  const presets = presetIds.map(id => resolveAuditFilterPreset(input, id, nowMs));
+  if (presets.some(preset => preset === null)) throw new PublicError('审计筛选预设不存在');
+  applied.searchParams.delete('presetId');
+  const addFilter = (key: string, value: string | null) => {
+    if (value === null) return;
+    if (applied.searchParams.has(key) && applied.searchParams.get(key) !== value) {
+      throw new PublicError('审计筛选预设与显式筛选冲突');
+    }
+    if (!applied.searchParams.has(key)) applied.searchParams.set(key, value);
+  };
+  let lookbackDays: number | null = null;
+  for (const preset of presets) {
+    if (!preset) continue;
+    addFilter('action', preset.filters.action);
+    addFilter('outcome', preset.filters.outcome);
+    addFilter('status', preset.filters.status === null ? null : String(preset.filters.status));
+    if (preset.filters.lookbackDays !== null) {
+      lookbackDays = lookbackDays === null ? preset.filters.lookbackDays : Math.min(lookbackDays, preset.filters.lookbackDays);
+    }
+  }
+  if (lookbackDays !== null) {
+    if (applied.searchParams.has('since')) throw new PublicError('审计筛选预设与显式筛选冲突');
+    const since = new Date(nowMs - lookbackDays * 86_400_000).toISOString();
+    applied.searchParams.set('since', since);
+  }
+  return applied;
+}
+
+function validStatisticsQuery(query: AuditFilterPresetStatisticsQuery): boolean {
+  return isRecord(query) && Object.keys(query).every(key => ['q', 'minMatchingEntries', 'outcome', 'statusClass', 'since', 'until', 'format'].includes(key)) &&
+    (query.q === null || typeof query.q === 'string' && query.q.trim() === query.q && query.q.length >= 1 && query.q.length <= 64 &&
+      !/[\u0000-\u001f\u007f]/.test(query.q)) &&
+    (query.minMatchingEntries === null || Number.isSafeInteger(query.minMatchingEntries) && query.minMatchingEntries >= 0 && query.minMatchingEntries <= 999) &&
+    (query.outcome === null || query.outcome === 'success' || query.outcome === 'rejected' || query.outcome === 'failed') &&
+    (query.statusClass === null || /^[2-5]xx$/.test(query.statusClass)) &&
+    (query.since === null || typeof query.since === 'string') && (query.until === null || typeof query.until === 'string') &&
+    (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv');
+}
+
+export function auditFilterPresetStatistics(presetInput: unknown, auditInput: unknown, nowMs = Date.now(),
+  query?: AuditFilterPresetStatisticsQuery) {
+  if (query !== undefined && !validStatisticsQuery(query)) throw new PublicError('审计筛选预设统计查询参数无效');
+  const presets = readAuditFilterPresets(presetInput, nowMs);
+  const audit = normalizeAuditLog(auditInput, nowMs);
+  const needle = query?.q?.toLocaleLowerCase('en-US') ?? null;
+  const statusClass = query?.statusClass ?? null;
+  const explicitSince = query?.since ?? null;
+  const explicitUntil = query?.until ?? null;
+  const timeBounds = query === undefined ? { sinceMs: null, untilMs: null } : auditTimeRange(explicitSince,
+    explicitUntil, nowMs, () => new PublicError('审计筛选预设统计查询参数无效'));
+  const reports = presets.state.presets.map(preset => {
+    const presetSince = preset.filters.lookbackDays !== null
+      ? nowMs - preset.filters.lookbackDays * 86_400_000 : null;
+    const sinceMs = timeBounds.sinceMs === null ? presetSince : presetSince === null
+      ? timeBounds.sinceMs : Math.max(presetSince, timeBounds.sinceMs);
+    const untilMs = timeBounds.untilMs;
+    const matching = audit.entries.filter(entry => {
+      const at = Date.parse(entry.at);
+      return (preset.filters.action === null || entry.action === preset.filters.action) &&
+        (preset.filters.outcome === null || entry.outcome === preset.filters.outcome) &&
+        (preset.filters.status === null || entry.status === preset.filters.status) &&
+        (sinceMs === null || untilMs === null || sinceMs <= untilMs) &&
+        (sinceMs === null || at >= sinceMs) && (untilMs === null || at <= untilMs);
+    });
+    const byOutcome = { success: 0, rejected: 0, failed: 0 };
+    const statusCounts = new Map<number, number>();
+    for (const entry of matching) {
+      byOutcome[entry.outcome]++;
+      statusCounts.set(entry.status, (statusCounts.get(entry.status) ?? 0) + 1);
+    }
+    const latest = matching.reduce<typeof matching[number] | null>((current, entry) =>
+      current === null || entry.id > current.id ? entry : current, null);
+    const retainedStart = audit.entries[0]?.at ?? null;
+    return { id: preset.id, name: preset.name, revision: preset.revision, matchingEntries: matching.length,
+      window: { from: sinceMs === null ? retainedStart : new Date(sinceMs).toISOString(),
+        through: new Date(untilMs ?? nowMs).toISOString() },
+      byOutcome, byStatus: [...statusCounts].sort(([left], [right]) => left - right)
+        .map(([status, count]) => ({ status, count })),
+      lastMatch: latest ? { id: latest.id, at: latest.at, action: latest.action, status: latest.status,
+        outcome: latest.outcome } : null };
+  }).filter(report => (needle === null || report.id.toLocaleLowerCase('en-US').includes(needle) || report.name.toLocaleLowerCase('en-US').includes(needle)) &&
+    (query?.minMatchingEntries === null || query?.minMatchingEntries === undefined || report.matchingEntries >= query.minMatchingEntries) &&
+    (query?.outcome === null || query?.outcome === undefined || report.byOutcome[query.outcome] > 0) &&
+    (statusClass === null || report.byStatus.some(row => Math.floor(row.status / 100) === Number(statusClass[0]))));
+  return { scope: 'audit_filter_preset_statistics' as const, generatedAt: new Date(nowMs).toISOString(),
+    degraded: presets.degraded, auditRetainedEntries: audit.entries.length,
+    ...(query === undefined ? {} : { filters: { q: query.q, minMatchingEntries: query.minMatchingEntries,
+      outcome: query.outcome, statusClass: query.statusClass, since: query.since, until: query.until },
+      matchedPresets: reports.length }), statistics: reports };
+}
+
+function csvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : typeof value === 'string' ? value : JSON.stringify(value);
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+export function auditFilterPresetStatisticsDownload(presetInput: unknown, auditInput: unknown,
+  query: AuditFilterPresetStatisticsQuery, nowMs = Date.now()) {
+  const report = auditFilterPresetStatistics(presetInput, auditInput, nowMs, query);
+  if (query.format === 'json') return { format: query.format, filename: 'subhub-audit-filter-preset-statistics.json',
+    contentType: 'application/json; charset=utf-8', text: JSON.stringify(report) };
+  if (query.format === 'ndjson') return { format: query.format, filename: 'subhub-audit-filter-preset-statistics.ndjson',
+    contentType: 'application/x-ndjson; charset=utf-8',
+    text: [JSON.stringify({ type: 'metadata', ...report, statistics: undefined }),
+      ...report.statistics.map(statistic => JSON.stringify({ type: 'statistic', ...statistic }))].join('\n') + '\n' };
+  const columns = ['record_type', 'generated_at', 'scope', 'filters', 'matched_presets', 'preset_id', 'preset_name',
+    'revision', 'matching_entries', 'window_from', 'window_through', 'success', 'rejected', 'failed', 'by_status', 'last_match_id', 'last_match_at',
+    'last_match_action', 'last_match_status', 'last_match_outcome'];
+  const row = (values: unknown[]) => values.map(csvCell).join(',') + '\r\n';
+  const text = '\uFEFF' + row(columns) + row(['metadata', report.generatedAt, report.scope, report.filters,
+    report.matchedPresets, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null]) +
+    report.statistics.map(statistic => row(['statistic', null, null, null, null, statistic.id, statistic.name, statistic.revision,
+      statistic.matchingEntries, statistic.window.from, statistic.window.through, statistic.byOutcome.success, statistic.byOutcome.rejected, statistic.byOutcome.failed,
+      statistic.byStatus, statistic.lastMatch?.id ?? null, statistic.lastMatch?.at ?? null, statistic.lastMatch?.action ?? null,
+      statistic.lastMatch?.status ?? null, statistic.lastMatch?.outcome ?? null])).join('');
+  return { format: query.format, filename: 'subhub-audit-filter-preset-statistics.csv',
+    contentType: 'text/csv; charset=utf-8', text };
+}

@@ -4,6 +4,8 @@ export const AUDIT_MAX_ENTRIES = 200;
 export const AUDIT_RETENTION_MS = 7 * 86_400_000;
 const actions = new Set([
   'POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy',
+  'POST /api/audit/filter-presets', 'POST /api/audit/filter-presets/import', 'GET /api/audit/filter-presets/export',
+  'POST /api/audit/trends/profiles',
   'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/distribution/groups',
   'POST /api/nodes/import', 'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/nodes/test',
@@ -24,7 +26,11 @@ const actions = new Set([
   'POST /api/health/scores/snapshot', 'POST /api/me/sessions/revoke',
   'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'GET /api/audit/export',
+  'POST /api/audit/filter-presets/shares', 'POST /api/audit/filter-presets/shares/revoke',
+  'POST /api/audit/filter-presets/shares/redeem',
   'GET /api/export/validation-rules/audit', 'POST /api/export/validation-rules',
+  'POST /api/export/plans/execute',
+  'POST /api/export/plans/history/prune',
   'POST /api/ops/capacity-alerts',
   'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/health/probe-fairness/emergency-recovery',
@@ -41,6 +47,9 @@ export interface AuditEntry extends AdminAuditEvent {
 }
 export interface AuditLogState { version: 1; sequence: number; entries: AuditEntry[] }
 export function isAuditedAction(action: string): boolean { return actions.has(action); }
+export function isAuditedActionPrefix(prefix: string): boolean {
+  return [...actions].some(action => action.startsWith(prefix));
+}
 const validStatus = (status: unknown): status is number => Number.isInteger(status) && Number(status) >= 100 && Number(status) <= 599;
 const outcome = (status: number) => status < 400 ? 'success' as const : status < 500 ? 'rejected' as const : 'failed' as const;
 
@@ -174,25 +183,47 @@ export function auditTimeRange(since: string | null, until: string | null, nowMs
 
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
-  const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
+  const allowed = new Set(['since', 'until', 'action', 'actionPrefix', 'outcome', 'status', 'statusClass', 'idFrom', 'idThrough',
+    ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
   url.searchParams.forEach((_value, key) => {
     if (!allowed.delete(key)) throw invalid();
   });
   const since = url.searchParams.get('since'), until = url.searchParams.get('until');
-  const action = url.searchParams.get('action'), outcome = url.searchParams.get('outcome');
+  const action = url.searchParams.get('action'), actionPrefix = url.searchParams.get('actionPrefix'), outcome = url.searchParams.get('outcome');
+  const statusText = url.searchParams.get('status');
+  const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
+  const statusClass = url.searchParams.get('statusClass');
   const expiring = mode === 'export' ? url.searchParams.get('expiring') : null;
   if (expiring !== null && expiring !== '24h') throw invalid();
+  const parseIdBound = (value: string | null) => {
+    if (value === null) return null;
+    if (!/^[1-9]\d{0,15}$/.test(value) || !Number.isSafeInteger(Number(value))) throw invalid();
+    return Number(value);
+  };
+  const idFrom = parseIdBound(url.searchParams.get('idFrom'));
+  const idThrough = parseIdBound(url.searchParams.get('idThrough'));
+  if (idFrom !== null && idThrough !== null && idFrom > idThrough) throw invalid();
   const { sinceMs, untilMs } = auditTimeRange(since, until, nowMs, invalid);
-  if (action !== null && !actions.has(action) || outcome !== null && !['success', 'rejected', 'failed'].includes(outcome)) throw invalid();
+  const validActionPrefix = actionPrefix === null ||
+    /^(?:GET|POST|ALARM) \/api\/[A-Za-z0-9/_-]{0,120}$/.test(actionPrefix) &&
+    [...actions].some(candidate => candidate.startsWith(actionPrefix));
+  if (action !== null && !actions.has(action) || !validActionPrefix || outcome !== null && !['success', 'rejected', 'failed'].includes(outcome) ||
+      statusText !== null && status === null || statusClass !== null && !/^[2-5]xx$/.test(statusClass)) throw invalid();
   const retained = normalizeAuditLog(input, nowMs).entries;
   const entries = retained.filter(entry => {
-    if (action !== null && entry.action !== action || outcome !== null && entry.outcome !== outcome) return false;
+    if (idFrom !== null && entry.id < idFrom || idThrough !== null && entry.id > idThrough) return false;
+    if (action !== null && entry.action !== action || actionPrefix !== null && !entry.action.startsWith(actionPrefix) ||
+        outcome !== null && entry.outcome !== outcome || status !== null && entry.status !== status ||
+        statusClass !== null && Math.floor(entry.status / 100) !== Number(statusClass[0])) return false;
     if (expiring === '24h' && nowMs - Date.parse(entry.at) < AUDIT_RETENTION_MS - 86_400_000) return false;
     if (sinceMs === null && untilMs === null) return true;
     const at = Date.parse(entry.at);
     return (sinceMs === null || at >= sinceMs) && (untilMs === null || at <= untilMs);
   });
-  const filters = { ...(mode === 'export' || since !== null ? { since } : {}), ...(until === null ? {} : { until }), action, outcome,
+  const filters = { ...(mode === 'export' || since !== null ? { since } : {}), ...(until === null ? {} : { until }), action,
+    ...(actionPrefix === null ? {} : { actionPrefix }), outcome,
+    ...(status === null ? {} : { status }), ...(statusClass === null ? {} : { statusClass }),
+    ...(idFrom === null ? {} : { idFrom }), ...(idThrough === null ? {} : { idThrough }),
     ...(expiring === null ? {} : { expiring }) };
   return { retained, entries, filters };
 }

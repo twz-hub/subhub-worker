@@ -6,6 +6,12 @@ import { SubscriptionDownloads, type DownloadBudget } from './subscription-downl
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
+import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFilterPresetBundle as exportPresetsBundle,
+  auditFilterPresetStatistics, auditFilterPresetStatisticsDownload, filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle,
+  readAuditFilterPresets, readAuditFilterPresetHistory, restoreAuditFilterPresetRevision, updateAuditFilterPresets,
+  type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
+import { auditFilterPresetShareListing, auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare,
+  redeemAuditFilterPresetShare, revokeAuditFilterPresetShare } from './audit-filter-preset-shares';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -19,6 +25,9 @@ import { appendConfigRollbackAudit, configRollbackAuditExport, configRollbackAud
 import { readExportValidationRules, updateExportValidationRules } from './export-validation-rules';
 import { appendExportRuleAudit, exportRuleAuditDownload, exportRuleAuditView, type ExportRuleAuditAction,
   readExportRuleAudit, type ExportRuleAuditReason } from './export-rule-audit';
+import { appendExportValidationStatistic, exportValidationStatistics, readExportValidationStatistics } from './export-validation-statistics';
+import { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
+import { manageExportExecutionHistory } from './export-history-management';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
 import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
@@ -55,6 +64,8 @@ import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redri
 import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, planRedriveMerge, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
+import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './audit-trends';
+import { readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -76,6 +87,11 @@ const CLEANUP_TEMPLATE_SHARES = 'cleanup-template-shares';
 const CLEANUP_TEMPLATE_SHARE_STATS = 'cleanup-template-share-stats';
 const EXPORT_VALIDATION_RULES = 'export-validation-rules';
 const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
+const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
+const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
+const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
+const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
+const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
 
 function exportRuleAuditFailure(error: PublicError): ExportRuleAuditReason {
   if (error.message.includes('版本冲突')) return 'revision_conflict';
@@ -228,7 +244,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
-        CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES]);
+        CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS, AUDIT_FILTER_PRESET_SHARES,
+        AUDIT_TREND_PROFILES]);
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
       const reviews = stored.get('probe-recovery-reviews');
@@ -442,6 +459,38 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         exportValidationRuleAudit: async query => exportRuleAuditView(await ctx.storage.get(EXPORT_VALIDATION_RULE_AUDIT), query),
         downloadExportValidationRuleAudit: async query => exportRuleAuditDownload(await ctx.storage.get(EXPORT_VALIDATION_RULE_AUDIT), query),
+        exportValidationStatistics: async query => {
+          const stored = await ctx.storage.get<unknown>([EXPORT_VALIDATION_STATISTICS]);
+          return exportValidationStatistics(stored.get(EXPORT_VALIDATION_STATISTICS), query);
+        },
+        recordExportValidationStatistic: async event => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(EXPORT_VALIDATION_STATISTICS);
+          const next = appendExportValidationStatistic(current, event);
+          if (next.degraded || !next.appended) return false;
+          await transaction.put({ [EXPORT_VALIDATION_STATISTICS]: next.state });
+          return true;
+        }),
+        exportExecutionHistory: async query => {
+          const stored = await ctx.storage.get<unknown>([EXPORT_EXECUTION_HISTORY]);
+          return exportExecutionHistoryView(stored.get(EXPORT_EXECUTION_HISTORY), query);
+        },
+        downloadExportExecutionHistory: async query => {
+          const stored = await ctx.storage.get<unknown>([EXPORT_EXECUTION_HISTORY]);
+          return exportExecutionHistoryDownload(stored.get(EXPORT_EXECUTION_HISTORY), query);
+        },
+        recordExportExecutionHistory: async event => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(EXPORT_EXECUTION_HISTORY);
+          const next = appendExportExecutionHistory(current, event);
+          if (next.degraded || !next.appended) return false;
+          await transaction.put({ [EXPORT_EXECUTION_HISTORY]: next.state });
+          return true;
+        }),
+        manageExportExecutionHistory: async command => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(EXPORT_EXECUTION_HISTORY);
+          const change = await manageExportExecutionHistory(current, command);
+          if (change.changed) await transaction.put({ [EXPORT_EXECUTION_HISTORY]: change.state });
+          return change.result;
+        }),
         rollbackConfig: async (target, expected) => {
           const targetRevision = Number(target), expectedRevision = Number(expected);
           try {
@@ -597,7 +646,134 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const result = recordApiSecurityOutcome(this.securityState, owner, status);
           this.securityState = result.state;
         },
-        adminAuditLog: url => ({ ...auditLogPage(this.auditLog, url), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' }),
+        auditFilterPresets: async (query?: AuditFilterPresetListQuery) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return query ? filterAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS), query) : readAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS));
+        },
+        auditFilterPresetHistory: async id => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return readAuditFilterPresetHistory(stored.get(AUDIT_FILTER_PRESETS), id);
+        },
+        auditFilterPresetStatistics: async (query?: AuditFilterPresetStatisticsQuery) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return auditFilterPresetStatistics(stored.get(AUDIT_FILTER_PRESETS), this.auditLog, Date.now(), query);
+        },
+        downloadAuditFilterPresetStatistics: async (query: AuditFilterPresetStatisticsQuery) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return auditFilterPresetStatisticsDownload(stored.get(AUDIT_FILTER_PRESETS), this.auditLog, query);
+        },
+        updateAuditFilterPresets: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESETS);
+            try {
+              const change = updateAuditFilterPresets(current, command);
+              if (!change) return { change: null, error: null };
+              await transaction.put({ [AUDIT_FILTER_PRESETS]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change;
+        },
+        restoreAuditFilterPresetRevision: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESETS);
+            try {
+              const change = restoreAuditFilterPresetRevision(current, command);
+              if (change) await transaction.put({ [AUDIT_FILTER_PRESETS]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change;
+        },
+        exportAuditFilterPresetBundle: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return exportPresetsBundle(stored.get(AUDIT_FILTER_PRESETS));
+        },
+        downloadAuditFilterPresetBundle: async query => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return auditFilterPresetBundleDownload(stored.get(AUDIT_FILTER_PRESETS), query);
+        },
+        importAuditFilterPresetBundle: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESETS);
+            try {
+              const change = importPresetsBundle(current, command);
+              await transaction.put({ [AUDIT_FILTER_PRESETS]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!.result;
+        },
+        auditFilterPresetShares: async query => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESET_SHARES]);
+          return auditFilterPresetShareListing(stored.get(AUDIT_FILTER_PRESET_SHARES), Date.now(), query);
+        },
+        downloadAuditFilterPresetShareStatistics: async query => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESET_SHARES]);
+          return auditFilterPresetShareStatisticsDownload(stored.get(AUDIT_FILTER_PRESET_SHARES), query);
+        },
+        createAuditFilterPresetShare: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
+            try {
+              const change = await createAuditFilterPresetShare(current, command);
+              await transaction.put({ [AUDIT_FILTER_PRESET_SHARES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!;
+        },
+        revokeAuditFilterPresetShare: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
+            try {
+              const change = revokeAuditFilterPresetShare(current, command);
+              if (change.state) await transaction.put({ [AUDIT_FILTER_PRESET_SHARES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!;
+        },
+        redeemAuditFilterPresetShare: async token => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESET_SHARES);
+            try {
+              const change = await redeemAuditFilterPresetShare(current, token);
+              await transaction.put({ [AUDIT_FILTER_PRESET_SHARES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!;
+        },
+        adminAuditLog: async url => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          const urlWithPreset = applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS));
+          return { ...auditLogPage(this.auditLog, urlWithPreset), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' };
+        },
         verifyAuditChain: async () => {
           const consistent = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
             this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
@@ -606,7 +782,43 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return { integrity: consistent ? 'verified' : 'invalid', chainEntries: this.auditChainEntries.length,
             retainedEntries: this.auditLog.entries.length, head: this.auditChainHead };
         },
-        exportAdminAudit: url => auditExport(this.auditLog, url),
+        exportAdminAudit: async url => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          const exportUrl = applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS));
+          if (exportUrl.searchParams.get('scope') !== 'proof') return auditExport(this.auditLog, exportUrl);
+          const integrity = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
+            this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
+            (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
+            retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+          const retainedCount = Math.min(this.auditLog.entries.length, this.auditChainEntries.length);
+          return auditExport(this.auditLog, exportUrl, Date.now(), { integrity: integrity ? 'verified' : 'invalid',
+            globalHead: this.auditChainHead, chainEntries: this.auditChainEntries.length,
+            expectedRetainedEntries: this.auditLog.entries.length,
+            entries: retainedCount ? this.auditChainEntries.slice(-retainedCount) : [] });
+        },
+        auditTrends: async (query: AuditTrendQuery) => auditTrendReport(this.auditLog, query),
+        downloadAuditTrends: async (query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv') =>
+          auditTrendDownload(this.auditLog, query, format),
+        auditTrendProfiles: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_TREND_PROFILES]);
+          return readAuditTrendProfiles(stored.get(AUDIT_TREND_PROFILES));
+        },
+        updateAuditTrendProfiles: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_TREND_PROFILES);
+            try {
+              const change = updateAuditTrendProfiles(current, command);
+              if (!change) return { change: null, error: null };
+              await transaction.put({ [AUDIT_TREND_PROFILES]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change;
+        },
         sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
         setSourceLabels: (id, value, existingIds) => {
           this.sourceLabelState = setSourceLabels(pruneSourceLabels(this.sourceLabelState, existingIds), id, value);

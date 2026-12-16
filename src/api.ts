@@ -47,6 +47,11 @@ import { nodeHistoryReplay } from './node-history-replay';
 import { previewSyncConflicts } from './sync-conflicts';
 import { conflictTrendExport, conflictTrendReport, parseConflictTrendQuery } from './conflict-trends';
 import { configRollbackAuditQuery } from './config-rollback-audit';
+import { parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetListQuery,
+  parseAuditFilterPresetStatisticsQuery, readAuditFilterPresetHistory } from './audit-filter-presets';
+import { parseAuditFilterPresetShareListQuery, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
+import { parseAuditTrendQuery } from './audit-trends';
+import { auditTrendProfileQueryParams, filterAuditTrendProfiles, parseAuditTrendProfileListQuery } from './audit-trend-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
 import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
@@ -62,6 +67,9 @@ import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBIL
   filterExportReadyNodes, planExportFormatAssignments, recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { validateExportText } from './export-validation';
 import { evaluateExportValidationRule, findExportValidationRule } from './export-validation-rules';
+import { parseExportValidationStatisticsQuery } from './export-validation-statistics';
+import { parseExportExecutionHistoryQuery } from './export-execution-history';
+import { parseExportHistoryPruneCommand } from './export-history-management';
 import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
 import { routeAlertChannels } from './alert-channels-v2';
@@ -492,12 +500,47 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/export/plans/execute': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (ctx.url.search || Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'plan')) {
-      throw new PublicError('导出执行请求无效');
+    const startedAt = Date.now();
+    const candidate = ctx.data.plan && typeof ctx.data.plan === 'object' && !Array.isArray(ctx.data.plan)
+      ? ctx.data.plan as Record<string, unknown> : null;
+    const intent = candidate?.intent && typeof candidate.intent === 'object' && !Array.isArray(candidate.intent)
+      ? candidate.intent as Record<string, unknown> : null;
+    const format = typeof intent?.format === 'string' && EXPORT_COMPATIBILITY_FORMATS.includes(intent.format as ExportCompatibilityFormat)
+      ? intent.format as ExportCompatibilityFormat : null;
+    const selectedCount = Array.isArray(candidate?.selectedNodeIds)
+      ? Math.min(5000, candidate.selectedNodeIds.length) : 0;
+    let result: Awaited<ReturnType<typeof executeExportExecutionPlan>>;
+    try {
+      if (ctx.url.search || Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'plan')) {
+        throw new PublicError('导出执行请求无效');
+      }
+      const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
+      result = await executeExportExecutionPlan(inventory, ctx.data.plan, settings,
+        ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.());
+    } catch (error) {
+      if (format && ctx.env.CLOUD?.recordExportExecutionHistory) {
+        const message = error instanceof Error ? error.message : '';
+        const reason = /过期|已变化|重新预检/.test(message) ? 'stale_plan' as const :
+          /需要确认有损/.test(message) ? 'review_required' as const :
+            /没有可导出/.test(message) ? 'empty_selection' as const :
+              /不能安全序列化/.test(message) ? 'blocked_plan' as const :
+                /请求无效|参数无效/.test(message) ? 'invalid_request' as const :
+                  error instanceof PublicError ? 'serialization_failed' as const : 'internal_error' as const;
+        const outcome = reason === 'review_required' ? 'review_required' as const :
+          reason === 'empty_selection' ? 'empty' as const : 'blocked' as const;
+        const durationMs = Math.min(3_600_000, Math.max(0, Date.now() - startedAt));
+        const recorded = await ctx.env.CLOUD.recordExportExecutionHistory({ format, status: 'rejected', outcome,
+          selectedCount, bytes: null, durationMs, reason });
+        if (!recorded) return fail('导出执行记录存储不可用', 503);
+      }
+      throw error;
     }
-    const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
-    const result = await executeExportExecutionPlan(inventory, ctx.data.plan, settings,
-      ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.());
+    if (ctx.env.CLOUD?.recordExportExecutionHistory) {
+      const durationMs = Math.min(3_600_000, Math.max(0, Date.now() - startedAt));
+      const recorded = await ctx.env.CLOUD.recordExportExecutionHistory({ format: result.plan.intent.format, status: 'completed',
+        outcome: 'ready', selectedCount: result.plan.selectedNodeIds.length, bytes: result.bytes, durationMs });
+      if (!recorded) return fail('导出执行记录存储不可用', 503);
+    }
     const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
     response.headers.set('X-Subhub-Export-Plan-SHA256', result.sha256);
     response.headers.set('X-Subhub-Export-Plan-Bytes', String(result.bytes));
@@ -561,14 +604,66 @@ const routes: Record<string, Handler> = {
       throw new PublicError('导出校验参数无效');
     }
     const report = validateExportText(ctx.data.text, ctx.data.format as ExportCompatibilityFormat, ctx.data.expected);
-    if (ctx.data.ruleId === undefined) return ok({ ...report });
-    if (!ctx.env.CLOUD?.exportValidationRules) return fail('导出校验规则需要云端协调器', 503);
-    const rules = await ctx.env.CLOUD.exportValidationRules();
-    if (rules.degraded) return fail('导出校验规则存储损坏', 503);
-    const rule = findExportValidationRule(rules.state, ctx.data.ruleId);
-    if (!rule) return fail('导出校验规则不存在', 404);
-    const evaluation = evaluateExportValidationRule(rule, ctx.data.format as ExportCompatibilityFormat, report);
-    return ok({ ...report, valid: evaluation.valid, rule: evaluation });
+    let response = { ...report } as typeof report & { rule?: ReturnType<typeof evaluateExportValidationRule> };
+    let ruleId = 'default', ruleRevision = 1;
+    let violations: Array<{ code: 'RULE_DISABLED' | 'RULE_FORMAT_NOT_ALLOWED' | 'RULE_EXPECTED_REQUIRED' | 'RULE_NODE_LIMIT' |
+      'RULE_LOSSY_REJECTED' | 'RULE_DUPLICATE_REJECTED'; count: number }> = [];
+    if (ctx.data.ruleId !== undefined) {
+      if (!ctx.env.CLOUD?.exportValidationRules) return fail('导出校验规则需要云端协调器', 503);
+      const rules = await ctx.env.CLOUD.exportValidationRules();
+      if (rules.degraded) return fail('导出校验规则存储损坏', 503);
+      const rule = findExportValidationRule(rules.state, ctx.data.ruleId);
+      if (!rule) return fail('导出校验规则不存在', 404);
+      const evaluation = evaluateExportValidationRule(rule, ctx.data.format as ExportCompatibilityFormat, report);
+      response = { ...report, valid: evaluation.valid, rule: evaluation };
+      ruleId = rule.id;
+      ruleRevision = rule.revision;
+      violations = evaluation.violations;
+    }
+    if (ctx.env.CLOUD?.recordExportValidationStatistic) {
+      const recorded = await ctx.env.CLOUD.recordExportValidationStatistic({ ruleId, ruleRevision,
+        format: ctx.data.format as ExportCompatibilityFormat, valid: response.valid, violations });
+      if (!recorded) return fail('导出校验统计存储不可用', 503);
+    }
+    return ok({ ...response });
+  },
+  'GET /api/export/validation/statistics': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseExportValidationStatisticsQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportValidationStatistics) return fail('导出校验统计需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.exportValidationStatistics(query);
+    if (!ctx.url.searchParams.has('format')) return ok(JSON.parse(result.text));
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Statistics-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Statistics-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
+  },
+  'GET /api/export/plans/history': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseExportExecutionHistoryQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportExecutionHistory) return fail('导出执行记录需要云端协调器', 503);
+    if (!ctx.url.searchParams.has('format')) return ok(await ctx.env.CLOUD.exportExecutionHistory(query));
+    if (!ctx.env.CLOUD.downloadExportExecutionHistory) return fail('导出执行记录需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.downloadExportExecutionHistory(query);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-History-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-History-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
+  },
+  'POST /api/export/plans/history/prune': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史清理不接受查询参数');
+    const command = parseExportHistoryPruneCommand(ctx.data);
+    if (!ctx.env.CLOUD?.manageExportExecutionHistory) return fail('导出历史清理需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageExportExecutionHistory(command));
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('预览已变更'))) {
+        return fail(error.message, 409);
+      }
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
   },
   'GET /api/export/profiles/audit': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -887,9 +982,68 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit/export': async ctx => {
     if (!ctx.env.CLOUD?.exportAdminAudit) return fail('审计导出需要云端协调器', 503);
-    const result = ctx.env.CLOUD.exportAdminAudit(ctx.url);
+    const result = await ctx.env.CLOUD.exportAdminAudit(ctx.url);
     const filename = 'subhub-audit.' + result.format;
     return auditAttachment(ctx, result.text, result.contentType, filename);
+  },
+  'GET /api/audit/trends/profiles': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditTrendProfileListQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.auditTrendProfiles) return fail('审计趋势档案需要云端协调器', 503);
+    const read = await ctx.env.CLOUD.auditTrendProfiles();
+    const filtered = filterAuditTrendProfiles(read.state.profiles, query);
+    return ok({ ...read, state: { ...read.state, profiles: filtered.profiles },
+      total: filtered.total, offset: filtered.offset, limit: filtered.limit, nextOffset: filtered.nextOffset });
+  },
+  'POST /api/audit/trends/profiles': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计趋势档案不接受查询参数');
+    if (!ctx.env.CLOUD?.updateAuditTrendProfiles) return fail('审计趋势档案需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.updateAuditTrendProfiles(ctx.data);
+      return change ? ok(change) : fail('审计趋势档案不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号已存在'))) {
+        return fail(error.message, 409);
+      }
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/audit/trends': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const formatValues = ctx.url.searchParams.getAll('format');
+    if (formatValues.length > 1 || formatValues[0] !== undefined && !['json', 'ndjson', 'csv'].includes(formatValues[0])) {
+      throw new PublicError('审计趋势查询参数无效');
+    }
+    const trendParams = new URLSearchParams(ctx.url.searchParams);
+    trendParams.delete('format');
+    const profileIds = trendParams.getAll('profileId');
+    if (profileIds.length > 1) throw new PublicError('审计趋势档案参数无效');
+    let queryParams = trendParams;
+    if (profileIds.length) {
+      const profileId = profileIds[0];
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(profileId)) throw new PublicError('审计趋势档案编号无效');
+      trendParams.delete('profileId');
+      let hasManualFilter = false;
+      trendParams.forEach(() => { hasManualFilter = true; });
+      if (hasManualFilter) throw new PublicError('审计趋势档案不能与手动筛选并用');
+      if (!ctx.env.CLOUD?.auditTrendProfiles) return fail('审计趋势档案需要云端协调器', 503);
+      const stored = await ctx.env.CLOUD.auditTrendProfiles();
+      if (stored.degraded) return fail('审计趋势档案存储损坏', 503);
+      const profile = stored.state.profiles.find(item => item.id === profileId);
+      if (!profile) return fail('审计趋势档案不存在', 404);
+      queryParams = auditTrendProfileQueryParams(profile);
+    }
+    const query = parseAuditTrendQuery(queryParams);
+    if (!ctx.env.CLOUD?.auditTrends) return fail('审计趋势需要云端协调器', 503);
+    if (!formatValues.length) return ok({ ...await ctx.env.CLOUD.auditTrends(query) });
+    if (!ctx.env.CLOUD.downloadAuditTrends) return fail('审计趋势需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.downloadAuditTrends(query, formatValues[0] as 'json' | 'ndjson' | 'csv');
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Audit-Trend-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Audit-Trend-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
   },
   'GET /api/subs/sync/staged': async ctx => {
     if (!ctx.env.CLOUD?.stagedSyncStatus) return fail('分片同步需要云端协调器', 503);
@@ -1010,8 +1164,146 @@ const routes: Record<string, Handler> = {
     ctx.env.CLOUD.recordRegionalProbes(batch);
     return ok({ accepted: batch.length });
   },
+  'GET /api/audit/filter-presets': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditFilterPresetListQuery(ctx.url.searchParams);
+    return ctx.env.CLOUD?.auditFilterPresets
+      ? ok({ ...await ctx.env.CLOUD.auditFilterPresets(query) }) : fail('审计筛选预设需要云端协调器', 503);
+  },
+  'GET /api/audit/filter-presets/history': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const ids = ctx.url.searchParams.getAll('id');
+    let invalid = ids.length !== 1;
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'id') invalid = true; });
+    if (invalid) throw new PublicError('预设版本历史查询无效');
+    return ctx.env.CLOUD?.auditFilterPresetHistory
+      ? ok(await ctx.env.CLOUD.auditFilterPresetHistory(ids[0])) : fail('预设版本历史需要云端协调器', 503);
+  },
+  'GET /api/audit/filter-presets/statistics': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditFilterPresetStatisticsQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.auditFilterPresetStatistics) return fail('审计筛选预设统计需要云端协调器', 503);
+    if (!ctx.url.searchParams.has('format')) return ok(await ctx.env.CLOUD.auditFilterPresetStatistics(query));
+    if (!ctx.env.CLOUD.downloadAuditFilterPresetStatistics) return fail('审计筛选预设统计需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.downloadAuditFilterPresetStatistics(query);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Preset-Statistics-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Preset-Statistics-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
+  },
+  'POST /api/audit/filter-presets': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计筛选预设不接受查询参数');
+    if (!ctx.env.CLOUD?.updateAuditFilterPresets) return fail('审计筛选预设需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.updateAuditFilterPresets(ctx.data);
+      return change ? ok(change) : fail('审计筛选预设不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/audit/filter-presets/restore': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('预设版本恢复不接受查询参数');
+    if (!ctx.env.CLOUD?.restoreAuditFilterPresetRevision) return fail('预设版本恢复需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.restoreAuditFilterPresetRevision(ctx.data);
+      return change ? ok(change) : fail('预设目标版本不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/audit/filter-presets/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditFilterPresetBundleExportQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.downloadAuditFilterPresetBundle) return fail('审计筛选预设需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.downloadAuditFilterPresetBundle(query);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Preset-Bundle-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Preset-Bundle-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
+  },
+  'POST /api/audit/filter-presets/import': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计筛选预设导入不接受查询参数');
+    if (!ctx.env.CLOUD?.importAuditFilterPresetBundle) return fail('审计筛选预设需要云端协调器', 503);
+    try {
+      return ok({ result: await ctx.env.CLOUD.importAuditFilterPresetBundle(ctx.data) });
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号冲突'))) {
+        return fail(error.message, 409);
+      }
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/audit/filter-presets/shares': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditFilterPresetShareListQuery(ctx.url.searchParams);
+    return ctx.env.CLOUD?.auditFilterPresetShares
+      ? ok(await ctx.env.CLOUD.auditFilterPresetShares(query)) : fail('预设分享需要云端协调器', 503);
+  },
+  'GET /api/audit/filter-presets/shares/statistics': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseAuditFilterPresetShareStatisticsQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.downloadAuditFilterPresetShareStatistics) return fail('预设分享统计需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.downloadAuditFilterPresetShareStatistics(query);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Share-Statistics-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Share-Statistics-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
+  },
+  'POST /api/audit/filter-presets/shares': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('预设分享不接受查询参数');
+    if (!ctx.env.CLOUD?.createAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.createAuditFilterPresetShare(ctx.data);
+      return ok({ token: result.token, share: result.share, stateRevision: result.state.revision });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/audit/filter-presets/shares/revoke': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('预设分享撤销不接受查询参数');
+    if (!ctx.env.CLOUD?.revokeAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.revokeAuditFilterPresetShare(ctx.data);
+      if ('shares' in change) return ok({ revoked: change.revoked, shares: change.shares,
+        stateRevision: change.stateRevision });
+      return change.revoked ? ok({ revoked: true, share: change.share, stateRevision: change.state!.revision })
+        : fail('预设分享不存在或已撤销', 404);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('不存在或已过期')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/audit/filter-presets/shares/redeem': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || Object.keys(ctx.data).length !== 1 || typeof ctx.data.token !== 'string') {
+      throw new PublicError('预设分享兑换参数无效');
+    }
+    if (!ctx.env.CLOUD?.redeemAuditFilterPresetShare) return fail('预设分享需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.redeemAuditFilterPresetShare(ctx.data.token);
+      return ok({ bundle: result.bundle, share: result.share, stateRevision: result.state.revision });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('令牌')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
-    ? ok(ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
+    ? ok(await ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
   'GET /api/audit/chain/verify': async ctx => {
     if (ctx.url.search) throw new PublicError('审计链校验不接受查询参数');
     return ctx.env.CLOUD?.verifyAuditChain ? ok(await ctx.env.CLOUD.verifyAuditChain()) : fail('审计链校验需要云端协调器', 503);
@@ -1665,10 +1957,15 @@ export async function subscriptionResponse(ctx: Context) {
 
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
-const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback',
+const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
+  'POST /api/audit/trends/profiles',
+  'POST /api/audit/filter-presets/restore',
+  'POST /api/audit/filter-presets/import', 'POST /api/audit/filter-presets/shares',
+  'POST /api/audit/filter-presets/shares/revoke', 'POST /api/audit/filter-presets/shares/redeem',
+  'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/export/validation-rules', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
-  'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute',
+  'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute', 'POST /api/export/plans/history/prune',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',

@@ -1,0 +1,485 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  AUDIT_FILTER_PRESET_SHARE_LIMITS,
+  auditFilterPresetShareListing,
+  auditFilterPresetShareStatistics,
+  auditFilterPresetShareStatisticsDownload,
+  createAuditFilterPresetShare,
+  isAuditFilterPresetShareBundle,
+  listAuditFilterPresetShares,
+  parseAuditFilterPresetShareListQuery,
+  parseAuditFilterPresetShareStatisticsQuery,
+  readAuditFilterPresetShares,
+  redeemAuditFilterPresetShare,
+  revokeAuditFilterPresetShare,
+  shareAuditFilterPresetBundle,
+} from '../src/audit-filter-preset-shares';
+
+const now = Date.parse('2026-12-16T12:00:00.000Z');
+const bundle = { version: 1 as const, presets: [{ id: 'failed-imports', name: 'Failed imports',
+  filters: { action: 'POST /api/nodes/import', outcome: 'rejected' as const, status: 422, lookbackDays: 3 } }] };
+
+async function created(overrides: Record<string, unknown> = {}) {
+  return createAuditFilterPresetShare(null, {
+    action: 'create', expectedStateRevision: 0, bundle, ttlMinutes: 60, maxUses: 2, ...overrides,
+  }, now);
+}
+
+function shareStatisticsCsvRows(text: string): string[][] {
+  return text.replace(/^\uFEFF/, '').trimEnd().split('\r\n').map(line =>
+    [...line.matchAll(/"((?:[^"]|"")*)"(?:,|$)/g)].map(match => match[1].replaceAll('""', '"')));
+}
+
+test('missing share state defaults empty and list exposes metadata only', () => {
+  assert.deepEqual(readAuditFilterPresetShares(null, now), { state: { version: 2, revision: 0, shares: [], events: [],
+    historyTruncatedThrough: null }, degraded: false, expired: 0 });
+  assert.deepEqual(listAuditFilterPresetShares(null, now), []);
+});
+
+test('create stores only a token hash and returns one-time bearer token separately', async () => {
+  const result = await created();
+  assert.match(result.token, /^[0-9a-f]{64}$/);
+  assert.equal(result.state.shares.length, 1);
+  assert.equal(Object.hasOwn(result.state.shares[0], 'token'), false);
+  assert.match(result.state.shares[0].tokenHash, /^[0-9a-f]{64}$/);
+  assert.notEqual(result.state.shares[0].tokenHash, result.token);
+  assert.deepEqual(result.share, { shareId: result.state.shares[0].shareId,
+    createdAt: now, expiresAt: now + 60 * 60_000, maxUses: 2, usedCount: 0, remainingUses: 2,
+    revoked: false, bundlePresetCount: 1, revision: 1 });
+  assert.deepEqual(listAuditFilterPresetShares(result.state, now), [result.share]);
+});
+
+test('bundle normalization is portable and excludes source metadata or audit content', async () => {
+  const result = await created();
+  const portable = shareAuditFilterPresetBundle(result.state.shares[0].bundle);
+  assert.deepEqual(portable, bundle);
+  assert.notEqual(portable, result.state.shares[0].bundle);
+  assert.equal(isAuditFilterPresetShareBundle(portable), true);
+  assert.equal(JSON.stringify(result.state).includes('AuditEntry'), false);
+  assert.throws(() => shareAuditFilterPresetBundle({ version: 1, presets: [{ id: 'secret', name: 'x',
+    filters: { status: 500 }, audit: { password: 'private' } }] }), /导入包无效/);
+  assert.equal(isAuditFilterPresetShareBundle({ version: 9, presets: [] }), false);
+});
+
+test('redeem atomically increments use count and returns a cloned bundle', async () => {
+  const result = await created();
+  const first = await redeemAuditFilterPresetShare(result.state, result.token, now + 1);
+  assert.equal(first.state.revision, 2);
+  assert.equal(first.share.usedCount, 1);
+  assert.equal(first.share.remainingUses, 1);
+  assert.deepEqual(first.bundle, bundle);
+  assert.notEqual(first.bundle, result.state.shares[0].bundle);
+  first.bundle.presets[0].name = 'mutated local copy';
+  assert.equal(first.state.shares[0].bundle.presets[0].name, 'Failed imports');
+  const second = await redeemAuditFilterPresetShare(first.state, result.token, now + 2);
+  assert.equal(second.share.usedCount, 2);
+  assert.equal(second.share.remainingUses, 0);
+  await assert.rejects(() => redeemAuditFilterPresetShare(second.state, result.token, now + 3), /无效或已失效/);
+});
+
+test('redeem rejects malformed, unknown, revoked, expired and replayed tokens', async () => {
+  const result = await created({ maxUses: 1 });
+  for (const token of ['', 'not-a-token', 'a'.repeat(64)]) {
+    await assert.rejects(() => redeemAuditFilterPresetShare(result.state, token, now), /无效或已失效/);
+  }
+  const revoked = revokeAuditFilterPresetShare(result.state, { action: 'revoke', expectedStateRevision: 1,
+    expectedRevision: 1, shareId: result.share.shareId }, now + 1);
+  assert.ok(revoked.state);
+  await assert.rejects(() => redeemAuditFilterPresetShare(revoked.state, result.token, now + 2), /无效或已失效/);
+  const short = await created({ ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes });
+  await assert.rejects(() => redeemAuditFilterPresetShare(short.state, short.token,
+    now + AUDIT_FILTER_PRESET_SHARE_LIMITS.minTtlMinutes * 60_000), /无效或已失效/);
+});
+
+test('revoke uses both state and item revisions and is idempotently observable', async () => {
+  const result = await created();
+  assert.throws(() => revokeAuditFilterPresetShare(result.state, { action: 'revoke', expectedStateRevision: 0,
+    expectedRevision: 1, shareId: result.share.shareId }, now), /状态版本冲突/);
+  assert.throws(() => revokeAuditFilterPresetShare(result.state, { action: 'revoke', expectedStateRevision: 1,
+    expectedRevision: 2, shareId: result.share.shareId }, now), /版本冲突/);
+  const revoked = revokeAuditFilterPresetShare(result.state, { action: 'revoke', expectedStateRevision: 1,
+    expectedRevision: 1, shareId: result.share.shareId }, now + 1);
+  assert.ok(revoked.state);
+  assert.equal(revoked.revoked, true);
+  assert.equal(revoked.share?.revoked, true);
+  assert.equal(revoked.state?.revision, 2);
+  const again = revokeAuditFilterPresetShare(revoked.state, { action: 'revoke', expectedStateRevision: 2,
+    expectedRevision: 2, shareId: result.share.shareId }, now + 2);
+  assert.equal(again.state, null);
+  assert.equal(again.revoked, false);
+});
+
+test('create enforces bounded ttl, use count, bundle size and optimistic state revision', async () => {
+  for (const overrides of [
+    { ttlMinutes: 1 },
+    { ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes + 1 },
+    { maxUses: 0 },
+    { maxUses: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses + 1 },
+    { expectedStateRevision: 1 },
+    { bundle: { version: 1, presets: [] } },
+    { bundle: { version: 2, presets: [] } },
+    { bundle: { version: 1, presets: [{ id: 'x', name: 'x', filters: { status: 500, secret: 'no' } }] } },
+  ]) await assert.rejects(() => created(overrides), /无效|版本冲突|导入包/);
+  const huge = { version: 1 as const, presets: [{ id: 'x', name: 'x'.repeat(AUDIT_FILTER_PRESET_SHARE_LIMITS.bundleBytes), filters: { status: 500 } }] };
+  await assert.rejects(() => created({ bundle: huge }), /导入包无效/);
+});
+
+async function twoShares() {
+  const first = await created();
+  const second = await createAuditFilterPresetShare(first.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 1);
+  const command = { action: 'revoke-many', expectedStateRevision: 2, confirmed: true,
+    shares: [first.share, second.share].map(share => ({ shareId: share.shareId, expectedRevision: share.revision })) };
+  return { first, second, command };
+}
+
+test('share management listing exposes the global revision even when filters match nothing', async () => {
+  const result = await created();
+  const listing = auditFilterPresetShareListing(result.state, now,
+    parseAuditFilterPresetShareListQuery(new URLSearchParams('status=revoked')));
+  assert.deepEqual(listing, { stateRevision: 1, degraded: false, expired: 0, shares: [] });
+  assert.doesNotMatch(JSON.stringify(auditFilterPresetShareListing(result.state, now)), /token|"bundle"|"filters"/);
+  const expired = auditFilterPresetShareListing(result.state, now + 60 * 60_000);
+  assert.deepEqual(expired, { stateRevision: 1, degraded: false, expired: 1, shares: [] });
+  assert.equal(auditFilterPresetShareListing({ version: 99 }, now).degraded, true);
+});
+
+test('batch revocation atomically updates targets and lifecycle events without mutating input', async () => {
+  const { first, second, command } = await twoShares();
+  const original = structuredClone(second.state);
+  const change = revokeAuditFilterPresetShare(second.state, command, now + 2);
+  assert.ok(change.state);
+  assert.equal(change.state.revision, 3);
+  assert.deepEqual(second.state, original);
+  assert.deepEqual(change.state.shares.map(share => [share.revokedAt, share.revision]), [[now + 2, 2], [now + 2, 2]]);
+  assert.deepEqual(change.state.events.filter(event => event.action === 'revoked').map(event => event.shareId).sort(),
+    [first.share.shareId, second.share.shareId].sort());
+  assert.equal(readAuditFilterPresetShares(change.state, now + 2).degraded, false);
+  assert.doesNotMatch(JSON.stringify('shares' in change ? change.shares : null), /token|"bundle"|"filters"/);
+  for (const token of [first.token, second.token]) {
+    await assert.rejects(() => redeemAuditFilterPresetShare(change.state, token, now + 3), /无效或已失效/);
+  }
+});
+
+test('batch revocation validates every target before changing any share', async () => {
+  const { second, command } = await twoShares();
+  const original = structuredClone(second.state);
+  const invalidCommands = [
+    { ...command, expectedStateRevision: 1 },
+    { ...command, confirmed: false },
+    { ...command, confirmed: undefined },
+    { ...command, shares: [] },
+    { ...command, shares: Array(33).fill(command.shares[0]) },
+    { ...command, shares: [command.shares[0], command.shares[0]] },
+    { ...command, shares: [command.shares[0], { ...command.shares[1], expectedRevision: 2 }] },
+    { ...command, shares: [command.shares[0], { ...command.shares[1], shareId: 'f'.repeat(32) }] },
+    { ...command, shares: [{ ...command.shares[0], expectedRevision: 0 }] },
+    { ...command, shares: [{ ...command.shares[0], expectedRevision: Number.MAX_SAFE_INTEGER + 1 }] },
+    { ...command, shares: [{ ...command.shares[0], token: 'private' }] },
+    { ...command, extra: true },
+  ];
+  for (const candidate of invalidCommands) {
+    assert.throws(() => revokeAuditFilterPresetShare(second.state, candidate, now + 2), /无效|冲突|不存在/);
+    assert.deepEqual(second.state, original);
+  }
+});
+
+test('confirmed batch retries with current revisions are no-ops and mixed targets audit only new revocations', async () => {
+  const { first, second, command } = await twoShares();
+  const single = revokeAuditFilterPresetShare(second.state, { action: 'revoke', expectedStateRevision: 2,
+    expectedRevision: 1, shareId: first.share.shareId }, now + 2);
+  const batch = revokeAuditFilterPresetShare(single.state, { ...command, expectedStateRevision: 3,
+    shares: command.shares.map(target => ({ ...target, expectedRevision: target.shareId === first.share.shareId ? 2 : 1 })) }, now + 3);
+  assert.ok(batch.state);
+  assert.deepEqual(batch.state.shares.map(share => share.revision), [2, 2]);
+  assert.equal(batch.state.events.filter(event => event.action === 'revoked').length, 2);
+  const replay = revokeAuditFilterPresetShare(batch.state, { ...command, expectedStateRevision: 4,
+    shares: command.shares.map(target => ({ ...target, expectedRevision: 2 })) }, now + 4);
+  assert.equal(replay.state, null);
+  assert.equal(replay.revoked, false);
+  assert.equal('stateRevision' in replay && replay.stateRevision, 4);
+  assert.throws(() => revokeAuditFilterPresetShare(batch.state, command, now + 4), /状态版本冲突/);
+});
+
+test('batch revocation fails closed for corrupt, expired or overflowing state', async () => {
+  const { first, second, command } = await twoShares();
+  const corrupt = structuredClone(second.state);
+  corrupt.shares[0].tokenHash = 'corrupt';
+  assert.throws(() => revokeAuditFilterPresetShare(corrupt, command, now + 2), /存储/);
+  const overflow = structuredClone(second.state);
+  overflow.revision = Number.MAX_SAFE_INTEGER;
+  overflow.shares[0].revision = Number.MAX_SAFE_INTEGER;
+  assert.throws(() => revokeAuditFilterPresetShare(overflow, { ...command, expectedStateRevision: overflow.revision,
+    shares: overflow.shares.map(share => ({ shareId: share.shareId, expectedRevision: share.revision })) }, now + 2), /上限/);
+  assert.throws(() => revokeAuditFilterPresetShare(second.state, command, now + 60 * 60_000 + 1), /不存在或已过期/);
+  assert.throws(() => revokeAuditFilterPresetShare(second.state, { ...command,
+    shares: [{ shareId: first.share.shareId, expectedRevision: 1 }] }, Number.NaN), /无效/);
+});
+
+test('corrupted state is degraded for reads and cannot be overwritten', async () => {
+  const result = await created();
+  const corrupt = structuredClone(result.state);
+  corrupt.shares[0].bundle.presets[0].filters = { status: 600 } as never;
+  assert.equal(readAuditFilterPresetShares(corrupt, now).degraded, true);
+  assert.throws(() => readAuditFilterPresetShares(corrupt, now, true), /存储版本/);
+  await assert.rejects(() => createAuditFilterPresetShare(corrupt, {
+    action: 'create', expectedStateRevision: 1, bundle, ttlMinutes: 60, maxUses: 1,
+  }, now), /存储版本/);
+});
+
+test('expired rows are omitted from active state without exposing their bundle', async () => {
+  const result = await created({ ttlMinutes: 5 });
+  const atExpiry = now + 5 * 60_000;
+  const read = readAuditFilterPresetShares(result.state, atExpiry);
+  assert.equal(read.expired, 1);
+  assert.deepEqual(read.state.shares, []);
+  assert.deepEqual(listAuditFilterPresetShares(result.state, atExpiry), []);
+});
+
+test('share list filters status, ID prefix, remaining uses and expiry window without exposing private fields', async () => {
+  const active = await created();
+  const exhaustedCreated = await createAuditFilterPresetShare(active.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 1 }, now + 1);
+  const exhausted = await redeemAuditFilterPresetShare(exhaustedCreated.state, exhaustedCreated.token, now + 2);
+  const revokedCreated = await createAuditFilterPresetShare(exhausted.state, { action: 'create', expectedStateRevision: 3,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 3);
+  const revoked = revokeAuditFilterPresetShare(revokedCreated.state, { action: 'revoke', expectedStateRevision: 4,
+    expectedRevision: 1, shareId: revokedCreated.share.shareId }, now + 4);
+  assert.ok(revoked.state);
+  const query = (value: string) => parseAuditFilterPresetShareListQuery(new URLSearchParams(value));
+
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5, query('status=active')).map(share => share.shareId),
+    [active.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5, query('status=exhausted')).map(share => share.shareId),
+    [exhaustedCreated.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5, query('status=revoked')).map(share => share.shareId),
+    [revokedCreated.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5,
+    query(`q=${active.share.shareId.slice(0, 8)}&status=active&minRemainingUses=2&expiresWithinMinutes=60`))
+    .map(share => share.shareId), [active.share.shareId]);
+  const result = listAuditFilterPresetShares(revoked.state, now + 5, query('status=revoked'))[0];
+  assert.equal(Object.hasOwn(result, 'tokenHash'), false);
+  assert.equal(Object.hasOwn(result, 'bundle'), false);
+});
+
+test('share list filters inclusive creation timestamps and use-count ranges in intersection with lifecycle status', async () => {
+  const active = await created();
+  const exhaustedCreated = await createAuditFilterPresetShare(active.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 1 }, now + 1);
+  const exhausted = await redeemAuditFilterPresetShare(exhaustedCreated.state, exhaustedCreated.token, now + 2);
+  const revokedCreated = await createAuditFilterPresetShare(exhausted.state, { action: 'create', expectedStateRevision: 3,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 3);
+  const revoked = revokeAuditFilterPresetShare(revokedCreated.state, { action: 'revoke', expectedStateRevision: 4,
+    expectedRevision: 1, shareId: revokedCreated.share.shareId }, now + 4);
+  assert.ok(revoked.state);
+  const query = (value: string) => parseAuditFilterPresetShareListQuery(new URLSearchParams(value), now + 5);
+  const timestamps = `createdFrom=${encodeURIComponent(new Date(now + 1).toISOString())}` +
+    `&createdThrough=${encodeURIComponent(new Date(now + 3).toISOString())}`;
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5,
+    query(`${timestamps}&usedCountMin=1&usedCountMax=1&status=exhausted`)).map(share => share.shareId),
+  [exhaustedCreated.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5,
+    query(`createdFrom=${encodeURIComponent(new Date(now + 3).toISOString())}&createdThrough=${encodeURIComponent(new Date(now + 3).toISOString())}&usedCountMin=0&usedCountMax=0&status=revoked`))
+    .map(share => share.shareId), [revokedCreated.share.shareId]);
+  const listing = auditFilterPresetShareListing(revoked.state, now + 5,
+    query(`${timestamps}&usedCountMin=0&usedCountMax=1`));
+  assert.deepEqual(listing.shares.map(share => [share.createdAt, share.usedCount]), [
+    [now + 3, 0], [now + 1, 1],
+  ]);
+  assert.doesNotMatch(JSON.stringify(listing), /token|"bundle"|"filters"/);
+});
+
+test('share list query rejects duplicate, unknown, malformed and unbounded selectors', () => {
+  for (const value of ['status=active&status=revoked', 'unknown=1', 'q=ABC', 'q=%20abc', 'status=expired',
+    'minRemainingUses=33', 'minRemainingUses=01', 'expiresWithinMinutes=10081', 'expiresWithinMinutes=0',
+    'createdFrom=', 'createdThrough=2026-02-30T12%3A00%3A00.000Z',
+    'createdFrom=2026-12-16T12%3A00%3A01.000Z', 'createdFrom=2026-12-16T12%3A00%3A00Z',
+    'createdFrom=2026-12-16T12%3A00%3A00.000Z&createdFrom=2026-12-16T12%3A00%3A00.000Z',
+    'createdFrom=2026-12-16T12%3A00%3A01.000Z&createdThrough=2026-12-16T12%3A00%3A00.000Z',
+    'usedCountMin=33', 'usedCountMax=33', 'usedCountMin=01', 'usedCountMax=-1',
+    'usedCountMin=3&usedCountMax=2', 'usedCountMin=2&usedCountMin=2']) {
+    assert.throws(() => parseAuditFilterPresetShareListQuery(new URLSearchParams(value), now), /查询参数无效/);
+  }
+  assert.throws(() => listAuditFilterPresetShares(null, now, { q: null, status: 'expired' as never,
+    minRemainingUses: null, expiresWithinMinutes: null, createdFrom: null, createdThrough: null,
+    usedCountMin: null, usedCountMax: null }), /查询参数无效/);
+});
+
+test('share statistics persist bounded lifecycle events and export daily and per-share usage', async () => {
+  const createdShare = await created({ ttlMinutes: 2 * 24 * 60 });
+  const redeemed = await redeemAuditFilterPresetShare(createdShare.state, createdShare.token, now + 86_400_005);
+  const revoked = revokeAuditFilterPresetShare(redeemed.state, { action: 'revoke', expectedStateRevision: 2,
+    expectedRevision: 2, shareId: createdShare.share.shareId }, now + 86_400_010);
+  assert.ok(revoked.state);
+  assert.deepEqual(revoked.state.events.map(event => event.action), ['created', 'redeemed', 'revoked']);
+  assert.doesNotMatch(JSON.stringify(revoked.state.events), /token|bundle|password|Failed imports/);
+
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams(
+    `days=2&shareId=${createdShare.share.shareId}&format=json`));
+  const report = auditFilterPresetShareStatistics(revoked.state, query, now + 86_400_020);
+  assert.equal(report.partial, false);
+  assert.deepEqual(report.totals, { created: 1, redeemed: 1, revoked: 1 });
+  assert.deepEqual(report.daily.map(row => [row.created, row.redeemed, row.revoked]), [[1, 0, 0], [0, 1, 1]]);
+  assert.deepEqual(report.shares, [{ shareId: createdShare.share.shareId, created: 1, redeemed: 1, revoked: 1,
+    lastEventAt: now + 86_400_010 }]);
+  assert.doesNotMatch(JSON.stringify(report), /tokenHash|bundle|Failed imports/);
+
+  const csv = auditFilterPresetShareStatisticsDownload(revoked.state,
+    { ...query, format: 'csv' }, now + 86_400_020);
+  assert.match(csv.text, /^\uFEFF"record_type","day","share_id","created","redeemed","revoked"/);
+  assert.match(csv.text, /"share".*"1","1","1"/);
+  const ndjson = auditFilterPresetShareStatisticsDownload(revoked.state,
+    { ...query, format: 'ndjson' }, now + 86_400_020);
+  assert.equal(ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line).type).join(','), 'metadata,daily,daily,share');
+});
+
+test('share statistics compare equal adjacent windows and export previous-window deltas', async () => {
+  const previous = await createAuditFilterPresetShare(null, { action: 'create', expectedStateRevision: 0,
+    bundle, ttlMinutes: 2 * 24 * 60, maxUses: 2 }, now - 86_400_000);
+  const current = await redeemAuditFilterPresetShare(previous.state, previous.token, now);
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=1&compare=previous'));
+  const report = auditFilterPresetShareStatistics(current.state, query, now);
+  assert.equal(report.partial, false);
+  assert.deepEqual(report.totals, { created: 0, redeemed: 1, revoked: 0 });
+  assert.deepEqual(report.comparison, {
+    window: { from: '2026-12-15', through: '2026-12-15', days: 1,
+      fromAt: '2026-12-15T11:59:59.999Z', throughAt: '2026-12-15T23:59:59.999Z', durationMs: 43_200_001 },
+    degraded: false, partial: false, matchingEvents: 1,
+    totals: { created: 1, redeemed: 0, revoked: 0 },
+    delta: { created: -1, redeemed: 1, revoked: 0 },
+  });
+
+  const json = JSON.parse(auditFilterPresetShareStatisticsDownload(current.state,
+    { ...query, format: 'json' }, now).text);
+  assert.deepEqual(json.comparison, report.comparison);
+  const ndjson = auditFilterPresetShareStatisticsDownload(current.state,
+    { ...query, format: 'ndjson' }, now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson[0].comparison, report.comparison);
+  const csv = auditFilterPresetShareStatisticsDownload(current.state,
+    { ...query, format: 'csv' }, now).text;
+  assert.match(csv.split('\r\n')[0], /"comparison"/);
+  assert.match(csv, /"metadata".*""delta"":\{""created"":-1,""redeemed"":1,""revoked"":0\}/);
+
+  const actionQuery = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=1&action=redeemed&compare=previous'));
+  const filtered = auditFilterPresetShareStatistics(current.state, actionQuery, now);
+  assert.equal(filtered.comparison?.matchingEvents, 0);
+  assert.deepEqual(filtered.comparison?.totals, { created: 0, redeemed: 0, revoked: 0 });
+  assert.deepEqual(filtered.comparison?.delta, { created: 0, redeemed: 1, revoked: 0 });
+});
+
+test('share statistics filter lifecycle actions and export bounded group breakdowns', async () => {
+  const first = await created();
+  const redeemed = await redeemAuditFilterPresetShare(first.state, first.token, now + 1);
+  const revoked = revokeAuditFilterPresetShare(redeemed.state, { action: 'revoke', expectedStateRevision: 2,
+    expectedRevision: 2, shareId: first.share.shareId }, now + 2);
+  assert.ok(revoked.state);
+  const second = await createAuditFilterPresetShare(revoked.state, { action: 'create', expectedStateRevision: 3,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 3);
+
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams(
+    `days=1&action=redeemed&groupBy=shareId,action&shareId=${first.share.shareId}`));
+  assert.equal(query.groupBy, 'action,shareId');
+  const report = auditFilterPresetShareStatistics(second.state, query, now + 3);
+  assert.equal(report.matchingEvents, 1);
+  assert.deepEqual(report.totals, { created: 0, redeemed: 1, revoked: 0 });
+  assert.deepEqual(report.filters, { shareId: first.share.shareId, action: 'redeemed', groupBy: 'action,shareId' });
+  assert.deepEqual(report.groups, [{ key: JSON.stringify({ action: 'redeemed', shareId: first.share.shareId }),
+    dimensions: { action: 'redeemed', shareId: first.share.shareId }, created: 0, redeemed: 1, revoked: 0,
+    lastEventAt: now + 1 }]);
+
+  const ndjson = auditFilterPresetShareStatisticsDownload(second.state, { ...query, format: 'ndjson' }, now + 3);
+  assert.equal(ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line).type).at(-1), 'group');
+  const csv = auditFilterPresetShareStatisticsDownload(second.state, { ...query, format: 'csv' }, now + 3);
+  assert.match(csv.text.split('\r\n')[0], /"group_key","group_dimensions"/);
+  assert.match(csv.text, /"group".*"redeemed".*"shareId"/);
+  const json = JSON.parse(auditFilterPresetShareStatisticsDownload(second.state, { ...query, format: 'json' }, now + 3).text);
+  assert.deepEqual(json.groups, report.groups);
+});
+
+test('share statistics preserve legacy direct queries and use identical action filters across windows', async () => {
+  const first = await createAuditFilterPresetShare(null, { action: 'create', expectedStateRevision: 0,
+    bundle, ttlMinutes: 2 * 24 * 60, maxUses: 3 }, now - 86_400_000);
+  const previous = await redeemAuditFilterPresetShare(first.state, first.token, now - 86_400_000 + 1);
+  const current = await redeemAuditFilterPresetShare(previous.state, first.token, now);
+  const revoked = revokeAuditFilterPresetShare(current.state, { action: 'revoke', expectedStateRevision: 3,
+    expectedRevision: 3, shareId: first.share.shareId }, now + 1);
+  assert.ok(revoked.state);
+  const legacyQuery = { days: 1, shareId: null, format: 'json' as const, compare: 'previous' as const };
+  const legacy = auditFilterPresetShareStatistics(revoked.state, legacyQuery, now + 1);
+  const explicitUnfiltered = auditFilterPresetShareStatistics(revoked.state, { ...legacyQuery, action: null }, now + 1);
+  assert.deepEqual(legacy, explicitUnfiltered);
+  assert.deepEqual(legacy.totals, { created: 0, redeemed: 1, revoked: 1 });
+  assert.deepEqual(legacy.comparison?.totals, { created: 1, redeemed: 1, revoked: 0 });
+
+  const filtered = auditFilterPresetShareStatistics(revoked.state, { ...legacyQuery, action: 'redeemed' }, now + 1);
+  assert.equal(filtered.matchingEvents, 1);
+  assert.deepEqual(filtered.totals, { created: 0, redeemed: 1, revoked: 0 });
+  assert.equal(filtered.comparison?.matchingEvents, 1);
+  assert.deepEqual(filtered.comparison?.totals, { created: 0, redeemed: 1, revoked: 0 });
+  assert.deepEqual(filtered.comparison?.delta, { created: 0, redeemed: 0, revoked: 0 });
+});
+
+test('share statistics CSV preserves query metadata and identifies single-dimension group rows', async () => {
+  const first = await created();
+  const redeemed = await redeemAuditFilterPresetShare(first.state, first.token, now + 1);
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams(
+    `days=1&action=redeemed&groupBy=action&compare=previous&shareId=${first.share.shareId}&format=csv`));
+  const report = auditFilterPresetShareStatistics(redeemed.state, query, now + 1);
+  const download = auditFilterPresetShareStatisticsDownload(redeemed.state, query, now + 1);
+  const [columns, ...rows] = shareStatisticsCsvRows(download.text);
+  for (const row of rows) assert.equal(row.length, columns.length);
+  const records = rows.map(row => Object.fromEntries(columns.map((column, index) => [column, row[index]])));
+  const metadata = records.find(record => record.record_type === 'metadata');
+  assert.ok(metadata);
+  assert.deepEqual(JSON.parse(metadata.filters), report.filters);
+  assert.equal(metadata.group_by, 'action');
+  assert.deepEqual(JSON.parse(metadata.window), report.window);
+  assert.deepEqual(JSON.parse(metadata.comparison), report.comparison);
+  const group = records.find(record => record.record_type === 'group');
+  assert.ok(group);
+  assert.equal(group.group_by, 'action');
+  assert.equal(group.group_key, 'redeemed');
+  assert.equal(group.group_dimensions, '');
+});
+
+test('share comparison suppresses deltas if either event window is truncated', async () => {
+  const result = await created();
+  const todayStart = Math.floor(now / 86_400_000) * 86_400_000;
+  const previousWindowTruncated = { ...result.state, historyTruncatedThrough: todayStart - 1 };
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=1&compare=previous'));
+  const report = auditFilterPresetShareStatistics(previousWindowTruncated, query, now);
+  assert.equal(report.partial, false);
+  assert.equal(report.comparison?.partial, true);
+  assert.equal(report.comparison?.delta, null);
+
+  const currentWindowTruncated = { ...result.state, historyTruncatedThrough: now };
+  const incompleteCurrent = auditFilterPresetShareStatistics(currentWindowTruncated, query, now);
+  assert.equal(incompleteCurrent.partial, true);
+  assert.equal(incompleteCurrent.comparison?.delta, null);
+});
+
+test('share statistics mark legacy or truncated history partial and reject unsafe queries', async () => {
+  const createdShare = await created();
+  const legacy = { version: 1, revision: createdShare.state.revision, shares: createdShare.state.shares };
+  const migrated = readAuditFilterPresetShares(legacy, now + 1);
+  assert.equal(migrated.state.version, 2);
+  assert.equal(migrated.state.historyTruncatedThrough, now + 1);
+  const parsed = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=1'));
+  const report = auditFilterPresetShareStatistics(legacy, parsed, now + 1);
+  assert.equal(report.partial, true);
+
+  for (const value of ['days=0', 'days=31', 'shareId=ABC', 'format=xml', 'days=1&days=2',
+    'compare=current', 'compare=previous&compare=previous', 'action=expired', 'action=created&action=created',
+    'groupBy=unknown', 'groupBy=action,action', 'groupBy=action,shareId,day,day']) {
+    assert.throws(() => parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams(value)), /查询参数无效/);
+  }
+  const corrupt = { ...createdShare.state, events: [{ ...createdShare.state.events[0], tokenHash: 'secret' }] };
+  assert.throws(() => auditFilterPresetShareStatistics(createdShare.state, { ...parsed, groupBy: 1 as never }, now), /查询参数无效/);
+  assert.equal(readAuditFilterPresetShares(corrupt, now).degraded, true);
+  assert.equal(auditFilterPresetShareStatistics(corrupt, parsed, now).partial, true);
+  const comparison = auditFilterPresetShareStatistics(corrupt,
+    parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=1&compare=previous')), now).comparison;
+  assert.equal(comparison?.degraded, true);
+  assert.equal(comparison?.delta, null);
+});

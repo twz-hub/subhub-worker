@@ -6,7 +6,7 @@ import type { ExportValidationResult } from '../src/export-validation';
 
 const now = Date.parse('2026-12-15T12:00:00.000Z');
 const create = (overrides: Record<string, unknown> = {}) => ({ action: 'create', id: 'strict-clash', name: 'Strict Clash',
-  formats: ['clash'], requireExpected: true, maxNodes: 3, rejectLossy: true, ...overrides });
+  formats: ['clash'], requireExpected: true, maxNodes: 3, rejectLossy: true, rejectDuplicates: false, ...overrides });
 const result = (overrides: Partial<ExportValidationResult> = {}): ExportValidationResult => ({ version: 1,
   scope: 'export_text_validation', format: 'clash', parsedKind: 'clash', valid: true, bytes: 16, nodeCount: 2,
   expectedCount: 2, matchedCount: 2, missingCount: 0, unexpectedCount: 0, duplicateConnectionCount: 0,
@@ -14,7 +14,7 @@ const result = (overrides: Partial<ExportValidationResult> = {}): ExportValidati
 
 test('creates bounded named rules and tracks global and per-rule revisions', () => {
   const created = updateExportValidationRules(null, create(), now)!;
-  assert.equal(created.state.version, 2);
+  assert.equal(created.state.version, 3);
   assert.equal(created.state.revision, 1);
   assert.equal(created.result.rule.revision, 1);
   assert.equal(created.result.rule.updatedAt, now);
@@ -50,18 +50,41 @@ test('enforces expected identities, formats, node ceilings, lossy rejection and 
     [{ code: 'RULE_DISABLED', count: 1 }]);
 });
 
+test('configured duplicate rejection blocks duplicate identities while legacy rules remain compatible', () => {
+  const configured = updateExportValidationRules(null, create({ rejectDuplicates: true }), now)!.result.rule;
+  const duplicate = evaluateExportValidationRule(configured, 'clash', result({ duplicateConnectionCount: 2 }));
+  assert.equal(duplicate.valid, false);
+  assert.deepEqual(duplicate.violations, [{ code: 'RULE_DUPLICATE_REJECTED', count: 2 }]);
+  const compatible = evaluateExportValidationRule({ ...configured, rejectDuplicates: false }, 'clash',
+    result({ duplicateConnectionCount: 2 }));
+  assert.equal(compatible.valid, true);
+
+  const state = updateExportValidationRules(null, create(), now)!.state;
+  const updated = updateExportValidationRules(state, { action: 'update', id: 'strict-clash', expectedRevision: 1,
+    rejectDuplicates: true }, now + 1)!;
+  assert.equal(updated.result.rule.rejectDuplicates, true);
+  assert.equal(evaluateExportValidationRule(updated.result.rule, 'clash', result({ duplicateConnectionCount: 1 })).valid, false);
+});
+
 test('migrates legacy persisted rules and reads corrupt state safely', () => {
   const legacy = { version: 1, rules: [{ id: 'old-rule', name: 'Old rule', formats: ['links'], requireExpected: false,
     maxNodes: 20, rejectLossy: false }] };
   const read = readExportValidationRules(legacy, now);
   assert.equal(read.degraded, false);
   assert.equal(read.migrated, true);
-  assert.equal(read.state.version, 2);
+  assert.equal(read.state.version, 3);
   assert.equal(read.state.revision, 1);
   assert.equal(read.state.rules[0].enabled, true);
   assert.equal(read.state.rules[0].updatedAt, 0);
-  assert.equal(readExportValidationRules({ version: 2, revision: 4, rules: [{ ...read.state.rules[0], secret: true }] }, now).degraded, true);
-  assert.deepEqual(readExportValidationRules({ version: 2, revision: 4, rules: [] }, now).state.rules, []);
+  assert.equal(read.state.rules[0].rejectDuplicates, false);
+  const versionTwo = { version: 2, revision: 4, rules: [{ id: 'old-v2', name: 'Old v2 rule', enabled: true,
+    formats: ['links'], requireExpected: false, maxNodes: 20, rejectLossy: false, revision: 3, updatedAt: now }] };
+  const migrated = readExportValidationRules(versionTwo, now);
+  assert.equal(migrated.degraded, false);
+  assert.equal(migrated.migrated, true);
+  assert.equal(migrated.state.rules[0].rejectDuplicates, false);
+  assert.equal(readExportValidationRules({ version: 3, revision: 4, rules: [{ ...read.state.rules[0], secret: true }] }, now).degraded, true);
+  assert.deepEqual(readExportValidationRules({ version: 3, revision: 4, rules: [] }, now).state.rules, []);
 });
 
 test('refuses writes to corrupt storage and rejects unknown, duplicate or out-of-range input', () => {
@@ -74,6 +97,7 @@ test('refuses writes to corrupt storage and rejects unknown, duplicate or out-of
     create({ formats: ['clash', 'clash'] }),
     create({ maxNodes: 5001 }),
     create({ requireExpected: 'yes' }),
+    create({ rejectDuplicates: 'yes' }),
   ]) assert.throws(() => updateExportValidationRules(null, command, now), /无效/);
   const state = updateExportValidationRules(null, create(), now)!.state;
   assert.throws(() => updateExportValidationRules(state, create(), now), /已存在/);
