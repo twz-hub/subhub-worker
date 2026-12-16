@@ -270,6 +270,16 @@ test('export validation and conflict trend APIs are admin-only, bounded and do n
   assert.deepEqual(actionableReport.filters, { ruleId: 'release-links', valid: 'invalid', violation: 'RULE_EXPECTED_REQUIRED' });
   assert.deepEqual(actionableReport.nextActions, [{ code: 'RULE_EXPECTED_REQUIRED', action: 'provide_expected',
     instruction: '提交 expected 连接身份集后重试' }]);
+  const exactFrom = new Date(Date.now() - 60_000).toISOString();
+  const exactThrough = new Date().toISOString();
+  const exactStats = await view.call(`/api/export/validation/statistics?from=${encodeURIComponent(exactFrom)}&through=${encodeURIComponent(exactThrough)}&exportFormat=links&ruleRevision=1&ruleId=release-links`, 'admin');
+  assert.equal(exactStats.status, 200);
+  const exactReport = await exactStats.json() as any;
+  assert.equal(exactReport.matchingEntries, 1);
+  assert.equal(exactReport.filters.exportFormat, 'links');
+  assert.equal(exactReport.filters.ruleRevision, 1);
+  assert.equal((await view.call(`/api/export/validation/statistics?days=1&from=${encodeURIComponent(exactFrom)}&through=${encodeURIComponent(exactThrough)}`, 'admin')).status, 400);
+  assert.equal((await view.call('/api/export/validation/statistics?exportFormat=bad', 'admin')).status, 400);
   const statsCsv = await view.call('/api/export/validation/statistics?days=1&format=csv', 'admin');
   const statsBytes = Buffer.from(await statsCsv.arrayBuffer());
   assert.match(statsCsv.headers.get('Content-Disposition') || '', /subhub-export-validation-statistics\.csv/);

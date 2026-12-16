@@ -678,7 +678,7 @@ test('created cohorts count unique redeemed shares and compare only complete mat
   const report = auditFilterPresetShareStatistics(redeemedAgain.state, query, now);
   const cohortDay = new Date(createdAt).toISOString().slice(0, 10);
   const expectedRow = { day: cohortDay, createdShares: 2, redeemedShares: 1, conversionRate: 0.5,
-    mature: true, partial: false };
+    firstRedemptionLatencyMs: { sampleCount: 1, p50: dayMs, p90: dayMs }, mature: true, partial: false };
   assert.deepEqual(report.cohort?.cohorts, [expectedRow]);
   assert.deepEqual(report.cohort?.comparable, { matureCohorts: 1, completeCohorts: 1, createdShares: 2,
     redeemedShares: 1, conversionRate: 0.5, partial: false });
@@ -706,6 +706,94 @@ test('created cohorts count unique redeemed shares and compare only complete mat
   assert.equal(csvCohort.redeemed, '1');
   assert.equal(csvCohort.cohort_conversion_rate, '0.5');
   assert.equal(csvCohort.cohort_mature, 'true');
+  assert.equal(csvCohort.first_redemption_latency_sample_count, '1');
+  assert.equal(csvCohort.first_redemption_latency_p50_ms, String(dayMs));
+  assert.equal(csvCohort.first_redemption_latency_p90_ms, String(dayMs));
+});
+
+test('mature cohort reports nearest-rank first-redemption latency once per share in every format', async () => {
+  const dayMs = 86_400_000;
+  const hourMs = 3_600_000;
+  const createdAt = now - 10 * dayMs;
+  const first = await createAuditFilterPresetShare(null, { action: 'create', expectedStateRevision: 0,
+    bundle, ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes, maxUses: 3 }, createdAt);
+  const second = await createAuditFilterPresetShare(first.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes, maxUses: 2 }, createdAt);
+  const firstRedeemed = await redeemAuditFilterPresetShare(second.state, first.token, createdAt + 30 * 60_000);
+  const firstRedeemedAgain = await redeemAuditFilterPresetShare(firstRedeemed.state, first.token, createdAt + 3 * hourMs);
+  const secondRedeemed = await redeemAuditFilterPresetShare(firstRedeemedAgain.state, second.token, createdAt + 2 * dayMs);
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=30&cohort=created'));
+  const report = auditFilterPresetShareStatistics(secondRedeemed.state, query, now);
+  const cohort = report.cohort?.cohorts[0];
+  assert.ok(cohort);
+  assert.equal(cohort.createdShares, 2);
+  assert.equal(cohort.redeemedShares, 2);
+  assert.deepEqual(cohort.firstRedemptionLatencyMs, { sampleCount: 2, p50: 30 * 60_000, p90: 2 * dayMs });
+  assert.equal(cohort.partial, false);
+
+  const json = JSON.parse(auditFilterPresetShareStatisticsDownload(secondRedeemed.state, query, now).text);
+  assert.deepEqual(json.cohort.cohorts[0].firstRedemptionLatencyMs, cohort.firstRedemptionLatencyMs);
+  const ndjson = auditFilterPresetShareStatisticsDownload(secondRedeemed.state, { ...query, format: 'ndjson' }, now)
+    .text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson.find(row => row.type === 'cohort').firstRedemptionLatencyMs, cohort.firstRedemptionLatencyMs);
+  const csv = auditFilterPresetShareStatisticsDownload(secondRedeemed.state, { ...query, format: 'csv' }, now).text;
+  const [columns, ...rows] = shareStatisticsCsvRows(csv);
+  assert.ok(rows.every(row => row.length === columns.length));
+  const csvCohort = Object.fromEntries(columns.map((column, index) => [column,
+    rows.find(row => row[columns.indexOf('record_type')] === 'cohort')![index]]));
+  assert.equal(csvCohort.first_redemption_latency_sample_count, '2');
+  assert.equal(csvCohort.first_redemption_latency_p50_ms, String(30 * 60_000));
+  assert.equal(csvCohort.first_redemption_latency_p90_ms, String(2 * dayMs));
+
+  const noRedemptions = await createAuditFilterPresetShare(null, { action: 'create', expectedStateRevision: 0,
+    bundle, ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes, maxUses: 1 }, now - 12 * dayMs);
+  const emptyLatency = auditFilterPresetShareStatistics(noRedemptions.state, query, now).cohort?.cohorts[0]
+    .firstRedemptionLatencyMs;
+  assert.deepEqual(emptyLatency, { sampleCount: 0, p50: null, p90: null });
+});
+
+test('mature cohort suppresses latency samples for ambiguous, inconsistent, missing or truncated history', async () => {
+  const dayMs = 86_400_000;
+  const createdAt = now - 10 * dayMs;
+  const first = await createAuditFilterPresetShare(null, { action: 'create', expectedStateRevision: 0,
+    bundle, ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes, maxUses: 3 }, createdAt);
+  const second = await createAuditFilterPresetShare(first.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes, maxUses: 2 }, createdAt);
+  const firstRedeemed = await redeemAuditFilterPresetShare(second.state, first.token, createdAt + 30 * 60_000);
+  const firstRedeemedAgain = await redeemAuditFilterPresetShare(firstRedeemed.state, first.token, createdAt + 3 * 60 * 60_000);
+  const secondRedeemed = await redeemAuditFilterPresetShare(firstRedeemedAgain.state, second.token, createdAt + 2 * dayMs);
+  const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=30&cohort=created'));
+  const expectedNullLatency = { sampleCount: null, p50: null, p90: null };
+  const assertPartialLatency = (state: unknown) => {
+    const report = auditFilterPresetShareStatistics(state, query, now);
+    assert.equal(report.cohort?.partial, true);
+    assert.ok(report.cohort?.cohorts.every(row => row.partial &&
+      JSON.stringify(row.firstRedemptionLatencyMs) === JSON.stringify(expectedNullLatency)));
+  };
+
+  const createdEvent = secondRedeemed.state.events.find(event => event.action === 'created' &&
+    event.shareId === first.share.shareId)!;
+  const ambiguous = { ...secondRedeemed.state, events: secondRedeemed.state.events.map(event =>
+    event.action === 'redeemed' && event.shareId === first.share.shareId && event.at === createdAt + 30 * 60_000
+      ? { ...event, at: createdEvent.at } : event) };
+  assertPartialLatency(ambiguous);
+
+  let invalidTransition = false;
+  const inconsistent = { ...secondRedeemed.state, events: secondRedeemed.state.events.map(event => {
+    if (event.action === 'redeemed' && event.shareId === first.share.shareId && !invalidTransition) {
+      invalidTransition = true;
+      return { ...event, remainingUses: 1 };
+    }
+    return event;
+  }) };
+  assertPartialLatency(inconsistent);
+
+  const missingCreation = { ...secondRedeemed.state, events: secondRedeemed.state.events.filter(event =>
+    !(event.action === 'created' && event.shareId === first.share.shareId)) };
+  assertPartialLatency(missingCreation);
+
+  const truncated = { ...secondRedeemed.state, historyTruncatedThrough: createdAt };
+  assertPartialLatency(truncated);
 });
 
 test('created cohorts mark missing, truncated and immature evidence as partial without inventing a rate', async () => {
@@ -713,14 +801,16 @@ test('created cohorts mark missing, truncated and immature evidence as partial w
   const query = parseAuditFilterPresetShareStatisticsQuery(new URLSearchParams('days=7&cohort=created'));
   const immatureReport = auditFilterPresetShareStatistics(immature.state, query, now + 1);
   assert.deepEqual(immatureReport.cohort?.cohorts, [{ day: new Date(now).toISOString().slice(0, 10),
-    createdShares: 1, redeemedShares: 0, conversionRate: null, mature: false, partial: true }]);
+    createdShares: 1, redeemedShares: 0, conversionRate: null,
+    firstRedemptionLatencyMs: { sampleCount: null, p50: null, p90: null }, mature: false, partial: true }]);
   assert.equal(immatureReport.cohort?.comparable.conversionRate, null);
   assert.equal(immatureReport.partial, true);
 
   const missingCreation = { ...immature.state, events: [] };
   const missingReport = auditFilterPresetShareStatistics(missingCreation, query, now + 1);
   assert.deepEqual(missingReport.cohort?.cohorts, [{ day: new Date(now).toISOString().slice(0, 10),
-    createdShares: null, redeemedShares: null, conversionRate: null, mature: false, partial: true }]);
+    createdShares: null, redeemedShares: null, conversionRate: null,
+    firstRedemptionLatencyMs: { sampleCount: null, p50: null, p90: null }, mature: false, partial: true }]);
   assert.equal(missingReport.cohort?.comparable.conversionRate, null);
   assert.equal(missingReport.partial, true);
 

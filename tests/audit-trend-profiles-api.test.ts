@@ -100,6 +100,14 @@ test('trend profile API is admin-only, applies immutable saved filters, and expo
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?days=0')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?days=1&days=2')).status, 400);
   assert.equal((await admin.read('/api/audit/trends/profiles/statistics?unknown=1')).status, 400);
+  const unknownTrend = await admin.read('/api/audit/trends/profiles/statistics?days=7&trendDirection=unknown&thresholdPercentagePoints=5');
+  assert.equal(unknownTrend.status, 200);
+  assert.deepEqual(((await unknownTrend.json() as any).statistics.map((item: any) => item.id)), ['failed-imports']);
+  const noFallingProfiles = await admin.read('/api/audit/trends/profiles/statistics?trendDirection=falling');
+  assert.equal(noFallingProfiles.status, 200);
+  assert.deepEqual(((await noFallingProfiles.json() as any).statistics), []);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?thresholdPercentagePoints=5')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends/profiles/statistics?trendDirection=falling&thresholdPercentagePoints=101')).status, 400);
 
   const applied = await admin.read('/api/audit/trends?profileId=failed-imports');
   assert.equal(applied.status, 200);

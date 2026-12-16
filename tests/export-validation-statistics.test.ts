@@ -107,6 +107,57 @@ test('comparison treats a first-ever validation sample as complete history for i
   assert.deepEqual(report.comparison.delta, { checks: 1, valid: 1, invalid: 0, violations: 0 });
 });
 
+test('exact UTC window, format and rule revision filters constrain current, previous and all download formats', () => {
+  const fromAt = Date.parse('2026-12-16T10:00:00.000Z');
+  const throughAt = Date.parse('2026-12-16T11:00:00.000Z');
+  let state: unknown;
+  state = appendExportValidationStatistic(state, event({ format: 'clash', valid: false,
+    violations: [{ code: 'RULE_DUPLICATE_REJECTED', count: 2 }] }), fromAt - 45 * 60_000).state;
+  state = appendExportValidationStatistic(state, event({ format: 'links', valid: false,
+    violations: [{ code: 'RULE_DUPLICATE_REJECTED', count: 3 }] }), fromAt - 30 * 60_000).state;
+  state = appendExportValidationStatistic(state, event({ format: 'clash', ruleRevision: 2, valid: false,
+    violations: [{ code: 'RULE_NODE_LIMIT', count: 1 }] }), fromAt + 30 * 60_000).state;
+  state = appendExportValidationStatistic(state, event({ format: 'clash', ruleRevision: 3, valid: false,
+    violations: [{ code: 'RULE_DUPLICATE_REJECTED', count: 4 }] }), throughAt).state;
+
+  const query = parseExportValidationStatisticsQuery(new URLSearchParams(
+    'from=2026-12-16T10%3A00%3A00.000Z&through=2026-12-16T11%3A00%3A00.000Z&exportFormat=clash&ruleRevision=2&compare=previous'));
+  assert.deepEqual(query, { days: 1, fromAt, throughAt, ruleId: null, ruleRevision: 2, exportFormat: 'clash',
+    valid: 'all', violation: null, format: 'json', compare: 'previous' });
+
+  const jsonText = exportValidationStatistics(state, query, now).text;
+  const json = JSON.parse(jsonText);
+  assert.equal(json.matchingEntries, 1);
+  assert.deepEqual(json.summary, { checks: 1, valid: 0, invalid: 1, violations: 1 });
+  assert.deepEqual(json.filters, { ruleId: null, ruleRevision: 2, exportFormat: 'clash', valid: 'all', violation: null });
+  assert.deepEqual(json.window, { from: '2026-12-16', through: '2026-12-16', fromAt: new Date(fromAt).toISOString(),
+    throughAt: new Date(throughAt).toISOString(), durationMs: throughAt - fromAt + 1 });
+  assert.deepEqual(json.issues, [{ code: 'RULE_NODE_LIMIT', count: 1, entries: 1 }]);
+  assert.equal(json.daily.length, 1);
+  assert.equal(json.comparison.previous.checks, 1);
+  assert.deepEqual(json.comparison.previous, { checks: 1, valid: 0, invalid: 1, violations: 2 });
+  assert.deepEqual(json.comparison.delta, { checks: 0, valid: 0, invalid: 0, violations: -1 });
+
+  const ndjson = exportValidationStatistics(state, { ...query, format: 'ndjson' }, now).text.trimEnd()
+    .split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson[0].filters, json.filters);
+  assert.equal(ndjson.filter(row => row.type === 'entry').length, 1);
+  assert.equal(ndjson.filter(row => row.type === 'daily').length, 1);
+  const csv = exportValidationStatistics(state, { ...query, format: 'csv' }, now).text;
+  assert.ok(csv.includes(JSON.stringify(json.filters).replaceAll('"', '""')));
+  assert.ok(csv.includes('RULE_NODE_LIMIT'));
+
+  for (const invalid of [
+    'from=2026-12-16T10%3A00%3A00.000Z',
+    'through=2026-12-16T11%3A00%3A00.000Z',
+    'from=2026-12-16T10%3A00%3A00.000Z&through=2026-12-16T11%3A00%3A00.000Z&days=1',
+    'from=2026-12-16T10%3A00%3A00Z&through=2026-12-16T11%3A00%3A00.000Z',
+    'from=2026-12-16T11%3A00%3A00.000Z&through=2026-12-16T10%3A00%3A00.000Z',
+    'exportFormat=xml', 'ruleRevision=0', 'ruleRevision=01',
+  ]) assert.throws(() => parseExportValidationStatisticsQuery(new URLSearchParams(invalid)), /查询无效/);
+  assert.throws(() => exportValidationStatistics(state, { ...query, throughAt: now + 1 }, now), /查询无效/);
+});
+
 test('validation statistics query rejects duplicate, unknown and unbounded parameters', () => {
   assert.deepEqual(parseExportValidationStatisticsQuery(new URLSearchParams(
     'days=30&ruleId=rule_1&valid=invalid&violation=RULE_NODE_LIMIT&format=csv')),

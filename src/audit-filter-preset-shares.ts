@@ -584,25 +584,42 @@ interface AuditFilterPresetShareCohortRow {
   createdShares: number | null;
   redeemedShares: number | null;
   conversionRate: number | null;
+  firstRedemptionLatencyMs: { sampleCount: number | null; p50: number | null; p90: number | null };
   mature: boolean;
   partial: boolean;
 }
 
+function firstRedemptionLatencySummary(latencies: number[] | null) {
+  if (latencies === null) return { sampleCount: null, p50: null, p90: null };
+  if (!latencies.length) return { sampleCount: 0, p50: null, p90: null };
+  const sorted = [...latencies].sort((left, right) => left - right);
+  const nearestRank = (percentile: number) => sorted[Math.ceil(sorted.length * percentile) - 1];
+  return { sampleCount: sorted.length, p50: nearestRank(0.5), p90: nearestRank(0.9) };
+}
+
 function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState,
   query: AuditFilterPresetShareStatisticsQuery, fromAt: number, nowMs: number, degraded: boolean) {
-  const rows = new Map<string, { dayStart: number; created: Set<string>; redeemed: Set<string>; partial: boolean }>();
+  const rows = new Map<string, { dayStart: number; created: Set<string>; redeemed: Set<string>;
+    firstRedemptionLatencyMs: Map<string, number>; partial: boolean }>();
   const createdByShare = new Map<string, { at: number; day: string }>();
+  const eventsByShare = new Map<string, AuditFilterPresetShareEvent[]>();
   const ensureRow = (at: number) => {
     const dayStart = Math.floor(at / DAY_MS) * DAY_MS;
     const day = new Date(dayStart).toISOString().slice(0, 10);
     let row = rows.get(day);
     if (!row) {
-      row = { dayStart, created: new Set(), redeemed: new Set(), partial: false };
+      row = { dayStart, created: new Set(), redeemed: new Set(), firstRedemptionLatencyMs: new Map(), partial: false };
       rows.set(day, row);
     }
     return { day, row };
   };
   const selectedShare = (shareId: string) => query.shareId === null || query.shareId === shareId;
+  for (const event of state.events) {
+    if (!selectedShare(event.shareId)) continue;
+    const shareEvents = eventsByShare.get(event.shareId) ?? [];
+    shareEvents.push(event);
+    eventsByShare.set(event.shareId, shareEvents);
+  }
   for (const event of state.events) {
     if (event.action !== 'created' || event.at < fromAt || event.at > nowMs || !selectedShare(event.shareId)) continue;
     const { day, row } = ensureRow(event.at);
@@ -616,6 +633,46 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
     row.created.add(event.shareId);
   }
 
+  for (const [shareId, created] of createdByShare) {
+    const history = eventsByShare.get(shareId) ?? [];
+    const row = rows.get(created.day)!;
+    const actionsAtTime = new Map<number, Set<AuditFilterPresetShareEvent['action']>>();
+    let capacity = 0;
+    let remaining = 0;
+    let createdSeen = false;
+    let revoked = false;
+    let consistent = true;
+    for (const event of history) {
+      const actions = actionsAtTime.get(event.at) ?? new Set<AuditFilterPresetShareEvent['action']>();
+      actions.add(event.action);
+      actionsAtTime.set(event.at, actions);
+      if (event.at < created.at || revoked) {
+        consistent = false;
+        continue;
+      }
+      if (event.action === 'created') {
+        if (createdSeen || event.at !== created.at) consistent = false;
+        createdSeen = true;
+        capacity = event.maxUses;
+        remaining = event.remainingUses;
+      } else if (!createdSeen || event.action === 'redeemed' &&
+          (event.maxUses !== capacity || remaining < 1 || event.remainingUses !== remaining - 1)) {
+        consistent = false;
+      } else if (event.action === 'redeemed') {
+        remaining = event.remainingUses;
+      } else if (event.action === 'updated') {
+        const used = capacity - remaining;
+        if (event.remainingUses !== event.maxUses - used || event.maxUses < used) consistent = false;
+        capacity = event.maxUses;
+        remaining = event.remainingUses;
+      } else if (event.action === 'revoked') {
+        if (event.maxUses !== capacity || event.remainingUses !== remaining) consistent = false;
+        revoked = true;
+      }
+    }
+    if (!createdSeen || [...actionsAtTime.values()].some(actions => actions.size > 1) || !consistent) row.partial = true;
+  }
+
   for (const share of state.shares) {
     if (share.createdAt < fromAt || share.createdAt > nowMs || !selectedShare(share.shareId)) continue;
     const { row } = ensureRow(share.createdAt);
@@ -625,7 +682,7 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
       if (created) rows.get(created.day)!.partial = true;
       continue;
     }
-    const events = state.events.filter(event => event.shareId === share.shareId && event.at >= created.at && event.at <= nowMs);
+    const events = (eventsByShare.get(share.shareId) ?? []).filter(event => event.at >= created.at && event.at <= nowMs);
     const redemptions = events.filter(event => event.action === 'redeemed');
     const revocations = events.filter(event => event.action === 'revoked');
     const latestCapacity = events.filter(event => event.action === 'created' || event.action === 'updated').at(-1)?.maxUses;
@@ -637,15 +694,27 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
   for (const event of state.events) {
     if (event.action !== 'redeemed' || event.at > nowMs || !selectedShare(event.shareId)) continue;
     const created = createdByShare.get(event.shareId);
-    if (!created) continue;
+    if (!created) {
+      const share = state.shares.find(candidate => candidate.shareId === event.shareId);
+      if (share && share.createdAt >= fromAt && share.createdAt <= nowMs) ensureRow(share.createdAt).row.partial = true;
+      continue;
+    }
     if (event.at < created.at) {
       rows.get(created.day)!.partial = true;
       continue;
     }
-    rows.get(created.day)!.redeemed.add(event.shareId);
+    const cohort = rows.get(created.day)!;
+    cohort.redeemed.add(event.shareId);
+    if (!cohort.firstRedemptionLatencyMs.has(event.shareId)) {
+      cohort.firstRedemptionLatencyMs.set(event.shareId, event.at - created.at);
+    }
   }
 
   const historyTruncated = state.historyTruncatedThrough !== null && state.historyTruncatedThrough >= fromAt;
+  const orphanedRedemption = state.events.some(event => event.action === 'redeemed' && selectedShare(event.shareId) &&
+    !(eventsByShare.get(event.shareId) ?? []).some(candidate => candidate.action === 'created')) &&
+    (state.historyTruncatedThrough === null || historyTruncated);
+  if (orphanedRedemption) for (const row of rows.values()) row.partial = true;
   const maturityMs = AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes * 60_000;
   const cohorts: AuditFilterPresetShareCohortRow[] = [...rows].sort(([left], [right]) => left.localeCompare(right))
     .map(([day, row]) => {
@@ -655,9 +724,12 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
       const complete = !degraded && !historyTruncated && !row.partial;
       const createdShares = complete ? row.created.size : null;
       const redeemedShares = complete ? row.redeemed.size : null;
+      const latencySummary = complete && mature
+        ? firstRedemptionLatencySummary([...row.firstRedemptionLatencyMs.values()])
+        : firstRedemptionLatencySummary(null);
       return { day, createdShares, redeemedShares,
         conversionRate: mature && complete && row.created.size > 0 ? row.redeemed.size / row.created.size : null,
-        mature, partial };
+        firstRedemptionLatencyMs: latencySummary, mature, partial };
     });
   const matureCohorts = cohorts.filter(cohort => cohort.mature);
   const comparablePartial = degraded || historyTruncated || matureCohorts.some(cohort => cohort.partial);
@@ -674,7 +746,7 @@ function auditFilterPresetShareCreatedCohorts(state: AuditFilterPresetShareState
     partial: comparablePartial,
   };
   return { maturityDays: AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes / (24 * 60),
-    partial: degraded || historyTruncated || cohorts.some(cohort => cohort.partial), cohorts, comparable };
+    partial: degraded || historyTruncated || orphanedRedemption || cohorts.some(cohort => cohort.partial), cohorts, comparable };
 }
 
 export function auditFilterPresetShareStatistics(input: unknown, query: AuditFilterPresetShareStatisticsQuery,
@@ -776,23 +848,25 @@ export function auditFilterPresetShareStatisticsDownload(input: unknown, query: 
       ...(report.cohort?.cohorts ?? []).map(row => JSON.stringify({ type: 'cohort', ...row }))].join('\n') + '\n' };
   const columns = ['record_type', 'day', 'share_id', 'created', 'redeemed', 'revoked', 'updated', 'last_event_at', 'partial',
     'comparison', 'group_key', 'group_dimensions', 'filters', 'group_by', 'window', 'cohort_report', 'cohort_conversion_rate',
-    'cohort_mature'];
+    'cohort_mature', 'first_redemption_latency_sample_count', 'first_redemption_latency_p50_ms',
+    'first_redemption_latency_p90_ms'];
   const cell = (value: unknown) => `"${(value === null || value === undefined ? '' :
     typeof value === 'string' ? value : JSON.stringify(value)).replaceAll('"', '""')}"`;
   const row = (values: unknown[]) => `${values.map(cell).join(',')}\r\n`;
   const text = '\uFEFF' + row(columns) + row(['metadata', report.generatedAt, null, report.totals.created,
     report.totals.redeemed, report.totals.revoked, report.totals.updated, null, report.partial, report.comparison, null, null,
     report.filters, query.groupBy, report.window, report.cohort ? { maturityDays: report.cohort.maturityDays,
-      partial: report.cohort.partial, comparable: report.cohort.comparable } : null, null, null]) +
+      partial: report.cohort.partial, comparable: report.cohort.comparable } : null, null, null, null, null, null]) +
     report.daily.map(item => row(['daily', item.day, null, item.created, item.redeemed, item.revoked, item.updated, null,
-      report.partial, null, null, null, null, null, null, null, null, null])).join('') +
+      report.partial, null, null, null, null, null, null, null, null, null, null, null, null])).join('') +
     report.shares.map(item => row(['share', null, item.shareId, item.created, item.redeemed, item.revoked, item.updated,
-      new Date(item.lastEventAt).toISOString(), report.partial, null, null, null, null, null, null, null, null, null])).join('') +
+      new Date(item.lastEventAt).toISOString(), report.partial, null, null, null, null, null, null, null, null, null, null, null, null])).join('') +
     report.groups.map(item => row(['group', null, null, item.created, item.redeemed, item.revoked, item.updated,
       new Date(item.lastEventAt).toISOString(), report.partial, null, item.key, item.dimensions ?? null,
-      null, query.groupBy, null, null, null, null])).join('') +
+      null, query.groupBy, null, null, null, null, null, null, null])).join('') +
     (report.cohort?.cohorts ?? []).map(item => row(['cohort', item.day, null, item.createdShares, item.redeemedShares,
-      null, null, null, item.partial, null, null, null, null, null, null, null, item.conversionRate, item.mature])).join('');
+      null, null, null, item.partial, null, null, null, null, null, null, null, item.conversionRate, item.mature,
+      item.firstRedemptionLatencyMs.sampleCount, item.firstRedemptionLatencyMs.p50, item.firstRedemptionLatencyMs.p90])).join('');
   return { format: query.format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text };
 }
 

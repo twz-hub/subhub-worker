@@ -62,8 +62,17 @@ export interface AuditTrendProfileListQuery {
   q: string | null;
   bucket: AuditTrendProfileQuery['bucket'] | null;
   action: string | null;
+  actions: string[] | null;
+  actionPrefix: string | null;
   outcome: AuditTrendProfileQuery['outcome'] | null;
+  outcomes: NonNullable<AuditTrendProfileQuery['outcomes']> | null;
+  status: number | null;
+  statuses: number[] | null;
   statusClass: AuditTrendProfileQuery['statusClass'] | null;
+  periods: number | null;
+  compare: 'previous' | 'none' | null;
+  seriesBy: AuditTrendProfileQuery['seriesBy'] | null;
+  seriesLimit: number | null;
   createdFrom: number | null;
   createdThrough: number | null;
   updatedFrom: number | null;
@@ -90,6 +99,30 @@ export interface AuditTrendProfileDailyTrend {
   coverage: ReturnType<typeof auditTrendReport>['coverage'];
 }
 
+export type AuditTrendProfileStatisticsDirection = 'rising' | 'falling' | 'stable' | 'unknown';
+
+export interface AuditTrendProfileStatisticsTrendFilter {
+  direction: AuditTrendProfileStatisticsDirection;
+  thresholdPercentagePoints: number;
+}
+
+export interface AuditTrendProfileStatisticsQuery {
+  days: number;
+  trendFilter: AuditTrendProfileStatisticsTrendFilter | null;
+}
+
+export interface AuditTrendProfileTrendEvaluation {
+  direction: AuditTrendProfileStatisticsDirection;
+  thresholdPercentagePoints: number;
+  completeBuckets: number;
+  from: string | null;
+  through: string | null;
+  firstFailureRatePercentage: number | null;
+  lastFailureRatePercentage: number | null;
+  changePercentagePoints: number | null;
+  reason: 'incomplete_bucket' | 'insufficient_complete_days' | 'no_samples' | 'zero_denominator' | null;
+}
+
 const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const stateKeys = new Set(['version', 'revision', 'profiles']);
 const profileKeys = new Set(['id', 'name', 'query', 'revision', 'createdAt', 'updatedAt']);
@@ -101,8 +134,9 @@ const createKeys = new Set(['action', 'expectedStateRevision', 'id', 'name', 'qu
 const updateKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name', 'query']);
 const deleteKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id']);
 const importKeys = new Set(['action', 'expectedStateRevision', 'mode', 'confirmed', 'bundle']);
-const listQueryKeys = new Set(['q', 'bucket', 'action', 'outcome', 'statusClass', 'createdFrom', 'createdThrough',
-  'updatedFrom', 'updatedThrough', 'sortBy', 'order', 'offset', 'limit']);
+const listQueryKeys = new Set(['q', 'bucket', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
+  'statusClass', 'periods', 'compare', 'seriesBy', 'seriesLimit', 'createdFrom', 'createdThrough', 'updatedFrom', 'updatedThrough',
+  'sortBy', 'order', 'offset', 'limit']);
 const profileSortFields = new Set(['createdAt', 'updatedAt', 'name', 'id']);
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -140,6 +174,31 @@ export function parseAuditTrendProfileStatisticsDays(params: URLSearchParams): n
   return Number(value);
 }
 
+export function parseAuditTrendProfileStatisticsQuery(params: URLSearchParams): AuditTrendProfileStatisticsQuery {
+  const allowed = new Set(['days', 'trendDirection', 'thresholdPercentagePoints']);
+  let invalidParam = false;
+  params.forEach((_value, key) => {
+    if (!allowed.has(key) || params.getAll(key).length !== 1) invalidParam = true;
+  });
+  if (invalidParam) invalid('审计趋势档案统计参数无效');
+  const dayParams = new URLSearchParams();
+  if (params.has('days')) dayParams.set('days', params.get('days')!);
+  const days = parseAuditTrendProfileStatisticsDays(dayParams);
+  const directionValue = params.get('trendDirection');
+  const thresholdValue = params.get('thresholdPercentagePoints');
+  if (directionValue === null && thresholdValue !== null || directionValue !== null &&
+      !['rising', 'falling', 'stable', 'unknown'].includes(directionValue)) {
+    invalid('审计趋势档案趋势方向无效');
+  }
+  if (thresholdValue !== null && !/^(?:0|[1-9]\d?|100)$/.test(thresholdValue)) {
+    invalid('审计趋势档案趋势阈值无效');
+  }
+  const thresholdPercentagePoints = thresholdValue === null ? 0 : Number(thresholdValue);
+  return { days, trendFilter: directionValue === null ? null : {
+    direction: directionValue as AuditTrendProfileStatisticsDirection, thresholdPercentagePoints,
+  } };
+}
+
 function parseTimestamp(value: string | null): number | null {
   if (value === null) return null;
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) {
@@ -171,19 +230,41 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
     invalid('审计趋势档案关键词无效');
   }
   const bucket = singleParam(params, 'bucket');
-  const action = singleParam(params, 'action');
-  const outcome = singleParam(params, 'outcome');
-  const statusClass = singleParam(params, 'statusClass');
-  try {
-    normalizeAuditTrendProfileQuery({ bucket: bucket ?? 'day', periods: 1,
-      ...(action === null ? {} : { action }), ...(outcome === null ? {} : { outcome }),
-      ...(statusClass === null ? {} : { statusClass }) });
-  } catch {
-    invalid('审计趋势档案内容筛选无效');
-  }
   if (bucket !== null && bucket !== 'hour' && bucket !== 'day' && bucket !== 'week') {
     invalid('审计趋势档案时间粒度无效');
   }
+  const periodText = singleParam(params, 'periods');
+  const periods = parseBoundedInteger(periodText, 1, 24, 1);
+  const compare = singleParam(params, 'compare');
+  if (compare !== null && compare !== 'previous' && compare !== 'none') invalid('审计趋势档案比较筛选无效');
+  const seriesLimitText = singleParam(params, 'seriesLimit');
+  const seriesLimit = parseBoundedInteger(seriesLimitText, 1, 12, 1);
+  const seriesByValue = singleParam(params, 'seriesBy');
+  if (seriesLimitText !== null && seriesByValue === null) invalid('审计趋势档案分解数量筛选缺少维度');
+  const filterParams = new URLSearchParams();
+  if (bucket !== null) filterParams.set('bucket', bucket);
+  for (const key of ['action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
+    'statusClass'] as const) {
+    const value = singleParam(params, key);
+    if (value !== null) filterParams.set(key, value);
+  }
+  if (seriesByValue !== null) filterParams.set('seriesBy', seriesByValue);
+  if (compare === 'previous') filterParams.set('compare', compare);
+  if (seriesLimitText !== null && filterParams.has('seriesBy')) filterParams.set('seriesLimit', seriesLimitText);
+  let normalizedFilters: AuditTrendQuery;
+  try {
+    normalizedFilters = parseAuditTrendQuery(filterParams, 0);
+  } catch {
+    invalid('审计趋势档案内容筛选无效');
+  }
+  const maximumPeriods = bucket === null || bucket === 'hour' ? 24 : bucket === 'day' ? 7 : 4;
+  if (periodText !== null && periods > maximumPeriods) invalid('审计趋势档案窗口筛选无效');
+  if (seriesLimitText !== null && !/^(?:[1-9]|1[0-2])$/.test(seriesLimitText)) {
+    invalid('审计趋势档案分解数量筛选无效');
+  }
+  const action = normalizedFilters.action;
+  const outcome = normalizedFilters.outcome;
+  const statusClass = normalizedFilters.statusClass;
   const createdFrom = parseTimestamp(singleParam(params, 'createdFrom'));
   const createdThrough = parseTimestamp(singleParam(params, 'createdThrough'));
   const updatedFrom = parseTimestamp(singleParam(params, 'updatedFrom'));
@@ -198,18 +279,40 @@ export function parseAuditTrendProfileListQuery(params: URLSearchParams): AuditT
   const offset = parseBoundedInteger(singleParam(params, 'offset'), 0, AUDIT_TREND_PROFILE_LIMITS.profiles, 0);
   const limit = parseBoundedInteger(singleParam(params, 'limit'), AUDIT_TREND_PROFILE_LIMITS.profiles,
     AUDIT_TREND_PROFILE_LIMITS.profiles, 1);
-  return { q, bucket: bucket as AuditTrendProfileListQuery['bucket'], action,
-    outcome: outcome as AuditTrendProfileListQuery['outcome'], statusClass: statusClass as AuditTrendProfileListQuery['statusClass'],
+  return { q, bucket: bucket as AuditTrendProfileListQuery['bucket'], action, actions: normalizedFilters.actions,
+    actionPrefix: normalizedFilters.actionPrefix, outcome: outcome as AuditTrendProfileListQuery['outcome'],
+    outcomes: normalizedFilters.outcomes, status: normalizedFilters.status, statuses: normalizedFilters.statuses,
+    statusClass: statusClass as AuditTrendProfileListQuery['statusClass'], periods: periodText === null ? null : periods,
+    compare: compare as AuditTrendProfileListQuery['compare'],
+    seriesBy: normalizedFilters.seriesBy ?? null, seriesLimit: seriesLimitText === null ? null : seriesLimit,
     createdFrom, createdThrough, updatedFrom, updatedThrough,
     sortBy: sortBy as AuditTrendProfileListQuery['sortBy'], order: order as AuditTrendProfileListQuery['order'], offset, limit };
 }
 
-function profileMatchesAction(profile: AuditTrendProfile, action: string): boolean {
-  const query = profile.query;
-  return (query.action !== null || query.actions !== null || query.actionPrefix !== null) &&
-    (query.action === null || query.action === action) &&
+function profileHasActionConstraint(query: AuditTrendProfileQuery): boolean {
+  return query.action !== null || query.actions !== null || query.actionPrefix !== null;
+}
+
+function profileAllowsAction(query: AuditTrendProfileQuery, action: string): boolean {
+  return (query.action === null || query.action === action) &&
     (query.actions === null || query.actions.includes(action)) &&
     (query.actionPrefix === null || action.startsWith(query.actionPrefix));
+}
+
+function profileMatchesAction(profile: AuditTrendProfile, filter: AuditTrendProfileListQuery): boolean {
+  const query = profile.query;
+  if (filter.action === null && filter.actions === null && filter.actionPrefix === null) return true;
+  if (!profileHasActionConstraint(query)) return false;
+  const requestedActions = filter.action === null ? filter.actions : [filter.action];
+  if (requestedActions !== null) {
+    return requestedActions.some(action => (filter.actionPrefix === null || action.startsWith(filter.actionPrefix)) &&
+      profileAllowsAction(query, action));
+  }
+  const prefix = filter.actionPrefix!;
+  if (query.action !== null) return query.action.startsWith(prefix) && profileAllowsAction(query, query.action);
+  if (query.actions !== null) return query.actions.some(action => action.startsWith(prefix) && profileAllowsAction(query, action));
+  return query.actionPrefix !== null &&
+    (query.actionPrefix.startsWith(prefix) || prefix.startsWith(query.actionPrefix));
 }
 
 function profileMatchesOutcome(profile: AuditTrendProfile, outcome: NonNullable<AuditTrendProfileQuery['outcome']>): boolean {
@@ -226,6 +329,14 @@ function profileMatchesStatusClass(profile: AuditTrendProfile, statusClass: NonN
     (query.statuses === null || query.statuses.some(status => String(status).startsWith(prefix)));
 }
 
+function profileAllowsStatus(profile: AuditTrendProfile, status: number): boolean {
+  const query = profile.query;
+  return (query.status !== null || query.statuses !== null || query.statusClass !== null) &&
+    (query.status === null || query.status === status) &&
+    (query.statuses === null || query.statuses.includes(status)) &&
+    (query.statusClass === null || query.statusClass === `${Math.floor(status / 100)}xx`);
+}
+
 export function filterAuditTrendProfiles(profiles: AuditTrendProfile[], query: AuditTrendProfileListQuery): AuditTrendProfileListResult {
   if (!Array.isArray(profiles) || profiles.length > AUDIT_TREND_PROFILE_LIMITS.profiles ||
       !Number.isSafeInteger(query.offset) || query.offset < 0 || query.offset > AUDIT_TREND_PROFILE_LIMITS.profiles ||
@@ -236,9 +347,18 @@ export function filterAuditTrendProfiles(profiles: AuditTrendProfile[], query: A
   const matching = profiles.filter(profile => {
     if (needle !== null && !profile.id.toLowerCase().includes(needle) && !profile.name.toLowerCase().includes(needle)) return false;
     if (query.bucket !== null && profile.query.bucket !== query.bucket) return false;
-    if (query.action !== null && !profileMatchesAction(profile, query.action)) return false;
-    if (query.outcome !== null && !profileMatchesOutcome(profile, query.outcome)) return false;
+    if (!profileMatchesAction(profile, query)) return false;
+    if (query.outcome !== null && !profileMatchesOutcome(profile, query.outcome) ||
+        query.outcomes !== null && (profile.query.outcome === null && profile.query.outcomes === null ||
+          !query.outcomes.some(outcome => profileMatchesOutcome(profile, outcome)))) return false;
+    if (query.status !== null && !profileAllowsStatus(profile, query.status)) return false;
+    if (query.statuses !== null && !query.statuses.some(status => profileAllowsStatus(profile, status))) return false;
     if (query.statusClass !== null && !profileMatchesStatusClass(profile, query.statusClass)) return false;
+    if (query.periods !== null && profile.query.periods !== query.periods) return false;
+    if (query.compare !== null && profile.query.compare !== (query.compare === 'none' ? null : query.compare)) return false;
+    if (query.seriesBy !== null && profile.query.seriesBy !== query.seriesBy) return false;
+    if (query.seriesLimit !== null && (profile.query.seriesBy === undefined ||
+        (profile.query.seriesLimit ?? 8) !== query.seriesLimit)) return false;
     if (query.createdFrom !== null && profile.createdAt < query.createdFrom ||
         query.createdThrough !== null && profile.createdAt > query.createdThrough ||
         query.updatedFrom !== null && profile.updatedAt < query.updatedFrom ||
@@ -537,20 +657,65 @@ function totalDailyTrendRows(rows: Array<AuditTrendBucketRow & { partial: boolea
 }
 
 export function limitAuditTrendProfileStatisticsDays(
-  statistics: ReturnType<typeof auditTrendProfileStatistics>, days: number,
-): ReturnType<typeof auditTrendProfileStatistics> {
+  statistics: ReturnType<typeof auditTrendProfileStatistics>, days: number, trendFilter: AuditTrendProfileStatisticsTrendFilter | null = null,
+): ReturnType<typeof auditTrendProfileStatistics> & { trendFilter?: AuditTrendProfileStatisticsTrendFilter;
+  statistics: Array<ReturnType<typeof auditTrendProfileStatistics>['statistics'][number] & { trendEvaluation?: AuditTrendProfileTrendEvaluation }> } {
   validateStatisticsDays(days);
-  return { ...statistics, statistics: statistics.statistics.map(profile => {
+  if (trendFilter !== null && (!trendFilter || !['rising', 'falling', 'stable', 'unknown'].includes(trendFilter.direction) ||
+      !Number.isSafeInteger(trendFilter.thresholdPercentagePoints) || trendFilter.thresholdPercentagePoints < 0 ||
+      trendFilter.thresholdPercentagePoints > 100)) invalid('审计趋势档案趋势筛选无效');
+  type StatisticsEntry = ReturnType<typeof auditTrendProfileStatistics>['statistics'][number] &
+    { trendEvaluation?: AuditTrendProfileTrendEvaluation };
+  const evaluated: StatisticsEntry[] = statistics.statistics.map(profile => {
     const series = profile.dailyTrend.series.slice(-days);
     const totals = totalDailyTrendRows(series);
     const first = series[0];
     const last = series[series.length - 1];
     if (!first || !last) invalid('审计趋势档案统计窗口无效');
-    return { ...profile, dailyTrend: { ...profile.dailyTrend,
+    const dailyTrend = { ...profile.dailyTrend,
       window: { ...profile.dailyTrend.window, periods: series.length, from: first.from, through: last.through },
       series, totals, partial: series.some(row => row.partial),
-      coverage: { ...profile.dailyTrend.coverage, matchedEntries: totals.total } } };
-  }) };
+      coverage: { ...profile.dailyTrend.coverage, matchedEntries: totals.total } };
+    if (trendFilter === null) return { ...profile, dailyTrend };
+    const trendEvaluation = evaluateAuditTrendProfileDailyTrend(dailyTrend, trendFilter.thresholdPercentagePoints);
+    return { ...profile, dailyTrend, trendEvaluation };
+  });
+  const result = trendFilter === null ? evaluated : evaluated.filter(profile =>
+    profile.trendEvaluation?.direction === trendFilter.direction);
+  return { ...statistics, ...(trendFilter === null ? {} : { trendFilter: { ...trendFilter } }), statistics: result };
+}
+
+function roundedPercentage(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function evaluateAuditTrendProfileDailyTrend(
+  dailyTrend: AuditTrendProfileDailyTrend, thresholdPercentagePoints: number,
+): AuditTrendProfileTrendEvaluation {
+  if (!Number.isSafeInteger(thresholdPercentagePoints) || thresholdPercentagePoints < 0 || thresholdPercentagePoints > 100) {
+    invalid('审计趋势档案趋势阈值无效');
+  }
+  const series = dailyTrend.series;
+  const complete = series.filter(row => !row.partial);
+  const base = { thresholdPercentagePoints, completeBuckets: complete.length,
+    from: complete[0]?.period ?? null, through: complete.at(-1)?.period ?? null };
+  const unknown = (reason: NonNullable<AuditTrendProfileTrendEvaluation['reason']>): AuditTrendProfileTrendEvaluation => ({
+    direction: 'unknown', ...base, firstFailureRatePercentage: null, lastFailureRatePercentage: null,
+    changePercentagePoints: null, reason,
+  });
+  if (series.some(row => row.partial)) return unknown('incomplete_bucket');
+  if (complete.length < 2) return unknown('insufficient_complete_days');
+  if (complete.every(row => row.total === 0)) return unknown('no_samples');
+  const first = complete[0];
+  const last = complete.at(-1)!;
+  if (first.total === 0 || last.total === 0) return unknown('zero_denominator');
+  const firstFailureRate = roundedPercentage(first.byOutcome.failed * 100 / first.total);
+  const lastFailureRate = roundedPercentage(last.byOutcome.failed * 100 / last.total);
+  const change = roundedPercentage(lastFailureRate - firstFailureRate);
+  const direction: AuditTrendProfileStatisticsDirection = change > thresholdPercentagePoints ? 'rising' :
+    change < -thresholdPercentagePoints ? 'falling' : 'stable';
+  return { direction, ...base, firstFailureRatePercentage: firstFailureRate, lastFailureRatePercentage: lastFailureRate,
+    changePercentagePoints: change, reason: null };
 }
 
 function parseStoredProfile(value: unknown, nowMs: number): AuditTrendProfile | null {

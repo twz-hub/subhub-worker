@@ -53,7 +53,7 @@ import { parseAuditFilterPresetShareExportQuery, parseAuditFilterPresetShareList
   auditFilterPresetShareListingDownload, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import { parseAuditTrendQuery } from './audit-trends';
 import { auditTrendProfileQueryParams, filterAuditTrendProfiles, limitAuditTrendProfileStatisticsDays,
-  auditTrendProfileBundleExport, parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsDays,
+  auditTrendProfileBundleExport, parseAuditTrendProfileListQuery, parseAuditTrendProfileStatisticsQuery,
   type AuditTrendProfileBundleImportOptions,
   previewAuditTrendProfileBundleImport } from './audit-trend-profiles';
 import { exportHealthReportProfiles, healthReportProfileQueryParams, parseHealthReportProfileListQuery } from './health-report-profiles';
@@ -1095,9 +1095,9 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit/trends/profiles/statistics': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    const days = parseAuditTrendProfileStatisticsDays(ctx.url.searchParams);
+    const query = parseAuditTrendProfileStatisticsQuery(ctx.url.searchParams);
     return ctx.env.CLOUD?.auditTrendProfileStatistics
-      ? ok(limitAuditTrendProfileStatisticsDays(await ctx.env.CLOUD.auditTrendProfileStatistics(), days))
+      ? ok(limitAuditTrendProfileStatisticsDays(await ctx.env.CLOUD.auditTrendProfileStatistics(), query.days, query.trendFilter))
       : fail('审计趋势档案统计需要云端协调器', 503);
   },
   'POST /api/audit/trends/profiles': async ctx => {
