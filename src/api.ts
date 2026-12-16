@@ -51,6 +51,7 @@ import { parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetListQuer
   parseAuditFilterPresetStatisticsQuery, readAuditFilterPresetHistory } from './audit-filter-presets';
 import { parseAuditFilterPresetShareListQuery, parseAuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
 import { parseAuditTrendQuery } from './audit-trends';
+import { auditTrendProfileQueryParams } from './audit-trend-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
 import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
@@ -969,6 +970,27 @@ const routes: Record<string, Handler> = {
     const filename = 'subhub-audit.' + result.format;
     return auditAttachment(ctx, result.text, result.contentType, filename);
   },
+  'GET /api/audit/trends/profiles': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计趋势档案不接受查询参数');
+    if (!ctx.env.CLOUD?.auditTrendProfiles) return fail('审计趋势档案需要云端协调器', 503);
+    return ok({ ...await ctx.env.CLOUD.auditTrendProfiles() });
+  },
+  'POST /api/audit/trends/profiles': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计趋势档案不接受查询参数');
+    if (!ctx.env.CLOUD?.updateAuditTrendProfiles) return fail('审计趋势档案需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.updateAuditTrendProfiles(ctx.data);
+      return change ? ok(change) : fail('审计趋势档案不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号已存在'))) {
+        return fail(error.message, 409);
+      }
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'GET /api/audit/trends': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const formatValues = ctx.url.searchParams.getAll('format');
@@ -977,7 +999,24 @@ const routes: Record<string, Handler> = {
     }
     const trendParams = new URLSearchParams(ctx.url.searchParams);
     trendParams.delete('format');
-    const query = parseAuditTrendQuery(trendParams);
+    const profileIds = trendParams.getAll('profileId');
+    if (profileIds.length > 1) throw new PublicError('审计趋势档案参数无效');
+    let queryParams = trendParams;
+    if (profileIds.length) {
+      const profileId = profileIds[0];
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(profileId)) throw new PublicError('审计趋势档案编号无效');
+      trendParams.delete('profileId');
+      let hasManualFilter = false;
+      trendParams.forEach(() => { hasManualFilter = true; });
+      if (hasManualFilter) throw new PublicError('审计趋势档案不能与手动筛选并用');
+      if (!ctx.env.CLOUD?.auditTrendProfiles) return fail('审计趋势档案需要云端协调器', 503);
+      const stored = await ctx.env.CLOUD.auditTrendProfiles();
+      if (stored.degraded) return fail('审计趋势档案存储损坏', 503);
+      const profile = stored.state.profiles.find(item => item.id === profileId);
+      if (!profile) return fail('审计趋势档案不存在', 404);
+      queryParams = auditTrendProfileQueryParams(profile);
+    }
+    const query = parseAuditTrendQuery(queryParams);
     if (!ctx.env.CLOUD?.auditTrends) return fail('审计趋势需要云端协调器', 503);
     if (!formatValues.length) return ok({ ...await ctx.env.CLOUD.auditTrends(query) });
     if (!ctx.env.CLOUD.downloadAuditTrends) return fail('审计趋势需要云端协调器', 503);
@@ -1900,6 +1939,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
+  'POST /api/audit/trends/profiles',
   'POST /api/audit/filter-presets/restore',
   'POST /api/audit/filter-presets/import', 'POST /api/audit/filter-presets/shares',
   'POST /api/audit/filter-presets/shares/revoke', 'POST /api/audit/filter-presets/shares/redeem',

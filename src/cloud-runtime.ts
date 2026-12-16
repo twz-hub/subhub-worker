@@ -49,6 +49,7 @@ import type { redriveReport } from './redrive-history';
 import type { planRedriveMerge, redrivePreviewData, redriveSubscriptionView } from './redrive-subscriptions';
 import type { redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAuditQuery } from './redrive-audit';
 import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './audit-trends';
+import type { readAuditTrendProfiles, updateAuditTrendProfiles } from './audit-trend-profiles';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -347,6 +348,8 @@ export interface CloudRuntime {
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
   auditTrends?(query: AuditTrendQuery): Promise<ReturnType<typeof auditTrendReport>>;
   downloadAuditTrends?(query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv'): Promise<ReturnType<typeof auditTrendDownload>>;
+  auditTrendProfiles?(): Promise<ReturnType<typeof readAuditTrendProfiles>>;
+  updateAuditTrendProfiles?(command: unknown): Promise<ReturnType<typeof updateAuditTrendProfiles> | null>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
   setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;
   forgetSourceLabels?(id: string): void;

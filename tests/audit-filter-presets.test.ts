@@ -232,6 +232,7 @@ test('preset statistics derive outcome, status and latest match from retained au
   assert.equal(report.scope, 'audit_filter_preset_statistics');
   assert.equal(report.auditRetainedEntries, 3);
   assert.deepEqual(report.statistics, [{ id: 'failed-imports', name: 'Failed imports', revision: 1, matchingEntries: 1,
+    window: { from: new Date(now - 3 * 86_400_000).toISOString(), through: new Date(now).toISOString() },
     byOutcome: { success: 0, rejected: 1, failed: 0 }, byStatus: [{ status: 422, count: 1 }],
     lastMatch: { id: 2, at: new Date(now - 1_000).toISOString(), action: 'POST /api/nodes/import', status: 422,
       outcome: 'rejected' } }]);
@@ -244,16 +245,52 @@ test('preset statistics support bounded filters and deterministic CSV export', (
   let audit = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
   audit = appendAuditLog(audit, { action: 'POST /api/settings', status: 503 }, now - 500);
   const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams('q=errors&minMatchingEntries=1&statusClass=5xx'));
-  assert.deepEqual(query, { q: 'errors', minMatchingEntries: 1, outcome: null, statusClass: '5xx', format: 'json' });
+  assert.deepEqual(query, { q: 'errors', minMatchingEntries: 1, outcome: null, statusClass: '5xx',
+    since: null, until: null, format: 'json' });
   const report = auditFilterPresetStatistics(state, audit, now + 1, query);
   assert.equal(report.matchedPresets, 1);
   assert.deepEqual(report.statistics.map(item => item.id), ['server-errors']);
   const csv = auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'csv' }, now + 1);
   assert.match(csv.text, /^\uFEFF"record_type","generated_at","scope"/);
   assert.match(csv.text, /"server-errors"/);
-  for (const value of ['q=', 'minMatchingEntries=1000', 'outcome=unknown', 'statusClass=6xx', 'format=ndjson', 'q=errors&q=server']) {
+  for (const value of ['q=', 'minMatchingEntries=1000', 'outcome=unknown', 'statusClass=6xx', 'format=xml',
+    'since=bad', 'until=2026-12-17T00%3A00%3A00.000Z',
+    'since=2026-12-15T12%3A00%3A00.000Z&until=2026-12-15T11%3A00%3A00.000Z', 'q=errors&q=server']) {
     assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams(value)), /查询参数无效/);
   }
+});
+
+test('preset statistics constrain retained matches to inclusive UTC instants and export the evaluated window', () => {
+  const state = updateAuditFilterPresets(null, create({ filters: { ...filters, lookbackDays: null } }), now)!.state;
+  const audit = { version: 1, sequence: 5, entries: [now - 5 * 86_400_000, now - 3, now - 2, now - 1, now].map((at, index) => ({
+    id: index + 1, at: new Date(at).toISOString(), actor: 'admin', action: 'POST /api/nodes/import', status: 422,
+    outcome: 'rejected',
+  })) };
+  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
+    `since=${encodeURIComponent(new Date(now - 2).toISOString())}&until=${encodeURIComponent(new Date(now).toISOString())}`), now);
+  const report = auditFilterPresetStatistics(state, audit, now, query);
+  assert.equal(report.statistics[0].matchingEntries, 3);
+  assert.deepEqual(report.statistics[0].window, { from: new Date(now - 2).toISOString(), through: new Date(now).toISOString() });
+  assert.equal(report.filters.since, new Date(now - 2).toISOString());
+  const ndjson = auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'ndjson' }, now);
+  const lines = ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(lines.map(line => line.type), ['metadata', 'statistic']);
+  assert.equal(lines[1].matchingEntries, 3);
+  assert.equal(lines[1].window.through, new Date(now).toISOString());
+  const csv = auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'csv' }, now);
+  const rows = csv.text.slice(1).trimEnd().split('\r\n').map(row => row.match(/"(?:[^"]|"")*"/g)?.length);
+  assert.deepEqual(rows, [20, 20, 20]);
+  const boundaryQuery = { ...query, since: new Date(now - 3).toISOString(), until: new Date(now - 3).toISOString() };
+  assert.equal(auditFilterPresetStatistics(state, audit, now, boundaryQuery)
+    .statistics[0].matchingEntries, 1);
+  const recentState = updateAuditFilterPresets(null, create(), now)!.state;
+  const wideQuery = parseAuditFilterPresetStatisticsQuery(new URLSearchParams(
+    `since=${encodeURIComponent(new Date(now - 5 * 86_400_000).toISOString())}&until=${encodeURIComponent(new Date(now).toISOString())}`), now);
+  const recentReport = auditFilterPresetStatistics(recentState, audit, now, wideQuery);
+  assert.equal(recentReport.statistics[0].matchingEntries, 4);
+  assert.deepEqual(recentReport.statistics[0].window, {
+    from: new Date(now - 3 * 86_400_000).toISOString(), through: new Date(now).toISOString(),
+  });
 });
 
 test('preset bundles export only portable filters and never source revisions or timestamps', () => {

@@ -6,7 +6,7 @@ import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log';
 import { applyAuditFilterPreset, auditFilterPresetBundleDownload, auditFilterPresetStatistics,
-  exportAuditFilterPresetBundle, filterAuditFilterPresets, importAuditFilterPresetBundle,
+  auditFilterPresetStatisticsDownload, exportAuditFilterPresetBundle, filterAuditFilterPresets, importAuditFilterPresetBundle,
   readAuditFilterPresetHistory, readAuditFilterPresets, restoreAuditFilterPresetRevision,
   updateAuditFilterPresets } from '../src/audit-filter-presets';
 import { auditFilterPresetShareListing, createAuditFilterPresetShare, listAuditFilterPresetShares, parseAuditFilterPresetShareListQuery,
@@ -35,7 +35,10 @@ function fixture(role: 'admin' | 'user') {
     auditFilterPresets: async (query?: Parameters<typeof filterAuditFilterPresets>[1]) => query
       ? filterAuditFilterPresets(state, query, now) : readAuditFilterPresets(state, now),
     auditFilterPresetHistory: async (id: string) => readAuditFilterPresetHistory(state, id, now),
-    auditFilterPresetStatistics: async () => auditFilterPresetStatistics(state, log, now),
+    auditFilterPresetStatistics: async (query?: Parameters<typeof auditFilterPresetStatistics>[3]) =>
+      auditFilterPresetStatistics(state, log, now, query),
+    downloadAuditFilterPresetStatistics: async (query: Parameters<typeof auditFilterPresetStatisticsDownload>[2]) =>
+      auditFilterPresetStatisticsDownload(state, log, query, now),
     updateAuditFilterPresets: async (command: unknown) => {
       const change = updateAuditFilterPresets(state, command, now);
       if (change) state = structuredClone(change.state);
@@ -156,6 +159,16 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.equal(presetStats.id, 'failed-imports');
   assert.equal(presetStats.matchingEntries, 1);
   assert.equal(presetStats.lastMatch.status, 422);
+  assert.deepEqual(presetStats.window, { from: new Date(now - 2 * 86_400_000).toISOString(), through: new Date(now).toISOString() });
+  const statisticsDownload = await admin.read('/api/audit/filter-presets/statistics?format=ndjson');
+  assert.equal(statisticsDownload.status, 200);
+  assert.match(statisticsDownload.headers.get('Content-Disposition') || '', /subhub-audit-filter-preset-statistics\.ndjson/);
+  assert.match(statisticsDownload.headers.get('X-Subhub-Preset-Statistics-SHA256') || '', /^[0-9a-f]{64}$/);
+  assert.match(statisticsDownload.headers.get('X-Subhub-Preset-Statistics-Bytes') || '', /^\d+$/);
+  const statisticsLines = (await statisticsDownload.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(statisticsLines[0].type, 'metadata');
+  assert.ok(statisticsLines.length > 1 && statisticsLines.slice(1).every(line => line.type === 'statistic'));
+  assert.ok(statisticsLines.slice(1).some(line => line.id === 'failed-imports' && line.matchingEntries === 1));
   assert.equal((await user.read('/api/audit/filter-presets/statistics')).status, 403);
   assert.equal((await admin.read('/api/audit/filter-presets/statistics?unexpected=1')).status, 400);
 

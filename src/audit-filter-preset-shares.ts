@@ -68,6 +68,10 @@ export interface AuditFilterPresetShareListQuery {
   status: 'active' | 'revoked' | 'exhausted' | null;
   minRemainingUses: number | null;
   expiresWithinMinutes: number | null;
+  createdFrom: string | null;
+  createdThrough: string | null;
+  usedCountMin: number | null;
+  usedCountMax: number | null;
 }
 
 export interface AuditFilterPresetShareStatisticsQuery {
@@ -271,40 +275,81 @@ export function auditFilterPresetShareListing(input: unknown, nowMs = Date.now()
     shares: listAuditFilterPresetShares(input, nowMs, query) };
 }
 
-export function parseAuditFilterPresetShareListQuery(params: URLSearchParams): AuditFilterPresetShareListQuery {
-  const allowed = new Set(['q', 'status', 'minRemainingUses', 'expiresWithinMinutes']);
+function parseShareListTimestamp(value: string | null, nowMs: number): string | null {
+  if (value === null || typeof value !== 'string') return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return null;
+  const timestamp = Date.parse(value);
+  if (!Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp > nowMs || new Date(timestamp).toISOString() !== value) return null;
+  return value;
+}
+
+function parseAuditFilterPresetShareListQueryAt(params: URLSearchParams, nowMs: number): AuditFilterPresetShareListQuery {
+  const allowed = new Set(['q', 'status', 'minRemainingUses', 'expiresWithinMinutes',
+    'createdFrom', 'createdThrough', 'usedCountMin', 'usedCountMax']);
   let invalidQuery = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalidQuery = true; });
   const q = params.get('q');
   const status = params.get('status');
   const remainingText = params.get('minRemainingUses');
   const expiryText = params.get('expiresWithinMinutes');
+  const createdFromText = params.get('createdFrom');
+  const createdThroughText = params.get('createdThrough');
+  const usedCountMinText = params.get('usedCountMin');
+  const usedCountMaxText = params.get('usedCountMax');
   const minRemainingUses = remainingText === null ? null : /^(?:0|[1-9]\d{0,1})$/.test(remainingText)
     ? Number(remainingText) : null;
   const expiresWithinMinutes = expiryText === null ? null : /^(?:[1-9]\d{0,3}|[1-9]\d{4})$/.test(expiryText)
     ? Number(expiryText) : null;
+  const createdFrom = parseShareListTimestamp(createdFromText, nowMs);
+  const createdThrough = parseShareListTimestamp(createdThroughText, nowMs);
+  const usedCountMin = usedCountMinText === null ? null : /^(?:0|[1-9]\d?)$/.test(usedCountMinText)
+    ? Number(usedCountMinText) : null;
+  const usedCountMax = usedCountMaxText === null ? null : /^(?:0|[1-9]\d?)$/.test(usedCountMaxText)
+    ? Number(usedCountMaxText) : null;
   if (invalidQuery || q !== null && (!/^[0-9a-f]{1,32}$/.test(q) || q.trim() !== q) ||
       status !== null && status !== 'active' && status !== 'revoked' && status !== 'exhausted' ||
       remainingText !== null && (minRemainingUses === null || minRemainingUses > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) ||
-      expiryText !== null && (expiresWithinMinutes === null || expiresWithinMinutes > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes)) {
+      expiryText !== null && (expiresWithinMinutes === null || expiresWithinMinutes > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes) ||
+      !validNow(nowMs) || createdFromText !== null && createdFrom === null ||
+      createdThroughText !== null && createdThrough === null || createdFrom !== null && createdThrough !== null &&
+        Date.parse(createdFrom) > Date.parse(createdThrough) ||
+      usedCountMinText !== null && (usedCountMin === null || usedCountMin > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) ||
+      usedCountMaxText !== null && (usedCountMax === null || usedCountMax > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) ||
+      usedCountMin !== null && usedCountMax !== null && usedCountMin > usedCountMax) {
     invalid('预设分享查询参数无效');
   }
-  return { q, status: status as AuditFilterPresetShareListQuery['status'], minRemainingUses, expiresWithinMinutes };
+  return { q, status: status as AuditFilterPresetShareListQuery['status'], minRemainingUses, expiresWithinMinutes,
+    createdFrom, createdThrough, usedCountMin, usedCountMax };
 }
 
-function validListQuery(query: AuditFilterPresetShareListQuery): boolean {
-  return isRecord(query) && exactKeys(query, new Set(['q', 'status', 'minRemainingUses', 'expiresWithinMinutes'])) &&
+export function parseAuditFilterPresetShareListQuery(params: URLSearchParams, nowMs = Date.now()): AuditFilterPresetShareListQuery {
+  return parseAuditFilterPresetShareListQueryAt(params, nowMs);
+}
+
+function validListQuery(query: AuditFilterPresetShareListQuery, nowMs: number): boolean {
+  if (!isRecord(query)) return false;
+  const createdFrom = query.createdFrom === null ? null : parseShareListTimestamp(query.createdFrom, nowMs);
+  const createdThrough = query.createdThrough === null ? null : parseShareListTimestamp(query.createdThrough, nowMs);
+  return exactKeys(query, new Set(['q', 'status', 'minRemainingUses', 'expiresWithinMinutes',
+    'createdFrom', 'createdThrough', 'usedCountMin', 'usedCountMax'])) &&
     (query.q === null || typeof query.q === 'string' && /^[0-9a-f]{1,32}$/.test(query.q)) &&
     (query.status === null || query.status === 'active' || query.status === 'revoked' || query.status === 'exhausted') &&
     (query.minRemainingUses === null || isSafeInteger(query.minRemainingUses) && query.minRemainingUses >= 0 &&
       query.minRemainingUses <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) &&
     (query.expiresWithinMinutes === null || isSafeInteger(query.expiresWithinMinutes) &&
-      query.expiresWithinMinutes >= 1 && query.expiresWithinMinutes <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes);
+      query.expiresWithinMinutes >= 1 && query.expiresWithinMinutes <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes) &&
+    (query.createdFrom === null || createdFrom !== null) && (query.createdThrough === null || createdThrough !== null) &&
+    (createdFrom === null || createdThrough === null || Date.parse(createdFrom) <= Date.parse(createdThrough)) &&
+    (query.usedCountMin === null || isSafeInteger(query.usedCountMin) && query.usedCountMin >= 0 &&
+      query.usedCountMin <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) &&
+    (query.usedCountMax === null || isSafeInteger(query.usedCountMax) && query.usedCountMax >= 0 &&
+      query.usedCountMax <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) &&
+    (query.usedCountMin === null || query.usedCountMax === null || query.usedCountMin <= query.usedCountMax);
 }
 
 export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now(),
   query?: AuditFilterPresetShareListQuery): AuditFilterPresetShareView[] {
-  if (!validNow(nowMs) || query !== undefined && !validListQuery(query)) invalid('预设分享查询参数无效');
+  if (!validNow(nowMs) || query !== undefined && !validListQuery(query, nowMs)) invalid('预设分享查询参数无效');
   const read = readAuditFilterPresetShares(input, nowMs);
   if (read.degraded) return [];
   const needle = query?.q ?? null;
@@ -316,7 +361,11 @@ export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now(),
       (query?.minRemainingUses === null || query?.minRemainingUses === undefined ||
         remainingUses >= query.minRemainingUses) &&
       (query?.expiresWithinMinutes === null || query?.expiresWithinMinutes === undefined ||
-        share.expiresAt <= nowMs + query.expiresWithinMinutes * 60_000);
+        share.expiresAt <= nowMs + query.expiresWithinMinutes * 60_000) &&
+      (query?.createdFrom === null || query?.createdFrom === undefined || share.createdAt >= Date.parse(query.createdFrom)) &&
+      (query?.createdThrough === null || query?.createdThrough === undefined || share.createdAt <= Date.parse(query.createdThrough)) &&
+      (query?.usedCountMin === null || query?.usedCountMin === undefined || share.usedCount >= query.usedCountMin) &&
+      (query?.usedCountMax === null || query?.usedCountMax === undefined || share.usedCount <= query.usedCountMax);
   }).map(view);
 }
 

@@ -258,13 +258,47 @@ test('share list filters status, ID prefix, remaining uses and expiry window wit
   assert.equal(Object.hasOwn(result, 'bundle'), false);
 });
 
+test('share list filters inclusive creation timestamps and use-count ranges in intersection with lifecycle status', async () => {
+  const active = await created();
+  const exhaustedCreated = await createAuditFilterPresetShare(active.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 1 }, now + 1);
+  const exhausted = await redeemAuditFilterPresetShare(exhaustedCreated.state, exhaustedCreated.token, now + 2);
+  const revokedCreated = await createAuditFilterPresetShare(exhausted.state, { action: 'create', expectedStateRevision: 3,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 3);
+  const revoked = revokeAuditFilterPresetShare(revokedCreated.state, { action: 'revoke', expectedStateRevision: 4,
+    expectedRevision: 1, shareId: revokedCreated.share.shareId }, now + 4);
+  assert.ok(revoked.state);
+  const query = (value: string) => parseAuditFilterPresetShareListQuery(new URLSearchParams(value), now + 5);
+  const timestamps = `createdFrom=${encodeURIComponent(new Date(now + 1).toISOString())}` +
+    `&createdThrough=${encodeURIComponent(new Date(now + 3).toISOString())}`;
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5,
+    query(`${timestamps}&usedCountMin=1&usedCountMax=1&status=exhausted`)).map(share => share.shareId),
+  [exhaustedCreated.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5,
+    query(`createdFrom=${encodeURIComponent(new Date(now + 3).toISOString())}&createdThrough=${encodeURIComponent(new Date(now + 3).toISOString())}&usedCountMin=0&usedCountMax=0&status=revoked`))
+    .map(share => share.shareId), [revokedCreated.share.shareId]);
+  const listing = auditFilterPresetShareListing(revoked.state, now + 5,
+    query(`${timestamps}&usedCountMin=0&usedCountMax=1`));
+  assert.deepEqual(listing.shares.map(share => [share.createdAt, share.usedCount]), [
+    [now + 3, 0], [now + 1, 1],
+  ]);
+  assert.doesNotMatch(JSON.stringify(listing), /token|"bundle"|"filters"/);
+});
+
 test('share list query rejects duplicate, unknown, malformed and unbounded selectors', () => {
   for (const value of ['status=active&status=revoked', 'unknown=1', 'q=ABC', 'q=%20abc', 'status=expired',
-    'minRemainingUses=33', 'minRemainingUses=01', 'expiresWithinMinutes=10081', 'expiresWithinMinutes=0']) {
-    assert.throws(() => parseAuditFilterPresetShareListQuery(new URLSearchParams(value)), /查询参数无效/);
+    'minRemainingUses=33', 'minRemainingUses=01', 'expiresWithinMinutes=10081', 'expiresWithinMinutes=0',
+    'createdFrom=', 'createdThrough=2026-02-30T12%3A00%3A00.000Z',
+    'createdFrom=2026-12-16T12%3A00%3A01.000Z', 'createdFrom=2026-12-16T12%3A00%3A00Z',
+    'createdFrom=2026-12-16T12%3A00%3A00.000Z&createdFrom=2026-12-16T12%3A00%3A00.000Z',
+    'createdFrom=2026-12-16T12%3A00%3A01.000Z&createdThrough=2026-12-16T12%3A00%3A00.000Z',
+    'usedCountMin=33', 'usedCountMax=33', 'usedCountMin=01', 'usedCountMax=-1',
+    'usedCountMin=3&usedCountMax=2', 'usedCountMin=2&usedCountMin=2']) {
+    assert.throws(() => parseAuditFilterPresetShareListQuery(new URLSearchParams(value), now), /查询参数无效/);
   }
   assert.throws(() => listAuditFilterPresetShares(null, now, { q: null, status: 'expired' as never,
-    minRemainingUses: null, expiresWithinMinutes: null }), /查询参数无效/);
+    minRemainingUses: null, expiresWithinMinutes: null, createdFrom: null, createdThrough: null,
+    usedCountMin: null, usedCountMax: null }), /查询参数无效/);
 });
 
 test('share statistics persist bounded lifecycle events and export daily and per-share usage', async () => {

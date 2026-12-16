@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { register } from 'node:module';
+import test from 'node:test';
+import type { Env } from '../src/types';
+import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
+import { readAuditTrendProfiles, updateAuditTrendProfiles } from '../src/audit-trend-profiles';
+import { auditTrendDownload, auditTrendReport } from '../src/audit-trends';
+import { FINGERPRINT_VERSION } from '../src/parser';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:workers') return {
+      url: 'data:text/javascript,export class DurableObject{constructor(ctx,env){this.ctx=ctx;this.env=env}}', shortCircuit: true
+    };
+    if (specifier === 'cloudflare:sockets') return {
+      url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true
+    };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { applicationFetch } = await import('../src/application');
+const { SubHubCoordinator } = await import('../src/coordinator');
+
+const secret = 'synthetic-audit-trend-profiles-secret-at-least-32-characters';
+const now = Date.parse('2026-12-16T12:00:00.000Z');
+
+function fixture(role: 'admin' | 'user') {
+  let state: unknown;
+  let log = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
+  const events: AdminAuditEvent[] = [];
+  const env = { SESSION_SECRET: secret, CLOUD: {
+    auditTrendProfiles: async () => readAuditTrendProfiles(state, now),
+    updateAuditTrendProfiles: async (command: unknown) => {
+      const change = updateAuditTrendProfiles(state, command, now);
+      if (change) state = structuredClone(change.state);
+      return change;
+    },
+    auditTrends: async (query: Parameters<typeof auditTrendReport>[1]) => auditTrendReport(log, query, now),
+    downloadAuditTrends: async (query: Parameters<typeof auditTrendDownload>[1], format: 'json' | 'ndjson' | 'csv') =>
+      auditTrendDownload(log, query, format, now),
+    recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event, now); },
+  }, DB: { prepare(sql: string) {
+    const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
+      if (sql.startsWith('SELECT id,username,role,session_version FROM users')) return { id: 'private-id', username: 'private-user', role, session_version: 'v1' };
+      if (sql === 'SELECT value FROM settings WHERE key=?') return { value: JSON.stringify(FINGERPRINT_VERSION) };
+      if (sql === 'SELECT 1 FROM users LIMIT 1') return { '1': 1 };
+      throw new Error('UNEXPECTED_D1');
+    } }; return statement;
+  } } } as unknown as Env;
+  const payload = Buffer.from(JSON.stringify({ id: 'private-id', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
+  const cookie = `__Host-subhub_panel=${payload}.${createHmac('sha256', secret).update(payload).digest('hex')}`;
+  const request = (path: string, data: unknown, authenticated = true) => applicationFetch(new Request('https://panel.invalid' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://panel.invalid', ...(authenticated ? { Cookie: cookie } : {}) },
+    body: JSON.stringify(data),
+  }), env);
+  const read = (path: string, authenticated = true) => applicationFetch(new Request('https://panel.invalid' + path, {
+    headers: authenticated ? { Cookie: cookie } : {},
+  }), env);
+  return { events, request, read };
+}
+
+test('trend profile API is admin-only, applies immutable saved filters, and exports profile results', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  assert.equal((await admin.read('/api/audit/trends/profiles', false)).status, 401);
+  assert.equal((await user.read('/api/audit/trends/profiles')).status, 403);
+  assert.equal((await user.request('/api/audit/trends/profiles', {})).status, 403);
+
+  const created = await admin.request('/api/v1/audit/trends/profiles', { action: 'create', expectedStateRevision: 0,
+    id: 'failed-imports', name: 'Failed imports', query: { bucket: 'day', periods: 2, outcome: 'rejected',
+      action: 'POST /api/nodes/import' } });
+  assert.equal(created.status, 200);
+  assert.equal(((await created.json() as any).state.revision), 1);
+  assert.deepEqual(admin.events, [{ action: 'POST /api/audit/trends/profiles', status: 200 }]);
+  const profileList = await admin.read('/api/audit/trends/profiles');
+  assert.equal(((await profileList.json() as any).state.profiles[0].query.periods), 2);
+  assert.equal((await admin.read('/api/audit/trends/profiles?unexpected=1')).status, 400);
+
+  const applied = await admin.read('/api/audit/trends?profileId=failed-imports');
+  assert.equal(applied.status, 200);
+  const report = await applied.json() as any;
+  assert.equal(report.window.periods, 2);
+  assert.equal(report.filters.action, 'POST /api/nodes/import');
+  assert.equal(report.totals.total, 1);
+  assert.equal((await admin.read('/api/audit/trends?profileId=failed-imports&periods=1')).status, 400);
+  assert.equal((await admin.read('/api/audit/trends?profileId=missing')).status, 404);
+  assert.equal((await admin.read('/api/audit/trends?profileId=failed-imports&profileId=failed-imports')).status, 400);
+  const attachment = await admin.read('/api/audit/trends?profileId=failed-imports&format=json');
+  assert.equal(attachment.status, 200);
+  assert.match(attachment.headers.get('Content-Disposition') || '', /subhub-audit-trends\.json/);
+  assert.ok(attachment.headers.get('X-Subhub-Audit-Trend-SHA256'));
+
+  const conflict = await admin.request('/api/audit/trends/profiles', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', name: 'Updated imports' });
+  assert.equal(conflict.status, 200);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'delete', expectedStateRevision: 1,
+    expectedRevision: 2, id: 'failed-imports' })).status, 409);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'delete', expectedStateRevision: 2,
+    expectedRevision: 2, id: 'failed-imports' })).status, 200);
+  assert.equal((await admin.read('/api/audit/trends?profileId=failed-imports')).status, 404);
+});
+
+test('trend profiles persist atomically in Durable Object storage and survive coordinator restart', async () => {
+  const values = new Map<string, unknown>();
+  let alarm: number | null = null;
+  const clone = <Value>(value: Value): Value => structuredClone(value);
+  const put = async (items: Record<string, unknown>) => {
+    for (const [key, value] of Object.entries(items)) values.set(key, clone(value));
+  };
+  const storage = {
+    get: async (keys: string | string[]) => typeof keys === 'string' ? clone(values.get(keys)) :
+      new Map(keys.filter(key => values.has(key)).map(key => [key, clone(values.get(key))])),
+    put,
+    delete: async (keys: string | string[]) => { for (const key of typeof keys === 'string' ? [keys] : keys) values.delete(key); },
+    transaction: async <Value>(work: (transaction: { get: (key: string) => Promise<unknown>; put: typeof put }) => Promise<Value>) =>
+      work({ get: async key => clone(values.get(key)), put }),
+    getAlarm: async () => alarm,
+    setAlarm: async (value: number) => { alarm = value; },
+  };
+  const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage } as unknown as DurableObjectState;
+  const env = { DB: { prepare() { throw new Error('unexpected database access'); } }, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
+  const open = async () => {
+    const coordinator = new SubHubCoordinator(state, env);
+    await (coordinator as any).ready;
+    return (coordinator as any).application.CLOUD;
+  };
+  let cloud = await open();
+  const created = await cloud.updateAuditTrendProfiles({ action: 'create', expectedStateRevision: 0,
+    id: 'durable-profile', name: 'Durable profile', query: { bucket: 'week', periods: 2 } });
+  assert.equal(created.state.revision, 1);
+  assert.equal(values.get('audit-trend-profiles') instanceof Object, true);
+  cloud = await open();
+  assert.deepEqual((await cloud.auditTrendProfiles()).state.profiles.map((profile: any) => profile.id), ['durable-profile']);
+  const unchangedBeforeConflict = JSON.stringify(values.get('audit-trend-profiles'));
+  await assert.rejects(cloud.updateAuditTrendProfiles({ action: 'delete', expectedStateRevision: 0,
+    expectedRevision: 1, id: 'durable-profile' }), /状态版本冲突/);
+  assert.equal(JSON.stringify(values.get('audit-trend-profiles')), unchangedBeforeConflict);
+});
