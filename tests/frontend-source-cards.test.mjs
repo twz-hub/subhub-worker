@@ -5796,3 +5796,272 @@ test('reminder threshold segments render consecutive UTC ranges and export safel
   assert.equal(shortSegment.streak, 3);
   assert.equal(shortSegment.rows[0].qualifies, false);
 });
+
+test('share registry multiword matching and removable filters retain hidden selections and reject invalid modes', async () => {
+  const storage = new Map();
+  const view = trendDownloads({ localStorage: {
+    getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+  } });
+  const box = sourceRows(view, ['registry-private-source']);
+  view.api.update(box, [{ id: 'registry-private-source', group: '运营' }], { user: 'alice' });
+  const reader = trendReader(view);
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+  reader.control('share-template-create').click();
+  const code = reader.control('share-template-code').value;
+  const key = 'subhub.report-share-registry.v1.11ht1wn';
+  const entries = [
+    { name: '日常 风险', source: 'sent', inactive: false },
+    { name: '日常 完整', source: 'received', inactive: false },
+    { name: '月末 风险', source: 'received', inactive: true },
+  ].map(entry => ({ ...entry, code, saved_at_utc: '2026-12-15T00:00:00.000Z' }));
+  const saved = JSON.stringify({ schema: 'subhub.report-share-registry.v1', entries });
+  storage.set(key, saved);
+  reader.control('share-registry-refresh').click();
+  const registry = view.body.querySelector('.source-card-share-registry');
+  const control = kind => registry.querySelector(`[data-source-card-read="share-registry-${kind}"]`);
+  control('select-all').click();
+  control('search').value = '风险 日常';
+  control('search').dispatch('input');
+  assert.deepEqual(control('choices').querySelectorAll('input').map(input => input.value), ['日常 风险']);
+  assert.match(control('selection-status').textContent, /已选 3 项/);
+  assert.match(control('filter-summary').textContent, /命中 1\/3.*本机生成 1.*收到 0.*有效 1.*停用 0/);
+  control('search-mode').value = 'any';
+  control('search-mode').dispatch('change');
+  assert.equal(control('choices').querySelectorAll('input').length, 3);
+  assert.match(control('filter-summary').textContent, /任一匹配/);
+  control('state-filter').value = 'inactive';
+  control('state-filter').dispatch('change');
+  assert.equal(control('choices').querySelector('input').value, '月末 风险');
+  const chips = control('filter-chips').querySelectorAll('button');
+  assert.equal(chips.length, 4);
+  chips[0].click();
+  assert.equal(control('search').value, '日常');
+  assert.equal(view.document.activeElement, control('search'));
+  assert.equal(control('choices').querySelectorAll('input').length, 0);
+  control('clear-filters').click();
+  assert.equal(control('search-mode').value, 'all');
+  assert.equal(control('choices').querySelectorAll('input').filter(input => input.checked).length, 3);
+  assert.equal(control('clear-filters').disabled, true);
+  assert.equal(storage.get(key), saved);
+  control('source-filter').value = 'forged';
+  control('source-filter').dispatch('change');
+  assert.equal(control('bulk-delete').disabled, true);
+  assert.equal(control('bulk-deactivate').disabled, true);
+  assert.match(control('filter-summary').textContent, /筛选无效/);
+  control('clear-filters').click();
+  const stale = control('clear-filters');
+  view.api.update(box, [{ id: 'registry-private-source', group: '运营' }], { user: 'bob' });
+  stale.click();
+  assert.equal(storage.get(key), saved);
+  assert.doesNotMatch(view.body.textContent, /日常 风险|月末 风险/);
+});
+
+function savedHealthEntry(name, at, groups, omitted = 0) {
+  const meta = { window: '全部', sample_index: 1, observed_at_utc: at };
+  return { name, saved_at_utc: at, template: 'full', file: { format: 'json', ...meta },
+    current: { ...meta }, omitted_groups: omitted, groups };
+}
+
+function healthManagementFixture(entries, presets = [], options = {}) {
+  const historyKey = 'subhub.group-health-comparison-history.v1.11ht1wn';
+  const presetKey = `${historyKey}.trend-presets.v1`;
+  const storage = new Map([
+    [historyKey, JSON.stringify({ schema: 'subhub.group-health-comparison-history.v1', entries })],
+    [presetKey, JSON.stringify({ schema: 'subhub.group-health-history-trend-presets.v1', entries: presets })],
+  ]);
+  const writes = [];
+  const view = trendDownloads({ ...options, localStorage: {
+    getItem: key => storage.get(key) ?? null,
+    setItem(key, value) { writes.push(key); storage.set(key, value); },
+  } });
+  const box = sourceRows(view, ['management-private-source']);
+  const switchUser = user => view.api.update(box, [{ id: 'management-private-source', group: '当前' }], { user });
+  switchUser('alice');
+  const control = kind => view.body.querySelector(`[data-source-card-read="${kind}"]`);
+  return { view, storage, writes, control, historyKey, presetKey, switchUser };
+}
+
+const evaluatedHealthGroup = { group: '运营', group_type: '自动', status: '已评估',
+  current: { status: '已评估', healthy_sources: 1, assessed_sources: 1, unknown_sources: 1, health_percent: 100 } };
+
+test('coverage comparison includes both UTC endpoints with weighted denominators and exports no private labels', async () => {
+  const pending = { group: '待评估组', group_type: '自动', status: '待评估',
+    current: { status: '待评估', healthy_sources: 0, assessed_sources: 0, unknown_sources: 2, health_percent: null } };
+  const missing = { group: '缺测组', group_type: '自动', status: '缺测', current: null };
+  const entries = [
+    savedHealthEntry('私有窗外', '2026-12-13T23:59:59.999Z', [evaluatedHealthGroup]),
+    savedHealthEntry('私有前期', '2026-12-14T00:00:00.000Z', [pending, missing]),
+    savedHealthEntry('私有开始', '2026-12-15T00:00:00.000Z', [evaluatedHealthGroup]),
+    savedHealthEntry('私有结束', '2026-12-15T23:59:59.999Z', [missing], 1),
+    savedHealthEntry('私有次日', '2026-12-16T00:00:00.000Z', [evaluatedHealthGroup]),
+  ];
+  entries[3].current.observed_at_utc = null;
+  const { view, control, storage, historyKey } = healthManagementFixture(entries);
+  const coverage = kind => control(`comparison-history-coverage-${kind}`);
+  coverage('window').value = 'custom';
+  coverage('window').dispatch('change');
+  coverage('from').value = coverage('to').value = '2026-12-15';
+  coverage('to').dispatch('change');
+  assert.match(coverage('comparison-rows').textContent, /2026-12-14 至 2026-12-14.*1 份快照.*组覆盖 0%.*2026-12-15 至 2026-12-15.*2 份快照.*组覆盖 33%.*来源覆盖 50%/);
+  coverage('json').click();
+  const data = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(data.schema, 'subhub.group-health-coverage-comparison.v1');
+  assert.equal(data.date_basis, 'saved_at_utc');
+  assert.equal(data.window_days, 1);
+  assert.equal(data.previous.snapshots, 1);
+  assert.equal(data.current.snapshots, 2);
+  assert.equal(data.current.total_groups, 3);
+  assert.equal(data.current.evaluated_groups, 1);
+  assert.equal(data.current.missing_groups, 2);
+  assert.equal(data.current.assessed_sources, 1);
+  assert.equal(data.current.unknown_sources, 1);
+  assert.equal(data.current.days_without_retained_snapshots, 0);
+  assert.deepEqual(data.changes, { snapshots: 1, group_coverage_percentage_points: 33, source_coverage_percentage_points: 50 });
+  assert.doesNotMatch(JSON.stringify(data), /私有|运营|待评估组|缺测组|alice|management-private-source/);
+  coverage('csv').click();
+  const csv = await view.files.at(-1).blob.text();
+  assert.equal(csv.trim().split('\r\n').length, 3);
+  assert.match(csv, /days_without_retained_snapshots,complete_entries/);
+  assert.match(csv, /"previous","2026-12-14","2026-12-14"/);
+  assert.match(csv, /"current","2026-12-15","2026-12-15"/);
+  coverage('from').value = coverage('to').value = '2026-12-17';
+  coverage('to').dispatch('change');
+  coverage('json').click();
+  const empty = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(empty.current.snapshots, 0);
+  assert.equal(empty.current.group_coverage_percent, null);
+  assert.equal(empty.current.source_coverage_percent, null);
+  assert.equal(empty.changes.source_coverage_percentage_points, null);
+  assert.equal(empty.current.days_without_retained_snapshots, 1);
+  const count = view.files.length;
+  storage.set(historyKey, JSON.stringify({ schema: 'subhub.group-health-comparison-history.v1', entries: entries.slice(0, 1) }));
+  coverage('json').click();
+  assert.equal(view.files.length, count);
+  assert.match(control('comparison-history-status').textContent, /历史已变化/);
+});
+
+test('coverage comparison rejects invalid or excessive dates and empty windows without fabricated zero downloads', () => {
+  const { view, control } = healthManagementFixture([
+    savedHealthEntry('只保留一份', '2026-12-15T00:00:00.000Z', [evaluatedHealthGroup]),
+  ]);
+  const coverage = kind => control(`comparison-history-coverage-${kind}`);
+  coverage('window').value = 'custom';
+  coverage('window').dispatch('change');
+  for (const [from, to] of [['2026-12-16', '2026-12-15'], ['2026-02-30', '2026-12-15'],
+    ['2025-01-01', '2026-12-15'], ['', '2026-12-15']]) {
+    coverage('from').value = from;
+    coverage('to').value = to;
+    coverage('to').dispatch('change');
+    assert.equal(coverage('json').disabled, true);
+    assert.equal(coverage('from').getAttribute('aria-invalid'), 'true');
+    coverage('json').click();
+  }
+  assert.equal(view.files.length, 0);
+  coverage('from').value = '2027-01-01';
+  coverage('to').value = '2027-01-02';
+  coverage('to').dispatch('change');
+  assert.equal(coverage('json').disabled, true);
+  assert.match(coverage('comparison-status').textContent, /不可计算.*不可计算/);
+  coverage('window').value = '7';
+  coverage('window').dispatch('change');
+  assert.equal(coverage('from').disabled, true);
+  assert.equal(coverage('json').disabled, false);
+});
+
+test('trend preset rename and reviewed updates preserve history and cancel stale conditions or storage conflicts', () => {
+  const preset = { name: '日常预设', group: '自动:运营', metric: 'health', window: '0', period: '7', templateWindow: '7', template: 'all' };
+  const other = { ...preset, name: '不可覆盖' };
+  const { control, storage, writes, presetKey, historyKey, view } = healthManagementFixture([
+    savedHealthEntry('私有历史', '2026-12-15T00:00:00.000Z', [evaluatedHealthGroup]),
+  ], [preset, other]);
+  const trend = kind => control(`template-trend-preset-${kind}`);
+  const history = storage.get(historyKey);
+  trend('picker').value = preset.name;
+  trend('picker').dispatch('change');
+  assert.equal(trend('update').disabled, true);
+  trend('name').value = other.name;
+  trend('name').dispatch('input');
+  assert.equal(trend('rename').disabled, true);
+  trend('name').value = '重命名预设';
+  trend('name').dispatch('input');
+  trend('rename').click();
+  assert.equal(trend('picker').value, '重命名预设');
+  assert.equal(view.document.activeElement, trend('picker'));
+  assert.deepEqual(JSON.parse(storage.get(presetKey)).entries[0], { ...preset, name: '重命名预设' });
+  const metric = control('history-trend-metric');
+  metric.value = 'coverage';
+  metric.dispatch('change');
+  trend('update').click();
+  assert.match(trend('edit-preview').textContent, /趋势指标：health → coverage（将更改）/);
+  assert.equal(view.document.activeElement, trend('confirm-update'));
+  assert.equal(writes.length, 1);
+  trend('confirm-update').dispatch('keydown', { key: 'Escape' });
+  assert.equal(trend('confirm-update').hidden, true);
+  assert.equal(trend('edit-preview').textContent, '');
+  assert.equal(view.document.activeElement, trend('update'));
+  trend('update').click();
+  metric.value = 'health';
+  trend('confirm-update').click();
+  assert.equal(writes.length, 1);
+  assert.match(trend('status').textContent, /条件已变化.*取消/);
+  metric.value = 'coverage';
+  metric.dispatch('change');
+  trend('update').click();
+  trend('confirm-update').click();
+  assert.equal(writes.length, 2);
+  assert.equal(JSON.parse(storage.get(presetKey)).entries[0].metric, 'coverage');
+  assert.equal(storage.get(historyKey), history);
+  metric.value = 'health';
+  metric.dispatch('change');
+  trend('update').click();
+  const external = JSON.stringify({ schema: 'subhub.group-health-history-trend-presets.v1', entries: [other] });
+  storage.set(presetKey, external);
+  trend('confirm-update').click();
+  assert.equal(storage.get(presetKey), external);
+  assert.equal(writes.length, 2);
+  assert.equal(trend('confirm-update').hidden, true);
+  assert.match(trend('status').textContent, /其他标签页更改.*取消/);
+});
+
+test('trend preset selected or full JSON exports round-trip with review while CSV escapes formula names', async () => {
+  const preset = { name: '=敏感名称', group: '自动:运营', metric: 'coverage', window: '7', period: '7', templateWindow: '7', template: 'all' };
+  const other = { ...preset, name: '另一个预设', metric: 'health' };
+  const entries = [savedHealthEntry('不能导出的历史名', '2026-12-15T00:00:00.000Z', [evaluatedHealthGroup])];
+  const { control, view, storage, presetKey, switchUser } = healthManagementFixture(entries, [preset, other]);
+  const trend = kind => control(`template-trend-preset-${kind}`);
+  assert.equal(trend('export-json').disabled, true);
+  trend('picker').value = preset.name;
+  trend('picker').dispatch('change');
+  trend('export-json').click();
+  const json = await view.files.at(-1).blob.text();
+  const data = JSON.parse(json);
+  assert.deepEqual(data, { schema: 'subhub.group-health-history-trend-share.v1', version: 1, entries: [preset] });
+  assert.doesNotMatch(json, /不能导出的历史名|healthy_sources|saved_at_utc|alice|management-private-source/);
+  trend('export-csv').click();
+  const csv = await view.files.at(-1).blob.text();
+  assert.match(csv, /schema,version,name,group,metric,window,period,templateWindow,template/);
+  assert.match(csv, /"'=敏感名称","自动:运营","coverage","7","7","7","all"/);
+  trend('export-scope').value = 'all';
+  trend('export-scope').dispatch('change');
+  trend('export-json').click();
+  assert.deepEqual(JSON.parse(await view.files.at(-1).blob.text()).entries, [preset, other]);
+  const receiving = healthManagementFixture(entries);
+  const incoming = kind => receiving.control(`template-trend-share-${kind}`);
+  incoming('input').value = json;
+  incoming('input').dispatch('input');
+  incoming('preview').click();
+  assert.equal(receiving.writes.length, 0);
+  assert.match(incoming('preview-result').textContent, /=敏感名称 · 新增/);
+  incoming('apply').click();
+  assert.deepEqual(JSON.parse(receiving.storage.get(receiving.presetKey)).entries, [preset]);
+  const before = view.files.length;
+  storage.set(presetKey, JSON.stringify({ schema: 'subhub.group-health-history-trend-presets.v1', entries: [other] }));
+  trend('export-json').click();
+  assert.equal(view.files.length, before);
+  assert.match(trend('status').textContent, /其他标签页.*取消旧文件下载/);
+  const stale = trend('export-json');
+  switchUser('bob');
+  stale.click();
+  assert.equal(view.files.length, before);
+});

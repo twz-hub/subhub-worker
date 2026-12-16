@@ -410,6 +410,16 @@
 .source-card-pick[hidden], .source-card-batch[hidden] { display: none; }
 .sub-source:has(.source-card-pick input:checked) { border-color: var(--accent); }
 .source-card-group-select { min-height: 30px; max-width: 170px; padding: 3px 24px 3px 6px; font-size: 11px; }
+.source-card-share-registry-filters, .source-card-coverage-controls { display: flex; min-width: 0; flex-wrap: wrap; align-items: end; gap: 8px; }
+.source-card-share-registry-filters > label, .source-card-coverage-controls > label { flex: 1 1 150px; min-width: 0; }
+.source-card-share-filter-chips { display: flex; min-width: 0; flex-wrap: wrap; gap: 6px; }
+.source-card-share-filter-chips .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.source-card-share-registry-filters [role="status"], .source-card-coverage-comparison [role="status"] { flex: 1 1 100%; }
+.source-card-coverage-comparison { margin: 8px 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-coverage-comparison > summary { min-height: 36px; cursor: pointer; font-weight: 700; }
+.source-card-coverage-comparison .source-card-history-period-results { margin-block: 8px; }
+.source-card-comparison-history :is(input, select), .source-card-health-trend-preset-sharing :is(input, select, textarea) { max-width: 100%; min-width: 0; }
+.source-card-comparison-history :is(p, dd), .source-card-health-trend-preset-sharing [role="region"] { overflow-wrap: anywhere; }
 .source-card-group .sub-source { margin: 0; }
 .source-card-move { min-height: 30px; padding: 4px 7px; font-size: 11px; }
 .sub-source[draggable="true"] { cursor: grab; }
