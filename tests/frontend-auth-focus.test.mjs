@@ -163,7 +163,7 @@ test('authentication overlay has a named modal dialog and traps keyboard and pro
   const view = fixture();
   view.showAuthMask();
   assert.equal(view.mask.hidden, false);
-  assert.equal(view.document.activeElement, view.password);
+  assert.equal(view.document.activeElement, view.username);
   assert.equal(view.main.inert, true);
   assert.equal(view.modalMask.inert, true);
   assert.equal(view.toastRoot.inert, true, 'an already-inert sibling remains inert while the dialog is open');
@@ -189,10 +189,10 @@ test('authentication overlay has a named modal dialog and traps keyboard and pro
   view.outside.focus();
   assert.equal(view.document.activeElement, view.submit, 'native focus cannot enter the inert background');
   view.dispatchDocument('focusin', { target: view.outside });
-  assert.equal(view.document.activeElement, view.password);
+  assert.equal(view.document.activeElement, view.username);
 
   view.showAuthMask();
-  assert.equal(view.document.activeElement, view.password, 'reopening an active authentication dialog restores its initial focus');
+  assert.equal(view.document.activeElement, view.username, 'reopening an active authentication dialog restores its initial focus');
 
   const escape = { key: 'Escape', defaultPrevented: false, prevented: false, preventDefault() {
     this.prevented = true;
@@ -222,7 +222,7 @@ test('setup authentication starts at the token and retains the normal login pass
   assert.equal(view.document.activeElement, view.setupToken);
   view.showAuthMask(false);
   assert.equal(view.setupRow.hidden, true);
-  assert.equal(view.document.activeElement, view.password);
+  assert.equal(view.document.activeElement, view.username);
 });
 
 test('setup Enter advances token to username to password without submitting early', () => {

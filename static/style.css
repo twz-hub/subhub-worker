@@ -696,6 +696,76 @@ body.light .detail-pre { background: var(--panel-strong); }
 .auth-form-logo svg { width: 44px; height: 44px; display: block; border-radius: 13px; }
 
 /* ---------------- 登录页 ---------------- */
+[hidden] { display: none !important; }
+
+body[data-auth-state="checking"] > :not(#authBootPanel):not(#authMask),
+body[data-auth-state="unavailable"] > :not(#authBootPanel):not(#authMask),
+body[data-auth-state="unauthenticated"] > :not(#authMask) {
+  visibility: hidden !important;
+}
+
+#panelTopbar[hidden], #panelShell[hidden], #authBootPanel[hidden] {
+  display: none !important;
+}
+
+.auth-boot-panel {
+  position: fixed;
+  z-index: 201;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: clamp(18px, 5vw, 42px);
+  background:
+    radial-gradient(700px 420px at 14% -6%, rgba(79, 124, 255, 0.16), transparent 62%),
+    radial-gradient(760px 480px at 95% 6%, rgba(34, 211, 238, 0.11), transparent 60%),
+    var(--bg);
+}
+.auth-boot-card {
+  width: min(440px, 100%);
+  padding: clamp(24px, 6vw, 40px);
+  border: 1px solid var(--border-strong);
+  border-radius: 22px;
+  background: linear-gradient(180deg, var(--panel-strong), var(--panel));
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.32);
+  text-align: center;
+}
+.auth-boot-mark {
+  width: 54px;
+  height: 54px;
+  margin: 0 auto 18px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 17px;
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel));
+  color: var(--accent-2);
+}
+.auth-boot-mark .ic { width: 26px; height: 26px; }
+.auth-boot-card h1 { margin: 0; font-size: 20px; font-weight: 800; }
+.auth-boot-card > p { margin: 10px 0 0; color: var(--text-dim); font-size: 13px; }
+.auth-boot-card #authBootMessage { min-height: 24px; }
+.auth-boot-card #authBootElapsed { min-height: 18px; font-size: 12px; color: var(--text-faint); }
+.auth-boot-panel[data-phase="checking"] .auth-boot-mark { animation: auth-check-pulse 1.8s ease-in-out infinite; }
+.auth-boot-network {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--panel) 85%, transparent);
+}
+.auth-boot-retry { width: 100%; margin-top: 18px; }
+.auth-boot-foot { font-size: 11.5px !important; color: var(--text-faint) !important; }
+
+@media (max-width: 420px) {
+  .auth-boot-panel { padding: 16px; }
+  .auth-boot-card { border-radius: 18px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .auth-boot-panel[data-phase="checking"] .auth-boot-mark { animation: none; }
+}
+@keyframes auth-check-pulse {
+  50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--accent) 9%, transparent); }
+}
+
 .auth-mask {
   position: fixed; inset: 0; z-index: 200;
   background:

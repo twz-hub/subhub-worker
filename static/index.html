@@ -18,7 +18,7 @@
 <link rel="stylesheet" href="/node-window.css">
 <link rel="stylesheet" href="/panel-account-switch.css">
 </head>
-<body>
+<body data-auth-state="checking">
 
 <!-- SVG 图标 sprite（feather 风格线性图标） -->
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -211,7 +211,19 @@
 
 <div class="bg-glow" aria-hidden="true"></div>
 
-<header class="topbar">
+<section class="auth-boot-panel" id="authBootPanel" aria-labelledby="authBootTitle">
+  <div class="auth-boot-card">
+    <span class="auth-boot-mark" aria-hidden="true"><svg class="ic"><use href="#t-shield-check"/></svg></span>
+    <h1 id="authBootTitle">正在检查登录状态</h1>
+    <p id="authBootMessage" role="status" aria-live="polite" aria-atomic="true">正在安全检查登录状态…</p>
+    <p class="auth-boot-elapsed" id="authBootElapsed" aria-live="off" hidden></p>
+    <p class="auth-boot-network" id="authBootNetwork" role="status" aria-live="polite" hidden></p>
+    <button class="btn btn-primary auth-boot-retry" id="authBootRetry" type="button" hidden>重新检查</button>
+    <p class="auth-boot-foot">验证完成前不会显示或加载面板内容。</p>
+  </div>
+</section>
+
+<header class="topbar" id="panelTopbar" hidden>
   <div class="topbar-inner">
     <div class="brand">
       <div class="logo">
@@ -257,7 +269,7 @@
   </div>
 </header>
 
-<main class="container">
+<main class="container" id="panelShell" hidden>
 
   <section class="page user-page" id="page-my-home" hidden></section>
   <section class="page user-page" id="page-my-nodes" hidden></section>
@@ -1181,6 +1193,7 @@
 <script defer src="/panel-preferences.js"></script>
 <script defer src="/panel-onboarding.js"></script>
 <script defer src="/panel-business-copy.js"></script>
+<script defer src="/auth-readiness.js"></script>
 <script defer src="/panel-i18n.js"></script>
 <script defer src="/node-detail.js"></script>
 <script defer src="/sub-links-ux.js"></script>
@@ -1192,6 +1205,5 @@
 <script defer src="/panel-accessibility.js"></script>
 <script defer src="/app.js"></script>
 <script defer src="/node-batch.js"></script>
-<script defer src="/mobile-ux.js"></script>
 </body>
 </html>
