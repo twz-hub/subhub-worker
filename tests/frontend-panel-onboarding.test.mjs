@@ -51,7 +51,7 @@ function fixture({ admin = true, snapshot = {} } = {}) {
     },
     setTimeout(callback) { callback(); },
   };
-  const context = { window, Blob, URL: window.URL, document: { body: parent, createElement: tag => {
+  const makeElement = tag => {
     const element = new ElementStub(tag);
     if (tag === 'a') {
       element.download = '';
@@ -59,7 +59,13 @@ function fixture({ admin = true, snapshot = {} } = {}) {
       element.remove = () => element.parentNode?.removeChild(element);
     }
     return element;
-  } },
+  };
+  const context = { window, Blob, URL: window.URL, document: { body: parent,
+    createElement: makeElement, createElementNS: (_namespace, tag) => makeElement(tag) },
+    localStorage: {
+      getItem() { assert.fail('onboarding statistics must not read localStorage'); },
+      setItem() { assert.fail('onboarding statistics must not write localStorage'); },
+    },
     fetch() { assert.fail('onboarding must not call fetch'); } };
   let statsLoads = 0;
   window.SubHubPanelDeferredAssets = { loadAsset: async name => {
@@ -84,6 +90,7 @@ function fixture({ admin = true, snapshot = {} } = {}) {
   });
   const root = onboarding.mount(parent);
   return {
+    window,
     onboarding,
     root,
     navigated,
@@ -233,6 +240,11 @@ test('session guide statistics load on demand, count actions and require an acce
   stats = view.onboarding.getSessionStats();
   assert.equal(stats.recommendations.wizard, 1);
   assert.equal(stats.navigationClicks, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(stats.trend.map(([event]) => event))), [
+    'start',
+    'action_wizard',
+    'nav',
+  ]);
 
   view.setState({ summaryLoaded: true, totalNodes: 4, loadedNodes: 4,
     visibleNodes: 4, hasFilters: false, nodesLoaded: true, subsLoaded: true, subsCount: 1 });
@@ -248,6 +260,17 @@ test('session guide statistics load on demand, count actions and require an acce
   const details = await view.openStats();
   assert.equal(view.statsLoads(), 1);
   assert.match(details.textContent, /不代表测活、导出或订阅同步已完成/);
+  const trendFigure = details.children[8];
+  const trendPlot = trendFigure.children[2];
+  const trendRows = trendFigure.children[3];
+  assert.equal(trendPlot.getAttribute('role'), 'img');
+  assert.equal(trendPlot.getAttribute('aria-labelledby'), 'panel-onboarding-trend-caption');
+  assert.equal(trendPlot.getAttribute('aria-describedby'), 'panel-onboarding-trend-summary');
+  assert.match(trendFigure.children[0].textContent, /库存就绪比例趋势/);
+  assert.match(trendFigure.children[1].textContent, /横轴为窗口内事件序号.*不代表测活/);
+  assert.equal(trendRows.children.length, 5);
+  assert.match(trendRows.textContent, /库存状态转为已就绪/);
+  assert.match(trendPlot.children.find(child => child.tagName === 'path' && child.getAttribute('stroke-width') === '2').getAttribute('d'), /^M /);
   const clear = details.children[5];
   clear.click();
   assert.match(view.root.textContent, /再次确认清除/);
@@ -259,6 +282,43 @@ test('session guide statistics load on demand, count actions and require an acce
   assert.equal(stats.guideStarts, 0);
   assert.equal(stats.completions, 0);
   assert.equal(stats.recommendations.wizard, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(stats.trend)), []);
+});
+
+test('session trend keeps only the latest 24 ordered snapshots', async () => {
+  const view = fixture({ snapshot: { totalNodes: 0, loadedNodes: 0, subsCount: 0 } });
+  const navigation = view.root.children[3].children[0];
+  for (let index = 0; index < 30; index++) navigation.click();
+
+  const stats = view.onboarding.getSessionStats();
+  assert.equal(stats.navigationClicks, 30);
+  assert.equal(stats.trend.length, 24);
+  assert.equal(stats.trend[0][0], 'nav');
+  assert.equal(stats.trend.at(-1)[0], 'nav');
+  assert.equal(stats.trend[0][1], 1);
+  assert.equal(stats.trend.at(-1)[1], 1);
+  assert.equal(stats.trend.at(-1)[2], 0);
+
+  const details = await view.openStats();
+  const figure = details.children[8];
+  assert.equal(figure.children[3].children.length, 24);
+  assert.deepEqual(figure.children[3].children.map(point => point.dataset.onboardingStatsTrendPoint),
+    Array.from({ length: 24 }, (_value, index) => String(index + 1)));
+  assert.match(figure.children[1].textContent, /最多 24 个/);
+  assert.match(figure.children[1].textContent, /当前 0\/1 次（0%）/);
+  assert.equal(figure.children[2].children.filter(child => child.tagName === 'circle').length, 24);
+
+  const noDenominatorDetails = new ElementStub('details');
+  view.window.SubHubPanelOnboardingStats.mount(noDenominatorDetails, {
+    authorized: () => true,
+    getStats: () => ({ guideStarts: 0, completions: 0, navigationClicks: 1,
+      recommendations: { refresh: 0, resetFilters: 0, wizard: 0 },
+      trend: [['nav', 0, 0]] }),
+  });
+  const noDenominatorFigure = noDenominatorDetails.children.at(-1);
+  assert.match(noDenominatorFigure.children[1].textContent, /当前 0\/0 次（暂无）/);
+  assert.equal(noDenominatorFigure.children[2].children.find(child => child.tagName === 'path' && child.getAttribute('stroke-width') === '2').getAttribute('d'), '');
+  assert.equal(noDenominatorFigure.children[2].children.filter(child => child.tagName === 'circle').length, 0);
 });
 
 test('session guide statistics reset on logout and remain memory-only', () => {
@@ -269,7 +329,11 @@ test('session guide statistics reset on logout and remain memory-only', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(view.onboarding.getSessionStats())), {
     guideStarts: 0, completions: 0, navigationClicks: 0,
     recommendations: { refresh: 0, resetFilters: 0, wizard: 0 },
+    trend: [],
   });
+  view.setAuth(true, 2);
+  view.onboarding.update();
+  assert.deepEqual(JSON.parse(JSON.stringify(view.onboarding.getSessionStats().trend.map(([event]) => event))), ['start']);
 });
 
 test('a pending statistics clear confirmation is discarded when the session epoch changes', async () => {
@@ -284,6 +348,8 @@ test('a pending statistics clear confirmation is discarded when the session epoc
   assert.doesNotMatch(details.textContent, /再次确认清除/);
   assert.equal(clear.disabled, false);
   assert.equal(view.onboarding.getSessionStats().guideStarts, 1);
+  assert.deepEqual(details.children[8].children[3].children.map(point => point.dataset.onboardingStatsTrendPoint), ['1']);
+  assert.match(details.children[8].children[3].textContent, /第 1 个事件：进入引导/);
 });
 
 test('session guide statistics export privacy-safe JSON and CSV without persistence or network access', async () => {

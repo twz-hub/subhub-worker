@@ -5933,6 +5933,11 @@
     backupExport.className = 'btn btn-ghost btn-sm';
     backupExport.dataset.sourceCardRead = 'share-template-backup-export';
     backupExport.textContent = '下载模板库 JSON';
+    const backupCopySelected = create('button');
+    backupCopySelected.type = 'button';
+    backupCopySelected.className = 'btn btn-ghost btn-sm';
+    backupCopySelected.dataset.sourceCardRead = 'share-template-backup-copy-selected';
+    backupCopySelected.textContent = '生成所选模板跨账号复制包';
     const backupName = create('label');
     backupName.textContent = '粘贴模板库备份 JSON';
     const backupInput = create('textarea');
@@ -6021,7 +6026,7 @@
     backupApply.dataset.sourceCardRead = 'share-template-backup-apply';
     backupApply.textContent = '确认恢复模板库';
     backupApply.disabled = true;
-    backupControls.append(backupExport, backupModeLabel, backupPreview, backupApply);
+    backupControls.append(backupCopySelected, backupExport, backupModeLabel, backupPreview, backupApply);
     const backupDiff = create('div');
     backupDiff.className = 'source-card-template-backup-diff';
     backupDiff.dataset.sourceCardRead = 'share-template-backup-diff';
@@ -6078,7 +6083,19 @@
     backupExportHistoryClear.className = 'btn btn-ghost btn-sm';
     backupExportHistoryClear.dataset.sourceCardRead = 'share-template-backup-export-history-clear';
     backupExportHistoryClear.textContent = '清除记录';
-    backupExportHistoryControls.append(backupExportHistoryRefresh, backupExportHistoryClear);
+    const backupExportHistoryDeleteSelected = create('button');
+    backupExportHistoryDeleteSelected.type = 'button';
+    backupExportHistoryDeleteSelected.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryDeleteSelected.dataset.sourceCardRead = 'share-template-backup-export-history-delete-selected';
+    backupExportHistoryDeleteSelected.textContent = '清除所选记录';
+    const backupExportHistoryCancelDelete = create('button');
+    backupExportHistoryCancelDelete.type = 'button';
+    backupExportHistoryCancelDelete.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryCancelDelete.dataset.sourceCardRead = 'share-template-backup-export-history-cancel-delete';
+    backupExportHistoryCancelDelete.textContent = '取消清理';
+    backupExportHistoryCancelDelete.hidden = true;
+    backupExportHistoryControls.append(backupExportHistoryRefresh, backupExportHistoryDeleteSelected,
+      backupExportHistoryCancelDelete, backupExportHistoryClear);
     const backupExportHistoryStatus = create('p');
     backupExportHistoryStatus.id = `source-card-template-export-history-status-${++groupSequence}`;
     backupExportHistoryStatus.dataset.sourceCardRead = 'share-template-backup-export-history-status';
@@ -6184,6 +6201,8 @@
     let backupExportHistorySnapshot;
     let backupExportHistoryWriteBlocked = false;
     let backupExportHistoryClearPending = false;
+    let backupExportHistorySelected = new Set();
+    let backupExportHistoryPendingDelete;
     let backupExportHistoryFeedback = '';
     let backupExportHistoryCountFilter = 'all';
     let backupExportHistoryWindowFilter = 'all';
@@ -6282,7 +6301,7 @@
       const now = Date.now();
       const days = Number(backupExportHistoryWindowFilter);
       const cutoff = backupExportHistoryWindowFilter === 'all' ? -Infinity : now - days * 86400000;
-      return backupExportHistoryEntries.filter(entry => {
+      return backupExportHistoryEntries.map((entry, index) => ({ entry, index })).filter(({ entry }) => {
         const count = entry.template_count;
         const countMatches = backupExportHistoryCountFilter === 'all' ||
           backupExportHistoryCountFilter === '1-3' && count >= 1 && count <= 3 ||
@@ -6303,9 +6322,30 @@
 
     function renderBackupExportHistory(message = '') {
       const filtered = filteredBackupExportHistory();
-      backupExportHistoryRows.replaceChildren(...filtered.map(entry => {
+      backupExportHistoryRows.replaceChildren(...filtered.map(({ entry, index }) => {
         const row = create('li');
-        row.textContent = `${entry.exported_at_utc.replace('T', ' ').replace('.000Z', ' UTC')} · 发起下载 ${entry.template_count} 个模板设置（不代表文件已保存）`;
+        const label = create('label');
+        const pick = create('input');
+        pick.type = 'checkbox';
+        pick.value = String(index);
+        pick.checked = backupExportHistorySelected.has(index);
+        pick.dataset.sourceCardRead = 'share-template-backup-export-history-pick';
+        pick.setAttribute('aria-label', `选择 ${entry.exported_at_utc.replace('T', ' ').replace('.000Z', ' UTC')} 的 ${entry.template_count} 个模板下载记录`);
+        pick.addEventListener('change', () => {
+          if (!current() || !pick.isConnected || !unchangedBackupExportHistory()) return;
+          if (pick.checked) backupExportHistorySelected.add(index);
+          else backupExportHistorySelected.delete(index);
+          backupExportHistoryPendingDelete = undefined;
+          backupExportHistoryClearPending = false;
+          backupExportHistoryFeedback = '';
+          renderBackupExportHistory();
+          Array.from(backupExportHistoryRows.querySelectorAll('[data-source-card-read="share-template-backup-export-history-pick"]'))
+            .find(input => input.value === String(index))?.focus();
+        });
+        const text = create('span');
+        text.textContent = `${entry.exported_at_utc.replace('T', ' ').replace('.000Z', ' UTC')} · 发起下载 ${entry.template_count} 个模板设置（不代表文件已保存）`;
+        label.append(pick, text);
+        row.appendChild(label);
         return row;
       }));
       const locked = !current() || !backupExportHistoryKey || backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked;
@@ -6317,11 +6357,52 @@
       backupExportHistoryRefresh.disabled = !current() || !backupExportHistoryKey;
       backupExportHistoryClear.disabled = locked || !backupExportHistoryEntries.length;
       backupExportHistoryClear.textContent = backupExportHistoryClearPending ? '再次确认清除记录' : '清除记录';
-      backupExportHistoryStatus.textContent = message || backupExportHistoryFeedback || (locked
+      backupExportHistoryDeleteSelected.disabled = locked || !backupExportHistorySelected.size;
+      backupExportHistoryDeleteSelected.textContent = backupExportHistoryPendingDelete
+        ? `再次确认清除 ${backupExportHistoryPendingDelete.indices.length} 条所选记录`
+        : `清除所选记录 (${backupExportHistorySelected.size})`;
+      backupExportHistoryCancelDelete.hidden = !backupExportHistoryPendingDelete;
+      backupExportHistoryCancelDelete.disabled = locked || !backupExportHistoryPendingDelete;
+      backupExportHistoryStatus.textContent = message || (backupExportHistoryPendingDelete
+        ? `将只清除已选 ${backupExportHistoryPendingDelete.indices.length} 条本机记录（包含筛选外已选项）；确认前不写入，Escape 可取消。`
+        : '') || backupExportHistoryFeedback || (locked
         ? '导出记录不可读取或账号不可用；不会覆盖未知内容。'
         : backupExportHistoryEntries.length
-          ? `筛选命中 ${filtered.length}/${backupExportHistoryEntries.length} 条本机下载发起记录；只含时间和数量。${filtered.length ? '' : '请调整筛选或清除筛选查看记录。'}清除记录会移除全部条目，包括筛选隐藏项。`
+          ? `筛选命中 ${filtered.length}/${backupExportHistoryEntries.length} 条本机下载发起记录；只含时间和数量。已选 ${backupExportHistorySelected.size} 条，选择跨筛选保留。${filtered.length ? '' : '请调整筛选或清除筛选查看记录。'}清除记录会移除全部条目，包括筛选隐藏项。`
           : `本机尚无下载发起记录；最多留存 ${REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT} 条，只含时间和数量。`);
+    }
+
+    function unchangedBackupExportHistory() {
+      let unchanged = false;
+      try {
+        unchanged = backupExportHistorySnapshot !== undefined &&
+          globalThis.localStorage.getItem(backupExportHistoryKey) === backupExportHistorySnapshot;
+      } catch {}
+      if (unchanged) return true;
+      readBackupExportHistory('其他标签页已更新下载记录；已重新读取，所选清理已取消。');
+      return false;
+    }
+
+    function writeBackupExportHistory(next, message) {
+      if (!current() || backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked ||
+          !unchangedBackupExportHistory()) return false;
+      try {
+        const serialized = JSON.stringify({ schema: REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA, entries: next });
+        if (!validBackupExportHistory(next) || utf8ByteLength(serialized) > REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE) throw new Error();
+        globalThis.localStorage.setItem(backupExportHistoryKey, serialized);
+        backupExportHistoryEntries = next;
+        backupExportHistorySnapshot = serialized;
+        backupExportHistorySelected.clear();
+        backupExportHistoryClearPending = false;
+        backupExportHistoryPendingDelete = undefined;
+        backupExportHistoryFeedback = message;
+        renderBackupExportHistory();
+        return true;
+      } catch {
+        backupExportHistoryFeedback = '下载记录清理失败；原本机记录保留。';
+        renderBackupExportHistory();
+        return false;
+      }
     }
 
     function readBackupExportHistory(message = '') {
@@ -6329,6 +6410,8 @@
       backupExportHistorySnapshot = undefined;
       backupExportHistoryWriteBlocked = false;
       backupExportHistoryClearPending = false;
+      backupExportHistorySelected.clear();
+      backupExportHistoryPendingDelete = undefined;
       backupExportHistoryFeedback = '';
       try {
         if (!backupExportHistoryKey) throw new Error();
@@ -6366,6 +6449,9 @@
         globalThis.localStorage.setItem(backupExportHistoryKey, serialized);
         backupExportHistoryEntries = next;
         backupExportHistorySnapshot = serialized;
+        backupExportHistorySelected.clear();
+        backupExportHistoryPendingDelete = undefined;
+        backupExportHistoryClearPending = false;
         backupExportHistoryFeedback = '已记录“下载已发起”；是否保存到磁盘由浏览器决定。';
         renderBackupExportHistory();
         return true;
@@ -6643,6 +6729,7 @@
       favorites.textContent = favoritesOnly ? '★ 仅看收藏' : '☆ 仅看收藏';
       list.disabled = locked || !visible.length;
       share.disabled = remove.disabled = favorite.disabled = locked || !entry;
+      backupCopySelected.disabled = locked || !entry;
       backupExport.disabled = locked;
       backupInput.disabled = backupMode.disabled = locked;
       backupPreview.disabled = locked || !backupInput.value.trim();
@@ -6795,6 +6882,28 @@
       } catch {
         backupStatus.textContent = '模板库备份下载失败，请检查浏览器下载权限后重试。';
       }
+    });
+    backupCopySelected.addEventListener('click', () => {
+      const entry = selected();
+      if (!current() || library.disabled || backupCopySelected.disabled || !entry || !unchangedLibrary()) return;
+      const portableEntry = {
+        name: entry.name,
+        template: entry.template,
+        ...(entry.favorite === undefined ? {} : { favorite: entry.favorite }),
+        ...(entry.group ? { group: entry.group } : {}),
+      };
+      backupInput.value = JSON.stringify({
+        schema: REPORT_TEMPLATE_BACKUP_SCHEMA,
+        version: 1,
+        entries: [portableEntry],
+      }, null, 2);
+      backupMode.value = 'merge-keep';
+      backupConflictChoices.clear();
+      resetBackupPreview();
+      backupStatus.textContent = `已生成仅含“${entry.name}”的跨账号复制包。请手动复制 JSON，在目标账号粘贴、预览并确认；没有读取或写入其它账号数据。`;
+      sync();
+      backupInput.focus();
+      backupInput.select?.();
     });
     backupInput.addEventListener('input', () => {
       resetBackupPreview();
@@ -6971,32 +7080,64 @@
       if (!current() || backupExportHistoryRefresh.disabled) return;
       readBackupExportHistory('已重新读取本机模板下载发起记录。');
     });
+    backupExportHistoryDeleteSelected.addEventListener('click', () => {
+      if (!current() || backupExportHistoryDeleteSelected.disabled || !backupExportHistorySelected.size ||
+          backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked || !unchangedBackupExportHistory()) return;
+      const indices = [...backupExportHistorySelected].filter(index => Number.isSafeInteger(index) &&
+        index >= 0 && index < backupExportHistoryEntries.length).sort((left, right) => left - right);
+      if (!indices.length) {
+        backupExportHistorySelected.clear();
+        renderBackupExportHistory('所选记录已不在当前列表；已取消清理。');
+        return;
+      }
+      const signature = JSON.stringify(indices);
+      if (!backupExportHistoryPendingDelete || backupExportHistoryPendingDelete.snapshot !== backupExportHistorySnapshot ||
+          backupExportHistoryPendingDelete.signature !== signature) {
+        backupExportHistoryPendingDelete = { snapshot: backupExportHistorySnapshot, indices, signature };
+        backupExportHistoryClearPending = false;
+        renderBackupExportHistory(`将只清除已选 ${indices.length} 条本机下载发起记录；筛选隐藏的未选记录保留。再次确认前不会写入。`);
+        backupExportHistoryDeleteSelected.focus();
+        return;
+      }
+      const pending = backupExportHistoryPendingDelete;
+      const selectedNow = [...backupExportHistorySelected].sort((left, right) => left - right);
+      if (pending.snapshot !== backupExportHistorySnapshot || pending.signature !== JSON.stringify(selectedNow) ||
+          !unchangedBackupExportHistory()) {
+        backupExportHistoryPendingDelete = undefined;
+        renderBackupExportHistory('记录或选择已变化；所选清理已取消，请重新核对。');
+        return;
+      }
+      const removed = new Set(pending.indices);
+      const next = backupExportHistoryEntries.filter((entry, index) => !removed.has(index));
+      writeBackupExportHistory(next, `已清除 ${removed.size} 条所选本机下载发起记录；已下载文件不会删除。`);
+      backupExportHistoryDeleteSelected.focus();
+    });
+    backupExportHistoryCancelDelete.addEventListener('click', () => {
+      if (!current() || !backupExportHistoryPendingDelete) return;
+      backupExportHistoryPendingDelete = undefined;
+      renderBackupExportHistory('已取消所选记录清理；本机记录未更改。');
+      backupExportHistoryDeleteSelected.focus();
+    });
+    backupExportHistory.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !backupExportHistoryPendingDelete) return;
+      event.preventDefault();
+      event.stopPropagation();
+      backupExportHistoryPendingDelete = undefined;
+      renderBackupExportHistory('已取消所选记录清理；本机记录未更改。');
+      backupExportHistoryDeleteSelected.focus();
+    });
     backupExportHistoryClear.addEventListener('click', () => {
       if (!current() || backupExportHistoryClear.disabled || backupExportHistorySnapshot === undefined ||
-          backupExportHistoryWriteBlocked) return;
+          backupExportHistoryWriteBlocked || !unchangedBackupExportHistory()) return;
       if (!backupExportHistoryClearPending) {
         backupExportHistoryClearPending = true;
+        backupExportHistoryPendingDelete = undefined;
         backupExportHistoryFeedback = '将清除全部本机下载发起记录，包括筛选隐藏项；再次确认清除前不会写入。';
         renderBackupExportHistory();
         backupExportHistoryClear.focus();
         return;
       }
-      try {
-        if (globalThis.localStorage.getItem(backupExportHistoryKey) !== backupExportHistorySnapshot) {
-          readBackupExportHistory('其他标签页已更新下载记录；已重新读取，清除已取消。');
-          return;
-        }
-        const serialized = JSON.stringify({ schema: REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA, entries: [] });
-        globalThis.localStorage.setItem(backupExportHistoryKey, serialized);
-        backupExportHistoryEntries = [];
-        backupExportHistorySnapshot = serialized;
-        backupExportHistoryClearPending = false;
-        backupExportHistoryFeedback = '已清除本机下载发起记录；已下载的文件不会删除。';
-        renderBackupExportHistory();
-      } catch {
-        backupExportHistoryFeedback = '下载记录清除失败；原本机记录保留。';
-        renderBackupExportHistory();
-      }
+      if (writeBackupExportHistory([], '已清除本机下载发起记录；已下载的文件不会删除。')) backupExportHistoryClear.focus();
     });
 
     function save(template) {
@@ -7173,6 +7314,7 @@
     ]);
     const [stateFilterLabel, stateFilter] = registryFilter('state-filter', '状态', [
       ['all', '全部状态'], ['active', '本机有效'], ['inactive', '本机已停用'],
+      ['reminder-set', '已设本机到期提醒'], ['reminder-due', '提醒日期已到'], ['reminder-upcoming', '7 日内提醒'],
     ]);
     const [sortFilterLabel, sortFilter] = registryFilter('sort', '排序', [
       ['saved', '收录顺序'], ['newest', '最近收录'], ['name', '备注名称'],
@@ -7520,8 +7662,20 @@
     const shareExpiryNotice = create('p');
     shareExpiryNotice.className = 'source-card-share-expiry-notice';
     shareExpiryNotice.dataset.sourceCardRead = 'share-registry-expiry-notice';
+    shareExpiryNotice.id = `source-card-share-expiry-status-${++groupSequence}`;
     shareExpiryNotice.setAttribute('role', 'status');
     shareExpiryNotice.setAttribute('aria-live', 'polite');
+    const shareExpiryControls = create('div');
+    shareExpiryControls.className = 'source-card-share-expiry-controls';
+    const shareExpiryDateLabel = create('label');
+    shareExpiryDateLabel.textContent = '本机到期提醒日期（UTC）';
+    const shareExpiryDate = create('input');
+    shareExpiryDate.type = 'date';
+    shareExpiryDate.className = 'input';
+    shareExpiryDate.dataset.sourceCardRead = 'share-registry-expiry-date';
+    shareExpiryDate.setAttribute('aria-describedby', shareExpiryNotice.id);
+    shareExpiryDateLabel.appendChild(shareExpiryDate);
+    shareExpiryControls.appendChild(shareExpiryDateLabel);
     const codeLabel = create('label');
     codeLabel.textContent = '所选分享码';
     const codeView = create('textarea');
@@ -7768,6 +7922,8 @@
     let entries = [];
     let snapshot;
     let pending = '';
+    let pendingLocalExpiry = '';
+    let expirySelectionName = null;
     let pendingOldShareAction = '';
     let filterViewEntries = [];
     let filterViewSnapshot;
@@ -7863,6 +8019,8 @@
           ? `已仅在本机恢复“${entry.name}”；接收方副本仍独立可用。`
           : `已仅在本机停用“${entry.name}”；接收方已取得的副本仍可使用，没有服务端撤回操作。`, [activityEvent(action, entry)]);
     });
+    const expirySave = makeButton('expiry-save', '设置本机提醒日期', () => saveLocalExpiry(false));
+    const expiryClear = makeButton('expiry-clear', '清除本机提醒日期', () => saveLocalExpiry(true));
     const remove = makeButton('delete', '删除所选', () => {
       const entry = selected();
       if (!ready(remove) || !entry) return;
@@ -7914,19 +8072,26 @@
         : action === 'group' ? groupAssign : action === 'ungroup' ? groupClear : bulkDelete).focus();
     });
     panel.append(summary, help, nameLabel, listLabel, filters, distribution, bulkSelection, renameRules, controls,
-      codeLabel, shareExpiryNotice, status, activity);
+      codeLabel, shareExpiryNotice, shareExpiryControls, status, activity);
     name.addEventListener('input', () => sync());
 
     function validate(value) {
       return Array.isArray(value) && value.length <= REPORT_SHARE_REGISTRY_LIMIT &&
-        value.every(entry => entry && ['code,inactive,name,saved_at_utc,source', 'code,group,inactive,name,saved_at_utc,source']
+        value.every(entry => entry && [
+          'code,inactive,name,saved_at_utc,source',
+          'code,group,inactive,name,saved_at_utc,source',
+          'code,inactive,local_expiry_date_utc,name,saved_at_utc,source',
+          'code,group,inactive,local_expiry_date_utc,name,saved_at_utc,source',
+        ]
           .includes(Object.keys(entry).sort().join(',')) &&
           typeof entry.name === 'string' && entry.name === safeReportTemplateName(entry.name) && entry.name.length <= 40 &&
           ['sent', 'received'].includes(entry.source) && typeof entry.code === 'string' &&
           entry.code.length <= REPORT_TEMPLATE_SHARE_LIMIT && Boolean(parseReportTemplateShareCode(entry.code)) &&
           (entry.group === undefined || typeof entry.group === 'string' && safeReportTemplateName(entry.group) === entry.group && entry.group.length <= 40) &&
           typeof entry.saved_at_utc === 'string' && Number.isFinite(Date.parse(entry.saved_at_utc)) &&
-          new Date(entry.saved_at_utc).toISOString() === entry.saved_at_utc && typeof entry.inactive === 'boolean') &&
+          new Date(entry.saved_at_utc).toISOString() === entry.saved_at_utc && typeof entry.inactive === 'boolean' &&
+          (entry.local_expiry_date_utc === undefined || typeof entry.local_expiry_date_utc === 'string' &&
+            Number.isFinite(registryDateValue(entry.local_expiry_date_utc)))) &&
         new Set(value.map(entry => entry.name.toLocaleLowerCase())).size === value.length;
     }
 
@@ -8417,6 +8582,29 @@
         : ` 本机已收录 ${days} 天；收录时间不代表代码有效期。`;
     }
 
+    function shareRegistryExpiryState(entry, now = Date.now()) {
+      const date = entry?.local_expiry_date_utc;
+      if (!date) return 'unset';
+      const timestamp = registryDateValue(date);
+      if (!Number.isFinite(timestamp) || !Number.isFinite(now)) return 'invalid';
+      const today = Date.parse(`${new Date(now).toISOString().slice(0, 10)}T00:00:00.000Z`);
+      const days = Math.floor((timestamp - today) / DAY);
+      if (days < 0) return 'past';
+      if (days === 0) return 'today';
+      if (days <= 7) return 'upcoming';
+      return 'future';
+    }
+
+    function shareRegistryExpiryDescription(entry) {
+      if (!entry?.local_expiry_date_utc) return '未设置本机提醒日期。';
+      const state = shareRegistryExpiryState(entry);
+      const date = entry.local_expiry_date_utc;
+      if (state === 'past') return `本机提醒日期 ${date} UTC 已过；这不是服务端到期状态，分享码仍可能有效。`;
+      if (state === 'today') return `本机提醒日期为今天（${date} UTC）；请向发送方核实，分享码仍可能有效。`;
+      if (state === 'upcoming') return `本机提醒日期为 ${date} UTC（7 日内）；这是提醒，不会使分享码失效。`;
+      return `本机提醒日期为 ${date} UTC；不会限制复制或远端使用。`;
+    }
+
     function applyRegistryDateWindow(value) {
       if (value === 'custom') {
         dateWindow.value = value;
@@ -8453,7 +8641,7 @@
       const valid = !Number.isNaN(from) && !Number.isNaN(to) && !reversed && validTemplate &&
         ['all', '7d', '30d', 'custom'].includes(dateWindow.value) &&
         ['all', 'sent', 'received'].includes(sourceFilter.value) &&
-        ['all', 'active', 'inactive'].includes(stateFilter.value) &&
+        ['all', 'active', 'inactive', 'reminder-set', 'reminder-due', 'reminder-upcoming'].includes(stateFilter.value) &&
         ['all', 'selected', 'unselected'].includes(selectionFilter.value) &&
         (groupFilter.value === 'all' || groupFilter.value === '' ||
           safeReportTemplateName(groupFilter.value) === groupFilter.value && groupFilter.value.length <= 40) &&
@@ -8476,9 +8664,18 @@
       const matches = entry => !words.length || (searchMode.value === 'all'
         ? words.every(word => entry.name.toLocaleLowerCase().includes(word))
         : words.some(word => entry.name.toLocaleLowerCase().includes(word)));
+      const matchesState = entry => {
+        const expiryState = shareRegistryExpiryState(entry);
+        if (stateFilter.value === 'active') return !entry.inactive;
+        if (stateFilter.value === 'inactive') return entry.inactive;
+        if (stateFilter.value === 'reminder-set') return Boolean(entry.local_expiry_date_utc);
+        if (stateFilter.value === 'reminder-due') return ['past', 'today'].includes(expiryState);
+        if (stateFilter.value === 'reminder-upcoming') return ['today', 'upcoming'].includes(expiryState);
+        return true;
+      };
       let visible = entries.filter(entry => matches(entry) &&
         (sourceFilter.value === 'all' || entry.source === sourceFilter.value) &&
-        (stateFilter.value === 'all' || (stateFilter.value === 'inactive') === entry.inactive) &&
+        matchesState(entry) &&
         (criteria.selection === 'all' || (criteria.selection === 'selected') === bulkSelectionState.has(entry.name)) &&
         (groupFilter.value === 'all' || (entry.group || '') === groupFilter.value) &&
         (criteria.template === 'all' || registryTemplate(entry) === criteria.template) &&
@@ -8658,7 +8855,7 @@
       const to = filters.to_date_utc === '' ? null : registryDateValue(filters.to_date_utc);
       const group = legacy ? 'all' : filters.group;
       return ['all', 'sent', 'received'].includes(filters.source) &&
-        ['all', 'active', 'inactive'].includes(filters.state) &&
+        ['all', 'active', 'inactive', 'reminder-set', 'reminder-due', 'reminder-upcoming'].includes(filters.state) &&
         (filters.template === 'all' || REPORT_TEMPLATES.has(filters.template)) &&
         typeof group === 'string' && group.length <= 40 &&
         (group === 'all' || group === '' || safeReportTemplateName(group) === group) &&
@@ -8706,7 +8903,8 @@
 
     function describeFilterView(filters) {
       const source = { all: '全部来源', sent: '本机生成', received: '收到的' }[filters.source];
-      const state = { all: '全部状态', active: '本机有效', inactive: '本机停用' }[filters.state];
+      const state = { all: '全部状态', active: '本机有效', inactive: '本机停用', 'reminder-set': '已设本机到期提醒',
+        'reminder-due': '提醒日期已到', 'reminder-upcoming': '7 日内提醒' }[filters.state];
       const template = filters.template === 'all' ? '全部模板' : REPORT_TEMPLATES.get(filters.template)?.label || '无效模板';
       const group = filters.group === undefined || filters.group === 'all' ? '全部分组'
         : filters.group === '' ? '未分组' : filters.group;
@@ -8726,7 +8924,8 @@
       const pretty = (key, value) => {
         const options = {
           source: { all: '全部来源', sent: '本机生成', received: '收到的' },
-          state: { all: '全部状态', active: '本机有效', inactive: '本机停用' },
+          state: { all: '全部状态', active: '本机有效', inactive: '本机停用', 'reminder-set': '已设本机到期提醒',
+            'reminder-due': '提醒日期已到', 'reminder-upcoming': '7 日内提醒' },
           template: { all: '全部模板', ...Object.fromEntries([...REPORT_TEMPLATES].map(([id, item]) => [id, item.label])) },
           group: { all: '全部分组', '': '未分组' },
           selection: { all: '全部选择范围', selected: '仅已选', unselected: '仅未选' },
@@ -9203,6 +9402,21 @@
       preview.textContent = pendingOldShareAction === `preview:${entry?.name || ''}` ? '再次确认预览旧分享码' : '重新载入并预览';
       deactivate.disabled = remove.disabled = !entry || !current();
       deactivate.textContent = entry?.inactive ? '本机重新启用' : '本机停用';
+      if (expirySelectionName !== (entry?.name || '')) {
+        expirySelectionName = entry?.name || '';
+        shareExpiryDate.value = entry?.local_expiry_date_utc || '';
+        pendingLocalExpiry = '';
+      }
+      const expiryTimestamp = shareExpiryDate.value ? registryDateValue(shareExpiryDate.value) : null;
+      const expiryDateValid = Number.isFinite(expiryTimestamp);
+      const pendingExpiryDate = pendingLocalExpiry ? JSON.parse(pendingLocalExpiry)[2] : undefined;
+      shareExpiryDate.disabled = locked || !entry;
+      shareExpiryDate.setAttribute('aria-invalid', String(Boolean(shareExpiryDate.value) && !expiryDateValid));
+      expirySave.disabled = locked || !entry || !expiryDateValid || shareExpiryDate.value === (entry.local_expiry_date_utc || '');
+      expirySave.textContent = pendingLocalExpiry && pendingExpiryDate !== ''
+        ? '再次确认设置提醒日期' : '设置本机提醒日期';
+      expiryClear.disabled = locked || !entry || !entry.local_expiry_date_utc;
+      expiryClear.textContent = pendingLocalExpiry && pendingExpiryDate === '' ? '再次确认清除提醒日期' : '清除本机提醒日期';
       codeView.value = entry?.code || '';
       bulkDelete.disabled = locked || !filterState || !selectedEntries.length;
       bulkDelete.textContent = pendingBulk?.action === 'delete' ? '确认批量删除所选' : '批量删除所选';
@@ -9219,8 +9433,8 @@
       renderDistribution();
       bulkSelectionStatus.textContent = `当前筛选显示 ${filteredEntries().length}/${entries.length} 项；已选 ${bulkSelectionState.size} 项（含可能隐藏的已选项）。停用仅限本机，不会撤回已分享代码。`;
       shareExpiryNotice.textContent = entry
-        ? `本机收录：${shareRegistryAgePrompt(entry).trim()}模板码是可复制的配置文本，不含服务器端有效期或撤回能力。`
-        : '模板码是可复制的配置文本；本机收录时间只说明本机保存了多久，不能证明对方是否已过期。';
+        ? `本机收录：${shareRegistryAgePrompt(entry).trim()}${shareRegistryExpiryDescription(entry)}模板码仍是可复制的配置文本；本机提醒不会设置服务器端有效期或撤回副本。`
+        : '模板码是可复制的配置文本；本机收录时间只说明本机保存了多久，不能证明对方是否已过期。本机日期仅用于提醒。';
       status.textContent = locked ? '本机分享码库不可用；原数据保留且不会被覆盖。' : !filterState
         ? '筛选条件无效（日期范围无效、模板类型或过滤值无效）；修正或清除条件后才能查看和批量操作。' : message ||
         (entry ? `${entry.source === 'sent' ? '本机生成' : '收到'} · ${new Date(entry.saved_at_utc).toISOString().replace('T', ' ').replace('.000Z', ' UTC')} · ${entry.inactive ? '本机已停用' : '本机有效'}${pendingOldShareAction ? ' · 已要求再次确认旧码操作' : ''}`
@@ -9233,6 +9447,7 @@
       const options = selectedEntry && !visible.includes(selectedEntry) ? [selectedEntry, ...visible] : visible;
       list.replaceChildren(...[['', visible.length ? '选择分享码' : entries.length ? '筛选无匹配项' : '暂无分享码'], ...options.map(entry => [entry.name,
         `${entry.inactive ? '已停用' : '有效'} · ${entry.source === 'sent' ? '本机生成' : '收到'} · ${entry.name}` +
+          (entry.local_expiry_date_utc ? ` · 本机提醒 ${entry.local_expiry_date_utc} UTC · ${shareRegistryExpiryState(entry)}` : '') +
           (shareRegistryAgeDays(entry) >= REPORT_SHARE_AGE_NOTICE_DAYS ? ` · 留存 ${shareRegistryAgeDays(entry)} 天（需核实，非到期判断）` : '') +
           `${!visible.includes(entry) ? '（已选，筛选外）' : ''}`])].map(([value, label]) => {
         const option = create('option');
@@ -9691,6 +9906,8 @@
         snapshot = undefined;
       }
       pending = '';
+      pendingLocalExpiry = '';
+      expirySelectionName = null;
       pendingOldShareAction = '';
       pendingRename = null;
       readFilterViews();
@@ -9700,6 +9917,7 @@
 
     function save(next, selection, message, activityEvents = []) {
       pending = '';
+      pendingLocalExpiry = '';
       const serialized = JSON.stringify({ schema: REPORT_SHARE_REGISTRY_SCHEMA, entries: next });
       if (!validate(next) || serialized.length > REPORT_SHARE_REGISTRY_SIZE) {
         sync('分享码库超出容量或数据无效，原存档保持不变。');
@@ -9722,6 +9940,66 @@
       return true;
     }
 
+    function saveLocalExpiry(clear) {
+      const button = clear ? expiryClear : expirySave;
+      const entry = selected();
+      if (!ready(button) || !entry || !unchangedSnapshot()) return;
+      const date = clear ? '' : shareExpiryDate.value;
+      const timestamp = date ? registryDateValue(date) : null;
+      if (!clear && !Number.isFinite(timestamp)) {
+        shareExpiryDate.setAttribute('aria-invalid', 'true');
+        shareExpiryNotice.textContent = '请输入有效的 UTC 日期；该日期只作本机提醒，不会使代码失效。';
+        shareExpiryDate.focus();
+        return;
+      }
+      const currentDate = entry.local_expiry_date_utc || '';
+      if (date === currentDate) {
+        pendingLocalExpiry = '';
+        sync(date ? shareRegistryExpiryDescription(entry) : '该分享码尚未设置本机提醒日期。');
+        return;
+      }
+      const signature = JSON.stringify([snapshot, entry.name, date]);
+      if (pendingLocalExpiry !== signature) {
+        pendingLocalExpiry = signature;
+        pending = '';
+        sync(clear
+          ? `将清除“${entry.name}”的本机提醒日期；分享码本身和远端副本不变。再次确认后写入。`
+          : `将为“${entry.name}”记录 ${date} UTC 的本机提醒日期；这不代表服务端有效期或撤回。再次确认后写入。`);
+        button.focus();
+        return;
+      }
+      if (!unchangedSnapshot() || signature !== JSON.stringify([snapshot, entry.name, date])) {
+        pendingLocalExpiry = '';
+        sync('本机列表或提醒日期已变化；修改已取消，请重新核对。');
+        return;
+      }
+      const next = entries.map(item => {
+        if (item !== entry) return item;
+        const updated = { ...item };
+        if (clear) delete updated.local_expiry_date_utc;
+        else updated.local_expiry_date_utc = date;
+        return updated;
+      });
+      pendingLocalExpiry = '';
+      const message = clear
+        ? `已清除“${entry.name}”的本机提醒日期；分享码仍可在远端使用。`
+        : `已设置“${entry.name}”的本机提醒日期为 ${date} UTC；这不会限制复制或远端使用。`;
+      if (save(next, entry.name, message)) shareExpiryDate.focus();
+    }
+
+    shareExpiryDate.addEventListener('input', () => {
+      if (!current() || shareExpiryDate.disabled) return;
+      pendingLocalExpiry = '';
+      const valid = !shareExpiryDate.value || Number.isFinite(registryDateValue(shareExpiryDate.value));
+      shareExpiryDate.setAttribute('aria-invalid', String(!valid));
+      sync(valid ? '提醒日期草稿尚未保存；保存后仍只作本机提醒。' : 'UTC 日期无效，请修正后再保存。');
+    });
+    shareExpiryDate.addEventListener('change', () => {
+      if (!current() || shareExpiryDate.disabled) return;
+      pendingLocalExpiry = '';
+      sync('提醒日期草稿尚未保存；保存后仍只作本机提醒。');
+    });
+
     list.addEventListener('change', () => {
       if (!ready(list)) return;
       let unchanged = false;
@@ -9731,15 +10009,23 @@
         return;
       }
       pending = '';
+      pendingLocalExpiry = '';
       name.value = selected()?.name || '';
       sync();
     });
     name.addEventListener('input', () => { pending = ''; sync(); });
     panel.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || event.isComposing || (!pending && !pendingBulk && !pendingFilterViewDelete &&
-          !pendingFilterViewUpdate && !pendingFilterViewTransfer && !pendingFilterViewBundle)) return;
+          !pendingFilterViewUpdate && !pendingFilterViewTransfer && !pendingFilterViewBundle && !pendingLocalExpiry)) return;
       event.preventDefault();
       event.stopPropagation();
+      if (pendingLocalExpiry) {
+        pendingLocalExpiry = '';
+        pending = '';
+        sync('已取消本机提醒日期变更；分享码列表未修改。');
+        expirySave.focus();
+        return;
+      }
       if (pendingFilterViewBundle) {
         pendingFilterViewBundle = null;
         filterViewBundleMessage = '已取消多视图迁移包预览；本机存档未改变。';

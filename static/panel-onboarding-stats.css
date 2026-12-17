@@ -20,5 +20,13 @@
 .onboarding-stats-list { display: grid; gap: 4px; margin: 0; padding-inline-start: 20px; }
 .onboarding-stat-row, .onboarding-stats-status { color: var(--muted, var(--text-dim)); font-size: .82rem; line-height: 1.5; overflow-wrap: anywhere; }
 .onboarding-stats-status { margin: 0; }
+.onboarding-stats-trend { display: grid; gap: 6px; min-width: 0; margin: 8px 0 0; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface, transparent); }
+.onboarding-stats-trend-caption { color: var(--text); font-weight: 600; }
+.onboarding-stats-trend-summary { margin: 0; color: var(--muted, var(--text-dim)); font-size: .8rem; line-height: 1.5; overflow-wrap: anywhere; }
+.onboarding-stats-trend svg { display: block; width: min(100%, 36rem); height: auto; min-height: 68px; overflow: visible; color: var(--accent); }
+.onboarding-stats-trend svg text { fill: var(--text-dim); font-size: 9px; }
+.onboarding-stats-trend-points { display: grid; gap: 4px; max-height: 12rem; margin: 0; padding-inline-start: 22px; overflow: auto; }
+.onboarding-stats-trend-point { color: var(--muted, var(--text-dim)); font-size: .78rem; line-height: 1.45; overflow-wrap: anywhere; }
+.onboarding-stats-trend :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 .onboarding-stats .btn { min-height: 44px; }
 .onboarding-stats :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }

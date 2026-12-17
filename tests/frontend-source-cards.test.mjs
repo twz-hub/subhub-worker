@@ -1522,6 +1522,50 @@ test('report share registry manages issued codes locally and makes clear that lo
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(copied, [code]);
   assert.match(reader.control('share-registry-status').textContent, /这不是到期判定/);
+
+  const expiryDate = reader.control('share-registry-expiry-date');
+  const reminderDate = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+  expiryDate.value = reminderDate;
+  expiryDate.dispatch('input');
+  const saveExpiry = reader.control('share-registry-expiry-save');
+  const registryBeforeExpiry = storage.get(registryKey);
+  saveExpiry.click();
+  assert.equal(storage.get(registryKey), registryBeforeExpiry, 'the first click only previews the local reminder change');
+  assert.match(reader.control('share-registry-status').textContent, /本机提醒日期.*再次确认/);
+  saveExpiry.click();
+  stored = JSON.parse(storage.get(registryKey));
+  assert.equal(stored.entries[0].local_expiry_date_utc, reminderDate);
+  assert.equal(stored.entries[0].code, code);
+  assert.equal(stored.entries[0].inactive, false);
+  assert.match(reader.control('share-registry-expiry-notice').textContent, /本机提醒日期.*7 日内.*不会使分享码失效/);
+  assert.match(reader.control('share-registry-list').children[1].textContent, /本机提醒 .* UTC · upcoming/);
+  view.api.update(box, [{ id: 'private-source', group: '工作组' }], { user: 'bob' });
+  view.button('json').click();
+  await reader.read(view.files.at(-1).blob);
+  const bobRegistryKey = `subhub.report-share-registry.v1.${accountKey('bob')}`;
+  assert.equal(storage.has(bobRegistryKey), false, 'expiry metadata must not cross account storage boundaries');
+  view.api.update(box, [{ id: 'private-source', group: '工作组' }], { user: 'alice' });
+  view.button('json').click();
+  await reader.read(view.files.at(-1).blob);
+  const restoredRegistryList = reader.control('share-registry-list');
+  restoredRegistryList.value = '早班模板';
+  restoredRegistryList.dispatch('change');
+  assert.equal(reader.control('share-registry-expiry-date').value, reminderDate);
+  const expiryState = reader.control('share-registry-state-filter');
+  expiryState.value = 'reminder-upcoming';
+  expiryState.dispatch('change');
+  assert.equal(reader.control('share-registry-choices').querySelectorAll('input').length, 1);
+  expiryState.value = 'all';
+  expiryState.dispatch('change');
+
+  const clearExpiry = reader.control('share-registry-expiry-clear');
+  clearExpiry.click();
+  assert.match(reader.control('share-registry-status').textContent, /将清除.*本机提醒日期/);
+  clearExpiry.click();
+  stored = JSON.parse(storage.get(registryKey));
+  assert.equal(Object.hasOwn(stored.entries[0], 'local_expiry_date_utc'), false);
+  assert.equal(stored.entries[0].code, code);
+
   reader.control('share-registry-preview').click();
   assert.equal(reader.control('share-registry-expiry-notice').textContent.includes('31 天'), true);
   reader.control('share-registry-preview').click();
@@ -1544,8 +1588,9 @@ test('report share registry manages issued codes locally and makes clear that lo
 
   stored = JSON.parse(storage.get(registryKey));
   storage.set(registryKey, JSON.stringify({ schema: stored.schema, entries: [{ ...stored.entries[0], name: '外部更新' }] }));
-  name.value = '本地改名';
-  name.dispatch('input');
+  const currentName = reader.control('share-registry-name');
+  currentName.value = '本地改名';
+  currentName.dispatch('input');
   reader.control('share-registry-rename').click();
   assert.match(reader.control('share-registry-status').textContent, /其他标签页更新/);
   assert.deepEqual(reader.control('share-registry-list').children.map(option => option.value), ['', '外部更新']);
@@ -3021,6 +3066,43 @@ test('template library backup exports only portable settings and restores with e
   assert.equal(stored.moves, undefined);
 });
 
+test('single template transfer package copies only one portable entry across isolated accounts', async () => {
+  const { view, reader, control, switchUser, stored, storage } = await templateLibraryFixture([
+    { name: '跨账号日报', template: 'summary', favorite: true, group: '运营组' },
+    { name: '另一个私用模板', template: 'risk' },
+  ]);
+  const aliceBefore = stored();
+  const library = control('library');
+  library.value = '跨账号日报';
+  library.dispatch('change');
+  control('backup-copy-selected').click();
+
+  const packageText = control('backup-input').value;
+  const portable = JSON.parse(packageText);
+  assert.equal(portable.schema, 'subhub.report-template-library-backup.v1');
+  assert.equal(portable.version, 1);
+  assert.deepEqual(portable.entries, [{ name: '跨账号日报', template: 'summary', favorite: true, group: '运营组' }]);
+  assert.doesNotMatch(packageText, /alice|报告内容|另一个私用模板/);
+  assert.match(control('backup-status').textContent, /目标账号粘贴、预览并确认/);
+
+  switchUser('bob');
+  view.button('json').click();
+  await reader.read(view.files.at(-1).blob);
+  const bobKey = 'subhub.report-template-library.v1.11e8lhw';
+  assert.equal(storage.has(bobKey), false);
+  const input = control('backup-input');
+  input.value = packageText;
+  input.dispatch('input');
+  assert.equal(input.disabled, false, control('backup-status').textContent);
+  assert.equal(control('backup-preview').disabled, false, control('backup-status').textContent);
+  control('backup-preview').click();
+  assert.match(control('backup-diff').textContent, /跨账号日报.*新增/);
+  assert.equal(storage.has(bobKey), false, 'preview must not write the target account');
+  control('backup-apply').click();
+  assert.deepEqual(JSON.parse(storage.get(bobKey)).entries, portable.entries);
+  assert.deepEqual(stored(), aliceBefore, 'the source account remains unchanged');
+});
+
 test('template backup rejects malformed, over-capacity and stale restores without overwriting local updates', async () => {
   const { control, localStorage, view } = await templateLibraryFixture([{ name: '本机模板', template: 'risk' }]);
   const key = 'subhub.report-template-library.v1.11ht1wn';
@@ -3204,6 +3286,52 @@ test('template backup export history filters only the visible list and reset pre
   assert.match(control('backup-export-history-status').textContent, /包括筛选隐藏项/);
   clear.click();
   assert.deepEqual(JSON.parse(localStorage.getItem(historyKey)).entries, []);
+});
+
+test('template export history removes selected records only after a snapshot-bound confirmation', async () => {
+  const { control, localStorage, view } = await templateLibraryFixture([{ name: '本机模板', template: 'risk' }]);
+  const historyKey = 'subhub.report-template-library-export-history.v1.11ht1wn';
+  const records = { schema: 'subhub.report-template-library-export-history.v1', entries: [
+    { exported_at_utc: '2026-12-17T10:00:00.000Z', template_count: 2 },
+    { exported_at_utc: '2026-12-16T10:00:00.000Z', template_count: 5 },
+    { exported_at_utc: '2026-12-15T10:00:00.000Z', template_count: 1 },
+  ] };
+  localStorage.setItem(historyKey, JSON.stringify(records));
+  control('backup-export-history-refresh').click();
+  const historyRows = control('backup-export-history-list');
+  const queryAll = historyRows.querySelectorAll.bind(historyRows);
+  historyRows.querySelectorAll = selector => {
+    const nodes = queryAll(selector);
+    const nodeList = {
+      length: nodes.length,
+      item: index => nodes[index] ?? null,
+      forEach: (callback, thisArg) => nodes.forEach(callback, thisArg),
+      [Symbol.iterator]: function* () { yield* nodes; },
+    };
+    nodes.forEach((node, index) => Object.defineProperty(nodeList, index, { value: node, enumerable: true }));
+    return nodeList;
+  };
+  let picks = control('backup-export-history-list').querySelectorAll('[data-source-card-read="share-template-backup-export-history-pick"]');
+  picks[0].checked = true;
+  picks[0].dispatch('change');
+  assert.equal(view.document.activeElement?.value, '0', 'focus returns to the equivalent checkbox after rerender');
+  picks = control('backup-export-history-list').querySelectorAll('[data-source-card-read="share-template-backup-export-history-pick"]');
+  picks[2].checked = true;
+  picks[2].dispatch('change');
+  assert.match(control('backup-export-history-status').textContent, /已选 2 条，选择跨筛选保留/);
+
+  const count = control('backup-export-history-count');
+  count.value = '4-8';
+  count.dispatch('change');
+  assert.equal(control('backup-export-history-list').children.length, 1);
+  const original = localStorage.getItem(historyKey);
+  const remove = control('backup-export-history-delete-selected');
+  remove.click();
+  assert.equal(localStorage.getItem(historyKey), original);
+  assert.match(control('backup-export-history-status').textContent, /只清除已选 2 条.*确认前不会写入/);
+  remove.click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(historyKey)).entries, [records.entries[1]]);
+  assert.match(control('backup-export-history-status').textContent, /已清除 2 条.*已下载文件不会删除/);
 });
 
 test('template filter presets persist named filters, apply group and favorite state, and protect cross-tab edits', async () => {

@@ -39,7 +39,7 @@
 
   function createStats() {
     return { guideStarts: 0, completions: 0, navigationClicks: 0,
-      recommendations: { refresh: 0, resetFilters: 0, wizard: 0 } };
+      recommendations: { refresh: 0, resetFilters: 0, wizard: 0 }, trend: [] };
   }
 
   function resetStats() {
@@ -51,15 +51,25 @@
     statsPanel?.update(sessionStats);
   }
 
+  function recordTrend(event) {
+    const trend = sessionStats.trend;
+    trend.push([event, sessionStats.guideStarts, sessionStats.completions]);
+    if (trend.length > 24) trend.shift();
+  }
+
   function recordTransition(plan) {
+    let event = '';
     if (plan.showSteps && !activeGuide) {
       sessionStats.guideStarts++;
       activeGuide = true;
+      event = 'start';
     }
     if (plan.kind === 'ready' && activeGuide) {
       sessionStats.completions++;
       activeGuide = false;
+      event = 'ready';
     }
+    if (event) recordTrend(event);
     syncStats();
   }
 
@@ -149,6 +159,7 @@
     if (!authorized() || capturedEpoch !== epoch() || capturedGeneration !== generation || root?.hidden) return;
     if (typeof dependencies.goto === 'function') {
       sessionStats.navigationClicks++;
+      recordTrend('nav');
       syncStats();
       dependencies.goto(page);
     }
@@ -241,6 +252,7 @@
       recommended.addEventListener('click', () => {
         if (authorized() && currentEpoch === epoch() && capturedGeneration === generation && !root.hidden) {
           sessionStats.recommendations[next.action] = (sessionStats.recommendations[next.action] || 0) + 1;
+          recordTrend(`action_${next.action}`);
           syncStats();
           dependencies.onAction(next.action);
         }
@@ -354,6 +366,7 @@
     classify,
     recommendation,
     SAMPLE_PREVIEW,
-    getSessionStats() { return { ...sessionStats, recommendations: { ...sessionStats.recommendations } }; },
+    getSessionStats() { return { ...sessionStats, recommendations: { ...sessionStats.recommendations },
+      trend: sessionStats.trend.map(point => [...point]) }; },
   });
 })();
