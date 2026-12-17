@@ -59,8 +59,10 @@
 - `POST /api/audit/filter-presets` 支持 `{action:"update-many",expectedStateRevision,confirmed:true,presets:[{id,expectedRevision,name?,filters?}]}`，限制 1–24 个唯一预设且每项必须实际变更；全量预检通过后一次递增全局 revision，并为每项追加更新历史。目标缺失、版本冲突、非法筛选或 no-op 会拒绝整批，不会部分写入。
 - `GET /api/audit/export?scope=proof` 下载保留管理员审计链证明，支持 JSON、NDJSON 与 CSV；证明只包含固定链字段、锚点、全局头和完整性标记，不包含请求正文或凭证。协调器先校验持久化链、保留日志对应关系和截断边界；损坏链仍以 `integrity:"invalid"` 明确导出，结构非法或叠加筛选直接拒绝。`completeRetainedSet` 仅表示当前保留样本已完整覆盖，不代表历史无缺失。
 - 管理员 `GET /api/audit/export/verify` 不接受查询参数，直接校验持久化原始审计日志，不依赖会丢弃坏记录的规范化视图；报告覆盖预期/观察序号、当前保留区间、缺口区间、保留期过期条数及拒绝的记录 ID，给出 `verified|partial|invalid` 完整性状态且不改写存储。响应同时绑定当前审计保留策略 revision、`maxAgeDays`/TTL 和策略降级状态；保留 TTL 变化立即影响过期证据判定。
+- 管理员 `GET /api/audit/export/integrity-report` 汇集原始日志覆盖、哈希链全局头与保留账本三个独立检查的完整结果；总体状态仅在各检查均完整验证时为 `verified`，任一失效为 `invalid`，未封存/截断为 `partial`。支持 `format=json|ndjson|csv`，指定格式返回带签名的完整性报告附件；查询只读，不修复或改写证据。
 - 管理员 `POST /api/audit/export/verify/batch` 接受 `{items:[{id,log}]}`，一次校验 1–20 份审计日志证据；ID 唯一且限定为字母/数字/点/下划线/连字符，序列化请求上限 128 KiB。每项返回脱敏完整性报告与批次 verified/partial/invalid 计数，不回写日志；所有项目使用同一当前保留策略窗口，并在批次响应绑定策略 revision、TTL 与降级状态。
 - 管理员审计证据附件（管理员操作日志、导出模板审计、保留账本、审计告警历史、告警订阅匹配审计、限流报表订阅投递审计、协商归档、导出规则审计、配置回滚审计和重投订阅审计）响应附 `X-Subhub-Audit-SHA256`、UTF-8 字节数、文件名、HMAC 算法/版本、key id 与签名；趋势/统计分析下载不属于该证据附件范围。管理员 `POST /api/audit/export/signature/verify` 可直接接受签名元数据，校验服务端是否签过声明的摘要、字节数与文件名；也可提交 `{signature:<签名元数据>,content:<UTF-8 正文字符串>}` 同时比较所持正文的 SHA-256/UTF-8 字节数，返回独立的 `contentIntegrity=verified|mismatch|not_provided`。签名 `valid` 表示 HMAC 元数据认证，不等同于正文一致；请同时检查 `valid` 与 `contentIntegrity`。每次签名发行及验签会以不含正文/密钥的固定事件写入最多 256 条的持久化轮换账本。管理员 `GET /api/audit/export/signature/rotation-report` 支持 `keyId`、含首尾 UTC `from`/`through`、`granularity=day|week`，按 key 和时间桶统计新签、验签有效/无效、current/grace/unknown disposition 与正文匹配/不匹配/未提供次数；有界截断明确标为 `partial`。默认从 `SESSION_SECRET` 派生单个当前 `HMAC-SHA-256` 密钥；配置 `AUDIT_EXPORT_SIGNING_KEYS` 可独立提供 JSON keyring：`{"current":{"id":"<16位小写十六进制 fingerprint>","secret":"<至少32 UTF-8字节且为密码学随机值>"},"grace":[{"id":"<fingerprint>","secret":"<旧密钥>"}]}`。新附件只由 `current` 签名；验签接受当前密钥及最多 4 个 `grace` 旧密钥，fingerprint 必须与密钥匹配且 ID 不可重复，移出 grace 后旧附件返回 `valid:false` 与 `keyDisposition=unknown`。显式配置 keyring 时不要求 `SESSION_SECRET`；keyring 无效或无法提供可用密钥时请求以 503 失败。详情见 [audit-export-signatures.md](audit-export-signatures.md)。
+- 轮换预告由非密钥配置 `AUDIT_EXPORT_SIGNING_ROTATION_SCHEDULE` 提供 `{version:1,warningBeforeMs,grace:[{keyId,expiresAt}]}`，`warningBeforeMs` 为 60 秒至 90 日，`grace` 最多四个唯一 key ID/到期时间。到预告时间后写入 DO 持久化管理员收件箱，不将 key/secret 写入状态，也不触发外部 Webhook。管理员查询 `GET /api/audit/export/signature/rotation-notices`，通过 `POST /api/audit/export/signature/rotation-notices/ack` 提交 `{id}` 确认；已失效状态返回 409。
 - `GET /api/subs/conflicts/trends?days=7&sourceId=optional` 按 UTC 日聚合保留的来源内容变更，报告冲突、增删改名及关联变化的趋势和来源分布。窗口为 1–30 日，最多处理 100 条通知；历史不足时标记 `partial`，不返回来源正文或节点标识之外的敏感字段。`compare=previous` 额外比较前一相邻等长 UTC 窗口，任一窗口不完整时不返回差值；`format=csv|jsonl` 下载脱敏趋势附件，JSON 默认响应不变。
 - `GET /api/config/rollback/audit` 查询最近 30 日配置回滚成功及拒绝记录，支持状态、UTC 时间范围、目标/期望/结果版本、拒绝原因和排他 `before` 分页；`resultingRevision=none`、`reason=none` 筛选拒绝/无拒绝原因的记录。`format=jsonl` 下载脱敏 NDJSON 并带完整性摘要。记录仅保留目标/期望/结果版本与固定拒绝原因，不保存策略正文。
 - `GET /api/export/validation-rules` 查询有界校验规则和存储降级状态；`POST /api/export/validation-rules` 支持 `create|update|enable|disable|delete`，每次修改通过规则 revision 乐观并发校验。规则可强制格式白名单、预期身份集、最大节点数、拒绝有损兼容及拒绝重复连接。规则状态从 v1/v2 安全迁移到 v3，旧规则默认保留重复连接兼容行为。
@@ -173,10 +175,17 @@
 | GET | /api/rate-limits/alerts/escalations/report | admin | 汇总限流预警升级与恢复报表 |
 | GET | /api/rate-limits/alerts/silence-audit | admin | 分页查询限流预警静默变更审计 |
 | GET | /api/rate-limits/alerts/silence-audit/report | admin | 查询或导出限流静默日报/周报 |
-| GET | /api/rate-limits/alerts/report-subscriptions | admin | 查询定期限流升级报表订阅与保留结果 |
-| GET | /api/rate-limits/alerts/report-subscriptions/delivery-audit | admin | 分页查询或导出报表订阅投递审计 |
+| GET | /api/rate-limits/alerts/report-subscriptions | admin | 查询定期限流升级报表订阅与保留结果（普通用户需带已授权 groupId） |
+| GET | /api/rate-limits/alerts/report-subscriptions/delivery-audit | admin | 分页查询或导出报表订阅投递审计（普通用户需带已授权 groupId） |
 | GET | /api/rate-limits/alerts/report-subscriptions/retry-policy | admin | 查询定期限流报表投递重试策略与状态 |
 | POST | /api/rate-limits/alerts/report-subscriptions/retry-policy | admin | 配置投递退避策略或确认立即重试 |
+| GET | /api/rate-limits/alerts/report-subscriptions/dead-letters | admin | 查询限流报表投递死信 |
+| GET | /api/rate-limits/alerts/report-subscriptions/dead-letters/audit | admin | 查询限流报表死信处置审计 |
+| POST | /api/rate-limits/alerts/report-subscriptions/dead-letters/retry | admin | 确认重投到期的报表死信 |
+| POST | /api/rate-limits/alerts/report-subscriptions/dead-letters/discard | admin | 确认丢弃报表死信 |
+| GET | /api/rate-limits/alerts/report-groups/permissions | admin | 查询报表组读取授权 |
+| GET | /api/rate-limits/alerts/report-groups/permissions/audit | admin | 查询报表组授权变更审计 |
+| POST | /api/rate-limits/alerts/report-groups/permissions | admin | 授予或撤销报表组读取权限 |
 | POST | /api/rate-limits/alerts/report-subscriptions | admin | 乐观版本管理定期限流升级报表订阅 |
 | POST | /api/rate-limits/report | admin | 以预期序号确认捕获限流报表 |
 | GET | /api/subs/quality | admin | 来源同步质量预测，有界脱敏 |
@@ -256,9 +265,12 @@
 | GET | /api/audit/chain/verify | admin | 现场校验全链或指定上界的审计链与保留记录 |
 | GET | /api/audit/export | admin | JSON/NDJSON/CSV 保留审计导出 |
 | GET | /api/audit/export/verify | admin | 校验原始审计日志证据覆盖情况 |
+| GET | /api/audit/export/integrity-report | admin | 汇总审计证据、哈希链和保留账本校验 |
 | POST | /api/audit/export/verify/batch | admin | 批量校验审计日志证据 |
 | POST | /api/audit/export/signature/verify | admin | 校验导出附件签名 |
 | GET | /api/audit/export/signature/rotation-report | admin | 查询签名密钥轮换与正文完整性报表 |
+| GET | /api/audit/export/signature/rotation-notices | admin | 查询签名密钥轮换预告收件箱 |
+| POST | /api/audit/export/signature/rotation-notices/ack | admin | 确认签名密钥轮换预告 |
 | GET | /api/audit/export-templates | admin | 查询持久化审计导出模板 |
 | GET | /api/audit/export-templates/audit | admin | 分页查询模板字段级变更审计 |
 | GET | /api/audit/export-templates/audit/export | admin | 导出匹配模板变更审计 |
@@ -568,3 +580,5 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 - 导出执行历史 `compare=previous` 新增 `comparison.byFormat` 与 `comparison.daily`：格式汇总按所选格式输出，日切片按相对窗口时长与前窗对齐。任何一侧比较窗口证据不完整时，整体、格式与日切片的差值均为 `null`；JSON、NDJSON metadata 和 CSV metadata 使用相同比较对象。
 
 同步见 `source-sync-api.md`、`sync-queue.md`、`source-failover-v2.md`；导出见 `export-compatibility.md`、`export-compatibility-v2.md`；分发/ETag 见 `subscription-distribution.md`；签名见 `signed-subscriptions.md`；节点去重见 `dedup-policy-v2.md`；告警渠道见 `alert-channels-v2.md`；健康趋势/规则/评分解释见 `health-trends-api.md`、`health-alerts-api.md`、`score-explanations-api.md`；来源预检见 `source-preflight.md`；元数据与审计见 `source-labels-api.md`、`regional-probes-api.md`、`audit-log-api.md`；可选备份段见 `metadata-backup.md`；本人设备会话与登录限流审计见 `device-sessions.md`。错误映射见 `api-errors.md`。
+- 管理员可用 `GET /api/rate-limits/alerts/report-groups/permissions` 管理报表组读取授权，并通过 `POST` 提交 `{action:"grant"|"revoke",expectedRevision,groupId,userId}` 授予或撤销普通用户对单一分组的读取权限；目标必须是普通用户，授权变更进入有界审计账本，可通过 `/api/rate-limits/alerts/report-groups/permissions/audit` 过滤、分页或导出。普通用户读取订阅或 `delivery-audit` 时必须提供 `groupId` 并持有该组授权；DO 在同一存储快照校验授权和数据，响应只含该组结果。
+- 最大重试次数耗尽时，每个到期订阅的元数据进入有界死信队列，不保存报表正文。管理员可按订阅、分组、状态和时间查询 `/api/rate-limits/alerts/report-subscriptions/dead-letters`，并用 `/dead-letters/audit` 查看处置账本。`POST .../retry`、`POST .../discard` 接受 `{id,expectedRevision,expectedEntryRevision}`，用双版本守卫原子重投实际到期的订阅报告或审计丢弃；成功投递后自动关闭同一失败批次内已实际送达的记录。损坏状态拒绝更新，版本冲突或订阅已变化返回 409。

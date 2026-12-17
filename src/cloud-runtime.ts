@@ -64,6 +64,12 @@ import type { apiRateLimitAlertReportSubscriptionsView, queryApiRateLimitAlertRe
   updateApiRateLimitAlertReportSubscriptions, ApiRateLimitAlertReportDeliveryAuditQuery,
   ApiRateLimitAlertReportSubscriptionQuery } from './api-rate-limit-alert-report-subscriptions';
 import type { apiRateLimitAlertDeliveryRetryView, updateApiRateLimitAlertDeliveryRetryPolicy } from './api-rate-limit-alert-delivery-retry';
+import type { ApiRateLimitAlertDeliveryDeadLetterAuditQuery, ApiRateLimitAlertDeliveryDeadLetterQuery,
+  queryApiRateLimitAlertDeliveryDeadLetterAudit,
+  queryApiRateLimitAlertDeliveryDeadLetters } from './api-rate-limit-alert-delivery-dead-letters';
+import type { ApiRateLimitAlertReportGroupPermissionAuditQuery,
+  apiRateLimitAlertReportGroupPermissionsView, queryApiRateLimitAlertReportGroupPermissionAudit } from './api-rate-limit-alert-report-group-permissions';
+import type { AuditSigningRotationNoticeSchedule } from './audit-signing-rotation-notices';
 import type { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import type { NodeTagPolicy } from './node-tag-rules';
@@ -299,11 +305,27 @@ export interface CloudRuntime {
   rateLimitAlertEscalationReport?(query: ApiRateLimitAlertEscalationReportQuery): Promise<ReturnType<typeof apiRateLimitAlertEscalationReport>>;
   rateLimitAlertReportSubscriptions?(query?: ApiRateLimitAlertReportSubscriptionQuery):
     Promise<ReturnType<typeof apiRateLimitAlertReportSubscriptionsView>>;
+  rateLimitAlertReportSubscriptionsForUser?(query: ApiRateLimitAlertReportSubscriptionQuery, userId: string):
+    Promise<ReturnType<typeof apiRateLimitAlertReportSubscriptionsView> | null>;
   updateRateLimitAlertReportSubscriptions?(command: unknown): Promise<ReturnType<typeof apiRateLimitAlertReportSubscriptionsView>>;
   rateLimitAlertReportDeliveryAudit?(query: ApiRateLimitAlertReportDeliveryAuditQuery):
     Promise<ReturnType<typeof queryApiRateLimitAlertReportDeliveryAudit>>;
+  rateLimitAlertReportDeliveryAuditForUser?(query: ApiRateLimitAlertReportDeliveryAuditQuery, userId: string):
+    Promise<ReturnType<typeof queryApiRateLimitAlertReportDeliveryAudit> | null>;
   rateLimitAlertDeliveryRetryPolicy?(): Promise<ReturnType<typeof apiRateLimitAlertDeliveryRetryView>>;
   updateRateLimitAlertDeliveryRetryPolicy?(command: unknown): Promise<ReturnType<typeof apiRateLimitAlertDeliveryRetryView>>;
+  rateLimitAlertDeliveryDeadLetters?(query: ApiRateLimitAlertDeliveryDeadLetterQuery):
+    Promise<ReturnType<typeof queryApiRateLimitAlertDeliveryDeadLetters>>;
+  rateLimitAlertDeliveryDeadLetterAudit?(query: ApiRateLimitAlertDeliveryDeadLetterAuditQuery):
+    Promise<ReturnType<typeof queryApiRateLimitAlertDeliveryDeadLetterAudit>>;
+  retryRateLimitAlertDeliveryDeadLetter?(command: unknown, actorId: string): Promise<Record<string, unknown>>;
+  discardRateLimitAlertDeliveryDeadLetter?(command: unknown, actorId: string): Promise<Record<string, unknown>>;
+  rateLimitAlertReportGroupPermissions?(): Promise<ReturnType<typeof apiRateLimitAlertReportGroupPermissionsView>>;
+  updateRateLimitAlertReportGroupPermission?(command: unknown, actorId: string):
+    Promise<ReturnType<typeof apiRateLimitAlertReportGroupPermissionsView>>;
+  rateLimitAlertReportGroupPermissionAudit?(query: ApiRateLimitAlertReportGroupPermissionAuditQuery): Promise<
+    ReturnType<typeof queryApiRateLimitAlertReportGroupPermissionAudit>>;
+  canReadRateLimitAlertReportGroup?(groupId: string, userId: string): Promise<boolean>;
   exportRateLimitReports?(query: ApiRateLimitReportQuery, format: ApiRateLimitReportFormat):
     Promise<Awaited<ReturnType<typeof exportApiRateLimitReports>>>;
   captureRateLimitReport?(expectedSequence: unknown): Promise<ReturnType<typeof captureApiRateLimitReport>['result']>;
@@ -445,6 +467,9 @@ export interface CloudRuntime {
   }>;
   recordAuditSigningRotationEvent?(event: Omit<SigningRotationEvent, 'id' | 'at'>): Promise<void>;
   auditSigningRotationReport?(query: SigningRotationReportQuery): Promise<ReturnType<typeof signingRotationReport>>;
+  auditSigningRotationNotices?(): Promise<{ schedule: AuditSigningRotationNoticeSchedule | null; preview: unknown;
+    notices: unknown[]; degraded: boolean }>;
+  acknowledgeAuditSigningRotationNotice?(id: number): Promise<Record<string, unknown>>;
   auditExportTemplates?(): Promise<ReturnType<typeof readAuditExportTemplates>>;
   auditExportTemplateDiff?(id: string, fromRevision: number, toRevision: number): Promise<ReturnType<typeof diffAuditExportTemplateRevisions>>;
   auditExportTemplateRollback?(request: unknown): Promise<Awaited<ReturnType<typeof planAuditExportTemplateRollback>>['result']>;

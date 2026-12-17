@@ -13,6 +13,8 @@ import { previewRedriveDigest } from './redrive-digest';
 import { redactionEvent, redriveAuditQuery, redriveConflictStats } from './redrive-audit';
 import { signAuditExportAttachment, verifyAuditExportAttachmentContent } from './audit-export-signature';
 import { parseSigningRotationReportQuery } from './audit-signing-rotation';
+import { exportAuditExportIntegrityReport, buildAuditExportIntegrityReport,
+  type AuditExportIntegrityReportFormat } from './audit-export-integrity-report';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -82,6 +84,10 @@ import { exportApiRateLimitSilenceAuditReport, parseApiRateLimitSilenceAuditQuer
   parseApiRateLimitSilenceAuditReportQuery } from './api-rate-limit-alert-silence-audit';
 import { exportApiRateLimitAlertReportDeliveryAudit, parseApiRateLimitAlertReportDeliveryAuditQuery,
   parseApiRateLimitAlertReportSubscriptionQuery } from './api-rate-limit-alert-report-subscriptions';
+import { exportApiRateLimitAlertReportGroupPermissionAudit,
+  parseApiRateLimitAlertReportGroupPermissionAuditQuery } from './api-rate-limit-alert-report-group-permissions';
+import { parseApiRateLimitAlertDeliveryDeadLetterAuditQuery,
+  parseApiRateLimitAlertDeliveryDeadLetterQuery } from './api-rate-limit-alert-delivery-dead-letters';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -605,16 +611,35 @@ const routes: Record<string, Handler> = {
     return response;
   },
   'GET /api/rate-limits/alerts/report-subscriptions': async ctx => {
-    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.session) return fail('请先登录', 401);
     const query = parseApiRateLimitAlertReportSubscriptionQuery(ctx.url.searchParams);
-    return ctx.env.CLOUD?.rateLimitAlertReportSubscriptions
-      ? ok(await ctx.env.CLOUD.rateLimitAlertReportSubscriptions(query)) : fail('限流预警报表订阅需要云端协调器', 503);
+    if (!ctx.env.CLOUD?.rateLimitAlertReportSubscriptions) return fail('限流预警报表订阅需要云端协调器', 503);
+    if (ctx.session.role !== 'admin') {
+      if (!query.groupId) return fail('需要明确选择已授权的报表分组', 403);
+      if (!ctx.env.CLOUD.rateLimitAlertReportSubscriptionsForUser) return fail('限流预警报表分组权限需要云端协调器', 503);
+      const view = await ctx.env.CLOUD.rateLimitAlertReportSubscriptionsForUser(query, ctx.session.id);
+      if (!view) return fail('当前账号无权读取该报表分组', 403);
+      return ok({ version: view.version, scope: view.scope, generatedAt: view.generatedAt, subscriptions: view.subscriptions });
+    }
+    return ok(await ctx.env.CLOUD.rateLimitAlertReportSubscriptions(query));
   },
   'GET /api/rate-limits/alerts/report-subscriptions/delivery-audit': async ctx => {
-    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.session) return fail('请先登录', 401);
     if (!ctx.env.CLOUD?.rateLimitAlertReportDeliveryAudit) return fail('限流预警报表投递审计需要云端协调器', 503);
     const query = parseApiRateLimitAlertReportDeliveryAuditQuery(ctx.url.searchParams);
-    const report = await ctx.env.CLOUD.rateLimitAlertReportDeliveryAudit(query);
+    let report: Awaited<ReturnType<NonNullable<typeof ctx.env.CLOUD.rateLimitAlertReportDeliveryAudit>>> | null;
+    if (ctx.session.role !== 'admin') {
+      if (!query.groupId) return fail('需要明确选择已授权的报表分组', 403);
+      if (!ctx.env.CLOUD.rateLimitAlertReportDeliveryAuditForUser) return fail('限流预警报表分组权限需要云端协调器', 503);
+      report = await ctx.env.CLOUD.rateLimitAlertReportDeliveryAuditForUser(query, ctx.session.id);
+      if (!report) return fail('当前账号无权读取该报表分组', 403);
+      if (!query.format) {
+        const { sequence: _sequence, ...scopedReport } = report;
+        return ok(scopedReport);
+      }
+    } else {
+      report = await ctx.env.CLOUD.rateLimitAlertReportDeliveryAudit(query);
+    }
     if (!query.format) return ok(report);
     const attachment = exportApiRateLimitAlertReportDeliveryAudit(report, query.format);
     return auditAttachment(ctx, attachment.text, attachment.contentType, attachment.filename);
@@ -634,6 +659,82 @@ const routes: Record<string, Handler> = {
     } catch (error) {
       if (!(error instanceof PublicError)) throw error;
       if (error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/rate-limits/alerts/report-groups/permissions': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流报表分组权限查询不接受参数');
+    return ctx.env.CLOUD?.rateLimitAlertReportGroupPermissions
+      ? ok(await ctx.env.CLOUD.rateLimitAlertReportGroupPermissions()) : fail('限流报表分组权限需要云端协调器', 503);
+  },
+  'POST /api/rate-limits/alerts/report-groups/permissions': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流报表分组权限更新不接受参数');
+    if (!ctx.env.CLOUD?.updateRateLimitAlertReportGroupPermission) return fail('限流报表分组权限需要云端协调器', 503);
+    if (!ctx.data || typeof ctx.data.userId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(ctx.data.userId)) {
+      throw new PublicError('限流报表分组权限目标用户无效');
+    }
+    const user = await ctx.env.DB.prepare("SELECT id FROM users WHERE id=? AND role='user'")
+      .bind(ctx.data.userId).first<{ id: string }>();
+    if (!user) return fail('普通用户不存在', 404);
+    try {
+      return ok(await ctx.env.CLOUD.updateRateLimitAlertReportGroupPermission(ctx.data, ctx.session.id));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error.message.includes('状态损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/rate-limits/alerts/report-groups/permissions/audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.rateLimitAlertReportGroupPermissionAudit) return fail('限流报表分组权限审计需要云端协调器', 503);
+    const query = parseApiRateLimitAlertReportGroupPermissionAuditQuery(ctx.url.searchParams);
+    const report = await ctx.env.CLOUD.rateLimitAlertReportGroupPermissionAudit(query);
+    if (!query.format) return ok(report);
+    const attachment = exportApiRateLimitAlertReportGroupPermissionAudit(report, query.format);
+    return auditAttachment(ctx, attachment.text, attachment.contentType, attachment.filename);
+  },
+  'GET /api/rate-limits/alerts/report-subscriptions/dead-letters': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.rateLimitAlertDeliveryDeadLetters) return fail('限流预警死信队列需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.rateLimitAlertDeliveryDeadLetters(parseApiRateLimitAlertDeliveryDeadLetterQuery(ctx.url.searchParams)));
+  },
+  'GET /api/rate-limits/alerts/report-subscriptions/dead-letters/audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.rateLimitAlertDeliveryDeadLetterAudit) return fail('限流预警死信审计需要云端协调器', 503);
+    if (ctx.url.searchParams.has('format')) throw new PublicError('限流预警死信审计不支持该导出格式');
+    const query = parseApiRateLimitAlertDeliveryDeadLetterAuditQuery(ctx.url.searchParams);
+    return ok(await ctx.env.CLOUD.rateLimitAlertDeliveryDeadLetterAudit(query));
+  },
+  'POST /api/rate-limits/alerts/report-subscriptions/dead-letters/retry': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流预警死信重投不接受参数');
+    if (!ctx.env.CLOUD?.retryRateLimitAlertDeliveryDeadLetter) return fail('限流预警死信队列需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.retryRateLimitAlertDeliveryDeadLetter(ctx.data, ctx.session.id));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突') || error.message.includes('当前不可重投') || error.message.includes('还未到期')) {
+        return fail(error.message, 409);
+      }
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/rate-limits/alerts/report-subscriptions/dead-letters/discard': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流预警死信丢弃不接受参数');
+    if (!ctx.env.CLOUD?.discardRateLimitAlertDeliveryDeadLetter) return fail('限流预警死信队列需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.discardRateLimitAlertDeliveryDeadLetter(ctx.data, ctx.session.id));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突') || error.message.includes('当前不可丢弃')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
       if (error.message.includes('存储损坏')) return fail(error.message, 503);
       throw error;
     }
@@ -1246,6 +1347,29 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.verifyAdminAuditEvidence) return fail('审计证据校验需要云端协调器', 503);
     return ok({ ...await ctx.env.CLOUD.verifyAdminAuditEvidence() });
   },
+  'GET /api/audit/export/integrity-report': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const allowed = new Set(['format']);
+    let invalid = false;
+    ctx.url.searchParams.forEach((_value, key) => {
+      if (!allowed.delete(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true;
+    });
+    const formatText = ctx.url.searchParams.get('format');
+    const format = formatText === null ? null : ['json', 'ndjson', 'csv'].includes(formatText)
+      ? formatText as AuditExportIntegrityReportFormat : undefined;
+    if (invalid || format === undefined) throw new PublicError('审计完整性报表格式无效');
+    const cloud = ctx.env.CLOUD;
+    if (!cloud?.verifyAdminAuditEvidence || !cloud.verifyAuditChain || !cloud.verifyAuditRetentionHistory) {
+      return fail('审计完整性报表需要云端协调器', 503);
+    }
+    const [rawAuditEvidence, auditChain, retentionLedger] = await Promise.all([
+      cloud.verifyAdminAuditEvidence(), cloud.verifyAuditChain(), cloud.verifyAuditRetentionHistory(),
+    ]);
+    const report = buildAuditExportIntegrityReport(rawAuditEvidence, auditChain, retentionLedger, Date.now());
+    if (!format) return ok({ ...report });
+    const attachment = await exportAuditExportIntegrityReport(report, format);
+    return auditAttachment(ctx, attachment.text, attachment.contentType, attachment.filename);
+  },
   'POST /api/audit/export/signature/verify': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('审计附件签名校验不接受查询参数');
@@ -1277,6 +1401,28 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (!ctx.env.CLOUD?.auditSigningRotationReport) return fail('签名轮换报表需要云端协调器', 503);
     return ok(await ctx.env.CLOUD.auditSigningRotationReport(parseSigningRotationReportQuery(ctx.url.searchParams)));
+  },
+  'GET /api/audit/export/signature/rotation-notices': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('签名轮换预告收件箱查询不接受参数');
+    return ctx.env.CLOUD?.auditSigningRotationNotices
+      ? ok(await ctx.env.CLOUD.auditSigningRotationNotices()) : fail('签名轮换预告需要云端协调器', 503);
+  },
+  'POST /api/audit/export/signature/rotation-notices/ack': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('签名轮换预告确认不接受参数');
+    if (!ctx.env.CLOUD?.acknowledgeAuditSigningRotationNotice) return fail('签名轮换预告需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Number.isSafeInteger(ctx.data.id) || ctx.data.id < 1) {
+      throw new PublicError('签名轮换预告编号无效');
+    }
+    try {
+      return ok(await ctx.env.CLOUD.acknowledgeAuditSigningRotationNotice(Number(ctx.data.id)));
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('不可确认')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      if (error instanceof PublicError && error.message.includes('不存在')) return fail(error.message, 404);
+      throw error;
+    }
   },
   'POST /api/audit/export/verify/batch': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -2811,6 +2957,10 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/audit/export/signature/verify', 'POST /api/rate-limits/report',
   'POST /api/rate-limits/alerts/report-subscriptions',
   'POST /api/rate-limits/alerts/report-subscriptions/retry-policy',
+  'POST /api/rate-limits/alerts/report-groups/permissions',
+  'POST /api/rate-limits/alerts/report-subscriptions/dead-letters/retry',
+  'POST /api/rate-limits/alerts/report-subscriptions/dead-letters/discard',
+  'POST /api/audit/export/signature/rotation-notices/ack',
   'POST /api/health/scores/snapshot-delta-alerts', 'POST /api/health/scores/snapshot-delta-alerts/evaluate',
   'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',

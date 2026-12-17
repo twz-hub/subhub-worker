@@ -6,6 +6,7 @@ export interface Env {
   ASSETS: Fetcher;
   SESSION_SECRET?: string;
   AUDIT_EXPORT_SIGNING_KEYS?: string;
+  AUDIT_EXPORT_SIGNING_ROTATION_SCHEDULE?: string;
   SETUP_TOKEN?: string;
   APP_VERSION?: string;
   REMOTE_HTTP_ENABLED?: string;

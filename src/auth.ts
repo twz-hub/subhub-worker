@@ -82,7 +82,9 @@ export async function authorize(ctx: Context): Promise<Response | null> {
   ctx.session = await getSession(ctx) || undefined;
   if (!ctx.session) return fail('请先登录', 401, { auth: true, setup_required: !await hasUsers(ctx) });
   if (ctx.session.role === 'admin') return null;
-  if (ctx.request.method === 'GET' && readPaths.has(ctx.url.pathname)) return null;
+  if (ctx.request.method === 'GET' && (readPaths.has(ctx.url.pathname) ||
+      ['/api/rate-limits/alerts/report-subscriptions', '/api/rate-limits/alerts/report-subscriptions/delivery-audit']
+        .includes(ctx.url.pathname) && ctx.url.searchParams.has('groupId'))) return null;
   if (ctx.request.method === 'POST' && ['/api/my/subscription/request', '/api/my/subscription/rotate', '/api/logout', '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions/revoke'].includes(ctx.url.pathname)) return null;
   return fail('需要管理员权限', 403, { need_admin: true });
 }
