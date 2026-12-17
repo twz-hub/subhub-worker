@@ -15,8 +15,14 @@
   let actionsRow = null;
   let sampleToggle = null;
   let samplePanel = null;
+  let statsDisclosure = null;
+  let statsLoadStatus = null;
+  let statsPanel = null;
+  let statsLoading = null;
   let ownerEpoch = null;
   let sampleOpen = false;
+  let activeGuide = false;
+  let sessionStats = createStats();
   let generation = 0;
 
   const el = (tag, className, text) => {
@@ -30,6 +36,42 @@
   const epoch = () => typeof dependencies.epoch === 'function' ? dependencies.epoch() : null;
   const readState = () => typeof dependencies.getState === 'function' ? (dependencies.getState() || {}) : {};
   const validCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+  function createStats() {
+    return { guideStarts: 0, completions: 0, navigationClicks: 0,
+      recommendations: { refresh: 0, resetFilters: 0, wizard: 0 }, trend: [] };
+  }
+
+  function resetStats() {
+    sessionStats = createStats();
+    statsPanel?.cancelClear();
+  }
+
+  function syncStats() {
+    statsPanel?.update(sessionStats);
+  }
+
+  function recordTrend(event) {
+    const trend = sessionStats.trend;
+    trend.push([event, sessionStats.guideStarts, sessionStats.completions]);
+    if (trend.length > 24) trend.shift();
+  }
+
+  function recordTransition(plan) {
+    let event = '';
+    if (plan.showSteps && !activeGuide) {
+      sessionStats.guideStarts++;
+      activeGuide = true;
+      event = 'start';
+    }
+    if (plan.kind === 'ready' && activeGuide) {
+      sessionStats.completions++;
+      activeGuide = false;
+      event = 'ready';
+    }
+    if (event) recordTrend(event);
+    syncStats();
+  }
 
   function classify(snapshot = {}) {
     const totalNodes = validCount(snapshot.totalNodes);
@@ -115,7 +157,12 @@
 
   function navigate(page, capturedGeneration, capturedEpoch) {
     if (!authorized() || capturedEpoch !== epoch() || capturedGeneration !== generation || root?.hidden) return;
-    if (typeof dependencies.goto === 'function') dependencies.goto(page);
+    if (typeof dependencies.goto === 'function') {
+      sessionStats.navigationClicks++;
+      recordTrend('nav');
+      syncStats();
+      dependencies.goto(page);
+    }
   }
 
   function recommendation(kind) {
@@ -156,17 +203,26 @@
     if (ownerEpoch !== currentEpoch) {
       sampleOpen = false;
       ownerEpoch = currentEpoch;
+      activeGuide = false;
+      resetStats();
     }
     const plan = classify(readState());
+    recordTransition(plan);
     root.dataset.kind = plan.kind;
     if (plan.kind === 'ready') {
-      root.hidden = true;
+      root.hidden = false;
+      titleNode.textContent = '面板已就绪';
+      summaryNode.textContent = '库存与订阅源均已读取；本卡片保留本次会话的首次使用引导完成统计。';
+      stepsList.hidden = true;
+      actionsRow.hidden = true;
       sampleOpen = false;
+      sampleToggle.hidden = true;
       renderSamplePanel();
       return plan;
     }
 
     root.hidden = false;
+    actionsRow.hidden = false;
     titleNode.textContent = plan.title;
     summaryNode.textContent = plan.summary;
     const next = recommendation(plan.kind);
@@ -194,7 +250,12 @@
       recommended.type = 'button';
       recommended.setAttribute('aria-label', '建议下一步：' + next.label);
       recommended.addEventListener('click', () => {
-        if (authorized() && currentEpoch === epoch() && capturedGeneration === generation && !root.hidden) dependencies.onAction(next.action);
+        if (authorized() && currentEpoch === epoch() && capturedGeneration === generation && !root.hidden) {
+          sessionStats.recommendations[next.action] = (sessionStats.recommendations[next.action] || 0) + 1;
+          recordTrend(`action_${next.action}`);
+          syncStats();
+          dependencies.onAction(next.action);
+        }
       });
       actionsRow.appendChild(recommended);
     }
@@ -218,6 +279,9 @@
       samplePanel.hidden = true;
       samplePanel.replaceChildren();
     }
+    activeGuide = false;
+    resetStats();
+    syncStats();
   }
 
   function mount(parent, before = null) {
@@ -252,7 +316,42 @@
     samplePanel.id = 'panelOnboardingSample';
     samplePanel.hidden = true;
 
-    root.append(titleNode, summaryNode, stepsList, actionsRow, samplePanel);
+    statsDisclosure = el('details', 'onboarding-stats');
+    statsDisclosure.append(el('summary', '', '首次使用引导统计'));
+    statsDisclosure.addEventListener('toggle', () => {
+      if (!statsDisclosure.open || statsPanel || statsLoading) return;
+      const loader = window.SubHubPanelDeferredAssets?.loadAsset;
+      if (typeof loader !== 'function') return;
+      statsLoadStatus.textContent = '正在加载本次会话统计。';
+      statsLoading = loader.call(window.SubHubPanelDeferredAssets, 'onboardingStats')
+        .then(loaded => {
+          if (!loaded) {
+            statsLoadStatus.textContent = '统计面板加载失败；关闭后重新展开可重试。';
+            return;
+          }
+          if (!authorized() || !statsDisclosure.open) return;
+          const mountStats = window.SubHubPanelOnboardingStats?.mount;
+          if (typeof mountStats !== 'function') {
+            statsLoadStatus.textContent = '统计面板不可用；关闭后重新展开可重试。';
+            return;
+          }
+          statsPanel = mountStats(statsDisclosure, {
+            getStats: () => sessionStats,
+            authorized,
+            clearStats: () => { resetStats(); activeGuide = false; syncStats(); },
+          });
+          statsLoadStatus.textContent = statsPanel ? '' : '统计面板不可用；关闭后重新展开可重试。';
+          syncStats();
+        })
+        .catch(() => { statsLoadStatus.textContent = '统计面板加载失败；关闭后重新展开可重试。'; })
+        .finally(() => { statsLoading = null; });
+    });
+    statsLoadStatus = el('p', 'onboarding-stats-load-status');
+    statsLoadStatus.setAttribute('role', 'status');
+    statsLoadStatus.setAttribute('aria-live', 'polite');
+    statsDisclosure.appendChild(statsLoadStatus);
+
+    root.append(titleNode, summaryNode, stepsList, actionsRow, samplePanel, statsDisclosure);
     if (before && before.parentNode === parent && typeof parent.insertBefore === 'function') parent.insertBefore(root, before);
     else parent.appendChild(root);
     update();
@@ -267,5 +366,7 @@
     classify,
     recommendation,
     SAMPLE_PREVIEW,
+    getSessionStats() { return { ...sessionStats, recommendations: { ...sessionStats.recommendations },
+      trend: sessionStats.trend.map(point => [...point]) }; },
   });
 })();

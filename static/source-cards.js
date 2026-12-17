@@ -26,10 +26,19 @@
   const REPORT_TEMPLATE_LIBRARY_LIMIT = 12;
   const REPORT_TEMPLATE_LIBRARY_SIZE = 4096;
   const REPORT_TEMPLATE_BACKUP_SCHEMA = 'subhub.report-template-library-backup.v1';
+  const REPORT_TEMPLATE_COPY_SCHEMA = 'subhub.report-template-library-copy.v1';
   const REPORT_TEMPLATE_BACKUP_SIZE = 8192;
+  const REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SCHEMA = 'subhub.report-template-backup-conflict-presets.v1';
+  const REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT = 8;
+  const REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SIZE = 16 * 1024;
+  const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-library-export-history.v1';
+  const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT = 12;
+  const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE = 4096;
+  const REPORT_TEMPLATE_BACKUP_EXPORT_UNDO_MS = 5 * 60 * 1000;
   const REPORT_SHARE_REGISTRY_SCHEMA = 'subhub.report-share-registry.v1';
   const REPORT_SHARE_REGISTRY_LIMIT = 12;
   const REPORT_SHARE_REGISTRY_SIZE = 32 * 1024;
+  const REPORT_SHARE_AGE_NOTICE_DAYS = 30;
   const REPORT_COMPARISON_HISTORY_SCHEMA = 'subhub.group-health-comparison-history.v1';
   const REPORT_COMPARISON_HISTORY_LIMIT = 8;
   const REPORT_COMPARISON_HISTORY_SIZE = 24 * 1024;
@@ -2716,9 +2725,25 @@
     threshold.setAttribute('aria-describedby', reminderStatus.id);
     const locate = action('trend-locate', '定位最近达标日', reminderStatus);
     const acknowledge = action('trend-acknowledge', '已读此次提醒', reminderStatus);
+    const snoozeDurationLabel = create('label');
+    snoozeDurationLabel.textContent = '暂缓时长';
+    const snoozeDuration = create('select');
+    snoozeDuration.className = 'input';
+    snoozeDuration.dataset.sourceCardRead = 'share-template-bulk-history-trend-snooze-duration';
+    snoozeDuration.setAttribute('aria-describedby', reminderStatus.id);
+    const snoozeDurations = new Map([['3600000', '1 小时'], ['21600000', '6 小时'],
+      ['86400000', '1 天'], ['259200000', '3 天'], ['604800000', '7 天']]);
+    for (const [value, text] of snoozeDurations) {
+      const snoozeOption = create('option');
+      snoozeOption.value = value;
+      snoozeOption.textContent = text;
+      snoozeDuration.appendChild(snoozeOption);
+    }
+    snoozeDuration.value = '86400000';
+    snoozeDurationLabel.appendChild(snoozeDuration);
     const snooze = action('trend-snooze', '暂缓 1 天', reminderStatus);
     const restoreSnooze = action('trend-snooze-restore', '恢复提醒', reminderStatus);
-    reminder.append(reminderStatus, locate, acknowledge, snooze, restoreSnooze);
+    reminder.append(reminderStatus, locate, acknowledge, snoozeDurationLabel, snooze, restoreSnooze);
     const reminderSegments = create('details');
     reminderSegments.className = 'source-card-reminder-segments';
     const reminderSegmentsTitle = create('summary');
@@ -3629,7 +3654,11 @@
       lastMatch = null;
       locate.disabled = locate.hidden = !matches.length;
       acknowledge.disabled = acknowledge.hidden = !active;
-      snooze.disabled = snooze.hidden = !active;
+      const canManageSnooze = matches.length > 0 && !acknowledged;
+      snooze.disabled = !canManageSnooze;
+      snooze.hidden = !canManageSnooze;
+      snoozeDuration.disabled = !canManageSnooze;
+      snooze.textContent = snoozed ? '调整暂缓' : `暂缓 ${snoozeDurations.get(snoozeDuration.value) || '所选时长'}`;
       restoreSnooze.disabled = restoreSnooze.hidden = !snoozed;
       reminder.classList.toggle('is-active', active);
       if (!rows.length) {
@@ -3648,7 +3677,10 @@
       }
       const latest = matches.at(-1);
       const state = snoozed ? `已暂缓至 ${new Date(snoozedReminder.until).toISOString().slice(0, 16).replace('T', ' ')} UTC` : active ? '趋势提醒' : '已读';
-      reminderStatus.textContent = `${state} · ${prefix} · 连续达标日期 ${matches.map(row => row.date).join('、')}，最近 ${latest.date}（${latest[metric]}）。${snoozed ? '暂缓到期后将在下次趋势刷新时恢复提醒。' : ''}`;
+      const snoozeNote = snoozed
+        ? `剩余约 ${Math.max(1, Math.ceil((snoozedReminder.until - Date.now()) / 60000))} 分钟；调整时长会从现在重新计时。暂缓仅在本页面内存有效，刷新或条件变化会重新检查。`
+        : '';
+      reminderStatus.textContent = `${state} · ${prefix} · 连续达标日期 ${matches.map(row => row.date).join('、')}，最近 ${latest.date}（${latest[metric]}）。${snoozeNote}`;
       for (const row of matches) {
         const index = rows.indexOf(row);
         const item = trendRows.children[index];
@@ -3805,7 +3837,9 @@
     });
     snooze.addEventListener('click', () => {
       if (!current() || snooze.disabled || !snooze.isConnected || !unchanged('暂缓提醒')) return;
-      snoozedReminder = { key: reminderKey, until: Date.now() + DAY };
+      const duration = Number(snoozeDuration.value);
+      if (!snoozeDurations.has(String(duration))) return;
+      snoozedReminder = { key: reminderKey, until: Date.now() + duration };
       recordReminderActivity('snoozed');
       renderUndoTrend();
       restoreSnooze.focus();
@@ -3816,6 +3850,14 @@
       recordReminderActivity('resumed');
       renderUndoTrend();
       snooze.focus();
+    });
+    snoozeDuration.addEventListener('change', () => {
+      if (!current() || !snoozeDuration.isConnected || !snoozeDurations.has(snoozeDuration.value)) return;
+      const activeSnooze = snoozedReminder?.key === reminderKey && snoozedReminder.until > Date.now();
+      snooze.textContent = activeSnooze ? '调整暂缓' : `暂缓 ${snoozeDurations.get(snoozeDuration.value)}`;
+      reminderStatus.textContent = activeSnooze
+        ? `已选择 ${snoozeDurations.get(snoozeDuration.value)}；点击“调整暂缓”将从现在重新计时。仅本页面内存有效，不创建系统或后台通知。`
+        : `已选择 ${snoozeDurations.get(snoozeDuration.value)} 暂缓时长；仅本页面内存有效，不创建系统或后台通知。`;
     });
     trendFormat.addEventListener('change', renderUndoTrend);
     trendExport.addEventListener('click', exportUndoTrend);
@@ -5926,6 +5968,11 @@
     backupExport.className = 'btn btn-ghost btn-sm';
     backupExport.dataset.sourceCardRead = 'share-template-backup-export';
     backupExport.textContent = '下载模板库 JSON';
+    const backupCopySelected = create('button');
+    backupCopySelected.type = 'button';
+    backupCopySelected.className = 'btn btn-ghost btn-sm';
+    backupCopySelected.dataset.sourceCardRead = 'share-template-backup-copy-selected';
+    backupCopySelected.textContent = '生成所选模板跨账号复制包';
     const backupName = create('label');
     backupName.textContent = '粘贴模板库备份 JSON';
     const backupInput = create('textarea');
@@ -5946,10 +5993,63 @@
     for (const [value, label] of [
       ['merge-keep', '合并：保留本机同名项'],
       ['merge-replace', '合并：用备份替换同名项'],
+      ['merge-select', '合并：逐项解决同名冲突'],
       ['replace', '替换整个本机模板库'],
     ]) backupMode.appendChild(option(value, label));
     backupMode.value = 'merge-keep';
     backupModeLabel.appendChild(backupMode);
+    const backupConflictPresets = create('details');
+    backupConflictPresets.className = 'source-card-template-backup-presets';
+    const backupConflictPresetsTitle = create('summary');
+    backupConflictPresetsTitle.textContent = '可复用的冲突取舍模板';
+    const backupConflictPresetsHelp = create('p');
+    backupConflictPresetsHelp.textContent = '只在当前账号的本机浏览器保存模板名与同名冲突取舍；不会写入备份文件或分享码。应用后仍需核对差异并确认恢复。';
+    const backupConflictPresetsControls = create('div');
+    backupConflictPresetsControls.className = 'source-card-template-backup-preset-controls';
+    const backupConflictPresetLabel = create('label');
+    backupConflictPresetLabel.textContent = '已保存的取舍模板';
+    const backupConflictPresetPicker = create('select');
+    backupConflictPresetPicker.className = 'input';
+    backupConflictPresetPicker.dataset.sourceCardRead = 'share-template-backup-conflict-preset';
+    backupConflictPresetPicker.setAttribute('aria-label', '选择本机模板备份冲突取舍模板');
+    backupConflictPresetLabel.appendChild(backupConflictPresetPicker);
+    const backupConflictPresetNameLabel = create('label');
+    backupConflictPresetNameLabel.textContent = '新模板名称（最多 40 字）';
+    const backupConflictPresetName = create('input');
+    backupConflictPresetName.className = 'input';
+    backupConflictPresetName.type = 'text';
+    backupConflictPresetName.maxLength = 40;
+    backupConflictPresetName.autocomplete = 'off';
+    backupConflictPresetName.dataset.sourceCardRead = 'share-template-backup-conflict-preset-name';
+    backupConflictPresetNameLabel.appendChild(backupConflictPresetName);
+    const backupConflictPresetSave = create('button');
+    backupConflictPresetSave.type = 'button';
+    backupConflictPresetSave.className = 'btn btn-ghost btn-sm';
+    backupConflictPresetSave.dataset.sourceCardRead = 'share-template-backup-conflict-preset-save';
+    backupConflictPresetSave.textContent = '保存当前取舍模板';
+    const backupConflictPresetApply = create('button');
+    backupConflictPresetApply.type = 'button';
+    backupConflictPresetApply.className = 'btn btn-ghost btn-sm';
+    backupConflictPresetApply.dataset.sourceCardRead = 'share-template-backup-conflict-preset-apply';
+    backupConflictPresetApply.textContent = '应用所选模板';
+    backupConflictPresetApply.disabled = true;
+    const backupConflictPresetDelete = create('button');
+    backupConflictPresetDelete.type = 'button';
+    backupConflictPresetDelete.className = 'btn btn-ghost btn-sm';
+    backupConflictPresetDelete.dataset.sourceCardRead = 'share-template-backup-conflict-preset-delete';
+    backupConflictPresetDelete.textContent = '删除所选模板';
+    backupConflictPresetDelete.disabled = true;
+    const backupConflictPresetStatus = create('p');
+    backupConflictPresetStatus.id = `source-card-backup-conflict-preset-status-${++groupSequence}`;
+    backupConflictPresetStatus.dataset.sourceCardRead = 'share-template-backup-conflict-preset-status';
+    backupConflictPresetStatus.setAttribute('role', 'status');
+    backupConflictPresetStatus.setAttribute('aria-live', 'polite');
+    for (const input of [backupConflictPresetPicker, backupConflictPresetName, backupConflictPresetSave,
+      backupConflictPresetApply, backupConflictPresetDelete]) input.setAttribute('aria-describedby', backupConflictPresetStatus.id);
+    backupConflictPresetsControls.append(backupConflictPresetLabel, backupConflictPresetNameLabel,
+      backupConflictPresetSave, backupConflictPresetApply, backupConflictPresetDelete);
+    backupConflictPresets.append(backupConflictPresetsTitle, backupConflictPresetsHelp,
+      backupConflictPresetsControls, backupConflictPresetStatus);
     const backupPreview = create('button');
     backupPreview.type = 'button';
     backupPreview.className = 'btn btn-ghost btn-sm';
@@ -5961,7 +6061,7 @@
     backupApply.dataset.sourceCardRead = 'share-template-backup-apply';
     backupApply.textContent = '确认恢复模板库';
     backupApply.disabled = true;
-    backupControls.append(backupExport, backupModeLabel, backupPreview, backupApply);
+    backupControls.append(backupCopySelected, backupExport, backupModeLabel, backupPreview, backupApply);
     const backupDiff = create('div');
     backupDiff.className = 'source-card-template-backup-diff';
     backupDiff.dataset.sourceCardRead = 'share-template-backup-diff';
@@ -5971,7 +6071,110 @@
     const backupStatus = create('span');
     backupStatus.dataset.sourceCardRead = 'share-template-backup-status';
     backupStatus.setAttribute('aria-live', 'polite');
-    backup.append(backupTitle, backupHelp, backupName, backupControls, backupDiff, backupStatus);
+    const backupExportHistory = create('details');
+    backupExportHistory.className = 'source-card-template-export-history';
+    const backupExportHistoryTitle = create('summary');
+    backupExportHistoryTitle.textContent = '本机模板导出记录';
+    const backupExportHistoryHelp = create('p');
+    backupExportHistoryHelp.textContent = '仅记浏览器触发下载时的时间和模板数量，不保存模板内容，也不能证明文件已写入磁盘。';
+    const backupExportHistoryFilters = create('div');
+    backupExportHistoryFilters.className = 'source-card-template-export-history-filters';
+    const backupExportHistoryCountLabel = create('label');
+    backupExportHistoryCountLabel.textContent = '模板数量';
+    const backupExportHistoryCount = create('select');
+    backupExportHistoryCount.className = 'input';
+    backupExportHistoryCount.dataset.sourceCardRead = 'share-template-backup-export-history-count';
+    for (const [value, text] of [['all', '全部'], ['1-3', '1–3 个'], ['4-8', '4–8 个'], ['9+', '9 个及以上']]) {
+      backupExportHistoryCount.appendChild(option(value, text));
+    }
+    backupExportHistoryCountLabel.appendChild(backupExportHistoryCount);
+    const backupExportHistoryWindowLabel = create('label');
+    backupExportHistoryWindowLabel.textContent = 'UTC 时间范围';
+    const backupExportHistoryWindow = create('select');
+    backupExportHistoryWindow.className = 'input';
+    backupExportHistoryWindow.dataset.sourceCardRead = 'share-template-backup-export-history-window';
+    for (const [value, text] of [['all', '全部日期'], ['7', '最近 7 日'], ['30', '最近 30 日'], ['90', '最近 90 日']]) {
+      backupExportHistoryWindow.appendChild(option(value, text));
+    }
+    backupExportHistoryWindowLabel.appendChild(backupExportHistoryWindow);
+    const backupExportHistoryReset = create('button');
+    backupExportHistoryReset.type = 'button';
+    backupExportHistoryReset.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryReset.dataset.sourceCardRead = 'share-template-backup-export-history-reset';
+    backupExportHistoryReset.textContent = '清除筛选';
+    backupExportHistoryFilters.append(backupExportHistoryCountLabel, backupExportHistoryWindowLabel, backupExportHistoryReset);
+    const backupExportHistoryRows = create('ol');
+    backupExportHistoryRows.dataset.sourceCardRead = 'share-template-backup-export-history-list';
+    backupExportHistoryRows.setAttribute('aria-label', '本机模板库导出记录');
+    const backupExportHistoryControls = create('div');
+    backupExportHistoryControls.className = 'source-card-template-export-history-controls';
+    const backupExportHistoryRefresh = create('button');
+    backupExportHistoryRefresh.type = 'button';
+    backupExportHistoryRefresh.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryRefresh.dataset.sourceCardRead = 'share-template-backup-export-history-refresh';
+    backupExportHistoryRefresh.textContent = '重新读取记录';
+    const backupExportHistoryClear = create('button');
+    backupExportHistoryClear.type = 'button';
+    backupExportHistoryClear.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryClear.dataset.sourceCardRead = 'share-template-backup-export-history-clear';
+    backupExportHistoryClear.textContent = '清除记录';
+    const backupExportHistoryDeleteSelected = create('button');
+    backupExportHistoryDeleteSelected.type = 'button';
+    backupExportHistoryDeleteSelected.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryDeleteSelected.dataset.sourceCardRead = 'share-template-backup-export-history-delete-selected';
+    backupExportHistoryDeleteSelected.textContent = '清除所选记录';
+    const backupExportHistoryCancelDelete = create('button');
+    backupExportHistoryCancelDelete.type = 'button';
+    backupExportHistoryCancelDelete.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryCancelDelete.dataset.sourceCardRead = 'share-template-backup-export-history-cancel-delete';
+    backupExportHistoryCancelDelete.textContent = '取消清理';
+    backupExportHistoryCancelDelete.hidden = true;
+    const backupExportHistoryUndo = create('button');
+    backupExportHistoryUndo.type = 'button';
+    backupExportHistoryUndo.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryUndo.dataset.sourceCardRead = 'share-template-backup-export-history-undo';
+    backupExportHistoryUndo.textContent = '恢复刚清理记录';
+    backupExportHistoryUndo.hidden = true;
+    backupExportHistoryControls.append(backupExportHistoryRefresh, backupExportHistoryDeleteSelected,
+      backupExportHistoryCancelDelete, backupExportHistoryUndo, backupExportHistoryClear);
+    const backupExportHistoryDeleteReview = create('details');
+    backupExportHistoryDeleteReview.className = 'source-card-template-export-history-review';
+    backupExportHistoryDeleteReview.dataset.sourceCardRead = 'share-template-backup-export-history-delete-review';
+    const backupExportHistoryDeleteReviewTitle = create('summary');
+    backupExportHistoryDeleteReviewTitle.textContent = '查看将清理的记录';
+    const backupExportHistoryDeleteReviewSummary = create('p');
+    backupExportHistoryDeleteReviewSummary.id = `source-card-export-history-delete-review-${++groupSequence}`;
+    backupExportHistoryDeleteReviewSummary.setAttribute('role', 'note');
+    const backupExportHistoryDeleteReviewRows = create('ol');
+    backupExportHistoryDeleteReviewRows.setAttribute('aria-label', '确认前将清理的下载发起记录');
+    backupExportHistoryDeleteReview.append(backupExportHistoryDeleteReviewTitle, backupExportHistoryDeleteReviewSummary,
+      backupExportHistoryDeleteReviewRows);
+    const backupExportHistoryUndoReview = create('details');
+    backupExportHistoryUndoReview.className = 'source-card-template-export-history-review';
+    backupExportHistoryUndoReview.dataset.sourceCardRead = 'share-template-backup-export-history-undo-review';
+    const backupExportHistoryUndoReviewTitle = create('summary');
+    backupExportHistoryUndoReviewTitle.textContent = '查看将恢复的记录';
+    const backupExportHistoryUndoReviewSummary = create('p');
+    backupExportHistoryUndoReviewSummary.id = `source-card-export-history-undo-review-${++groupSequence}`;
+    backupExportHistoryUndoReviewSummary.setAttribute('role', 'note');
+    const backupExportHistoryUndoReviewRows = create('ol');
+    backupExportHistoryUndoReviewRows.setAttribute('aria-label', '清理撤销将恢复的下载发起记录');
+    backupExportHistoryUndoReview.append(backupExportHistoryUndoReviewTitle, backupExportHistoryUndoReviewSummary,
+      backupExportHistoryUndoReviewRows);
+    backupExportHistoryDeleteSelected.setAttribute('aria-describedby', backupExportHistoryDeleteReviewSummary.id);
+    backupExportHistoryClear.setAttribute('aria-describedby', backupExportHistoryDeleteReviewSummary.id);
+    backupExportHistoryUndo.setAttribute('aria-describedby', backupExportHistoryUndoReviewSummary.id);
+    const backupExportHistoryStatus = create('p');
+    backupExportHistoryStatus.id = `source-card-template-export-history-status-${++groupSequence}`;
+    backupExportHistoryStatus.dataset.sourceCardRead = 'share-template-backup-export-history-status';
+    backupExportHistoryStatus.setAttribute('role', 'status');
+    backupExportHistoryStatus.setAttribute('aria-live', 'polite');
+    for (const input of [backupExportHistoryCount, backupExportHistoryWindow, backupExportHistoryReset]) {
+      input.setAttribute('aria-describedby', backupExportHistoryStatus.id);
+    }
+    backupExportHistory.append(backupExportHistoryTitle, backupExportHistoryHelp, backupExportHistoryFilters, backupExportHistoryRows,
+      backupExportHistoryControls, backupExportHistoryDeleteReview, backupExportHistoryUndoReview, backupExportHistoryStatus);
+    backup.append(backupTitle, backupHelp, backupName, backupControls, backupConflictPresets, backupDiff, backupStatus, backupExportHistory);
     const bulk = create('details');
     bulk.className = 'source-card-template-bulk';
     const bulkSummary = create('summary');
@@ -6055,12 +6258,354 @@
     let removing;
     let pendingMove;
     let backupPreviewData;
+    let backupConflictChoices = new Map();
+    const backupConflictPresetKey = key ? `${REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SCHEMA}.${layout.userKey}` : '';
+    let backupConflictPresetEntries = [];
+    let backupConflictPresetSnapshot;
+    let backupConflictPresetWriteBlocked = false;
+    let pendingBackupConflictPresetDelete = '';
+    const backupExportHistoryKey = key ? `${REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA}.${layout.userKey}` : '';
+    let backupExportHistoryEntries = [];
+    let backupExportHistorySnapshot;
+    let backupExportHistoryWriteBlocked = false;
+    let backupExportHistoryClearPending = false;
+    let backupExportHistorySelected = new Set();
+    let backupExportHistoryPendingDelete;
+    let backupExportHistoryCleanupUndo;
+    let backupExportHistoryFeedback = '';
+    let backupExportHistoryCountFilter = 'all';
+    let backupExportHistoryWindowFilter = 'all';
     const bulkPicks = new Map();
     let canApply = false;
     let hasPreview = false;
     const selected = () => visible.find(entry => entry.name === list.value);
     const existing = value => entries?.find(entry => entry.name.toLowerCase() === value.toLowerCase());
     const groupKey = group => group ? `group:${group}` : 'ungrouped';
+
+    function validBackupConflictPresets(value) {
+      if (!Array.isArray(value) || value.length > REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT) return false;
+      const names = new Set();
+      return value.every(entry => {
+        if (!entry || Object.keys(entry).sort().join(',') !== 'choices,name' ||
+            typeof entry.name !== 'string' || safeReportTemplateName(entry.name) !== entry.name || !entry.name ||
+            names.has(entry.name.toLocaleLowerCase()) || !Array.isArray(entry.choices) ||
+            !entry.choices.length || entry.choices.length > REPORT_TEMPLATE_LIBRARY_LIMIT) return false;
+        names.add(entry.name.toLocaleLowerCase());
+        const choiceNames = new Set();
+        return entry.choices.every(choice => choice && Object.keys(choice).sort().join(',') === 'choice,template_name' &&
+          typeof choice.template_name === 'string' && safeReportTemplateName(choice.template_name) === choice.template_name &&
+          Boolean(choice.template_name) && !choiceNames.has(choice.template_name.toLocaleLowerCase()) &&
+          ['keep', 'replace', 'copy'].includes(choice.choice) && choiceNames.add(choice.template_name.toLocaleLowerCase()));
+      });
+    }
+
+    function renderBackupConflictPresets(message = '') {
+      const selectedName = backupConflictPresetPicker.value;
+      backupConflictPresetPicker.replaceChildren(option('', '请选择本机取舍模板'));
+      for (const preset of backupConflictPresetEntries) backupConflictPresetPicker.appendChild(option(preset.name, preset.name));
+      backupConflictPresetPicker.value = backupConflictPresetEntries.some(entry => entry.name === selectedName) ? selectedName : '';
+      const locked = !current() || !backupConflictPresetKey || backupConflictPresetSnapshot === undefined || backupConflictPresetWriteBlocked;
+      const selectedPreset = backupConflictPresetEntries.find(entry => entry.name === backupConflictPresetPicker.value);
+      backupConflictPresetPicker.disabled = locked || !backupConflictPresetEntries.length;
+      backupConflictPresetName.disabled = locked;
+      backupConflictPresetSave.disabled = locked || backupMode.value !== 'merge-select' || !backupConflictChoices.size ||
+        !safeReportTemplateName(backupConflictPresetName.value) || backupConflictPresetEntries.length >= REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT;
+      backupConflictPresetApply.disabled = locked || !selectedPreset || backupMode.value !== 'merge-select' || !backupInput.value.trim();
+      backupConflictPresetDelete.disabled = locked || !selectedPreset;
+      backupConflictPresetDelete.textContent = pendingBackupConflictPresetDelete === selectedPreset?.name ? '再次确认删除模板' : '删除所选模板';
+      backupConflictPresetStatus.textContent = message || (locked
+        ? '本机取舍模板不可读或账号不可用；原存档保持不变。'
+        : `当前账号本机保存 ${backupConflictPresetEntries.length}/${REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT} 个取舍模板；缺少匹配冲突的项目会沿用“保留本机”。`);
+    }
+
+    function readBackupConflictPresets(message = '') {
+      backupConflictPresetEntries = [];
+      backupConflictPresetSnapshot = undefined;
+      backupConflictPresetWriteBlocked = false;
+      pendingBackupConflictPresetDelete = '';
+      try {
+        if (!backupConflictPresetKey) throw new Error();
+        const stored = globalThis.localStorage.getItem(backupConflictPresetKey);
+        if (stored !== null) {
+          if (typeof stored !== 'string' || utf8ByteLength(stored) > REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SIZE) throw new Error();
+          const data = JSON.parse(stored);
+          if (!data || Object.keys(data).sort().join(',') !== 'entries,schema' ||
+              data.schema !== REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SCHEMA || !validBackupConflictPresets(data.entries)) throw new Error();
+          backupConflictPresetEntries = data.entries;
+        }
+        backupConflictPresetSnapshot = stored;
+      } catch {
+        backupConflictPresetSnapshot = undefined;
+        backupConflictPresetWriteBlocked = true;
+      }
+      renderBackupConflictPresets(message);
+    }
+
+    function writeBackupConflictPresets(next, selectedName, message) {
+      if (!current() || backupConflictPresetSnapshot === undefined || backupConflictPresetWriteBlocked) {
+        renderBackupConflictPresets('本机取舍模板不可写；原模板未更改。');
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(backupConflictPresetKey) !== backupConflictPresetSnapshot) {
+          readBackupConflictPresets('其他标签页已更改取舍模板；已重新读取，未覆盖本机数据。');
+          return false;
+        }
+        const serialized = JSON.stringify({ schema: REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SCHEMA, entries: next });
+        if (!validBackupConflictPresets(next) || utf8ByteLength(serialized) > REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SIZE) throw new Error();
+        globalThis.localStorage.setItem(backupConflictPresetKey, serialized);
+        backupConflictPresetEntries = next;
+        backupConflictPresetSnapshot = serialized;
+        pendingBackupConflictPresetDelete = '';
+        renderBackupConflictPresets(message);
+        backupConflictPresetPicker.value = selectedName;
+        return true;
+      } catch {
+        renderBackupConflictPresets('本机取舍模板写入失败；原存档保持不变。');
+        return false;
+      }
+    }
+
+    function filteredBackupExportHistory() {
+      const now = Date.now();
+      const days = Number(backupExportHistoryWindowFilter);
+      const cutoff = backupExportHistoryWindowFilter === 'all' ? -Infinity : now - days * 86400000;
+      return backupExportHistoryEntries.map((entry, index) => ({ entry, index })).filter(({ entry }) => {
+        const count = entry.template_count;
+        const countMatches = backupExportHistoryCountFilter === 'all' ||
+          backupExportHistoryCountFilter === '1-3' && count >= 1 && count <= 3 ||
+          backupExportHistoryCountFilter === '4-8' && count >= 4 && count <= 8 ||
+          backupExportHistoryCountFilter === '9+' && count >= 9;
+        return countMatches && Date.parse(entry.exported_at_utc) >= cutoff;
+      });
+    }
+
+    function validBackupExportHistory(value) {
+      return Array.isArray(value) && value.length <= REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT && value.every(entry =>
+        entry && Object.keys(entry).sort().join(',') === 'exported_at_utc,template_count' &&
+        typeof entry.exported_at_utc === 'string' && Number.isFinite(Date.parse(entry.exported_at_utc)) &&
+        new Date(entry.exported_at_utc).toISOString() === entry.exported_at_utc &&
+        Number.isSafeInteger(entry.template_count) && entry.template_count >= 0 &&
+        entry.template_count <= REPORT_TEMPLATE_LIBRARY_LIMIT);
+    }
+
+    function backupExportHistoryLabels(entries) {
+      return entries.map(entry => `${entry.exported_at_utc.replace('T', ' ').replace('.000Z', ' UTC')} · ${entry.template_count} 个模板设置`);
+    }
+
+    function renderBackupExportHistoryReview(list, entries) {
+      list.replaceChildren(...backupExportHistoryLabels(entries).map(text => {
+        const item = create('li');
+        item.textContent = text;
+        return item;
+      }));
+    }
+
+    function renderBackupExportHistory(message = '') {
+      const filtered = filteredBackupExportHistory();
+      backupExportHistoryRows.replaceChildren(...filtered.map(({ entry, index }) => {
+        const row = create('li');
+        const label = create('label');
+        const pick = create('input');
+        pick.type = 'checkbox';
+        pick.value = String(index);
+        pick.checked = backupExportHistorySelected.has(index);
+        pick.dataset.sourceCardRead = 'share-template-backup-export-history-pick';
+        pick.setAttribute('aria-label', `选择 ${entry.exported_at_utc.replace('T', ' ').replace('.000Z', ' UTC')} 的 ${entry.template_count} 个模板下载记录`);
+        pick.addEventListener('change', () => {
+          if (!current() || !pick.isConnected || !unchangedBackupExportHistory()) return;
+          if (pick.checked) backupExportHistorySelected.add(index);
+          else backupExportHistorySelected.delete(index);
+          backupExportHistoryPendingDelete = undefined;
+          backupExportHistoryClearPending = false;
+          backupExportHistoryFeedback = '';
+          renderBackupExportHistory();
+          Array.from(backupExportHistoryRows.querySelectorAll('[data-source-card-read="share-template-backup-export-history-pick"]'))
+            .find(input => input.value === String(index))?.focus();
+        });
+        const text = create('span');
+        text.textContent = `${entry.exported_at_utc.replace('T', ' ').replace('.000Z', ' UTC')} · 发起下载 ${entry.template_count} 个模板设置（不代表文件已保存）`;
+        label.append(pick, text);
+        row.appendChild(label);
+        return row;
+      }));
+      const locked = !current() || !backupExportHistoryKey || backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked;
+      backupExportHistoryCount.value = backupExportHistoryCountFilter;
+      backupExportHistoryWindow.value = backupExportHistoryWindowFilter;
+      backupExportHistoryCount.disabled = backupExportHistoryWindow.disabled = !current() || !backupExportHistoryKey;
+      backupExportHistoryReset.disabled = !current() || !backupExportHistoryKey ||
+        backupExportHistoryCountFilter === 'all' && backupExportHistoryWindowFilter === 'all';
+      backupExportHistoryRefresh.disabled = !current() || !backupExportHistoryKey;
+      backupExportHistoryClear.disabled = locked || !backupExportHistoryEntries.length;
+      backupExportHistoryClear.textContent = backupExportHistoryClearPending ? '再次确认清除记录' : '清除记录';
+      backupExportHistoryDeleteSelected.disabled = locked || !backupExportHistorySelected.size;
+      backupExportHistoryDeleteSelected.textContent = backupExportHistoryPendingDelete
+        ? `再次确认清除 ${backupExportHistoryPendingDelete.indices.length} 条所选记录`
+        : `清除所选记录 (${backupExportHistorySelected.size})`;
+      backupExportHistoryCancelDelete.hidden = !backupExportHistoryPendingDelete;
+      backupExportHistoryCancelDelete.disabled = locked || !backupExportHistoryPendingDelete;
+      const reviewPending = Boolean(backupExportHistoryPendingDelete || backupExportHistoryClearPending);
+      const deleteReviewWasHidden = backupExportHistoryDeleteReview.hidden;
+      backupExportHistoryDeleteReview.hidden = !reviewPending;
+      backupExportHistoryDeleteReviewTitle.textContent = backupExportHistoryPendingDelete
+        ? `确认前预览所选 ${backupExportHistoryPendingDelete.indices.length} 条记录`
+        : `确认前预览全部 ${backupExportHistoryEntries.length} 条记录`;
+      const deletionEntries = backupExportHistoryPendingDelete
+        ? backupExportHistoryPendingDelete.indices.map(index => backupExportHistoryEntries[index]).filter(Boolean)
+        : backupExportHistoryClearPending ? backupExportHistoryEntries : [];
+      backupExportHistoryDeleteReviewSummary.textContent = backupExportHistoryPendingDelete
+        ? `清理后保留 ${Math.max(0, backupExportHistoryEntries.length - deletionEntries.length)} 条本机记录；筛选隐藏项也按选择清理，已下载文件不会删除。`
+        : backupExportHistoryClearPending
+          ? `将移除全部 ${deletionEntries.length} 条本机记录；已下载文件不会删除。` : '';
+      renderBackupExportHistoryReview(backupExportHistoryDeleteReviewRows, deletionEntries);
+      if (!reviewPending) backupExportHistoryDeleteReview.open = false;
+      else if (deleteReviewWasHidden) backupExportHistoryDeleteReview.open = true;
+      const undo = backupExportHistoryCleanupUndo;
+      const now = Date.now();
+      const canUndoCleanup = !locked && undo?.key === backupExportHistoryKey && undo.createdAt <= now &&
+        undo.afterSnapshot === backupExportHistorySnapshot && undo.expiresAt > now;
+      if (undo && !canUndoCleanup) backupExportHistoryCleanupUndo = undefined;
+      backupExportHistoryUndo.hidden = !canUndoCleanup;
+      backupExportHistoryUndo.disabled = !canUndoCleanup;
+      backupExportHistoryUndo.textContent = canUndoCleanup
+        ? `撤销刚才清理的 ${undo.entries.length} 条记录` : '恢复刚清理记录';
+      backupExportHistoryUndoReview.hidden = !canUndoCleanup;
+      backupExportHistoryUndoReviewTitle.textContent = canUndoCleanup
+        ? `预览将恢复的 ${undo.entries.length} 条本机记录` : '查看将恢复的记录';
+      backupExportHistoryUndoReviewSummary.textContent = canUndoCleanup
+        ? `恢复后本机共 ${backupExportHistoryEntries.length + undo.entries.length} 条下载发起记录；不会下载、删除或恢复模板文件。`
+        : '';
+      renderBackupExportHistoryReview(backupExportHistoryUndoReviewRows, canUndoCleanup ? undo.entries : []);
+      if (!canUndoCleanup) backupExportHistoryUndoReview.open = false;
+      const statusText = message || (backupExportHistoryPendingDelete
+        ? `将只清除已选 ${backupExportHistoryPendingDelete.indices.length} 条本机记录（包含筛选外已选项）；确认前不写入，Escape 可取消。`
+        : '') || backupExportHistoryFeedback || (locked
+        ? '导出记录不可读取或账号不可用；不会覆盖未知内容。'
+        : backupExportHistoryEntries.length
+          ? `筛选命中 ${filtered.length}/${backupExportHistoryEntries.length} 条本机下载发起记录；只含时间和数量。已选 ${backupExportHistorySelected.size} 条，选择跨筛选保留。${filtered.length ? '' : '请调整筛选或清除筛选查看记录。'}清除记录会移除全部条目，包括筛选隐藏项。`
+          : `本机尚无下载发起记录；最多留存 ${REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT} 条，只含时间和数量。`);
+      backupExportHistoryStatus.textContent = statusText + (canUndoCleanup
+        ? ` 最近清理可在 ${Math.max(1, Math.ceil((undo.expiresAt - now) / 60000))} 分钟内于此标签页恢复；刷新或本机记录发生变化后撤销失效。`
+        : '');
+    }
+
+    function unchangedBackupExportHistory() {
+      let unchanged = false;
+      try {
+        unchanged = backupExportHistorySnapshot !== undefined &&
+          globalThis.localStorage.getItem(backupExportHistoryKey) === backupExportHistorySnapshot;
+      } catch {}
+      if (unchanged) return true;
+      readBackupExportHistory('其他标签页已更新下载记录；已重新读取，所选清理已取消。');
+      return false;
+    }
+
+    function writeBackupExportHistory(next, message, { undoCleanup = false } = {}) {
+      if (!current() || backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked ||
+          !unchangedBackupExportHistory()) return false;
+      try {
+        const previousSnapshot = backupExportHistorySnapshot;
+        const previousEntries = backupExportHistoryEntries.map(entry => ({ ...entry }));
+        const serialized = JSON.stringify({ schema: REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA, entries: next });
+        if (!validBackupExportHistory(next) || utf8ByteLength(serialized) > REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE) throw new Error();
+        globalThis.localStorage.setItem(backupExportHistoryKey, serialized);
+        backupExportHistoryEntries = next;
+        backupExportHistorySnapshot = serialized;
+        const createdAt = Date.now();
+        backupExportHistoryCleanupUndo = undoCleanup && previousEntries.length ? {
+          key: backupExportHistoryKey, beforeSnapshot: previousSnapshot, entries: previousEntries,
+          afterSnapshot: serialized, createdAt, expiresAt: createdAt + REPORT_TEMPLATE_BACKUP_EXPORT_UNDO_MS,
+        } : undefined;
+        backupExportHistorySelected.clear();
+        backupExportHistoryClearPending = false;
+        backupExportHistoryPendingDelete = undefined;
+        backupExportHistoryFeedback = message;
+        renderBackupExportHistory();
+        return true;
+      } catch {
+        backupExportHistoryFeedback = '下载记录清理失败；原本机记录保留。';
+        renderBackupExportHistory();
+        return false;
+      }
+    }
+
+    function readBackupExportHistory(message = '') {
+      backupExportHistoryEntries = [];
+      backupExportHistorySnapshot = undefined;
+      backupExportHistoryWriteBlocked = false;
+      backupExportHistoryClearPending = false;
+      backupExportHistorySelected.clear();
+      backupExportHistoryPendingDelete = undefined;
+      backupExportHistoryFeedback = '';
+      try {
+        if (!backupExportHistoryKey) throw new Error();
+        const stored = globalThis.localStorage.getItem(backupExportHistoryKey);
+        if (stored !== null) {
+          if (typeof stored !== 'string' || utf8ByteLength(stored) > REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE) throw new Error();
+          const data = JSON.parse(stored);
+          if (!data || Object.keys(data).sort().join(',') !== 'entries,schema' ||
+              data.schema !== REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA || !validBackupExportHistory(data.entries)) throw new Error();
+          backupExportHistoryEntries = data.entries;
+        }
+        backupExportHistorySnapshot = stored;
+        if (backupExportHistoryCleanupUndo && (backupExportHistoryCleanupUndo.key !== backupExportHistoryKey ||
+            backupExportHistoryCleanupUndo.afterSnapshot !== stored || backupExportHistoryCleanupUndo.createdAt > Date.now() ||
+            backupExportHistoryCleanupUndo.expiresAt <= Date.now())) {
+          backupExportHistoryCleanupUndo = undefined;
+        }
+      } catch {
+        backupExportHistorySnapshot = undefined;
+        backupExportHistoryCleanupUndo = undefined;
+        backupExportHistoryWriteBlocked = true;
+        backupExportHistoryFeedback = '导出记录损坏或不可读取；为保护原数据，已禁用覆盖。';
+      }
+      renderBackupExportHistory(message);
+    }
+
+    function recordBackupExport(templateCount) {
+      if (!current() || !backupExportHistoryKey || backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked) {
+        renderBackupExportHistory('下载已发起，但本机记录不可写；不会重复触发下载。');
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(backupExportHistoryKey) !== backupExportHistorySnapshot) {
+          readBackupExportHistory('其他标签页已更新导出记录；已重新读取且本次下载不会重复发起。');
+          return false;
+        }
+        const next = [{ exported_at_utc: new Date().toISOString(), template_count: templateCount },
+          ...backupExportHistoryEntries].slice(0, REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT);
+        const serialized = JSON.stringify({ schema: REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA, entries: next });
+        if (!validBackupExportHistory(next) || utf8ByteLength(serialized) > REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE) throw new Error();
+        globalThis.localStorage.setItem(backupExportHistoryKey, serialized);
+        backupExportHistoryEntries = next;
+        backupExportHistorySnapshot = serialized;
+        backupExportHistoryCleanupUndo = undefined;
+        backupExportHistorySelected.clear();
+        backupExportHistoryPendingDelete = undefined;
+        backupExportHistoryClearPending = false;
+        backupExportHistoryFeedback = '已记录“下载已发起”；是否保存到磁盘由浏览器决定。';
+        renderBackupExportHistory();
+        return true;
+      } catch {
+        backupExportHistoryFeedback = '下载已发起，但本机记录写入失败；不会重复触发下载。';
+        renderBackupExportHistory();
+        return false;
+      }
+    }
+
+    function uniqueBackupCopyName(name, existingNames) {
+      const taken = new Set(existingNames.map(value => value.toLocaleLowerCase()));
+      for (let index = 1; index <= REPORT_TEMPLATE_LIBRARY_LIMIT; index++) {
+        const suffix = index === 1 ? '（导入副本）' : `（导入副本 ${index}）`;
+        const candidate = safeReportTemplateName(`${name.slice(0, Math.max(1, 40 - suffix.length))}${suffix}`);
+        if (candidate && !taken.has(candidate.toLocaleLowerCase())) return candidate;
+      }
+      return '';
+    }
+
+    function backupConflictChoiceSignature() {
+      return JSON.stringify([...backupConflictChoices.entries()].sort(([left], [right]) => left.localeCompare(right)));
+    }
 
     function unchangedLibrary() {
       const fresh = readReportTemplateLibrary(key);
@@ -6076,35 +6621,60 @@
     }
 
     function parseTemplateBackup(raw) {
-      if (typeof raw !== 'string' || raw.length > REPORT_TEMPLATE_BACKUP_SIZE) return null;
+      if (typeof raw !== 'string' || utf8ByteLength(raw) > REPORT_TEMPLATE_BACKUP_SIZE) return null;
       try {
         const data = JSON.parse(raw);
-        if (!data || Object.keys(data).length !== 3 || data.schema !== REPORT_TEMPLATE_BACKUP_SCHEMA || data.version !== 1 || !Array.isArray(data.entries)) return null;
+        const rootKeys = data && Object.keys(data).sort().join(',');
+        const isCopy = data?.schema === REPORT_TEMPLATE_COPY_SCHEMA;
+        if (!data || rootKeys !== 'entries,schema,version' ||
+            ![REPORT_TEMPLATE_BACKUP_SCHEMA, REPORT_TEMPLATE_COPY_SCHEMA].includes(data.schema) || data.version !== 1 ||
+            !Array.isArray(data.entries) || data.entries.length > REPORT_TEMPLATE_LIBRARY_LIMIT ||
+            isCopy && data.entries.length !== 1) return null;
         const internal = parseReportTemplateLibrary(JSON.stringify({ schema: REPORT_TEMPLATE_LIBRARY_SCHEMA, entries: data.entries }));
-        return internal?.entries || null;
+        if (!internal?.entries || new Set(internal.entries.map(entry => entry.name.toLocaleLowerCase())).size !== internal.entries.length) return null;
+        return internal.entries;
       } catch { return null; }
     }
 
     function backupResult(incoming, mode) {
-      if (mode === 'replace') return incoming.map(entry => ({ ...entry }));
-      if (!['merge-keep', 'merge-replace'].includes(mode)) return null;
+      if (mode === 'replace') return { next: incoming.map(entry => ({ ...entry })), decisions: incoming.map(entry => ({
+        incoming: entry, action: '整库替换', resolvedName: entry.name,
+      })) };
+      if (!['merge-keep', 'merge-replace', 'merge-select'].includes(mode)) return null;
       const next = [...entries];
+      const decisions = [];
       for (const entry of incoming) {
         const index = next.findIndex(item => item.name.toLocaleLowerCase() === entry.name.toLocaleLowerCase());
-        if (index < 0) next.push({ ...entry });
-        else if (mode === 'merge-replace') next[index] = { ...entry };
+        if (index < 0) {
+          next.push({ ...entry });
+          decisions.push({ incoming: entry, action: '新增', resolvedName: entry.name });
+          continue;
+        }
+        const choice = mode === 'merge-select' ? backupConflictChoices.get(entry.name.toLocaleLowerCase()) || 'keep'
+          : mode === 'merge-replace' ? 'replace' : 'keep';
+        const before = next[index];
+        if (choice === 'replace') {
+          next[index] = { ...entry };
+          decisions.push({ incoming: entry, before, choice, action: '以备份替换同名项', resolvedName: entry.name });
+        } else if (choice === 'copy') {
+          const resolvedName = uniqueBackupCopyName(entry.name, next.map(item => item.name));
+          if (!resolvedName) return null;
+          next.push({ ...entry, name: resolvedName });
+          decisions.push({ incoming: entry, before, choice, action: '另存为导入副本', resolvedName });
+        } else if (choice === 'keep') {
+          decisions.push({ incoming: entry, before, choice, action: '保留本机同名项', resolvedName: entry.name });
+        } else return null;
       }
-      return next;
+      return { next, decisions };
     }
 
-    function showBackupPreview(incoming, next, mode) {
-      const before = new Map(entries.map(entry => [entry.name.toLocaleLowerCase(), entry]));
+    function showBackupPreview(incoming, next, mode, decisions) {
       const lines = [];
-      for (const entry of incoming) {
-        const existingEntry = before.get(entry.name.toLocaleLowerCase());
-        const outcome = !existingEntry ? '新增' : mode === 'merge-keep' ? '保留本机同名项' : '以备份替换同名项';
+      for (const decision of decisions) {
+        const entry = decision.incoming;
         const label = REPORT_TEMPLATES.get(entry.template).label;
-        lines.push(`${entry.name} · ${label}${entry.favorite ? ' · 已星标' : ''}${entry.group ? ` · ${entry.group}` : ''} · ${outcome}`);
+        lines.push(`${entry.name} · ${label}${entry.favorite ? ' · 已星标' : ''}${entry.group ? ` · ${entry.group}` : ''} · ${decision.action}` +
+          (decision.resolvedName !== entry.name ? ` → ${decision.resolvedName}` : ''));
       }
       if (mode === 'replace') {
         for (const entry of entries) {
@@ -6114,12 +6684,35 @@
         }
       }
       const heading = create('strong');
-      heading.textContent = `备份 ${incoming.length} 项 · 本机 ${entries.length} 项 · 恢复后 ${next.length} 项 · 方式 ${mode === 'replace' ? '整库替换' : mode === 'merge-replace' ? '合并并替换同名项' : '合并并保留同名项'}`;
+      heading.textContent = `${backupPreviewData?.kind === 'copy' ? '单模板复制包' : '模板库备份'} ${incoming.length} 项 · 本机 ${entries.length} 项 · 恢复后 ${next.length} 项 · 方式 ${mode === 'replace' ? '整库替换' : mode === 'merge-replace' ? '合并并替换同名项' : mode === 'merge-select' ? '逐项解决冲突' : '合并并保留同名项'}`;
       backupDiff.replaceChildren(heading, ...lines.map(text => {
         const line = create('span');
         line.textContent = text;
         return line;
       }));
+      if (mode === 'merge-select') {
+        for (const decision of decisions.filter(item => item.before)) {
+          const label = create('label');
+          label.textContent = `“${decision.incoming.name}”冲突取舍`;
+          const choice = create('select');
+          choice.className = 'input';
+          choice.dataset.sourceCardRead = 'share-template-backup-conflict-choice';
+          choice.setAttribute('aria-label', `模板“${decision.incoming.name}”的逐项冲突取舍`);
+          for (const [value, text] of [['keep', '保留本机版本'], ['replace', '采用备份版本'], ['copy', '另存为导入副本']]) {
+            choice.appendChild(option(value, text));
+          }
+          choice.value = backupConflictChoices.get(decision.incoming.name.toLocaleLowerCase()) || 'keep';
+          choice.addEventListener('change', () => {
+            if (!current() || !choice.isConnected || !['keep', 'replace', 'copy'].includes(choice.value)) return;
+            backupConflictChoices.set(decision.incoming.name.toLocaleLowerCase(), choice.value);
+            backupPreview.click();
+            backupDiff.querySelectorAll('[data-source-card-read="share-template-backup-conflict-choice"]')
+              .find(input => input.getAttribute('aria-label') === `模板“${decision.incoming.name}”的逐项冲突取舍`)?.focus();
+          });
+          label.appendChild(choice);
+          backupDiff.appendChild(label);
+        }
+      }
     }
 
     function existingGroup(group) {
@@ -6255,9 +6848,10 @@
       resetDeletion();
       history.reset();
       if (backupPreviewData && (backupPreviewData.raw !== backupInput.value || backupPreviewData.mode !== backupMode.value ||
-          backupPreviewData.snapshot !== JSON.stringify({ entries, moves }))) {
+          backupPreviewData.snapshot !== JSON.stringify({ entries, moves }) ||
+          backupPreviewData.choiceSignature !== backupConflictChoiceSignature())) {
         resetBackupPreview();
-        backupStatus.textContent = '备份内容、取舍方式或本机模板已变化，旧预览已失效。';
+        backupStatus.textContent = '备份内容、逐项取舍方式或本机模板已变化，旧预览已失效。';
       }
       const title = safeReportTemplateName(name.value);
       const duplicate = existing(title);
@@ -6272,10 +6866,20 @@
       favorites.textContent = favoritesOnly ? '★ 仅看收藏' : '☆ 仅看收藏';
       list.disabled = locked || !visible.length;
       share.disabled = remove.disabled = favorite.disabled = locked || !entry;
+      backupCopySelected.disabled = locked || !entry;
       backupExport.disabled = locked;
       backupInput.disabled = backupMode.disabled = locked;
       backupPreview.disabled = locked || !backupInput.value.trim();
-      backupApply.disabled = locked || !backupPreviewData;
+      backupApply.disabled = locked || !backupPreviewData || !backupPreviewData.fits || !backupPreviewData.changed;
+      const presetStorageLocked = locked || !backupConflictPresetKey || backupConflictPresetSnapshot === undefined || backupConflictPresetWriteBlocked;
+      const selectedConflictPreset = backupConflictPresetEntries.find(item => item.name === backupConflictPresetPicker.value);
+      backupConflictPresetPicker.disabled = presetStorageLocked || !backupConflictPresetEntries.length;
+      backupConflictPresetName.disabled = presetStorageLocked;
+      backupConflictPresetSave.disabled = presetStorageLocked || backupMode.value !== 'merge-select' || !backupConflictChoices.size ||
+        !safeReportTemplateName(backupConflictPresetName.value) || backupConflictPresetEntries.length >= REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT;
+      backupConflictPresetApply.disabled = presetStorageLocked || !selectedConflictPreset || backupMode.value !== 'merge-select' || !backupInput.value.trim();
+      backupConflictPresetDelete.disabled = presetStorageLocked || !selectedConflictPreset;
+      backupConflictPresetDelete.textContent = pendingBackupConflictPresetDelete === selectedConflictPreset?.name ? '再次确认删除模板' : '删除所选模板';
       favorite.setAttribute('aria-pressed', String(Boolean(entry?.favorite)));
       favorite.textContent = entry?.favorite ? '★ 取消星标收藏' : '☆ 星标收藏';
       const group = targetGroup();
@@ -6405,18 +7009,48 @@
       };
       try {
         const started = downloadExport('json', data, 'subhub-template-library-backup');
-        backupStatus.textContent = started ? `已导出 ${entries.length} 个模板设置；文件不含账号、报告或移动历史。` : '当前浏览器不支持下载。';
+        if (!started) {
+          backupStatus.textContent = '当前浏览器不支持下载；没有发起模板库导出。';
+          return;
+        }
+        const recorded = recordBackupExport(entries.length);
+        backupStatus.textContent = `已发起 ${entries.length} 个模板设置的下载；文件不含账号、报告或移动历史。` +
+          (recorded ? '本机留存了下载发起记录。' : '本机记录未更新；不会重复触发下载。');
       } catch {
         backupStatus.textContent = '模板库备份下载失败，请检查浏览器下载权限后重试。';
       }
     });
+    backupCopySelected.addEventListener('click', () => {
+      const entry = selected();
+      if (!current() || library.disabled || backupCopySelected.disabled || !entry || !unchangedLibrary()) return;
+      const portableEntry = {
+        name: entry.name,
+        template: entry.template,
+        ...(entry.favorite === undefined ? {} : { favorite: entry.favorite }),
+        ...(entry.group ? { group: entry.group } : {}),
+      };
+      backupInput.value = JSON.stringify({
+        schema: REPORT_TEMPLATE_COPY_SCHEMA,
+        version: 1,
+        entries: [portableEntry],
+      }, null, 2);
+      backupMode.value = 'merge-keep';
+      backupConflictChoices.clear();
+      resetBackupPreview();
+      backupStatus.textContent = `已生成仅含“${entry.name}”的跨账号复制包。请手动复制 JSON，在目标账号粘贴、预览并确认；没有读取或写入其它账号数据。`;
+      sync();
+      backupInput.focus();
+      backupInput.select?.();
+    });
     backupInput.addEventListener('input', () => {
       resetBackupPreview();
+      backupConflictChoices.clear();
       backupStatus.textContent = backupInput.value ? '备份内容已变化，请重新验证并预览。' : '';
       sync();
     });
     backupMode.addEventListener('change', () => {
       resetBackupPreview();
+      backupConflictChoices.clear();
       backupStatus.textContent = '取舍方式已变化，请重新预览。';
       sync();
     });
@@ -6425,33 +7059,41 @@
       const incoming = parseTemplateBackup(backupInput.value.trim());
       resetBackupPreview();
       if (!incoming) {
-        backupStatus.textContent = backupInput.value.length > REPORT_TEMPLATE_BACKUP_SIZE
-          ? '备份超过 8 KiB，或包含过多/无效数据；本机模板库未更改。'
-          : '备份版本、结构或模板字段无效；本机模板库未更改。';
+        backupStatus.textContent = utf8ByteLength(backupInput.value.trim()) > REPORT_TEMPLATE_BACKUP_SIZE
+          ? '备份超过 UTF-8 8 KiB，或包含过多/无效数据；本机模板库未更改。'
+          : '备份版本、字段或模板条目无效；复制包必须恰含一个模板，本机模板库未更改。';
         return;
       }
       const mode = backupMode.value;
-      const next = backupResult(incoming, mode);
-      if (!next || next.length > REPORT_TEMPLATE_LIBRARY_LIMIT) {
+      const result = backupResult(incoming, mode);
+      if (!result || result.next.length > REPORT_TEMPLATE_LIBRARY_LIMIT) {
         backupStatus.textContent = `恢复后会超过 ${REPORT_TEMPLATE_LIBRARY_LIMIT} 项上限，请调整取舍或先整理本机模板。`;
         return;
       }
+      const { next, decisions } = result;
+      const fits = JSON.stringify({ schema: REPORT_TEMPLATE_LIBRARY_SCHEMA, entries: next }).length <= REPORT_TEMPLATE_LIBRARY_SIZE;
+      const changed = JSON.stringify(next) !== JSON.stringify(entries);
       backupPreviewData = {
-        raw: backupInput.value, mode, snapshot: JSON.stringify({ entries, moves }),
-        incoming, next,
+        raw: backupInput.value, mode, snapshot: JSON.stringify({ entries, moves }), choiceSignature: backupConflictChoiceSignature(),
+        incoming, next, decisions, fits, changed,
+        kind: JSON.parse(backupInput.value.trim()).schema === REPORT_TEMPLATE_COPY_SCHEMA ? 'copy' : 'backup',
       };
-      showBackupPreview(incoming, next, mode);
-      backupApply.disabled = false;
-      backupStatus.textContent = '请逐项核对恢复差异；确认前不会写入本机模板库。';
+      showBackupPreview(incoming, next, mode, decisions);
+      backupApply.disabled = !fits || !changed;
+      backupStatus.textContent = !fits
+        ? '合并后超过本机模板库容量；调整逐项取舍后重新预览。'
+        : !changed ? '所选取舍不会更改模板库；请调整逐项取舍或选择其它备份。'
+          : '请逐项核对恢复差异；确认前不会写入本机模板库。';
+      sync();
       backupApply.focus();
     });
     backupApply.addEventListener('click', () => {
       const preview = backupPreviewData;
       if (!current() || library.disabled || backupApply.disabled || !preview) return;
       if (preview.raw !== backupInput.value || preview.mode !== backupMode.value ||
-          preview.snapshot !== JSON.stringify({ entries, moves }) || !unchangedLibrary()) {
+          preview.snapshot !== JSON.stringify({ entries, moves }) || preview.choiceSignature !== backupConflictChoiceSignature() || !unchangedLibrary()) {
         resetBackupPreview();
-        backupStatus.textContent = '备份、取舍方式或本机模板库已变化；恢复已取消，请重新预览。';
+        backupStatus.textContent = '备份、逐项取舍方式或本机模板库已变化；恢复已取消，请重新预览。';
         return;
       }
       history.reset();
@@ -6459,9 +7101,212 @@
       resetBulkPreview();
       if (write(preview.next, list.value, `已恢复 ${preview.incoming.length} 项模板设置。`, name.value)) {
         backupInput.value = '';
+        backupConflictChoices.clear();
         backupStatus.textContent = `已恢复 ${preview.incoming.length} 项模板设置；报告、账号和移动历史未导入。`;
         backupInput.focus();
       }
+    });
+    backupConflictPresetName.addEventListener('input', () => {
+      pendingBackupConflictPresetDelete = '';
+      sync();
+    });
+    backupConflictPresetPicker.addEventListener('change', () => {
+      pendingBackupConflictPresetDelete = '';
+      const selectedPreset = backupConflictPresetEntries.find(item => item.name === backupConflictPresetPicker.value);
+      backupConflictPresetName.value = selectedPreset?.name || '';
+      backupConflictPresetStatus.textContent = selectedPreset
+        ? `${selectedPreset.choices.length} 项已保存取舍；应用前会只匹配当前备份中的同名冲突。`
+        : '请选择本机取舍模板，或保存当前预览中的逐项选择。';
+      sync();
+    });
+    backupConflictPresetSave.addEventListener('click', () => {
+      const presetName = safeReportTemplateName(backupConflictPresetName.value);
+      if (!current() || backupConflictPresetSave.disabled || !presetName || !unchangedLibrary()) return;
+      if (backupMode.value !== 'merge-select') {
+        backupConflictPresetStatus.textContent = '请先选择“逐项解决同名冲突”，再保存取舍模板。';
+        backupMode.focus();
+        return;
+      }
+      if (backupConflictPresetEntries.some(item => item.name.toLocaleLowerCase() === presetName.toLocaleLowerCase())) {
+        backupConflictPresetStatus.textContent = '该模板名已存在；请使用新名称，原取舍模板未覆盖。';
+        backupConflictPresetName.focus();
+        return;
+      }
+      const incoming = parseTemplateBackup(backupInput.value.trim());
+      const choices = incoming?.filter(item => entries.some(existingItem =>
+        existingItem.name.toLocaleLowerCase() === item.name.toLocaleLowerCase()))
+        .filter(item => backupConflictChoices.has(item.name.toLocaleLowerCase()))
+        .map(item => ({ template_name: item.name, choice: backupConflictChoices.get(item.name.toLocaleLowerCase()) })) || [];
+      if (!choices.length) {
+        backupConflictPresetStatus.textContent = '当前备份没有已选择的同名冲突；先预览并设置至少一项取舍。';
+        return;
+      }
+      const next = [...backupConflictPresetEntries, { name: presetName, choices }];
+      if (writeBackupConflictPresets(next, presetName, `已在当前账号本机保存“${presetName}”取舍模板；备份文件未更改。`)) {
+        backupConflictPresetName.value = presetName;
+        sync();
+      }
+    });
+    backupConflictPresetApply.addEventListener('click', () => {
+      if (!current() || backupConflictPresetApply.disabled || !unchangedLibrary()) return;
+      if (globalThis.localStorage.getItem(backupConflictPresetKey) !== backupConflictPresetSnapshot) {
+        readBackupConflictPresets('其他标签页已更改取舍模板；已重新读取，请再次选择应用。');
+        return;
+      }
+      if (backupMode.value !== 'merge-select') {
+        backupConflictPresetStatus.textContent = '请先选择“逐项解决同名冲突”，再应用取舍模板。';
+        backupMode.focus();
+        return;
+      }
+      const preset = backupConflictPresetEntries.find(item => item.name === backupConflictPresetPicker.value);
+      const incoming = parseTemplateBackup(backupInput.value.trim());
+      if (!preset || !incoming) {
+        backupConflictPresetStatus.textContent = !preset
+          ? '请选择有效的本机取舍模板；当前取舍未改变。'
+          : '备份版本、结构或模板字段无效；当前取舍未改变。';
+        return;
+      }
+      const availableConflicts = new Set(incoming.filter(item => entries.some(existingItem =>
+        existingItem.name.toLocaleLowerCase() === item.name.toLocaleLowerCase())).map(item => item.name.toLocaleLowerCase()));
+      backupConflictChoices = new Map(preset.choices.filter(item => availableConflicts.has(item.template_name.toLocaleLowerCase()))
+        .map(item => [item.template_name.toLocaleLowerCase(), item.choice]));
+      resetBackupPreview();
+      backupPreview.click();
+      backupConflictPresetStatus.textContent = `已应用“${preset.name}”：匹配 ${backupConflictChoices.size}/${preset.choices.length} 项当前冲突；其余冲突默认保留本机。请核对预览后确认恢复。`;
+    });
+    backupConflictPresetDelete.addEventListener('click', () => {
+      if (!current() || backupConflictPresetDelete.disabled) return;
+      const preset = backupConflictPresetEntries.find(item => item.name === backupConflictPresetPicker.value);
+      if (!preset || backupConflictPresetSnapshot === undefined) return;
+      if (pendingBackupConflictPresetDelete !== preset.name) {
+        pendingBackupConflictPresetDelete = preset.name;
+        renderBackupConflictPresets(`再次确认删除本机取舍模板“${preset.name}”；不会更改模板库或备份文件。`);
+        backupConflictPresetDelete.focus();
+        return;
+      }
+      if (writeBackupConflictPresets(backupConflictPresetEntries.filter(item => item !== preset), '',
+        `已删除本机取舍模板“${preset.name}”；备份和模板库未更改。`)) {
+        backupConflictPresetName.value = '';
+        sync();
+      }
+    });
+    backupConflictPresets.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !pendingBackupConflictPresetDelete) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pendingBackupConflictPresetDelete = '';
+      renderBackupConflictPresets('已取消删除本机取舍模板。');
+      backupConflictPresetDelete.focus();
+    });
+    backupExportHistoryCount.addEventListener('change', () => {
+      if (!['all', '1-3', '4-8', '9+'].includes(backupExportHistoryCount.value)) return;
+      backupExportHistoryCountFilter = backupExportHistoryCount.value;
+      renderBackupExportHistory();
+    });
+    backupExportHistoryWindow.addEventListener('change', () => {
+      if (!['all', '7', '30', '90'].includes(backupExportHistoryWindow.value)) return;
+      backupExportHistoryWindowFilter = backupExportHistoryWindow.value;
+      renderBackupExportHistory();
+    });
+    backupExportHistoryReset.addEventListener('click', () => {
+      if (!current() || backupExportHistoryReset.disabled) return;
+      backupExportHistoryCountFilter = backupExportHistoryWindowFilter = 'all';
+      renderBackupExportHistory('已清除本机模板导出记录筛选；留存记录未更改。');
+      backupExportHistoryCount.focus();
+    });
+    backupExportHistoryRefresh.addEventListener('click', () => {
+      if (!current() || backupExportHistoryRefresh.disabled) return;
+      backupExportHistoryCleanupUndo = undefined;
+      readBackupExportHistory('已重新读取本机模板下载发起记录。');
+    });
+    backupExportHistoryDeleteSelected.addEventListener('click', () => {
+      if (!current() || backupExportHistoryDeleteSelected.disabled || !backupExportHistorySelected.size ||
+          backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked || !unchangedBackupExportHistory()) return;
+      const indices = [...backupExportHistorySelected].filter(index => Number.isSafeInteger(index) &&
+        index >= 0 && index < backupExportHistoryEntries.length).sort((left, right) => left - right);
+      if (!indices.length) {
+        backupExportHistorySelected.clear();
+        renderBackupExportHistory('所选记录已不在当前列表；已取消清理。');
+        return;
+      }
+      const signature = JSON.stringify(indices);
+      if (!backupExportHistoryPendingDelete || backupExportHistoryPendingDelete.snapshot !== backupExportHistorySnapshot ||
+          backupExportHistoryPendingDelete.signature !== signature) {
+        backupExportHistoryPendingDelete = { snapshot: backupExportHistorySnapshot, indices, signature };
+        backupExportHistoryClearPending = false;
+        renderBackupExportHistory(`将只清除已选 ${indices.length} 条本机下载发起记录；筛选隐藏的未选记录保留。再次确认前不会写入。`);
+        backupExportHistoryDeleteSelected.focus();
+        return;
+      }
+      const pending = backupExportHistoryPendingDelete;
+      const selectedNow = [...backupExportHistorySelected].sort((left, right) => left - right);
+      if (pending.snapshot !== backupExportHistorySnapshot || pending.signature !== JSON.stringify(selectedNow) ||
+          !unchangedBackupExportHistory()) {
+        backupExportHistoryPendingDelete = undefined;
+        renderBackupExportHistory('记录或选择已变化；所选清理已取消，请重新核对。');
+        return;
+      }
+      const removed = new Set(pending.indices);
+      const next = backupExportHistoryEntries.filter((entry, index) => !removed.has(index));
+      writeBackupExportHistory(next, `已清除 ${removed.size} 条所选本机下载发起记录；已下载文件不会删除。`, { undoCleanup: true });
+      backupExportHistoryDeleteSelected.focus();
+    });
+    backupExportHistoryCancelDelete.addEventListener('click', () => {
+      if (!current() || !backupExportHistoryPendingDelete) return;
+      backupExportHistoryPendingDelete = undefined;
+      renderBackupExportHistory('已取消所选记录清理；本机记录未更改。');
+      backupExportHistoryDeleteSelected.focus();
+    });
+    backupExportHistoryUndo.addEventListener('click', () => {
+      const undo = backupExportHistoryCleanupUndo;
+      if (!current() || backupExportHistoryUndo.disabled || !undo) return;
+      if (Date.now() < undo.createdAt || undo.expiresAt <= Date.now() || undo.key !== backupExportHistoryKey ||
+          backupExportHistorySnapshot !== undo.afterSnapshot || !unchangedBackupExportHistory()) {
+        backupExportHistoryCleanupUndo = undefined;
+        renderBackupExportHistory('本机下载记录已变化或恢复窗口结束；没有覆盖当前记录。');
+        return;
+      }
+      try {
+        const restored = globalThis.localStorage.getItem(backupExportHistoryKey);
+        if (restored !== undo.afterSnapshot) {
+          readBackupExportHistory('其他标签页已更新下载记录；清理撤销已取消，当前数据保持不变。');
+          return;
+        }
+        if (undo.beforeSnapshot === null) globalThis.localStorage.removeItem(backupExportHistoryKey);
+        else globalThis.localStorage.setItem(backupExportHistoryKey, undo.beforeSnapshot);
+        backupExportHistoryEntries = undo.entries.map(entry => ({ ...entry }));
+        backupExportHistorySnapshot = undo.beforeSnapshot;
+        backupExportHistoryCleanupUndo = undefined;
+        backupExportHistorySelected.clear();
+        backupExportHistoryPendingDelete = undefined;
+        backupExportHistoryClearPending = false;
+        backupExportHistoryFeedback = '已在本标签页恢复刚清理的下载发起记录；不代表相关文件已下载或删除。';
+        renderBackupExportHistory();
+        backupExportHistoryClear.focus();
+      } catch {
+        renderBackupExportHistory('恢复清理记录失败；当前记录未更改，请检查浏览器存储权限。');
+      }
+    });
+    backupExportHistory.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !backupExportHistoryPendingDelete) return;
+      event.preventDefault();
+      event.stopPropagation();
+      backupExportHistoryPendingDelete = undefined;
+      renderBackupExportHistory('已取消所选记录清理；本机记录未更改。');
+      backupExportHistoryDeleteSelected.focus();
+    });
+    backupExportHistoryClear.addEventListener('click', () => {
+      if (!current() || backupExportHistoryClear.disabled || backupExportHistorySnapshot === undefined ||
+          backupExportHistoryWriteBlocked || !unchangedBackupExportHistory()) return;
+      if (!backupExportHistoryClearPending) {
+        backupExportHistoryClearPending = true;
+        backupExportHistoryPendingDelete = undefined;
+        backupExportHistoryFeedback = '将清除全部本机下载发起记录，包括筛选隐藏项；再次确认清除前不会写入。';
+        renderBackupExportHistory();
+        backupExportHistoryClear.focus();
+        return;
+      }
+      if (writeBackupExportHistory([], '已清除本机下载发起记录；已下载的文件不会删除。', { undoCleanup: true })) backupExportHistoryClear.focus();
     });
 
     function save(template) {
@@ -6543,6 +7388,8 @@
         status.textContent = sync();
       } else clearSearch.click();
     });
+    readBackupConflictPresets();
+    readBackupExportHistory();
     load(readReportTemplateLibrary(key), '', '名称仅保留在当前账号的浏览器中，不随分享码发送。');
     return {
       library,
@@ -6587,7 +7434,7 @@
     const summary = create('summary');
     summary.textContent = '本机分享码管理';
     const help = create('p');
-    help.textContent = '仅在本机管理最多 12 个报告模板码，可重命名、复制、重新预览或本机停用。停用和删除不会撤回已发给他人的代码。';
+    help.textContent = '仅在本机管理最多 12 个报告模板码，可重命名、复制、重新预览或本机停用。停用/删除只影响本机列表，不会撤回接收方已经取得的副本；副本仍可使用。模板码没有服务端撤回操作或服务端过期能力。';
     const nameLabel = create('label');
     nameLabel.textContent = '分享码备注（最多 40 字）';
     const name = create('input');
@@ -6636,6 +7483,7 @@
     ]);
     const [stateFilterLabel, stateFilter] = registryFilter('state-filter', '状态', [
       ['all', '全部状态'], ['active', '本机有效'], ['inactive', '本机已停用'],
+      ['reminder-set', '已设本机到期提醒'], ['reminder-due', '提醒日期已到'], ['reminder-upcoming', '7 日内提醒'],
     ]);
     const [sortFilterLabel, sortFilter] = registryFilter('sort', '排序', [
       ['saved', '收录顺序'], ['newest', '最近收录'], ['name', '备注名称'],
@@ -6980,6 +7828,23 @@
     const status = create('span');
     status.setAttribute('role', 'status');
     status.dataset.sourceCardRead = 'share-registry-status';
+    const shareExpiryNotice = create('p');
+    shareExpiryNotice.className = 'source-card-share-expiry-notice';
+    shareExpiryNotice.dataset.sourceCardRead = 'share-registry-expiry-notice';
+    shareExpiryNotice.id = `source-card-share-expiry-status-${++groupSequence}`;
+    shareExpiryNotice.setAttribute('role', 'status');
+    shareExpiryNotice.setAttribute('aria-live', 'polite');
+    const shareExpiryControls = create('div');
+    shareExpiryControls.className = 'source-card-share-expiry-controls';
+    const shareExpiryDateLabel = create('label');
+    shareExpiryDateLabel.textContent = '本机到期提醒日期（UTC）';
+    const shareExpiryDate = create('input');
+    shareExpiryDate.type = 'date';
+    shareExpiryDate.className = 'input';
+    shareExpiryDate.dataset.sourceCardRead = 'share-registry-expiry-date';
+    shareExpiryDate.setAttribute('aria-describedby', shareExpiryNotice.id);
+    shareExpiryDateLabel.appendChild(shareExpiryDate);
+    shareExpiryControls.appendChild(shareExpiryDateLabel);
     const codeLabel = create('label');
     codeLabel.textContent = '所选分享码';
     const codeView = create('textarea');
@@ -7226,6 +8091,9 @@
     let entries = [];
     let snapshot;
     let pending = '';
+    let pendingLocalExpiry = '';
+    let expirySelectionName = null;
+    let pendingOldShareAction = '';
     let filterViewEntries = [];
     let filterViewSnapshot;
     let filterViewMessage = '';
@@ -7265,12 +8133,19 @@
     });
     const copy = makeButton('copy', '复制所选分享码', async () => {
       const entry = selected();
-      if (!ready(copy) || !entry || entry.inactive) return;
+      if (!ready(copy) || !entry || entry.inactive || !unchangedSnapshot()) return;
+      const age = shareRegistryAgeDays(entry);
+      if (age !== null && age >= REPORT_SHARE_AGE_NOTICE_DAYS && pendingOldShareAction !== `copy:${entry.name}`) {
+        pendingOldShareAction = `copy:${entry.name}`;
+        sync(`本机收录 ${age} 天；这不是到期判定。模板码没有服务端撤回或过期能力，请核实仍适用后再次确认复制。`);
+        return;
+      }
+      pendingOldShareAction = '';
       try {
         await globalThis.navigator.clipboard.writeText(entry.code);
         if (ready(copy) && selected() === entry) {
           writeActivityEvents([activityEvent('copy', entry)]);
-          status.textContent = '已复制本机保存的分享码。复制成功不代表对方已收到。';
+          status.textContent = `已复制本机保存的分享码。复制成功不代表对方已收到。${shareRegistryAgePrompt(entry)}`;
         }
       } catch {
         if (!ready(copy) || selected() !== entry) return;
@@ -7281,36 +8156,50 @@
     });
     const preview = makeButton('preview', '重新载入并预览', () => {
       const entry = selected();
-      if (!ready(preview) || !entry || entry.inactive) return;
+      if (!ready(preview) || !entry || entry.inactive || !unchangedSnapshot()) return;
+      const age = shareRegistryAgeDays(entry);
+      if (age !== null && age >= REPORT_SHARE_AGE_NOTICE_DAYS && pendingOldShareAction !== `preview:${entry.name}`) {
+        pendingOldShareAction = `preview:${entry.name}`;
+        sync(`本机收录 ${age} 天；这不是到期判定。请确认代码仍适用后再次确认预览。`);
+        return;
+      }
+      pendingOldShareAction = '';
       if (!parseReportTemplateShareCode(entry.code)) {
         status.textContent = '分享码无效，未载入导入框。';
         return;
       }
       loadCode(entry.code);
       writeActivityEvents([activityEvent('preview', entry)]);
-      status.textContent = `已载入“${entry.name}”，请在上方重新核对模板预览。`;
+      status.textContent = `已载入“${entry.name}”，请在上方重新核对模板预览。${shareRegistryAgePrompt(entry)}`;
     });
     const deactivate = makeButton('deactivate', '本机停用', () => {
       const entry = selected();
       if (!ready(deactivate) || !entry) return;
       if (pending !== `toggle:${entry.name}`) {
         pending = `toggle:${entry.name}`;
-        render(`再次确认本机${entry.inactive ? '启用' : '停用'}“${entry.name}”。不会撤销已发出的副本。`);
+        render(entry.inactive
+          ? `再次确认仅在本机恢复“${entry.name}”。接收方已取得的副本仍独立可用。`
+          : `再次确认仅在本机停用“${entry.name}”。这不会撤回接收方已取得的副本；接收方副本仍可使用，没有服务端撤回操作。`);
         return;
       }
       const action = entry.inactive ? 'activate' : 'deactivate';
       save(entries.map(item => item === entry ? { ...item, inactive: !item.inactive } : item), entry.name,
-        `已${entry.inactive ? '恢复' : '本机停用'}“${entry.name}”。已发出的代码不受影响。`, [activityEvent(action, entry)]);
+        entry.inactive
+          ? `已仅在本机恢复“${entry.name}”；接收方副本仍独立可用。`
+          : `已仅在本机停用“${entry.name}”；接收方已取得的副本仍可使用，没有服务端撤回操作。`, [activityEvent(action, entry)]);
     });
+    const expirySave = makeButton('expiry-save', '设置本机提醒日期', () => saveLocalExpiry(false));
+    const expiryClear = makeButton('expiry-clear', '清除本机提醒日期', () => saveLocalExpiry(true));
     const remove = makeButton('delete', '删除所选', () => {
       const entry = selected();
       if (!ready(remove) || !entry) return;
       if (pending !== `delete:${entry.name}`) {
         pending = `delete:${entry.name}`;
-        render(`再次确认从本机删除“${entry.name}”。该操作不会撤回已发出的副本。`);
+        render(`再次确认仅从本机删除“${entry.name}”。接收方已取得的副本仍可使用，没有服务端撤回操作。`);
         return;
       }
-      save(entries.filter(item => item !== entry), '', `已从本机删除“${entry.name}”。`, [activityEvent('delete', entry)]);
+      save(entries.filter(item => item !== entry), '',
+        `已仅从本机删除“${entry.name}”；接收方已取得的副本仍可使用，没有服务端撤回操作。`, [activityEvent('delete', entry)]);
     });
     const refresh = makeButton('refresh', '重新读取本机列表', () => {
       if (!ready(refresh)) return;
@@ -7351,19 +8240,27 @@
       (action === 'deactivate' ? bulkDeactivate : action === 'activate' ? bulkActivate
         : action === 'group' ? groupAssign : action === 'ungroup' ? groupClear : bulkDelete).focus();
     });
-    panel.append(summary, help, nameLabel, listLabel, filters, distribution, bulkSelection, renameRules, controls, codeLabel, status, activity);
+    panel.append(summary, help, nameLabel, listLabel, filters, distribution, bulkSelection, renameRules, controls,
+      codeLabel, shareExpiryNotice, shareExpiryControls, status, activity);
     name.addEventListener('input', () => sync());
 
     function validate(value) {
       return Array.isArray(value) && value.length <= REPORT_SHARE_REGISTRY_LIMIT &&
-        value.every(entry => entry && ['code,inactive,name,saved_at_utc,source', 'code,group,inactive,name,saved_at_utc,source']
+        value.every(entry => entry && [
+          'code,inactive,name,saved_at_utc,source',
+          'code,group,inactive,name,saved_at_utc,source',
+          'code,inactive,local_expiry_date_utc,name,saved_at_utc,source',
+          'code,group,inactive,local_expiry_date_utc,name,saved_at_utc,source',
+        ]
           .includes(Object.keys(entry).sort().join(',')) &&
           typeof entry.name === 'string' && entry.name === safeReportTemplateName(entry.name) && entry.name.length <= 40 &&
           ['sent', 'received'].includes(entry.source) && typeof entry.code === 'string' &&
           entry.code.length <= REPORT_TEMPLATE_SHARE_LIMIT && Boolean(parseReportTemplateShareCode(entry.code)) &&
           (entry.group === undefined || typeof entry.group === 'string' && safeReportTemplateName(entry.group) === entry.group && entry.group.length <= 40) &&
           typeof entry.saved_at_utc === 'string' && Number.isFinite(Date.parse(entry.saved_at_utc)) &&
-          new Date(entry.saved_at_utc).toISOString() === entry.saved_at_utc && typeof entry.inactive === 'boolean') &&
+          new Date(entry.saved_at_utc).toISOString() === entry.saved_at_utc && typeof entry.inactive === 'boolean' &&
+          (entry.local_expiry_date_utc === undefined || typeof entry.local_expiry_date_utc === 'string' &&
+            Number.isFinite(registryDateValue(entry.local_expiry_date_utc)))) &&
         new Set(value.map(entry => entry.name.toLocaleLowerCase())).size === value.length;
     }
 
@@ -7841,6 +8738,42 @@
       return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value ? timestamp : NaN;
     }
 
+    function shareRegistryAgeDays(entry, now = Date.now()) {
+      const storedAt = Date.parse(entry?.saved_at_utc || '');
+      return Number.isFinite(storedAt) ? Math.max(0, Math.floor((now - storedAt) / DAY)) : null;
+    }
+
+    function shareRegistryAgePrompt(entry) {
+      const days = shareRegistryAgeDays(entry);
+      if (days === null) return ' 本机收录时间未知；无法评估留存时长。';
+      return days >= REPORT_SHARE_AGE_NOTICE_DAYS
+        ? ` 本机已收录 ${days} 天；这不是到期判定，代码没有服务端过期或撤回能力，请向发送方核实。`
+        : ` 本机已收录 ${days} 天；收录时间不代表代码有效期。`;
+    }
+
+    function shareRegistryExpiryState(entry, now = Date.now()) {
+      const date = entry?.local_expiry_date_utc;
+      if (!date) return 'unset';
+      const timestamp = registryDateValue(date);
+      if (!Number.isFinite(timestamp) || !Number.isFinite(now)) return 'invalid';
+      const today = Date.parse(`${new Date(now).toISOString().slice(0, 10)}T00:00:00.000Z`);
+      const days = Math.floor((timestamp - today) / DAY);
+      if (days < 0) return 'past';
+      if (days === 0) return 'today';
+      if (days <= 7) return 'upcoming';
+      return 'future';
+    }
+
+    function shareRegistryExpiryDescription(entry) {
+      if (!entry?.local_expiry_date_utc) return '未设置本机提醒日期。';
+      const state = shareRegistryExpiryState(entry);
+      const date = entry.local_expiry_date_utc;
+      if (state === 'past') return `本机提醒日期 ${date} UTC 已过；这不是服务端到期状态，分享码仍可能有效。`;
+      if (state === 'today') return `本机提醒日期为今天（${date} UTC）；请向发送方核实，分享码仍可能有效。`;
+      if (state === 'upcoming') return `本机提醒日期为 ${date} UTC（7 日内）；这是提醒，不会使分享码失效。`;
+      return `本机提醒日期为 ${date} UTC；不会限制复制或远端使用。`;
+    }
+
     function applyRegistryDateWindow(value) {
       if (value === 'custom') {
         dateWindow.value = value;
@@ -7877,7 +8810,7 @@
       const valid = !Number.isNaN(from) && !Number.isNaN(to) && !reversed && validTemplate &&
         ['all', '7d', '30d', 'custom'].includes(dateWindow.value) &&
         ['all', 'sent', 'received'].includes(sourceFilter.value) &&
-        ['all', 'active', 'inactive'].includes(stateFilter.value) &&
+        ['all', 'active', 'inactive', 'reminder-set', 'reminder-due', 'reminder-upcoming'].includes(stateFilter.value) &&
         ['all', 'selected', 'unselected'].includes(selectionFilter.value) &&
         (groupFilter.value === 'all' || groupFilter.value === '' ||
           safeReportTemplateName(groupFilter.value) === groupFilter.value && groupFilter.value.length <= 40) &&
@@ -7900,9 +8833,18 @@
       const matches = entry => !words.length || (searchMode.value === 'all'
         ? words.every(word => entry.name.toLocaleLowerCase().includes(word))
         : words.some(word => entry.name.toLocaleLowerCase().includes(word)));
+      const matchesState = entry => {
+        const expiryState = shareRegistryExpiryState(entry);
+        if (stateFilter.value === 'active') return !entry.inactive;
+        if (stateFilter.value === 'inactive') return entry.inactive;
+        if (stateFilter.value === 'reminder-set') return Boolean(entry.local_expiry_date_utc);
+        if (stateFilter.value === 'reminder-due') return ['past', 'today'].includes(expiryState);
+        if (stateFilter.value === 'reminder-upcoming') return ['today', 'upcoming'].includes(expiryState);
+        return true;
+      };
       let visible = entries.filter(entry => matches(entry) &&
         (sourceFilter.value === 'all' || entry.source === sourceFilter.value) &&
-        (stateFilter.value === 'all' || (stateFilter.value === 'inactive') === entry.inactive) &&
+        matchesState(entry) &&
         (criteria.selection === 'all' || (criteria.selection === 'selected') === bulkSelectionState.has(entry.name)) &&
         (groupFilter.value === 'all' || (entry.group || '') === groupFilter.value) &&
         (criteria.template === 'all' || registryTemplate(entry) === criteria.template) &&
@@ -8082,7 +9024,7 @@
       const to = filters.to_date_utc === '' ? null : registryDateValue(filters.to_date_utc);
       const group = legacy ? 'all' : filters.group;
       return ['all', 'sent', 'received'].includes(filters.source) &&
-        ['all', 'active', 'inactive'].includes(filters.state) &&
+        ['all', 'active', 'inactive', 'reminder-set', 'reminder-due', 'reminder-upcoming'].includes(filters.state) &&
         (filters.template === 'all' || REPORT_TEMPLATES.has(filters.template)) &&
         typeof group === 'string' && group.length <= 40 &&
         (group === 'all' || group === '' || safeReportTemplateName(group) === group) &&
@@ -8130,7 +9072,8 @@
 
     function describeFilterView(filters) {
       const source = { all: '全部来源', sent: '本机生成', received: '收到的' }[filters.source];
-      const state = { all: '全部状态', active: '本机有效', inactive: '本机停用' }[filters.state];
+      const state = { all: '全部状态', active: '本机有效', inactive: '本机停用', 'reminder-set': '已设本机到期提醒',
+        'reminder-due': '提醒日期已到', 'reminder-upcoming': '7 日内提醒' }[filters.state];
       const template = filters.template === 'all' ? '全部模板' : REPORT_TEMPLATES.get(filters.template)?.label || '无效模板';
       const group = filters.group === undefined || filters.group === 'all' ? '全部分组'
         : filters.group === '' ? '未分组' : filters.group;
@@ -8150,7 +9093,8 @@
       const pretty = (key, value) => {
         const options = {
           source: { all: '全部来源', sent: '本机生成', received: '收到的' },
-          state: { all: '全部状态', active: '本机有效', inactive: '本机停用' },
+          state: { all: '全部状态', active: '本机有效', inactive: '本机停用', 'reminder-set': '已设本机到期提醒',
+            'reminder-due': '提醒日期已到', 'reminder-upcoming': '7 日内提醒' },
           template: { all: '全部模板', ...Object.fromEntries([...REPORT_TEMPLATES].map(([id, item]) => [id, item.label])) },
           group: { all: '全部分组', '': '未分组' },
           selection: { all: '全部选择范围', selected: '仅已选', unselected: '仅未选' },
@@ -8507,7 +9451,7 @@
         return label;
       }));
       bulkSelection.hidden = entries.length === 0;
-      bulkSelectionStatus.textContent = `当前筛选显示 ${visible.length}/${entries.length} 项；已选 ${bulkSelectionState.size} 项（含可能隐藏的已选项）。停用仅限本机，不会撤回已分享代码。`;
+      bulkSelectionStatus.textContent = `当前筛选显示 ${visible.length}/${entries.length} 项；已选 ${bulkSelectionState.size} 项（含可能隐藏的已选项）。停用或删除只修改本机列表，不会撤回接收方已取得的副本，副本仍可使用；没有服务端撤回操作。`;
     }
 
     function removeSelected() {
@@ -8515,7 +9459,7 @@
       if (!ready(bulkDelete) || !selectedNames.length || !unchangedSnapshot()) return;
       if (pendingBulk?.action !== 'delete') {
         pendingBulk = { snapshot, names: selectedNames, action: 'delete' };
-        sync(`再次确认从本机删除 ${selectedNames.length} 个分享码：${selectedNames.join('、')}。已发出的副本仍有效。`);
+        sync(`再次确认仅从本机删除 ${selectedNames.length} 个分享码：${selectedNames.join('、')}。接收方已取得的副本仍可使用，没有服务端撤回操作。`);
         return;
       }
       if (pendingBulk.snapshot !== snapshot || JSON.stringify(pendingBulk.names) !== JSON.stringify(selectedNames) || !unchangedSnapshot()) {
@@ -8526,7 +9470,8 @@
       const removed = pendingBulk.names.length;
       pendingBulk = null;
       bulkSelectionState.clear();
-      save(entries.filter(entry => !selectedNames.includes(entry.name)), '', `已从本机删除 ${removed} 个分享码；已发出的副本仍有效。`,
+      save(entries.filter(entry => !selectedNames.includes(entry.name)), '',
+        `已仅从本机删除 ${removed} 个分享码；接收方已取得的副本仍可使用，没有服务端撤回操作。`,
         entries.filter(entry => selectedNames.includes(entry.name)).map(entry => activityEvent('delete', entry)));
     }
 
@@ -8538,7 +9483,9 @@
       const selectedNames = selectedEntries.map(entry => entry.name);
       if (pendingBulk?.action !== action) {
         pendingBulk = { snapshot, names: selectedNames, action };
-        sync(`再次确认本机${deactivate ? '停用' : '恢复'} ${selectedNames.length} 个分享码：${selectedNames.join('、')}。不会撤回已发出的副本。`);
+        sync(deactivate
+          ? `再次确认仅在本机停用 ${selectedNames.length} 个分享码：${selectedNames.join('、')}。接收方已取得的副本仍可使用，没有服务端撤回操作。`
+          : `再次确认仅在本机恢复 ${selectedNames.length} 个分享码：${selectedNames.join('、')}。接收方副本仍独立可用。`);
         return;
       }
       if (pendingBulk.snapshot !== snapshot || JSON.stringify(pendingBulk.names) !== JSON.stringify(selectedNames) || !unchangedSnapshot()) {
@@ -8550,7 +9497,9 @@
       pendingBulk = null;
       bulkSelectionState.clear();
       save(entries.map(entry => selectedNames.includes(entry.name) ? { ...entry, inactive: deactivate } : entry), '',
-        `已在本机${deactivate ? '停用' : '恢复'} ${changed} 个分享码；已发出的副本仍不受影响。`,
+        deactivate
+          ? `已仅在本机停用 ${changed} 个分享码；接收方已取得的副本仍可使用，没有服务端撤回操作。`
+          : `已仅在本机恢复 ${changed} 个分享码；接收方副本仍独立可用。`,
         selectedEntries.map(entry => activityEvent(action, entry)));
     }
 
@@ -8595,6 +9544,7 @@
     function sync(message = '') {
       const locked = !key || snapshot === undefined || !current();
       const entry = selected();
+      if (pendingOldShareAction && !pendingOldShareAction.endsWith(`:${entry?.name || ''}`)) pendingOldShareAction = '';
       const clean = safeReportTemplateName(name.value);
       const share = candidate();
       const filterState = registryFilterState();
@@ -8617,8 +9567,25 @@
       rename.disabled = locked || !entry || !clean || clean !== name.value.trim() || clean === entry.name ||
         entries.some(item => item !== entry && item.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
       copy.disabled = preview.disabled = !entry || entry.inactive || !current();
+      copy.textContent = pendingOldShareAction === `copy:${entry?.name || ''}` ? '再次确认复制旧分享码' : '复制所选分享码';
+      preview.textContent = pendingOldShareAction === `preview:${entry?.name || ''}` ? '再次确认预览旧分享码' : '重新载入并预览';
       deactivate.disabled = remove.disabled = !entry || !current();
       deactivate.textContent = entry?.inactive ? '本机重新启用' : '本机停用';
+      if (expirySelectionName !== (entry?.name || '')) {
+        expirySelectionName = entry?.name || '';
+        shareExpiryDate.value = entry?.local_expiry_date_utc || '';
+        pendingLocalExpiry = '';
+      }
+      const expiryTimestamp = shareExpiryDate.value ? registryDateValue(shareExpiryDate.value) : null;
+      const expiryDateValid = Number.isFinite(expiryTimestamp);
+      const pendingExpiryDate = pendingLocalExpiry ? JSON.parse(pendingLocalExpiry)[2] : undefined;
+      shareExpiryDate.disabled = locked || !entry;
+      shareExpiryDate.setAttribute('aria-invalid', String(Boolean(shareExpiryDate.value) && !expiryDateValid));
+      expirySave.disabled = locked || !entry || !expiryDateValid || shareExpiryDate.value === (entry.local_expiry_date_utc || '');
+      expirySave.textContent = pendingLocalExpiry && pendingExpiryDate !== ''
+        ? '再次确认设置提醒日期' : '设置本机提醒日期';
+      expiryClear.disabled = locked || !entry || !entry.local_expiry_date_utc;
+      expiryClear.textContent = pendingLocalExpiry && pendingExpiryDate === '' ? '再次确认清除提醒日期' : '清除本机提醒日期';
       codeView.value = entry?.code || '';
       bulkDelete.disabled = locked || !filterState || !selectedEntries.length;
       bulkDelete.textContent = pendingBulk?.action === 'delete' ? '确认批量删除所选' : '批量删除所选';
@@ -8634,9 +9601,12 @@
       renderRegistryFilters(locked);
       renderDistribution();
       bulkSelectionStatus.textContent = `当前筛选显示 ${filteredEntries().length}/${entries.length} 项；已选 ${bulkSelectionState.size} 项（含可能隐藏的已选项）。停用仅限本机，不会撤回已分享代码。`;
+      shareExpiryNotice.textContent = entry
+        ? `本机收录：${shareRegistryAgePrompt(entry).trim()}${shareRegistryExpiryDescription(entry)}模板码仍是可复制的配置文本；本机提醒不会设置服务器端有效期或撤回副本。`
+        : '模板码是可复制的配置文本；本机收录时间只说明本机保存了多久，不能证明对方是否已过期。本机日期仅用于提醒。';
       status.textContent = locked ? '本机分享码库不可用；原数据保留且不会被覆盖。' : !filterState
         ? '筛选条件无效（日期范围无效、模板类型或过滤值无效）；修正或清除条件后才能查看和批量操作。' : message ||
-        (entry ? `${entry.source === 'sent' ? '本机生成' : '收到'} · ${new Date(entry.saved_at_utc).toISOString().replace('T', ' ').replace('.000Z', ' UTC')} · ${entry.inactive ? '本机已停用' : '本机有效'}`
+        (entry ? `${entry.source === 'sent' ? '本机生成' : '收到'} · ${new Date(entry.saved_at_utc).toISOString().replace('T', ' ').replace('.000Z', ' UTC')} · ${entry.inactive ? '本机已停用' : '本机有效'}${pendingOldShareAction ? ' · 已要求再次确认旧码操作' : ''}`
           : '选择分享码可查看本机记录、再次复制或预览。');
     }
 
@@ -8645,7 +9615,10 @@
       const selectedEntry = entries.find(entry => entry.name === selection);
       const options = selectedEntry && !visible.includes(selectedEntry) ? [selectedEntry, ...visible] : visible;
       list.replaceChildren(...[['', visible.length ? '选择分享码' : entries.length ? '筛选无匹配项' : '暂无分享码'], ...options.map(entry => [entry.name,
-        `${entry.inactive ? '已停用' : '有效'} · ${entry.source === 'sent' ? '本机生成' : '收到'} · ${entry.name}${!visible.includes(entry) ? '（已选，筛选外）' : ''}`])].map(([value, label]) => {
+        `${entry.inactive ? '已停用' : '有效'} · ${entry.source === 'sent' ? '本机生成' : '收到'} · ${entry.name}` +
+          (entry.local_expiry_date_utc ? ` · 本机提醒 ${entry.local_expiry_date_utc} UTC · ${shareRegistryExpiryState(entry)}` : '') +
+          (shareRegistryAgeDays(entry) >= REPORT_SHARE_AGE_NOTICE_DAYS ? ` · 留存 ${shareRegistryAgeDays(entry)} 天（需核实，非到期判断）` : '') +
+          `${!visible.includes(entry) ? '（已选，筛选外）' : ''}`])].map(([value, label]) => {
         const option = create('option');
         option.value = value;
         option.textContent = label;
@@ -9102,6 +10075,9 @@
         snapshot = undefined;
       }
       pending = '';
+      pendingLocalExpiry = '';
+      expirySelectionName = null;
+      pendingOldShareAction = '';
       pendingRename = null;
       readFilterViews();
       render(message, '');
@@ -9110,6 +10086,7 @@
 
     function save(next, selection, message, activityEvents = []) {
       pending = '';
+      pendingLocalExpiry = '';
       const serialized = JSON.stringify({ schema: REPORT_SHARE_REGISTRY_SCHEMA, entries: next });
       if (!validate(next) || serialized.length > REPORT_SHARE_REGISTRY_SIZE) {
         sync('分享码库超出容量或数据无效，原存档保持不变。');
@@ -9132,6 +10109,66 @@
       return true;
     }
 
+    function saveLocalExpiry(clear) {
+      const button = clear ? expiryClear : expirySave;
+      const entry = selected();
+      if (!ready(button) || !entry || !unchangedSnapshot()) return;
+      const date = clear ? '' : shareExpiryDate.value;
+      const timestamp = date ? registryDateValue(date) : null;
+      if (!clear && !Number.isFinite(timestamp)) {
+        shareExpiryDate.setAttribute('aria-invalid', 'true');
+        shareExpiryNotice.textContent = '请输入有效的 UTC 日期；该日期只作本机提醒，不会使代码失效。';
+        shareExpiryDate.focus();
+        return;
+      }
+      const currentDate = entry.local_expiry_date_utc || '';
+      if (date === currentDate) {
+        pendingLocalExpiry = '';
+        sync(date ? shareRegistryExpiryDescription(entry) : '该分享码尚未设置本机提醒日期。');
+        return;
+      }
+      const signature = JSON.stringify([snapshot, entry.name, date]);
+      if (pendingLocalExpiry !== signature) {
+        pendingLocalExpiry = signature;
+        pending = '';
+        sync(clear
+          ? `将清除“${entry.name}”的本机提醒日期；分享码本身和远端副本不变。再次确认后写入。`
+          : `将为“${entry.name}”记录 ${date} UTC 的本机提醒日期；这不代表服务端有效期或撤回。再次确认后写入。`);
+        button.focus();
+        return;
+      }
+      if (!unchangedSnapshot() || signature !== JSON.stringify([snapshot, entry.name, date])) {
+        pendingLocalExpiry = '';
+        sync('本机列表或提醒日期已变化；修改已取消，请重新核对。');
+        return;
+      }
+      const next = entries.map(item => {
+        if (item !== entry) return item;
+        const updated = { ...item };
+        if (clear) delete updated.local_expiry_date_utc;
+        else updated.local_expiry_date_utc = date;
+        return updated;
+      });
+      pendingLocalExpiry = '';
+      const message = clear
+        ? `已清除“${entry.name}”的本机提醒日期；分享码仍可在远端使用。`
+        : `已设置“${entry.name}”的本机提醒日期为 ${date} UTC；这不会限制复制或远端使用。`;
+      if (save(next, entry.name, message)) shareExpiryDate.focus();
+    }
+
+    shareExpiryDate.addEventListener('input', () => {
+      if (!current() || shareExpiryDate.disabled) return;
+      pendingLocalExpiry = '';
+      const valid = !shareExpiryDate.value || Number.isFinite(registryDateValue(shareExpiryDate.value));
+      shareExpiryDate.setAttribute('aria-invalid', String(!valid));
+      sync(valid ? '提醒日期草稿尚未保存；保存后仍只作本机提醒。' : 'UTC 日期无效，请修正后再保存。');
+    });
+    shareExpiryDate.addEventListener('change', () => {
+      if (!current() || shareExpiryDate.disabled) return;
+      pendingLocalExpiry = '';
+      sync('提醒日期草稿尚未保存；保存后仍只作本机提醒。');
+    });
+
     list.addEventListener('change', () => {
       if (!ready(list)) return;
       let unchanged = false;
@@ -9141,15 +10178,23 @@
         return;
       }
       pending = '';
+      pendingLocalExpiry = '';
       name.value = selected()?.name || '';
       sync();
     });
     name.addEventListener('input', () => { pending = ''; sync(); });
     panel.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || event.isComposing || (!pending && !pendingBulk && !pendingFilterViewDelete &&
-          !pendingFilterViewUpdate && !pendingFilterViewTransfer && !pendingFilterViewBundle)) return;
+          !pendingFilterViewUpdate && !pendingFilterViewTransfer && !pendingFilterViewBundle && !pendingLocalExpiry)) return;
       event.preventDefault();
       event.stopPropagation();
+      if (pendingLocalExpiry) {
+        pendingLocalExpiry = '';
+        pending = '';
+        sync('已取消本机提醒日期变更；分享码列表未修改。');
+        expirySave.focus();
+        return;
+      }
       if (pendingFilterViewBundle) {
         pendingFilterViewBundle = null;
         filterViewBundleMessage = '已取消多视图迁移包预览；本机存档未改变。';
@@ -10710,17 +11755,41 @@
     trendPresetCompareRun.textContent = '生成并列复盘';
     trendPresetCompareRun.dataset.sourceCardRead = 'template-trend-preset-compare-run';
     trendPresetCompareActions.append(trendPresetCompareSelect, trendPresetCompareClear, trendPresetCompareRun);
+    const trendPresetCompareExportReviewLabel = create('label');
+    const trendPresetCompareExportReview = create('input');
+    trendPresetCompareExportReview.type = 'checkbox';
+    trendPresetCompareExportReview.dataset.sourceCardRead = 'template-trend-preset-compare-export-review';
+    const trendPresetCompareExportReviewText = create('span');
+    trendPresetCompareExportReviewText.textContent = '我已核对：导出含本机预设名称，名称可能敏感';
+    trendPresetCompareExportReview.disabled = true;
+    trendPresetCompareExportReviewLabel.append(trendPresetCompareExportReview, trendPresetCompareExportReviewText);
+    const trendPresetCompareExportControls = create('div');
+    trendPresetCompareExportControls.className = 'source-card-comparison-history-controls';
+    const trendPresetCompareExports = new Map();
+    for (const format of ['json', 'csv']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.textContent = `导出复盘 ${format.toUpperCase()}`;
+      button.dataset.sourceCardRead = `template-trend-preset-compare-export-${format}`;
+      button.disabled = true;
+      trendPresetCompareExportControls.appendChild(button);
+      trendPresetCompareExports.set(format, button);
+    }
     const trendPresetCompareStatus = create('p');
     trendPresetCompareStatus.dataset.sourceCardRead = 'template-trend-preset-compare-status';
     trendPresetCompareStatus.setAttribute('role', 'status');
     trendPresetCompareStatus.setAttribute('aria-live', 'polite');
+    trendPresetCompareExportReview.setAttribute('aria-describedby', trendPresetCompareStatus.id ||
+      (trendPresetCompareStatus.id = `source-card-trend-compare-status-${++groupSequence}`));
     const trendPresetCompareRows = create('div');
     trendPresetCompareRows.dataset.sourceCardRead = 'template-trend-preset-compare-results';
     trendPresetCompareRows.setAttribute('role', 'region');
     trendPresetCompareRows.setAttribute('aria-label', '趋势预设本机并列复盘结果');
     trendPresetCompareRows.tabIndex = -1;
     trendPresetComparePanel.append(trendPresetCompareLegend, trendPresetCompareHelp, trendPresetCompareChoices,
-      trendPresetCompareFilters, trendPresetCompareActions, trendPresetCompareStatus, trendPresetCompareRows);
+      trendPresetCompareFilters, trendPresetCompareActions, trendPresetCompareExportReviewLabel,
+      trendPresetCompareExportControls, trendPresetCompareStatus, trendPresetCompareRows);
     const trendPresetSave = create('button');
     trendPresetSave.type = 'button';
     trendPresetSave.className = 'btn btn-ghost btn-sm';
@@ -11021,6 +12090,7 @@
     let trendPresetComparison;
     const trendPresetCompareSelection = new Set();
     let trendPresetCompareData;
+    let trendPresetCompareVisibleRows = [];
     let trendPresetShareCode = '';
     let trendPresetSharePreviewData;
     const seriesSelectionState = new Set();
@@ -11573,7 +12643,14 @@
         ? { query, metric, direction, minimum, minimumChange, maximumChange } : null;
     }
 
+    function updateTrendPresetCompareExportState(enabled) {
+      if (!enabled) trendPresetCompareExportReview.checked = false;
+      trendPresetCompareExportReview.disabled = !enabled;
+      for (const button of trendPresetCompareExports.values()) button.disabled = !enabled || !trendPresetCompareExportReview.checked;
+    }
+
     function renderTrendPresetComparison() {
+      trendPresetCompareVisibleRows = [];
       for (const name of trendPresetCompareSelection) {
         if (!trendPresets.some(entry => entry.name === name)) trendPresetCompareSelection.delete(name);
       }
@@ -11600,6 +12677,7 @@
         label.append(checkbox, text);
         checkbox.addEventListener('change', () => {
           if (!ready(checkbox)) return;
+          trendPresetCompareExportReview.checked = false;
           if (checkbox.checked && trendPresetCompareSelection.size >= 4) checkbox.checked = false;
           else if (checkbox.checked) trendPresetCompareSelection.add(entry.name);
           else trendPresetCompareSelection.delete(entry.name);
@@ -11613,11 +12691,13 @@
       trendPresetCompareClear.disabled = locked || !selectedCount;
       trendPresetCompareRun.disabled = locked || selectedCount < 2 || selectedCount > 4;
       if (!filters) {
+        updateTrendPresetCompareExportState(false);
         trendPresetCompareStatus.textContent = '复盘筛选无效；请修正查找词、指标、方向、有效点数和百分点变化范围。';
         trendPresetCompareRows.replaceChildren();
         return;
       }
       if (!trendPresetCompareData) {
+        updateTrendPresetCompareExportState(false);
         trendPresetCompareStatus.textContent = locked ? '趋势复盘不可用；本机历史和预设不会被覆盖。'
           : `已选择 ${selectedCount}/4 份预设。并列复盘只读取本机趋势快照，不改动当前图表或筛选。`;
         trendPresetCompareRows.replaceChildren();
@@ -11627,6 +12707,7 @@
         trendPresetCompareData.presetSnapshot !== trendPresetSnapshot ||
         trendPresetCompareData.signature !== trendPresetCompareSignature();
       if (stale) {
+        updateTrendPresetCompareExportState(false);
         trendPresetCompareStatus.textContent = '历史、预设选择或高级筛选已变化；旧复盘已失效，请重新生成。';
         trendPresetCompareRows.replaceChildren();
         return;
@@ -11640,6 +12721,8 @@
           (filters.minimumChange === null || Number.isFinite(row.change) && row.change >= filters.minimumChange) &&
           (filters.maximumChange === null || Number.isFinite(row.change) && row.change <= filters.maximumChange);
       });
+      trendPresetCompareVisibleRows = rows;
+      updateTrendPresetCompareExportState(rows.length > 0);
       trendPresetCompareStatus.textContent = `复盘筛选命中 ${rows.length}/${trendPresetCompareData.rows.length} 份预设 · ` +
         `指标 ${filters.metric === 'all' ? '全部' : filters.metric === 'health' ? '健康率' : '来源评估覆盖率'} · ` +
         `稳健方向 ${filters.direction === 'all' ? '全部' : { improving: '改善', declining: '下降', stable: '稳定', insufficient: '样本不足' }[filters.direction]} · ` +
@@ -11682,6 +12765,57 @@
       }
       table.append(caption, head, body);
       trendPresetCompareRows.replaceChildren(table);
+    }
+
+    function exportTrendPresetComparison(format, button) {
+      if (!ready(button) || !['json', 'csv'].includes(format) || !trendPresetCompareExportReview.checked ||
+          !trendPresetCompareData || !trendPresetCompareVisibleRows.length || !historyUnchanged()) return;
+      let presetStorage;
+      try { presetStorage = globalThis.localStorage.getItem(trendPresetKey); } catch {}
+      if (presetStorage !== trendPresetSnapshot || trendPresetCompareData.presetSnapshot !== trendPresetSnapshot ||
+          trendPresetCompareData.historySnapshot !== snapshot ||
+          trendPresetCompareData.signature !== trendPresetCompareSignature()) {
+        trendPresetCompareExportReview.checked = false;
+        readTrendPresets('趋势历史或预设已变化；旧复盘与导出确认均已作废，请重新读取并生成。');
+        return;
+      }
+      try {
+        const filters = trendPresetComparisonFilterData();
+        if (!filters) return;
+        const report = {
+          schema: 'subhub.report-health-trend-preset-comparison.v1', version: 1,
+          generated_at_utc: new Date().toISOString(), scope: 'selected_local_trend_presets',
+          filter: { query_applied: Boolean(filters.query), metric: filters.metric, direction: filters.direction,
+            minimum_metric_points: filters.minimum, minimum_change_percentage_points: filters.minimumChange,
+            maximum_change_percentage_points: filters.maximumChange },
+          sampling: '仅当前浏览器保留历史与最多四份明确选择的趋势预设；不代表完整或连续观测，缺测/待评估/未知指标不补零。',
+          rows: trendPresetCompareVisibleRows.map(row => ({
+            preset_name: row.preset_name, metric_key: row.metric_key, metric: row.metric,
+            window_samples: row.samples, valid_metric_points: row.metric_samples,
+            robust_direction: row.direction, first_percent: row.first, last_percent: row.last,
+            change_percentage_points: row.change, linear_slope_percentage_points_per_day: row.linearSlope,
+            theil_sen_slope_percentage_points_per_day: row.slope,
+            theil_sen_slope_mad_percentage_points_per_day: row.slopeMad,
+            coverage_state: row.coverage, adjacent_health_periods: row.periodComparison,
+            template_retention_periods: row.templateRetention,
+          })),
+        };
+        const started = downloadExport(format, report, 'subhub-health-trend-preset-comparison', data => {
+          const columns = ['preset_name', 'metric_key', 'metric', 'window_samples', 'valid_metric_points',
+            'robust_direction', 'first_percent', 'last_percent', 'change_percentage_points',
+            'linear_slope_percentage_points_per_day', 'theil_sen_slope_percentage_points_per_day',
+            'theil_sen_slope_mad_percentage_points_per_day', 'coverage_state', 'adjacent_health_periods',
+            'template_retention_periods'];
+          return `\ufeffschema,version,generated_at_utc,filter_json,${columns.join(',')}\r\n${data.rows.map(row =>
+            [data.schema, data.version, data.generated_at_utc, JSON.stringify(data.filter),
+              ...columns.map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+        });
+        trendPresetCompareStatus.textContent = started
+          ? `已发起 ${format.toUpperCase()} 复盘导出（${report.rows.length} 项）。文件包含已确认的本机预设名称，不含组名、账号、历史名或来源标识。`
+          : '当前浏览器不支持文件下载；复盘保持在本页。';
+      } catch {
+        trendPresetCompareStatus.textContent = '趋势复盘导出失败；本机数据未更改，请检查下载权限后重试。';
+      }
     }
 
     function sameTrendPreset(left, right) {
@@ -13329,6 +14463,7 @@
     });
     trendPresetCompareSelect.addEventListener('click', () => {
       if (!ready(trendPresetCompareSelect)) return;
+      trendPresetCompareExportReview.checked = false;
       trendPresetCompareSelection.clear();
       for (const entry of trendPresets.slice(0, 4)) trendPresetCompareSelection.add(entry.name);
       trendPresetCompareData = null;
@@ -13337,6 +14472,7 @@
     });
     trendPresetCompareClear.addEventListener('click', () => {
       if (!ready(trendPresetCompareClear)) return;
+      trendPresetCompareExportReview.checked = false;
       trendPresetCompareSelection.clear();
       trendPresetCompareData = null;
       renderTrendPresets('已清除并列复盘选择；原趋势筛选未改变。');
@@ -13345,6 +14481,7 @@
     trendPresetCompareRun.addEventListener('click', () => {
       if (!ready(trendPresetCompareRun) || trendPresetCompareSelection.size < 2 ||
           trendPresetCompareSelection.size > 4 || !historyUnchanged()) return;
+      trendPresetCompareExportReview.checked = false;
       if (!healthTrendFilters()) {
         trendPresetCompareData = null;
         renderTrendPresets();
@@ -13387,7 +14524,7 @@
           const templateRetention = previousTemplateCount === undefined || currentTemplateCount === undefined
             ? '留存周期不可计算'
             : `按 UTC 保存日 ${templateLabel}：${previousTemplateCount} → ${currentTemplateCount}（${currentTemplateCount - previousTemplateCount > 0 ? '+' : ''}${currentTemplateCount - previousTemplateCount}，各 ${entry.templateWindow} 日）`;
-          rows.push(data ? { label: `${entry.name} · ${data.group.name} · ${data.group.type}`,
+          rows.push(data ? { preset_name: entry.name, label: `${entry.name} · ${data.group.name} · ${data.group.type}`,
             metric_key: entry.metric || 'health',
             metric: `${data.metric_label} · ${data.window_days ?? '全部留存'} 日`,
             samples: data.summary.window_sample_count,
@@ -13402,7 +14539,7 @@
             slopeMad: data.summary.theil_sen_slope_mad_percentage_points_per_day,
             coverage: Object.entries(data.summary.window_status_counts).map(([state, count]) => `${state} ${count}`).join(' · ') || '合法筛选下无样本',
             periodComparison, templateRetention }
-            : { label: `${entry.name} · ${entry.group}`, metric_key: entry.metric || 'health',
+            : { preset_name: entry.name, label: `${entry.name} · ${entry.group}`, metric_key: entry.metric || 'health',
               metric: entry.metric === 'coverage' ? '来源评估覆盖率' : '健康率',
               samples: '不可计算', measured: '不可计算', metric_samples: 0, direction: 'insufficient',
               first: null, last: null, change: null, linearSlope: null, slope: null, slopeMad: null,
@@ -15870,12 +17007,22 @@
           control === trendPresetCompareChangeMinimum || control === trendPresetCompareChangeMaximum
         ? ['input', 'change'] : ['change']) {
         control.addEventListener(eventName, () => {
-          if (ready(control)) renderTrendPresetComparison();
+          if (ready(control)) {
+            trendPresetCompareExportReview.checked = false;
+            renderTrendPresetComparison();
+          }
         });
       }
     }
+    trendPresetCompareExportReview.addEventListener('change', () => {
+      if (ready(trendPresetCompareExportReview)) renderTrendPresetComparison();
+    });
+    for (const [format, button] of trendPresetCompareExports) {
+      button.addEventListener('click', () => exportTrendPresetComparison(format, button));
+    }
     trendPresetCompareFilterClear.addEventListener('click', () => {
       if (!ready(trendPresetCompareFilterClear)) return;
+      trendPresetCompareExportReview.checked = false;
       trendPresetCompareSearch.value = '';
       trendPresetCompareMetric.value = 'all';
       trendPresetCompareDirection.value = 'all';
