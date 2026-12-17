@@ -27,6 +27,9 @@
   const REPORT_TEMPLATE_LIBRARY_SIZE = 4096;
   const REPORT_TEMPLATE_BACKUP_SCHEMA = 'subhub.report-template-library-backup.v1';
   const REPORT_TEMPLATE_BACKUP_SIZE = 8192;
+  const REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SCHEMA = 'subhub.report-template-backup-conflict-presets.v1';
+  const REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT = 8;
+  const REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SIZE = 16 * 1024;
   const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-library-export-history.v1';
   const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT = 12;
   const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE = 4096;
@@ -5955,6 +5958,58 @@
     ]) backupMode.appendChild(option(value, label));
     backupMode.value = 'merge-keep';
     backupModeLabel.appendChild(backupMode);
+    const backupConflictPresets = create('details');
+    backupConflictPresets.className = 'source-card-template-backup-presets';
+    const backupConflictPresetsTitle = create('summary');
+    backupConflictPresetsTitle.textContent = '可复用的冲突取舍模板';
+    const backupConflictPresetsHelp = create('p');
+    backupConflictPresetsHelp.textContent = '只在当前账号的本机浏览器保存模板名与同名冲突取舍；不会写入备份文件或分享码。应用后仍需核对差异并确认恢复。';
+    const backupConflictPresetsControls = create('div');
+    backupConflictPresetsControls.className = 'source-card-template-backup-preset-controls';
+    const backupConflictPresetLabel = create('label');
+    backupConflictPresetLabel.textContent = '已保存的取舍模板';
+    const backupConflictPresetPicker = create('select');
+    backupConflictPresetPicker.className = 'input';
+    backupConflictPresetPicker.dataset.sourceCardRead = 'share-template-backup-conflict-preset';
+    backupConflictPresetPicker.setAttribute('aria-label', '选择本机模板备份冲突取舍模板');
+    backupConflictPresetLabel.appendChild(backupConflictPresetPicker);
+    const backupConflictPresetNameLabel = create('label');
+    backupConflictPresetNameLabel.textContent = '新模板名称（最多 40 字）';
+    const backupConflictPresetName = create('input');
+    backupConflictPresetName.className = 'input';
+    backupConflictPresetName.type = 'text';
+    backupConflictPresetName.maxLength = 40;
+    backupConflictPresetName.autocomplete = 'off';
+    backupConflictPresetName.dataset.sourceCardRead = 'share-template-backup-conflict-preset-name';
+    backupConflictPresetNameLabel.appendChild(backupConflictPresetName);
+    const backupConflictPresetSave = create('button');
+    backupConflictPresetSave.type = 'button';
+    backupConflictPresetSave.className = 'btn btn-ghost btn-sm';
+    backupConflictPresetSave.dataset.sourceCardRead = 'share-template-backup-conflict-preset-save';
+    backupConflictPresetSave.textContent = '保存当前取舍模板';
+    const backupConflictPresetApply = create('button');
+    backupConflictPresetApply.type = 'button';
+    backupConflictPresetApply.className = 'btn btn-ghost btn-sm';
+    backupConflictPresetApply.dataset.sourceCardRead = 'share-template-backup-conflict-preset-apply';
+    backupConflictPresetApply.textContent = '应用所选模板';
+    backupConflictPresetApply.disabled = true;
+    const backupConflictPresetDelete = create('button');
+    backupConflictPresetDelete.type = 'button';
+    backupConflictPresetDelete.className = 'btn btn-ghost btn-sm';
+    backupConflictPresetDelete.dataset.sourceCardRead = 'share-template-backup-conflict-preset-delete';
+    backupConflictPresetDelete.textContent = '删除所选模板';
+    backupConflictPresetDelete.disabled = true;
+    const backupConflictPresetStatus = create('p');
+    backupConflictPresetStatus.id = `source-card-backup-conflict-preset-status-${++groupSequence}`;
+    backupConflictPresetStatus.dataset.sourceCardRead = 'share-template-backup-conflict-preset-status';
+    backupConflictPresetStatus.setAttribute('role', 'status');
+    backupConflictPresetStatus.setAttribute('aria-live', 'polite');
+    for (const input of [backupConflictPresetPicker, backupConflictPresetName, backupConflictPresetSave,
+      backupConflictPresetApply, backupConflictPresetDelete]) input.setAttribute('aria-describedby', backupConflictPresetStatus.id);
+    backupConflictPresetsControls.append(backupConflictPresetLabel, backupConflictPresetNameLabel,
+      backupConflictPresetSave, backupConflictPresetApply, backupConflictPresetDelete);
+    backupConflictPresets.append(backupConflictPresetsTitle, backupConflictPresetsHelp,
+      backupConflictPresetsControls, backupConflictPresetStatus);
     const backupPreview = create('button');
     backupPreview.type = 'button';
     backupPreview.className = 'btn btn-ghost btn-sm';
@@ -5982,6 +6037,32 @@
     backupExportHistoryTitle.textContent = '本机模板导出记录';
     const backupExportHistoryHelp = create('p');
     backupExportHistoryHelp.textContent = '仅记浏览器触发下载时的时间和模板数量，不保存模板内容，也不能证明文件已写入磁盘。';
+    const backupExportHistoryFilters = create('div');
+    backupExportHistoryFilters.className = 'source-card-template-export-history-filters';
+    const backupExportHistoryCountLabel = create('label');
+    backupExportHistoryCountLabel.textContent = '模板数量';
+    const backupExportHistoryCount = create('select');
+    backupExportHistoryCount.className = 'input';
+    backupExportHistoryCount.dataset.sourceCardRead = 'share-template-backup-export-history-count';
+    for (const [value, text] of [['all', '全部'], ['1-3', '1–3 个'], ['4-8', '4–8 个'], ['9+', '9 个及以上']]) {
+      backupExportHistoryCount.appendChild(option(value, text));
+    }
+    backupExportHistoryCountLabel.appendChild(backupExportHistoryCount);
+    const backupExportHistoryWindowLabel = create('label');
+    backupExportHistoryWindowLabel.textContent = 'UTC 时间范围';
+    const backupExportHistoryWindow = create('select');
+    backupExportHistoryWindow.className = 'input';
+    backupExportHistoryWindow.dataset.sourceCardRead = 'share-template-backup-export-history-window';
+    for (const [value, text] of [['all', '全部日期'], ['7', '最近 7 日'], ['30', '最近 30 日'], ['90', '最近 90 日']]) {
+      backupExportHistoryWindow.appendChild(option(value, text));
+    }
+    backupExportHistoryWindowLabel.appendChild(backupExportHistoryWindow);
+    const backupExportHistoryReset = create('button');
+    backupExportHistoryReset.type = 'button';
+    backupExportHistoryReset.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryReset.dataset.sourceCardRead = 'share-template-backup-export-history-reset';
+    backupExportHistoryReset.textContent = '清除筛选';
+    backupExportHistoryFilters.append(backupExportHistoryCountLabel, backupExportHistoryWindowLabel, backupExportHistoryReset);
     const backupExportHistoryRows = create('ol');
     backupExportHistoryRows.dataset.sourceCardRead = 'share-template-backup-export-history-list';
     backupExportHistoryRows.setAttribute('aria-label', '本机模板库导出记录');
@@ -5999,12 +6080,16 @@
     backupExportHistoryClear.textContent = '清除记录';
     backupExportHistoryControls.append(backupExportHistoryRefresh, backupExportHistoryClear);
     const backupExportHistoryStatus = create('p');
+    backupExportHistoryStatus.id = `source-card-template-export-history-status-${++groupSequence}`;
     backupExportHistoryStatus.dataset.sourceCardRead = 'share-template-backup-export-history-status';
     backupExportHistoryStatus.setAttribute('role', 'status');
     backupExportHistoryStatus.setAttribute('aria-live', 'polite');
-    backupExportHistory.append(backupExportHistoryTitle, backupExportHistoryHelp, backupExportHistoryRows,
+    for (const input of [backupExportHistoryCount, backupExportHistoryWindow, backupExportHistoryReset]) {
+      input.setAttribute('aria-describedby', backupExportHistoryStatus.id);
+    }
+    backupExportHistory.append(backupExportHistoryTitle, backupExportHistoryHelp, backupExportHistoryFilters, backupExportHistoryRows,
       backupExportHistoryControls, backupExportHistoryStatus);
-    backup.append(backupTitle, backupHelp, backupName, backupControls, backupDiff, backupStatus, backupExportHistory);
+    backup.append(backupTitle, backupHelp, backupName, backupControls, backupConflictPresets, backupDiff, backupStatus, backupExportHistory);
     const bulk = create('details');
     bulk.className = 'source-card-template-bulk';
     const bulkSummary = create('summary');
@@ -6089,18 +6174,123 @@
     let pendingMove;
     let backupPreviewData;
     let backupConflictChoices = new Map();
+    const backupConflictPresetKey = key ? `${REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SCHEMA}.${layout.userKey}` : '';
+    let backupConflictPresetEntries = [];
+    let backupConflictPresetSnapshot;
+    let backupConflictPresetWriteBlocked = false;
+    let pendingBackupConflictPresetDelete = '';
     const backupExportHistoryKey = key ? `${REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA}.${layout.userKey}` : '';
     let backupExportHistoryEntries = [];
     let backupExportHistorySnapshot;
     let backupExportHistoryWriteBlocked = false;
     let backupExportHistoryClearPending = false;
     let backupExportHistoryFeedback = '';
+    let backupExportHistoryCountFilter = 'all';
+    let backupExportHistoryWindowFilter = 'all';
     const bulkPicks = new Map();
     let canApply = false;
     let hasPreview = false;
     const selected = () => visible.find(entry => entry.name === list.value);
     const existing = value => entries?.find(entry => entry.name.toLowerCase() === value.toLowerCase());
     const groupKey = group => group ? `group:${group}` : 'ungrouped';
+
+    function validBackupConflictPresets(value) {
+      if (!Array.isArray(value) || value.length > REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT) return false;
+      const names = new Set();
+      return value.every(entry => {
+        if (!entry || Object.keys(entry).sort().join(',') !== 'choices,name' ||
+            typeof entry.name !== 'string' || safeReportTemplateName(entry.name) !== entry.name || !entry.name ||
+            names.has(entry.name.toLocaleLowerCase()) || !Array.isArray(entry.choices) ||
+            !entry.choices.length || entry.choices.length > REPORT_TEMPLATE_LIBRARY_LIMIT) return false;
+        names.add(entry.name.toLocaleLowerCase());
+        const choiceNames = new Set();
+        return entry.choices.every(choice => choice && Object.keys(choice).sort().join(',') === 'choice,template_name' &&
+          typeof choice.template_name === 'string' && safeReportTemplateName(choice.template_name) === choice.template_name &&
+          Boolean(choice.template_name) && !choiceNames.has(choice.template_name.toLocaleLowerCase()) &&
+          ['keep', 'replace', 'copy'].includes(choice.choice) && choiceNames.add(choice.template_name.toLocaleLowerCase()));
+      });
+    }
+
+    function renderBackupConflictPresets(message = '') {
+      const selectedName = backupConflictPresetPicker.value;
+      backupConflictPresetPicker.replaceChildren(option('', '请选择本机取舍模板'));
+      for (const preset of backupConflictPresetEntries) backupConflictPresetPicker.appendChild(option(preset.name, preset.name));
+      backupConflictPresetPicker.value = backupConflictPresetEntries.some(entry => entry.name === selectedName) ? selectedName : '';
+      const locked = !current() || !backupConflictPresetKey || backupConflictPresetSnapshot === undefined || backupConflictPresetWriteBlocked;
+      const selectedPreset = backupConflictPresetEntries.find(entry => entry.name === backupConflictPresetPicker.value);
+      backupConflictPresetPicker.disabled = locked || !backupConflictPresetEntries.length;
+      backupConflictPresetName.disabled = locked;
+      backupConflictPresetSave.disabled = locked || backupMode.value !== 'merge-select' || !backupConflictChoices.size ||
+        !safeReportTemplateName(backupConflictPresetName.value) || backupConflictPresetEntries.length >= REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT;
+      backupConflictPresetApply.disabled = locked || !selectedPreset || backupMode.value !== 'merge-select' || !backupInput.value.trim();
+      backupConflictPresetDelete.disabled = locked || !selectedPreset;
+      backupConflictPresetDelete.textContent = pendingBackupConflictPresetDelete === selectedPreset?.name ? '再次确认删除模板' : '删除所选模板';
+      backupConflictPresetStatus.textContent = message || (locked
+        ? '本机取舍模板不可读或账号不可用；原存档保持不变。'
+        : `当前账号本机保存 ${backupConflictPresetEntries.length}/${REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT} 个取舍模板；缺少匹配冲突的项目会沿用“保留本机”。`);
+    }
+
+    function readBackupConflictPresets(message = '') {
+      backupConflictPresetEntries = [];
+      backupConflictPresetSnapshot = undefined;
+      backupConflictPresetWriteBlocked = false;
+      pendingBackupConflictPresetDelete = '';
+      try {
+        if (!backupConflictPresetKey) throw new Error();
+        const stored = globalThis.localStorage.getItem(backupConflictPresetKey);
+        if (stored !== null) {
+          if (typeof stored !== 'string' || utf8ByteLength(stored) > REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SIZE) throw new Error();
+          const data = JSON.parse(stored);
+          if (!data || Object.keys(data).sort().join(',') !== 'entries,schema' ||
+              data.schema !== REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SCHEMA || !validBackupConflictPresets(data.entries)) throw new Error();
+          backupConflictPresetEntries = data.entries;
+        }
+        backupConflictPresetSnapshot = stored;
+      } catch {
+        backupConflictPresetSnapshot = undefined;
+        backupConflictPresetWriteBlocked = true;
+      }
+      renderBackupConflictPresets(message);
+    }
+
+    function writeBackupConflictPresets(next, selectedName, message) {
+      if (!current() || backupConflictPresetSnapshot === undefined || backupConflictPresetWriteBlocked) {
+        renderBackupConflictPresets('本机取舍模板不可写；原模板未更改。');
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(backupConflictPresetKey) !== backupConflictPresetSnapshot) {
+          readBackupConflictPresets('其他标签页已更改取舍模板；已重新读取，未覆盖本机数据。');
+          return false;
+        }
+        const serialized = JSON.stringify({ schema: REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SCHEMA, entries: next });
+        if (!validBackupConflictPresets(next) || utf8ByteLength(serialized) > REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SIZE) throw new Error();
+        globalThis.localStorage.setItem(backupConflictPresetKey, serialized);
+        backupConflictPresetEntries = next;
+        backupConflictPresetSnapshot = serialized;
+        pendingBackupConflictPresetDelete = '';
+        renderBackupConflictPresets(message);
+        backupConflictPresetPicker.value = selectedName;
+        return true;
+      } catch {
+        renderBackupConflictPresets('本机取舍模板写入失败；原存档保持不变。');
+        return false;
+      }
+    }
+
+    function filteredBackupExportHistory() {
+      const now = Date.now();
+      const days = Number(backupExportHistoryWindowFilter);
+      const cutoff = backupExportHistoryWindowFilter === 'all' ? -Infinity : now - days * 86400000;
+      return backupExportHistoryEntries.filter(entry => {
+        const count = entry.template_count;
+        const countMatches = backupExportHistoryCountFilter === 'all' ||
+          backupExportHistoryCountFilter === '1-3' && count >= 1 && count <= 3 ||
+          backupExportHistoryCountFilter === '4-8' && count >= 4 && count <= 8 ||
+          backupExportHistoryCountFilter === '9+' && count >= 9;
+        return countMatches && Date.parse(entry.exported_at_utc) >= cutoff;
+      });
+    }
 
     function validBackupExportHistory(value) {
       return Array.isArray(value) && value.length <= REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT && value.every(entry =>
@@ -6112,18 +6302,26 @@
     }
 
     function renderBackupExportHistory(message = '') {
-      backupExportHistoryRows.replaceChildren(...backupExportHistoryEntries.map(entry => {
+      const filtered = filteredBackupExportHistory();
+      backupExportHistoryRows.replaceChildren(...filtered.map(entry => {
         const row = create('li');
         row.textContent = `${entry.exported_at_utc.replace('T', ' ').replace('.000Z', ' UTC')} · 发起下载 ${entry.template_count} 个模板设置（不代表文件已保存）`;
         return row;
       }));
       const locked = !current() || !backupExportHistoryKey || backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked;
+      backupExportHistoryCount.value = backupExportHistoryCountFilter;
+      backupExportHistoryWindow.value = backupExportHistoryWindowFilter;
+      backupExportHistoryCount.disabled = backupExportHistoryWindow.disabled = !current() || !backupExportHistoryKey;
+      backupExportHistoryReset.disabled = !current() || !backupExportHistoryKey ||
+        backupExportHistoryCountFilter === 'all' && backupExportHistoryWindowFilter === 'all';
       backupExportHistoryRefresh.disabled = !current() || !backupExportHistoryKey;
       backupExportHistoryClear.disabled = locked || !backupExportHistoryEntries.length;
       backupExportHistoryClear.textContent = backupExportHistoryClearPending ? '再次确认清除记录' : '清除记录';
       backupExportHistoryStatus.textContent = message || backupExportHistoryFeedback || (locked
         ? '导出记录不可读取或账号不可用；不会覆盖未知内容。'
-        : `本机留存 ${backupExportHistoryEntries.length}/${REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT} 条下载发起记录；只含时间和数量。`);
+        : backupExportHistoryEntries.length
+          ? `筛选命中 ${filtered.length}/${backupExportHistoryEntries.length} 条本机下载发起记录；只含时间和数量。${filtered.length ? '' : '请调整筛选或清除筛选查看记录。'}清除记录会移除全部条目，包括筛选隐藏项。`
+          : `本机尚无下载发起记录；最多留存 ${REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT} 条，只含时间和数量。`);
     }
 
     function readBackupExportHistory(message = '') {
@@ -6449,6 +6647,15 @@
       backupInput.disabled = backupMode.disabled = locked;
       backupPreview.disabled = locked || !backupInput.value.trim();
       backupApply.disabled = locked || !backupPreviewData || !backupPreviewData.fits || !backupPreviewData.changed;
+      const presetStorageLocked = locked || !backupConflictPresetKey || backupConflictPresetSnapshot === undefined || backupConflictPresetWriteBlocked;
+      const selectedConflictPreset = backupConflictPresetEntries.find(item => item.name === backupConflictPresetPicker.value);
+      backupConflictPresetPicker.disabled = presetStorageLocked || !backupConflictPresetEntries.length;
+      backupConflictPresetName.disabled = presetStorageLocked;
+      backupConflictPresetSave.disabled = presetStorageLocked || backupMode.value !== 'merge-select' || !backupConflictChoices.size ||
+        !safeReportTemplateName(backupConflictPresetName.value) || backupConflictPresetEntries.length >= REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT;
+      backupConflictPresetApply.disabled = presetStorageLocked || !selectedConflictPreset || backupMode.value !== 'merge-select' || !backupInput.value.trim();
+      backupConflictPresetDelete.disabled = presetStorageLocked || !selectedConflictPreset;
+      backupConflictPresetDelete.textContent = pendingBackupConflictPresetDelete === selectedConflictPreset?.name ? '再次确认删除模板' : '删除所选模板';
       favorite.setAttribute('aria-pressed', String(Boolean(entry?.favorite)));
       favorite.textContent = entry?.favorite ? '★ 取消星标收藏' : '☆ 星标收藏';
       const group = targetGroup();
@@ -6630,6 +6837,7 @@
         ? '合并后超过本机模板库容量；调整逐项取舍后重新预览。'
         : !changed ? '所选取舍不会更改模板库；请调整逐项取舍或选择其它备份。'
           : '请逐项核对恢复差异；确认前不会写入本机模板库。';
+      sync();
       backupApply.focus();
     });
     backupApply.addEventListener('click', () => {
@@ -6651,6 +6859,114 @@
         backupInput.focus();
       }
     });
+    backupConflictPresetName.addEventListener('input', () => {
+      pendingBackupConflictPresetDelete = '';
+      sync();
+    });
+    backupConflictPresetPicker.addEventListener('change', () => {
+      pendingBackupConflictPresetDelete = '';
+      const selectedPreset = backupConflictPresetEntries.find(item => item.name === backupConflictPresetPicker.value);
+      backupConflictPresetName.value = selectedPreset?.name || '';
+      backupConflictPresetStatus.textContent = selectedPreset
+        ? `${selectedPreset.choices.length} 项已保存取舍；应用前会只匹配当前备份中的同名冲突。`
+        : '请选择本机取舍模板，或保存当前预览中的逐项选择。';
+      sync();
+    });
+    backupConflictPresetSave.addEventListener('click', () => {
+      const presetName = safeReportTemplateName(backupConflictPresetName.value);
+      if (!current() || backupConflictPresetSave.disabled || !presetName || !unchangedLibrary()) return;
+      if (backupMode.value !== 'merge-select') {
+        backupConflictPresetStatus.textContent = '请先选择“逐项解决同名冲突”，再保存取舍模板。';
+        backupMode.focus();
+        return;
+      }
+      if (backupConflictPresetEntries.some(item => item.name.toLocaleLowerCase() === presetName.toLocaleLowerCase())) {
+        backupConflictPresetStatus.textContent = '该模板名已存在；请使用新名称，原取舍模板未覆盖。';
+        backupConflictPresetName.focus();
+        return;
+      }
+      const incoming = parseTemplateBackup(backupInput.value.trim());
+      const choices = incoming?.filter(item => entries.some(existingItem =>
+        existingItem.name.toLocaleLowerCase() === item.name.toLocaleLowerCase()))
+        .filter(item => backupConflictChoices.has(item.name.toLocaleLowerCase()))
+        .map(item => ({ template_name: item.name, choice: backupConflictChoices.get(item.name.toLocaleLowerCase()) })) || [];
+      if (!choices.length) {
+        backupConflictPresetStatus.textContent = '当前备份没有已选择的同名冲突；先预览并设置至少一项取舍。';
+        return;
+      }
+      const next = [...backupConflictPresetEntries, { name: presetName, choices }];
+      if (writeBackupConflictPresets(next, presetName, `已在当前账号本机保存“${presetName}”取舍模板；备份文件未更改。`)) {
+        backupConflictPresetName.value = presetName;
+        sync();
+      }
+    });
+    backupConflictPresetApply.addEventListener('click', () => {
+      if (!current() || backupConflictPresetApply.disabled || !unchangedLibrary()) return;
+      if (globalThis.localStorage.getItem(backupConflictPresetKey) !== backupConflictPresetSnapshot) {
+        readBackupConflictPresets('其他标签页已更改取舍模板；已重新读取，请再次选择应用。');
+        return;
+      }
+      if (backupMode.value !== 'merge-select') {
+        backupConflictPresetStatus.textContent = '请先选择“逐项解决同名冲突”，再应用取舍模板。';
+        backupMode.focus();
+        return;
+      }
+      const preset = backupConflictPresetEntries.find(item => item.name === backupConflictPresetPicker.value);
+      const incoming = parseTemplateBackup(backupInput.value.trim());
+      if (!preset || !incoming) {
+        backupConflictPresetStatus.textContent = !preset
+          ? '请选择有效的本机取舍模板；当前取舍未改变。'
+          : '备份版本、结构或模板字段无效；当前取舍未改变。';
+        return;
+      }
+      const availableConflicts = new Set(incoming.filter(item => entries.some(existingItem =>
+        existingItem.name.toLocaleLowerCase() === item.name.toLocaleLowerCase())).map(item => item.name.toLocaleLowerCase()));
+      backupConflictChoices = new Map(preset.choices.filter(item => availableConflicts.has(item.template_name.toLocaleLowerCase()))
+        .map(item => [item.template_name.toLocaleLowerCase(), item.choice]));
+      resetBackupPreview();
+      backupPreview.click();
+      backupConflictPresetStatus.textContent = `已应用“${preset.name}”：匹配 ${backupConflictChoices.size}/${preset.choices.length} 项当前冲突；其余冲突默认保留本机。请核对预览后确认恢复。`;
+    });
+    backupConflictPresetDelete.addEventListener('click', () => {
+      if (!current() || backupConflictPresetDelete.disabled) return;
+      const preset = backupConflictPresetEntries.find(item => item.name === backupConflictPresetPicker.value);
+      if (!preset || backupConflictPresetSnapshot === undefined) return;
+      if (pendingBackupConflictPresetDelete !== preset.name) {
+        pendingBackupConflictPresetDelete = preset.name;
+        renderBackupConflictPresets(`再次确认删除本机取舍模板“${preset.name}”；不会更改模板库或备份文件。`);
+        backupConflictPresetDelete.focus();
+        return;
+      }
+      if (writeBackupConflictPresets(backupConflictPresetEntries.filter(item => item !== preset), '',
+        `已删除本机取舍模板“${preset.name}”；备份和模板库未更改。`)) {
+        backupConflictPresetName.value = '';
+        sync();
+      }
+    });
+    backupConflictPresets.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !pendingBackupConflictPresetDelete) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pendingBackupConflictPresetDelete = '';
+      renderBackupConflictPresets('已取消删除本机取舍模板。');
+      backupConflictPresetDelete.focus();
+    });
+    backupExportHistoryCount.addEventListener('change', () => {
+      if (!['all', '1-3', '4-8', '9+'].includes(backupExportHistoryCount.value)) return;
+      backupExportHistoryCountFilter = backupExportHistoryCount.value;
+      renderBackupExportHistory();
+    });
+    backupExportHistoryWindow.addEventListener('change', () => {
+      if (!['all', '7', '30', '90'].includes(backupExportHistoryWindow.value)) return;
+      backupExportHistoryWindowFilter = backupExportHistoryWindow.value;
+      renderBackupExportHistory();
+    });
+    backupExportHistoryReset.addEventListener('click', () => {
+      if (!current() || backupExportHistoryReset.disabled) return;
+      backupExportHistoryCountFilter = backupExportHistoryWindowFilter = 'all';
+      renderBackupExportHistory('已清除本机模板导出记录筛选；留存记录未更改。');
+      backupExportHistoryCount.focus();
+    });
     backupExportHistoryRefresh.addEventListener('click', () => {
       if (!current() || backupExportHistoryRefresh.disabled) return;
       readBackupExportHistory('已重新读取本机模板下载发起记录。');
@@ -6660,7 +6976,7 @@
           backupExportHistoryWriteBlocked) return;
       if (!backupExportHistoryClearPending) {
         backupExportHistoryClearPending = true;
-        backupExportHistoryFeedback = '将清除本机留存的下载发起记录；再次确认清除前不会写入。';
+        backupExportHistoryFeedback = '将清除全部本机下载发起记录，包括筛选隐藏项；再次确认清除前不会写入。';
         renderBackupExportHistory();
         backupExportHistoryClear.focus();
         return;
@@ -6762,6 +7078,7 @@
         status.textContent = sync();
       } else clearSearch.click();
     });
+    readBackupConflictPresets();
     readBackupExportHistory();
     load(readReportTemplateLibrary(key), '', '名称仅保留在当前账号的浏览器中，不随分享码发送。');
     return {
@@ -6807,7 +7124,7 @@
     const summary = create('summary');
     summary.textContent = '本机分享码管理';
     const help = create('p');
-    help.textContent = '仅在本机管理最多 12 个报告模板码，可重命名、复制、重新预览或本机停用。停用和删除不会撤回已发给他人的代码；模板码没有服务端过期或撤回能力。';
+    help.textContent = '仅在本机管理最多 12 个报告模板码，可重命名、复制、重新预览或本机停用。停用/删除只影响本机列表，不会撤回接收方已经取得的副本；副本仍可使用。模板码没有服务端撤回操作或服务端过期能力。';
     const nameLabel = create('label');
     nameLabel.textContent = '分享码备注（最多 40 字）';
     const name = create('input');
@@ -7535,22 +7852,27 @@
       if (!ready(deactivate) || !entry) return;
       if (pending !== `toggle:${entry.name}`) {
         pending = `toggle:${entry.name}`;
-        render(`再次确认本机${entry.inactive ? '启用' : '停用'}“${entry.name}”。不会撤销已发出的副本。`);
+        render(entry.inactive
+          ? `再次确认仅在本机恢复“${entry.name}”。接收方已取得的副本仍独立可用。`
+          : `再次确认仅在本机停用“${entry.name}”。这不会撤回接收方已取得的副本；接收方副本仍可使用，没有服务端撤回操作。`);
         return;
       }
       const action = entry.inactive ? 'activate' : 'deactivate';
       save(entries.map(item => item === entry ? { ...item, inactive: !item.inactive } : item), entry.name,
-        `已${entry.inactive ? '恢复' : '本机停用'}“${entry.name}”。已发出的代码不受影响。`, [activityEvent(action, entry)]);
+        entry.inactive
+          ? `已仅在本机恢复“${entry.name}”；接收方副本仍独立可用。`
+          : `已仅在本机停用“${entry.name}”；接收方已取得的副本仍可使用，没有服务端撤回操作。`, [activityEvent(action, entry)]);
     });
     const remove = makeButton('delete', '删除所选', () => {
       const entry = selected();
       if (!ready(remove) || !entry) return;
       if (pending !== `delete:${entry.name}`) {
         pending = `delete:${entry.name}`;
-        render(`再次确认从本机删除“${entry.name}”。该操作不会撤回已发出的副本。`);
+        render(`再次确认仅从本机删除“${entry.name}”。接收方已取得的副本仍可使用，没有服务端撤回操作。`);
         return;
       }
-      save(entries.filter(item => item !== entry), '', `已从本机删除“${entry.name}”。`, [activityEvent('delete', entry)]);
+      save(entries.filter(item => item !== entry), '',
+        `已仅从本机删除“${entry.name}”；接收方已取得的副本仍可使用，没有服务端撤回操作。`, [activityEvent('delete', entry)]);
     });
     const refresh = makeButton('refresh', '重新读取本机列表', () => {
       if (!ready(refresh)) return;
@@ -8761,7 +9083,7 @@
         return label;
       }));
       bulkSelection.hidden = entries.length === 0;
-      bulkSelectionStatus.textContent = `当前筛选显示 ${visible.length}/${entries.length} 项；已选 ${bulkSelectionState.size} 项（含可能隐藏的已选项）。停用仅限本机，不会撤回已分享代码。`;
+      bulkSelectionStatus.textContent = `当前筛选显示 ${visible.length}/${entries.length} 项；已选 ${bulkSelectionState.size} 项（含可能隐藏的已选项）。停用或删除只修改本机列表，不会撤回接收方已取得的副本，副本仍可使用；没有服务端撤回操作。`;
     }
 
     function removeSelected() {
@@ -8769,7 +9091,7 @@
       if (!ready(bulkDelete) || !selectedNames.length || !unchangedSnapshot()) return;
       if (pendingBulk?.action !== 'delete') {
         pendingBulk = { snapshot, names: selectedNames, action: 'delete' };
-        sync(`再次确认从本机删除 ${selectedNames.length} 个分享码：${selectedNames.join('、')}。已发出的副本仍有效。`);
+        sync(`再次确认仅从本机删除 ${selectedNames.length} 个分享码：${selectedNames.join('、')}。接收方已取得的副本仍可使用，没有服务端撤回操作。`);
         return;
       }
       if (pendingBulk.snapshot !== snapshot || JSON.stringify(pendingBulk.names) !== JSON.stringify(selectedNames) || !unchangedSnapshot()) {
@@ -8780,7 +9102,8 @@
       const removed = pendingBulk.names.length;
       pendingBulk = null;
       bulkSelectionState.clear();
-      save(entries.filter(entry => !selectedNames.includes(entry.name)), '', `已从本机删除 ${removed} 个分享码；已发出的副本仍有效。`,
+      save(entries.filter(entry => !selectedNames.includes(entry.name)), '',
+        `已仅从本机删除 ${removed} 个分享码；接收方已取得的副本仍可使用，没有服务端撤回操作。`,
         entries.filter(entry => selectedNames.includes(entry.name)).map(entry => activityEvent('delete', entry)));
     }
 
@@ -8792,7 +9115,9 @@
       const selectedNames = selectedEntries.map(entry => entry.name);
       if (pendingBulk?.action !== action) {
         pendingBulk = { snapshot, names: selectedNames, action };
-        sync(`再次确认本机${deactivate ? '停用' : '恢复'} ${selectedNames.length} 个分享码：${selectedNames.join('、')}。不会撤回已发出的副本。`);
+        sync(deactivate
+          ? `再次确认仅在本机停用 ${selectedNames.length} 个分享码：${selectedNames.join('、')}。接收方已取得的副本仍可使用，没有服务端撤回操作。`
+          : `再次确认仅在本机恢复 ${selectedNames.length} 个分享码：${selectedNames.join('、')}。接收方副本仍独立可用。`);
         return;
       }
       if (pendingBulk.snapshot !== snapshot || JSON.stringify(pendingBulk.names) !== JSON.stringify(selectedNames) || !unchangedSnapshot()) {
@@ -8804,7 +9129,9 @@
       pendingBulk = null;
       bulkSelectionState.clear();
       save(entries.map(entry => selectedNames.includes(entry.name) ? { ...entry, inactive: deactivate } : entry), '',
-        `已在本机${deactivate ? '停用' : '恢复'} ${changed} 个分享码；已发出的副本仍不受影响。`,
+        deactivate
+          ? `已仅在本机停用 ${changed} 个分享码；接收方已取得的副本仍可使用，没有服务端撤回操作。`
+          : `已仅在本机恢复 ${changed} 个分享码；接收方副本仍独立可用。`,
         selectedEntries.map(entry => activityEvent(action, entry)));
     }
 

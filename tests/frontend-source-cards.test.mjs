@@ -1530,12 +1530,14 @@ test('report share registry manages issued codes locally and makes clear that lo
 
   const deactivate = reader.control('share-registry-deactivate');
   deactivate.click();
-  assert.match(reader.control('share-registry-status').textContent, /再次确认.*不会撤销已发出的副本/);
+  assert.match(reader.control('share-registry-status').textContent,
+    /再次确认仅在本机停用.*接收方已取得的副本.*接收方副本仍可使用.*没有服务端撤回操作/);
   deactivate.click();
   stored = JSON.parse(storage.get(registryKey));
   assert.equal(stored.entries[0].inactive, true);
   assert.equal(reader.control('share-registry-copy').disabled, true);
-  assert.match(reader.control('share-registry-status').textContent, /已发出的代码不受影响/);
+  assert.match(reader.control('share-registry-status').textContent,
+    /已仅在本机停用.*接收方已取得的副本仍可使用.*没有服务端撤回操作/);
   deactivate.click();
   deactivate.click();
   assert.equal(JSON.parse(storage.get(registryKey)).entries[0].inactive, false);
@@ -1583,9 +1585,13 @@ test('report share registry manages issued codes locally and makes clear that lo
   const bulkDeactivate = reader.control('share-registry-bulk-deactivate');
   bulkDeactivate.click();
   assert.equal(bulkDeactivate.textContent, '确认批量停用');
+  assert.match(reader.control('share-registry-status').textContent,
+    /再次确认仅在本机停用.*接收方已取得的副本仍可使用.*没有服务端撤回操作/);
   bulkDeactivate.click();
   assert.equal(JSON.parse(storage.get(registryKey)).entries.every(entry => entry.inactive), true,
     JSON.stringify(JSON.parse(storage.get(registryKey)).entries.map(entry => ({ name: entry.name, inactive: entry.inactive }))));
+  assert.match(reader.control('share-registry-status').textContent,
+    /已仅在本机停用.*接收方已取得的副本仍可使用.*没有服务端撤回操作/);
   registryState.value = 'inactive';
   registryState.dispatch('change');
   selectAll.click();
@@ -1599,6 +1605,8 @@ test('report share registry manages issued codes locally and makes clear that lo
   selectAll.click();
   bulkDelete.click();
   assert.equal(bulkDelete.textContent, '确认批量删除所选');
+  assert.match(reader.control('share-registry-status').textContent,
+    /再次确认仅从本机删除.*接收方已取得的副本仍可使用.*没有服务端撤回操作/);
   assert.equal(JSON.parse(storage.get(registryKey)).entries.length, 2);
   registryPanel.dispatch('keydown', { key: 'Escape' });
   assert.match(reader.control('share-registry-status').textContent, /已取消本机确认操作/);
@@ -1607,7 +1615,8 @@ test('report share registry manages issued codes locally and makes clear that lo
   bulkDelete.click();
   bulkDelete.click();
   assert.deepEqual(JSON.parse(storage.get(registryKey)).entries, []);
-  assert.match(reader.control('share-registry-status').textContent, /已从本机删除 2 个分享码/);
+  assert.match(reader.control('share-registry-status').textContent,
+    /已仅从本机删除 2 个分享码.*接收方已取得的副本仍可使用.*没有服务端撤回操作/);
 
   const other = trendDownloads({ localStorage });
   const otherBox = sourceRows(other, ['private-source']);
@@ -3082,6 +3091,119 @@ test('template backup resolves same-name conflicts item by item and can keep a r
   assert.equal(saved.find(entry => entry.name === '夜报').template, 'risk');
   assert.equal(saved.find(entry => entry.name === '夜报（导入副本）').template, 'changes');
   assert.equal(saved.find(entry => entry.name === '周报').template, 'risk');
+});
+
+test('template conflict choices can be saved and reused locally while unmatched conflicts keep the local version', async () => {
+  const { control, localStorage } = await templateLibraryFixture([
+    { name: '晨报', template: 'full' },
+    { name: '夜报', template: 'risk', favorite: true },
+    { name: '周报', template: 'full' },
+  ]);
+  const key = 'subhub.report-template-library.v1.11ht1wn';
+  const presetKey = 'subhub.report-template-backup-conflict-presets.v1.11ht1wn';
+  const input = control('backup-input');
+  const mode = control('backup-mode');
+  const preview = control('backup-preview');
+  const apply = control('backup-apply');
+  const presetName = control('backup-conflict-preset-name');
+  const savePreset = control('backup-conflict-preset-save');
+  const applyPreset = control('backup-conflict-preset-apply');
+  const choicesFor = entries => JSON.stringify({
+    schema: 'subhub.report-template-library-backup.v1', version: 1, entries,
+  });
+
+  input.value = choicesFor([
+    { name: '晨报', template: 'summary' },
+    { name: '夜报', template: 'changes' },
+  ]);
+  input.dispatch('input');
+  mode.value = 'merge-select';
+  mode.dispatch('change');
+  preview.click();
+  let choices = control('backup-diff').querySelectorAll('[data-source-card-read="share-template-backup-conflict-choice"]');
+  choices[0].value = 'replace';
+  choices[0].dispatch('change');
+  choices = control('backup-diff').querySelectorAll('[data-source-card-read="share-template-backup-conflict-choice"]');
+  choices[1].value = 'copy';
+  choices[1].dispatch('change');
+  presetName.value = '周报取舍';
+  presetName.dispatch('input');
+  assert.equal(savePreset.disabled, false);
+  savePreset.click();
+
+  const savedPreset = JSON.parse(localStorage.getItem(presetKey));
+  assert.equal(savedPreset.schema, 'subhub.report-template-backup-conflict-presets.v1');
+  assert.deepEqual(savedPreset.entries, [{ name: '周报取舍', choices: [
+    { template_name: '晨报', choice: 'replace' },
+    { template_name: '夜报', choice: 'copy' },
+  ] }]);
+  assert.doesNotMatch(JSON.stringify(savedPreset), /alice|private|report-data|backup-content/i);
+
+  input.value = choicesFor([
+    { name: '晨报', template: 'summary', favorite: true },
+    { name: '周报', template: 'risk', favorite: true, group: '导入组' },
+  ]);
+  input.dispatch('input');
+  assert.equal(applyPreset.disabled, false);
+  applyPreset.click();
+  assert.match(control('backup-conflict-preset-status').textContent, /匹配 1\/2 项当前冲突/);
+  assert.match(control('backup-diff').textContent, /晨报.*以备份替换同名项/);
+  assert.match(control('backup-diff').textContent, /周报.*保留本机同名项/);
+  assert.equal(apply.disabled, false);
+  apply.click();
+  const restored = JSON.parse(localStorage.getItem(key)).entries;
+  assert.equal(restored.find(entry => entry.name === '晨报').template, 'summary');
+  assert.equal(restored.find(entry => entry.name === '周报').template, 'full');
+
+  const deletePreset = control('backup-conflict-preset-delete');
+  const external = { schema: 'subhub.report-template-backup-conflict-presets.v1', entries: [
+    { name: '外部方案', choices: [{ template_name: '晨报', choice: 'keep' }] },
+  ] };
+  deletePreset.click();
+  localStorage.setItem(presetKey, JSON.stringify(external));
+  deletePreset.click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(presetKey)), external);
+  assert.match(control('backup-conflict-preset-status').textContent, /其他标签页已更改/);
+});
+
+test('template backup export history filters only the visible list and reset preserves records', async () => {
+  const { control, localStorage } = await templateLibraryFixture([{ name: '本机模板', template: 'risk' }]);
+  const historyKey = 'subhub.report-template-library-export-history.v1.11ht1wn';
+  const now = Date.now();
+  const records = { schema: 'subhub.report-template-library-export-history.v1', entries: [
+    { exported_at_utc: new Date(now).toISOString(), template_count: 2 },
+    { exported_at_utc: new Date(now - 9 * 86400000).toISOString(), template_count: 5 },
+    { exported_at_utc: new Date(now - 45 * 86400000).toISOString(), template_count: 10 },
+  ] };
+  localStorage.setItem(historyKey, JSON.stringify(records));
+  control('backup-export-history-refresh').click();
+  const rows = control('backup-export-history-list');
+  const count = control('backup-export-history-count');
+  const window = control('backup-export-history-window');
+  const reset = control('backup-export-history-reset');
+  assert.equal(rows.children.length, 3);
+
+  count.value = '4-8';
+  count.dispatch('change');
+  assert.equal(rows.children.length, 1);
+  assert.match(rows.textContent, /发起下载 5 个模板设置/);
+  window.value = '7';
+  window.dispatch('change');
+  assert.equal(rows.children.length, 0);
+  assert.match(control('backup-export-history-status').textContent, /筛选命中 0\/3 条/);
+  assert.match(control('backup-export-history-status').textContent, /清除记录会移除全部条目/);
+
+  reset.click();
+  assert.equal(rows.children.length, 3);
+  assert.deepEqual(JSON.parse(localStorage.getItem(historyKey)), records);
+  count.value = '9+';
+  count.dispatch('change');
+  assert.equal(rows.children.length, 1);
+  const clear = control('backup-export-history-clear');
+  clear.click();
+  assert.match(control('backup-export-history-status').textContent, /包括筛选隐藏项/);
+  clear.click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(historyKey)).entries, []);
 });
 
 test('template filter presets persist named filters, apply group and favorite state, and protect cross-tab edits', async () => {
@@ -8491,7 +8613,11 @@ test('share registry activity history stores only a bounded redacted event allow
   deactivate.click();
   const remove = reader.control('share-registry-delete');
   remove.click();
+  assert.match(reader.control('share-registry-status').textContent,
+    /再次确认仅从本机删除.*接收方已取得的副本仍可使用.*没有服务端撤回操作/);
   remove.click();
+  assert.match(reader.control('share-registry-status').textContent,
+    /已仅从本机删除.*接收方已取得的副本仍可使用.*没有服务端撤回操作/);
 
   const historyKey = `subhub.report-share-registry.v1.events.${accountKey('alice')}`;
   const history = JSON.parse(storage.get(historyKey));

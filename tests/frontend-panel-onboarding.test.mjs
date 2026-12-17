@@ -36,8 +36,30 @@ class ElementStub {
 
 function fixture({ admin = true, snapshot = {} } = {}) {
   const parent = new ElementStub('main');
-  const window = {};
-  const context = { window, document: { createElement: tag => new ElementStub(tag) },
+  const downloads = [];
+  const revoked = [];
+  const urls = new Map();
+  const window = {
+    Blob,
+    URL: {
+      createObjectURL(blob) {
+        const url = `blob:onboarding-${urls.size}`;
+        urls.set(url, blob);
+        return url;
+      },
+      revokeObjectURL(url) { revoked.push(url); },
+    },
+    setTimeout(callback) { callback(); },
+  };
+  const context = { window, Blob, URL: window.URL, document: { body: parent, createElement: tag => {
+    const element = new ElementStub(tag);
+    if (tag === 'a') {
+      element.download = '';
+      element.click = () => downloads.push({ name: element.download, blob: urls.get(element.href) });
+      element.remove = () => element.parentNode?.removeChild(element);
+    }
+    return element;
+  } },
     fetch() { assert.fail('onboarding must not call fetch'); } };
   let statsLoads = 0;
   window.SubHubPanelDeferredAssets = { loadAsset: async name => {
@@ -66,6 +88,8 @@ function fixture({ admin = true, snapshot = {} } = {}) {
     root,
     navigated,
     actions,
+    downloads,
+    revoked,
     statsLoads: () => statsLoads,
     async openStats() {
       const details = root.children[5];
@@ -224,7 +248,7 @@ test('session guide statistics load on demand, count actions and require an acce
   const details = await view.openStats();
   assert.equal(view.statsLoads(), 1);
   assert.match(details.textContent, /不代表测活、导出或订阅同步已完成/);
-  const clear = details.children.at(-1);
+  const clear = details.children[5];
   clear.click();
   assert.match(view.root.textContent, /再次确认清除/);
   view.root.children[5].listeners.get('keydown')({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
@@ -251,7 +275,7 @@ test('session guide statistics reset on logout and remain memory-only', () => {
 test('a pending statistics clear confirmation is discarded when the session epoch changes', async () => {
   const view = fixture({ snapshot: { totalNodes: 0, loadedNodes: 0, subsCount: 0 } });
   const details = await view.openStats();
-  const clear = details.children.at(-1);
+  const clear = details.children[5];
   clear.click();
   assert.match(details.textContent, /再次确认清除/);
 
@@ -260,4 +284,42 @@ test('a pending statistics clear confirmation is discarded when the session epoc
   assert.doesNotMatch(details.textContent, /再次确认清除/);
   assert.equal(clear.disabled, false);
   assert.equal(view.onboarding.getSessionStats().guideStarts, 1);
+});
+
+test('session guide statistics export privacy-safe JSON and CSV without persistence or network access', async () => {
+  const view = fixture({ snapshot: { summaryLoaded: true, totalNodes: 0, loadedNodes: 0,
+    nodesLoaded: true, subsLoaded: true, subsCount: 0 } });
+  view.root.children[3].children[0].click();
+  view.root.children[3].children.at(-1).click();
+  view.setState({ summaryLoaded: true, totalNodes: 2, loadedNodes: 2, visibleNodes: 2,
+    nodesLoaded: true, subsLoaded: true, subsCount: 1 });
+  view.onboarding.update();
+  const details = await view.openStats();
+  const json = details.children[6];
+  const csv = details.children[7];
+  assert.equal(json.disabled, false);
+  assert.equal(json.getAttribute('aria-describedby'), details.children[4].id);
+  json.click();
+  assert.equal(view.downloads.length, 1);
+  assert.match(view.downloads[0].name, /^subhub-onboarding-session-stats-\d{4}-\d{2}-\d{2}\.json$/);
+  const report = JSON.parse(await view.downloads[0].blob.text());
+  assert.equal(report.schema, 'subhub.panel-onboarding-session-stats.v1');
+  assert.deepEqual(JSON.parse(JSON.stringify(report.stats)), {
+    guideStarts: 1, completions: 1, navigationClicks: 1,
+    recommendations: { refresh: 0, resetFilters: 0, wizard: 1 },
+  });
+  assert.doesNotMatch(JSON.stringify(report), /alice|account|password|token|private/i);
+  assert.match(details.children[4].textContent, /不含用户标识或个人信息/);
+  csv.click();
+  assert.equal(view.downloads.length, 2);
+  const csvText = await view.downloads[1].blob.text();
+  assert.match(csvText, /"guide_starts","1"/);
+  assert.match(csvText, /"completions","1"/);
+  assert.doesNotMatch(csvText, /alice|account|password|token|private/i);
+  assert.equal(view.revoked.length, 2);
+  assert.equal(view.downloads.every(file => file.blob instanceof Blob), true);
+
+  view.setAuth(false);
+  json.click();
+  assert.equal(view.downloads.length, 2);
 });

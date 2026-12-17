@@ -150,12 +150,24 @@
 .source-card-template-backup-controls label { display: grid; flex: 1 1 220px; gap: 4px; min-width: 0; color: var(--text-dim); }
 .source-card-template-backup-controls .input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
 .source-card-template-backup-controls .btn { flex: 1 1 160px; min-width: 0; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+.source-card-template-backup-presets { min-width: 0; margin-block: 8px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-template-backup-presets summary { min-height: 40px; }
+.source-card-template-backup-presets > p { margin: 4px 0 8px; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-template-backup-preset-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
+.source-card-template-backup-preset-controls label { display: grid; flex: 1 1 200px; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-template-backup-preset-controls .input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
+.source-card-template-backup-preset-controls .btn { flex: 1 1 150px; min-width: 0; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+.source-card-template-backup-presets [role="status"] { margin: 6px 0 0; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-template-backup-diff { display: grid; gap: 4px; min-width: 0; max-height: 250px; margin-block: 6px; padding: 8px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-template-backup [role="status"] { display: block; min-width: 0; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-template-backup :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-template-export-history { display: grid; gap: 6px; min-width: 0; margin-block: 8px 0; padding-block-start: 8px; border-block-start: 1px solid var(--border); }
 .source-card-template-export-history summary { min-height: 40px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 600; }
 .source-card-template-export-history p, .source-card-template-export-history li { color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
+.source-card-template-export-history-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
+.source-card-template-export-history-filters label { display: grid; flex: 1 1 180px; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-template-export-history-filters .input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
+.source-card-template-export-history-filters .btn { flex: 1 1 130px; min-width: 0; min-height: 44px; white-space: normal; }
 .source-card-template-export-history ol { display: grid; gap: 4px; max-height: 180px; margin: 0; padding-inline-start: 22px; overflow: auto; }
 .source-card-template-export-history-controls { display: flex; flex-wrap: wrap; gap: 6px; }
 .source-card-template-export-history-controls .btn { min-height: 44px; }
@@ -516,6 +528,8 @@
   .source-card-filter-preset-controls .btn, .source-card-undo-reminder .btn, .source-card-reminder-segments-actions .btn { flex-basis: 100%; }
   .source-card-history-trend-actions .btn { flex: 1 1 100%; }
   .source-card-template-backup-controls label, .source-card-template-backup-controls .btn,
+  .source-card-template-backup-preset-controls label, .source-card-template-backup-preset-controls .btn,
+  .source-card-template-export-history-filters label, .source-card-template-export-history-filters .btn,
   .source-card-template-export-history-controls .btn { flex-basis: 100%; }
   .source-card-health-trend-preset-sharing .btn, .source-card-health-trend-preset-sharing label { flex-basis: 100%; }
 }
