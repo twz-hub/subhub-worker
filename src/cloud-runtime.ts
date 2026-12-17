@@ -36,6 +36,7 @@ import type { AuditRetentionHistoryExportFormat, AuditRetentionHistoryQuery, que
   exportAuditRetentionHistory } from './audit-retention-history';
 import type { previewAuditRetentionLedgerRepair, applyAuditRetentionLedgerRepair } from './audit-retention-repair';
 import type { AlertSubscriptionEvent, matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from './alert-subscriptions';
+import type { AlertChannelEvent, AlertChannelPolicy, routeAlertChannels } from './alert-channels-v2';
 import type { AlertSubscriptionAuditFormat, AlertSubscriptionAuditQuery, exportAlertSubscriptionMatchAudit,
   queryAlertSubscriptionMatchAudit } from './alert-subscription-audit';
 import type { AuditAlertHistoryExportFilters, auditAlertHistoryDownload } from './audit-alert-history-export';
@@ -416,6 +417,8 @@ export interface CloudRuntime {
   updateAlertSubscriptions?(command: unknown): Promise<ReturnType<typeof updateAlertSubscriptions> | null>;
   matchAlertSubscriptions?(events: AlertSubscriptionEvent[], recordAudit?: boolean): ReturnType<typeof matchAlertSubscriptions> & {
     audit?: { recorded: boolean; sequence?: number; degraded: boolean } };
+  routeAlertChannels?(policy: AlertChannelPolicy, events: AlertChannelEvent[], persistState: boolean):
+    Promise<ReturnType<typeof routeAlertChannels>>;
   alertSubscriptionMatchAudit?(query: AlertSubscriptionAuditQuery): ReturnType<typeof queryAlertSubscriptionMatchAudit>;
   exportAlertSubscriptionMatchAudit?(query: AlertSubscriptionAuditQuery, format: AlertSubscriptionAuditFormat):
     Promise<Awaited<ReturnType<typeof exportAlertSubscriptionMatchAudit>>>;

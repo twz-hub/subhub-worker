@@ -103,7 +103,7 @@ import { parseExportExecutionHistoryQuery } from './export-execution-history';
 import { parseExportHistoryPruneCommand } from './export-history-management';
 import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
-import { ALERT_CHANNEL_CODES, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
+import { ALERT_CHANNEL_CODES, readConfiguredAlertChannelPolicy, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
 import { buildRecoveryPlan } from './recovery-plan';
@@ -2295,6 +2295,17 @@ const routes: Record<string, Handler> = {
       throw new PublicError('健康告警预览参数无效');
     }
     selection.searchParams.delete('preview');
+    let channelPolicy: ReturnType<typeof readConfiguredAlertChannelPolicy>;
+    try { channelPolicy = readConfiguredAlertChannelPolicy(ctx.env.ALERT_CHANNEL_POLICY_JSON); }
+    catch { return fail('告警渠道策略配置无效', 503); }
+    if (channelPolicy.enabled && !ctx.env.CLOUD?.routeAlertChannels) return fail('启用告警渠道需要云端协调器', 503);
+    if (channelPolicy.enabled && preview === '0') {
+      try { await ctx.env.CLOUD!.routeAlertChannels!(channelPolicy, [], false); }
+      catch (error) {
+        if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        throw error;
+      }
+    }
     const settings = await getSettings(ctx.env);
     const config = normalizeHealthAlertRules(settings.health_alert_rules);
     const available = preview === '1' ? ctx.env.CLOUD?.previewHealthAlerts : ctx.env.CLOUD?.evaluateHealthAlerts;
@@ -2309,7 +2320,20 @@ const routes: Record<string, Handler> = {
     const events = pending.filter(code => codes.has(code)).map(code => ({ code: code as typeof ALERT_CHANNEL_CODES[number],
       severity: criticalCodes.has(code) ? 'critical' as const : 'alert' as const }));
     const subscriptionRouting = ctx.env.CLOUD?.matchAlertSubscriptions?.(events, preview === '0') ?? null;
-    return ok({ ...report, subscriptionRouting });
+    let channelRouting;
+    try {
+      const channelEvents = events.map(({ code }) => ({ code }));
+      const routed = channelPolicy.enabled
+        ? await ctx.env.CLOUD?.routeAlertChannels?.(channelPolicy, channelEvents, preview === '0')
+        : routeAlertChannels(channelPolicy, channelEvents);
+      if (!routed) return fail('启用告警渠道需要云端协调器', 503);
+      const { state: _state, ...visible } = routed;
+      channelRouting = visible;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+    return ok({ ...report, subscriptionRouting, channelRouting });
   },
   'GET /api/health/alert-subscriptions': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);

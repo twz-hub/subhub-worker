@@ -5,6 +5,7 @@ import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, me
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
+import { readAlertChannelState, routeAlertChannels as planAlertChannels } from './alert-channels-v2';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { auditRetentionDuration, auditRetentionStatus, previewAuditRetention, readAuditRetentionPolicy,
   updateAuditRetentionPolicy, DEFAULT_AUDIT_RETENTION_POLICY, type AuditRetentionPolicy } from './audit-retention';
@@ -165,6 +166,7 @@ const AUDIT_SIGNING_ROTATION_NOTICES = 'audit-export-signing-rotation-notices';
 const SCORE_SNAPSHOT_DELTA_ALERT_RULES = 'score-snapshot-delta-alert-rules';
 const SCORE_SNAPSHOT_DELTA_ALERT_STATE = 'score-snapshot-delta-alert-state';
 const ALERT_SUBSCRIPTION_MATCH_AUDIT = 'alert-subscription-match-audit';
+const ALERT_CHANNEL_ROUTING_STATE = 'alert-channel-routing-state';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
 const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
@@ -1623,6 +1625,24 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const result = evaluateHealthAlerts(config, trends, this.healthAlerts);
           this.healthAlerts = result.state;
           return result.report;
+        },
+        routeAlertChannels: async (policy, events, persistState) => {
+          const nowMs = Date.now();
+          if (persistState) {
+            return ctx.storage.transaction(async transaction => {
+              const current = readAlertChannelState(await transaction.get(ALERT_CHANNEL_ROUTING_STATE), nowMs);
+              if (current.degraded) throw new PublicError('告警渠道状态存储损坏');
+              const report = planAlertChannels(policy, events, current.state, nowMs);
+              if (JSON.stringify(report.state) !== JSON.stringify(current.state)) {
+                await transaction.put({ [ALERT_CHANNEL_ROUTING_STATE]: report.state });
+              }
+              return report;
+            });
+          }
+          const stored = await ctx.storage.get<unknown>([ALERT_CHANNEL_ROUTING_STATE]);
+          const current = readAlertChannelState(stored.get(ALERT_CHANNEL_ROUTING_STATE), nowMs);
+          if (current.degraded) throw new PublicError('告警渠道状态存储损坏');
+          return planAlertChannels(policy, events, current.state, nowMs);
         },
         dataWriteSerialized: true,
         memo: (key, ttl, load) => this.cache.memo(key, ttl, load),
