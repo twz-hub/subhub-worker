@@ -1,4 +1,4 @@
-import { PublicError } from './util';
+import { PublicError, textEncoder } from './util';
 
 export const ALERT_CHANNEL_CODES = Object.freeze([
   'WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'NODE_ALIVE_BELOW_50_PERCENT',
@@ -6,13 +6,14 @@ export const ALERT_CHANNEL_CODES = Object.freeze([
   'BACKUP_LAST_ATTEMPT_FAILED', 'DISTRIBUTION_RATE_LIMIT_BURST',
   'DISTRIBUTION_INVALID_ACCESS_BURST', 'METRICS_UNAVAILABLE', 'SUBSCRIPTION_SYNC_STALE',
   'SYNC_STATUS_UNAVAILABLE', 'HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH',
-  'HEALTH_SUCCESS_RATE_DECLINING', 'HEALTH_RULES_UNAVAILABLE', 'SCORE_SNAPSHOT_SCORE_DROP',
+  'HEALTH_SUCCESS_RATE_DECLINING', 'HEALTH_LATENCY_RECOVERED', 'HEALTH_SUCCESS_RATE_RECOVERED',
+  'HEALTH_RULES_UNAVAILABLE', 'SCORE_SNAPSHOT_SCORE_DROP',
   'SCORE_SNAPSHOT_SUCCESS_RATE_DROP', 'SCORE_SNAPSHOT_SCORE_RECOVERED', 'SCORE_SNAPSHOT_SUCCESS_RATE_RECOVERED',
 ] as const);
 export type AlertChannelCode = typeof ALERT_CHANNEL_CODES[number];
 export type AlertChannelKind = 'webhook' | 'email' | 'log';
 
-export const ALERT_CHANNEL_LIMITS = Object.freeze({ channels: 16, events: 100, stateEntries: 256,
+export const ALERT_CHANNEL_LIMITS = Object.freeze({ channels: 16, events: 100, stateEntries: ALERT_CHANNEL_CODES.length * 16, stateBytes: 32 * 1024,
   idLength: 32, priority: 100, minWindowSeconds: 0, maxWindowSeconds: 7 * 86_400 });
 
 export interface AlertChannel {
@@ -98,6 +99,39 @@ export function validateAlertChannelPolicy(input: unknown = { version: 1, enable
   return { version: 1, enabled: input.enabled, channels };
 }
 
+export function readConfiguredAlertChannelPolicy(input: unknown): AlertChannelPolicy {
+  if (input === undefined) return validateAlertChannelPolicy();
+  if (typeof input !== 'string' || input.length > ALERT_CHANNEL_LIMITS.stateBytes) throw invalid('告警渠道策略配置无效');
+  let parsed: unknown;
+  try { parsed = JSON.parse(input); } catch { throw invalid('告警渠道策略配置无效'); }
+  try { return validateAlertChannelPolicy(parsed); } catch { throw invalid('告警渠道策略配置无效'); }
+}
+
+export function readAlertChannelState(input: unknown, nowMs = Date.now()) {
+  const fail = () => ({ state: { version: 1 as const, entries: [] as AlertChannelStateEntry[] }, degraded: true });
+  if (!timestamp(nowMs)) return fail();
+  if (input === undefined) return { state: { version: 1 as const, entries: [] as AlertChannelStateEntry[] }, degraded: false };
+  if (!record(input) || !exact(input, ['version', 'entries']) || input.version !== 1 || !Array.isArray(input.entries) ||
+      input.entries.length > ALERT_CHANNEL_LIMITS.stateEntries) return fail();
+  const entries: AlertChannelStateEntry[] = [];
+  const seen = new Set<string>();
+  let previousKey = '';
+  for (const value of input.entries) {
+    if (!record(value) || !exact(value, ['key', 'lastDeliveredAt', 'suppressedUntil']) ||
+        typeof value.key !== 'string' || !/^[a-f0-9]{16}$/.test(value.key) || seen.has(value.key) ||
+        previousKey !== '' && value.key.localeCompare(previousKey) <= 0 ||
+        !timestamp(value.lastDeliveredAt) || value.lastDeliveredAt > nowMs || !timestamp(value.suppressedUntil) ||
+        value.suppressedUntil < value.lastDeliveredAt ||
+        value.suppressedUntil - value.lastDeliveredAt > ALERT_CHANNEL_LIMITS.maxWindowSeconds * 1000) return fail();
+    seen.add(value.key);
+    previousKey = value.key;
+    entries.push({ key: value.key, lastDeliveredAt: value.lastDeliveredAt, suppressedUntil: value.suppressedUntil });
+  }
+  const state: AlertChannelState = { version: 1, entries };
+  if (textEncoder.encode(JSON.stringify(state)).byteLength > ALERT_CHANNEL_LIMITS.stateBytes) return fail();
+  return { state, degraded: false };
+}
+
 export function normalizeAlertChannelState(input: unknown, nowMs = Date.now()): AlertChannelState {
   const entries: AlertChannelStateEntry[] = [];
   if (!record(input) || input.version !== 1 || !Array.isArray(input.entries) || !timestamp(nowMs)) return { version: 1, entries };
@@ -105,7 +139,8 @@ export function normalizeAlertChannelState(input: unknown, nowMs = Date.now()): 
   for (const value of input.entries.slice(0, ALERT_CHANNEL_LIMITS.stateEntries)) {
     if (!record(value) || typeof value.key !== 'string' || !/^[a-f0-9]{16}$/.test(value.key) || seen.has(value.key) ||
         !timestamp(value.lastDeliveredAt) || value.lastDeliveredAt > nowMs || !timestamp(value.suppressedUntil) ||
-        value.suppressedUntil < value.lastDeliveredAt) continue;
+        value.suppressedUntil < value.lastDeliveredAt ||
+        value.suppressedUntil - value.lastDeliveredAt > ALERT_CHANNEL_LIMITS.maxWindowSeconds * 1000) continue;
     seen.add(value.key); entries.push({ key: value.key, lastDeliveredAt: value.lastDeliveredAt, suppressedUntil: value.suppressedUntil });
   }
   return { version: 1, entries };
@@ -126,11 +161,14 @@ export function routeAlertChannels(policyInput: unknown, eventsInput: unknown, s
   const policy = validateAlertChannelPolicy(policyInput);
   if (!Array.isArray(eventsInput) || eventsInput.length > ALERT_CHANNEL_LIMITS.events) throw invalid('告警事件数量无效');
   const events: AlertChannelEvent[] = eventsInput.map(value => {
-    if (!record(value) || typeof value.code !== 'string' || !codeSet.has(value.code) ||
+    if (!record(value) || Object.keys(value).some(key => !['code', 'fingerprint'].includes(key)) ||
+        typeof value.code !== 'string' || !codeSet.has(value.code) ||
         value.fingerprint !== undefined && (typeof value.fingerprint !== 'string' || !fingerprintPattern.test(value.fingerprint))) throw invalid('告警事件无效');
     return { code: value.code as AlertChannelCode, fingerprint: value.fingerprint?.toLowerCase() };
   });
-  const state = normalizeAlertChannelState(stateInput, nowMs), byKey = new Map(state.entries.map(entry => [entry.key, entry]));
+  const state = normalizeAlertChannelState(stateInput, nowMs);
+  const activeEntries = state.entries.filter(entry => nowMs - entry.lastDeliveredAt < ALERT_CHANNEL_LIMITS.maxWindowSeconds * 1000);
+  const byKey = new Map(activeEntries.map(entry => [entry.key, entry]));
   const routes: AlertChannelRoute[] = [];
   const channels = policy.channels.filter(channel => policy.enabled && channel.enabled).sort((left, right) => right.priority - left.priority || left.id.localeCompare(right.id));
   for (const event of events) for (const channel of channels) {
@@ -143,7 +181,8 @@ export function routeAlertChannels(policyInput: unknown, eventsInput: unknown, s
     else byKey.set(key, { key, lastDeliveredAt: nowMs, suppressedUntil: nowMs + channel.suppressSeconds * 1000 });
     routes.push({ channelId: channel.id, kind: channel.kind, code: event.code, priority: channel.priority, action, configured: channel.endpoint !== null });
   }
-  const normalized = [...byKey.values()].sort((left, right) => left.key.localeCompare(right.key)).slice(-ALERT_CHANNEL_LIMITS.stateEntries);
+  const normalized = [...byKey.values()].sort((left, right) => right.lastDeliveredAt - left.lastDeliveredAt || left.key.localeCompare(right.key))
+    .slice(0, ALERT_CHANNEL_LIMITS.stateEntries).sort((left, right) => left.key.localeCompare(right.key));
   return { version: 1, scope: 'bounded_alert_channel_routing', generatedAt: nowMs, enabled: policy.enabled,
     routes, notifications: routes.filter(route => route.action === 'send').length, state: { version: 1, entries: normalized } };
 }

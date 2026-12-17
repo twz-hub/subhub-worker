@@ -7,6 +7,8 @@ import { appendChainedAuditEntry, type ChainedAuditEntry } from '../src/audit-ch
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
 import { auditTrendDownload, auditTrendReport } from '../src/audit-trends';
+import { signAuditExportAttachment } from '../src/audit-export-signature';
+import { appendSigningRotationAudit, signingRotationReport } from '../src/audit-signing-rotation';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -19,6 +21,7 @@ const { applicationFetch } = await import('../src/application');
 const secret = 'synthetic-audit-export-secret-at-least-32-characters';
 function fixture(role: 'admin' | 'user') {
   let log = appendAuditLog(null, { action: 'POST /api/retention', status: 200 }, Date.now() - 1000);
+  let signingRotation: unknown = null;
   const events: AdminAuditEvent[] = [];
   const db = { prepare(sql: string) {
     const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
@@ -41,6 +44,8 @@ function fixture(role: 'admin' | 'user') {
         chainEntries: chain.length, expectedRetainedEntries: log.entries.length, entries: chain });
     },
     recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event); },
+    recordAuditSigningRotationEvent: (event: any) => { signingRotation = appendSigningRotationAudit(signingRotation, event); },
+    auditSigningRotationReport: (query: any) => signingRotationReport(signingRotation, query),
   } } as unknown as Env;
   const payload = Buffer.from(JSON.stringify({ id: 'account', version: 'v1', exp: Date.now() + 60000 })).toString('base64url');
   const cookie = `__Host-subhub_panel=${payload}.${createHmac('sha256', secret).update(payload).digest('hex')}`;
@@ -68,9 +73,23 @@ test('audit export requires admin, is bounded and returns download headers witho
   assert.match(signature.signature || '', /^[A-Za-z0-9_-]{43}$/);
   const verified = await admin.request('/api/audit/export/signature/verify', true, 'POST', signature);
   assert.equal(verified.status, 200, await verified.clone().text());
-  assert.equal((await verified.json() as any).valid, true);
+  assert.deepEqual((await verified.json() as any).contentIntegrity, 'not_provided');
+  const contentVerified = await admin.request('/api/audit/export/signature/verify', true, 'POST', { signature, content: body });
+  const contentResult = await contentVerified.json() as any;
+  assert.equal(contentResult.valid, true);
+  assert.equal(contentResult.contentIntegrity, 'verified');
+  const contentTampered = await admin.request('/api/audit/export/signature/verify', true, 'POST', { signature, content: body + 'x' });
+  const tamperedContentResult = await contentTampered.json() as any;
+  assert.equal(tamperedContentResult.valid, true);
+  assert.equal(tamperedContentResult.contentIntegrity, 'mismatch');
   const tampered = await admin.request('/api/audit/export/signature/verify', true, 'POST', { ...signature, bytes: signature.bytes + 1 });
   assert.equal((await tampered.json() as any).valid, false);
+  const rotationReport = await admin.request('/api/audit/export/signature/rotation-report?granularity=day');
+  const rotation = await rotationReport.json() as any;
+  assert.equal(rotation.totals.signed, 1);
+  assert.equal(rotation.totals.verified, 4);
+  assert.equal(rotation.totals.contentMismatch, 1);
+  assert.equal((await fixture('user').request('/api/audit/export/signature/rotation-report')).status, 403);
   assert.deepEqual(admin.events, [{ action: 'GET /api/audit/export', status: 200 }]);
   assert.equal((await fixture('user').request('/api/audit/export')).status, 403);
   assert.equal((await fixture('user').request('/api/audit/export/signature/verify', true, 'POST', signature)).status, 403);
@@ -178,4 +197,30 @@ test('audit proof download exposes chain metadata and rejects ordinary filters',
   assert.equal(typeof lines[1].hash, 'string');
   const invalid = await admin.request('/api/audit/export?scope=proof&outcome=success');
   assert.equal(invalid.status, 400);
+});
+
+test('audit attachment keyring rotates current keys while grace verification remains explicit', async () => {
+  const admin = fixture('admin');
+  const oldSecret = 'old-random-audit-export-key-material-long-enough';
+  const currentSecret = 'current-random-audit-export-key-material-long-enough';
+  const old = await signAuditExportAttachment('retained evidence', 'legacy.csv', oldSecret);
+  const current = await signAuditExportAttachment('new evidence', 'current.csv', currentSecret);
+  const keyring = { current: { id: current.keyId, secret: currentSecret },
+    grace: [{ id: old.keyId, secret: oldSecret }] };
+  admin.env.AUDIT_EXPORT_SIGNING_KEYS = JSON.stringify(keyring);
+
+  const download = await admin.request('/api/audit/export?format=ndjson');
+  assert.equal(download.status, 200, await download.clone().text());
+  assert.equal(download.headers.get('X-Subhub-Audit-Key-Id'), current.keyId);
+  const oldCheck = await admin.request('/api/audit/export/signature/verify', true, 'POST', old);
+  assert.equal(oldCheck.status, 200, await oldCheck.clone().text());
+  const oldCheckBody = await oldCheck.json() as any;
+  assert.equal(oldCheckBody.valid, true);
+  assert.equal(oldCheckBody.keyDisposition, 'grace');
+  assert.equal(oldCheckBody.contentIntegrity, 'not_provided');
+  admin.env.AUDIT_EXPORT_SIGNING_KEYS = JSON.stringify({ current: keyring.current, grace: [] });
+  const retiredCheck = await admin.request('/api/audit/export/signature/verify', true, 'POST', old);
+  const retired = await retiredCheck.json() as any;
+  assert.equal(retired.valid, false);
+  assert.equal(retired.keyDisposition, 'unknown');
 });

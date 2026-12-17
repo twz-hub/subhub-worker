@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendAuditLog } from '../src/audit-log.ts';
-import { previewAuditRetention } from '../src/audit-retention.ts';
+import { exportAuditRetentionSimulation, previewAuditRetention } from '../src/audit-retention.ts';
 
 const now = Date.parse('2026-12-17T12:00:00.000Z');
 const day = 86_400_000;
@@ -53,4 +53,25 @@ test('retention simulation bounds horizon and rejects unsafe clocks or policies'
   assert.throws(() => previewAuditRetention(undefined, null, 1, now, 31), /预览参数无效/);
   assert.throws(() => previewAuditRetention(undefined, null, 1, Number.MAX_SAFE_INTEGER, 1), /预览参数无效/);
   assert.throws(() => previewAuditRetention({ version: 2, revision: 0, maxAgeDays: 7 }, null, 1, now, 1), /存储损坏/);
+});
+
+test('retention simulation exports the same bounded projection as JSON, NDJSON and CSV', () => {
+  let log: unknown = null;
+  log = appendAuditLog(log, { action: 'POST /api/settings', status: 200 }, now - 2 * day);
+  log = appendAuditLog(log, { action: 'POST /api/settings', status: 200 }, now - day / 2);
+  const preview = { dryRun: true as const, ...previewAuditRetention(undefined, log, 1, now, 2) };
+  const json = exportAuditRetentionSimulation(preview, 'json');
+  const parsed = JSON.parse(json.text);
+  assert.equal(parsed.scope, 'audit_retention_simulation');
+  assert.equal(parsed.simulation.points.length, 3);
+  const ndjson = exportAuditRetentionSimulation(preview, 'ndjson').text.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjson[0].recordType, 'summary');
+  assert.deepEqual(ndjson.slice(1).map(line => line.elapsedDays), [0, 1, 2]);
+  const csv = exportAuditRetentionSimulation(preview, 'csv');
+  const rows = csv.text.trim().split('\r\n');
+  assert.equal(rows.length, 5);
+  assert.match(rows[0], /projected_retained_entries/);
+  assert.match(rows[1], /summary/);
+  assert.equal(csv.filename, 'audit-retention-simulation.csv');
+  assert.throws(() => exportAuditRetentionSimulation(preview, 'xml' as never), /导出参数无效/);
 });

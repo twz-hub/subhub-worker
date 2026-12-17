@@ -93,6 +93,20 @@ function fixture(context: TestContext) {
       }
       for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value));
     },
+    transaction: async (operation: (transaction: { get(keys: string | string[]): Promise<unknown>; put(values: Record<string, unknown>): Promise<void>;
+      delete(keys: string | string[]): Promise<void> }) => Promise<unknown>) => {
+      const working = new Map([...stored].map(([key, value]) => [key, structuredClone(value)]));
+      const transaction = {
+        get: async (keys: string | string[]) => typeof keys === 'string' ? structuredClone(working.get(keys))
+          : new Map(keys.filter(key => working.has(key)).map(key => [key, structuredClone(working.get(key))])),
+        put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) working.set(key, structuredClone(value)); },
+        delete: async (keys: string | string[]) => { for (const key of typeof keys === 'string' ? [keys] : keys) working.delete(key); },
+      };
+      const result = await operation(transaction);
+      stored.clear();
+      for (const [key, value] of working) stored.set(key, value);
+      return result;
+    },
     delete: async (keys: string[]) => { for (const key of keys) stored.delete(key); },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;

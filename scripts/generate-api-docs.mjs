@@ -9,8 +9,9 @@ const openApiPath = resolve(root, 'docs/api-openapi.json');
 const summaryPath = resolve(root, 'docs/api-generated.md');
 const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup', '/api/register']);
 const sessionPaths = new Set(['/api/logout', '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions', '/api/me/sessions/revoke']);
-const userPaths = new Set(['/api/my/subscription', '/api/my/subscription/request', '/api/my/overview', '/api/my/nodes',
-  '/api/my/subscription/check', '/api/my/subscription/rotate', '/api/audit/export-templates/execute']);
+const userRoutes = new Set(['GET /api/my/subscription', 'POST /api/my/subscription/request', 'GET /api/my/overview',
+  'GET /api/my/nodes', 'GET /api/my/subscription/check', 'POST /api/my/subscription/rotate',
+  'GET /api/audit/export-templates/execute']);
 
 export function parseApiReference(markdown) {
   const routes = [];
@@ -23,7 +24,7 @@ export function parseApiReference(markdown) {
   }
   for (const route of routes) {
     const inferred = publicPaths.has(route.path) ? 'public' : sessionPaths.has(route.path) ? 'session'
-      : userPaths.has(route.path) ? 'user' : 'admin';
+      : userRoutes.has(route.method.toUpperCase() + ' ' + route.path) ? 'user' : 'admin';
     if (inferred !== route.access) throw new Error('API_ACCESS_CLASS_MISMATCH');
   }
   return routes.sort((left, right) => left.path.localeCompare(right.path) || left.method.localeCompare(right.method));

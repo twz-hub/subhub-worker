@@ -5,6 +5,7 @@ import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, me
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
+import { readAlertChannelState, routeAlertChannels as planAlertChannels } from './alert-channels-v2';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { auditRetentionDuration, auditRetentionStatus, previewAuditRetention, readAuditRetentionPolicy,
   updateAuditRetentionPolicy, DEFAULT_AUDIT_RETENTION_POLICY, type AuditRetentionPolicy } from './audit-retention';
@@ -64,12 +65,30 @@ import { apiRateLimitReportTrends, captureApiRateLimitReport, exportApiRateLimit
 import { apiRateLimitAlertEscalationReport, evaluateApiRateLimitAlerts, parseApiRateLimitAlertHistoryQuery,
   queryApiRateLimitAlertHistory,
   readApiRateLimitAlertConfig, readApiRateLimitAlertState, updateApiRateLimitAlertConfig } from './api-rate-limit-alerts';
-import { queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit, recordApiRateLimitSilenceChanges,
-  type ApiRateLimitSilenceAuditQuery } from './api-rate-limit-alert-silence-audit';
+import { apiRateLimitSilenceAuditReport, queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit,
+  recordApiRateLimitSilenceChanges, type ApiRateLimitSilenceAuditQuery, type ApiRateLimitSilenceAuditReportQuery }
+  from './api-rate-limit-alert-silence-audit';
 import { apiRateLimitAlertReportSubscriptionsView, deliverApiRateLimitAlertReports,
-  nextApiRateLimitAlertReportSubscriptionAt, readApiRateLimitAlertReportSubscriptions,
-  updateApiRateLimitAlertReportSubscriptions, type ApiRateLimitAlertReportSubscriptions } from './api-rate-limit-alert-report-subscriptions';
+  nextApiRateLimitAlertReportSubscriptionAt, queryApiRateLimitAlertReportDeliveryAudit, readApiRateLimitAlertReportSubscriptions,
+  updateApiRateLimitAlertReportSubscriptions, type ApiRateLimitAlertReportSubscriptions,
+  type ApiRateLimitAlertReportSubscriptionQuery } from './api-rate-limit-alert-report-subscriptions';
+import { apiRateLimitAlertDeliveryRetryView, readApiRateLimitAlertDeliveryRetryState,
+  recordApiRateLimitAlertDeliveryFailure, recordApiRateLimitAlertDeliverySuccess,
+  updateApiRateLimitAlertDeliveryRetryPolicy, type ApiRateLimitAlertDeliveryRetryState } from './api-rate-limit-alert-delivery-retry';
+import { completeApiRateLimitAlertDeliveryDeadLetterRetry, discardApiRateLimitAlertDeliveryDeadLetter,
+  parseApiRateLimitAlertDeliveryDeadLetterQuery, queryApiRateLimitAlertDeliveryDeadLetterAudit,
+  queryApiRateLimitAlertDeliveryDeadLetters, readApiRateLimitAlertDeliveryDeadLetters,
+  recordApiRateLimitAlertDeliveryDeadLetter, requestApiRateLimitAlertDeliveryDeadLetterRetry } from './api-rate-limit-alert-delivery-dead-letters';
+import { apiRateLimitAlertReportGroupPermissionsView, canReadApiRateLimitAlertReportGroup,
+  queryApiRateLimitAlertReportGroupPermissionAudit, readApiRateLimitAlertReportGroupPermissionState,
+  updateApiRateLimitAlertReportGroupPermission } from './api-rate-limit-alert-report-group-permissions';
 import { verifyAuditExportEvidence, verifyAuditExportEvidenceBatch } from './audit-export-evidence';
+import { appendSigningRotationAudit, signingRotationReport, type SigningRotationEvent, type SigningRotationReportQuery } from './audit-signing-rotation';
+import { acknowledgeAuditSigningRotationNotice, claimAuditSigningRotationNotices,
+  enqueueAuditSigningRotationNotices, previewAuditSigningRotationNotices,
+  readAuditSigningRotationNoticeSchedule, readAuditSigningRotationNoticeState,
+  settleAuditSigningRotationNotice, type AuditSigningRotationNoticeSchedule, type AuditSigningRotationNoticeState }
+  from './audit-signing-rotation-notices';
 import { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
@@ -134,14 +153,20 @@ const AUDIT_RETENTION_HISTORY = 'audit-retention-history';
 const AUDIT_RETENTION_CHECKSUM = 'audit-retention-history-sha256';
 const AUDIT_RETENTION_CHECKPOINT = 'audit-retention-history-checkpoint';
 const AUDIT_EXPORT_TEMPLATE_AUDIT = 'audit-export-template-audit';
+const AUDIT_SIGNING_ROTATION = 'audit-export-signing-rotation';
 const API_RATE_LIMIT_REPORTS = 'api-rate-limit-reports';
 const API_RATE_LIMIT_ALERT_CONFIG = 'api-rate-limit-alert-config';
 const API_RATE_LIMIT_ALERT_STATE = 'api-rate-limit-alert-state';
 const API_RATE_LIMIT_ALERT_SILENCE_AUDIT = 'api-rate-limit-alert-silence-audit';
 const API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS = 'api-rate-limit-alert-report-subscriptions';
+const API_RATE_LIMIT_ALERT_DELIVERY_RETRY = 'api-rate-limit-alert-delivery-retry';
+const API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS = 'api-rate-limit-alert-delivery-dead-letters';
+const API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS = 'api-rate-limit-alert-report-group-permissions';
+const AUDIT_SIGNING_ROTATION_NOTICES = 'audit-export-signing-rotation-notices';
 const SCORE_SNAPSHOT_DELTA_ALERT_RULES = 'score-snapshot-delta-alert-rules';
 const SCORE_SNAPSHOT_DELTA_ALERT_STATE = 'score-snapshot-delta-alert-state';
 const ALERT_SUBSCRIPTION_MATCH_AUDIT = 'alert-subscription-match-audit';
+const ALERT_CHANNEL_ROUTING_STATE = 'alert-channel-routing-state';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
 const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
@@ -321,13 +346,26 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedAuditAlertActiveKeys = '';
   private savedRateLimits = '';
   private rateLimitAlertReportSubscriptions!: ApiRateLimitAlertReportSubscriptions;
-  private rateLimitAlertReportRetryAt = 0;
+  private rateLimitAlertDeliveryRetry!: ApiRateLimitAlertDeliveryRetryState;
+  private rateLimitAlertDeliveryRetryDegraded = false;
+  private rotationNoticeSchedule: AuditSigningRotationNoticeSchedule | null = null;
+  private rotationNoticeConfigDegraded = false;
+  private rotationNoticeState!: AuditSigningRotationNoticeState;
+  private rotationNoticeDegraded = false;
+  private rotationNoticeRetryAt = Infinity;
   private authenticationPending = 0;
   private smallBodyPending = 0;
   private bufferedBodyPending = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    if (env.AUDIT_EXPORT_SIGNING_ROTATION_SCHEDULE) {
+      try {
+        this.rotationNoticeSchedule = readAuditSigningRotationNoticeSchedule(env.AUDIT_EXPORT_SIGNING_ROTATION_SCHEDULE);
+      } catch {
+        this.rotationNoticeConfigDegraded = true;
+      }
+    }
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'probe-fairness', 'probe-source-ledger', 'download-budget',
         'sync-observations', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
@@ -336,6 +374,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'source-labels', 'regional-probes',
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', API_RATE_LIMIT_ALERT_CONFIG,
         API_RATE_LIMIT_ALERT_STATE, API_RATE_LIMIT_ALERT_SILENCE_AUDIT, API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS,
+        API_RATE_LIMIT_ALERT_DELIVERY_RETRY, API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS,
+        API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS, AUDIT_SIGNING_ROTATION_NOTICES,
         'config-history', 'usage-history', 'audit-alert-suppression',
         AUDIT_ALERT_HISTORY, 'audit-alert-active',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
@@ -397,6 +437,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.savedRateLimits = JSON.stringify(this.rateLimits);
       this.rateLimitAlertReportSubscriptions = readApiRateLimitAlertReportSubscriptions(
         stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS)).state;
+      const deliveryRetry = readApiRateLimitAlertDeliveryRetryState(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY));
+      this.rateLimitAlertDeliveryRetry = deliveryRetry.state;
+      this.rateLimitAlertDeliveryRetryDegraded = deliveryRetry.degraded;
+      const rotationNotices = readAuditSigningRotationNoticeState(stored.get(AUDIT_SIGNING_ROTATION_NOTICES));
+      this.rotationNoticeState = rotationNotices.state;
+      this.rotationNoticeDegraded = rotationNotices.degraded;
+      if (rotationNotices.degraded) this.rotationNoticeRetryAt = Date.now() + 60_000;
+      if (this.rotationNoticeSchedule && !this.rotationNoticeConfigDegraded && !this.rotationNoticeDegraded) {
+        await this.reconcileAuditSigningRotationNotices(Date.now()).catch(() => console.error('audit_rotation_notice_reconcile_failed'));
+      }
       this.staged = new StagedSync({
         get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
         put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
@@ -776,7 +826,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
           });
           return result;
         },
-        previewAuditRetentionPolicy: maxAgeDays => previewAuditRetention(this.auditRetentionPolicy, this.auditLog, maxAgeDays),
+        previewAuditRetentionPolicy: (maxAgeDays, horizonDays) =>
+          previewAuditRetention(this.auditRetentionPolicy, this.auditLog, maxAgeDays, Date.now(), horizonDays),
         updateAuditRetentionPolicy: async command => {
           if (this.auditRetentionPolicyDegraded) throw new PublicError('审计保留策略存储损坏');
           await this.auditPersistence;
@@ -862,9 +913,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_SILENCE_AUDIT]);
           return queryApiRateLimitSilenceAudit(stored.get(API_RATE_LIMIT_ALERT_SILENCE_AUDIT), query, Date.now());
         },
-        rateLimitAlertReportSubscriptions: async () => {
+        rateLimitAlertSilenceReport: async (query: ApiRateLimitSilenceAuditReportQuery) => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_SILENCE_AUDIT]);
+          return apiRateLimitSilenceAuditReport(stored.get(API_RATE_LIMIT_ALERT_SILENCE_AUDIT), query, Date.now());
+        },
+        rateLimitAlertReportSubscriptions: async (query?: ApiRateLimitAlertReportSubscriptionQuery) => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]);
-          return apiRateLimitAlertReportSubscriptionsView(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), Date.now());
+          return apiRateLimitAlertReportSubscriptionsView(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), Date.now(), query);
+        },
+        rateLimitAlertReportSubscriptionsForUser: async (query, userId) => {
+          if (!query.groupId) return null;
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS,
+            API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS]);
+          if (!canReadApiRateLimitAlertReportGroup(stored.get(API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS),
+            query.groupId, userId)) return null;
+          return apiRateLimitAlertReportSubscriptionsView(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), Date.now(), query);
         },
         updateRateLimitAlertReportSubscriptions: async command => {
           let nextState: ApiRateLimitAlertReportSubscriptions | undefined;
@@ -877,6 +940,111 @@ export class SubHubCoordinator extends DurableObject<Env> {
           });
           if (nextState) this.rateLimitAlertReportSubscriptions = nextState;
           return view;
+        },
+        rateLimitAlertReportDeliveryAudit: async query => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]);
+          return queryApiRateLimitAlertReportDeliveryAudit(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), query, Date.now());
+        },
+        rateLimitAlertReportDeliveryAuditForUser: async (query, userId) => {
+          if (!query.groupId) return null;
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS,
+            API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS]);
+          if (!canReadApiRateLimitAlertReportGroup(stored.get(API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS),
+            query.groupId, userId)) return null;
+          return queryApiRateLimitAlertReportDeliveryAudit(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), query, Date.now());
+        },
+        rateLimitAlertDeliveryRetryPolicy: async () => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_DELIVERY_RETRY]);
+          return apiRateLimitAlertDeliveryRetryView(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY), Date.now());
+        },
+        updateRateLimitAlertDeliveryRetryPolicy: async command => {
+          let nextState: ApiRateLimitAlertDeliveryRetryState | undefined;
+          const view = await ctx.storage.transaction(async transaction => {
+            const stored = await transaction.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY);
+            const update = updateApiRateLimitAlertDeliveryRetryPolicy(stored, command, Date.now());
+            if (update.changed) await transaction.put({ [API_RATE_LIMIT_ALERT_DELIVERY_RETRY]: update.state });
+            nextState = update.state;
+            return apiRateLimitAlertDeliveryRetryView(update.state, Date.now());
+          });
+          if (nextState) {
+            this.rateLimitAlertDeliveryRetry = nextState;
+            this.rateLimitAlertDeliveryRetryDegraded = false;
+          }
+          return view;
+        },
+        rateLimitAlertDeliveryDeadLetters: async query => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS]);
+          return queryApiRateLimitAlertDeliveryDeadLetters(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS), query, Date.now());
+        },
+        rateLimitAlertDeliveryDeadLetterAudit: async query => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS]);
+          return queryApiRateLimitAlertDeliveryDeadLetterAudit(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS), query, Date.now());
+        },
+        retryRateLimitAlertDeliveryDeadLetter: async (command, actorId) => {
+          const nowMs = Date.now();
+          const result = await ctx.storage.transaction(async transaction => {
+            const stored = await transaction.get([API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS,
+              API_RATE_LIMIT_ALERT_DELIVERY_RETRY, API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]);
+            const deadLetterRead = readApiRateLimitAlertDeliveryDeadLetters(
+              stored.get(API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS), nowMs);
+            if (deadLetterRead.degraded) throw new PublicError('限流预警死信队列存储损坏');
+            if (!command || typeof command !== 'object' || Array.isArray(command)) {
+              throw new PublicError('限流预警死信重投参数或版本无效');
+            }
+            const mutation = requestApiRateLimitAlertDeliveryDeadLetterRetry(
+              deadLetterRead.state, { ...(command as Record<string, unknown>), actorId }, nowMs);
+            const entry = mutation.entry;
+            const subscriptions = readApiRateLimitAlertReportSubscriptions(
+              stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), nowMs);
+            if (subscriptions.degraded) throw new PublicError('限流预警报表订阅存储损坏');
+            const target = subscriptions.state.subscriptions.find(subscription => subscription.id === entry.subscriptionId);
+            if (!target || (target.groupId ?? 'default') !== entry.groupId || target.nextAt !== entry.scheduledAt ||
+                target.nextAt > nowMs) throw new PublicError('限流预警死信还未到期或订阅已变化');
+            const retry = updateApiRateLimitAlertDeliveryRetryPolicy(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY),
+              { action: 'retry-now', expectedRevision: readApiRateLimitAlertDeliveryRetryState(
+                stored.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY), nowMs).state.revision }, nowMs);
+            await transaction.put({ [API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS]: mutation.state,
+              [API_RATE_LIMIT_ALERT_DELIVERY_RETRY]: retry.state });
+            return { entry: mutation.entry, retry: retry.state, changed: mutation.changed };
+          });
+          this.rateLimitAlertDeliveryRetry = result.retry;
+          this.rateLimitAlertDeliveryRetryDegraded = false;
+          await this.ensureAlarm(Date.now() + 1000, true);
+          return { changed: result.changed, entry: result.entry };
+        },
+        discardRateLimitAlertDeliveryDeadLetter: async (command, actorId) => {
+          const nowMs = Date.now();
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS);
+            const read = readApiRateLimitAlertDeliveryDeadLetters(current, nowMs);
+            if (read.degraded) throw new PublicError('限流预警死信队列存储损坏');
+            if (!command || typeof command !== 'object' || Array.isArray(command)) {
+              throw new PublicError('限流预警死信丢弃参数或版本无效');
+            }
+            const mutation = discardApiRateLimitAlertDeliveryDeadLetter(read.state,
+              { ...(command as Record<string, unknown>), actorId }, nowMs);
+            await transaction.put({ [API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS]: mutation.state });
+            return { changed: mutation.changed, entry: mutation.entry };
+          });
+          return result;
+        },
+        rateLimitAlertReportGroupPermissions: async () => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS]);
+          return apiRateLimitAlertReportGroupPermissionsView(stored.get(API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS), Date.now());
+        },
+        updateRateLimitAlertReportGroupPermission: async (command, actorId) => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS);
+            const update = updateApiRateLimitAlertReportGroupPermission(current, command, actorId, Date.now());
+            if (update.changed) await transaction.put({ [API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS]: update.state });
+            return update;
+          });
+          return apiRateLimitAlertReportGroupPermissionsView(result.state, Date.now());
+        },
+        rateLimitAlertReportGroupPermissionAudit: async query => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS]);
+          return queryApiRateLimitAlertReportGroupPermissionAudit(
+            stored.get(API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS), query, Date.now());
         },
         rateLimitAlertHistory: async query => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_STATE]);
@@ -1234,6 +1402,39 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return { ...verifyAuditExportEvidenceBatch(input, Date.now(), retentionMs), retentionPolicy: {
             ...retention.policy, retentionMs, degraded: retention.degraded } };
         },
+        recordAuditSigningRotationEvent: async (event: Omit<SigningRotationEvent, 'id' | 'at'>) => {
+          await ctx.storage.transaction(async transaction => {
+            const stored = await transaction.get(AUDIT_SIGNING_ROTATION);
+            const next = appendSigningRotationAudit(stored, event, Date.now());
+            await transaction.put({ [AUDIT_SIGNING_ROTATION]: next });
+          });
+        },
+        auditSigningRotationReport: async (query: SigningRotationReportQuery) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_SIGNING_ROTATION]);
+          return signingRotationReport(stored.get(AUDIT_SIGNING_ROTATION), query, Date.now());
+        },
+        auditSigningRotationNotices: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_SIGNING_ROTATION_NOTICES]);
+          const read = readAuditSigningRotationNoticeState(stored.get(AUDIT_SIGNING_ROTATION_NOTICES), Date.now());
+          this.rotationNoticeState = read.state;
+          this.rotationNoticeDegraded = read.degraded;
+          return { schedule: this.rotationNoticeSchedule,
+            preview: this.rotationNoticeSchedule ? previewAuditSigningRotationNotices(this.rotationNoticeSchedule) : null,
+            notices: read.degraded ? [] : read.state.notices, degraded: read.degraded || this.rotationNoticeConfigDegraded };
+        },
+        acknowledgeAuditSigningRotationNotice: async id => {
+          const nowMs = Date.now();
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_SIGNING_ROTATION_NOTICES);
+            const update = acknowledgeAuditSigningRotationNotice(current, id, nowMs);
+            if (update.changed) await transaction.put({ [AUDIT_SIGNING_ROTATION_NOTICES]: update.state });
+            return update;
+          });
+          this.rotationNoticeState = result.state;
+          this.rotationNoticeDegraded = false;
+          this.rotationNoticeRetryAt = Infinity;
+          return { changed: result.changed, notice: result.notice };
+        },
         auditExportTemplates: async () => {
           const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
           return readAuditExportTemplates(stored.get(AUDIT_EXPORT_TEMPLATES));
@@ -1424,6 +1625,24 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const result = evaluateHealthAlerts(config, trends, this.healthAlerts);
           this.healthAlerts = result.state;
           return result.report;
+        },
+        routeAlertChannels: async (policy, events, persistState) => {
+          const nowMs = Date.now();
+          if (persistState) {
+            return ctx.storage.transaction(async transaction => {
+              const current = readAlertChannelState(await transaction.get(ALERT_CHANNEL_ROUTING_STATE), nowMs);
+              if (current.degraded) throw new PublicError('告警渠道状态存储损坏');
+              const report = planAlertChannels(policy, events, current.state, nowMs);
+              if (JSON.stringify(report.state) !== JSON.stringify(current.state)) {
+                await transaction.put({ [ALERT_CHANNEL_ROUTING_STATE]: report.state });
+              }
+              return report;
+            });
+          }
+          const stored = await ctx.storage.get<unknown>([ALERT_CHANNEL_ROUTING_STATE]);
+          const current = readAlertChannelState(stored.get(ALERT_CHANNEL_ROUTING_STATE), nowMs);
+          if (current.degraded) throw new PublicError('告警渠道状态存储损坏');
+          return planAlertChannels(policy, events, current.state, nowMs);
         },
         dataWriteSerialized: true,
         memo: (key, ttl, load) => this.cache.memo(key, ttl, load),
@@ -1739,28 +1958,125 @@ export class SubHubCoordinator extends DurableObject<Env> {
     }
   }
 
+  private nextAuditSigningRotationNoticeAt(nowMs = Date.now()) {
+    if (!this.rotationNoticeSchedule || this.rotationNoticeConfigDegraded) return Infinity;
+    if (this.rotationNoticeDegraded) return this.rotationNoticeRetryAt;
+    const scheduled = this.rotationNoticeSchedule.grace.flatMap(key => {
+      const existing = this.rotationNoticeState.notices.find(notice => notice.keyId === key.keyId && notice.expiresAt === key.expiresAt);
+      if (existing && existing.status !== 'cancelled') return [];
+      return [Math.max(0, key.expiresAt - this.rotationNoticeSchedule!.warningBeforeMs)];
+    });
+    return Math.min(...scheduled, Infinity);
+  }
+
+  private async reconcileAuditSigningRotationNotices(nowMs: number) {
+    if (!this.rotationNoticeSchedule || this.rotationNoticeConfigDegraded) return;
+    try {
+      const result = await this.ctx.storage.transaction(async transaction => {
+        const current = await transaction.get(AUDIT_SIGNING_ROTATION_NOTICES);
+        const update = enqueueAuditSigningRotationNotices(current, this.rotationNoticeSchedule, nowMs);
+        if (update.changed) await transaction.put({ [AUDIT_SIGNING_ROTATION_NOTICES]: update.state });
+        return update;
+      });
+      this.rotationNoticeState = result.state;
+      this.rotationNoticeDegraded = false;
+      this.rotationNoticeRetryAt = Infinity;
+    } catch (error) {
+      this.rotationNoticeDegraded = true;
+      this.rotationNoticeRetryAt = nowMs + 60_000;
+      throw error;
+    }
+  }
+
   private maintenanceAt() {
+    const reportRetryAt = this.rateLimitAlertDeliveryRetryDegraded || this.rateLimitAlertDeliveryRetry.exhausted
+      ? Infinity : this.rateLimitAlertDeliveryRetry.nextAt ?? nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions);
     return Math.min(cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup),
       Math.max(this.calibrationRetryAt, this.recoveryReviews.autoCalibration?.nextAt ?? Infinity),
       cleanupEscalationAt(this.capacityCleanup, this.escalationRetryAt),
       Math.max(this.subscriptionRetryAt, nextSubscriptionAt(this.subscriptions)),
-      Math.max(this.rateLimitAlertReportRetryAt, nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions)));
+      reportRetryAt, this.nextAuditSigningRotationNoticeAt());
   }
 
   private async deliverRateLimitAlertReportSubscriptions(nowMs: number) {
     let nextState: ApiRateLimitAlertReportSubscriptions | undefined;
+    let nextRetry: ApiRateLimitAlertDeliveryRetryState | undefined;
     await this.ctx.storage.transaction(async transaction => {
-      const stored = await transaction.get([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS, API_RATE_LIMIT_ALERT_STATE]);
+      const stored = await transaction.get([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS, API_RATE_LIMIT_ALERT_STATE,
+        API_RATE_LIMIT_ALERT_DELIVERY_RETRY, API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS]);
       const result = deliverApiRateLimitAlertReports(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS),
         stored.get(API_RATE_LIMIT_ALERT_STATE), nowMs);
       const prior = readApiRateLimitAlertReportSubscriptions(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), nowMs).state;
-      if (JSON.stringify(result) !== JSON.stringify(prior)) {
-        await transaction.put({ [API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]: result });
+      const retryRead = readApiRateLimitAlertDeliveryRetryState(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY), nowMs);
+      if (retryRead.degraded) throw new PublicError('限流报表投递重试状态损坏');
+      const retry = recordApiRateLimitAlertDeliverySuccess(retryRead.state, nowMs);
+      const writes: Record<string, unknown> = {};
+      if (JSON.stringify(result) !== JSON.stringify(prior)) writes[API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS] = result;
+      if (JSON.stringify(retry) !== JSON.stringify(retryRead.state)) writes[API_RATE_LIMIT_ALERT_DELIVERY_RETRY] = retry;
+      const deadLettersRead = readApiRateLimitAlertDeliveryDeadLetters(
+        stored.get(API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS), nowMs);
+      if (!deadLettersRead.degraded) {
+        let deadLetters = deadLettersRead.state;
+        for (const entry of deadLetters.entries.filter(item => item.status === 'pending' || item.status === 'retrying')) {
+          const subscription = result.subscriptions.find(item => item.id === entry.subscriptionId);
+          if (subscription && subscription.nextAt > entry.scheduledAt) {
+            deadLetters = completeApiRateLimitAlertDeliveryDeadLetterRetry(deadLetters, { id: entry.id,
+              expectedRevision: deadLetters.revision, expectedEntryRevision: entry.revision, outcome: 'delivered' }, nowMs).state;
+          }
+        }
+        if (JSON.stringify(deadLetters) !== JSON.stringify(deadLettersRead.state)) {
+          writes[API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS] = deadLetters;
+        }
       }
+      if (Object.keys(writes).length) await transaction.put(writes);
       nextState = result;
+      nextRetry = retry;
     });
     if (nextState) this.rateLimitAlertReportSubscriptions = nextState;
-    this.rateLimitAlertReportRetryAt = 0;
+    if (nextRetry) this.rateLimitAlertDeliveryRetry = nextRetry;
+    this.rateLimitAlertDeliveryRetryDegraded = false;
+  }
+
+  private async recordRateLimitAlertReportDeliveryFailure(nowMs: number) {
+    const result = await this.ctx.storage.transaction(async transaction => {
+      const stored = await transaction.get([API_RATE_LIMIT_ALERT_DELIVERY_RETRY,
+        API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS, API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]);
+      const retryRead = readApiRateLimitAlertDeliveryRetryState(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY), nowMs);
+      if (retryRead.degraded) throw new PublicError('限流报表投递重试状态损坏');
+      const failed = recordApiRateLimitAlertDeliveryFailure(retryRead.state, nowMs);
+      const deadLetterRead = readApiRateLimitAlertDeliveryDeadLetters(
+        stored.get(API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS), nowMs);
+      let deadLetters = deadLetterRead.state;
+      if (!deadLetterRead.degraded) {
+        for (const entry of deadLetters.entries.filter(item => item.status === 'retrying')) {
+          deadLetters = completeApiRateLimitAlertDeliveryDeadLetterRetry(deadLetters, { id: entry.id,
+            expectedRevision: deadLetters.revision, expectedEntryRevision: entry.revision,
+            outcome: 'failed', failureKind: 'delivery_rejected' }, nowMs).state;
+        }
+      }
+      if (failed.exhausted && !deadLetterRead.degraded) {
+        const subscriptions = readApiRateLimitAlertReportSubscriptions(
+          stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), nowMs);
+        if (!subscriptions.degraded) {
+          for (const subscription of subscriptions.state.subscriptions.filter(item => item.nextAt <= nowMs)) {
+            const existing = deadLetters.entries.find(entry => entry.subscriptionId === subscription.id &&
+              entry.scheduledAt === subscription.nextAt);
+            if (existing) continue;
+            deadLetters = recordApiRateLimitAlertDeliveryDeadLetter(deadLetters, { subscriptionId: subscription.id,
+              groupId: subscription.groupId ?? 'default', scheduledAt: subscription.nextAt,
+              attempts: Math.max(1, failed.attempts), failureKind: 'attempts_exhausted' }, nowMs).state;
+          }
+        }
+      }
+      const writes: Record<string, unknown> = { [API_RATE_LIMIT_ALERT_DELIVERY_RETRY]: failed };
+      if (!deadLetterRead.degraded && JSON.stringify(deadLetters) !== JSON.stringify(deadLetterRead.state)) {
+        writes[API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS] = deadLetters;
+      }
+      await transaction.put(writes);
+      return failed;
+    });
+    this.rateLimitAlertDeliveryRetry = result;
+    this.rateLimitAlertDeliveryRetryDegraded = false;
   }
 
   private async calibrateReviews(nowMs: number) {
@@ -2095,13 +2411,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
             this.subscriptionRetryAt = startedAt + 60_000;
           }
         }
-        if (this.rateLimitAlertReportRetryAt <= startedAt &&
+        if (this.nextAuditSigningRotationNoticeAt(startedAt) <= startedAt) {
+          await this.reconcileAuditSigningRotationNotices(startedAt).catch(() =>
+            console.error('audit_rotation_notice_reconcile_failed'));
+        }
+        if (!this.rateLimitAlertDeliveryRetryDegraded && !this.rateLimitAlertDeliveryRetry.exhausted &&
+            (this.rateLimitAlertDeliveryRetry.nextAt === null || this.rateLimitAlertDeliveryRetry.nextAt <= startedAt) &&
             nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions) <= startedAt) {
           try {
             await this.deliverRateLimitAlertReportSubscriptions(startedAt);
           } catch {
             console.error('rate_limit_alert_report_delivery_failed');
-            this.rateLimitAlertReportRetryAt = startedAt + 60_000;
+            if (!this.rateLimitAlertDeliveryRetryDegraded) {
+              await this.recordRateLimitAlertReportDeliveryFailure(startedAt).catch(() => {
+                this.rateLimitAlertDeliveryRetryDegraded = true;
+              });
+            }
           }
         }
         if (this.scheduler.quotaPausedUntil > startedAt) {

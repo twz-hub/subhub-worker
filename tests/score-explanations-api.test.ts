@@ -459,12 +459,23 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
     assert.equal((await call('/api/audit/export/verify', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/audit/export/verify/batch', { items: [{ id: 'sample', log: null }] }, account)).status,
       account ? 403 : 401);
+    assert.equal((await call('/api/audit/export/signature/rotation-report', undefined, account)).status,
+      account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/history', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/escalations/report', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/silence-audit', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/silence-audit/report?format=csv', undefined, account)).status,
+      account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions/delivery-audit', undefined, account)).status,
+      account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions/retry-policy', undefined, account)).status,
+      account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', { action: 'subscribe' }, account)).status,
+      account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions/retry-policy', { expectedRevision: 0,
+      initialDelayMs: 60_000, maxDelayMs: 3_600_000, multiplier: 2, maxAttempts: 8 }, account)).status,
       account ? 403 : 401);
   }
   const evidenceResponse = await call('/api/audit/export/verify', undefined, 'admin');
@@ -519,6 +530,20 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
   assert.equal(silenceAudit.sequence, 1);
   assert.equal(silenceAudit.entries[0].silenceUntil, silenceUntil);
   assert.equal((await call('/api/rate-limits/alerts/silence-audit?category=unknown', undefined, 'admin')).status, 400);
+  const silenceReportResponse = await call('/api/rate-limits/alerts/silence-audit/report?category=write&granularity=day',
+    undefined, 'admin');
+  assert.equal(silenceReportResponse.status, 200, await silenceReportResponse.clone().text());
+  const silenceReport = await silenceReportResponse.json() as any;
+  assert.deepEqual([silenceReport.totals.changes, silenceReport.totals.started, silenceReport.totals.extended,
+    silenceReport.totals.ended], [1, 1, 0, 0]);
+  assert.ok(silenceReport.totals.requestedSilenceMs > 59_000 && silenceReport.totals.requestedSilenceMs <= 60_000);
+  const silenceCsvResponse = await call('/api/rate-limits/alerts/silence-audit/report?category=write&format=csv',
+    undefined, 'admin');
+  assert.equal(silenceCsvResponse.status, 200, await silenceCsvResponse.clone().text());
+  const silenceCsv = Buffer.from(await silenceCsvResponse.arrayBuffer());
+  assert.equal(silenceCsvResponse.headers.get('X-Subhub-Rate-Limit-Silence-Report-SHA256'), createHash('sha256').update(silenceCsv).digest('hex'));
+  assert.match(silenceCsv.toString(), /api_rate_limit_alert_silence_report/);
+  assert.equal((await call('/api/rate-limits/alerts/silence-audit/report?format=xml', undefined, 'admin')).status, 400);
   assert.equal((await call('/api/rate-limits/alerts/report-subscriptions?extra=1', undefined, 'admin')).status, 400);
   const subscriptionCommand = { action: 'subscribe', expectedStateRevision: 0, id: 'daily-write', name: 'Daily write alerts',
     cadence: 'daily', ruleId: 'write-pressure', category: 'write' };
@@ -603,6 +628,73 @@ test('live alerts persist subscription matches across restart while preview leav
   assert.equal(degraded.degraded, true);
   assert.deepEqual(degraded.entries, []);
   assert.deepEqual(view.stored.get(ledger), corrupt);
+});
+
+test('live health alerts persist channel deduplication across restart while previews remain read-only', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run('health_alert_rules',
+    JSON.stringify({ enabled: true, rules: [{ id: 'low-rate', metric: 'success-rate-below', threshold: 80,
+      minSamples: 3, suppressSeconds: 300 }] }));
+  const channelPolicy = { version: 1, enabled: true, channels: [{ id: 'operations', kind: 'webhook', enabled: true,
+    priority: 10, codes: ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_SUCCESS_RATE_RECOVERED'], dedupeSeconds: 60, suppressSeconds: 300,
+    endpoint: 'https://hooks.example.invalid/route?token=PRIVATE_CHANNEL_TOKEN' }] };
+  view.env.ALERT_CHANNEL_POLICY_JSON = JSON.stringify(channelPolicy);
+  const stateKey = 'alert-channel-routing-state';
+  let coordinator = view.restart();
+  const call = (path: string) => coordinator.fetch(view.request(path, undefined, 'admin'));
+
+  const preview = await call('/api/health/alerts?ids=node-a&preview=1');
+  assert.equal(preview.status, 200, await preview.clone().text());
+  const previewBody = await preview.json() as any;
+  assert.equal(previewBody.channelRouting.routes[0].action, 'send');
+  assert.equal(previewBody.channelRouting.routes[0].configured, true);
+  assert.equal('state' in previewBody.channelRouting, false);
+  assert.equal(view.stored.has(stateKey), false);
+
+  const live = await call('/api/health/alerts?ids=node-a');
+  assert.equal(live.status, 200, await live.clone().text());
+  const liveBody = await live.json() as any;
+  assert.equal(liveBody.channelRouting.routes[0].action, 'send');
+  assert.equal(view.stored.has(stateKey), true);
+  assert.doesNotMatch(JSON.stringify(liveBody), /PRIVATE_CHANNEL_TOKEN|hooks\.example|fingerprint/);
+  assert.doesNotMatch(JSON.stringify(view.stored.get(stateKey)), /PRIVATE_CHANNEL_TOKEN|hooks\.example|HEALTH_SUCCESS_RATE_LOW/);
+
+  coordinator = view.restart();
+  await (coordinator as any).ready;
+  const persistedBeforePreview = structuredClone(view.stored.get(stateKey));
+  const previewAfterRestart = await (coordinator as any).application.CLOUD.routeAlertChannels(channelPolicy,
+    [{ code: 'HEALTH_SUCCESS_RATE_LOW' }], false);
+  assert.equal(previewAfterRestart.routes[0].action, 'deduplicated');
+  assert.deepEqual(view.stored.get(stateKey), persistedBeforePreview);
+  const emptyRoute = await (coordinator as any).application.CLOUD.routeAlertChannels(channelPolicy, [], true);
+  assert.deepEqual(emptyRoute.routes, []);
+  assert.deepEqual(view.stored.get(stateKey), persistedBeforePreview);
+  const afterRestart = await (coordinator as any).application.CLOUD.routeAlertChannels(channelPolicy,
+    [{ code: 'HEALTH_SUCCESS_RATE_LOW' }], true);
+  assert.equal(afterRestart.routes[0].action, 'deduplicated');
+  assert.equal(afterRestart.notifications, 0);
+
+  const recoveredHistory = Array.from({ length: 3 }, () => ({ t: new Date(Date.now() - 1000).toISOString(), ok: 1, ms: 20 }));
+  view.sqlite.prepare('UPDATE nodes SET history=? WHERE id=?').run(JSON.stringify(recoveredHistory), 'node-a');
+  const recoveryResponse = await call('/api/health/alerts?ids=node-a');
+  assert.equal(recoveryResponse.status, 200, await recoveryResponse.clone().text());
+  const recoveryBody = await recoveryResponse.json() as any;
+  assert.deepEqual(recoveryBody.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.deepEqual(recoveryBody.channelRouting.routes.map((route: any) => [route.code, route.action]),
+    [['HEALTH_SUCCESS_RATE_RECOVERED', 'send']]);
+
+  const corrupt = { version: 1, entries: [{ key: 'not-a-key', lastDeliveredAt: Date.now(), suppressedUntil: Date.now() }] };
+  view.stored.set(stateKey, structuredClone(corrupt));
+  coordinator = view.restart();
+  await (coordinator as any).ready;
+  await assert.rejects((coordinator as any).application.CLOUD.routeAlertChannels(channelPolicy,
+    [{ code: 'HEALTH_SUCCESS_RATE_LOW' }], true), /告警渠道状态存储损坏/);
+  assert.deepEqual(view.stored.get(stateKey), corrupt);
+  const priorHealthState = structuredClone(view.stored.get('health-alerts'));
+  const unavailable = await call('/api/health/alerts?ids=node-a');
+  assert.equal(unavailable.status, 503);
+  assert.deepEqual(view.stored.get(stateKey), corrupt);
+  assert.deepEqual(view.stored.get('health-alerts'), priorHealthState);
 });
 
 test('administrator score pages compare only selected nodes across restart and reuse cached observations', async context => {

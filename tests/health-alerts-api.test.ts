@@ -107,6 +107,28 @@ test('health alert route denies anonymous and ordinary users before history read
   }
 });
 
+test('invalid server channel policy fails before reading alert history and never echoes the secret', async () => {
+  const view = fixture('admin');
+  view.env.ALERT_CHANNEL_POLICY_JSON = '{"version":1,"enabled":true,"endpoint":"PRIVATE_CHANNEL_SECRET"';
+  const response = await view.request(true);
+  assert.equal(response.status, 503);
+  assert.doesNotMatch(await response.text(), /PRIVATE_CHANNEL_SECRET/);
+  assert.equal(view.reads(), 0);
+  assert.deepEqual(view.state(), undefined);
+});
+
+test('enabled channel policy requires persistent routing before evaluating health evidence', async () => {
+  const view = fixture('admin', validConfig, false);
+  view.env.ALERT_CHANNEL_POLICY_JSON = JSON.stringify({ version: 1, enabled: true, channels: [{ id: 'operations',
+    kind: 'log', enabled: true, priority: 1, codes: ['HEALTH_SUCCESS_RATE_LOW'], dedupeSeconds: 60,
+    suppressSeconds: 300, endpoint: null }] });
+  const response = await view.request(true);
+  assert.equal(response.status, 503);
+  assert.doesNotMatch(await response.text(), /endpoint|operations/);
+  assert.equal(view.reads(), 0);
+  assert.deepEqual(view.state(), undefined);
+});
+
 test('preview shows prospective alerts and recoveries without consuming them or updating incidents', async () => {
   const view = fixture('admin');
   const preview = async () => {
