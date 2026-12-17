@@ -72,6 +72,7 @@ import { validateAuditAlertPolicy } from './audit-alerts';
 import type { AuditAlertCode } from './audit-alerts';
 import { parseAuditRetentionHistoryExportQuery, parseAuditRetentionHistoryQuery } from './audit-retention-history';
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
+import { parseScoreSnapshotComparisonExportQuery } from './score-snapshot-export';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -1109,10 +1110,50 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'GET /api/audit/export-templates/rollback-preview': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const params = ctx.url.searchParams;
+    const allowed = new Set(['id', 'targetRevision', 'fields']);
+    let invalid = false;
+    params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) invalid = true; });
+    const targetText = params.get('targetRevision');
+    const targetRevision = targetText !== null && /^[1-9]\d{0,15}$/.test(targetText) && Number.isSafeInteger(Number(targetText))
+      ? Number(targetText) : null;
+    const fieldsText = params.get('fields');
+    const fields = fieldsText === null ? undefined : fieldsText.split(',');
+    if (invalid || !params.has('id') || !params.get('id') || targetRevision === null) {
+      throw new PublicError('审计导出模板回滚预览参数无效');
+    }
+    if (!ctx.env.CLOUD?.auditExportTemplateRollback) return fail('审计导出模板回滚预览需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.auditExportTemplateRollback({ action: 'preview', id: params.get('id'),
+        targetRevision, ...(fields === undefined ? {} : { fields }) }));
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      if (error instanceof PublicError && error.message.includes('不存在')) return fail(error.message, 404);
+      throw error;
+    }
+  },
+  'POST /api/audit/export-templates/rollback': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计导出模板回滚不接受查询参数');
+    if (!ctx.env.CLOUD?.auditExportTemplateRollback) return fail('审计导出模板回滚需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.auditExportTemplateRollback(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('预览已变更')) return fail(error.message, 409);
+      if (error.message.includes('扩大访问权限')) return fail(error.message, 403);
+      if (error.message.includes('存储损坏')) return fail(error.message, 503);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      throw error;
+    }
+  },
   'POST /api/audit/export-templates': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('审计导出模板更新不接受查询参数');
     if (!ctx.env.CLOUD?.updateAuditExportTemplates) return fail('审计导出模板需要云端协调器', 503);
+    if (ctx.data.action === 'restore') throw new PublicError('审计导出模板回滚必须先预览并确认');
     try {
       const change = await ctx.env.CLOUD.updateAuditExportTemplates(ctx.data);
       return change ? ok(change) : fail('审计导出模板不存在，请刷新后重试', 404);
@@ -1399,6 +1440,16 @@ const routes: Record<string, Handler> = {
     return ok({ ...scores, nodes, history: history && { ...history, nodes: history.nodes.filter(node => matches.has(node.id)) },
       filter: { minDrops, selectedNodes: scores.nodes.length, matchingNodes: nodes.length }, nextCursor: trends.nextCursor });
   },
+  'GET /api/health/scores/snapshot-comparison': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.exportScoreSnapshotComparison) return fail('评分快照比较导出需要云端协调器', 503);
+    const { format, ...query } = parseScoreSnapshotComparisonExportQuery(ctx.url.searchParams);
+    const result = await ctx.env.CLOUD.exportScoreSnapshotComparison({ format, ...query });
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Score-Snapshot-Comparison-SHA256', result.sha256);
+    response.headers.set('X-Subhub-Score-Snapshot-Comparison-Bytes', String(result.bytes));
+    return response;
+  },
   'POST /api/health/scores/snapshot': async ctx => {
     if (!ctx.env.CLOUD?.captureScoreSnapshots) return fail('评分快照需要云端协调器', 503);
     if (Object.keys(ctx.data).length) throw new PublicError('快照正文需为空对象');
@@ -1669,6 +1720,12 @@ const routes: Record<string, Handler> = {
     const query = parseAuditRetentionHistoryQuery(ctx.url.searchParams);
     if (!ctx.env.CLOUD?.auditRetentionHistory) return fail('审计保留策略审计需要云端协调器', 503);
     return ok(await ctx.env.CLOUD.auditRetentionHistory(query));
+  },
+  'GET /api/audit/retention-policy/audit/verify': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计保留策略账本校验不接受查询参数');
+    if (!ctx.env.CLOUD?.verifyAuditRetentionHistory) return fail('审计保留策略账本校验需要云端协调器', 503);
+    return ok({ ...await ctx.env.CLOUD.verifyAuditRetentionHistory() });
   },
   'GET /api/audit/retention-policy/audit/export': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -2462,7 +2519,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
-  'POST /api/audit/export-templates', 'POST /api/audit/retention-policy',
+  'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'POST /api/audit/retention-policy',
   'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',
   'POST /api/health/report/profiles',

@@ -23,8 +23,11 @@ import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, Au
 import type { AuditFilterPresetShareListQuery, auditFilterPresetShareListing, createAuditFilterPresetShare,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, AuditFilterPresetShareUpdateResult } from './audit-filter-preset-shares';
 import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
-import type { diffAuditExportTemplateRevisions, readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
+import type { diffAuditExportTemplateRevisions, planAuditExportTemplateRollback, readAuditExportTemplates,
+  updateAuditExportTemplates } from './audit-export-templates';
 import type { AuditRetentionPolicy, auditRetentionStatus, previewAuditRetention } from './audit-retention';
+import type { AuditRetentionIntegrity } from './audit-retention-integrity';
+import type { ScoreSnapshotComparisonExportQuery, exportScoreSnapshotComparison } from './score-snapshot-export';
 import type { AuditRetentionHistoryExportFormat, AuditRetentionHistoryQuery, queryAuditRetentionHistory,
   exportAuditRetentionHistory } from './audit-retention-history';
 import type { AlertSubscriptionEvent, matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from './alert-subscriptions';
@@ -333,6 +336,7 @@ export interface CloudRuntime {
   retentionPolicy?(): RetentionPolicy;
   setRetentionPolicy?(policy: RetentionPolicy): void;
   auditRetentionPolicy?(): ReturnType<typeof auditRetentionStatus>;
+  verifyAuditRetentionHistory?(): Promise<AuditRetentionIntegrity>;
   auditRetentionHistory?(query: AuditRetentionHistoryQuery): Promise<ReturnType<typeof queryAuditRetentionHistory>>;
   exportAuditRetentionHistory?(query: AuditRetentionHistoryQuery, format: AuditRetentionHistoryExportFormat):
     Promise<Awaited<ReturnType<typeof exportAuditRetentionHistory>>>;
@@ -359,6 +363,7 @@ export interface CloudRuntime {
   revokeDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
   restoreMetadataBackup?(metadata: MetadataBackup): void;
   scoreSnapshots?(ids: string[]): ReturnType<typeof scoreSnapshotReport>;
+  exportScoreSnapshotComparison?(query: ScoreSnapshotComparisonExportQuery): Promise<Awaited<ReturnType<typeof exportScoreSnapshotComparison>>>;
   previewScoreSnapshotRetention?(policy: unknown): ReturnType<typeof previewScoreSnapshotRetention>;
   applyScoreSnapshotRetention?(request: unknown): Promise<Pick<Awaited<ReturnType<typeof applyScoreSnapshotRetention>>,
     'applied' | 'changed' | 'removedSnapshots' | 'removedBy' | 'fingerprint'> & { retainedSnapshots: number }>;
@@ -390,6 +395,7 @@ export interface CloudRuntime {
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
   auditExportTemplates?(): Promise<ReturnType<typeof readAuditExportTemplates>>;
   auditExportTemplateDiff?(id: string, fromRevision: number, toRevision: number): Promise<ReturnType<typeof diffAuditExportTemplateRevisions>>;
+  auditExportTemplateRollback?(request: unknown): Promise<Awaited<ReturnType<typeof planAuditExportTemplateRollback>>['result']>;
   updateAuditExportTemplates?(command: unknown): Promise<ReturnType<typeof updateAuditExportTemplates> | null>;
   executeAuditExportTemplate?(url: URL, requesterRole?: 'admin' | 'user'):
     Promise<ReturnType<typeof auditExport> & { templateId: string; templateRevision: number }>;

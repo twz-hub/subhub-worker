@@ -4,7 +4,7 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
-import { auditExportTemplateExecutionUrl, diffAuditExportTemplateRevisions, readAuditExportTemplates, resolveAuditExportTemplate,
+import { auditExportTemplateExecutionUrl, diffAuditExportTemplateRevisions, planAuditExportTemplateRollback, readAuditExportTemplates, resolveAuditExportTemplate,
   updateAuditExportTemplates } from '../src/audit-export-templates';
 import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
 import { FINGERPRINT_VERSION } from '../src/parser';
@@ -29,6 +29,11 @@ function fixture(role: 'admin' | 'user') {
     auditExportTemplates: async () => readAuditExportTemplates(state, now),
     auditExportTemplateDiff: async (id: string, fromRevision: number, toRevision: number) =>
       diffAuditExportTemplateRevisions(state, id, fromRevision, toRevision, now),
+    auditExportTemplateRollback: async (request: unknown) => {
+      const plan = await planAuditExportTemplateRollback(state, request, now);
+      if (plan.state) state = structuredClone(plan.state);
+      return plan.result;
+    },
     updateAuditExportTemplates: async (command: unknown) => {
       const change = updateAuditExportTemplates(state, command, now);
       if (change) state = structuredClone(change.state);
@@ -142,7 +147,7 @@ test('template revision diff API is admin-only and reports immutable field-level
   assert.equal((await admin.read('/api/audit/export-templates/diff?id=diffable&fromRevision=1')).status, 400);
 });
 
-test('template history restore is audited and creates a new optimistic revision', async () => {
+test('template rollback previews selected fields, requires current fingerprint and audits application', async () => {
   const admin = fixture('admin');
   const created = await admin.request('/api/audit/export-templates', { action: 'create', expectedStateRevision: 0,
     id: 'daily', name: 'Daily', output: { format: 'json', scope: 'summary', groupBy: null,
@@ -151,13 +156,33 @@ test('template history restore is audited and creates a new optimistic revision'
   const updated = await admin.request('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1,
     expectedRevision: 1, id: 'daily', name: 'Weekly', filters: { statusClass: '4xx' } });
   assert.equal(updated.status, 200, await updated.clone().text());
-  const restored = await admin.request('/api/audit/export-templates', { action: 'restore', expectedStateRevision: 2,
-    expectedRevision: 2, targetRevision: 1, id: 'daily' });
+  const path = '/api/audit/export-templates/rollback-preview?id=daily&targetRevision=1&fields=name,filters';
+  assert.equal((await admin.read(path, false)).status, 401);
+  assert.equal((await fixture('user').read(path)).status, 403);
+  const previewResponse = await admin.read(path);
+  assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.dryRun, true);
+  assert.deepEqual(preview.fields, ['name', 'filters']);
+  assert.equal(preview.expectedRevision, 2);
+  assert.deepEqual(preview.changes.map((change: any) => change.field), ['name', 'filters']);
+  const restored = await admin.request('/api/audit/export-templates/rollback', { action: 'apply', id: 'daily', targetRevision: 1,
+    fields: ['name', 'filters'], fingerprint: preview.fingerprint, confirmed: true });
   assert.equal(restored.status, 200, await restored.clone().text());
   const result = await restored.json() as any;
-  assert.equal(result.result.template.revision, 3);
-  assert.equal(result.result.template.filters.statusClass, '5xx');
-  assert.equal(admin.events.filter(event => event.action === 'POST /api/audit/export-templates').length, 3);
+  assert.equal(result.template.revision, 3);
+  assert.equal(result.template.filters.statusClass, '5xx');
+  const stale = await admin.request('/api/audit/export-templates/rollback', { action: 'apply', id: 'daily', targetRevision: 1,
+    fields: ['name', 'filters'], fingerprint: preview.fingerprint, confirmed: true });
+  assert.equal(stale.status, 409);
+  assert.equal((await admin.request('/api/audit/export-templates', { action: 'restore', expectedStateRevision: 2,
+    expectedRevision: 2, targetRevision: 1, id: 'daily' })).status, 400);
+  assert.deepEqual(admin.events.filter(event => event.action === 'POST /api/audit/export-templates/rollback')
+    .map(event => event.status), [200, 409]);
+  for (const path of ['/api/audit/export-templates/rollback-preview?id=daily&targetRevision=1&fields=access',
+    '/api/audit/export-templates/rollback-preview?id=daily&targetRevision=2']) {
+    assert.ok([200, 400].includes((await admin.read(path)).status));
+  }
 });
 
 test('historical template downloads pin output and expose the selected revision', async () => {

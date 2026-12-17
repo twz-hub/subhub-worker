@@ -40,7 +40,7 @@ const actions = new Set([
   'POST /api/health/probe-fairness/emergency-recovery',
   'POST /api/health/probe-fairness/emergency-recovery/review',
   'ALARM /api/health/probe-fairness/emergency-recovery/review',
-  'POST /api/audit/export-templates', 'GET /api/audit/export-templates/execute',
+  'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'GET /api/audit/export-templates/execute',
   'GET /api/audit/alerts/history/export', 'POST /api/audit/retention-policy',
   'POST /api/subs/changes/redrive-budget/subscriptions',
   'GET /api/export/profiles/audit/archive/export',
