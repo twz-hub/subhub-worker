@@ -2106,6 +2106,7 @@ test('health anomaly templates load drafts, persist per account and protect cros
   const control = fixture.control;
   const settingsKey = `${fixture.historyKey}.anomaly-settings.v1`;
   const templatesKey = `${settingsKey}.templates.v1`;
+  const versionsKey = `${templatesKey}.versions.v1`;
   control('history-trend-group').value = '自动:模板异常组';
   control('history-trend-group').dispatch('change');
   const picker = control('history-trend-anomaly-template');
@@ -2171,6 +2172,35 @@ test('health anomaly templates load drafts, persist per account and protect cros
   assert.match(aliceDeleteTemplate.textContent, /确认删除/);
   aliceDeleteTemplate.click();
   assert.deepEqual(JSON.parse(fixture.storage.get(templatesKey)).entries, []);
+  const history = JSON.parse(fixture.storage.get(versionsKey));
+  assert.equal(history.schema, 'subhub.group-health-history-anomaly-template-versions.v1');
+  assert.equal(history.entries[0].name, '值班标准');
+  assert.equal(history.entries[0].settings.minimumDeviation, 9);
+  const versionName = control('history-trend-anomaly-template-version-name');
+  const versionPicker = control('history-trend-anomaly-template-version');
+  const compareVersion = control('history-trend-anomaly-template-version-compare');
+  const restoreVersion = control('history-trend-anomaly-template-version-restore');
+  const versionPreview = control('history-trend-anomaly-template-version-preview');
+  versionName.value = '值班标准';
+  versionName.dispatch('change');
+  assert.equal(versionPicker.children.length, 2);
+  assert.equal(versionName.value, '值班标准');
+  versionPicker.value = versionPicker.children[1].value;
+  versionPicker.dispatch('change');
+  assert.notEqual(versionPicker.value, '');
+  assert.equal(compareVersion.disabled, false);
+  compareVersion.click();
+  assert.match(versionPreview.textContent, /当前已无“值班标准”模板；恢复将重新创建/);
+  assert.equal(restoreVersion.disabled, false);
+  restoreVersion.click();
+  assert.match(restoreVersion.textContent, /确认恢复/);
+  assert.deepEqual(JSON.parse(fixture.storage.get(templatesKey)).entries, [], 'restore waits for its second confirmation');
+  restoreVersion.click();
+  assert.equal(JSON.parse(fixture.storage.get(templatesKey)).entries[0].settings.minimumDeviation, 9);
+  assert.match(control('history-trend-anomaly-template-status').textContent, /仍需载入草稿并保存/);
+  aliceDeleteTemplate.click();
+  aliceDeleteTemplate.click();
+  assert.deepEqual(JSON.parse(fixture.storage.get(templatesKey)).entries, []);
   const writesBeforeConflict = fixture.writes.filter(key => key === templatesKey).length;
   const external = JSON.stringify({ schema: 'subhub.group-health-history-anomaly-templates.v1', entries: [{
     name: '外部规则', settings: { minimumSamples: 8, minimumDeviation: 8, modifiedMadScore: 4, iqrMultiplier: 2 },
@@ -2216,6 +2246,7 @@ test('anomaly templates export portable files and import through conflict-safe v
   const historyKey = sender.historyKey;
   const settingsKey = `${historyKey}.anomaly-settings.v1`;
   const templatesKey = `${settingsKey}.templates.v1`;
+  const versionsKey = `${templatesKey}.versions.v1`;
   const existing = { name: '轮值规则', settings: {
     minimumSamples: 5, minimumDeviation: 4, modifiedMadScore: 3, iqrMultiplier: 1.5,
   } };
@@ -2242,10 +2273,15 @@ test('anomaly templates export portable files and import through conflict-safe v
   assert.equal(apply.disabled, false);
   apply.click();
   assert.equal(JSON.parse(receiver.storage.get(templatesKey)).entries[0].settings.minimumDeviation, 8);
+  const importedHistory = JSON.parse(receiver.storage.get(versionsKey));
+  assert.equal(importedHistory.entries[0].settings.minimumDeviation, 4,
+    'replacing an imported template archives its previous local settings first');
   assert.equal(receive('history-trend-anomaly-minimum-deviation').value, '5',
     'import stores a template without applying its threshold values');
   assert.equal(receiver.storage.has(settingsKey), false);
   assert.match(receive('history-trend-anomaly-template-transfer-status').textContent, /载入为草稿/);
+  assert.match(receiver.view.body.querySelector('.source-card-anomaly-template-transfer').textContent,
+    /不会授予账号、管理权限或服务端访问/);
 
   const invalid = { ...transfer, account_id: 'alice' };
   input.value = JSON.stringify(invalid);
@@ -7343,6 +7379,10 @@ test('review favorite share packages require privacy review and merge only after
   ]);
   const sender = healthManagementFixture([baseline, target]);
   const senderControl = sender.control;
+  const favoriteTransfer = sender.view.body.querySelector('.source-card-history-review-transfer');
+  assert.match(favoriteTransfer.textContent, /任何拿到分享 JSON 的人都能读取收藏名称/);
+  assert.match(favoriteTransfer.textContent, /分享包不是访问授权/);
+  assert.match(favoriteTransfer.textContent, /不会登录、跨设备同步或自动授予权限/);
   senderControl('comparison-history-baseline').value = baseline.name;
   senderControl('comparison-history-target').value = target.name;
   senderControl('comparison-history-compare').click();
@@ -7508,6 +7548,48 @@ test('history archive import validates and previews merge choices before one sna
   previewArchive();
   assert.match(control('comparison-history-archive-status').textContent, /校验失败/);
   assert.equal(fixture.storage.get(fixture.historyKey), externalSnapshot);
+});
+
+test('history archive preview allows independent keep or replace decisions per name', () => {
+  const evaluated = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
+    unknown_sources: 0, health_percent: percent });
+  const local = ['甲组历史', '乙组历史'].map((name, index) => savedHealthEntry(name,
+    `2026-12-0${index + 1}T00:00:00.000Z`, [
+      { group: `本机${name}`, group_type: '自动', status: '已评估', current: evaluated(30 + index) },
+    ]));
+  const incoming = ['甲组历史', '乙组历史'].map((name, index) => savedHealthEntry(name,
+    `2026-12-0${index + 3}T00:00:00.000Z`, [
+      { group: `归档${name}`, group_type: '自动', status: '已评估', current: evaluated(80 + index) },
+    ]));
+  const archive = { schema: 'subhub.group-health-comparison-history-archive.v1', version: 1,
+    exported_at_utc: '2026-12-17T00:00:00.000Z', entries: incoming };
+  const fixture = healthManagementFixture(local);
+  const control = fixture.control;
+  const input = control('comparison-history-archive-input');
+  const preview = control('comparison-history-archive-preview');
+  input.value = JSON.stringify(archive);
+  input.dispatch('input');
+  control('comparison-history-archive-conflict').value = 'keep';
+  control('comparison-history-archive-conflict').dispatch('change');
+  preview.click();
+  let choices = fixture.view.body.querySelectorAll('[data-source-card-read="comparison-history-archive-conflict-choice"]');
+  assert.equal(choices.length, 2);
+  assert.equal(choices[0].value, 'keep');
+  choices[0].value = 'replace';
+  choices[0].dispatch('change');
+  choices = fixture.view.body.querySelectorAll('[data-source-card-read="comparison-history-archive-conflict-choice"]');
+  const result = control('comparison-history-archive-preview-result');
+  assert.match(result.textContent, /新增 0 · 替换 1 · 保留本机 1/);
+  assert.match(result.textContent, /替换差异/);
+  assert.match(result.textContent, /保留本机 · 归档候选差异/);
+  assert.equal(control('comparison-history-archive-apply').disabled, false);
+  assert.equal(JSON.parse(fixture.storage.get(fixture.historyKey)).entries[0].groups[0].group, '本机甲组历史');
+  control('comparison-history-archive-apply').click();
+  const merged = JSON.parse(fixture.storage.get(fixture.historyKey)).entries;
+  assert.equal(merged.find(item => item.name === '甲组历史').groups[0].group, '归档甲组历史');
+  assert.equal(merged.find(item => item.name === '乙组历史').groups[0].group, '本机乙组历史');
+  assert.equal(fixture.writes.filter(key => key === fixture.historyKey).length, 1,
+    'per-item choices are still committed in one snapshot-safe write');
 });
 
 test('history archive diff exports only the current preview after explicit privacy review', async () => {

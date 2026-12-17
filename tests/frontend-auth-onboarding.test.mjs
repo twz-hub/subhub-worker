@@ -21,6 +21,7 @@ function fixture() {
         this.handlers[name].push(handler);
       },
       dispatch(name) { for (const handler of this.handlers[name] || []) handler({ currentTarget: this }); },
+      focus() { this.focused = true; },
       closest(selector) {
         for (let current = this; current; current = current.parentElement) {
           if (selector === '.auth-form' && current.className === 'auth-form') return current;
@@ -104,6 +105,7 @@ test('authentication onboarding follows setup, login and registration paths with
   assert.match(view.guide().textContent, /首次部署需要先由站点所有者初始化管理员/);
   assert.equal(view.guide().getAttribute('role'), 'status');
   assert.equal(view.guide().getAttribute('aria-live'), 'polite');
+  assert.equal(view.guide().tabIndex, -1, 'the restored guidance can receive programmatic keyboard focus');
   assert.equal(view.dialog.getAttribute('aria-describedby'), 'authSub authFlowGuide authFlowProgressSummary');
   assert.match(view.elements.get('authFlowProgressSummary').textContent, /登录进度 0\/2/);
   assert.match(view.elements.get('authFlowProgressSteps').children[0].textContent, /当前步骤/);
@@ -160,6 +162,79 @@ test('authentication onboarding follows setup, login and registration paths with
   assert.match(view.guide().textContent, /使用已创建的账号登录/);
   assert.equal(view.elements.get('authFlowProgressSteps').children.length, 2);
   assert.equal(view.form.children.filter(child => child.id === 'authFlowGuide').length, 1);
+  assert.equal(view.observers.length, 1, 're-evaluating the recovery asset does not add an observer');
+  assert.equal(view.elements.get('authUsername').handlers.input.length, 1, 're-evaluating the recovery asset does not duplicate input handlers');
+  assert.equal(view.elements.get('authFlowGuideSkip').handlers.click.length, 1, 're-evaluating the recovery asset does not duplicate skip handlers');
+});
+
+test('authentication guide can be skipped for the page and restored without changing credentials or submit state', () => {
+  const view = fixture();
+  const skip = view.elements.get('authFlowGuideSkip');
+  const resume = view.elements.get('authFlowGuideResume');
+  const guide = view.guide();
+  const progress = view.elements.get('authFlowProgress');
+  const username = view.elements.get('authUsername');
+  const password = view.elements.get('authPassword');
+  const submit = view.elements.get('authGo');
+  username.value = 'retained-user';
+  password.value = 'retained-password';
+  assert.equal(skip.type, 'button');
+  assert.equal(resume.type, 'button');
+  assert.equal(skip.getAttribute('aria-controls'), 'authFlowGuide authFlowProgress');
+  assert.equal(skip.getAttribute('aria-expanded'), 'true');
+
+  skip.dispatch('click');
+  assert.equal(guide.hidden, true);
+  assert.equal(progress.hidden, true);
+  assert.equal(skip.hidden, true);
+  assert.equal(resume.hidden, false);
+  assert.match(view.elements.get('authFlowGuideStatus').textContent, /必填项及提交规则保持不变/);
+  assert.equal(view.elements.get('authFlowGuideStatus').getAttribute('aria-live'), 'polite');
+  assert.equal(view.dialog.getAttribute('aria-describedby'), 'authSub authFlowGuideStatus');
+  assert.equal(username.value, 'retained-user');
+  assert.equal(password.value, 'retained-password');
+  assert.equal(submit.disabled, false);
+
+  resume.dispatch('click');
+  assert.equal(guide.hidden, false);
+  assert.equal(view.dialog.getAttribute('aria-describedby'), 'authSub authFlowGuide authFlowProgressSummary');
+  assert.equal(progress.hidden, false);
+  assert.equal(resume.hidden, true);
+  assert.equal(skip.hidden, false);
+  assert.equal(guide.focused, true, 'resuming returns keyboard focus to the guide');
+  assert.equal(username.value, 'retained-user');
+  assert.equal(password.value, 'retained-password');
+  assert.equal(submit.disabled, false);
+
+  skip.dispatch('click');
+  view.register.setAttribute('aria-pressed', 'true');
+  view.observers[0].flush();
+  assert.equal(guide.hidden, false, 'switching authentication mode restores the guide');
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /注册进度/);
+
+  skip.dispatch('click');
+  view.SubHubAuthRecovery.failure({ status: 401, data: {}, response: null, registering: false });
+  assert.equal(guide.hidden, false, 'an authentication failure restores the contextual guide');
+  assert.equal(view.elements.get('authPassword').focused, true);
+  assert.equal(submit.disabled, false);
+  assert.equal(username.value, 'retained-user');
+  assert.equal(password.value, 'retained-password');
+});
+
+test('closing and reopening authentication clears the page-local skipped state', () => {
+  const view = fixture();
+  const skip = view.elements.get('authFlowGuideSkip');
+  const guide = view.guide();
+  const resume = view.elements.get('authFlowGuideResume');
+  skip.dispatch('click');
+  assert.equal(resume.hidden, false);
+  view.mask.hidden = true;
+  view.observers[0].flush();
+  assert.equal(resume.hidden, true, 'the hidden authentication dialog does not expose stale controls');
+  view.mask.hidden = false;
+  view.observers[0].flush();
+  assert.equal(guide.hidden, false, 'reopening authentication restores onboarding');
+  assert.equal(skip.hidden, false);
 });
 
 test('auth UX requests the onboarding guide only when the authentication dialog activates', () => {

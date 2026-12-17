@@ -1,7 +1,17 @@
 (() => {
+  const existingRecovery = globalThis.SubHubAuthRecovery;
+  const existingOnboarding = globalThis.SubHubAuthOnboarding;
+  if (existingRecovery?.onboardingVersion === 1 && typeof existingOnboarding?.sync === 'function') {
+    existingOnboarding.sync();
+    return;
+  }
+
   let cooldownUntil = 0;
   let cooldownTimer = null;
   let lastAnnounced = 0;
+  let onboardingDismissed = false;
+  let previousMode;
+  let previousAuthActive;
   const field = id => document.getElementById(id);
 
   function updateCooldown() {
@@ -45,6 +55,7 @@
   }
 
   function failure({ status, data, response, registering }) {
+    revealOnboardingGuide();
     const notice = field('authNotice');
     notice.hidden = false;
     notice.className = 'hint auth-recovery-message';
@@ -88,6 +99,7 @@
       guide = document.createElement('p');
       guide.id = 'authFlowGuide';
       guide.className = 'hint auth-flow-guide';
+      guide.tabIndex = -1;
       guide.setAttribute('role', 'status');
       guide.setAttribute('aria-live', 'polite');
       subtitle.parentElement.insertBefore(guide, subtitle.nextSibling);
@@ -110,15 +122,82 @@
       progress.append(progressSummary, progressSteps);
       guide.parentElement.insertBefore(progress, guide.nextSibling);
     }
+    let guideActions = field('authFlowGuideActions');
+    if (!guideActions) {
+      guideActions = document.createElement('div');
+      guideActions.id = 'authFlowGuideActions';
+      guideActions.className = 'auth-flow-guide-actions';
+      guide.parentElement.insertBefore(guideActions, progress.nextSibling);
+    }
+    let skipButton = field('authFlowGuideSkip');
+    if (!skipButton) {
+      skipButton = document.createElement('button');
+      skipButton.id = 'authFlowGuideSkip';
+      skipButton.type = 'button';
+      skipButton.className = 'btn btn-ghost btn-sm';
+      skipButton.textContent = '暂时跳过引导';
+      skipButton.setAttribute('aria-controls', 'authFlowGuide authFlowProgress');
+      guideActions.appendChild(skipButton);
+      skipButton.addEventListener('click', () => {
+        onboardingDismissed = true;
+        syncOnboardingGuide();
+      });
+    }
+    let resumeButton = field('authFlowGuideResume');
+    if (!resumeButton) {
+      resumeButton = document.createElement('button');
+      resumeButton.id = 'authFlowGuideResume';
+      resumeButton.type = 'button';
+      resumeButton.className = 'btn btn-ghost btn-sm';
+      resumeButton.textContent = '恢复认证引导';
+      resumeButton.hidden = true;
+      resumeButton.setAttribute('aria-controls', 'authFlowGuide authFlowProgress');
+      guideActions.appendChild(resumeButton);
+      resumeButton.addEventListener('click', () => {
+        onboardingDismissed = false;
+        syncOnboardingGuide();
+        guide.focus?.();
+      });
+    }
+    let guideStatus = field('authFlowGuideStatus');
+    if (!guideStatus) {
+      guideStatus = document.createElement('p');
+      guideStatus.id = 'authFlowGuideStatus';
+      guideStatus.className = 'hint auth-flow-guide-status';
+      guideStatus.setAttribute('role', 'status');
+      guideStatus.setAttribute('aria-live', 'polite');
+      guideStatus.setAttribute('aria-atomic', 'true');
+      guideActions.appendChild(guideStatus);
+    }
     const progressSummary = field('authFlowProgressSummary');
     const progressSteps = field('authFlowProgressSteps');
     const mode = !setup.hidden ? 'setup' : register.getAttribute('aria-pressed') === 'true' ? 'register' : 'login';
+    const authMask = field('authMask');
+    const authActive = !authMask || !authMask.hidden;
+    if (previousMode !== undefined && mode !== previousMode) onboardingDismissed = false;
+    if (previousAuthActive !== undefined && authActive !== previousAuthActive) onboardingDismissed = false;
+    previousMode = mode;
+    previousAuthActive = authActive;
+    const activeGuide = authActive && !onboardingDismissed;
+    const setHidden = (element, hidden) => {
+      if (element.hidden !== hidden) element.hidden = hidden;
+    };
     const text = mode === 'setup'
       ? '首次初始化会创建管理员。请使用站点部署者安全提供的初始化令牌；不要向他人发送令牌或密码。'
       : mode === 'register'
         ? '注册会创建普通用户账号，访问权限可能需要管理员审核。密码需为 12 至 256 位，并与确认项一致。'
         : '使用已创建的账号登录。没有账号可切换到注册；首次部署需要先由站点所有者初始化管理员。';
     if (guide.textContent !== text) guide.textContent = text;
+    setHidden(guide, !activeGuide);
+    setHidden(progress, !activeGuide);
+    setHidden(skipButton, !activeGuide);
+    setHidden(resumeButton, !authActive || !onboardingDismissed);
+    setHidden(guideStatus, !authActive || !onboardingDismissed);
+    const guideStatusText = onboardingDismissed
+      ? '认证引导已暂时隐藏；登录、注册和初始化的必填项及提交规则保持不变。可随时恢复引导。' : '';
+    if (guideStatus.textContent !== guideStatusText) guideStatus.textContent = guideStatusText;
+    skipButton.setAttribute('aria-expanded', String(activeGuide));
+    resumeButton.setAttribute('aria-expanded', String(activeGuide));
     const usernameReady = Boolean(username.value?.trim());
     const passwordReady = Boolean(password.value) && (mode !== 'register' || password.value.length >= 12 && password.value.length <= 256);
     const steps = mode === 'setup'
@@ -149,7 +228,14 @@
     const summaryText = `${mode === 'setup' ? '初始化' : mode === 'register' ? '注册' : '登录'}进度 ${completed}/${steps.length}。${nextStep}只检查填写状态，不记录凭据。`;
     if (progressSummary.textContent !== summaryText) progressSummary.textContent = summaryText;
     const dialog = title.closest('.auth-panel');
-    if (dialog) dialog.setAttribute('aria-describedby', [subtitle.id, guide.id, progressSummary.id].filter(Boolean).join(' '));
+    if (dialog) dialog.setAttribute('aria-describedby', [subtitle.id,
+      activeGuide ? guide.id : onboardingDismissed && authActive ? guideStatus.id : '',
+      activeGuide ? progressSummary.id : ''].filter(Boolean).join(' '));
+  }
+
+  function revealOnboardingGuide() {
+    onboardingDismissed = false;
+    syncOnboardingGuide();
   }
 
   if (typeof globalThis.MutationObserver === 'function') {
@@ -163,6 +249,6 @@
     for (const eventName of ['input', 'change']) control.addEventListener(eventName, syncOnboardingGuide);
   }
   syncOnboardingGuide();
-  globalThis.SubHubAuthRecovery = { failure, refresh };
+  globalThis.SubHubAuthRecovery = { failure, refresh, onboardingVersion: 1 };
   globalThis.SubHubAuthOnboarding = Object.freeze({ sync: syncOnboardingGuide });
 })();

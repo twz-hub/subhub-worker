@@ -6,3 +6,7 @@
 .auth-flow-progress li { color: var(--text-dim); overflow-wrap: anywhere; }
 .auth-flow-progress li[data-progress="已完成"] { color: var(--accent); }
 .auth-flow-progress li[aria-current="step"] { color: var(--text); font-weight: 650; }
+.auth-flow-guide-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.auth-flow-guide-actions button { min-height: 44px; max-width: 100%; overflow-wrap: anywhere; }
+.auth-flow-guide-status { flex: 1 1 100%; margin: 0; color: var(--text-dim); overflow-wrap: anywhere; }
+.auth-flow-guide:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
