@@ -28,11 +28,11 @@ class Element {
   getBoundingClientRect() { return { top: 0, height: 100 }; }
   remove() {}
 }
-function fixture(getLang = () => 'zh-CN', initialStorage = new Map()) {
+function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard = null) {
   const values = new Map(initialStorage);
   let blockedStorageKey = '';
   const document = { activeElement: null };
-  const context = { globalThis: null, SubHubI18n: { getLang },
+  const context = { globalThis: null, SubHubI18n: { getLang }, ...(clipboard ? { navigator: { clipboard } } : {}),
     localStorage: { getItem: key => values.get(key) ?? null, setItem(key, value) { if (blockedStorageKey === key) throw new Error('blocked'); values.set(key, String(value)); }, removeItem: key => values.delete(key) },
     document: { ...document, createElement: tag => new Element(tag), createElementNS: () => new Element('svg') } };
   context.globalThis = context;
@@ -312,9 +312,9 @@ test('named dashboard layout profiles save, rename, apply and delete local widge
   name.value = '运维看板'; name.events.input();
   save.events.click();
   let stored = JSON.parse(api.storage.get(key));
-  assert.equal(stored.schema, 'subhub.dashboard-layout-profiles.v2');
-  assert.equal(stored.version, 2);
-  assert.deepEqual(stored.profiles[0], { name: '运维看板', order: completeOrder(), versions: [] });
+  assert.equal(stored.schema, 'subhub.dashboard-layout-profiles.v3');
+  assert.equal(stored.version, 3);
+  assert.deepEqual(stored.profiles[0], { name: '运维看板', order: completeOrder(), versions: [], tags: [], favorite: false });
   const initialOrder = stored.profiles[0].order;
   assert.equal(list.value, '运维看板');
   assert.equal(apply.disabled, false);
@@ -355,6 +355,203 @@ test('named dashboard layout profiles save, rename, apply and delete local widge
   assert.deepEqual(order(), beforeDeleteOrder, 'deleting a profile does not change the active layout');
 });
 
+test('layout profile tags normalize, search, favorite-pin, and survive updates', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element());
+  const name = layoutProfileControl(root, 'name'), tags = layoutProfileControl(root, 'tags');
+  const save = layoutProfileControl(root, 'save'), list = layoutProfileControl(root, 'list');
+  const search = layoutProfileControl(root, 'search');
+  assert.equal(search.getAttribute('aria-keyshortcuts'), '/ Escape ArrowDown Enter');
+  assert.equal(search.getAttribute('aria-describedby'), layoutProfileControl(root, 'search-status').id);
+  name.value = 'Morning board'; name.events.input(); tags.value = 'Ops, ops'; tags.events.input();
+  assert.equal(save.disabled, true, 'case-insensitive duplicate labels cannot be saved');
+  save.events.click();
+  assert.equal(api.storage.has('subhub_dashboard_layout_profiles_v1:alice'), false, 'invalid labels do not create a partial profile');
+  for (const value of ['one,two,three,four,five,six,seven', 'x'.repeat(25), 'bad\u0001label']) {
+    tags.value = value; tags.events.input();
+    assert.equal(save.disabled, true, 'tag count, length, and control-character limits are enforced before save');
+    save.events.click();
+    assert.equal(api.storage.has('subhub_dashboard_layout_profiles_v1:alice'), false);
+  }
+  tags.value = '  Cafe\u0301 , 运维  '; tags.events.input();
+  save.events.click();
+  let archive = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice'));
+  assert.equal(archive.schema, 'subhub.dashboard-layout-profiles.v3');
+  assert.deepEqual(archive.profiles[0].tags, ['Café', '运维']);
+  assert.equal(archive.profiles[0].favorite, false);
+
+  name.value = 'Night board'; name.events.input(); tags.value = 'nightly'; tags.events.input(); save.events.click();
+  search.value = 'CAFÉ'; search.events.input();
+  assert.deepEqual(list.children.map(option => option.value), ['', 'Morning board'], 'search is case-insensitive and includes NFC-normalized tags');
+  assert.match(layoutProfileControl(root, 'search-status').textContent, /匹配 1 \/ 2/);
+  search.value = 'name:morning tag:运维'; search.events.input();
+  assert.deepEqual(list.children.map(option => option.value), ['', 'Morning board'], 'scoped terms narrow by name and tag together');
+  search.value = 'name:"morning board" tag:运维'; search.events.input();
+  assert.deepEqual(list.children.map(option => option.value), ['', 'Morning board'], 'quoted multi-word name terms stay together while other filters still compose');
+  search.value = 'name:"morning board'; search.events.input();
+  assert.deepEqual(list.children.map(option => option.value), [''], 'an unmatched quote fails closed instead of silently broadening the search');
+  search.value = 'name:'; search.events.input();
+  assert.deepEqual(list.children.map(option => option.value), [''], 'an empty recognized field filter fails closed instead of showing every profile');
+  search.value = 'missing'; search.events.input();
+  assert.equal(list.children.length, 1, 'no-match search keeps only the placeholder');
+  assert.match(layoutProfileControl(root, 'search-status').textContent, /没有匹配/);
+
+  search.value = ''; search.events.input();
+  list.value = 'Night board'; list.events.change();
+  const favorite = layoutProfileControl(root, 'favorite');
+  favorite.events.click();
+  assert.deepEqual(list.children.map(option => option.value), ['', 'Night board', 'Morning board'], 'favorites are pinned ahead of ordinary profiles');
+  archive = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice'));
+  assert.equal(archive.profiles[1].favorite, true);
+
+  list.value = 'Morning board'; list.events.change();
+  name.value = 'Daily board'; name.events.input(); tags.value = 'health, work'; tags.events.input();
+  layoutProfileControl(root, 'update').events.click();
+  archive = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice'));
+  assert.equal(archive.profiles[0].name, 'Daily board');
+  assert.deepEqual(archive.profiles[0].tags, ['health', 'work']);
+  assert.equal(archive.profiles[0].favorite, false);
+  assert.deepEqual(archive.profiles[0].versions.length, 0, 'metadata edits do not create fake widget-order versions');
+});
+
+test('layout profile sorting is local, keyboard-operable, and keeps favorites above alphabetical order', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name'), save = layoutProfileControl(root, 'save');
+  for (const value of ['Zeta', 'Alpha']) {
+    name.value = value; name.events.input(); save.events.click();
+  }
+  const list = layoutProfileControl(root, 'list'), sort = layoutProfileControl(root, 'sort');
+  sort.value = 'name'; sort.events.change();
+  assert.deepEqual(list.children.map(option => option.value), ['', 'Alpha', 'Zeta']);
+  list.value = 'Zeta'; list.events.change();
+  layoutProfileControl(root, 'favorite').events.click();
+  assert.deepEqual(list.children.map(option => option.value), ['', 'Zeta', 'Alpha'], 'favorite pins take precedence over alphabetical sorting');
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice')).profiles.map(profile => profile.name), ['Zeta', 'Alpha'],
+    'view sorting does not rewrite the saved library order');
+});
+
+test('profile search, selected tags, and staged share data clear on account change', async () => {
+  let user = 'alice';
+  const copied = [];
+  const api = fixture(() => 'zh-CN', new Map(), { async writeText(value) { copied.push(value); } });
+  api.bind({ authorized: () => true, getUser: () => user, getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name'), tags = layoutProfileControl(root, 'tags');
+  name.value = 'Alice profile'; name.events.input(); tags.value = 'private-tag'; tags.events.input(); layoutProfileControl(root, 'save').events.click();
+  layoutProfileControl(root, 'share').events.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(copied.length, 1);
+  const search = layoutProfileControl(root, 'search'); search.value = 'private-tag'; search.events.input();
+  user = 'bob'; api.update();
+  assert.equal(search.value, '');
+  assert.equal(tags.value, '');
+  assert.equal(layoutProfileControl(root, 'list').value, '');
+  assert.equal(api.storage.has('subhub_dashboard_layout_profiles_v1:bob'), false, 'search and account switches do not copy local profiles');
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice')).profiles[0].tags, ['private-tag']);
+});
+
+test('layout search keyboard navigation selects results, clears, and exits without trapping focus', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element());
+  const search = layoutProfileControl(root, 'search'), name = layoutProfileControl(root, 'name');
+  const save = layoutProfileControl(root, 'save');
+  name.value = 'First'; name.events.input(); save.events.click();
+  name.value = 'Second'; name.events.input(); save.events.click();
+  const panel = allElements(root).find(item => item.className === 'panel-dashboard-v2-profiles');
+  const summary = panel.children[0];
+  let prevented = false;
+  panel.events.keydown({ key: '/', target: summary, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(panel.open, true);
+  assert.equal(api.document.activeElement, search);
+
+  search.value = 'Second'; search.events.input();
+  search.events.keydown({ key: 'ArrowDown', preventDefault() { prevented = true; } });
+  assert.equal(layoutProfileControl(root, 'list').value, 'Second');
+  assert.equal(api.document.activeElement, layoutProfileControl(root, 'list'));
+  search.focus();
+  search.events.keydown({ key: 'Enter', preventDefault() {} });
+  assert.equal(api.document.activeElement, layoutProfileControl(root, 'apply'));
+
+  search.focus(); search.events.keydown({ key: 'Escape', preventDefault() {} });
+  assert.equal(search.value, '');
+  assert.equal(api.document.activeElement, search);
+  search.events.keydown({ key: 'Escape', preventDefault() {} });
+  assert.equal(panel.open, false);
+  assert.equal(api.document.activeElement, summary);
+});
+
+test('filtered batch selection preserves hidden checks and deletes only confirmed exact names', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+  const tags = layoutProfileControl(root, 'tags'), search = layoutProfileControl(root, 'search');
+  const save = value => { name.value = value; name.events.input(); tags.value = value.toLowerCase(); tags.events.input(); saveProfile(); };
+  const saveProfile = () => layoutProfileControl(root, 'save').events.click();
+  save('Alpha'); save('Beta'); save('Gamma');
+
+  search.value = 'alpha'; search.events.input();
+  const selectVisible = layoutProfileControl(root, 'batch-all');
+  selectVisible.checked = true; selectVisible.events.change();
+  assert.equal(layoutProfileBatchControl(root, 'Alpha').checked, true);
+  assert.equal(layoutProfileBatchControl(root, 'Beta'), undefined, 'non-matching profiles are omitted from the filtered checklist');
+
+  search.value = 'beta'; search.events.input();
+  layoutProfileControl(root, 'batch-all').checked = true;
+  layoutProfileControl(root, 'batch-all').events.change();
+  search.value = 'gamma'; search.events.input();
+  assert.match(layoutProfileControl(root, 'batch-summary').textContent, /已选择 2 份方案.*隐藏选择仍会计入/);
+  const batchDelete = layoutProfileControl(root, 'batch-delete');
+  batchDelete.events.click();
+  assert.equal(JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice')).profiles.length, 3, 'first activation only previews all matching and hidden selections');
+  batchDelete.events.click();
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice')).profiles.map(profile => profile.name), ['Gamma']);
+});
+
+test('version 2 layout profile archives migrate only on a successful write', () => {
+  const order = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
+  const key = 'subhub_dashboard_layout_profiles_v1:alice';
+  const raw = JSON.stringify({ schema: 'subhub.dashboard-layout-profiles.v2', version: 2,
+    profiles: [{ name: 'Version Two', order, versions: [] }] });
+  const api = fixture(() => 'zh-CN', new Map([[key, raw]]));
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), list = layoutProfileControl(root, 'list');
+  assert.equal(api.storage.get(key), raw, 'reading v2 does not rewrite the local archive');
+  list.value = 'Version Two'; list.events.change();
+  layoutProfileControl(root, 'update').events.click();
+  const migrated = JSON.parse(api.storage.get(key));
+  assert.equal(migrated.schema, 'subhub.dashboard-layout-profiles.v3');
+  assert.deepEqual(migrated.profiles[0].tags, []);
+  assert.equal(migrated.profiles[0].favorite, false);
+});
+
+test('layout share copies tagged allowlisted JSON and keeps a manual-copy fallback', async () => {
+  const copied = [];
+  const api = fixture(() => 'zh-CN', new Map(), { async writeText(value) { copied.push(value); } });
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ id: 'PRIVATE_NODE' }], getSubs: () => [{ name: 'PRIVATE_SOURCE' }] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name'), tags = layoutProfileControl(root, 'tags');
+  name.value = 'Shareable'; name.events.input(); tags.value = 'team, health'; tags.events.input(); layoutProfileControl(root, 'save').events.click();
+  layoutProfileControl(root, 'share').events.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const payload = JSON.parse(copied[0]);
+  assert.equal(payload.schema, 'subhub.dashboard-layout-profile-transfer.v2');
+  assert.deepEqual(Object.keys(payload.profile).sort(), ['name', 'order', 'tags']);
+  assert.deepEqual(payload.profile.tags, ['team', 'health']);
+  assert.doesNotMatch(copied[0], /alice|PRIVATE_NODE|PRIVATE_SOURCE/);
+  assert.match(layoutProfileControl(root, 'status').textContent, /已复制.*不含账号或面板数据/);
+
+  const fallback = fixture();
+  fallback.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const fallbackRoot = fallback.mount(new Element()), fallbackName = layoutProfileControl(fallbackRoot, 'name');
+  fallbackName.value = 'Manual copy'; fallbackName.events.input(); layoutProfileControl(fallbackRoot, 'save').events.click();
+  layoutProfileControl(fallbackRoot, 'share').events.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(layoutProfileControl(fallbackRoot, 'status').textContent, /剪贴板不可用.*手动复制/);
+  assert.equal(JSON.parse(layoutProfileControl(fallbackRoot, 'json').value).profile.name, 'Manual copy');
+});
+
 test('dashboard layout profiles preserve hidden widget slots when visible widgets are reordered', () => {
   const api = fixture();
   api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [], filtered: () => true });
@@ -378,7 +575,7 @@ test('dashboard layout profiles preserve hidden widget slots when visible widget
   assert.doesNotMatch(walk(preview), /当前未显示/);
 });
 
-test('legacy layout profiles are read unchanged and archived as v2 on the next update', () => {
+test('legacy layout profiles are read unchanged and archived as v3 on the next update', () => {
   const key = 'subhub_dashboard_layout_profiles_v1:alice';
   const order = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
   const legacy = JSON.stringify({ schema: 'subhub.dashboard-layout-profiles.v1', version: 1, profiles: [{ name: 'Legacy', order }] });
@@ -390,7 +587,9 @@ test('legacy layout profiles are read unchanged and archived as v2 on the next u
   api.moveWidget('metrics', 1);
   layoutProfileControl(root, 'update').events.click();
   const upgraded = JSON.parse(api.storage.get(key));
-  assert.equal(upgraded.schema, 'subhub.dashboard-layout-profiles.v2');
+  assert.equal(upgraded.schema, 'subhub.dashboard-layout-profiles.v3');
+  assert.deepEqual(upgraded.profiles[0].tags, []);
+  assert.equal(upgraded.profiles[0].favorite, false);
   assert.deepEqual(upgraded.profiles[0].versions[0].order, order);
   assert.equal(upgraded.profiles[0].versions[0].reason, 'update');
 });
@@ -504,7 +703,7 @@ test('layout batch confirmation expires on selection or cross-tab storage change
 
   const key = 'subhub_dashboard_layout_profiles_v1:alice';
   const snapshot = JSON.parse(api.storage.get(key));
-  snapshot.profiles.push({ name: '外部标签', order: snapshot.profiles[0].order, versions: [] });
+  snapshot.profiles.push({ name: '外部标签', order: snapshot.profiles[0].order, versions: [], tags: [], favorite: false });
   api.storage.set(key, JSON.stringify(snapshot));
   remove.events.click();
   assert.equal(JSON.parse(api.storage.get(key)).profiles.length, 3, 'a stale confirmation never deletes from a changed archive');
@@ -535,7 +734,7 @@ test('dashboard layout profiles isolate accounts and reject stale or malformed l
   user = 'alice'; api.update();
   assert.deepEqual(profileNames(), ['Alice']);
   const aliceData = JSON.parse(api.storage.get(keyFor('alice')));
-  const externalData = { ...aliceData, profiles: [...aliceData.profiles, { name: '外部标签', order: aliceData.profiles[0].order, versions: [] }] };
+  const externalData = { ...aliceData, profiles: [...aliceData.profiles, { name: '外部标签', order: aliceData.profiles[0].order, versions: [], tags: [], favorite: false }] };
   const externalRaw = JSON.stringify(externalData);
   api.storage.set(keyFor('alice'), externalRaw);
   name.value = '不应覆盖'; name.events.input(); save.events.click();
@@ -559,6 +758,14 @@ test('dashboard layout profiles isolate accounts and reject stale or malformed l
   const invalidRoot = invalidVersion.mount(new Element());
   assert.match(layoutProfileControl(invalidRoot, 'status').textContent, /存档损坏/);
   assert.equal(layoutProfileControl(invalidRoot, 'update').disabled, true);
+
+  const invalidTags = fixture();
+  invalidTags.storage.set(keyFor('alice'), JSON.stringify({ schema: 'subhub.dashboard-layout-profiles.v3', version: 3,
+    profiles: [{ name: '重复标签', order: aliceData.profiles[0].order, versions: [], tags: ['same', 'SAME'], favorite: false }] }));
+  invalidTags.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const invalidTagsRoot = invalidTags.mount(new Element());
+  assert.match(layoutProfileControl(invalidTagsRoot, 'status').textContent, /存档损坏/);
+  assert.equal(layoutProfileControl(invalidTagsRoot, 'save').disabled, true, 'invalid v3 metadata locks writes rather than replacing the archive');
 });
 
 test('dashboard layout JSON export is allowlisted and import previews then resolves case-insensitive conflicts', () => {
@@ -574,8 +781,8 @@ test('dashboard layout JSON export is allowlisted and import previews then resol
   const raw = layoutProfileControl(exportRoot, 'json').value;
   const payload = JSON.parse(raw);
   assert.deepEqual(Object.keys(payload).sort(), ['profile', 'schema', 'version']);
-  assert.equal(payload.schema, 'subhub.dashboard-layout-profile-transfer.v1');
-  assert.deepEqual(Object.keys(payload.profile).sort(), ['name', 'order']);
+  assert.equal(payload.schema, 'subhub.dashboard-layout-profile-transfer.v2');
+  assert.deepEqual(Object.keys(payload.profile).sort(), ['name', 'order', 'tags']);
   assert.equal(payload.profile.name, '运维布局');
   assert.doesNotMatch(raw, /alice|PRIVATE_NODE|private\.example|PRIVATE_SOURCE|secret\.invalid/);
 
@@ -591,7 +798,7 @@ test('dashboard layout JSON export is allowlisted and import previews then resol
   assert.deepEqual(root.children[4].children.map(widget => widget.dataset.dashboardWidget), beforeOrder);
   layoutProfileControl(root, 'import-apply').events.click();
   const saved = JSON.parse(receiver.storage.get('subhub_dashboard_layout_profiles_v1:bob'));
-  assert.deepEqual(saved.profiles, [{ ...imported.profile, versions: [] }]);
+  assert.deepEqual(saved.profiles, [{ ...imported.profile, versions: [], favorite: false }]);
   assert.deepEqual(root.children[4].children.map(widget => widget.dataset.dashboardWidget), beforeOrder,
     'import stores a profile but does not apply its widget order');
   assert.equal(layoutProfileControl(root, 'list').value, '运维布局');
@@ -603,7 +810,8 @@ test('dashboard profile import supports rename, overwrite and skip without cross
   api.bind({ authorized: () => true, getUser: () => user, getNodes: () => [], getSubs: () => [] });
   const root = api.mount(new Element());
   const name = layoutProfileControl(root, 'name');
-  name.value = 'Existing'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  const tags = layoutProfileControl(root, 'tags');
+  name.value = 'Existing'; name.events.input(); tags.value = 'local-only'; tags.events.input(); layoutProfileControl(root, 'save').events.click();
   const originalRaw = api.storage.get('subhub_dashboard_layout_profiles_v1:alice');
   const originalOrder = JSON.parse(originalRaw).profiles[0].order;
   const incomingOrder = [...originalOrder].reverse();
@@ -623,6 +831,7 @@ test('dashboard profile import supports rename, overwrite and skip without cross
   let entries = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice')).profiles;
   assert.deepEqual(entries.map(item => item.name), ['Existing', 'Renamed']);
   assert.deepEqual(entries[1].order, incomingOrder);
+  assert.deepEqual(entries[1].tags, [], 'legacy transfer without tags creates an untagged renamed profile');
   assert.deepEqual(entries[0].versions, [], 'rename leaves the existing conflict untouched');
 
   json.value = incoming; layoutProfileControl(root, 'import-preview').events.click();
@@ -630,6 +839,7 @@ test('dashboard profile import supports rename, overwrite and skip without cross
   entries = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice')).profiles;
   assert.deepEqual(entries.map(item => item.name), ['Existing', 'Renamed']);
   assert.deepEqual(entries[0].order, incomingOrder, 'overwrite is case-insensitive and preserves the local display name');
+  assert.deepEqual(entries[0].tags, ['local-only'], 'legacy transfer without tags preserves local profile metadata');
   assert.deepEqual(entries[0].versions[0].order, originalOrder, 'overwrite archives the previous local order');
   assert.equal(entries[0].versions[0].reason, 'import-overwrite');
 
@@ -639,9 +849,9 @@ test('dashboard profile import supports rename, overwrite and skip without cross
   layoutProfileControl(root, 'import-apply').events.click();
   const aliceSaved = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice'));
   const bobSaved = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:bob'));
-  assert.equal(aliceSaved.schema, 'subhub.dashboard-layout-profiles.v2');
+  assert.equal(aliceSaved.schema, 'subhub.dashboard-layout-profiles.v3');
   assert.deepEqual(aliceSaved.profiles, entries);
-  assert.deepEqual(bobSaved.profiles, [{ name: 'existing', order: incomingOrder, versions: [] }]);
+  assert.deepEqual(bobSaved.profiles, [{ name: 'existing', order: incomingOrder, versions: [], tags: [], favorite: false }]);
   assert.notEqual(api.storage.get('subhub_dashboard_layout_profiles_v1:bob'), bobProfilesBefore);
 });
 
@@ -702,6 +912,8 @@ test('invalid, oversized, multibyte oversized and unknown-field layout imports m
     JSON.stringify({ ...base, extra: 'rejected' }),
     JSON.stringify({ ...base, profile: { name: 'Safe', order: order.slice(1) } }),
     JSON.stringify({ ...base, profile: { name: 7, order } }),
+    JSON.stringify({ schema: 'subhub.dashboard-layout-profile-transfer.v2', version: 2,
+      profile: { name: 'Safe', order, tags: ['same', 'SAME'] } }),
     ' '.repeat(8193),
     JSON.stringify({ ...base, profile: { name: '界'.repeat(3000), order } }),
   ];

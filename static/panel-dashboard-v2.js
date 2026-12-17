@@ -6,9 +6,9 @@
   const origins = { text: ['粘贴导入', 'Paste'], url: ['链接导入', 'URL'], manual: ['手动添加', 'Manual'], subscription: ['订阅来源', 'Subscription'], restore: ['恢复', 'Restore'], sample: ['示例', 'Sample'], demo: ['示例', 'Sample'] };
   const DAY = 86400000;
   let dependencies = {}, root, heading, note, button, copyButton, content, status, resetLayoutButton, draggedWidget = null;
-  let profilePanel, profileList, profileName, profileSave, profileApply, profileUpdate, profileDelete, profileStatus;
+  let profilePanel, profileSummary, profileList, profileSearch, profileSearchStatus, profileSort, profileName, profileTags, profileSave, profileApply, profileUpdate, profileDelete, profileFavorite, profileStatus;
   let profileBatchList, profileBatchAll, profileBatchDelete, profileBatchSummary;
-  let profileJson, profileFile, profileExport, profileImportPreview, profileImportApply, profileImportRename, profileImportSkip;
+  let profileJson, profileFile, profileExport, profileShare, profileImportPreview, profileImportApply, profileImportRename, profileImportSkip;
   let profileUndo, profileRedo, profileVersionList, profileVersionCompareList, profileVersionPreviewButton, profileVersionCompareButton, profileVersionRestoreButton;
   let profilePreview, profilePreviewSummary, profilePreviewList;
   let profilePreviewTitle;
@@ -18,13 +18,17 @@
   let selectedProfileVersionPreview = false, selectedProfileVersionComparison = false, profileFileReadToken = 0, keyboardReorder = null;
   const layoutKey = 'subhub_dashboard_layout_v1';
   const layoutProfileKey = 'subhub_dashboard_layout_profiles_v1:';
-  const layoutProfileSchema = 'subhub.dashboard-layout-profiles.v2';
+  const layoutProfileSchema = 'subhub.dashboard-layout-profiles.v3';
+  const previousLayoutProfileSchema = 'subhub.dashboard-layout-profiles.v2';
   const legacyLayoutProfileSchema = 'subhub.dashboard-layout-profiles.v1';
   const layoutTransferSchema = 'subhub.dashboard-layout-profile-transfer.v1';
+  const taggedLayoutTransferSchema = 'subhub.dashboard-layout-profile-transfer.v2';
   const layoutHistoryKey = 'subhub_dashboard_layout_history_v1:';
   const layoutHistorySchema = 'subhub.dashboard-layout-history.v1';
   const layoutProfileLimit = 8;
   const layoutProfileNameLimit = 32;
+  const layoutProfileTagLimit = 6;
+  const layoutProfileTagLengthLimit = 24;
   const layoutTransferByteLimit = 8192;
   const layoutProfileStorageByteLimit = 16384;
   const layoutProfileVersionLimit = 5;
@@ -273,6 +277,82 @@
     const name = value.normalize('NFC').trim();
     return name && name.length <= layoutProfileNameLimit && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(name) ? name : '';
   }
+  function cleanProfileTags(value) {
+    if (!Array.isArray(value) || value.length > layoutProfileTagLimit) return null;
+    const tags = [];
+    const seen = new Set();
+    for (const raw of value) {
+      if (typeof raw !== 'string') return null;
+      const tag = raw.normalize('NFC').trim();
+      if (!tag || [...tag].length > layoutProfileTagLengthLimit || /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029,]/u.test(tag)) return null;
+      const key = tag.toLocaleLowerCase();
+      if (seen.has(key)) return null;
+      seen.add(key);
+      tags.push(tag);
+    }
+    return tags;
+  }
+  function parseProfileTagInput(value) {
+    if (typeof value !== 'string') return null;
+    const rawTags = value.split(',').map(tag => tag.trim()).filter(Boolean);
+    return cleanProfileTags(rawTags);
+  }
+  function profileTagsText(tags) { return (tags || []).join(', '); }
+  function profileSearchTerms(query) {
+    const input = String(query || '').normalize('NFC').trim().toLocaleLowerCase();
+    const rawTerms = [];
+    let token = '', quoted = false, escaped = false;
+    for (const character of input) {
+      if (escaped) { token += character; escaped = false; continue; }
+      if (quoted && character === '\\') { escaped = true; continue; }
+      if (character === '"') { quoted = !quoted; continue; }
+      if (/\s/u.test(character) && !quoted) {
+        if (token) rawTerms.push(token);
+        token = '';
+        continue;
+      }
+      token += character;
+    }
+    if (quoted || escaped) return null;
+    if (token) rawTerms.push(token);
+    const terms = rawTerms.map(raw => {
+      const separator = raw.indexOf(':');
+      const prefix = separator > 0 ? raw.slice(0, separator) : '';
+      const field = ['name', 'tag'].includes(prefix) ? prefix : '';
+      const value = separator > 0 ? raw.slice(separator + 1) : raw;
+      return { field, value, invalid: Boolean(field) && !value };
+    });
+    if (terms.some(term => term.invalid)) return null;
+    return terms.filter(term => term.value).map(({ field, value }) => ({ field, value }));
+  }
+  function visibleLayoutProfiles() {
+    const terms = profileSearchTerms(profileSearch?.value);
+    const matching = terms && profileEntries.filter(profile => terms.every(({ field, value }) => {
+      const haystack = field === 'tag' ? profile.tags || [] : field === 'name' ? [profile.name] : [profile.name, ...(profile.tags || [])];
+      return haystack.some(item => item.normalize('NFC').toLocaleLowerCase().includes(value));
+    }));
+    if (!matching) return [];
+    return matching.slice().sort((left, right) => Number(Boolean(right.favorite)) - Number(Boolean(left.favorite)) ||
+      (profileSort?.value === 'name'
+        ? left.name.localeCompare(right.name, english() ? 'en' : 'zh-CN', { sensitivity: 'base' })
+        : profileEntries.indexOf(left) - profileEntries.indexOf(right)));
+  }
+  function selectLayoutProfile(name) {
+    profileFileReadToken++;
+    profileList.value = visibleLayoutProfiles().some(profile => profile.name === name) ? name : '';
+    selectedProfileName = name;
+    pendingProfileDelete = '';
+    selectedProfileVersionPreview = false;
+    selectedProfileVersionComparison = false;
+    if (profileVersionList) profileVersionList.value = '';
+    if (profileVersionCompareList) profileVersionCompareList.value = 'current';
+    profileName.value = selectedProfile()?.name || '';
+    profileTags.value = profileTagsText(selectedProfile()?.tags);
+    profileStatus.textContent = selectedProfile()
+      ? text('已选择本机布局方案；可应用、更新名称/标签/顺序、收藏或删除。', 'Local layout profile selected; apply it, update its name/tags/order, favorite it, or delete it.')
+      : '';
+    renderLayoutProfileControls();
+  }
   function sameProfileOrder(first, second) {
     return validProfileOrder(first) && validProfileOrder(second) && first.every((id, index) => id === second[index]);
   }
@@ -287,7 +367,7 @@
   function copyLayoutProfile(item) {
     return { name: item.name, order: item.order.slice(), versions: (item.versions || []).map(version => ({
       order: version.order.slice(), reason: version.reason, savedAt: version.savedAt,
-    })) };
+    })), tags: (item.tags || []).slice(), favorite: item.favorite === true };
   }
   function appendLayoutProfileVersion(profile, reason) {
     const versions = (profile.versions || []).map(version => ({
@@ -302,23 +382,25 @@
     try {
       const data = JSON.parse(raw);
       const legacy = data?.schema === legacyLayoutProfileSchema && data?.version === 1;
-      const current = data?.schema === layoutProfileSchema && data?.version === 2;
+      const previous = data?.schema === previousLayoutProfileSchema && data?.version === 2;
+      const current = data?.schema === layoutProfileSchema && data?.version === 3;
       if (!record(data) || Object.keys(data).sort().join(',') !== 'profiles,schema,version' ||
-          (!legacy && !current) || (legacy && utf8ByteLength(raw) > layoutTransferByteLimit) || !Array.isArray(data.profiles) ||
+          (!legacy && !previous && !current) || (legacy && utf8ByteLength(raw) > layoutTransferByteLimit) || !Array.isArray(data.profiles) ||
           data.profiles.length > layoutProfileLimit) return null;
       const names = new Set();
       const profiles = [];
       for (const item of data.profiles) {
         const name = cleanProfileName(item?.name);
-        const expectedKeys = legacy ? 'name,order' : 'name,order,versions';
+        const expectedKeys = legacy ? 'name,order' : previous ? 'name,order,versions' : 'favorite,name,order,tags,versions';
         if (!record(item) || Object.keys(item).sort().join(',') !== expectedKeys || !name || name !== item.name ||
             names.has(name.toLocaleLowerCase()) || !validProfileOrder(item.order)) return null;
         const versions = legacy ? [] : item.versions;
         if (!Array.isArray(versions) || versions.length > layoutProfileVersionLimit) return null;
         const parsedVersions = versions.map(parseProfileVersion);
-        if (parsedVersions.some(version => !version)) return null;
+        const tags = current ? cleanProfileTags(item.tags) : [];
+        if (parsedVersions.some(version => !version) || !tags || (current && typeof item.favorite !== 'boolean')) return null;
         names.add(name.toLocaleLowerCase());
-        profiles.push({ name, order: item.order.slice(), versions: parsedVersions });
+        profiles.push({ name, order: item.order.slice(), versions: parsedVersions, tags, favorite: current && item.favorite });
       }
       return profiles;
     } catch { return null; }
@@ -336,11 +418,14 @@
     try {
       const data = JSON.parse(raw);
       if (!record(data) || Object.keys(data).sort().join(',') !== 'profile,schema,version' ||
-          data.schema !== layoutTransferSchema || data.version !== 1 || !record(data.profile) ||
-          Object.keys(data.profile).sort().join(',') !== 'name,order') return null;
+          ![layoutTransferSchema, taggedLayoutTransferSchema].includes(data.schema) ||
+          data.version !== (data.schema === layoutTransferSchema ? 1 : 2) || !record(data.profile)) return null;
+      const legacy = data.schema === layoutTransferSchema;
+      if (Object.keys(data.profile).sort().join(',') !== (legacy ? 'name,order' : 'name,order,tags')) return null;
       const name = cleanProfileName(data.profile.name);
-      if (!name || name !== data.profile.name || !validProfileOrder(data.profile.order)) return null;
-      return { name, order: data.profile.order.slice() };
+      const tags = legacy ? null : cleanProfileTags(data.profile.tags);
+      if (!name || name !== data.profile.name || !validProfileOrder(data.profile.order) || (!legacy && !tags)) return null;
+      return { name, order: data.profile.order.slice(), tags };
     } catch { return null; }
   }
   function currentProfileOwner() {
@@ -520,9 +605,10 @@
     const preserveDeleteFocus = active === profileBatchDelete;
     const preserveListFocus = profileBatchList.contains(active);
     const focusName = preserveListFocus ? active?.dataset?.dashboardLayoutProfileName : '';
+    const visible = visibleLayoutProfiles();
     profileBatchInputs = new Map();
     profileBatchList.replaceChildren();
-    for (const profile of profileEntries) {
+    for (const profile of visible) {
       const item = create('label', undefined, 'panel-dashboard-v2-profile-batch-item');
       const checkbox = create('input');
       checkbox.type = 'checkbox';
@@ -539,23 +625,28 @@
         profileBatchInputs.get(profile.name)?.focus?.({ preventScroll: true });
       });
       profileBatchInputs.set(profile.name, checkbox);
-      item.append(checkbox, create('span', profile.name));
+      item.append(checkbox, create('span', profile.favorite ? `★ ${profile.name}` : profile.name));
       profileBatchList.appendChild(item);
     }
     const selectedNames = profileEntries.filter(profile => selectedBatchProfiles.has(profile.name)).map(profile => profile.name);
+    const selectedVisible = visible.filter(profile => selectedBatchProfiles.has(profile.name));
     const signature = layoutProfileSelectionSignature(selectedNames);
-    profileBatchAll.checked = profileEntries.length > 0 && selectedNames.length === profileEntries.length;
-    profileBatchAll.indeterminate = selectedNames.length > 0 && selectedNames.length < profileEntries.length;
-    profileBatchAll.disabled = locked || profileEntries.length === 0;
+    profileBatchAll.checked = visible.length > 0 && selectedVisible.length === visible.length;
+    profileBatchAll.indeterminate = selectedVisible.length > 0 && selectedVisible.length < visible.length;
+    profileBatchAll.disabled = locked || visible.length === 0;
     profileBatchDelete.disabled = locked || selectedNames.length === 0;
     profileBatchDelete.textContent = pendingProfileBatchDelete && pendingProfileBatchDelete === signature
       ? text(`再次确认删除 ${selectedNames.length} 份方案`, `Confirm deleting ${selectedNames.length} profiles`)
       : text(`批量删除所选方案（${selectedNames.length}）`, `Delete selected profiles (${selectedNames.length})`);
-    profileBatchSummary.textContent = text(`已选择 ${selectedNames.length} / ${profileEntries.length} 份方案；批量删除会二次确认，且不会改变当前看板。`,
-      `${selectedNames.length} of ${profileEntries.length} profiles selected. Batch deletion requires confirmation and does not change the live dashboard.`);
+    profileBatchSummary.textContent = visible.length === profileEntries.length
+      ? text(`已选择 ${selectedNames.length} / ${profileEntries.length} 份方案；批量删除会二次确认，且不会改变当前看板。`,
+        `${selectedNames.length} of ${profileEntries.length} profiles selected. Batch deletion requires confirmation and does not change the live dashboard.`)
+      : text(`已选择 ${selectedNames.length} 份方案（${selectedVisible.length} 份匹配当前搜索，列表显示 ${visible.length} / ${profileEntries.length}）；隐藏选择仍会计入批量操作。`,
+        `${selectedNames.length} profiles selected (${selectedVisible.length} match this search; showing ${visible.length} of ${profileEntries.length}); hidden selections remain included in batch actions.`);
     if (preserveAllFocus) profileBatchAll.focus?.({ preventScroll: true });
     else if (preserveDeleteFocus && !profileBatchDelete.disabled) profileBatchDelete.focus?.({ preventScroll: true });
     else if (preserveListFocus && focusName && profileBatchInputs.has(focusName)) profileBatchInputs.get(focusName).focus?.({ preventScroll: true });
+    else if (preserveListFocus) profileSearch.focus?.({ preventScroll: true });
     else if (preserveDeleteFocus) profileList.focus?.({ preventScroll: true });
   }
   function renderLayoutProfilePreview() {
@@ -634,20 +725,32 @@
   function renderLayoutProfileControls(message) {
     if (!profileList) return;
     const owner = profileOwner && profileOwner === currentProfileOwner();
+    const active = document.activeElement;
+    const activeControl = active?.dataset?.dashboardLayoutProfile || '';
     const selectedName = profileList.value || selectedProfileName;
     const selectedVersionIndex = profileVersionList?.value;
     const selectedCompareValue = profileVersionCompareList?.value || 'current';
     const placeholder = create('option', text('选择本机布局方案', 'Choose a local layout profile'));
     placeholder.value = '';
     profileList.replaceChildren(placeholder);
-    for (const item of profileEntries) {
-      const option = create('option', item.name);
+    for (const item of visibleLayoutProfiles()) {
+      const option = create('option', item.favorite ? `★ ${item.name}` : item.name);
       option.value = item.name;
       profileList.appendChild(option);
     }
-    profileList.value = profileEntries.some(item => item.name === selectedName) ? selectedName : '';
-    selectedProfileName = profileList.value;
+    profileList.value = visibleLayoutProfiles().some(item => item.name === selectedName) ? selectedName : '';
+    if (profileList.value) selectedProfileName = profileList.value;
     const selected = selectedProfile();
+    profileSearch.disabled = !owner || profileSnapshot === undefined;
+    profileSort.disabled = !owner || profileSnapshot === undefined;
+    const searchResults = visibleLayoutProfiles();
+    profileSearchStatus.textContent = searchResults.length
+      ? text(`匹配 ${searchResults.length} / ${profileEntries.length} 份方案；可用 name:名称 或 tag:标签限定搜索。按 / 聚焦，Enter 选首项，向下键进入列表。`,
+        `${searchResults.length} of ${profileEntries.length} profiles match; use name: or tag: to narrow the search. Press / to focus, Enter to select the first result, or Arrow Down to open the list.`)
+      : profileEntries.length
+        ? text(`没有匹配“${profileSearch.value.trim()}”的方案；可清除搜索恢复全部方案。`,
+          `No profiles match “${profileSearch.value.trim()}”. Clear the search to show all profiles.`)
+        : text('尚无布局方案；保存一份方案后可搜索名称或标签。', 'No layout profiles yet. Save one to search by name or tag.');
     const versionPlaceholder = create('option', text('选择历史版本', 'Choose a saved version'));
     versionPlaceholder.value = '';
     profileVersionList.replaceChildren(versionPlaceholder);
@@ -677,12 +780,17 @@
     const draftName = cleanProfileName(profileName.value);
     profileList.disabled = !owner || profileSnapshot === undefined;
     profileName.disabled = locked;
-    profileSave.disabled = locked || !draftName || profileEntries.length >= layoutProfileLimit ||
+    profileTags.disabled = locked;
+    const draftTags = parseProfileTagInput(profileTags.value);
+    profileSave.disabled = locked || !draftName || !draftTags || profileEntries.length >= layoutProfileLimit ||
       profileEntries.some(item => item.name.toLocaleLowerCase() === draftName.toLocaleLowerCase());
     profileApply.disabled = locked || !selected || selectedProfileVersionPreview || selectedProfileVersionComparison;
-    profileUpdate.disabled = locked || !selected || !draftName ||
+    profileUpdate.disabled = locked || !selected || !draftName || !draftTags ||
       profileEntries.some(item => item !== selected && item.name.toLocaleLowerCase() === draftName.toLocaleLowerCase());
     profileDelete.disabled = locked || !selected;
+    profileFavorite.disabled = locked || !selected;
+    profileFavorite.textContent = selected?.favorite
+      ? text('取消收藏置顶', 'Remove favorite pin') : text('收藏置顶', 'Favorite and pin');
     if (pendingProfileDelete && pendingProfileDelete !== selected?.name) pendingProfileDelete = '';
     profileDelete.textContent = pendingProfileDelete
       ? text(`再次确认删除“${pendingProfileDelete}”`, `Confirm deleting “${pendingProfileDelete}”`)
@@ -707,11 +815,18 @@
     profileImportRename.disabled = locked || !stagedProfileImport || profileEntries.length >= layoutProfileLimit || !importName ||
       profileEntries.some(item => item.name.toLocaleLowerCase() === importName.toLocaleLowerCase());
     profileImportSkip.disabled = !stagedProfileImport;
+    profileShare.disabled = locked || !selected;
     profileImportApply.textContent = stagedDuplicate
       ? text('覆盖同名并导入', 'Overwrite matching profile') : text('导入方案', 'Import profile');
     profileStatus.textContent = message || profileStatus.textContent || '';
     renderLayoutProfileBatchControls(locked);
     renderLayoutProfilePreview();
+    if (activeControl && activeControl !== 'list' && activeControl !== 'batch-item' && activeControl !== 'batch-all' && activeControl !== 'batch-delete') {
+      const focusTargets = { search: profileSearch, sort: profileSort, name: profileName, tags: profileTags, export: profileExport, share: profileShare,
+        'import-preview': profileImportPreview, 'import-apply': profileImportApply, 'import-rename': profileImportRename,
+        'import-skip': profileImportSkip, 'version-list': profileVersionList, 'version-compare-list': profileVersionCompareList };
+      focusTargets[activeControl]?.focus?.({ preventScroll: true });
+    } else if (activeControl === 'list' && active === profileList) profileList.focus?.({ preventScroll: true });
   }
   function readLayoutProfiles(message = '') {
     const owner = profileOwner;
@@ -764,6 +879,9 @@
     selectedBatchProfiles.clear();
     profileWriteBlocked = false;
     profileName.value = '';
+    profileSearch.value = '';
+    profileSort.value = 'saved';
+    profileTags.value = '';
     if (profileJson) profileJson.value = '';
     if (profileFile) profileFile.value = '';
     profileStatus.textContent = '';
@@ -805,7 +923,7 @@
   }
   function writeLayoutProfiles(next, selectedName, message, options = {}) {
     if (!profileStorageUnchanged()) return false;
-    const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 2, profiles: next.map(copyLayoutProfile) });
+    const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 3, profiles: next.map(copyLayoutProfile) });
     const parsed = utf8ByteLength(serialized) <= layoutProfileStorageByteLimit ? parseLayoutProfiles(serialized) : null;
     if (!parsed) {
       profileStatus.textContent = text('布局方案无效或超出本机容量限制；原存档未更改。', 'Layout profiles are invalid or exceed the local storage limit; the original was not changed.');
@@ -817,6 +935,8 @@
       profileSnapshot = serialized;
       selectedProfileName = selectedName;
       profileList.value = selectedName;
+      profileName.value = parsed.find(item => item.name === selectedName)?.name || '';
+      profileTags.value = profileTagsText(parsed.find(item => item.name === selectedName)?.tags);
       pendingProfileDelete = '';
       pendingProfileBatchDelete = '';
       if (options.clearBatchSelection) selectedBatchProfiles.clear();
@@ -839,12 +959,15 @@
     if (!profileStorageUnchanged()) return;
     const name = cleanProfileName(profileName.value);
     if (!name) { profileStatus.textContent = text('方案名称需为 1–32 个可见字符。', 'Profile name must contain 1–32 visible characters.'); return; }
+    const tags = parseProfileTagInput(profileTags.value);
+    if (!tags) { profileStatus.textContent = text(`标签最多 ${layoutProfileTagLimit} 个，每个最多 ${layoutProfileTagLengthLimit} 个字符，且不能重复。`,
+      `Use at most ${layoutProfileTagLimit} tags of up to ${layoutProfileTagLengthLimit} characters each; duplicates are not allowed.`); return; }
     if (profileEntries.length >= layoutProfileLimit) { profileStatus.textContent = text('最多保存 8 份本机布局方案。', 'Up to 8 local layout profiles can be saved.'); return; }
     if (profileEntries.some(item => item.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
       profileStatus.textContent = text('布局方案名称已存在；选择该方案并使用“更新”覆盖顺序。', 'That profile name already exists; select it and use Update to replace its order.');
       return;
     }
-    writeLayoutProfiles([...profileEntries.map(copyLayoutProfile), { name, order: currentLayoutOrder(), versions: [] }], name,
+    writeLayoutProfiles([...profileEntries.map(copyLayoutProfile), { name, order: currentLayoutOrder(), versions: [], tags, favorite: false }], name,
       text(`已保存“${name}”布局方案。`, `Saved layout profile “${name}”.`));
   }
   function applyLayoutProfile() {
@@ -879,8 +1002,8 @@
       profileStatus.textContent = text('请先选择要导出的布局方案。', 'Select a layout profile to export.');
       return false;
     }
-    const serialized = JSON.stringify({ schema: layoutTransferSchema, version: 1,
-      profile: { name: selected.name, order: selected.order.slice() } }, null, 2);
+    const serialized = JSON.stringify({ schema: taggedLayoutTransferSchema, version: 2,
+      profile: { name: selected.name, order: selected.order.slice(), tags: (selected.tags || []).slice() } }, null, 2);
     if (utf8ByteLength(serialized) > layoutTransferByteLimit) {
       profileStatus.textContent = text('导出内容超出 8 KiB 上限；未生成文件。', 'Export exceeds the 8 KiB limit; no file was created.');
       return false;
@@ -899,6 +1022,39 @@
       `Exported layout JSON for “${selected.name}”; copy it from the text box or use the downloaded file.`);
     return true;
   }
+  async function shareLayoutProfile() {
+    profileFileReadToken++;
+    if (!profileStorageUnchanged()) { renderLayoutProfileControls(); return false; }
+    const selected = selectedProfile();
+    if (!selected) {
+      profileStatus.textContent = text('请先选择要分享的布局方案。', 'Select a layout profile to share.');
+      return false;
+    }
+    const serialized = JSON.stringify({ schema: taggedLayoutTransferSchema, version: 2,
+      profile: { name: selected.name, order: selected.order.slice(), tags: (selected.tags || []).slice() } }, null, 2);
+    if (utf8ByteLength(serialized) > layoutTransferByteLimit) {
+      profileStatus.textContent = text('分享内容超出 8 KiB 上限；没有复制。', 'Share data exceeds the 8 KiB limit; nothing was copied.');
+      return false;
+    }
+    profileJson.value = serialized;
+    const owner = profileOwner, name = selected.name;
+    try {
+      const writeText = globalThis.navigator?.clipboard?.writeText;
+      if (typeof writeText !== 'function') throw new Error('clipboard unavailable');
+      await writeText.call(globalThis.navigator.clipboard, serialized);
+      if (owner !== profileOwner || owner !== currentProfileOwner()) return false;
+      profileStatus.textContent = text(`已复制“${name}”的分享 JSON；内容包含方案名、组件顺序和标签，不含账号或面板数据。`,
+        `Copied the share JSON for “${name}”; it contains the profile name, widget order, and tags, not account or dashboard data.`);
+      return true;
+    } catch {
+      if (owner !== profileOwner || owner !== currentProfileOwner()) return false;
+      profileJson.focus?.({ preventScroll: true });
+      profileJson.select?.();
+      profileStatus.textContent = text('剪贴板不可用；分享 JSON 已填入文本框并选中，可手动复制。',
+        'Clipboard access is unavailable; the share JSON is selected in the text box for manual copying.');
+      return false;
+    }
+  }
   function previewLayoutProfileImport() {
     profileFileReadToken++;
     stagedProfileImport = null;
@@ -914,6 +1070,7 @@
     }
     stagedProfileImport = imported;
     profileName.value = imported.name;
+    profileTags.value = profileTagsText(imported.tags);
     profileStatus.textContent = text(`已预览“${imported.name}”；确认覆盖、另存为新名称或跳过前不会写入。`,
       `Previewing “${imported.name}”; nothing is written until you overwrite, rename, or skip.`);
     renderLayoutProfileControls();
@@ -993,8 +1150,9 @@
         const existing = next[duplicateIndex];
         const versions = sameProfileOrder(existing.order, imported.order) ? existing.versions
           : appendLayoutProfileVersion(existing, 'import-overwrite');
-        next[duplicateIndex] = { name, order: imported.order.slice(), versions };
-      } else next.push({ name, order: imported.order.slice(), versions: [] });
+        next[duplicateIndex] = { name, order: imported.order.slice(), versions,
+          tags: (imported.tags === null ? existing.tags : imported.tags).slice(), favorite: existing.favorite === true };
+      } else next.push({ name, order: imported.order.slice(), versions: [], tags: (imported.tags || []).slice(), favorite: false });
     } else if (action === 'rename') {
       name = cleanProfileName(profileName.value);
       if (!name) {
@@ -1010,11 +1168,11 @@
         profileStatus.textContent = text('本机方案已达 8 份上限；请先删除一份。', 'The local profile limit of 8 is reached; delete one first.');
         return false;
       }
-      next.push({ name, order: imported.order.slice(), versions: [] });
+      next.push({ name, order: imported.order.slice(), versions: [], tags: (imported.tags || []).slice(), favorite: false });
     } else return false;
     if (next.length > layoutProfileLimit) return false;
     const selected = next.find(item => item.name === name);
-    const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 2, profiles: next });
+    const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 3, profiles: next });
     if (!selected || utf8ByteLength(serialized) > layoutProfileStorageByteLimit || parseLayoutProfiles(serialized) === null) {
       profileStatus.textContent = text('导入结果超出本机容量或格式限制；原存档未更改。',
         'The imported result exceeds local storage limits or has an invalid format; the archive was not changed.');
@@ -1085,6 +1243,9 @@
     if (!selected) return;
     const name = cleanProfileName(profileName.value);
     if (!name) { profileStatus.textContent = text('方案名称需为 1–32 个可见字符。', 'Profile name must contain 1–32 visible characters.'); return; }
+    const tags = parseProfileTagInput(profileTags.value);
+    if (!tags) { profileStatus.textContent = text(`标签最多 ${layoutProfileTagLimit} 个，每个最多 ${layoutProfileTagLengthLimit} 个字符，且不能重复。`,
+      `Use at most ${layoutProfileTagLimit} tags of up to ${layoutProfileTagLengthLimit} characters each; duplicates are not allowed.`); return; }
     if (profileEntries.some(item => item !== selected && item.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
       profileStatus.textContent = text('另一个布局方案已使用该名称。', 'Another layout profile already uses that name.');
       return;
@@ -1092,8 +1253,21 @@
     const order = currentLayoutOrder();
     const versions = sameProfileOrder(selected.order, order) ? selected.versions.map(version => ({ ...version, order: version.order.slice() }))
       : appendLayoutProfileVersion(selected, 'update');
-    const next = profileEntries.map(item => item === selected ? { name, order, versions } : copyLayoutProfile(item));
-    writeLayoutProfiles(next, name, text(`已更新“${name}”的名称和当前顺序。`, `Updated the name and current order for “${name}”.`));
+    const next = profileEntries.map(item => item === selected ? { name, order, versions, tags, favorite: item.favorite === true } : copyLayoutProfile(item));
+    writeLayoutProfiles(next, name, text(`已更新“${name}”的名称、标签和当前顺序。`, `Updated the name, tags, and current order for “${name}”.`));
+  }
+  function toggleLayoutProfileFavorite() {
+    if (!profileStorageUnchanged()) { renderLayoutProfileControls(); return false; }
+    const selected = selectedProfile();
+    if (!selected) return false;
+    const favorite = !selected.favorite;
+    const next = profileEntries.map(item => item === selected ? { ...copyLayoutProfile(item), favorite } : copyLayoutProfile(item));
+    const message = favorite
+      ? text(`已收藏“${selected.name}”；它会置顶显示。`, `Favorited “${selected.name}”; it is pinned to the top.`)
+      : text(`已取消收藏“${selected.name}”。`, `Removed the favorite pin from “${selected.name}”.`);
+    if (!writeLayoutProfiles(next, selected.name, message)) return false;
+    profileFavorite.focus?.({ preventScroll: true });
+    return true;
   }
   function deleteLayoutProfile() {
     if (!profileStorageUnchanged()) return;
@@ -1467,6 +1641,12 @@
       profileList.replaceChildren(placeholder);
       profileList.value = '';
       profileList.disabled = true;
+      profileSearch.value = '';
+      profileSearch.disabled = true;
+      profileSort.value = 'saved';
+      profileSort.disabled = true;
+      profileTags.value = '';
+      profileTags.disabled = true;
       profileName.value = '';
       profileName.disabled = true;
       profileStatus.textContent = '';
@@ -1475,6 +1655,7 @@
       profileJson.value = '';
       profileFile.value = ''; profileFile.disabled = true;
       profileExport.disabled = profileImportPreview.disabled = profileImportApply.disabled = profileImportRename.disabled = profileImportSkip.disabled = true;
+      profileShare.disabled = profileFavorite.disabled = true;
       profileVersionList.disabled = profileVersionCompareList.disabled = profileVersionPreviewButton.disabled = profileVersionCompareButton.disabled = profileVersionRestoreButton.disabled = true;
       profileVersionCompareList.value = 'current';
       profileBatchAll.checked = false;
@@ -1525,10 +1706,34 @@
     root.appendChild(resetLayoutButton);
     resetLayoutButton.textContent = text('恢复默认看板顺序', 'Reset dashboard order');
     profilePanel = create('details', undefined, 'panel-dashboard-v2-profiles');
-    const profileSummary = create('summary', text('本机布局方案', 'Local layout profiles'));
-    const profileHelp = create('p', text(`按账号保存最多 8 份组件顺序；每份方案保留最近 ${layoutProfileVersionLimit} 个旧顺序。不包含节点数据或当前筛选；恢复历史版本只修改方案，需单独应用到看板。`,
-      `Save up to 8 widget orders per account, with ${layoutProfileVersionLimit} prior orders per profile. Profiles omit node data and filters; restoring a version edits the profile only and must be applied separately.`));
+    profileSummary = create('summary', text('本机布局方案', 'Local layout profiles'));
+    const profileHelp = create('p', text(`按账号保存最多 8 份组件顺序，可用标签、名称搜索和收藏置顶；按 / 聚焦搜索，Enter 选择首项，Escape 清空或关闭。不包含节点数据或当前筛选；恢复历史版本只修改方案，需单独应用到看板。`,
+      `Save up to 8 widget orders per account with tags, search, and favorite pins. Press / to search, Enter to choose the first result, and Escape to clear or close. Profiles omit node data and filters; restoring a version edits the profile only and must be applied separately.`));
     const profileControls = create('div', undefined, 'panel-dashboard-v2-profile-controls');
+    const profileSearchLabel = create('label', text('搜索方案名称或标签', 'Search profile names or tags'));
+    profileSearch = create('input'); profileSearch.type = 'search'; profileSearch.autocomplete = 'off';
+    profileSearch.value = '';
+    profileSearch.dataset.dashboardLayoutProfile = 'search';
+    profileSearch.setAttribute('aria-label', text('搜索布局方案名称或标签', 'Search layout profile names or tags'));
+    profileSearch.setAttribute('aria-keyshortcuts', '/ Escape ArrowDown Enter');
+    profileSearchLabel.appendChild(profileSearch);
+    profileSearchStatus = create('p', undefined, 'panel-dashboard-v2-profile-search-status');
+    profileSearchStatus.dataset.dashboardLayoutProfile = 'search-status';
+    profileSearchStatus.setAttribute('role', 'status'); profileSearchStatus.setAttribute('aria-live', 'polite'); profileSearchStatus.setAttribute('aria-atomic', 'true');
+    profileSearchStatus.id = 'panel-dashboard-v2-profile-search-status';
+    profileSearch.setAttribute('aria-describedby', profileSearchStatus.id);
+    const profileSortLabel = create('label', text('排序方式', 'Sort profiles'));
+    profileSort = create('select'); profileSort.value = 'saved'; profileSort.dataset.dashboardLayoutProfile = 'sort';
+    profileSort.setAttribute('aria-label', text('布局方案排序方式；收藏项始终置顶', 'Sort layout profiles; favorites always stay pinned'));
+    [['saved', '保存顺序', 'Saved order'], ['name', '名称 A–Z', 'Name A–Z']].forEach(([value, zh, en]) => {
+      const option = create('option', label([zh, en])); option.value = value; profileSort.appendChild(option);
+    });
+    profileSort.addEventListener('change', () => {
+      renderLayoutProfileControls();
+      profileSort.focus?.({ preventScroll: true });
+    });
+    profileSortLabel.appendChild(profileSort);
+    profileControls.append(profileSearchLabel, profileSortLabel, profileSearchStatus);
     const profileListLabel = create('label', text('选择布局方案', 'Select layout profile'));
     profileList = create('select');
     profileList.dataset.dashboardLayoutProfile = 'list';
@@ -1543,7 +1748,13 @@
     profileName.dataset.dashboardLayoutProfile = 'name';
     profileName.setAttribute('aria-label', text('仪表盘布局方案名称', 'Dashboard layout profile name'));
     profileNameLabel.appendChild(profileName);
-    profileControls.append(profileListLabel, profileNameLabel);
+    const profileTagsLabel = create('label', text(`方案标签（逗号分隔，最多 ${layoutProfileTagLimit} 个）`, `Profile tags (comma-separated, up to ${layoutProfileTagLimit})`));
+    profileTags = create('input'); profileTags.type = 'text'; profileTags.maxLength = layoutProfileTagLimit * (layoutProfileTagLengthLimit + 1);
+    profileTags.value = '';
+    profileTags.autocomplete = 'off'; profileTags.dataset.dashboardLayoutProfile = 'tags';
+    profileTags.setAttribute('aria-label', text('布局方案标签，以逗号分隔', 'Layout profile tags, separated by commas'));
+    profileTagsLabel.appendChild(profileTags);
+    profileControls.append(profileListLabel, profileNameLabel, profileTagsLabel);
     const profileBatchPanel = create('section', undefined, 'panel-dashboard-v2-profile-batch');
     profileBatchPanel.setAttribute('role', 'group');
     profileBatchPanel.setAttribute('aria-labelledby', 'panel-dashboard-v2-profile-batch-title');
@@ -1576,30 +1787,63 @@
     profileBatchActions.appendChild(profileBatchDelete);
     profileBatchPanel.appendChild(profileBatchActions);
     profileBatchAll.addEventListener('change', () => {
-      selectedBatchProfiles = profileBatchAll.checked ? new Set(profileEntries.map(profile => profile.name)) : new Set();
+      const visibleNames = visibleLayoutProfiles().map(profile => profile.name);
+      for (const name of visibleNames) {
+        if (profileBatchAll.checked) selectedBatchProfiles.add(name);
+        else selectedBatchProfiles.delete(name);
+      }
       pendingProfileBatchDelete = '';
       renderLayoutProfileControls();
       profileBatchAll.focus?.({ preventScroll: true });
     });
     profileList.addEventListener('change', () => {
-      profileFileReadToken++;
-      selectedProfileName = profileList.value;
-      pendingProfileDelete = '';
-      selectedProfileVersionPreview = false;
-      selectedProfileVersionComparison = false;
-      profileVersionList.value = '';
-      profileVersionCompareList.value = 'current';
-      profileName.value = selectedProfile()?.name || '';
-      profileStatus.textContent = selectedProfile()
-        ? text('已选择本机布局方案；可应用、更新名称/顺序或删除。', 'Local layout profile selected; apply it, update its name/order or delete it.')
-        : '';
-      renderLayoutProfileControls();
+      selectLayoutProfile(profileList.value);
       profileList.focus?.({ preventScroll: true });
+    });
+    profileSearch.addEventListener('input', () => {
+      pendingProfileBatchDelete = '';
+      pendingProfileDelete = '';
+      renderLayoutProfileControls();
+      profileSearch.focus?.({ preventScroll: true });
+    });
+    profileSearch.addEventListener('keydown', event => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape') {
+        event.preventDefault?.();
+        if (profileSearch.value) {
+          profileSearch.value = '';
+          pendingProfileBatchDelete = '';
+          pendingProfileDelete = '';
+          renderLayoutProfileControls();
+          profileSearch.focus?.({ preventScroll: true });
+        } else {
+          profilePanel.open = false;
+          profileSummary.focus?.({ preventScroll: true });
+        }
+        return;
+      }
+      if (event.key !== 'ArrowDown' && event.key !== 'Enter' && event.key !== 'ArrowUp') return;
+      const matches = visibleLayoutProfiles();
+      if (!matches.length) return;
+      event.preventDefault?.();
+      const choice = event.key === 'ArrowUp' ? matches.at(-1) : matches[0];
+      selectLayoutProfile(choice.name);
+      if (event.key === 'Enter') profileApply.focus?.({ preventScroll: true });
+      else profileList.focus?.({ preventScroll: true });
+    });
+    profilePanel.addEventListener('keydown', event => {
+      if (event.isComposing || event.keyCode === 229 || event.key !== '/') return;
+      const tagName = String(event.target?.tagName || '').toLowerCase();
+      if (['input', 'textarea', 'select', 'button'].includes(tagName)) return;
+      event.preventDefault?.();
+      profilePanel.open = true;
+      profileSearch.focus?.({ preventScroll: true });
     });
     profileName.addEventListener('input', () => {
       profileFileReadToken++;
       renderLayoutProfileControls();
     });
+    profileTags.addEventListener('input', () => renderLayoutProfileControls());
     profileVersionList = create('select');
     profileVersionList.dataset.dashboardLayoutProfile = 'version-list';
     profileVersionList.setAttribute('aria-label', text('所选布局方案的历史版本', 'Saved versions of the selected layout profile'));
@@ -1622,7 +1866,7 @@
       action.type = 'button'; action.dataset.dashboardLayoutProfile = kind;
       action.addEventListener('click', kind === 'save' ? saveLayoutProfile : kind === 'apply' ? applyLayoutProfile :
         kind === 'update' ? updateLayoutProfile : kind === 'delete' ? deleteLayoutProfile :
-          kind === 'undo' ? undoLayoutProfile : redoLayoutProfile);
+          kind === 'undo' ? undoLayoutProfile : kind === 'favorite' ? toggleLayoutProfileFavorite : redoLayoutProfile);
       profileControls.appendChild(action);
       return action;
     };
@@ -1630,6 +1874,7 @@
     profileApply = profileAction('apply', '应用所选方案', 'Apply selected profile');
     profileUpdate = profileAction('update', '更新名称/顺序', 'Update name/order');
     profileDelete = profileAction('delete', '删除所选方案', 'Delete selected profile');
+    profileFavorite = profileAction('favorite', '收藏置顶', 'Favorite and pin');
     profileUndo = profileAction('undo', '撤销应用', 'Undo apply');
     profileRedo = profileAction('redo', '重做应用', 'Redo apply');
     const versionPanel = create('section', undefined, 'panel-dashboard-v2-profile-versions');
@@ -1660,8 +1905,8 @@
     versionPanel.appendChild(versionActions);
     const profileTransfer = create('section', undefined, 'panel-dashboard-v2-profile-transfer');
     profileTransfer.appendChild(create('h3', text('JSON 导入 / 导出', 'JSON import / export')));
-    profileTransfer.appendChild(create('p', text('一次传输一份方案；导出不含账号、节点或来源数据。导入仅接受白名单字段和完整组件顺序，UTF-8 上限 8 KiB。',
-      'Transfer one profile at a time. Exports omit account, node, and source data. Imports accept only allowlisted fields and a complete widget order, up to 8 KiB UTF-8.')));
+    profileTransfer.appendChild(create('p', text('分享或导出单份方案时包含方案名、标签和完整组件顺序，不含账号、节点、来源或历史版本。JSON 使用字段白名单且上限 8 KiB；剪贴板不可用时可手动复制文本框内容。',
+      'Share or export one profile at a time with its name, tags, and complete widget order; account, node, source, and version history data are excluded. JSON uses an allowlist and an 8 KiB limit. Copy from the text box if clipboard access is unavailable.')));
     const profileJsonLabel = create('label', text('布局方案 JSON', 'Layout profile JSON'));
     profileJson = create('textarea'); profileJson.rows = 8; profileJson.maxLength = layoutTransferByteLimit;
     profileJson.dataset.dashboardLayoutProfile = 'json';
@@ -1689,6 +1934,7 @@
       return action;
     };
     profileExport = transferAction('export', '导出所选方案 JSON', 'Export selected profile JSON', exportLayoutProfile);
+    profileShare = transferAction('share', '复制分享 JSON', 'Copy share JSON', () => { void shareLayoutProfile(); });
     profileImportPreview = transferAction('import-preview', '预览导入差异', 'Preview import changes', previewLayoutProfileImport);
     profileImportApply = transferAction('import-apply', '导入方案', 'Import profile', () => finishLayoutProfileImport('overwrite'));
     profileImportRename = transferAction('import-rename', '以新名称导入', 'Import with a new name', () => finishLayoutProfileImport('rename'));
@@ -1708,7 +1954,7 @@
     profilePreviewList = create('ol', undefined, 'panel-dashboard-v2-profile-preview-list');
     profilePreviewList.setAttribute('aria-label', text('组件当前位置与应用后位置', 'Current and applied widget positions'));
     profilePreview.append(profilePreviewTitle, profilePreviewSummary, profilePreviewList);
-    profileList.disabled = profileName.disabled = true;
+    profileList.disabled = profileSearch.disabled = profileSort.disabled = profileName.disabled = profileTags.disabled = true;
     profileSave.disabled = profileApply.disabled = profileUpdate.disabled = profileDelete.disabled = true;
     profileStatus = create('p', undefined, 'panel-dashboard-v2-profile-status');
     profileStatus.dataset.dashboardLayoutProfile = 'status';
