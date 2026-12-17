@@ -3,6 +3,7 @@ import test from 'node:test';
 import { API_RATE_LIMITS } from '../src/api-rate-limits.ts';
 import { captureApiRateLimitReport, type ApiRateLimitReportEntry } from '../src/api-rate-limit-reports.ts';
 import { evaluateApiRateLimitAlerts, normalizeApiRateLimitAlertConfig, parseApiRateLimitAlertHistoryQuery,
+  parseApiRateLimitAlertEscalationReportQuery, apiRateLimitAlertEscalationReport,
   queryApiRateLimitAlertHistory, readApiRateLimitAlertConfig, readApiRateLimitAlertState,
   updateApiRateLimitAlertConfig } from '../src/api-rate-limit-alerts.ts';
 
@@ -56,6 +57,17 @@ test('alert configuration validates bounded thresholds and commits only with cur
   assert.throws(() => normalizeApiRateLimitAlertConfig(config([rule({ warning: thresholds({ utilizationPercent: 80 }),
     critical: thresholds({ utilizationPercent: 70 }), recovery: thresholds({ utilizationPercent: 50 }) })])), /低于触发阈值/);
   assert.equal(readApiRateLimitAlertConfig({ version: 1, revision: 1, config: { enabled: true, rules: [{}] } }).degraded, true);
+});
+
+test('alert silence accepts at most thirty future days', () => {
+  const boundary = now + 30 * 86_400_000;
+  const accepted = updateApiRateLimitAlertConfig(null, { action: 'configure', expectedRevision: 0,
+    config: config([rule({ silenceUntil: boundary })]) }, now);
+  assert.equal(accepted.state.config.rules[0].silenceUntil, boundary);
+  assert.throws(() => updateApiRateLimitAlertConfig(null, { action: 'configure', expectedRevision: 0,
+    config: config([rule({ silenceUntil: boundary + 1 })]) }, now), /最多 30 日/);
+  assert.throws(() => updateApiRateLimitAlertConfig(null, { action: 'configure', expectedRevision: 0,
+    config: config([rule({ silenceUntil: now + 31 * 86_400_000 })]) }, now), /最多 30 日/);
 });
 
 test('new snapshots open once, escalate only at critical threshold and persist across restarts', () => {
@@ -165,4 +177,83 @@ test('history filters and pagination are strict and retain a bounded restart-saf
   assert.equal(restored.state.sequence, 3);
   assert.equal(restored.state.history.at(-1)?.kind, 'recovered');
   assert.ok(API_RATE_LIMITS[category].global > 0);
+});
+
+test('legacy alert rules and history remain readable after silence and delivery fields are introduced', () => {
+  const legacyConfig = { version: 1, revision: 4, config: config([rule()]) };
+  const configRead = readApiRateLimitAlertConfig(legacyConfig);
+  assert.equal(configRead.degraded, false);
+  assert.equal(configRead.state.config.rules[0].silenceUntil, null);
+
+  const evaluated = evaluateApiRateLimitAlerts(config(), reports([{ at: now, utilization: 90 }]), null, now);
+  const legacyState = structuredClone(evaluated.state) as any;
+  delete legacyState.history[0].delivery;
+  const stateRead = readApiRateLimitAlertState(legacyState, now);
+  assert.equal(stateRead.degraded, false);
+  assert.equal(stateRead.state.history[0].delivery, 'sent');
+  assert.equal(readApiRateLimitAlertConfig(legacyConfig).state.revision, 4);
+});
+
+test('silence suppresses delivery but records transitions and resumes at the exact deadline', () => {
+  const silenceUntil = now + 10_000;
+  const snapshots = reports([{ at: now, utilization: 90 }, { at: silenceUntil, utilization: 97 },
+    { at: silenceUntil + 10_000, utilization: 20 }]);
+  const evaluated = evaluateApiRateLimitAlerts(config([rule({ silenceUntil })]), snapshots, null, silenceUntil + 10_000);
+  assert.deepEqual(evaluated.notifications.map(entry => entry.kind), ['escalated', 'recovered']);
+  assert.deepEqual(evaluated.state.history.map(entry => [entry.kind, entry.delivery]), [
+    ['opened', 'silenced'], ['escalated', 'sent'], ['recovered', 'sent'],
+  ]);
+  const restored = readApiRateLimitAlertState(JSON.parse(JSON.stringify(evaluated.state)), silenceUntil + 10_000);
+  assert.equal(restored.degraded, false);
+  assert.deepEqual(restored.state.history.map(entry => entry.delivery), ['silenced', 'sent', 'sent']);
+});
+
+test('clearing a rule silence resumes escalation delivery without replaying old reports', () => {
+  const initial = updateApiRateLimitAlertConfig(null, { action: 'configure', expectedRevision: 0,
+    config: config([rule({ silenceUntil: now + 60_000 })]) });
+  const snapshots = reports([{ at: now, utilization: 90 }, { at: now + 1_000, utilization: 97 }]);
+  const opened = evaluateApiRateLimitAlerts(initial.state, { ...snapshots, sequence: 1, entries: [snapshots.entries[0]] }, null, now);
+  assert.equal(opened.notifications.length, 0);
+  const resumedConfig = updateApiRateLimitAlertConfig(initial.state, { action: 'configure', expectedRevision: 1,
+    config: config([rule({ silenceUntil: null })]) });
+  const resumed = evaluateApiRateLimitAlerts(resumedConfig.state, snapshots, opened.state, now + 1_000);
+  assert.deepEqual(resumed.notifications.map(entry => [entry.kind, entry.delivery]), [['escalated', 'sent']]);
+  assert.deepEqual(resumed.state.history.map(entry => entry.delivery), ['silenced', 'sent']);
+});
+
+test('escalation report validates UTC filters and summarizes bounded history with paired durations', () => {
+  const snapshots = reports([{ at: now - 180_000, utilization: 90 }, { at: now - 120_000, utilization: 97 },
+    { at: now - 60_000, utilization: 97 }, { at: now, utilization: 20 }]);
+  const evaluated = evaluateApiRateLimitAlerts(config(), snapshots, null, now);
+  const query = parseApiRateLimitAlertEscalationReportQuery(new URLSearchParams(
+    'ruleId=heavy_usage&category=heavy&from=2026-12-17T11%3A57%3A00.000Z&through=2026-12-17T12%3A00%3A00.000Z'));
+  const report = apiRateLimitAlertEscalationReport(evaluated.state, query, now);
+  assert.deepEqual(report.totals, { events: 4, opened: 1, escalated: 1, reminders: 1, recovered: 1, delivered: 4, silenced: 0 });
+  assert.equal(report.groups.length, 1);
+  assert.deepEqual(report.groups[0].escalationDelay, { paired: 1, averageMs: 60_000, maxMs: 60_000, unpaired: 0 });
+  assert.deepEqual(report.groups[0].recoveryDuration, { paired: 1, averageMs: 180_000, maxMs: 180_000, unpaired: 0 });
+  assert.equal(report.partial, false);
+  assert.throws(() => parseApiRateLimitAlertEscalationReportQuery(new URLSearchParams('from=2026-12-17T12:00:00Z')), /参数无效/);
+  assert.throws(() => parseApiRateLimitAlertEscalationReportQuery(new URLSearchParams('category=heavy&category=heavy')), /参数无效/);
+  assert.throws(() => parseApiRateLimitAlertEscalationReportQuery(new URLSearchParams('extra=1')), /参数无效/);
+  assert.throws(() => apiRateLimitAlertEscalationReport(evaluated.state,
+    { ...query, throughAt: now + 1 }, now), /参数无效/);
+  assert.throws(() => apiRateLimitAlertEscalationReport(evaluated.state,
+    { ...query, extra: 'unbounded' } as any, now), /参数无效/);
+});
+
+test('escalation report marks history truncation and unpaired recovery evidence explicitly', () => {
+  const history = Array.from({ length: 256 }, (_, index) => {
+    const kind = index % 2 === 0 ? 'recovered' as const : 'opened' as const;
+    return { id: 45 + index, at: now - (256 - index) * 1000, reportId: 1, ruleId: 'heavy_usage', category,
+      kind, severity: 'warning' as const, reason: kind === 'opened' ? 'threshold_reached' as const : 'threshold_cleared' as const,
+      observation: { utilizationPercent: 90, globalPressure: 'normal' as const, blockedByGlobal: 0,
+        blockedByOwner: 0, blockedByFairness: 0 }, delivery: 'sent' as const };
+  });
+  const partialState = { version: 1 as const, lastReportId: 1, sequence: 300, incidents: [], history };
+  const report = apiRateLimitAlertEscalationReport(partialState, { ruleId: null, category: null, fromAt: null, throughAt: null }, now);
+  assert.equal(report.partial, true);
+  assert.equal(report.coverage.truncated, true);
+  assert.equal(report.coverage.retainedEvents, 256);
+  assert.equal(report.groups[0].recoveryDuration.unpaired, 1);
 });

@@ -75,7 +75,7 @@ import { parseAuditExportTemplateAuditQuery } from './audit-export-template-audi
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
 import { parseScoreSnapshotComparisonExportQuery } from './score-snapshot-export';
 import { parseApiRateLimitReportQuery, parseApiRateLimitReportTrendQuery } from './api-rate-limit-reports';
-import { parseApiRateLimitAlertHistoryQuery } from './api-rate-limit-alerts';
+import { parseApiRateLimitAlertEscalationReportQuery, parseApiRateLimitAlertHistoryQuery } from './api-rate-limit-alerts';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -552,6 +552,12 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (!ctx.env.CLOUD?.rateLimitAlertHistory) return fail('限流预警历史需要云端协调器', 503);
     return ok(await ctx.env.CLOUD.rateLimitAlertHistory(parseApiRateLimitAlertHistoryQuery(ctx.url.searchParams)));
+  },
+  'GET /api/rate-limits/alerts/escalations/report': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.rateLimitAlertEscalationReport) return fail('限流升级报表需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.rateLimitAlertEscalationReport(
+      parseApiRateLimitAlertEscalationReportQuery(ctx.url.searchParams)));
   },
   'GET /api/rate-limits/report/trends': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1146,6 +1152,12 @@ const routes: Record<string, Handler> = {
     if (ctx.url.search) throw new PublicError('审计导出证据校验不接受查询参数');
     if (!ctx.env.CLOUD?.verifyAdminAuditEvidence) return fail('审计证据校验需要云端协调器', 503);
     return ok({ ...await ctx.env.CLOUD.verifyAdminAuditEvidence() });
+  },
+  'POST /api/audit/export/verify/batch': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计证据批量校验不接受查询参数');
+    if (!ctx.env.CLOUD?.verifyAdminAuditEvidenceBatch) return fail('审计证据批量校验需要云端协调器', 503);
+    return ok({ ...await ctx.env.CLOUD.verifyAdminAuditEvidenceBatch(ctx.data) });
   },
   'GET /api/audit/export-templates': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -2654,7 +2666,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
   'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'POST /api/audit/retention-policy',
-  'POST /api/audit/retention-policy/audit/repair', 'POST /api/rate-limits/report',
+  'POST /api/audit/retention-policy/audit/repair', 'POST /api/audit/export/verify/batch', 'POST /api/rate-limits/report',
   'POST /api/health/scores/snapshot-delta-alerts', 'POST /api/health/scores/snapshot-delta-alerts/evaluate',
   'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',

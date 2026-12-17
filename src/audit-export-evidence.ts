@@ -1,7 +1,10 @@
 import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, normalizeAuditLog,
   type AuditEntry } from './audit-log';
+import { PublicError } from './util';
 
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
+const MAX_BATCH_ITEMS = 20;
+const MAX_BATCH_BYTES = 128 * 1024;
 const knownEntryKeys = new Set(['id', 'at', 'action', 'status', 'actor', 'outcome']);
 
 export interface AuditExportEvidenceRange { from: number; through: number }
@@ -19,6 +22,18 @@ export interface AuditExportEvidenceReport {
   invalidRetainedEntries: number;
   invalidEntryIds: Array<number | null>;
   expiredEntries: number;
+}
+
+export interface AuditExportEvidenceBatchReport {
+  version: 1;
+  scope: 'admin_audit_export_evidence_batch';
+  generatedAt: number;
+  retentionWindowMs: number;
+  total: number;
+  verified: number;
+  partial: number;
+  invalid: number;
+  entries: Array<{ id: string; report: AuditExportEvidenceReport }>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -141,4 +156,41 @@ export function auditExportEvidenceSummary(report: AuditExportEvidenceReport) {
   return { integrity: report.integrity, expectedSequence: report.expectedSequence, observedSequence: report.observedSequence,
     retainedEntries: report.retainedEntries, retainedRange: report.retainedRange, missingRanges: report.missingRanges,
     invalidRetainedEntries: report.invalidRetainedEntries, expiredEntries: report.expiredEntries };
+}
+
+export function verifyAuditExportEvidenceBatch(input: unknown, nowMs = Date.now(),
+  retentionMs = AUDIT_RETENTION_MS): AuditExportEvidenceBatchReport {
+  if (!isInteger(nowMs, 0, MAX_TIMESTAMP) || !isInteger(retentionMs, 1, MAX_TIMESTAMP)) {
+    throw new TypeError('invalid audit evidence verification bounds');
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(input);
+  } catch {
+    throw new PublicError('审计证据批量校验请求无效');
+  }
+  if (typeof serialized !== 'string' || serialized.length > MAX_BATCH_BYTES ||
+      new TextEncoder().encode(serialized).byteLength > MAX_BATCH_BYTES) {
+    throw new PublicError('审计证据批量校验请求超过 128 KiB 限制');
+  }
+  if (!isRecord(input) || Object.keys(input).length !== 1 || !Array.isArray(input.items) ||
+      input.items.length < 1 || input.items.length > MAX_BATCH_ITEMS) {
+    throw new PublicError('审计证据批量校验请求必须包含 1–20 项 items');
+  }
+  const ids = new Set<string>();
+  const entries: AuditExportEvidenceBatchReport['entries'] = [];
+  const totals = { verified: 0, partial: 0, invalid: 0 };
+  for (const candidate of input.items) {
+    if (!isRecord(candidate) || Object.keys(candidate).length !== 2 ||
+        !Object.hasOwn(candidate, 'id') || !Object.hasOwn(candidate, 'log') ||
+        typeof candidate.id !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(candidate.id) || ids.has(candidate.id)) {
+      throw new PublicError('审计证据批量校验项目编号或字段无效');
+    }
+    ids.add(candidate.id);
+    const report = verifyAuditExportEvidence(candidate.log, nowMs, retentionMs);
+    totals[report.integrity]++;
+    entries.push({ id: candidate.id, report });
+  }
+  return { version: 1, scope: 'admin_audit_export_evidence_batch', generatedAt: nowMs,
+    retentionWindowMs: retentionMs, total: entries.length, ...totals, entries };
 }

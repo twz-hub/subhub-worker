@@ -6,6 +6,7 @@ import { PublicError } from './util';
 const MAX_RULES = 8;
 const MAX_HISTORY = 256;
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
+const MAX_SILENCE_MS = 30 * 86_400_000;
 const PAGE_LIMIT = 50;
 const categories = Object.keys(API_RATE_LIMITS).filter(category => category !== 'external_auth') as ApiRateLimitReportCategory[];
 const pressures = ['normal', 'fairness', 'exhausted'] as const;
@@ -32,6 +33,7 @@ export interface ApiRateLimitAlertRule {
   critical: ApiRateLimitAlertThresholds;
   recovery: ApiRateLimitAlertThresholds;
   reminderSeconds: number;
+  silenceUntil: number | null;
 }
 
 export interface ApiRateLimitAlertConfig {
@@ -73,6 +75,7 @@ export interface ApiRateLimitAlertHistoryEntry {
   kind: ApiRateLimitAlertEventKind;
   severity: ApiRateLimitAlertSeverity;
   reason: 'threshold_reached' | 'threshold_cleared' | 'rules_disabled' | 'rule_removed';
+  delivery: 'sent' | 'silenced';
   observation: ApiRateLimitAlertObservation;
 }
 
@@ -125,10 +128,13 @@ function anyThreshold(thresholds: ApiRateLimitAlertThresholds): boolean {
 }
 
 function parseRule(value: unknown): ApiRateLimitAlertRule {
-  if (!isRecord(value) || !exactKeys(value, ['id', 'category', 'warning', 'critical', 'recovery', 'reminderSeconds']) ||
+  const baseKeys = ['id', 'category', 'warning', 'critical', 'recovery', 'reminderSeconds'];
+  if (!isRecord(value) || !(exactKeys(value, baseKeys) || exactKeys(value, [...baseKeys, 'silenceUntil'])) ||
       !validRuleId(value.id) || !validCategory(value.category) || !integer(value.reminderSeconds, 60, 86_400)) {
     throw new PublicError('限流预警规则无效');
   }
+  const silenceUntil = Object.hasOwn(value, 'silenceUntil') ? value.silenceUntil : null;
+  if (silenceUntil !== null && !timestamp(silenceUntil)) throw new PublicError('限流预警静默截止时间无效');
   const warning = parseThresholds(value.warning, '警告');
   const critical = parseThresholds(value.critical, '严重');
   const recovery = parseThresholds(value.recovery, '恢复');
@@ -157,7 +163,7 @@ function parseRule(value: unknown): ApiRateLimitAlertRule {
     }
   }
   return { id: value.id, category: value.category, warning, critical, recovery,
-    reminderSeconds: Number(value.reminderSeconds) };
+    reminderSeconds: Number(value.reminderSeconds), silenceUntil: silenceUntil as number | null };
 }
 
 export function normalizeApiRateLimitAlertConfig(input: unknown): ApiRateLimitAlertConfig {
@@ -180,7 +186,8 @@ export function readApiRateLimitAlertConfig(input: unknown) {
   }
 }
 
-export function updateApiRateLimitAlertConfig(input: unknown, command: unknown) {
+export function updateApiRateLimitAlertConfig(input: unknown, command: unknown, nowMs = Date.now()) {
+  if (!timestamp(nowMs)) throw new PublicError('限流预警配置更新时间无效');
   const read = readApiRateLimitAlertConfig(input);
   if (read.degraded) throw new PublicError('限流预警配置存储损坏');
   if (!isRecord(command) || !exactKeys(command, ['action', 'expectedRevision', 'config']) || command.action !== 'configure' ||
@@ -188,6 +195,9 @@ export function updateApiRateLimitAlertConfig(input: unknown, command: unknown) 
   if (command.expectedRevision !== read.state.revision) throw new PublicError('限流预警配置版本冲突');
   if (read.state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('限流预警配置版本已达上限');
   const config = normalizeApiRateLimitAlertConfig(command.config);
+  if (config.rules.some(rule => rule.silenceUntil !== null && rule.silenceUntil > nowMs && rule.silenceUntil - nowMs > MAX_SILENCE_MS)) {
+    throw new PublicError('限流预警静默期最多 30 日');
+  }
   if (JSON.stringify(config) === JSON.stringify(read.state.config)) return { changed: false, state: read.state };
   return { changed: true, state: { version: 1 as const, revision: read.state.revision + 1, config } };
 }
@@ -219,18 +229,21 @@ function normalizeIncident(value: unknown, nowMs: number): ApiRateLimitAlertInci
 }
 
 function normalizeHistoryEntry(value: unknown, expectedId: number, nowMs: number, previousAt: number): ApiRateLimitAlertHistoryEntry | null {
-  if (!isRecord(value) || !exactKeys(value, ['id', 'at', 'reportId', 'ruleId', 'category', 'kind', 'severity', 'reason', 'observation']) ||
+  const baseKeys = ['id', 'at', 'reportId', 'ruleId', 'category', 'kind', 'severity', 'reason', 'observation'];
+  if (!isRecord(value) || !(exactKeys(value, baseKeys) || exactKeys(value, [...baseKeys, 'delivery'])) ||
       value.id !== expectedId || !timestamp(value.at) || value.at < previousAt || value.at > nowMs ||
       !integer(value.reportId, 1) || !validRuleId(value.ruleId) || !validCategory(value.category) ||
       !eventKinds.includes(value.kind as ApiRateLimitAlertEventKind) || !severities.includes(value.severity as ApiRateLimitAlertSeverity) ||
       !['threshold_reached', 'threshold_cleared', 'rules_disabled', 'rule_removed'].includes(String(value.reason)) ||
+      Object.hasOwn(value, 'delivery') && !['sent', 'silenced'].includes(String(value.delivery)) ||
       !observation(value.observation)) return null;
   if ((value.kind === 'opened' || value.kind === 'escalated' || value.kind === 'reminder') && value.reason !== 'threshold_reached' ||
       value.kind === 'recovered' && !['threshold_cleared', 'rules_disabled', 'rule_removed'].includes(String(value.reason))) return null;
   return { id: expectedId, at: value.at, reportId: value.reportId, ruleId: value.ruleId,
     category: value.category, kind: value.kind as ApiRateLimitAlertEventKind,
     severity: value.severity as ApiRateLimitAlertSeverity,
-    reason: value.reason as ApiRateLimitAlertHistoryEntry['reason'], observation: observation(value.observation)! };
+    reason: value.reason as ApiRateLimitAlertHistoryEntry['reason'],
+    delivery: value.delivery === 'silenced' ? 'silenced' : 'sent', observation: observation(value.observation)! };
 }
 
 export function readApiRateLimitAlertState(input: unknown, nowMs = Date.now()) {
@@ -286,11 +299,20 @@ function triggeredSeverity(value: ApiRateLimitAlertObservation, rule: ApiRateLim
 
 function severityRank(value: ApiRateLimitAlertSeverity): number { return severities.indexOf(value); }
 
-function appendEvent(state: ApiRateLimitAlertState, input: Omit<ApiRateLimitAlertHistoryEntry, 'id'>): ApiRateLimitAlertHistoryEntry {
-  const entry = { id: state.sequence + 1, ...input };
+function appendEvent(state: ApiRateLimitAlertState, input: Omit<ApiRateLimitAlertHistoryEntry, 'id' | 'delivery'> &
+  { delivery?: ApiRateLimitAlertHistoryEntry['delivery'] }): ApiRateLimitAlertHistoryEntry {
+  const entry = { id: state.sequence + 1, ...input, delivery: input.delivery ?? 'sent' };
   if (state.sequence >= Number.MAX_SAFE_INTEGER) throw new PublicError('限流预警历史序号已达上限');
   state.sequence = entry.id;
   state.history = [...state.history, entry].slice(-MAX_HISTORY);
+  return entry;
+}
+
+function recordEvent(state: ApiRateLimitAlertState, notifications: ApiRateLimitAlertHistoryEntry[],
+  input: Omit<ApiRateLimitAlertHistoryEntry, 'id' | 'delivery'>, silenceUntil: number | null): ApiRateLimitAlertHistoryEntry {
+  const delivery = silenceUntil !== null && input.at < silenceUntil ? 'silenced' : 'sent';
+  const entry = appendEvent(state, { ...input, delivery });
+  if (delivery === 'sent') notifications.push(entry);
   return entry;
 }
 
@@ -350,15 +372,15 @@ export function evaluateApiRateLimitAlerts(configInput: unknown, reportInput: un
             openedAt: entry.capturedAt, lastNotifiedAt: entry.capturedAt, updatedAt: entry.capturedAt,
             lastReportId: entry.id, observation: current };
           active.set(key, incident);
-          notifications.push(appendEvent(state, { at: entry.capturedAt, reportId: entry.id, ruleId: rule.id,
-            category: rule.category, kind: 'opened', severity, reason: 'threshold_reached', observation: current }));
+          recordEvent(state, notifications, { at: entry.capturedAt, reportId: entry.id, ruleId: rule.id,
+            category: rule.category, kind: 'opened', severity, reason: 'threshold_reached', observation: current }, rule.silenceUntil);
           continue;
         }
         if (matchesRecovery(current, rule.recovery)) {
           active.delete(key);
-          notifications.push(appendEvent(state, { at: entry.capturedAt, reportId: entry.id, ruleId: rule.id,
+          recordEvent(state, notifications, { at: entry.capturedAt, reportId: entry.id, ruleId: rule.id,
             category: rule.category, kind: 'recovered', severity: previous.severity,
-            reason: 'threshold_cleared', observation: current }));
+            reason: 'threshold_cleared', observation: current }, rule.silenceUntil);
           continue;
         }
         const nextSeverity = severity !== null && severityRank(severity) > severityRank(previous.severity)
@@ -370,8 +392,8 @@ export function evaluateApiRateLimitAlerts(configInput: unknown, reportInput: un
         if (escalated || reminderDue) {
           const kind = escalated ? 'escalated' as const : 'reminder' as const;
           incident = { ...incident, lastNotifiedAt: entry.capturedAt };
-          notifications.push(appendEvent(state, { at: entry.capturedAt, reportId: entry.id, ruleId: rule.id,
-            category: rule.category, kind, severity: nextSeverity, reason: 'threshold_reached', observation: current }));
+          recordEvent(state, notifications, { at: entry.capturedAt, reportId: entry.id, ruleId: rule.id,
+            category: rule.category, kind, severity: nextSeverity, reason: 'threshold_reached', observation: current }, rule.silenceUntil);
         }
         active.set(key, incident);
       }
@@ -383,9 +405,9 @@ export function evaluateApiRateLimitAlerts(configInput: unknown, reportInput: un
     if (!configRead.state.config.enabled || !ruleByKey.has(key)) {
       const reason = configRead.state.config.enabled ? 'rule_removed' as const : 'rules_disabled' as const;
       const reportId = Math.max(1, state.lastReportId);
-      notifications.push(appendEvent(state, { at: nowMs, reportId, ruleId: incident.ruleId,
+      recordEvent(state, notifications, { at: nowMs, reportId, ruleId: incident.ruleId,
         category: incident.category, kind: 'recovered', severity: incident.severity, reason,
-        observation: incident.observation }));
+        observation: incident.observation }, ruleByKey.get(key)?.silenceUntil ?? null);
       continue;
     }
     nextIncidents.push(incident);
@@ -458,4 +480,136 @@ export function queryApiRateLimitAlertHistory(input: unknown, query: ApiRateLimi
       through: query.throughAt === null ? null : new Date(query.throughAt).toISOString() },
     entries: read.degraded ? [] : entries,
     nextBefore: !read.degraded && before.length > entries.length ? entries.at(-1)?.id ?? null : null };
+}
+
+export interface ApiRateLimitAlertEscalationReportQuery {
+  ruleId: string | null;
+  category: ApiRateLimitReportCategory | null;
+  fromAt: number | null;
+  throughAt: number | null;
+}
+
+interface ApiRateLimitAlertEscalationDurations {
+  paired: number;
+  averageMs: number | null;
+  maxMs: number | null;
+  unpaired: number;
+}
+
+interface ApiRateLimitAlertEscalationReportGroup {
+  ruleId: string;
+  category: ApiRateLimitReportCategory;
+  events: number;
+  opened: number;
+  escalated: number;
+  reminders: number;
+  recovered: number;
+  delivered: number;
+  silenced: number;
+  escalationDelay: ApiRateLimitAlertEscalationDurations;
+  recoveryDuration: ApiRateLimitAlertEscalationDurations;
+}
+
+const emptyDurations = (): ApiRateLimitAlertEscalationDurations => ({ paired: 0, averageMs: null, maxMs: null, unpaired: 0 });
+
+function summarizeDurations(values: number[], unpaired: number): ApiRateLimitAlertEscalationDurations {
+  return values.length ? { paired: values.length, averageMs: Math.round(values.reduce((sum, value) => sum + value, 0) / values.length),
+    maxMs: Math.max(...values), unpaired } : { ...emptyDurations(), unpaired };
+}
+
+export function parseApiRateLimitAlertEscalationReportQuery(params: URLSearchParams): ApiRateLimitAlertEscalationReportQuery {
+  const allowed = new Set(['ruleId', 'category', 'from', 'through']);
+  let invalid = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) invalid = true; });
+  const ruleIdValue = params.get('ruleId');
+  const ruleId = ruleIdValue === null ? null : validRuleId(ruleIdValue) ? ruleIdValue : undefined;
+  const categoryValue = params.get('category');
+  const category = categoryValue === null ? null : validCategory(categoryValue) ? categoryValue : undefined;
+  const fromAt = parseTime(params.get('from'));
+  const throughAt = parseTime(params.get('through'));
+  if (invalid || ruleId === undefined || category === undefined || fromAt === undefined || throughAt === undefined ||
+      fromAt !== null && throughAt !== null && fromAt > throughAt) {
+    throw new PublicError('限流预警升级报表查询参数无效');
+  }
+  return { ruleId, category, fromAt, throughAt };
+}
+
+function validateEscalationQuery(query: ApiRateLimitAlertEscalationReportQuery, nowMs: number): void {
+  if (!isRecord(query) || !exactKeys(query, ['ruleId', 'category', 'fromAt', 'throughAt']) ||
+      query.ruleId !== null && !validRuleId(query.ruleId) ||
+      query.category !== null && !validCategory(query.category) ||
+      query.fromAt !== null && !timestamp(query.fromAt) || query.throughAt !== null && !timestamp(query.throughAt) ||
+      query.fromAt !== null && query.fromAt > nowMs || query.throughAt !== null && query.throughAt > nowMs ||
+      query.fromAt !== null && query.throughAt !== null && query.fromAt > query.throughAt) {
+    throw new PublicError('限流预警升级报表查询参数无效');
+  }
+}
+
+export function apiRateLimitAlertEscalationReport(input: unknown, query: ApiRateLimitAlertEscalationReportQuery,
+  nowMs = Date.now()) {
+  if (!timestamp(nowMs)) throw new PublicError('限流预警升级报表时间无效');
+  validateEscalationQuery(query, nowMs);
+  const read = readApiRateLimitAlertState(input, nowMs);
+  const allEvents = read.degraded ? [] : read.state.history;
+  const selected = allEvents.filter(entry => (query.ruleId === null || entry.ruleId === query.ruleId) &&
+    (query.category === null || entry.category === query.category) &&
+    (query.fromAt === null || entry.at >= query.fromAt) && (query.throughAt === null || entry.at <= query.throughAt));
+  const selectedIds = new Set(selected.map(entry => entry.id));
+  const groupKeys = new Set(selected.map(entry => incidentKey(entry.ruleId, entry.category)));
+  const groups: ApiRateLimitAlertEscalationReportGroup[] = [];
+  for (const key of groupKeys) {
+    const events = allEvents.filter(entry => incidentKey(entry.ruleId, entry.category) === key);
+    const selectedEvents = events.filter(entry => selectedIds.has(entry.id));
+    const first = selectedEvents[0];
+    if (!first) continue;
+    const escalationDurations: number[] = [];
+    const recoveryDurations: number[] = [];
+    let escalationUnpaired = 0;
+    let recoveryUnpaired = 0;
+    let openedAt: number | null = null;
+    for (const event of events) {
+      if (event.kind === 'opened') {
+        openedAt = event.at;
+        continue;
+      }
+      if (event.kind === 'escalated' && selectedIds.has(event.id)) {
+        if (openedAt === null) escalationUnpaired++;
+        else escalationDurations.push(Math.max(0, event.at - openedAt));
+      }
+      if (event.kind === 'recovered' && selectedIds.has(event.id)) {
+        if (openedAt === null) recoveryUnpaired++;
+        else recoveryDurations.push(Math.max(0, event.at - openedAt));
+        openedAt = null;
+      }
+    }
+    const counts = { opened: 0, escalated: 0, reminders: 0, recovered: 0, delivered: 0, silenced: 0 };
+    for (const event of selectedEvents) {
+      if (event.kind === 'opened') counts.opened++;
+      else if (event.kind === 'escalated') counts.escalated++;
+      else if (event.kind === 'reminder') counts.reminders++;
+      else counts.recovered++;
+      if (event.delivery === 'silenced') counts.silenced++;
+      else counts.delivered++;
+    }
+    groups.push({ ruleId: first.ruleId, category: first.category, events: selectedEvents.length, ...counts,
+      escalationDelay: summarizeDurations(escalationDurations, escalationUnpaired),
+      recoveryDuration: summarizeDurations(recoveryDurations, recoveryUnpaired) });
+  }
+  groups.sort((first, second) => categories.indexOf(first.category) - categories.indexOf(second.category) ||
+    (first.ruleId < second.ruleId ? -1 : first.ruleId > second.ruleId ? 1 : 0));
+  const total = groups.reduce((aggregate, group) => ({ events: aggregate.events + group.events,
+    opened: aggregate.opened + group.opened, escalated: aggregate.escalated + group.escalated,
+    reminders: aggregate.reminders + group.reminders, recovered: aggregate.recovered + group.recovered,
+    delivered: aggregate.delivered + group.delivered, silenced: aggregate.silenced + group.silenced }),
+  { events: 0, opened: 0, escalated: 0, reminders: 0, recovered: 0, delivered: 0, silenced: 0 });
+  const history = read.state.history;
+  return { version: 1 as const, scope: 'api_rate_limit_alert_escalation_report' as const, generatedAt: nowMs,
+    degraded: read.degraded, partial: read.degraded || read.partial,
+    coverage: { sequence: read.state.sequence, retainedEvents: history.length,
+      retainedFromId: history[0]?.id ?? null, retainedThroughId: history.at(-1)?.id ?? null,
+      truncated: read.partial },
+    filters: { ruleId: query.ruleId, category: query.category,
+      from: query.fromAt === null ? null : new Date(query.fromAt).toISOString(),
+      through: query.throughAt === null ? null : new Date(query.throughAt).toISOString() },
+    totals: total, groups };
 }

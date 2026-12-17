@@ -46,7 +46,7 @@
 - `GET /api/health/alerts` 正式匹配使用独立的 `alert_match` 预算，每账户每分钟至多 12 次、全局至多 120 次；窗口和公平性状态持久化，与常规读取及重型请求配额隔离。限流响应含 `Retry-After`。此预算仅限健康告警评估/匹配请求。
 - 管理员 `GET /api/rate-limits/report` 查询协调器显式捕获的限流窗口快照，可用 `category`、含首尾 UTC `from`/`through`、`beforeId` 与 `limit=1..50` 筛选和倒序续页；每个快照固定记录所有限流类别的全局窗口与脱敏 owner 汇总，不保存 owner key。`POST /api/rate-limits/report` 仅接受 `{action:"capture",confirmed:true,expectedSequence}`，用预期序号防止并发覆盖并最多保留 128 份；管理员 `GET /api/rate-limits/report/export` 按全部筛选匹配记录导出 JSON/NDJSON/CSV，响应含 SHA-256 与 UTF-8 字节数。损坏快照状态会阻止新捕获。
 - 管理员 `GET /api/rate-limits/report/trends` 将最近保留的限流快照按 UTC 15 分钟、1 小时、6 小时或 24 小时桶汇总，可按类别和含首尾 UTC `from`/`through` 限定。各桶返回样本覆盖、平均/极值利用率、相对前一观测的变化、限流窗口计数差和窗口重置标记、公平/全局压力转换及被阻止 owner 观察量差；窗口重置时不跨窗计算请求数差。该趋势仅基于人工捕获的最多 128 个快照，不推算未捕获区间，也不包含 owner 标识。
-- 管理员 `GET /api/rate-limits/alerts` 查询限流预警配置、当前 incident 和历史完整性；默认关闭。`POST /api/rate-limits/alerts` 以 `{action:"configure",expectedRevision,config}` 乐观版本配置最多 8 条类别规则。每条规则可用利用率、全局/owner/公平阻止数和全局压力定义 warning、critical 与恢复阈值，触发条件按任一配置项匹配，恢复要求所有配置项回落，提醒间隔为 60–86400 秒。配置更新会评估尚未消费的既有快照；关闭期间仍推进报表检查点。每次确认捕获快照会在同一 DO 事务评估新样本，并与快照一并持久化 incident 与 `opened|escalated|reminder|recovered` 历史。管理员 `GET /api/rate-limits/alerts/history` 支持 `ruleId`、`category`、`kind`、含首尾 UTC `from`/`through`、`beforeId` 与 `limit=1..50`；历史最多保留 256 条，损坏状态或报表序列缺口不会被当作成功评估。
+- 管理员 `GET /api/rate-limits/alerts` 查询限流预警配置、当前 incident 和历史完整性；默认关闭。`POST /api/rate-limits/alerts` 以 `{action:"configure",expectedRevision,config}` 乐观版本配置最多 8 条类别规则。每条规则可用利用率、全局/owner/公平阻止数和全局压力定义 warning、critical 与恢复阈值，触发条件按任一配置项匹配，恢复要求所有配置项回落，提醒间隔为 60–86400 秒；可设置 `silenceUntil` UTC 毫秒时间戳（最多静默未来 30 日），在静默截止前继续评估/记录事件但不对外发通知。配置更新会评估尚未消费的既有快照；关闭期间仍推进报表检查点。每次确认捕获快照会在同一 DO 事务评估新样本，并与快照一并持久化 incident 与 `opened|escalated|reminder|recovered` 历史；事件额外记录实际发送或静默状态。管理员 `GET /api/rate-limits/alerts/history` 支持 `ruleId`、`category`、`kind`、含首尾 UTC `from`/`through`、`beforeId` 与 `limit=1..50`；历史最多保留 256 条，损坏状态或报表序列缺口不会被当作成功评估。`GET /api/rate-limits/alerts/escalations/report` 支持可选 `ruleId`、`category` 与含首尾 UTC `from`/`through`，汇总开立、升级、提醒、恢复数及可配对事件的升级/恢复时长，并标明历史截断覆盖。
 - `GET /api/audit/filter-presets` 查询协调器持久化的最多 24 个审计筛选预设及损坏降级标记；可组合 `q`（ID/名称不区分大小写子串）、`action`、受审计动作白名单约束的 `actionPrefix`、`outcome`、`status`、`statusClass` 与 `lookbackDays` 做交集筛选。`action` 与 `actionPrefix`、`status` 与 `statusClass` 可组合，但必须彼此一致。管理员 `POST /api/audit/filter-presets` 以 `create|update|delete` 管理预设，提交全局 `expectedStateRevision`，更新/删除还需提交当前预设 `expectedRevision`。预设只存固定审计动作/前缀、结果、HTTP 状态/类别与 1–7 日相对窗口，不保存审计正文；旧预设状态及 v1 导入/分享包缺少新筛选字段时规范化为空值，不丢失版本。状态及版本校验通过同一 DO 存储事务提交，版本冲突返回 409，损坏状态拒绝覆盖。`GET /api/audit` 和 `/api/audit/export` 支持最多 24 个唯一、可重复的 `presetId=<id>`：筛选字段按 AND 交集应用，同一前缀取更具体的兼容值、冲突条件返回 400，多相对窗口采用最窄窗口；显式 `since` 的冲突保护保持不变。管理员变更操作会进入既有管理员审计日志。
 - 管理员 `GET /api/audit/filter-presets/history?id=<id>` 查询单个预设保留的有界修订快照和当前状态版本；历史不包含审计正文。`POST /api/audit/filter-presets/restore` 接受 `{action:"restore",id,expectedStateRevision,expectedRevision,targetStateRevision}`，将选定历史快照恢复为新修订；恢复不存在的预设时 `expectedRevision` 必须为 `null`。全局/条目版本不匹配返回 409，历史不可用或损坏时拒绝覆盖。
 - `GET /api/audit/filter-presets/statistics` 逐预设实际应用当前固定筛选和相对时间窗到保留审计记录，返回匹配数量、HTTP 状态/结果分布、实际统计窗口及最近匹配的脱敏动作元数据。可组合 `q`、`minMatchingEntries`、`minSuccessEntries`、`minRejectedEntries`、`minFailedEntries`、`outcome`、`statusClass`、`status=100..599` 筛选预设；三个结果类别阈值分别对成功、拒绝和失败记录数做 AND 下限筛选，均为 0–999 整数。`minStatusEntries=1..200` 需同时指定 `status`，仅保留在该统计窗口内至少出现指定次数的预设；精确状态若与 `statusClass` 冲突则拒绝。所有条件取交集，新增条件只在显式传入时回显于 `filters`。`since`/`until` 提供含首尾的 UTC 毫秒 ISO 时间边界，并与各预设时间窗取交集。显式 `format=json|ndjson|csv` 下载同一结果（NDJSON 首行为元数据，后续逐预设一行），附 SHA-256/字节数。不会把统计持久化或更改预设 revision。
@@ -57,7 +57,8 @@
 - `GET /api/audit/filter-presets/export` 下载不含本地 revision/时间戳的有界 v1 预设包；可用重复 `id=<preset-id>` 选择子集，并叠加名称/ID 子串 `q`、动作、`actionPrefix`、结果、HTTP 状态/`statusClass` 与相对窗口筛选，所有筛选取交集；也可指定 `format=json|csv`。未知/重复 ID、非法动作前缀、互相矛盾的动作/状态条件和重复筛选均拒绝。CSV 使用固定列、BOM、CRLF 与标准引号转义；所有格式响应提供正文 SHA-256 与 UTF-8 字节数。`POST /api/audit/filter-presets/import` 以 `{mode:"merge"|"replace",expectedStateRevision,bundle}` 原子导入。导入包最多 24 项、16 KiB，只允许固定筛选字段；merge 遇编号冲突或 replace 遇版本冲突均拒绝，不会部分写入。
 - `POST /api/audit/filter-presets` 支持 `{action:"update-many",expectedStateRevision,confirmed:true,presets:[{id,expectedRevision,name?,filters?}]}`，限制 1–24 个唯一预设且每项必须实际变更；全量预检通过后一次递增全局 revision，并为每项追加更新历史。目标缺失、版本冲突、非法筛选或 no-op 会拒绝整批，不会部分写入。
 - `GET /api/audit/export?scope=proof` 下载保留管理员审计链证明，支持 JSON、NDJSON 与 CSV；证明只包含固定链字段、锚点、全局头和完整性标记，不包含请求正文或凭证。协调器先校验持久化链、保留日志对应关系和截断边界；损坏链仍以 `integrity:"invalid"` 明确导出，结构非法或叠加筛选直接拒绝。`completeRetainedSet` 仅表示当前保留样本已完整覆盖，不代表历史无缺失。
-- 管理员 `GET /api/audit/export/verify` 不接受查询参数，直接校验持久化原始审计日志，不依赖会丢弃坏记录的规范化视图；报告覆盖预期/观察序号、当前保留区间、缺口区间、保留期过期条数及拒绝的记录 ID，给出 `verified|partial|invalid` 完整性状态且不改写存储。
+- 管理员 `GET /api/audit/export/verify` 不接受查询参数，直接校验持久化原始审计日志，不依赖会丢弃坏记录的规范化视图；报告覆盖预期/观察序号、当前保留区间、缺口区间、保留期过期条数及拒绝的记录 ID，给出 `verified|partial|invalid` 完整性状态且不改写存储。响应同时绑定当前审计保留策略 revision、`maxAgeDays`/TTL 和策略降级状态；保留 TTL 变化立即影响过期证据判定。
+- 管理员 `POST /api/audit/export/verify/batch` 接受 `{items:[{id,log}]}`，一次校验 1–20 份审计日志证据；ID 唯一且限定为字母/数字/点/下划线/连字符，序列化请求上限 128 KiB。每项返回脱敏完整性报告与批次 verified/partial/invalid 计数，不回写日志；所有项目使用同一当前保留策略窗口，并在批次响应绑定策略 revision、TTL 与降级状态。
 - `GET /api/subs/conflicts/trends?days=7&sourceId=optional` 按 UTC 日聚合保留的来源内容变更，报告冲突、增删改名及关联变化的趋势和来源分布。窗口为 1–30 日，最多处理 100 条通知；历史不足时标记 `partial`，不返回来源正文或节点标识之外的敏感字段。`compare=previous` 额外比较前一相邻等长 UTC 窗口，任一窗口不完整时不返回差值；`format=csv|jsonl` 下载脱敏趋势附件，JSON 默认响应不变。
 - `GET /api/config/rollback/audit` 查询最近 30 日配置回滚成功及拒绝记录，支持状态、UTC 时间范围、目标/期望/结果版本、拒绝原因和排他 `before` 分页；`resultingRevision=none`、`reason=none` 筛选拒绝/无拒绝原因的记录。`format=jsonl` 下载脱敏 NDJSON 并带完整性摘要。记录仅保留目标/期望/结果版本与固定拒绝原因，不保存策略正文。
 - `GET /api/export/validation-rules` 查询有界校验规则和存储降级状态；`POST /api/export/validation-rules` 支持 `create|update|enable|disable|delete`，每次修改通过规则 revision 乐观并发校验。规则可强制格式白名单、预期身份集、最大节点数、拒绝有损兼容及拒绝重复连接。规则状态从 v1/v2 安全迁移到 v3，旧规则默认保留重复连接兼容行为。
@@ -167,6 +168,7 @@
 | GET | /api/rate-limits/alerts | admin | 查询限流预警配置、incident 与历史完整性 |
 | POST | /api/rate-limits/alerts | admin | 乐观版本更新限流预警规则 |
 | GET | /api/rate-limits/alerts/history | admin | 分页查询限流预警与升级历史 |
+| GET | /api/rate-limits/alerts/escalations/report | admin | 汇总限流预警升级与恢复报表 |
 | POST | /api/rate-limits/report | admin | 以预期序号确认捕获限流报表 |
 | GET | /api/subs/quality | admin | 来源同步质量预测，有界脱敏 |
 | GET | /api/nodes/dedup-preview | admin | 库存身份重复与端点冲突只读预览 |
@@ -245,6 +247,7 @@
 | GET | /api/audit/chain/verify | admin | 现场校验全链或指定上界的审计链与保留记录 |
 | GET | /api/audit/export | admin | JSON/NDJSON/CSV 保留审计导出 |
 | GET | /api/audit/export/verify | admin | 校验原始审计日志证据覆盖情况 |
+| POST | /api/audit/export/verify/batch | admin | 批量校验审计日志证据 |
 | GET | /api/audit/export-templates | admin | 查询持久化审计导出模板 |
 | GET | /api/audit/export-templates/audit | admin | 分页查询模板字段级变更审计 |
 | GET | /api/audit/export-templates/audit/export | admin | 导出匹配模板变更审计 |

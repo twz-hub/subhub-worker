@@ -446,12 +446,16 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
   const view = fixture(context);
   const auditNow = Date.now() - 1000;
   view.stored.set('audit-log', appendAuditLog(undefined, { action: 'POST /api/settings', status: 200 }, auditNow));
+  const oldEvidence = appendAuditLog(undefined, { action: 'POST /api/nodes/import', status: 200 }, Date.now() - 2 * 86_400_000);
   let coordinator = view.restart();
   const call = (path: string, body?: unknown, account?: string) => coordinator.fetch(view.request(path, body, account));
   for (const account of [undefined, 'reader']) {
     assert.equal((await call('/api/audit/export/verify', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/audit/export/verify/batch', { items: [{ id: 'sample', log: null }] }, account)).status,
+      account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/history', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/escalations/report', undefined, account)).status, account ? 403 : 401);
   }
   const evidenceResponse = await call('/api/audit/export/verify', undefined, 'admin');
   assert.equal(evidenceResponse.status, 200, await evidenceResponse.clone().text());
@@ -459,13 +463,44 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
   assert.equal(evidence.integrity, 'verified');
   assert.equal(evidence.expectedSequence, 1);
   assert.deepEqual(evidence.retainedRange, { from: 1, through: 1 });
+  assert.deepEqual([evidence.retentionPolicy.revision, evidence.retentionPolicy.maxAgeDays,
+    evidence.retentionPolicy.retentionMs, evidence.retentionPolicy.degraded], [0, 7, 7 * 86_400_000, false]);
   assert.equal((await call('/api/audit/export/verify?format=csv', undefined, 'admin')).status, 400);
+  assert.equal((await call('/api/audit/export/verify/batch?extra=1', { items: [{ id: 'sample', log: oldEvidence }] }, 'admin')).status, 400);
+
+  const batchResponse = await call('/api/audit/export/verify/batch', { items: [{ id: 'two-days-old', log: oldEvidence }] }, 'admin');
+  assert.equal(batchResponse.status, 200, await batchResponse.clone().text());
+  const batch = await batchResponse.json() as any;
+  assert.deepEqual([batch.total, batch.verified, batch.partial, batch.invalid], [1, 1, 0, 0]);
+  assert.deepEqual([batch.retentionPolicy.revision, batch.retentionPolicy.maxAgeDays,
+    batch.retentionPolicy.retentionMs, batch.retentionPolicy.degraded], [0, 7, 7 * 86_400_000, false]);
+  assert.equal(batch.entries[0].report.integrity, 'verified');
+
+  const retentionPreview = await (await call('/api/audit/retention-policy?maxAgeDays=1', undefined, 'admin')).json() as any;
+  const retentionUpdate = await call('/api/audit/retention-policy', { expectedRevision: retentionPreview.policy.revision,
+    maxAgeDays: 1, expectedSequence: retentionPreview.expectedSequence,
+    expectedPrunedEntries: retentionPreview.entriesToPrune, confirmed: true }, 'admin');
+  assert.equal(retentionUpdate.status, 200, await retentionUpdate.clone().text());
+  const afterPolicyChange = await call('/api/audit/export/verify/batch', { items: [{ id: 'two-days-old', log: oldEvidence }] }, 'admin');
+  assert.equal(afterPolicyChange.status, 200, await afterPolicyChange.clone().text());
+  const expiredBatch = await afterPolicyChange.json() as any;
+  assert.deepEqual([expiredBatch.retentionPolicy.revision, expiredBatch.retentionPolicy.maxAgeDays,
+    expiredBatch.retentionPolicy.retentionMs], [1, 1, 86_400_000]);
+  assert.equal(expiredBatch.entries[0].report.integrity, 'partial');
+  assert.equal(expiredBatch.entries[0].report.expiredEntries, 1);
+  view.stored.set('audit-retention-policy', { version: 1, revision: 2, maxAgeDays: 2 });
+  const degradedPolicyBatch = await call('/api/audit/export/verify/batch', { items: [{ id: 'two-days-old', log: oldEvidence }] }, 'admin');
+  assert.equal(degradedPolicyBatch.status, 200, await degradedPolicyBatch.clone().text());
+  const degradedPolicy = await degradedPolicyBatch.json() as any;
+  assert.deepEqual([degradedPolicy.retentionPolicy.revision, degradedPolicy.retentionPolicy.maxAgeDays,
+    degradedPolicy.retentionPolicy.degraded], [0, 7, true]);
 
   const empty = { utilizationPercent: null, blockedByGlobal: null, blockedByOwner: null, blockedByFairness: null,
     globalPressure: null };
+  const silenceUntil = Date.now() + 60_000;
   const configuration = { enabled: true, rules: [{ id: 'write-pressure', category: 'write',
     warning: { ...empty, utilizationPercent: 1 }, critical: { ...empty, utilizationPercent: 3 },
-    recovery: { ...empty, utilizationPercent: 0 }, reminderSeconds: 60 }] };
+    recovery: { ...empty, utilizationPercent: 0 }, reminderSeconds: 60, silenceUntil }] };
   const configured = await call('/api/rate-limits/alerts', { action: 'configure', expectedRevision: 0, config: configuration }, 'admin');
   assert.equal(configured.status, 200, await configured.clone().text());
   assert.equal((await call('/api/rate-limits/alerts', { action: 'configure', expectedRevision: 0, config: configuration }, 'admin')).status, 409);
@@ -475,13 +510,20 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
   assert.equal(captured.status, 200, await captured.clone().text());
   const captureResult = await captured.json() as any;
   assert.equal(captureResult.alerts.degraded, false);
-  assert.ok(captureResult.alerts.notifications.some((entry: any) => entry.kind === 'opened' || entry.kind === 'escalated'));
+  assert.equal(captureResult.alerts.notifications.length, 0);
   assert.equal(view.stored.has('api-rate-limit-alert-state'), true);
   const historyResponse = await call('/api/rate-limits/alerts/history?category=write&limit=10', undefined, 'admin');
   assert.equal(historyResponse.status, 200, await historyResponse.clone().text());
   const history = await historyResponse.json() as any;
   assert.ok(history.entries.length >= 1);
   assert.ok(['opened', 'escalated'].includes(history.entries[0].kind));
+  assert.equal(history.entries[0].delivery, 'silenced');
+  const escalationResponse = await call('/api/rate-limits/alerts/escalations/report?category=write', undefined, 'admin');
+  assert.equal(escalationResponse.status, 200, await escalationResponse.clone().text());
+  const escalationReport = await escalationResponse.json() as any;
+  assert.equal(escalationReport.totals.opened, 1);
+  assert.equal(escalationReport.totals.silenced, 1);
+  assert.equal(escalationReport.totals.delivered, 0);
 
   coordinator = view.restart();
   const restored = await (await call('/api/rate-limits/alerts', undefined, 'admin')).json() as any;
@@ -489,6 +531,8 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
   assert.equal(restored.state.state.incidents.length, 1);
   const afterRestart = await (await call('/api/rate-limits/alerts/history?category=write', undefined, 'admin')).json() as any;
   assert.deepEqual(afterRestart.entries.map((entry: any) => entry.id), history.entries.map((entry: any) => entry.id));
+  const escalationAfterRestart = await (await call('/api/rate-limits/alerts/escalations/report?category=write', undefined, 'admin')).json() as any;
+  assert.deepEqual(escalationAfterRestart.totals, escalationReport.totals);
   assert.equal((await call('/api/rate-limits/alerts/history?kind=unknown', undefined, 'admin')).status, 400);
 });
 

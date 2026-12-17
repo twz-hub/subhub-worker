@@ -61,9 +61,10 @@ import { applyRetentionHistoryPlan, createRetentionHistoryPlan, normalizeRetenti
 import { admitApiRequest, apiRateLimitView, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
 import { apiRateLimitReportTrends, captureApiRateLimitReport, exportApiRateLimitReports, queryApiRateLimitReports,
   type ApiRateLimitReportFormat, type ApiRateLimitReportQuery, type ApiRateLimitReportTrendQuery } from './api-rate-limit-reports';
-import { evaluateApiRateLimitAlerts, parseApiRateLimitAlertHistoryQuery, queryApiRateLimitAlertHistory,
+import { apiRateLimitAlertEscalationReport, evaluateApiRateLimitAlerts, parseApiRateLimitAlertHistoryQuery,
+  queryApiRateLimitAlertHistory,
   readApiRateLimitAlertConfig, readApiRateLimitAlertState, updateApiRateLimitAlertConfig } from './api-rate-limit-alerts';
-import { verifyAuditExportEvidence } from './audit-export-evidence';
+import { verifyAuditExportEvidence, verifyAuditExportEvidenceBatch } from './audit-export-evidence';
 import { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
@@ -843,6 +844,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_STATE]);
           return queryApiRateLimitAlertHistory(stored.get(API_RATE_LIMIT_ALERT_STATE), query);
         },
+        rateLimitAlertEscalationReport: async query => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_STATE]);
+          return apiRateLimitAlertEscalationReport(stored.get(API_RATE_LIMIT_ALERT_STATE), query, Date.now());
+        },
         rateLimitReportTrends: async (query: ApiRateLimitReportTrendQuery) => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_REPORTS]);
           return apiRateLimitReportTrends(stored.get(API_RATE_LIMIT_REPORTS), query);
@@ -1177,9 +1182,19 @@ export class SubHubCoordinator extends DurableObject<Env> {
             auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         },
         verifyAdminAuditEvidence: async () => {
-          const storedAudit = (await ctx.storage.get<unknown>(['audit-log'])).get('audit-log');
-          return verifyAuditExportEvidence(storedAudit, Date.now(),
-            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
+          const stored = await ctx.storage.get<unknown>(['audit-log', AUDIT_RETENTION_POLICY]);
+          const nowMs = Date.now();
+          const retention = readAuditRetentionPolicy(stored.get(AUDIT_RETENTION_POLICY));
+          const retentionMs = auditRetentionDuration(retention.policy.maxAgeDays);
+          return { ...verifyAuditExportEvidence(stored.get('audit-log'), nowMs, retentionMs), retentionPolicy: {
+            ...retention.policy, retentionMs, degraded: retention.degraded } };
+        },
+        verifyAdminAuditEvidenceBatch: async input => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_RETENTION_POLICY]);
+          const retention = readAuditRetentionPolicy(stored.get(AUDIT_RETENTION_POLICY));
+          const retentionMs = auditRetentionDuration(retention.policy.maxAgeDays);
+          return { ...verifyAuditExportEvidenceBatch(input, Date.now(), retentionMs), retentionPolicy: {
+            ...retention.policy, retentionMs, degraded: retention.degraded } };
         },
         auditExportTemplates: async () => {
           const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
