@@ -27,9 +27,13 @@
   const REPORT_TEMPLATE_LIBRARY_SIZE = 4096;
   const REPORT_TEMPLATE_BACKUP_SCHEMA = 'subhub.report-template-library-backup.v1';
   const REPORT_TEMPLATE_BACKUP_SIZE = 8192;
+  const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-library-export-history.v1';
+  const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT = 12;
+  const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE = 4096;
   const REPORT_SHARE_REGISTRY_SCHEMA = 'subhub.report-share-registry.v1';
   const REPORT_SHARE_REGISTRY_LIMIT = 12;
   const REPORT_SHARE_REGISTRY_SIZE = 32 * 1024;
+  const REPORT_SHARE_AGE_NOTICE_DAYS = 30;
   const REPORT_COMPARISON_HISTORY_SCHEMA = 'subhub.group-health-comparison-history.v1';
   const REPORT_COMPARISON_HISTORY_LIMIT = 8;
   const REPORT_COMPARISON_HISTORY_SIZE = 24 * 1024;
@@ -5946,6 +5950,7 @@
     for (const [value, label] of [
       ['merge-keep', '合并：保留本机同名项'],
       ['merge-replace', '合并：用备份替换同名项'],
+      ['merge-select', '合并：逐项解决同名冲突'],
       ['replace', '替换整个本机模板库'],
     ]) backupMode.appendChild(option(value, label));
     backupMode.value = 'merge-keep';
@@ -5971,7 +5976,35 @@
     const backupStatus = create('span');
     backupStatus.dataset.sourceCardRead = 'share-template-backup-status';
     backupStatus.setAttribute('aria-live', 'polite');
-    backup.append(backupTitle, backupHelp, backupName, backupControls, backupDiff, backupStatus);
+    const backupExportHistory = create('details');
+    backupExportHistory.className = 'source-card-template-export-history';
+    const backupExportHistoryTitle = create('summary');
+    backupExportHistoryTitle.textContent = '本机模板导出记录';
+    const backupExportHistoryHelp = create('p');
+    backupExportHistoryHelp.textContent = '仅记浏览器触发下载时的时间和模板数量，不保存模板内容，也不能证明文件已写入磁盘。';
+    const backupExportHistoryRows = create('ol');
+    backupExportHistoryRows.dataset.sourceCardRead = 'share-template-backup-export-history-list';
+    backupExportHistoryRows.setAttribute('aria-label', '本机模板库导出记录');
+    const backupExportHistoryControls = create('div');
+    backupExportHistoryControls.className = 'source-card-template-export-history-controls';
+    const backupExportHistoryRefresh = create('button');
+    backupExportHistoryRefresh.type = 'button';
+    backupExportHistoryRefresh.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryRefresh.dataset.sourceCardRead = 'share-template-backup-export-history-refresh';
+    backupExportHistoryRefresh.textContent = '重新读取记录';
+    const backupExportHistoryClear = create('button');
+    backupExportHistoryClear.type = 'button';
+    backupExportHistoryClear.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryClear.dataset.sourceCardRead = 'share-template-backup-export-history-clear';
+    backupExportHistoryClear.textContent = '清除记录';
+    backupExportHistoryControls.append(backupExportHistoryRefresh, backupExportHistoryClear);
+    const backupExportHistoryStatus = create('p');
+    backupExportHistoryStatus.dataset.sourceCardRead = 'share-template-backup-export-history-status';
+    backupExportHistoryStatus.setAttribute('role', 'status');
+    backupExportHistoryStatus.setAttribute('aria-live', 'polite');
+    backupExportHistory.append(backupExportHistoryTitle, backupExportHistoryHelp, backupExportHistoryRows,
+      backupExportHistoryControls, backupExportHistoryStatus);
+    backup.append(backupTitle, backupHelp, backupName, backupControls, backupDiff, backupStatus, backupExportHistory);
     const bulk = create('details');
     bulk.className = 'source-card-template-bulk';
     const bulkSummary = create('summary');
@@ -6055,12 +6088,109 @@
     let removing;
     let pendingMove;
     let backupPreviewData;
+    let backupConflictChoices = new Map();
+    const backupExportHistoryKey = key ? `${REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA}.${layout.userKey}` : '';
+    let backupExportHistoryEntries = [];
+    let backupExportHistorySnapshot;
+    let backupExportHistoryWriteBlocked = false;
+    let backupExportHistoryClearPending = false;
+    let backupExportHistoryFeedback = '';
     const bulkPicks = new Map();
     let canApply = false;
     let hasPreview = false;
     const selected = () => visible.find(entry => entry.name === list.value);
     const existing = value => entries?.find(entry => entry.name.toLowerCase() === value.toLowerCase());
     const groupKey = group => group ? `group:${group}` : 'ungrouped';
+
+    function validBackupExportHistory(value) {
+      return Array.isArray(value) && value.length <= REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT && value.every(entry =>
+        entry && Object.keys(entry).sort().join(',') === 'exported_at_utc,template_count' &&
+        typeof entry.exported_at_utc === 'string' && Number.isFinite(Date.parse(entry.exported_at_utc)) &&
+        new Date(entry.exported_at_utc).toISOString() === entry.exported_at_utc &&
+        Number.isSafeInteger(entry.template_count) && entry.template_count >= 0 &&
+        entry.template_count <= REPORT_TEMPLATE_LIBRARY_LIMIT);
+    }
+
+    function renderBackupExportHistory(message = '') {
+      backupExportHistoryRows.replaceChildren(...backupExportHistoryEntries.map(entry => {
+        const row = create('li');
+        row.textContent = `${entry.exported_at_utc.replace('T', ' ').replace('.000Z', ' UTC')} · 发起下载 ${entry.template_count} 个模板设置（不代表文件已保存）`;
+        return row;
+      }));
+      const locked = !current() || !backupExportHistoryKey || backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked;
+      backupExportHistoryRefresh.disabled = !current() || !backupExportHistoryKey;
+      backupExportHistoryClear.disabled = locked || !backupExportHistoryEntries.length;
+      backupExportHistoryClear.textContent = backupExportHistoryClearPending ? '再次确认清除记录' : '清除记录';
+      backupExportHistoryStatus.textContent = message || backupExportHistoryFeedback || (locked
+        ? '导出记录不可读取或账号不可用；不会覆盖未知内容。'
+        : `本机留存 ${backupExportHistoryEntries.length}/${REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT} 条下载发起记录；只含时间和数量。`);
+    }
+
+    function readBackupExportHistory(message = '') {
+      backupExportHistoryEntries = [];
+      backupExportHistorySnapshot = undefined;
+      backupExportHistoryWriteBlocked = false;
+      backupExportHistoryClearPending = false;
+      backupExportHistoryFeedback = '';
+      try {
+        if (!backupExportHistoryKey) throw new Error();
+        const stored = globalThis.localStorage.getItem(backupExportHistoryKey);
+        if (stored !== null) {
+          if (typeof stored !== 'string' || utf8ByteLength(stored) > REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE) throw new Error();
+          const data = JSON.parse(stored);
+          if (!data || Object.keys(data).sort().join(',') !== 'entries,schema' ||
+              data.schema !== REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA || !validBackupExportHistory(data.entries)) throw new Error();
+          backupExportHistoryEntries = data.entries;
+        }
+        backupExportHistorySnapshot = stored;
+      } catch {
+        backupExportHistorySnapshot = undefined;
+        backupExportHistoryWriteBlocked = true;
+        backupExportHistoryFeedback = '导出记录损坏或不可读取；为保护原数据，已禁用覆盖。';
+      }
+      renderBackupExportHistory(message);
+    }
+
+    function recordBackupExport(templateCount) {
+      if (!current() || !backupExportHistoryKey || backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked) {
+        renderBackupExportHistory('下载已发起，但本机记录不可写；不会重复触发下载。');
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(backupExportHistoryKey) !== backupExportHistorySnapshot) {
+          readBackupExportHistory('其他标签页已更新导出记录；已重新读取且本次下载不会重复发起。');
+          return false;
+        }
+        const next = [{ exported_at_utc: new Date().toISOString(), template_count: templateCount },
+          ...backupExportHistoryEntries].slice(0, REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT);
+        const serialized = JSON.stringify({ schema: REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA, entries: next });
+        if (!validBackupExportHistory(next) || utf8ByteLength(serialized) > REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE) throw new Error();
+        globalThis.localStorage.setItem(backupExportHistoryKey, serialized);
+        backupExportHistoryEntries = next;
+        backupExportHistorySnapshot = serialized;
+        backupExportHistoryFeedback = '已记录“下载已发起”；是否保存到磁盘由浏览器决定。';
+        renderBackupExportHistory();
+        return true;
+      } catch {
+        backupExportHistoryFeedback = '下载已发起，但本机记录写入失败；不会重复触发下载。';
+        renderBackupExportHistory();
+        return false;
+      }
+    }
+
+    function uniqueBackupCopyName(name, existingNames) {
+      const taken = new Set(existingNames.map(value => value.toLocaleLowerCase()));
+      for (let index = 1; index <= REPORT_TEMPLATE_LIBRARY_LIMIT; index++) {
+        const suffix = index === 1 ? '（导入副本）' : `（导入副本 ${index}）`;
+        const candidate = safeReportTemplateName(`${name.slice(0, Math.max(1, 40 - suffix.length))}${suffix}`);
+        if (candidate && !taken.has(candidate.toLocaleLowerCase())) return candidate;
+      }
+      return '';
+    }
+
+    function backupConflictChoiceSignature() {
+      return JSON.stringify([...backupConflictChoices.entries()].sort(([left], [right]) => left.localeCompare(right)));
+    }
 
     function unchangedLibrary() {
       const fresh = readReportTemplateLibrary(key);
@@ -6086,25 +6216,44 @@
     }
 
     function backupResult(incoming, mode) {
-      if (mode === 'replace') return incoming.map(entry => ({ ...entry }));
-      if (!['merge-keep', 'merge-replace'].includes(mode)) return null;
+      if (mode === 'replace') return { next: incoming.map(entry => ({ ...entry })), decisions: incoming.map(entry => ({
+        incoming: entry, action: '整库替换', resolvedName: entry.name,
+      })) };
+      if (!['merge-keep', 'merge-replace', 'merge-select'].includes(mode)) return null;
       const next = [...entries];
+      const decisions = [];
       for (const entry of incoming) {
         const index = next.findIndex(item => item.name.toLocaleLowerCase() === entry.name.toLocaleLowerCase());
-        if (index < 0) next.push({ ...entry });
-        else if (mode === 'merge-replace') next[index] = { ...entry };
+        if (index < 0) {
+          next.push({ ...entry });
+          decisions.push({ incoming: entry, action: '新增', resolvedName: entry.name });
+          continue;
+        }
+        const choice = mode === 'merge-select' ? backupConflictChoices.get(entry.name.toLocaleLowerCase()) || 'keep'
+          : mode === 'merge-replace' ? 'replace' : 'keep';
+        const before = next[index];
+        if (choice === 'replace') {
+          next[index] = { ...entry };
+          decisions.push({ incoming: entry, before, choice, action: '以备份替换同名项', resolvedName: entry.name });
+        } else if (choice === 'copy') {
+          const resolvedName = uniqueBackupCopyName(entry.name, next.map(item => item.name));
+          if (!resolvedName) return null;
+          next.push({ ...entry, name: resolvedName });
+          decisions.push({ incoming: entry, before, choice, action: '另存为导入副本', resolvedName });
+        } else if (choice === 'keep') {
+          decisions.push({ incoming: entry, before, choice, action: '保留本机同名项', resolvedName: entry.name });
+        } else return null;
       }
-      return next;
+      return { next, decisions };
     }
 
-    function showBackupPreview(incoming, next, mode) {
-      const before = new Map(entries.map(entry => [entry.name.toLocaleLowerCase(), entry]));
+    function showBackupPreview(incoming, next, mode, decisions) {
       const lines = [];
-      for (const entry of incoming) {
-        const existingEntry = before.get(entry.name.toLocaleLowerCase());
-        const outcome = !existingEntry ? '新增' : mode === 'merge-keep' ? '保留本机同名项' : '以备份替换同名项';
+      for (const decision of decisions) {
+        const entry = decision.incoming;
         const label = REPORT_TEMPLATES.get(entry.template).label;
-        lines.push(`${entry.name} · ${label}${entry.favorite ? ' · 已星标' : ''}${entry.group ? ` · ${entry.group}` : ''} · ${outcome}`);
+        lines.push(`${entry.name} · ${label}${entry.favorite ? ' · 已星标' : ''}${entry.group ? ` · ${entry.group}` : ''} · ${decision.action}` +
+          (decision.resolvedName !== entry.name ? ` → ${decision.resolvedName}` : ''));
       }
       if (mode === 'replace') {
         for (const entry of entries) {
@@ -6114,12 +6263,35 @@
         }
       }
       const heading = create('strong');
-      heading.textContent = `备份 ${incoming.length} 项 · 本机 ${entries.length} 项 · 恢复后 ${next.length} 项 · 方式 ${mode === 'replace' ? '整库替换' : mode === 'merge-replace' ? '合并并替换同名项' : '合并并保留同名项'}`;
+      heading.textContent = `备份 ${incoming.length} 项 · 本机 ${entries.length} 项 · 恢复后 ${next.length} 项 · 方式 ${mode === 'replace' ? '整库替换' : mode === 'merge-replace' ? '合并并替换同名项' : mode === 'merge-select' ? '逐项解决冲突' : '合并并保留同名项'}`;
       backupDiff.replaceChildren(heading, ...lines.map(text => {
         const line = create('span');
         line.textContent = text;
         return line;
       }));
+      if (mode === 'merge-select') {
+        for (const decision of decisions.filter(item => item.before)) {
+          const label = create('label');
+          label.textContent = `“${decision.incoming.name}”冲突取舍`;
+          const choice = create('select');
+          choice.className = 'input';
+          choice.dataset.sourceCardRead = 'share-template-backup-conflict-choice';
+          choice.setAttribute('aria-label', `模板“${decision.incoming.name}”的逐项冲突取舍`);
+          for (const [value, text] of [['keep', '保留本机版本'], ['replace', '采用备份版本'], ['copy', '另存为导入副本']]) {
+            choice.appendChild(option(value, text));
+          }
+          choice.value = backupConflictChoices.get(decision.incoming.name.toLocaleLowerCase()) || 'keep';
+          choice.addEventListener('change', () => {
+            if (!current() || !choice.isConnected || !['keep', 'replace', 'copy'].includes(choice.value)) return;
+            backupConflictChoices.set(decision.incoming.name.toLocaleLowerCase(), choice.value);
+            backupPreview.click();
+            backupDiff.querySelectorAll('[data-source-card-read="share-template-backup-conflict-choice"]')
+              .find(input => input.getAttribute('aria-label') === `模板“${decision.incoming.name}”的逐项冲突取舍`)?.focus();
+          });
+          label.appendChild(choice);
+          backupDiff.appendChild(label);
+        }
+      }
     }
 
     function existingGroup(group) {
@@ -6255,9 +6427,10 @@
       resetDeletion();
       history.reset();
       if (backupPreviewData && (backupPreviewData.raw !== backupInput.value || backupPreviewData.mode !== backupMode.value ||
-          backupPreviewData.snapshot !== JSON.stringify({ entries, moves }))) {
+          backupPreviewData.snapshot !== JSON.stringify({ entries, moves }) ||
+          backupPreviewData.choiceSignature !== backupConflictChoiceSignature())) {
         resetBackupPreview();
-        backupStatus.textContent = '备份内容、取舍方式或本机模板已变化，旧预览已失效。';
+        backupStatus.textContent = '备份内容、逐项取舍方式或本机模板已变化，旧预览已失效。';
       }
       const title = safeReportTemplateName(name.value);
       const duplicate = existing(title);
@@ -6275,7 +6448,7 @@
       backupExport.disabled = locked;
       backupInput.disabled = backupMode.disabled = locked;
       backupPreview.disabled = locked || !backupInput.value.trim();
-      backupApply.disabled = locked || !backupPreviewData;
+      backupApply.disabled = locked || !backupPreviewData || !backupPreviewData.fits || !backupPreviewData.changed;
       favorite.setAttribute('aria-pressed', String(Boolean(entry?.favorite)));
       favorite.textContent = entry?.favorite ? '★ 取消星标收藏' : '☆ 星标收藏';
       const group = targetGroup();
@@ -6405,18 +6578,26 @@
       };
       try {
         const started = downloadExport('json', data, 'subhub-template-library-backup');
-        backupStatus.textContent = started ? `已导出 ${entries.length} 个模板设置；文件不含账号、报告或移动历史。` : '当前浏览器不支持下载。';
+        if (!started) {
+          backupStatus.textContent = '当前浏览器不支持下载；没有发起模板库导出。';
+          return;
+        }
+        const recorded = recordBackupExport(entries.length);
+        backupStatus.textContent = `已发起 ${entries.length} 个模板设置的下载；文件不含账号、报告或移动历史。` +
+          (recorded ? '本机留存了下载发起记录。' : '本机记录未更新；不会重复触发下载。');
       } catch {
         backupStatus.textContent = '模板库备份下载失败，请检查浏览器下载权限后重试。';
       }
     });
     backupInput.addEventListener('input', () => {
       resetBackupPreview();
+      backupConflictChoices.clear();
       backupStatus.textContent = backupInput.value ? '备份内容已变化，请重新验证并预览。' : '';
       sync();
     });
     backupMode.addEventListener('change', () => {
       resetBackupPreview();
+      backupConflictChoices.clear();
       backupStatus.textContent = '取舍方式已变化，请重新预览。';
       sync();
     });
@@ -6431,27 +6612,33 @@
         return;
       }
       const mode = backupMode.value;
-      const next = backupResult(incoming, mode);
-      if (!next || next.length > REPORT_TEMPLATE_LIBRARY_LIMIT) {
+      const result = backupResult(incoming, mode);
+      if (!result || result.next.length > REPORT_TEMPLATE_LIBRARY_LIMIT) {
         backupStatus.textContent = `恢复后会超过 ${REPORT_TEMPLATE_LIBRARY_LIMIT} 项上限，请调整取舍或先整理本机模板。`;
         return;
       }
+      const { next, decisions } = result;
+      const fits = JSON.stringify({ schema: REPORT_TEMPLATE_LIBRARY_SCHEMA, entries: next }).length <= REPORT_TEMPLATE_LIBRARY_SIZE;
+      const changed = JSON.stringify(next) !== JSON.stringify(entries);
       backupPreviewData = {
-        raw: backupInput.value, mode, snapshot: JSON.stringify({ entries, moves }),
-        incoming, next,
+        raw: backupInput.value, mode, snapshot: JSON.stringify({ entries, moves }), choiceSignature: backupConflictChoiceSignature(),
+        incoming, next, decisions, fits, changed,
       };
-      showBackupPreview(incoming, next, mode);
-      backupApply.disabled = false;
-      backupStatus.textContent = '请逐项核对恢复差异；确认前不会写入本机模板库。';
+      showBackupPreview(incoming, next, mode, decisions);
+      backupApply.disabled = !fits || !changed;
+      backupStatus.textContent = !fits
+        ? '合并后超过本机模板库容量；调整逐项取舍后重新预览。'
+        : !changed ? '所选取舍不会更改模板库；请调整逐项取舍或选择其它备份。'
+          : '请逐项核对恢复差异；确认前不会写入本机模板库。';
       backupApply.focus();
     });
     backupApply.addEventListener('click', () => {
       const preview = backupPreviewData;
       if (!current() || library.disabled || backupApply.disabled || !preview) return;
       if (preview.raw !== backupInput.value || preview.mode !== backupMode.value ||
-          preview.snapshot !== JSON.stringify({ entries, moves }) || !unchangedLibrary()) {
+          preview.snapshot !== JSON.stringify({ entries, moves }) || preview.choiceSignature !== backupConflictChoiceSignature() || !unchangedLibrary()) {
         resetBackupPreview();
-        backupStatus.textContent = '备份、取舍方式或本机模板库已变化；恢复已取消，请重新预览。';
+        backupStatus.textContent = '备份、逐项取舍方式或本机模板库已变化；恢复已取消，请重新预览。';
         return;
       }
       history.reset();
@@ -6459,8 +6646,40 @@
       resetBulkPreview();
       if (write(preview.next, list.value, `已恢复 ${preview.incoming.length} 项模板设置。`, name.value)) {
         backupInput.value = '';
+        backupConflictChoices.clear();
         backupStatus.textContent = `已恢复 ${preview.incoming.length} 项模板设置；报告、账号和移动历史未导入。`;
         backupInput.focus();
+      }
+    });
+    backupExportHistoryRefresh.addEventListener('click', () => {
+      if (!current() || backupExportHistoryRefresh.disabled) return;
+      readBackupExportHistory('已重新读取本机模板下载发起记录。');
+    });
+    backupExportHistoryClear.addEventListener('click', () => {
+      if (!current() || backupExportHistoryClear.disabled || backupExportHistorySnapshot === undefined ||
+          backupExportHistoryWriteBlocked) return;
+      if (!backupExportHistoryClearPending) {
+        backupExportHistoryClearPending = true;
+        backupExportHistoryFeedback = '将清除本机留存的下载发起记录；再次确认清除前不会写入。';
+        renderBackupExportHistory();
+        backupExportHistoryClear.focus();
+        return;
+      }
+      try {
+        if (globalThis.localStorage.getItem(backupExportHistoryKey) !== backupExportHistorySnapshot) {
+          readBackupExportHistory('其他标签页已更新下载记录；已重新读取，清除已取消。');
+          return;
+        }
+        const serialized = JSON.stringify({ schema: REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA, entries: [] });
+        globalThis.localStorage.setItem(backupExportHistoryKey, serialized);
+        backupExportHistoryEntries = [];
+        backupExportHistorySnapshot = serialized;
+        backupExportHistoryClearPending = false;
+        backupExportHistoryFeedback = '已清除本机下载发起记录；已下载的文件不会删除。';
+        renderBackupExportHistory();
+      } catch {
+        backupExportHistoryFeedback = '下载记录清除失败；原本机记录保留。';
+        renderBackupExportHistory();
       }
     });
 
@@ -6543,6 +6762,7 @@
         status.textContent = sync();
       } else clearSearch.click();
     });
+    readBackupExportHistory();
     load(readReportTemplateLibrary(key), '', '名称仅保留在当前账号的浏览器中，不随分享码发送。');
     return {
       library,
@@ -6587,7 +6807,7 @@
     const summary = create('summary');
     summary.textContent = '本机分享码管理';
     const help = create('p');
-    help.textContent = '仅在本机管理最多 12 个报告模板码，可重命名、复制、重新预览或本机停用。停用和删除不会撤回已发给他人的代码。';
+    help.textContent = '仅在本机管理最多 12 个报告模板码，可重命名、复制、重新预览或本机停用。停用和删除不会撤回已发给他人的代码；模板码没有服务端过期或撤回能力。';
     const nameLabel = create('label');
     nameLabel.textContent = '分享码备注（最多 40 字）';
     const name = create('input');
@@ -6980,6 +7200,11 @@
     const status = create('span');
     status.setAttribute('role', 'status');
     status.dataset.sourceCardRead = 'share-registry-status';
+    const shareExpiryNotice = create('p');
+    shareExpiryNotice.className = 'source-card-share-expiry-notice';
+    shareExpiryNotice.dataset.sourceCardRead = 'share-registry-expiry-notice';
+    shareExpiryNotice.setAttribute('role', 'status');
+    shareExpiryNotice.setAttribute('aria-live', 'polite');
     const codeLabel = create('label');
     codeLabel.textContent = '所选分享码';
     const codeView = create('textarea');
@@ -7226,6 +7451,7 @@
     let entries = [];
     let snapshot;
     let pending = '';
+    let pendingOldShareAction = '';
     let filterViewEntries = [];
     let filterViewSnapshot;
     let filterViewMessage = '';
@@ -7265,12 +7491,19 @@
     });
     const copy = makeButton('copy', '复制所选分享码', async () => {
       const entry = selected();
-      if (!ready(copy) || !entry || entry.inactive) return;
+      if (!ready(copy) || !entry || entry.inactive || !unchangedSnapshot()) return;
+      const age = shareRegistryAgeDays(entry);
+      if (age !== null && age >= REPORT_SHARE_AGE_NOTICE_DAYS && pendingOldShareAction !== `copy:${entry.name}`) {
+        pendingOldShareAction = `copy:${entry.name}`;
+        sync(`本机收录 ${age} 天；这不是到期判定。模板码没有服务端撤回或过期能力，请核实仍适用后再次确认复制。`);
+        return;
+      }
+      pendingOldShareAction = '';
       try {
         await globalThis.navigator.clipboard.writeText(entry.code);
         if (ready(copy) && selected() === entry) {
           writeActivityEvents([activityEvent('copy', entry)]);
-          status.textContent = '已复制本机保存的分享码。复制成功不代表对方已收到。';
+          status.textContent = `已复制本机保存的分享码。复制成功不代表对方已收到。${shareRegistryAgePrompt(entry)}`;
         }
       } catch {
         if (!ready(copy) || selected() !== entry) return;
@@ -7281,14 +7514,21 @@
     });
     const preview = makeButton('preview', '重新载入并预览', () => {
       const entry = selected();
-      if (!ready(preview) || !entry || entry.inactive) return;
+      if (!ready(preview) || !entry || entry.inactive || !unchangedSnapshot()) return;
+      const age = shareRegistryAgeDays(entry);
+      if (age !== null && age >= REPORT_SHARE_AGE_NOTICE_DAYS && pendingOldShareAction !== `preview:${entry.name}`) {
+        pendingOldShareAction = `preview:${entry.name}`;
+        sync(`本机收录 ${age} 天；这不是到期判定。请确认代码仍适用后再次确认预览。`);
+        return;
+      }
+      pendingOldShareAction = '';
       if (!parseReportTemplateShareCode(entry.code)) {
         status.textContent = '分享码无效，未载入导入框。';
         return;
       }
       loadCode(entry.code);
       writeActivityEvents([activityEvent('preview', entry)]);
-      status.textContent = `已载入“${entry.name}”，请在上方重新核对模板预览。`;
+      status.textContent = `已载入“${entry.name}”，请在上方重新核对模板预览。${shareRegistryAgePrompt(entry)}`;
     });
     const deactivate = makeButton('deactivate', '本机停用', () => {
       const entry = selected();
@@ -7351,7 +7591,8 @@
       (action === 'deactivate' ? bulkDeactivate : action === 'activate' ? bulkActivate
         : action === 'group' ? groupAssign : action === 'ungroup' ? groupClear : bulkDelete).focus();
     });
-    panel.append(summary, help, nameLabel, listLabel, filters, distribution, bulkSelection, renameRules, controls, codeLabel, status, activity);
+    panel.append(summary, help, nameLabel, listLabel, filters, distribution, bulkSelection, renameRules, controls,
+      codeLabel, shareExpiryNotice, status, activity);
     name.addEventListener('input', () => sync());
 
     function validate(value) {
@@ -7839,6 +8080,19 @@
       if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
       const timestamp = Date.parse(`${value}T00:00:00.000Z`);
       return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value ? timestamp : NaN;
+    }
+
+    function shareRegistryAgeDays(entry, now = Date.now()) {
+      const storedAt = Date.parse(entry?.saved_at_utc || '');
+      return Number.isFinite(storedAt) ? Math.max(0, Math.floor((now - storedAt) / DAY)) : null;
+    }
+
+    function shareRegistryAgePrompt(entry) {
+      const days = shareRegistryAgeDays(entry);
+      if (days === null) return ' 本机收录时间未知；无法评估留存时长。';
+      return days >= REPORT_SHARE_AGE_NOTICE_DAYS
+        ? ` 本机已收录 ${days} 天；这不是到期判定，代码没有服务端过期或撤回能力，请向发送方核实。`
+        : ` 本机已收录 ${days} 天；收录时间不代表代码有效期。`;
     }
 
     function applyRegistryDateWindow(value) {
@@ -8595,6 +8849,7 @@
     function sync(message = '') {
       const locked = !key || snapshot === undefined || !current();
       const entry = selected();
+      if (pendingOldShareAction && !pendingOldShareAction.endsWith(`:${entry?.name || ''}`)) pendingOldShareAction = '';
       const clean = safeReportTemplateName(name.value);
       const share = candidate();
       const filterState = registryFilterState();
@@ -8617,6 +8872,8 @@
       rename.disabled = locked || !entry || !clean || clean !== name.value.trim() || clean === entry.name ||
         entries.some(item => item !== entry && item.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
       copy.disabled = preview.disabled = !entry || entry.inactive || !current();
+      copy.textContent = pendingOldShareAction === `copy:${entry?.name || ''}` ? '再次确认复制旧分享码' : '复制所选分享码';
+      preview.textContent = pendingOldShareAction === `preview:${entry?.name || ''}` ? '再次确认预览旧分享码' : '重新载入并预览';
       deactivate.disabled = remove.disabled = !entry || !current();
       deactivate.textContent = entry?.inactive ? '本机重新启用' : '本机停用';
       codeView.value = entry?.code || '';
@@ -8634,9 +8891,12 @@
       renderRegistryFilters(locked);
       renderDistribution();
       bulkSelectionStatus.textContent = `当前筛选显示 ${filteredEntries().length}/${entries.length} 项；已选 ${bulkSelectionState.size} 项（含可能隐藏的已选项）。停用仅限本机，不会撤回已分享代码。`;
+      shareExpiryNotice.textContent = entry
+        ? `本机收录：${shareRegistryAgePrompt(entry).trim()}模板码是可复制的配置文本，不含服务器端有效期或撤回能力。`
+        : '模板码是可复制的配置文本；本机收录时间只说明本机保存了多久，不能证明对方是否已过期。';
       status.textContent = locked ? '本机分享码库不可用；原数据保留且不会被覆盖。' : !filterState
         ? '筛选条件无效（日期范围无效、模板类型或过滤值无效）；修正或清除条件后才能查看和批量操作。' : message ||
-        (entry ? `${entry.source === 'sent' ? '本机生成' : '收到'} · ${new Date(entry.saved_at_utc).toISOString().replace('T', ' ').replace('.000Z', ' UTC')} · ${entry.inactive ? '本机已停用' : '本机有效'}`
+        (entry ? `${entry.source === 'sent' ? '本机生成' : '收到'} · ${new Date(entry.saved_at_utc).toISOString().replace('T', ' ').replace('.000Z', ' UTC')} · ${entry.inactive ? '本机已停用' : '本机有效'}${pendingOldShareAction ? ' · 已要求再次确认旧码操作' : ''}`
           : '选择分享码可查看本机记录、再次复制或预览。');
     }
 
@@ -8645,7 +8905,9 @@
       const selectedEntry = entries.find(entry => entry.name === selection);
       const options = selectedEntry && !visible.includes(selectedEntry) ? [selectedEntry, ...visible] : visible;
       list.replaceChildren(...[['', visible.length ? '选择分享码' : entries.length ? '筛选无匹配项' : '暂无分享码'], ...options.map(entry => [entry.name,
-        `${entry.inactive ? '已停用' : '有效'} · ${entry.source === 'sent' ? '本机生成' : '收到'} · ${entry.name}${!visible.includes(entry) ? '（已选，筛选外）' : ''}`])].map(([value, label]) => {
+        `${entry.inactive ? '已停用' : '有效'} · ${entry.source === 'sent' ? '本机生成' : '收到'} · ${entry.name}` +
+          (shareRegistryAgeDays(entry) >= REPORT_SHARE_AGE_NOTICE_DAYS ? ` · 留存 ${shareRegistryAgeDays(entry)} 天（需核实，非到期判断）` : '') +
+          `${!visible.includes(entry) ? '（已选，筛选外）' : ''}`])].map(([value, label]) => {
         const option = create('option');
         option.value = value;
         option.textContent = label;
@@ -9102,6 +9364,7 @@
         snapshot = undefined;
       }
       pending = '';
+      pendingOldShareAction = '';
       pendingRename = null;
       readFilterViews();
       render(message, '');

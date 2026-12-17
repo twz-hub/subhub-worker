@@ -153,6 +153,14 @@
 .source-card-template-backup-diff { display: grid; gap: 4px; min-width: 0; max-height: 250px; margin-block: 6px; padding: 8px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-template-backup [role="status"] { display: block; min-width: 0; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-template-backup :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.source-card-template-export-history { display: grid; gap: 6px; min-width: 0; margin-block: 8px 0; padding-block-start: 8px; border-block-start: 1px solid var(--border); }
+.source-card-template-export-history summary { min-height: 40px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 600; }
+.source-card-template-export-history p, .source-card-template-export-history li { color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
+.source-card-template-export-history ol { display: grid; gap: 4px; max-height: 180px; margin: 0; padding-inline-start: 22px; overflow: auto; }
+.source-card-template-export-history-controls { display: flex; flex-wrap: wrap; gap: 6px; }
+.source-card-template-export-history-controls .btn { min-height: 44px; }
+.source-card-template-export-history [role="status"] { min-width: 0; margin: 0; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-template-export-history :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-template-bulk, .source-card-template-history { border-block-start: 1px solid var(--border); }
 .source-card-template-bulk > div { display: flex; align-items: end; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .source-card-template-bulk > div > span { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
@@ -302,6 +310,7 @@
 .source-card-preference-sync-preview { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
 .source-card-preference-sync-preview .is-changed { color: var(--text); font-weight: 650; }
 .source-card-share-registry [role="status"], .source-card-comparison-history [role="status"] { min-width: 0; color: var(--text); overflow-wrap: anywhere; }
+.source-card-share-expiry-notice { padding: 8px; border-inline-start: 3px solid var(--warning, var(--accent)); background: var(--surface, transparent); }
 .source-card-share-registry-selection { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-share-registry-selection legend { padding-inline: 4px; font-weight: 600; }
 .source-card-share-rename-rules { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
@@ -506,7 +515,8 @@
   .source-card-template-library > .btn { width: 100%; min-height: 44px; }
   .source-card-filter-preset-controls .btn, .source-card-undo-reminder .btn, .source-card-reminder-segments-actions .btn { flex-basis: 100%; }
   .source-card-history-trend-actions .btn { flex: 1 1 100%; }
-  .source-card-template-backup-controls label, .source-card-template-backup-controls .btn { flex-basis: 100%; }
+  .source-card-template-backup-controls label, .source-card-template-backup-controls .btn,
+  .source-card-template-export-history-controls .btn { flex-basis: 100%; }
   .source-card-health-trend-preset-sharing .btn, .source-card-health-trend-preset-sharing label { flex-basis: 100%; }
 }
 .source-card-group { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 18px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--panel) 55%, transparent); }

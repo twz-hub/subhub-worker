@@ -1504,9 +1504,26 @@ test('report share registry manages issued codes locally and makes clear that lo
   assert.doesNotMatch(JSON.stringify(stored), /private-source|private-account|工作组/);
   assert.match(reader.control('share-registry-status').textContent, /已收录.*本机生成/);
 
+  const agedRegistry = { ...stored, entries: stored.entries.map(entry => ({
+    ...entry, saved_at_utc: new Date(Date.now() - 31 * 86400000).toISOString(),
+  })) };
+  storage.set(registryKey, JSON.stringify(agedRegistry));
+  reader.control('share-registry-refresh').click();
+  const registryList = reader.control('share-registry-list');
+  registryList.value = '早班模板';
+  registryList.dispatch('change');
+  assert.match(registryList.children[1].textContent, /留存 31 天（需核实，非到期判断）/);
+  assert.match(reader.control('share-registry-expiry-notice').textContent, /没有服务端过期或撤回能力/);
+  reader.control('share-registry-copy').click();
+  assert.equal(copied.length, 0, 'old locally collected code asks for confirmation before copying');
+  assert.match(reader.control('share-registry-copy').textContent, /再次确认复制旧分享码/);
+  assert.match(reader.control('share-registry-status').textContent, /再次确认复制/);
   reader.control('share-registry-copy').click();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(copied, [code]);
+  assert.match(reader.control('share-registry-status').textContent, /这不是到期判定/);
+  reader.control('share-registry-preview').click();
+  assert.equal(reader.control('share-registry-expiry-notice').textContent.includes('31 天'), true);
   reader.control('share-registry-preview').click();
   assert.equal(reader.control('share-template-import-code').value, code);
   assert.match(reader.control('share-template-preview-result').textContent, /预览.*不包含报告数据/);
@@ -2930,6 +2947,21 @@ test('template library backup exports only portable settings and restores with e
   assert.equal(exported.version, 1);
   assert.deepEqual(exported.entries, original.entries);
   assert.doesNotMatch(JSON.stringify(exported), /alice|移动|报告数据|moveId/);
+  const exportHistoryKey = 'subhub.report-template-library-export-history.v1.11ht1wn';
+  const exportHistory = JSON.parse(localStorage.getItem(exportHistoryKey));
+  assert.equal(exportHistory.schema, 'subhub.report-template-library-export-history.v1');
+  assert.equal(exportHistory.entries.length, 1);
+  assert.equal(exportHistory.entries[0].template_count, 2);
+  assert.doesNotMatch(JSON.stringify(exportHistory), /本机收藏|日报|alice|报告数据/);
+  const exportHistoryList = control('backup-export-history-list');
+  assert.match(exportHistoryList.textContent, /发起下载 2 个模板设置/);
+  assert.match(exportHistoryList.textContent, /不代表文件已保存/);
+  const exportHistoryClear = control('backup-export-history-clear');
+  exportHistoryClear.click();
+  assert.match(control('backup-export-history-status').textContent, /再次确认清除/);
+  exportHistoryClear.click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(exportHistoryKey)).entries, []);
+  assert.match(control('backup-export-history-status').textContent, /已下载的文件不会删除/);
 
   const input = control('backup-input');
   const mode = control('backup-mode');
@@ -3009,6 +3041,47 @@ test('template backup rejects malformed, over-capacity and stale restores withou
   assert.deepEqual(JSON.parse(localStorage.getItem(key)), concurrent);
   assert.equal(apply.disabled, true);
   assert.match(control('library-status').textContent, /本机模板库已更改，操作已取消/);
+});
+
+test('template backup resolves same-name conflicts item by item and can keep a renamed copy', async () => {
+  const { control, localStorage } = await templateLibraryFixture([
+    { name: '晨报', template: 'full' },
+    { name: '夜报', template: 'risk', favorite: true },
+  ]);
+  const key = 'subhub.report-template-library.v1.11ht1wn';
+  const input = control('backup-input');
+  const mode = control('backup-mode');
+  const preview = control('backup-preview');
+  const apply = control('backup-apply');
+  input.value = JSON.stringify({ schema: 'subhub.report-template-library-backup.v1', version: 1, entries: [
+    { name: '晨报', template: 'summary', favorite: true, group: '新组' },
+    { name: '夜报', template: 'changes' },
+    { name: '周报', template: 'risk' },
+  ] });
+  input.dispatch('input');
+  mode.value = 'merge-select';
+  mode.dispatch('change');
+  preview.click();
+
+  let choices = control('backup-diff').querySelectorAll('[data-source-card-read="share-template-backup-conflict-choice"]');
+  assert.equal(choices.length, 2, `${control('backup-status').textContent} ${control('backup-diff').textContent}`);
+  choices[0].value = 'replace';
+  choices[0].dispatch('change');
+  choices = control('backup-diff').querySelectorAll('[data-source-card-read="share-template-backup-conflict-choice"]');
+  choices[1].value = 'copy';
+  choices[1].dispatch('change');
+
+  assert.match(control('backup-diff').textContent, /晨报.*以备份替换同名项/);
+  assert.match(control('backup-diff').textContent, /夜报.*另存为导入副本.*夜报（导入副本）/);
+  assert.match(control('backup-diff').textContent, /周报.*新增/);
+  assert.equal(apply.disabled, false);
+  apply.click();
+
+  const saved = JSON.parse(localStorage.getItem(key)).entries;
+  assert.equal(saved.find(entry => entry.name === '晨报').template, 'summary');
+  assert.equal(saved.find(entry => entry.name === '夜报').template, 'risk');
+  assert.equal(saved.find(entry => entry.name === '夜报（导入副本）').template, 'changes');
+  assert.equal(saved.find(entry => entry.name === '周报').template, 'risk');
 });
 
 test('template filter presets persist named filters, apply group and favorite state, and protect cross-tab edits', async () => {
