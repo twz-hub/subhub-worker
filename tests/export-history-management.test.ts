@@ -183,3 +183,146 @@ test('cleanup commands reject unknown properties, unsafe IDs, missing guards and
     assert.throws(() => parseExportHistoryPruneCommand(command), /清理/);
   }
 });
+
+test('retention simulation combines age and count limits and reports the exact per-format prefix impact', async () => {
+  const day = 86_400_000;
+  const rows = [
+    { ...event, format: 'clash' as const },
+    { ...event, format: 'links' as const },
+    { ...event, format: 'singbox' as const },
+    { ...event, format: 'mihomo' as const },
+    { ...event, format: 'clash' as const },
+  ];
+  let input = null;
+  const timestamps = [now - 20 * day, now - 10 * day, now - 2 * day, now - day, now];
+  for (const [index, row] of rows.entries()) input = appendExportExecutionHistory(input, row, timestamps[index]).state;
+
+  const retention = { maxAgeDays: 14, maxEntries: 3 };
+  const preview = await manageExportExecutionHistory(input, { action: 'preview', retention }, now);
+  const plan = preview.result.plan;
+  assert.equal(plan.version, 3);
+  assert.deepEqual(plan.selector, { type: 'retention', policy: retention });
+  assert.equal(plan.throughId, 2);
+  assert.equal(plan.removeCount, 2);
+  assert.equal(plan.retainedCount, 3);
+  assert.deepEqual(plan.retention, { policy: retention, evaluatedAt: now, ageCutoffBefore: now - 14 * day,
+    ageEligibleCount: 1, countEligibleCount: 2, requestedThroughId: 2 });
+  assert.deepEqual(plan.byFormat, [
+    { format: 'clash', currentCount: 2, removeCount: 1, retainedCount: 1 },
+    { format: 'mihomo', currentCount: 1, removeCount: 0, retainedCount: 1 },
+    { format: 'singbox', currentCount: 1, removeCount: 0, retainedCount: 1 },
+    { format: 'links', currentCount: 1, removeCount: 1, retainedCount: 0 },
+    { format: 'base64', currentCount: 0, removeCount: 0, retainedCount: 0 },
+  ]);
+  assert.equal(preview.changed, false);
+
+  const command = { action: 'apply', retention, asOf: plan.retention!.evaluatedAt,
+    expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint, confirmed: true } as const;
+  const applied = await manageExportExecutionHistory(input, command, now + 60_000);
+  assert.equal(applied.changed, true);
+  assert.equal(applied.result.plan.fingerprint, plan.fingerprint);
+  assert.equal(applied.result.removedCount, plan.removeCount);
+  assert.deepEqual(applied.state.entries.map(entry => entry.id), [3, 4, 5]);
+  assert.equal(applied.state.sequence, 5);
+  assert.equal(readExportExecutionHistory(applied.state, now + 60_000).partial, true);
+  await assert.rejects(manageExportExecutionHistory(input, { ...command, asOf: now + 1 }, now + 60_000), /预览已变更/);
+  await assert.rejects(manageExportExecutionHistory(input, { ...command, retention: { maxEntries: 2 } }, now + 60_000),
+    /预览已变更/);
+});
+
+test('retention simulation exposes no-op previews, supports clearing by count, and composes rejection protection', async () => {
+  const noEntries = await manageExportExecutionHistory(null, { action: 'preview', retention: { maxEntries: 0 } }, now);
+  assert.equal(noEntries.result.plan.throughId, 0);
+  assert.equal(noEntries.result.plan.removeCount, 0);
+  assert.equal(noEntries.result.plan.byFormat?.every(row => row.currentCount === 0 && row.removeCount === 0), true);
+  const noOp = await manageExportExecutionHistory(null, { action: 'apply', retention: { maxEntries: 0 },
+    asOf: now, expectedSequence: 0, fingerprint: noEntries.result.plan.fingerprint, confirmed: true }, now + 1);
+  assert.equal(noOp.changed, false);
+  assert.equal(noOp.result.removedCount, 0);
+
+  const rejected = { ...event, status: 'rejected' as const, outcome: 'blocked' as const,
+    selectedCount: 0, bytes: null, reason: 'blocked_plan' as const };
+  let input = appendExportExecutionHistory(null, event, now - 5000).state;
+  input = appendExportExecutionHistory(input, rejected, now - 4000).state;
+  input = appendExportExecutionHistory(input, event, now - 3000).state;
+  input = appendExportExecutionHistory(input, rejected, now - 2000).state;
+  input = appendExportExecutionHistory(input, event, now - 1000).state;
+  const preview = await manageExportExecutionHistory(input,
+    { action: 'preview', retention: { maxEntries: 1 }, keepLatestRejected: 1 }, now);
+  const plan = preview.result.plan;
+  assert.equal(plan.retention?.countEligibleCount, 4);
+  assert.equal(plan.retention?.requestedThroughId, 4);
+  assert.deepEqual(plan.protection, { keepLatestRejected: 1, protectedCount: 1, firstProtectedId: 4, requestedThroughId: 4 });
+  assert.equal(plan.throughId, 3);
+  assert.equal(plan.removeCount, 3);
+  assert.equal(plan.byFormat?.find(row => row.format === 'clash')?.removeCount, 3);
+  const applied = await manageExportExecutionHistory(input, { action: 'apply', retention: { maxEntries: 1 },
+    keepLatestRejected: 1, asOf: plan.retention!.evaluatedAt, expectedSequence: plan.expectedSequence,
+    fingerprint: plan.fingerprint, confirmed: true }, now);
+  assert.deepEqual(applied.state.entries.map(entry => entry.id), [4, 5]);
+});
+
+test('retention command validation rejects ambiguous or unbounded policies and requires the preview evaluation time', () => {
+  for (const command of [
+    { action: 'preview', retention: {} },
+    { action: 'preview', retention: { maxAgeDays: 0 } },
+    { action: 'preview', retention: { maxAgeDays: 91 } },
+    { action: 'preview', retention: { maxEntries: 513 } },
+    { action: 'preview', retention: { maxEntries: 1, format: 'clash' } },
+    { action: 'preview', retention: { maxEntries: 1 }, asOf: now },
+    { action: 'preview', retention: { maxEntries: 1 }, throughId: 1 },
+    { action: 'apply', retention: { maxEntries: 1 }, expectedSequence: 0,
+      fingerprint: 'a'.repeat(64), confirmed: true },
+    { action: 'apply', retention: { maxEntries: 1 }, asOf: Number.MAX_SAFE_INTEGER + 1,
+      expectedSequence: 0, fingerprint: 'a'.repeat(64), confirmed: true },
+    { action: 'apply', retention: { maxEntries: 1 }, asOf: now, throughId: 1,
+      expectedSequence: 0, fingerprint: 'a'.repeat(64), confirmed: true },
+  ]) assert.throws(() => parseExportHistoryPruneCommand(command), /清理/);
+  assert.deepEqual(parseExportHistoryPruneCommand({ action: 'preview', retention: { maxEntries: 0, maxAgeDays: 90 } }),
+    { action: 'preview', retention: { maxEntries: 0, maxAgeDays: 90 } });
+});
+
+test('age-only simulation uses a strict cutoff and summarizes every format without leaking execution entries', async () => {
+  const cutoff = now - 2 * 86_400_000;
+  let input = appendExportExecutionHistory(null, { ...event, format: 'base64' }, cutoff - 1).state;
+  input = appendExportExecutionHistory(input, { ...event, format: 'clash' }, cutoff).state;
+  input = appendExportExecutionHistory(input, { ...event, format: 'singbox' }, cutoff + 1).state;
+  const preview = await manageExportExecutionHistory(input, { action: 'preview', retention: { maxAgeDays: 2 } }, now);
+  const plan = preview.result.plan;
+  assert.equal(plan.throughId, 1);
+  assert.equal(plan.retention?.ageEligibleCount, 1);
+  assert.equal(plan.retention?.countEligibleCount, 0);
+  assert.equal(plan.byFormat?.reduce((sum, row) => sum + row.currentCount, 0), 3);
+  assert.equal(plan.byFormat?.reduce((sum, row) => sum + row.removeCount, 0), 1);
+  assert.equal(plan.byFormat?.reduce((sum, row) => sum + row.retainedCount, 0), 2);
+  assert.equal(plan.byFormat?.find(row => row.format === 'base64')?.removeCount, 1);
+  assert.equal(plan.byFormat?.find(row => row.format === 'clash')?.removeCount, 0);
+  assert.equal(plan.byFormat?.find(row => row.format === 'singbox')?.removeCount, 0);
+  assert.doesNotMatch(JSON.stringify(plan), /durationMs|selectedCount|bytes|reason|password|nodeId/);
+});
+
+test('count simulation respects an already-pruned sequence and detects same-sequence content changes', async () => {
+  let input = history();
+  const legacy = (await manageExportExecutionHistory(input, { action: 'preview', throughId: 1 }, now)).result.plan;
+  input = (await manageExportExecutionHistory(input, { action: 'apply', throughId: 1, expectedSequence: legacy.expectedSequence,
+    fingerprint: legacy.fingerprint, confirmed: true }, now)).state;
+  assert.deepEqual(input.entries.map(entry => entry.id), [2, 3]);
+  assert.equal(input.sequence, 3);
+
+  const preview = await manageExportExecutionHistory(input, { action: 'preview', retention: { maxEntries: 1 } }, now);
+  const plan = preview.result.plan;
+  assert.equal(plan.retention?.countEligibleCount, 1);
+  assert.equal(plan.throughId, 2);
+  assert.equal(plan.byFormat?.find(row => row.format === 'clash')?.removeCount, 1);
+  const changed = structuredClone(input);
+  changed.entries[0].durationMs++;
+  await assert.rejects(manageExportExecutionHistory(changed, { action: 'apply', retention: { maxEntries: 1 },
+    asOf: plan.retention!.evaluatedAt, expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint,
+    confirmed: true }, now), /预览已变更/);
+  const applied = await manageExportExecutionHistory(input, { action: 'apply', retention: { maxEntries: 1 },
+    asOf: plan.retention!.evaluatedAt, expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint,
+    confirmed: true }, now);
+  assert.deepEqual(applied.state.entries.map(entry => entry.id), [3]);
+  assert.equal(applied.state.sequence, 3);
+  assert.equal(readExportExecutionHistory(applied.state, now).partial, true);
+});

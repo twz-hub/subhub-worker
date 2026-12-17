@@ -52,20 +52,24 @@ function fixture(context: TestContext) {
   }, async batch(statements: Array<{ all(): Promise<unknown> }>) { return Promise.all(statements.map(statement => statement.all())); } };
   const stored = new Map<string, unknown>();
   let alarm: number | null = null;
+  let failedTransactions = 0;
   let storage: any;
   storage = {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
       : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
     delete: async (keys: string[] | string) => { for (const key of typeof keys === 'string' ? [keys] : keys) stored.delete(key); },
-    transaction: async (work: (transaction: any) => Promise<unknown>) => work(storage),
+    transaction: async (work: (transaction: any) => Promise<unknown>) => {
+      if (failedTransactions > 0) { failedTransactions--; throw new Error('injected transient transaction failure'); }
+      return work(storage);
+    },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   };
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage } as unknown as DurableObjectState;
   const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
-  return { sqlite, queries, changes, stored,
+  return { sqlite, queries, changes, stored, env, failNextTransaction() { failedTransactions++; },
     restart() { coordinator = new SubHubCoordinator(state, env); },
     alarm: () => coordinator.alarm(),
     call(path: string, options: { account?: string; body?: unknown; etag?: string } = {}) {
@@ -209,6 +213,254 @@ test('protected export cleanup survives preview restart and preserves rejected e
   const persistedAudit = view.stored.get('audit-log') as any;
   assert.ok(persistedAudit.entries.some((entry: any) => entry.action === 'POST /api/export/plans/history/prune'));
   assert.equal(view.changes(), before);
+});
+
+test('export history retention preview survives restart and applies the same age/count format plan atomically', async context => {
+  const view = fixture(context);
+  const now = Date.now();
+  const day = 86_400_000;
+  const path = '/api/export/plans/history/prune';
+  const event = (format: 'clash' | 'links') => ({ format, status: 'completed' as const,
+    outcome: 'ready' as const, selectedCount: 1, bytes: 64, durationMs: 3 });
+  let history = appendExportExecutionHistory(null, event('clash'), now - 20 * day).state;
+  history = appendExportExecutionHistory(history, event('links'), now - 10 * day).state;
+  history = appendExportExecutionHistory(history, event('clash'), now - day).state;
+  history = appendExportExecutionHistory(history, event('links'), now).state;
+  view.stored.set('export-execution-history', history);
+
+  const selector = { retention: { maxAgeDays: 14, maxEntries: 2 } };
+  const preview = await view.call(path, { account: 'admin', body: { action: 'preview', ...selector } });
+  assert.equal(preview.status, 200);
+  const plan = (await preview.json() as any).plan;
+  assert.equal(plan.version, 3);
+  assert.equal(plan.throughId, 2);
+  assert.deepEqual(plan.byFormat.map((row: any) => [row.format, row.currentCount, row.removeCount, row.retainedCount]), [
+    ['clash', 2, 1, 1], ['mihomo', 0, 0, 0], ['singbox', 0, 0, 0], ['links', 2, 1, 1], ['base64', 0, 0, 0],
+  ]);
+  assert.deepEqual((view.stored.get('export-execution-history') as any).entries.map((entry: any) => entry.id), [1, 2, 3, 4]);
+  view.restart();
+
+  const command = { action: 'apply', ...selector, asOf: plan.retention.evaluatedAt,
+    expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint, confirmed: true };
+  const stale = await view.call(path, { account: 'admin', body: { ...command,
+    retention: { maxAgeDays: 14, maxEntries: 1 } } });
+  assert.equal(stale.status, 409);
+  assert.deepEqual((view.stored.get('export-execution-history') as any).entries.map((entry: any) => entry.id), [1, 2, 3, 4]);
+
+  const applied = await view.call(path, { account: 'admin', body: command });
+  assert.equal(applied.status, 200);
+  const result = await applied.json() as any;
+  assert.equal(result.removedCount, 2);
+  assert.equal(result.plan.fingerprint, plan.fingerprint);
+  assert.deepEqual((view.stored.get('export-execution-history') as any).entries.map((entry: any) => entry.id), [3, 4]);
+  assert.equal((view.stored.get('export-execution-history') as any).sequence, 4);
+  view.restart();
+  const report = await (await view.call('/api/export/plans/history?days=30', { account: 'admin' })).json() as any;
+  assert.deepEqual(report.entries.map((entry: any) => entry.id), [4, 3]);
+  assert.equal(report.partial, true);
+});
+
+test('named export retention profiles persist, bind atomic prune previews, and generate read-only daily projections', async context => {
+  const view = fixture(context);
+  const profilePath = '/api/export/plans/history/retention-profiles';
+  const evaluationPath = '/api/export/plans/history/retention-evaluations';
+  const runPath = evaluationPath + '/run';
+  const prunePath = '/api/export/plans/history/prune';
+  const at = Date.now();
+  let history: unknown = appendExportExecutionHistory(undefined, { format: 'clash', status: 'completed', outcome: 'ready',
+    selectedCount: 1, bytes: 64, durationMs: 2 }, at - 10 * 86_400_000).state;
+  history = appendExportExecutionHistory(history, { format: 'links', status: 'completed', outcome: 'ready',
+    selectedCount: 1, bytes: 48, durationMs: 3 }, at - 86_400_000).state;
+  view.stored.set('export-execution-history', history);
+
+  assert.equal((await view.call(profilePath)).status, 401);
+  assert.equal((await view.call(profilePath, { account: 'reader' })).status, 403);
+  const created = await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 0,
+    name: 'Keep one recent', policy: { maxAgeDays: 5, maxEntries: 1 } } });
+  assert.equal(created.status, 200, await created.clone().text());
+  const createdBody = await created.json() as any;
+  assert.equal(createdBody.stateRevision, 1);
+  assert.equal(createdBody.profile.id, 'retention-1');
+  assert.equal((await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 1,
+    name: ' keep ONE recent ', policy: { maxEntries: 1 } } })).status, 409);
+
+  view.restart();
+  const listed = await view.call(profilePath, { account: 'admin' });
+  assert.equal(listed.status, 200);
+  assert.equal(((await listed.json() as any).state.profiles[0]).revision, 1);
+  await view.alarm();
+  assert.equal((view.stored.get('export-retention-evaluations') as any).reports.length, 1);
+  const beforeEvaluationHistory = structuredClone(view.stored.get('export-execution-history'));
+  const evaluated = await view.call(runPath, { account: 'admin', body: {} });
+  assert.equal(evaluated.status, 200, await evaluated.clone().text());
+  const report = await evaluated.json() as any;
+  assert.equal(report.day, new Date().toISOString().slice(0, 10));
+  assert.equal(report.profiles[0].currentCount, 2);
+  assert.equal(report.profiles[0].removeCount, 1);
+  assert.equal(report.profiles[0].retainedCount, 1);
+  assert.equal(report.profiles[0].byFormat.length, 5);
+  assert.deepEqual(view.stored.get('export-execution-history'), beforeEvaluationHistory);
+
+  const jsonResponse = await view.call(evaluationPath + '?days=7', { account: 'admin' });
+  assert.equal(jsonResponse.status, 200);
+  assert.equal(((await jsonResponse.json() as any).reports.length), 1);
+  const csvResponse = await view.call(evaluationPath + '?format=csv', { account: 'admin' });
+  assert.equal(csvResponse.status, 200);
+  assert.match(csvResponse.headers.get('content-type') ?? '', /text\/csv/);
+  assert.equal(csvResponse.headers.get('X-Subhub-Retention-Evaluation-SHA256')?.length, 64);
+  assert.match(await csvResponse.text(), /byFormat/);
+  const ndjsonResponse = await view.call(evaluationPath + '?format=ndjson', { account: 'admin' });
+  assert.equal(ndjsonResponse.status, 200);
+  assert.equal(JSON.parse(await ndjsonResponse.text()).type, 'evaluation');
+
+  const reference = { id: createdBody.profile.id, revision: createdBody.profile.revision };
+  const previewResponse = await view.call(prunePath, { account: 'admin', body: { action: 'preview', retentionProfile: reference } });
+  assert.equal(previewResponse.status, 200);
+  const plan = (await previewResponse.json() as any).plan;
+  assert.equal(plan.version, 4);
+  assert.equal(plan.retentionProfile.revision, 1);
+  const staleApply = { action: 'apply', retentionProfile: reference, asOf: plan.retention.evaluatedAt,
+    expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint, confirmed: true };
+  const changed = await view.call(profilePath, { account: 'admin', body: { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: reference.id, name: 'Keep recent' } });
+  assert.equal(changed.status, 200, await changed.clone().text());
+  assert.equal((await view.call(prunePath, { account: 'admin', body: staleApply })).status, 409);
+  assert.deepEqual((view.stored.get('export-execution-history') as any).entries.map((entry: any) => entry.id), [1, 2]);
+
+  assert.equal((await view.call(profilePath, { account: 'admin', body: { action: 'delete', expectedStateRevision: 2,
+    expectedRevision: 2, id: reference.id, confirmed: false } })).status, 400);
+  const corruptProfiles = { version: 1, unexpected: true };
+  view.stored.set('export-retention-profiles', corruptProfiles);
+  assert.equal((await view.call(profilePath, { account: 'admin' })).status, 503);
+  assert.equal((await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 2,
+    name: 'Must not replace damage', policy: { maxEntries: 1 } } })).status, 503);
+  assert.deepEqual(view.stored.get('export-retention-profiles'), corruptProfiles);
+});
+
+test('retention profile bundles export safely and import by revision-bound atomic preview', async context => {
+  const view = fixture(context);
+  const profilePath = '/api/export/plans/history/retention-profiles';
+  const bundlePath = profilePath + '/export';
+  const importPath = profilePath + '/import';
+  const created = await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 0,
+    name: 'Portable policy', policy: { maxAgeDays: 7, maxEntries: 25 } } });
+  assert.equal(created.status, 200, await created.clone().text());
+
+  assert.equal((await view.call(bundlePath)).status, 401);
+  const downloaded = await view.call(bundlePath, { account: 'admin' });
+  assert.equal(downloaded.status, 200);
+  assert.match(downloaded.headers.get('content-disposition') ?? '', /subhub-export-retention-profiles\.json/);
+  assert.equal(downloaded.headers.get('X-Subhub-Retention-Profile-Bundle-SHA256')?.length, 64);
+  const bundle = await downloaded.text();
+  const projection = JSON.parse(bundle);
+  assert.deepEqual(Object.keys(projection), ['schema', 'version', 'scope', 'profiles']);
+  assert.deepEqual(Object.keys(projection.profiles[0]), ['id', 'name', 'policy', 'createdAt', 'updatedAt']);
+  assert.doesNotMatch(bundle, /secret|token|node|subscription|content/i);
+
+  const previewResponse = await view.call(importPath, { account: 'admin', body: { action: 'preview', confirmed: true,
+    expectedStateRevision: 1, bundle, conflictStrategy: 'rename' } });
+  assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.canApply, true);
+  assert.deepEqual(preview.renamedIds, ['retention-1']);
+  assert.equal(preview.plannedImports[0].targetName, 'Portable policy (import 1)');
+  const imported = await view.call(importPath, { account: 'admin', body: { action: 'apply', confirmed: true,
+    expectedStateRevision: preview.expectedStateRevision, asOf: preview.asOf, fingerprint: preview.fingerprint,
+    bundle, conflictStrategy: 'rename' } });
+  assert.equal(imported.status, 200, await imported.clone().text());
+  assert.equal((await imported.json() as any).stateRevision, 2);
+  assert.deepEqual((view.stored.get('export-retention-profiles') as any).profiles.map((profile: any) => profile.name),
+    ['Portable policy', 'Portable policy (import 1)']);
+
+  const stalePreviewResponse = await view.call(importPath, { account: 'admin', body: { action: 'preview', confirmed: true,
+    expectedStateRevision: 2, bundle, conflictStrategy: 'skip' } });
+  const stalePreview = await stalePreviewResponse.json() as any;
+  assert.equal(stalePreviewResponse.status, 200);
+  assert.equal(stalePreview.canApply, false);
+  assert.equal(stalePreview.issues.includes('no_changes'), true);
+  assert.equal((await view.call(importPath, { account: 'admin', body: { action: 'apply', confirmed: true,
+    expectedStateRevision: 2, asOf: stalePreview.asOf, fingerprint: stalePreview.fingerprint, bundle,
+    conflictStrategy: 'skip' } })).status, 400);
+  assert.equal((view.stored.get('export-retention-profiles') as any).revision, 2);
+
+  const corruptProfiles = { version: 1, unexpected: true };
+  view.stored.set('export-retention-profiles', corruptProfiles);
+  assert.equal((await view.call(bundlePath, { account: 'admin' })).status, 503);
+  const failedImport = await view.call(importPath, { account: 'admin', body: { action: 'preview', confirmed: true,
+    expectedStateRevision: 2, bundle, conflictStrategy: 'overwrite' } });
+  assert.equal(failedImport.status, 503);
+  assert.deepEqual(view.stored.get('export-retention-profiles'), corruptProfiles);
+});
+
+test('retention evaluation routes fixed anomaly and recovery alerts through durable channel deduplication', async context => {
+  const view = fixture(context);
+  view.env.ALERT_CHANNEL_POLICY_JSON = JSON.stringify({ version: 1, enabled: true, channels: [{ id: 'retention-log', kind: 'log',
+    enabled: true, priority: 5, codes: ['EXPORT_RETENTION_ANOMALY', 'EXPORT_RETENTION_EVALUATION_FAILED', 'EXPORT_RETENTION_RECOVERED'],
+    dedupeSeconds: 86_400, suppressSeconds: 86_400, endpoint: null }] });
+  const profilePath = '/api/export/plans/history/retention-profiles';
+  const runPath = '/api/export/plans/history/retention-evaluations/run';
+  const created = await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 0,
+    name: 'Watch empty history', policy: { maxEntries: 10 } } });
+  assert.equal(created.status, 200, await created.clone().text());
+  const before = structuredClone(view.stored.get('export-execution-history'));
+
+  const opened = await view.call(runPath, { account: 'admin', body: {} });
+  assert.equal(opened.status, 200, await opened.clone().text());
+  const openedReport = await opened.json() as any;
+  assert.deepEqual(openedReport.alerts.map((event: any) => [event.code, event.profileId, event.issue]), [
+    ['EXPORT_RETENTION_ANOMALY', 'retention-1', 'empty_history'],
+  ]);
+  assert.equal(openedReport.channelRouting.routes[0].action, 'send');
+  assert.deepEqual(openedReport.channelRouting.routes[0].details, { profileId: 'retention-1', issue: 'empty_history',
+    currentCount: 0, removeCount: 0, retainedCount: 0 });
+  const firstRouteState = structuredClone(view.stored.get('alert-channel-routing-state')) as any;
+  assert.equal(firstRouteState.entries.length, 1);
+  assert.equal((view.stored.get('export-retention-alert-state') as any).incidents.length, 1);
+  assert.deepEqual(view.stored.get('export-execution-history'), before);
+
+  const repeated = await view.call(runPath, { account: 'admin', body: {} });
+  assert.equal(repeated.status, 200);
+  assert.equal(((await repeated.json() as any).channelRouting.routes[0].action), 'deduplicated');
+  assert.equal((view.stored.get('alert-channel-routing-state') as any).entries[0].lastDeliveredAt,
+    firstRouteState.entries[0].lastDeliveredAt);
+
+  const event = { format: 'clash' as const, status: 'completed' as const, outcome: 'ready' as const,
+    selectedCount: 1, bytes: 24, durationMs: 1 };
+  view.stored.set('export-execution-history', appendExportExecutionHistory(undefined, event).state);
+  const recovery = await view.call(runPath, { account: 'admin', body: {} });
+  assert.equal(recovery.status, 200, await recovery.clone().text());
+  const recoveredReport = await recovery.json() as any;
+  assert.equal(recoveredReport.alerts[0].code, 'EXPORT_RETENTION_RECOVERED');
+  assert.equal(recoveredReport.channelRouting.routes[0].action, 'send');
+  assert.equal(recoveredReport.channelRouting.routes[0].details.resolvedCode, 'EXPORT_RETENTION_ANOMALY');
+  assert.equal((view.stored.get('export-retention-alert-state') as any).incidents.length, 0);
+  assert.equal((view.stored.get('export-execution-history') as any).entries.length, 1);
+  assert.doesNotMatch(JSON.stringify(recoveredReport), /synthetic-only|PRIVATE_PASSWORD|PRIVATE_HOST|tokenHash|subscriptionKey/i);
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    view.failNextTransaction();
+    assert.equal((await view.call(runPath, { account: 'admin', body: {} })).status, 500);
+  }
+  const failedState = view.stored.get('export-retention-alert-state') as any;
+  assert.equal(failedState.consecutiveFailures, 3);
+  assert.equal(failedState.incidents[0].code, 'EXPORT_RETENTION_EVALUATION_FAILED');
+  const failureRouteState = structuredClone(view.stored.get('alert-channel-routing-state')) as any;
+  assert.equal(failureRouteState.entries.length, 3);
+
+  const recoveredFailure = await view.call(runPath, { account: 'admin', body: {} });
+  assert.equal(recoveredFailure.status, 200, await recoveredFailure.clone().text());
+  const recoveredFailureReport = await recoveredFailure.json() as any;
+  assert.equal(recoveredFailureReport.alerts[0].code, 'EXPORT_RETENTION_RECOVERED');
+  assert.equal(recoveredFailureReport.channelRouting.routes[0].details.resolvedCode, 'EXPORT_RETENTION_EVALUATION_FAILED');
+  assert.equal((view.stored.get('export-retention-alert-state') as any).consecutiveFailures, 0);
+  assert.equal((view.stored.get('alert-channel-routing-state') as any).entries.length, 4);
+
+  const corruptAlertState = { schema: 'bad', version: 7, injected: true };
+  const savedEvaluations = structuredClone(view.stored.get('export-retention-evaluations'));
+  view.stored.set('export-retention-alert-state', corruptAlertState);
+  assert.equal((await view.call(runPath, { account: 'admin', body: {} })).status, 503);
+  assert.deepEqual(view.stored.get('export-retention-alert-state'), corruptAlertState);
+  assert.deepEqual(view.stored.get('export-retention-evaluations'), savedEvaluations);
 });
 
 test('admin policies persist across coordinator restart with no D1 mutations and reject malformed or missing node configuration', async context => {

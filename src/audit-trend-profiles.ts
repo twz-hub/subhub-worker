@@ -39,22 +39,35 @@ export interface AuditTrendProfileBundle {
   profiles: PortableAuditTrendProfile[];
 }
 
+export type AuditTrendProfileImportConflictStrategy = 'reject' | 'skip' | 'overwrite' | 'rename';
+
 export interface AuditTrendProfileBundleImportOptions {
   mode: 'merge' | 'replace';
   expectedStateRevision: number;
+  conflictStrategy?: AuditTrendProfileImportConflictStrategy;
   confirmed?: boolean;
+}
+
+export interface AuditTrendProfileImportPlanEntry {
+  sourceId: string;
+  targetId: string;
+  action: 'add' | 'overwrite' | 'skip' | 'rename' | 'conflict';
 }
 
 export interface AuditTrendProfileBundleImportPreview {
   version: 1;
   scope: 'audit_trend_profile_import_preview';
   mode: 'merge' | 'replace';
+  conflictStrategy: AuditTrendProfileImportConflictStrategy;
   stateRevision: number | null;
   canApply: boolean;
   issues: string[];
   incoming: PortableAuditTrendProfile[];
+  plannedImports: AuditTrendProfileImportPlanEntry[];
   addedIds: string[];
   updatedIds: string[];
+  skippedIds: string[];
+  renamedIds: Array<{ sourceId: string; targetId: string }>;
   removedIds: string[];
   conflictingIds: string[];
 }
@@ -224,7 +237,7 @@ const updateKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision
 const deleteKeys = new Set(['action', 'expectedStateRevision', 'expectedRevision', 'id']);
 const updateManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 'profiles']);
 const deleteManyKeys = new Set(['action', 'expectedStateRevision', 'confirmed', 'profiles']);
-const importKeys = new Set(['action', 'expectedStateRevision', 'mode', 'confirmed', 'bundle']);
+const importKeys = new Set(['action', 'expectedStateRevision', 'mode', 'conflictStrategy', 'confirmed', 'bundle']);
 const listQueryKeys = new Set(['q', 'bucket', 'action', 'actions', 'actionPrefix', 'outcome', 'outcomes', 'status', 'statuses',
   'statusClass', 'periods', 'periodsMin', 'periodsMax', 'compare', 'deltaDirection', 'minDelta', 'seriesBy', 'seriesLimit', 'seriesLimitMin', 'seriesLimitMax',
   'createdFrom', 'createdThrough', 'updatedFrom', 'updatedThrough', 'revisionMin', 'revisionMax', 'profileId', 'requires', 'excludes',
@@ -982,42 +995,81 @@ export function auditTrendProfileBundleExport(input: unknown, format: 'json' | '
     selectedCount: bundle.profiles.length, text };
 }
 
+function renamedAuditTrendProfileId(sourceId: string, reservedIds: Set<string>): string {
+  for (let attempt = 1; attempt <= AUDIT_TREND_PROFILE_LIMITS.profiles * 2 + 1; attempt++) {
+    const suffix = `-import-${attempt}`;
+    const candidate = `${sourceId.slice(0, Math.max(1, AUDIT_TREND_PROFILE_LIMITS.idLength - suffix.length))}${suffix}`;
+    if (!reservedIds.has(candidate)) {
+      reservedIds.add(candidate);
+      return candidate;
+    }
+  }
+  throw new PublicError('导入档案无法分配唯一编号');
+}
+
+function planAuditTrendProfileImports(state: AuditTrendProfilesState, incoming: PortableAuditTrendProfile[],
+  mode: 'merge' | 'replace', conflictStrategy: AuditTrendProfileImportConflictStrategy): AuditTrendProfileImportPlanEntry[] {
+  const existingIds = new Set(state.profiles.map(profile => profile.id));
+  const reservedIds = new Set([...existingIds, ...incoming.map(profile => profile.id)]);
+  return incoming.map(profile => {
+    if (!existingIds.has(profile.id)) return { sourceId: profile.id, targetId: profile.id, action: 'add' };
+    if (mode === 'replace' || conflictStrategy === 'overwrite') {
+      return { sourceId: profile.id, targetId: profile.id, action: 'overwrite' };
+    }
+    if (mode === 'merge' && conflictStrategy === 'skip') {
+      return { sourceId: profile.id, targetId: profile.id, action: 'skip' };
+    }
+    if (mode === 'merge' && conflictStrategy === 'rename') {
+      return { sourceId: profile.id, targetId: renamedAuditTrendProfileId(profile.id, reservedIds), action: 'rename' };
+    }
+    return { sourceId: profile.id, targetId: profile.id, action: 'conflict' };
+  });
+}
+
 export function previewAuditTrendProfileBundleImport(
   stateInput: unknown, bundleInput: unknown, options: AuditTrendProfileBundleImportOptions, nowMs = Date.now(),
 ): AuditTrendProfileBundleImportPreview {
-  if (!isRecord(options) || !onlyKeys(options, new Set(['mode', 'expectedStateRevision', 'confirmed'])) ||
+  if (!isRecord(options) || !onlyKeys(options, new Set(['mode', 'expectedStateRevision', 'confirmed', 'conflictStrategy'])) ||
       options.mode !== 'merge' && options.mode !== 'replace' || !isRevision(options.expectedStateRevision) ||
       options.confirmed !== undefined && typeof options.confirmed !== 'boolean') invalid('审计趋势档案导入选项无效');
+  const conflictStrategy = options.conflictStrategy ?? 'reject';
+  if (!['reject', 'skip', 'overwrite', 'rename'].includes(conflictStrategy) ||
+      options.mode === 'replace' && conflictStrategy !== 'reject') invalid('审计趋势档案冲突策略无效');
   const bundle = parseAuditTrendProfileBundle(bundleInput, nowMs);
   const stored = readAuditTrendProfiles(stateInput, nowMs);
   if (stored.degraded) return { version: 1, scope: 'audit_trend_profile_import_preview', mode: options.mode,
-    stateRevision: null, canApply: false, issues: ['stored_state_degraded'], incoming: bundle.profiles,
-    addedIds: [], updatedIds: [], removedIds: [], conflictingIds: [] };
+    conflictStrategy, stateRevision: null, canApply: false, issues: ['stored_state_degraded'], incoming: bundle.profiles,
+    plannedImports: [], addedIds: [], updatedIds: [], skippedIds: [], renamedIds: [], removedIds: [], conflictingIds: [] };
   const state = stored.state;
-  const existing = new Map(state.profiles.map(profile => [profile.id, profile]));
   const incoming = bundle.profiles;
+  const existing = new Map(state.profiles.map(profile => [profile.id, profile]));
   const incomingById = new Map(incoming.map(profile => [profile.id, profile]));
-  const addedIds = incoming.filter(profile => !existing.has(profile.id)).map(profile => profile.id);
-  const conflictingIds = options.mode === 'merge'
-    ? incoming.filter(profile => existing.has(profile.id)).map(profile => profile.id) : [];
-  const updatedIds = options.mode === 'replace'
-    ? incoming.filter(profile => existing.has(profile.id)).map(profile => profile.id) : [];
+  const plannedImports = planAuditTrendProfileImports(state, incoming, options.mode, conflictStrategy);
+  const addedIds = plannedImports.filter(item => item.action === 'add' || item.action === 'rename').map(item => item.targetId);
+  const updatedIds = plannedImports.filter(item => item.action === 'overwrite').map(item => item.targetId);
+  const skippedIds = plannedImports.filter(item => item.action === 'skip').map(item => item.sourceId);
+  const renamedIds = plannedImports.filter(item => item.action === 'rename')
+    .map(item => ({ sourceId: item.sourceId, targetId: item.targetId }));
+  const conflictingIds = incoming.filter(profile => existing.has(profile.id)).map(profile => profile.id);
   const removedIds = options.mode === 'replace'
     ? state.profiles.filter(profile => !incomingById.has(profile.id)).map(profile => profile.id).sort((a, b) => a.localeCompare(b, 'en')) : [];
   const issues: string[] = [];
   if (options.expectedStateRevision !== state.revision) issues.push('state_revision_conflict');
   if (options.mode === 'replace' && options.confirmed !== true) issues.push('replace_confirmation_required');
   if (options.mode === 'merge' && options.confirmed !== undefined) invalid('merge 不接受 replace 确认字段');
-  if (conflictingIds.length) issues.push('merge_id_collision');
-  const nextCount = options.mode === 'merge' ? state.profiles.length + incoming.length : incoming.length;
+  if (options.mode === 'merge' && conflictStrategy === 'reject' && conflictingIds.length) issues.push('merge_id_collision');
+  if (plannedImports.some(item => item.action === 'overwrite' && existing.get(item.targetId)!.revision >= Number.MAX_SAFE_INTEGER)) {
+    issues.push('item_revision_limit');
+  }
+  const nextCount = options.mode === 'replace' ? incoming.length : state.profiles.length + addedIds.length;
   if (nextCount > AUDIT_TREND_PROFILE_LIMITS.profiles) issues.push('profile_limit');
   if (state.revision >= Number.MAX_SAFE_INTEGER) issues.push('state_revision_limit');
-  if (options.mode === 'merge' && incoming.length === 0 || options.mode === 'replace' && state.profiles.length === 0 && incoming.length === 0) {
-    issues.push('no_changes');
-  }
-  return { version: 1, scope: 'audit_trend_profile_import_preview', mode: options.mode,
-    stateRevision: stored.degraded ? null : state.revision, canApply: issues.length === 0, issues, incoming,
-    addedIds, updatedIds, removedIds, conflictingIds };
+  const hasChanges = options.mode === 'replace' ? state.profiles.length > 0 || incoming.length > 0 :
+    plannedImports.some(item => item.action === 'add' || item.action === 'overwrite' || item.action === 'rename');
+  if (!hasChanges) issues.push('no_changes');
+  return { version: 1, scope: 'audit_trend_profile_import_preview', mode: options.mode, conflictStrategy,
+    stateRevision: state.revision, canApply: issues.length === 0, issues, incoming, plannedImports,
+    addedIds, updatedIds, skippedIds, renamedIds, removedIds, conflictingIds };
 }
 
 export function auditTrendProfileQueryParams(profile: AuditTrendProfile): URLSearchParams {
@@ -1527,20 +1579,48 @@ export function updateAuditTrendProfiles(input: unknown, command: unknown, nowMs
     const mode = command.mode;
     const preview = previewAuditTrendProfileBundleImport(state, command.bundle, {
       mode, expectedStateRevision: Number(command.expectedStateRevision),
+      ...(Object.hasOwn(command, 'conflictStrategy') ?
+        { conflictStrategy: command.conflictStrategy as AuditTrendProfileImportConflictStrategy } : {}),
       ...(Object.hasOwn(command, 'confirmed') ? { confirmed: command.confirmed as boolean } : {}),
     }, nowMs);
     if (!preview.canApply) {
       const messages: Record<string, string> = { state_revision_conflict: '审计趋势档案状态版本冲突',
         replace_confirmation_required: '替换导入必须显式确认', merge_id_collision: '导入档案编号与现有档案冲突',
-        profile_limit: '审计趋势档案数量已达上限', state_revision_limit: '审计趋势档案状态版本已达上限',
+        item_revision_limit: '被覆盖档案版本已达上限', profile_limit: '审计趋势档案数量已达上限',
+        state_revision_limit: '审计趋势档案状态版本已达上限',
         no_changes: '审计趋势档案导入没有变更' };
       throw new PublicError(messages[preview.issues[0]] ?? '审计趋势档案导入不可应用');
     }
-    const imported = preview.incoming.map(profile => ({ ...profile, revision: 1, createdAt: nowMs, updatedAt: nowMs }));
-    const next: AuditTrendProfilesState = { version: 1, revision: state.revision + 1,
-      profiles: mode === 'merge' ? [...state.profiles, ...imported] : imported };
-    return { state: next, result: { action, mode, addedIds: preview.addedIds, updatedIds: preview.updatedIds,
-      removedIds: preview.removedIds, stateRevision: next.revision } };
+    const incomingById = new Map(preview.incoming.map(profile => [profile.id, profile]));
+    const existing = new Map(state.profiles.map(profile => [profile.id, profile]));
+    let nextProfiles: AuditTrendProfile[];
+    if (mode === 'replace') {
+      nextProfiles = preview.incoming.map(profile => ({ ...profile, revision: 1, createdAt: nowMs, updatedAt: nowMs }));
+    } else {
+      const replacements = new Map<string, AuditTrendProfile>();
+      const additions: AuditTrendProfile[] = [];
+      for (const planned of preview.plannedImports) {
+        if (planned.action === 'skip' || planned.action === 'conflict') continue;
+        const source = incomingById.get(planned.sourceId)!;
+        if (planned.action === 'overwrite') {
+          const current = existing.get(planned.targetId)!;
+          replacements.set(current.id, { ...current, name: source.name, query: source.query,
+            revision: current.revision + 1, updatedAt: nowMs });
+        } else {
+          additions.push({ ...source, id: planned.targetId, revision: 1, createdAt: nowMs, updatedAt: nowMs });
+        }
+      }
+      nextProfiles = [...state.profiles.map(profile => replacements.get(profile.id) ?? profile), ...additions];
+    }
+    const next: AuditTrendProfilesState = { version: 1, revision: state.revision + 1, profiles: nextProfiles };
+    const result: Record<string, unknown> = { action, mode, addedIds: preview.addedIds, updatedIds: preview.updatedIds,
+      removedIds: preview.removedIds, stateRevision: next.revision };
+    if (Object.hasOwn(command, 'conflictStrategy')) {
+      result.conflictStrategy = preview.conflictStrategy;
+      result.skippedIds = preview.skippedIds;
+      result.renamedIds = preview.renamedIds;
+    }
+    return { state: next, result };
   }
   if (action === 'create-many') {
     if (command.confirmed !== true || !Array.isArray(command.profiles) || command.profiles.length < 1 ||

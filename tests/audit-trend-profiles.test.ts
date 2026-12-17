@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { auditTrendProfileBatchStatistics, auditTrendProfileBundleExport, auditTrendProfileQueryParams,
+import { AUDIT_TREND_PROFILE_LIMITS, auditTrendProfileBatchStatistics, auditTrendProfileBundleExport, auditTrendProfileQueryParams,
   auditTrendProfileStatistics, filterAuditTrendProfiles, evaluateAuditTrendProfileDailyTrend,
   limitAuditTrendProfileStatisticsDays, normalizeAuditTrendProfileQuery, parseAuditTrendProfileBatchStatisticsQuery,
   parseAuditTrendProfileBundle, parseAuditTrendProfileBundleExportQuery, parseAuditTrendProfileListQuery,
@@ -978,6 +978,10 @@ test('empty trend profile NDJSON remains a valid importable archive', () => {
   assert.deepEqual(parseAuditTrendProfileBundle(exported.text, now), {
     version: 1, scope: 'audit_trend_profile_definitions', profiles: [],
   });
+  const preview = previewAuditTrendProfileBundleImport(null, exported.text,
+    { mode: 'merge', expectedStateRevision: 0, conflictStrategy: 'skip' }, now);
+  assert.equal(preview.canApply, false);
+  assert.deepEqual(preview.issues, ['no_changes']);
 });
 
 test('trend profile v1 bundle parsing validates size, quantity, identities, and query fields', () => {
@@ -1025,6 +1029,123 @@ test('trend profile merge preview reports collisions and import rejects the whol
   assert.equal(added.createdAt, now + 2);
   assert.equal(added.updatedAt, now + 2);
   assert.deepEqual(added.query, normalizeAuditTrendProfileQuery(uniqueBundle.profiles[0].query, now + 2));
+});
+
+test('trend profile conflict strategies produce bounded plans and atomically match import results', () => {
+  let current: any = updateAuditTrendProfiles(null, { action: 'create', expectedStateRevision: 0, id: 'shared',
+    name: 'Shared label', query: { bucket: 'day', periods: 1 } }, now)!.state;
+  current = updateAuditTrendProfiles(current, { action: 'create', expectedStateRevision: current.revision,
+    id: 'shared-import-1', name: 'Reserved label', query: { bucket: 'week', periods: 2 } }, now + 1)!.state;
+  const bundle = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    { id: 'shared-import-2', name: 'Shared label', query: { bucket: 'hour', periods: 1 } },
+    { id: 'shared', name: 'Imported shared', query: { bucket: 'week', periods: 3, outcome: 'failed' } },
+    { id: 'free-profile', name: 'Shared label', query: { bucket: 'day', periods: 4 } },
+  ] };
+
+  const skipPreview = previewAuditTrendProfileBundleImport(current, bundle,
+    { mode: 'merge', expectedStateRevision: current.revision, conflictStrategy: 'skip' }, now + 2);
+  assert.equal(skipPreview.canApply, true);
+  assert.deepEqual(skipPreview.conflictingIds, ['shared']);
+  assert.deepEqual(skipPreview.skippedIds, ['shared']);
+  assert.deepEqual(skipPreview.addedIds, ['free-profile', 'shared-import-2']);
+  assert.deepEqual(skipPreview.plannedImports.map(item => [item.sourceId, item.targetId, item.action]), [
+    ['free-profile', 'free-profile', 'add'], ['shared', 'shared', 'skip'], ['shared-import-2', 'shared-import-2', 'add'],
+  ]);
+  const skipped = updateAuditTrendProfiles(current, { action: 'import', mode: 'merge', expectedStateRevision: current.revision,
+    conflictStrategy: 'skip', bundle }, now + 2)!;
+  assert.deepEqual((skipped.result as any).skippedIds, skipPreview.skippedIds);
+  assert.deepEqual((skipped.result as any).addedIds, skipPreview.addedIds);
+  assert.deepEqual(skipped.state.profiles.find((profile: any) => profile.id === 'shared'), current.profiles[0]);
+
+  const overwritePreview = previewAuditTrendProfileBundleImport(current, bundle,
+    { mode: 'merge', expectedStateRevision: current.revision, conflictStrategy: 'overwrite' }, now + 3);
+  assert.equal(overwritePreview.canApply, true);
+  assert.deepEqual(overwritePreview.updatedIds, ['shared']);
+  assert.deepEqual(overwritePreview.skippedIds, []);
+  const overwritten = updateAuditTrendProfiles(current, { action: 'import', mode: 'merge', expectedStateRevision: current.revision,
+    conflictStrategy: 'overwrite', bundle }, now + 3)!;
+  const updated = overwritten.state.profiles.find(profile => profile.id === 'shared')!;
+  assert.equal(updated.name, 'Imported shared');
+  assert.equal(updated.createdAt, current.profiles[0].createdAt);
+  assert.equal(updated.updatedAt, now + 3);
+  assert.equal(updated.revision, current.profiles[0].revision + 1);
+  assert.deepEqual((overwritten.result as any).updatedIds, overwritePreview.updatedIds);
+
+  const renamePreview = previewAuditTrendProfileBundleImport(current, bundle,
+    { mode: 'merge', expectedStateRevision: current.revision, conflictStrategy: 'rename' }, now + 4);
+  assert.equal(renamePreview.canApply, true);
+  assert.deepEqual(renamePreview.renamedIds, [{ sourceId: 'shared', targetId: 'shared-import-3' }]);
+  assert.deepEqual(renamePreview.addedIds, ['free-profile', 'shared-import-3', 'shared-import-2']);
+  assert.deepEqual(renamePreview.plannedImports.find(item => item.sourceId === 'shared'), {
+    sourceId: 'shared', targetId: 'shared-import-3', action: 'rename',
+  });
+  const renamed = updateAuditTrendProfiles(current, { action: 'import', mode: 'merge', expectedStateRevision: current.revision,
+    conflictStrategy: 'rename', bundle }, now + 4)!;
+  assert.deepEqual((renamed.result as any).renamedIds, renamePreview.renamedIds);
+  assert.deepEqual((renamed.result as any).addedIds, renamePreview.addedIds);
+  assert.equal(renamed.state.profiles.find(profile => profile.id === 'shared')?.name, 'Shared label');
+  assert.equal(renamed.state.profiles.find(profile => profile.id === 'shared-import-3')?.name, 'Imported shared');
+  assert.equal(renamed.state.profiles.filter(profile => profile.name === 'Shared label').length, 3);
+  assert.equal(new Set(renamed.state.profiles.map(profile => profile.id)).size, renamed.state.profiles.length);
+
+  const roundTrip = auditTrendProfileBundleExport(renamed.state, 'json', now + 4);
+  const portable = parseAuditTrendProfileBundle(roundTrip.text, now + 4);
+  assert.equal(portable.profiles.filter(profile => profile.name === 'Shared label').length, 3);
+  assert.deepEqual(portable.profiles.map(profile => profile.id), ['free-profile', 'shared', 'shared-import-1', 'shared-import-2', 'shared-import-3']);
+});
+
+test('rename strategy stays within ID bounds and is invalid for replace or unknown strategies', () => {
+  const longId = 'x'.repeat(AUDIT_TREND_PROFILE_LIMITS.idLength);
+  const current = updateAuditTrendProfiles(null, { action: 'create', expectedStateRevision: 0, id: longId,
+    name: 'Long identifier', query: { bucket: 'day', periods: 1 } }, now)!.state;
+  const bundle = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    { id: longId, name: 'Imported long identifier', query: { bucket: 'week', periods: 2 } },
+  ] };
+  const preview = previewAuditTrendProfileBundleImport(current, bundle,
+    { mode: 'merge', expectedStateRevision: current.revision, conflictStrategy: 'rename' }, now + 1);
+  const targetId = preview.renamedIds[0].targetId;
+  assert.ok(targetId.length <= AUDIT_TREND_PROFILE_LIMITS.idLength);
+  assert.match(targetId, /^[A-Za-z0-9_-]+$/);
+  assert.throws(() => previewAuditTrendProfileBundleImport(current, bundle,
+    { mode: 'merge', expectedStateRevision: current.revision, conflictStrategy: 'copy' as any }, now + 1), /冲突策略无效/);
+  assert.throws(() => previewAuditTrendProfileBundleImport(current, bundle,
+    { mode: 'replace', expectedStateRevision: current.revision, conflictStrategy: 'skip' }, now + 1), /冲突策略无效/);
+});
+
+test('conflict strategies preflight capacity without partial changes and allow full-capacity overwrite', () => {
+  let current: any = null;
+  for (let index = 0; index < AUDIT_TREND_PROFILE_LIMITS.profiles; index++) {
+    current = updateAuditTrendProfiles(current, { action: 'create', expectedStateRevision: index,
+      id: `limit-${String(index).padStart(2, '0')}`, name: `Existing ${index}`,
+      query: { bucket: 'day', periods: 1 } }, now + index)!.state;
+  }
+  const collisionBundle = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    { id: 'limit-00', name: 'Updated at capacity', query: { bucket: 'week', periods: 2 } },
+  ] };
+  const overwritePreview = previewAuditTrendProfileBundleImport(current, collisionBundle,
+    { mode: 'merge', expectedStateRevision: current.revision, conflictStrategy: 'overwrite' }, now + 40);
+  assert.equal(overwritePreview.canApply, true);
+  assert.equal(overwritePreview.addedIds.length, 0);
+  assert.deepEqual(overwritePreview.updatedIds, ['limit-00']);
+  const overwritten = updateAuditTrendProfiles(current, { action: 'import', mode: 'merge',
+    expectedStateRevision: current.revision, conflictStrategy: 'overwrite', bundle: collisionBundle }, now + 40)!;
+  assert.equal(overwritten.state.profiles.length, AUDIT_TREND_PROFILE_LIMITS.profiles);
+  assert.equal(overwritten.state.profiles[0].name, 'Updated at capacity');
+
+  const overCapacityBundle = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    ...collisionBundle.profiles,
+    { id: 'one-too-many', name: 'Over capacity', query: { bucket: 'hour', periods: 1 } },
+  ] };
+  const skipPreview = previewAuditTrendProfileBundleImport(current, overCapacityBundle,
+    { mode: 'merge', expectedStateRevision: current.revision, conflictStrategy: 'skip' }, now + 41);
+  assert.equal(skipPreview.canApply, false);
+  assert.deepEqual(skipPreview.skippedIds, ['limit-00']);
+  assert.deepEqual(skipPreview.addedIds, ['one-too-many']);
+  assert.ok(skipPreview.issues.includes('profile_limit'));
+  assert.throws(() => updateAuditTrendProfiles(current, { action: 'import', mode: 'merge',
+    expectedStateRevision: current.revision, conflictStrategy: 'skip', bundle: overCapacityBundle }, now + 41), /数量已达上限/);
+  assert.equal(current.profiles.length, AUDIT_TREND_PROFILE_LIMITS.profiles);
+  assert.equal(current.profiles[0].name, 'Existing 0');
 });
 
 test('trend profile replace import requires confirmation and resets timestamps in one revision', () => {

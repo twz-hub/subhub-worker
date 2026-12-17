@@ -9,6 +9,7 @@ export const ALERT_CHANNEL_CODES = Object.freeze([
   'HEALTH_SUCCESS_RATE_DECLINING', 'HEALTH_LATENCY_RECOVERED', 'HEALTH_SUCCESS_RATE_RECOVERED',
   'HEALTH_RULES_UNAVAILABLE', 'SCORE_SNAPSHOT_SCORE_DROP',
   'SCORE_SNAPSHOT_SUCCESS_RATE_DROP', 'SCORE_SNAPSHOT_SCORE_RECOVERED', 'SCORE_SNAPSHOT_SUCCESS_RATE_RECOVERED',
+  'EXPORT_RETENTION_ANOMALY', 'EXPORT_RETENTION_EVALUATION_FAILED', 'EXPORT_RETENTION_RECOVERED',
 ] as const);
 export type AlertChannelCode = typeof ALERT_CHANNEL_CODES[number];
 export type AlertChannelKind = 'webhook' | 'email' | 'log';
@@ -27,7 +28,17 @@ export interface AlertChannel {
   endpoint: string | null;
 }
 export interface AlertChannelPolicy { version: 1; enabled: boolean; channels: AlertChannel[] }
-export interface AlertChannelEvent { code: AlertChannelCode; fingerprint?: string }
+export interface AlertChannelEvent { code: AlertChannelCode; fingerprint?: string; details?: AlertChannelEventDetails }
+export interface AlertChannelEventDetails {
+  profileId?: string;
+  issue?: 'remove_spike' | 'empty_history';
+  currentCount?: number;
+  removeCount?: number;
+  retainedCount?: number;
+  trendDelta?: number;
+  consecutiveFailures?: number;
+  resolvedCode?: 'EXPORT_RETENTION_ANOMALY' | 'EXPORT_RETENTION_EVALUATION_FAILED';
+}
 export interface AlertChannelStateEntry { key: string; lastDeliveredAt: number; suppressedUntil: number }
 export interface AlertChannelState { version: 1; entries: AlertChannelStateEntry[] }
 export interface AlertChannelRoute {
@@ -37,6 +48,7 @@ export interface AlertChannelRoute {
   priority: number;
   action: 'send' | 'deduplicated' | 'suppressed';
   configured: boolean;
+  details?: AlertChannelEventDetails;
 }
 export interface AlertChannelReport {
   version: 1;
@@ -52,6 +64,7 @@ const codeSet = new Set<string>(ALERT_CHANNEL_CODES);
 const channelKinds = new Set<AlertChannelKind>(['webhook', 'email', 'log']);
 const idPattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const fingerprintPattern = /^[a-f\d]{64}$/i;
+const retentionProfilePattern = /^retention-[1-9a-z][0-9a-z]{0,12}$/;
 const timestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8_640_000_000_000_000;
 const invalid = (message = '告警渠道配置无效') => new PublicError(message);
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -71,6 +84,19 @@ function validateEndpoint(kind: AlertChannelKind, value: unknown): string | null
     if (target.protocol !== 'https:' || target.username || target.password || target.hash) throw invalid('Webhook 地址无效');
   } else if (!/^[^@\s]{1,128}@[A-Za-z0-9.-]{1,128}\.[A-Za-z]{2,63}$/.test(value)) throw invalid('邮件渠道地址无效');
   return value;
+}
+
+function validateEventDetails(value: unknown): AlertChannelEventDetails {
+  if (!record(value) || Object.keys(value).some(key => !['profileId', 'issue', 'currentCount', 'removeCount', 'retainedCount',
+    'trendDelta', 'consecutiveFailures', 'resolvedCode'].includes(key))) throw invalid('告警事件载荷无效');
+  const counters = ['currentCount', 'removeCount', 'retainedCount', 'consecutiveFailures'];
+  if (Object.keys(value).some(key => key === 'profileId' && (typeof value.profileId !== 'string' || !retentionProfilePattern.test(value.profileId)) ||
+      counters.includes(key) && (!Number.isSafeInteger(value[key]) || Number(value[key]) < 0 || Number(value[key]) > 1_000_000) ||
+      key === 'trendDelta' && (!Number.isSafeInteger(value.trendDelta) || Math.abs(Number(value.trendDelta)) > 512) ||
+      key === 'issue' && value.issue !== 'remove_spike' && value.issue !== 'empty_history' ||
+      key === 'resolvedCode' && value.resolvedCode !== 'EXPORT_RETENTION_ANOMALY' &&
+        value.resolvedCode !== 'EXPORT_RETENTION_EVALUATION_FAILED')) throw invalid('告警事件载荷无效');
+  return { ...value } as AlertChannelEventDetails;
 }
 
 function validateChannel(value: unknown): AlertChannel {
@@ -161,10 +187,11 @@ export function routeAlertChannels(policyInput: unknown, eventsInput: unknown, s
   const policy = validateAlertChannelPolicy(policyInput);
   if (!Array.isArray(eventsInput) || eventsInput.length > ALERT_CHANNEL_LIMITS.events) throw invalid('告警事件数量无效');
   const events: AlertChannelEvent[] = eventsInput.map(value => {
-    if (!record(value) || Object.keys(value).some(key => !['code', 'fingerprint'].includes(key)) ||
+    if (!record(value) || Object.keys(value).some(key => !['code', 'fingerprint', 'details'].includes(key)) ||
         typeof value.code !== 'string' || !codeSet.has(value.code) ||
         value.fingerprint !== undefined && (typeof value.fingerprint !== 'string' || !fingerprintPattern.test(value.fingerprint))) throw invalid('告警事件无效');
-    return { code: value.code as AlertChannelCode, fingerprint: value.fingerprint?.toLowerCase() };
+    return { code: value.code as AlertChannelCode, fingerprint: value.fingerprint?.toLowerCase(),
+      ...(value.details === undefined ? {} : { details: validateEventDetails(value.details) }) };
   });
   const state = normalizeAlertChannelState(stateInput, nowMs);
   const activeEntries = state.entries.filter(entry => nowMs - entry.lastDeliveredAt < ALERT_CHANNEL_LIMITS.maxWindowSeconds * 1000);
@@ -179,7 +206,8 @@ export function routeAlertChannels(policyInput: unknown, eventsInput: unknown, s
     if (previous && nowMs - previous.lastDeliveredAt < channel.dedupeSeconds * 1000) action = 'deduplicated';
     else if (previous && nowMs < previous.suppressedUntil) action = 'suppressed';
     else byKey.set(key, { key, lastDeliveredAt: nowMs, suppressedUntil: nowMs + channel.suppressSeconds * 1000 });
-    routes.push({ channelId: channel.id, kind: channel.kind, code: event.code, priority: channel.priority, action, configured: channel.endpoint !== null });
+    routes.push({ channelId: channel.id, kind: channel.kind, code: event.code, priority: channel.priority, action,
+      configured: channel.endpoint !== null, ...(event.details === undefined ? {} : { details: event.details }) });
   }
   const normalized = [...byKey.values()].sort((left, right) => right.lastDeliveredAt - left.lastDeliveredAt || left.key.localeCompare(right.key))
     .slice(0, ALERT_CHANNEL_LIMITS.stateEntries).sort((left, right) => left.key.localeCompare(right.key));

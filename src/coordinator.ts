@@ -5,7 +5,8 @@ import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, me
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
-import { readAlertChannelState, routeAlertChannels as planAlertChannels } from './alert-channels-v2';
+import { readAlertChannelState, readConfiguredAlertChannelPolicy,
+  routeAlertChannels as planAlertChannels } from './alert-channels-v2';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { auditRetentionDuration, auditRetentionStatus, previewAuditRetention, readAuditRetentionPolicy,
   updateAuditRetentionPolicy, DEFAULT_AUDIT_RETENTION_POLICY, type AuditRetentionPolicy } from './audit-retention';
@@ -47,6 +48,11 @@ import { appendExportRuleAudit, exportRuleAuditDownload, exportRuleAuditView, ty
 import { appendExportValidationStatistic, exportValidationStatistics, readExportValidationStatistics } from './export-validation-statistics';
 import { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
 import { manageExportExecutionHistory } from './export-history-management';
+import { evaluateExportRetentionProfiles, exportRetentionEvaluationReport, nextExportRetentionEvaluationAt,
+  readExportRetentionEvaluations, readExportRetentionProfiles, updateExportRetentionProfiles,
+  type ExportRetentionEvaluationState, type ExportRetentionProfileState } from './export-retention-profiles';
+import { applyExportRetentionProfileImport, exportRetentionProfileBundle, previewExportRetentionProfileImport } from './export-retention-profile-bundles';
+import { advanceExportRetentionEvaluationAlerts, recordExportRetentionEvaluationFailure } from './export-retention-alerts';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
 import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
@@ -99,7 +105,7 @@ import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQue
   extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerAlarmRepairAt,
   type SchedulerState } from './scheduler';
 import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-policy';
-import { AppSignal, json, PublicError } from './util';
+import { AppSignal, json, PublicError, sha256 } from './util';
 import { admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation,
   type SyncObservationsState } from './sync-observations';
 import { forgetSourceGovernance, normalizeSourceGovernance, recordSourceGovernance, sourceGovernanceProfile,
@@ -167,12 +173,15 @@ const SCORE_SNAPSHOT_DELTA_ALERT_RULES = 'score-snapshot-delta-alert-rules';
 const SCORE_SNAPSHOT_DELTA_ALERT_STATE = 'score-snapshot-delta-alert-state';
 const ALERT_SUBSCRIPTION_MATCH_AUDIT = 'alert-subscription-match-audit';
 const ALERT_CHANNEL_ROUTING_STATE = 'alert-channel-routing-state';
+const EXPORT_RETENTION_ALERT_STATE = 'export-retention-alert-state';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
 const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
 const HEALTH_REPORT_PROFILES = 'health-report-profiles';
 const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
 const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
+const EXPORT_RETENTION_PROFILES = 'export-retention-profiles';
+const EXPORT_RETENTION_EVALUATIONS = 'export-retention-evaluations';
 const IMPORT_STATISTICS = 'import-statistics';
 
 function exportRuleAuditFailure(error: PublicError): ExportRuleAuditReason {
@@ -348,6 +357,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private rateLimitAlertReportSubscriptions!: ApiRateLimitAlertReportSubscriptions;
   private rateLimitAlertDeliveryRetry!: ApiRateLimitAlertDeliveryRetryState;
   private rateLimitAlertDeliveryRetryDegraded = false;
+  private exportRetentionProfiles!: ExportRetentionProfileState;
+  private exportRetentionProfilesDegraded = false;
+  private exportRetentionEvaluations!: ExportRetentionEvaluationState;
+  private exportRetentionEvaluationsDegraded = false;
+  private retentionEvaluationRequestedAt = Number.POSITIVE_INFINITY;
+  private retentionEvaluationRetryAt = Number.POSITIVE_INFINITY;
   private rotationNoticeSchedule: AuditSigningRotationNoticeSchedule | null = null;
   private rotationNoticeConfigDegraded = false;
   private rotationNoticeState!: AuditSigningRotationNoticeState;
@@ -381,7 +396,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
         CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS, AUDIT_FILTER_PRESET_SHARES,
-        AUDIT_TREND_PROFILES, HEALTH_REPORT_PROFILES]);
+        AUDIT_TREND_PROFILES, HEALTH_REPORT_PROFILES, EXPORT_EXECUTION_HISTORY, EXPORT_RETENTION_PROFILES,
+        EXPORT_RETENTION_EVALUATIONS]);
+      const retentionProfiles = readExportRetentionProfiles(stored.get(EXPORT_RETENTION_PROFILES));
+      this.exportRetentionProfiles = retentionProfiles.state;
+      this.exportRetentionProfilesDegraded = retentionProfiles.degraded;
+      const retentionEvaluations = readExportRetentionEvaluations(stored.get(EXPORT_RETENTION_EVALUATIONS));
+      this.exportRetentionEvaluations = retentionEvaluations.state;
+      this.exportRetentionEvaluationsDegraded = retentionEvaluations.degraded;
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
       const reviews = stored.get('probe-recovery-reviews');
@@ -672,11 +694,61 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return true;
         }),
         manageExportExecutionHistory: async command => ctx.storage.transaction(async transaction => {
-          const current = await transaction.get(EXPORT_EXECUTION_HISTORY);
-          const change = await manageExportExecutionHistory(current, command);
+          const storedState = await transaction.get([EXPORT_EXECUTION_HISTORY, EXPORT_RETENTION_PROFILES]);
+          const change = await manageExportExecutionHistory(storedState.get(EXPORT_EXECUTION_HISTORY), command, Date.now(),
+            storedState.get(EXPORT_RETENTION_PROFILES));
           if (change.changed) await transaction.put({ [EXPORT_EXECUTION_HISTORY]: change.state });
           return change.result;
         }),
+        exportRetentionProfiles: async () => {
+          const storedState = await ctx.storage.get<unknown>([EXPORT_RETENTION_PROFILES]);
+          const read = readExportRetentionProfiles(storedState.get(EXPORT_RETENTION_PROFILES));
+          if (read.degraded) throw new PublicError('导出历史保留档案存储损坏，拒绝读取');
+          return { state: read.state, degraded: false };
+        },
+        downloadExportRetentionProfileBundle: async () => {
+          const storedState = await ctx.storage.get<unknown>([EXPORT_RETENTION_PROFILES]);
+          return exportRetentionProfileBundle(storedState.get(EXPORT_RETENTION_PROFILES));
+        },
+        manageExportRetentionProfiles: async command => {
+          const change = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(EXPORT_RETENTION_PROFILES);
+            const update = updateExportRetentionProfiles(current, command);
+            if (update.changed) await transaction.put({ [EXPORT_RETENTION_PROFILES]: update.state });
+            return update;
+          });
+          if (change.changed) {
+            this.exportRetentionProfiles = change.state;
+            this.exportRetentionProfilesDegraded = false;
+            this.retentionEvaluationRequestedAt = Date.now() + 1000;
+            await this.ensureAlarm(this.retentionEvaluationRequestedAt, true);
+          }
+          return change.result;
+        },
+        manageExportRetentionProfileImport: async command => {
+          const applying = !!command && typeof command === 'object' && !Array.isArray(command) &&
+            (command as { action?: unknown }).action === 'apply';
+          const change = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(EXPORT_RETENTION_PROFILES);
+            if (!applying) return { action: 'preview' as const,
+              result: await previewExportRetentionProfileImport(current, command) };
+            const update = await applyExportRetentionProfileImport(current, command);
+            if (update.changed) await transaction.put({ [EXPORT_RETENTION_PROFILES]: update.state });
+            return { action: 'apply' as const, ...update };
+          });
+          if (change.action === 'apply' && change.changed) {
+            this.exportRetentionProfiles = change.state;
+            this.exportRetentionProfilesDegraded = false;
+            this.retentionEvaluationRequestedAt = Date.now() + 1000;
+            await this.ensureAlarm(this.retentionEvaluationRequestedAt, true);
+          }
+          return change.result;
+        },
+        exportRetentionEvaluations: async query => {
+          const storedState = await ctx.storage.get<unknown>([EXPORT_RETENTION_EVALUATIONS]);
+          return exportRetentionEvaluationReport(storedState.get(EXPORT_RETENTION_EVALUATIONS), query);
+        },
+        evaluateExportRetentionProfiles: async () => this.evaluateExportRetentionState(Date.now()),
         rollbackConfig: async (target, expected) => {
           const targetRevision = Number(target), expectedRevision = Number(expected);
           try {
@@ -1988,14 +2060,89 @@ export class SubHubCoordinator extends DurableObject<Env> {
     }
   }
 
-  private maintenanceAt() {
+  private async evaluateExportRetentionState(asOf: number) {
+    try {
+      const change = await this.ctx.storage.transaction(async transaction => {
+        const stored = await transaction.get([EXPORT_EXECUTION_HISTORY, EXPORT_RETENTION_PROFILES, EXPORT_RETENTION_EVALUATIONS,
+          EXPORT_RETENTION_ALERT_STATE, ALERT_CHANNEL_ROUTING_STATE]);
+        const result = evaluateExportRetentionProfiles(stored.get(EXPORT_EXECUTION_HISTORY),
+          stored.get(EXPORT_RETENTION_PROFILES), stored.get(EXPORT_RETENTION_EVALUATIONS), asOf);
+        const alertTransition = advanceExportRetentionEvaluationAlerts(stored.get(EXPORT_RETENTION_ALERT_STATE), result.result);
+        const policy = this.readRetentionAlertPolicy();
+        const routingState = readAlertChannelState(stored.get(ALERT_CHANNEL_ROUTING_STATE), asOf);
+        if (routingState.degraded) throw new PublicError('告警渠道状态存储损坏，拒绝覆盖');
+        const events = await Promise.all(alertTransition.events.map(async event => ({ code: event.code,
+          fingerprint: await sha256(event.fingerprintSeed), details: event.details })));
+        const routing = planAlertChannels(policy, events, routingState.state, asOf);
+        const writes: Record<string, unknown> = {};
+        if (result.changed) writes[EXPORT_RETENTION_EVALUATIONS] = result.state;
+        if (alertTransition.changed) writes[EXPORT_RETENTION_ALERT_STATE] = alertTransition.state;
+        if (JSON.stringify(routing.state) !== JSON.stringify(routingState.state)) writes[ALERT_CHANNEL_ROUTING_STATE] = routing.state;
+        if (Object.keys(writes).length) await transaction.put(writes);
+        return { ...result, result: { ...result.result,
+          alerts: alertTransition.events.map(event => ({ code: event.code,
+            profileId: event.details.profileId ?? null, issue: event.details.issue ?? null })),
+          channelRouting: { enabled: routing.enabled, notifications: routing.notifications,
+            routes: routing.routes.map(route => ({ code: route.code, action: route.action, details: route.details })) } } };
+      });
+      this.exportRetentionEvaluations = change.state;
+      this.exportRetentionEvaluationsDegraded = false;
+      this.retentionEvaluationRequestedAt = Number.POSITIVE_INFINITY;
+      this.retentionEvaluationRetryAt = Number.POSITIVE_INFINITY;
+      return change.result;
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('导出执行历史存储损坏') ||
+          error.message.includes('导出历史保留档案存储损坏') || error.message.includes('导出历史评估报告存储损坏') ||
+          error.message.includes('导出历史评估告警状态损坏') || error.message.includes('告警渠道状态存储损坏'))) {
+        this.exportRetentionEvaluationsDegraded = true;
+        this.retentionEvaluationRequestedAt = Number.POSITIVE_INFINITY;
+        this.retentionEvaluationRetryAt = Number.POSITIVE_INFINITY;
+      } else {
+        this.retentionEvaluationRequestedAt = Number.POSITIVE_INFINITY;
+        this.retentionEvaluationRetryAt = asOf + 60_000;
+        await this.recordExportRetentionEvaluationFailure(asOf).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  private readRetentionAlertPolicy() {
+    try { return readConfiguredAlertChannelPolicy(this.env.ALERT_CHANNEL_POLICY_JSON); }
+    catch {
+      console.error('export_retention_alert_policy_invalid');
+      return { version: 1 as const, enabled: false, channels: [] };
+    }
+  }
+
+  private async recordExportRetentionEvaluationFailure(asOf: number) {
+    return this.ctx.storage.transaction(async transaction => {
+      const stored = await transaction.get([EXPORT_RETENTION_ALERT_STATE, ALERT_CHANNEL_ROUTING_STATE]);
+      const transition = recordExportRetentionEvaluationFailure(stored.get(EXPORT_RETENTION_ALERT_STATE));
+      const routingState = readAlertChannelState(stored.get(ALERT_CHANNEL_ROUTING_STATE), asOf);
+      if (routingState.degraded) throw new PublicError('告警渠道状态存储损坏，拒绝覆盖');
+      const events = await Promise.all(transition.events.map(async event => ({ code: event.code,
+        fingerprint: await sha256(event.fingerprintSeed), details: event.details })));
+      const routing = planAlertChannels(this.readRetentionAlertPolicy(), events, routingState.state, asOf);
+      const writes: Record<string, unknown> = {};
+      if (transition.changed) writes[EXPORT_RETENTION_ALERT_STATE] = transition.state;
+      if (JSON.stringify(routing.state) !== JSON.stringify(routingState.state)) writes[ALERT_CHANNEL_ROUTING_STATE] = routing.state;
+      if (Object.keys(writes).length) await transaction.put(writes);
+      return { failureCount: transition.state.consecutiveFailures, notifications: routing.notifications };
+    });
+  }
+
+  private maintenanceAt(nowMs = Date.now()) {
     const reportRetryAt = this.rateLimitAlertDeliveryRetryDegraded || this.rateLimitAlertDeliveryRetry.exhausted
       ? Infinity : this.rateLimitAlertDeliveryRetry.nextAt ?? nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions);
+    const retentionEvaluationAt = this.exportRetentionProfilesDegraded || this.exportRetentionEvaluationsDegraded ? Infinity :
+      Math.min(this.retentionEvaluationRequestedAt, this.retentionEvaluationRetryAt,
+        nextExportRetentionEvaluationAt(this.exportRetentionProfiles, this.exportRetentionEvaluations, nowMs,
+          this.retentionEvaluationRetryAt));
     return Math.min(cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup),
       Math.max(this.calibrationRetryAt, this.recoveryReviews.autoCalibration?.nextAt ?? Infinity),
       cleanupEscalationAt(this.capacityCleanup, this.escalationRetryAt),
       Math.max(this.subscriptionRetryAt, nextSubscriptionAt(this.subscriptions)),
-      reportRetryAt, this.nextAuditSigningRotationNoticeAt());
+      reportRetryAt, this.nextAuditSigningRotationNoticeAt(), retentionEvaluationAt);
   }
 
   private async deliverRateLimitAlertReportSubscriptions(nowMs: number) {
@@ -2396,7 +2543,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
   async alarm(): Promise<void> {
     return this.serialized(async () => {
       const startedAt = Date.now();
-      if (this.maintenanceAt() <= startedAt) {
+      if (this.maintenanceAt(startedAt) <= startedAt) {
+        if (!this.exportRetentionProfilesDegraded && !this.exportRetentionEvaluationsDegraded &&
+            (this.retentionEvaluationRequestedAt <= startedAt || this.retentionEvaluationRetryAt <= startedAt ||
+              nextExportRetentionEvaluationAt(this.exportRetentionProfiles, this.exportRetentionEvaluations, startedAt,
+                this.retentionEvaluationRetryAt) <= startedAt)) {
+          await this.evaluateExportRetentionState(startedAt).catch(() => console.error('export_retention_evaluation_failed'));
+        }
         await this.calibrateReviews(startedAt);
         if (cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup) <= startedAt) {
           await this.cleanCapacityRetries('alarm', startedAt).catch(() => console.error('capacity_retry_cleanup_failed'));
