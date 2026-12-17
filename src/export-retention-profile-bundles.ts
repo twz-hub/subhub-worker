@@ -26,6 +26,17 @@ export interface ExportRetentionProfileBundle {
   profiles: ExportRetentionProfileBundleEntry[];
 }
 
+export interface ExportRetentionProfileBundleIntegrityReport {
+  schema: string | null;
+  version: number | null;
+  scope: string | null;
+  integrity: 'verified' | 'invalid';
+  sha256: string | null;
+  bytes: number | null;
+  profileCount: number | null;
+  issues: string[];
+}
+
 export type ExportRetentionProfileConflictStrategy = 'reject' | 'skip' | 'overwrite' | 'rename';
 
 export interface PlannedExportRetentionProfileImport {
@@ -101,6 +112,58 @@ function encodedSize(value: unknown) {
   } catch {
     return Number.POSITIVE_INFINITY;
   }
+}
+
+function integrityIssue(error: unknown): string {
+  if (error instanceof PublicError) {
+    if (error.message.includes('JSON')) return 'invalid_json';
+    if (error.message.includes('大小')) return 'invalid_size';
+    if (error.message.includes('结构') || error.message.includes('版本')) return 'invalid_structure';
+    if (error.message.includes('重复')) return 'duplicate_profile';
+    if (error.message.includes('记录')) return 'invalid_profile';
+    if (error.message.includes('超限')) return 'limit_exceeded';
+  }
+  return 'invalid_bundle';
+}
+
+/**
+ * Inspects an untrusted bundle without exposing its contents.  The digest and
+ * byte count are computed before parsing so operators can identify a bad
+ * attachment while the parser remains fail-closed.
+ */
+export async function inspectExportRetentionProfileBundle(input: unknown, nowMs = Date.now()): Promise<ExportRetentionProfileBundleIntegrityReport> {
+  const isText = typeof input === 'string';
+  const bytes = isText ? textEncoder.encode(input).byteLength : null;
+  const digest = isText ? await sha256(input) : null;
+  let schema: string | null = null;
+  let version: number | null = null;
+  let scope: string | null = null;
+  let profileCount: number | null = null;
+  const issues: string[] = [];
+  if (!isText) {
+    issues.push('input_not_string');
+  } else {
+    try {
+      const parsed: unknown = JSON.parse(input);
+      if (isRecord(parsed)) {
+        schema = typeof parsed.schema === 'string' ? parsed.schema : null;
+        version = Number.isSafeInteger(parsed.version) ? Number(parsed.version) : null;
+        scope = typeof parsed.scope === 'string' ? parsed.scope : null;
+        profileCount = Array.isArray(parsed.profiles) ? parsed.profiles.length : null;
+      }
+    } catch {
+      issues.push('invalid_json');
+    }
+    try {
+      parseExportRetentionProfileBundle(input, nowMs);
+    } catch (error) {
+      const issue = integrityIssue(error);
+      if (!issues.includes(issue)) issues.push(issue);
+    }
+  }
+  if (issues.length > 8) issues.splice(8);
+  return { schema, version, scope, integrity: issues.length === 0 ? 'verified' : 'invalid',
+    sha256: digest, bytes, profileCount, issues };
 }
 
 function validateBundleProfile(input: unknown, nowMs: number): ExportRetentionProfileBundleEntry {

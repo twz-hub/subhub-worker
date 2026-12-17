@@ -51,7 +51,8 @@ import type { manageExportExecutionHistory } from './export-history-management';
 import type { evaluateExportRetentionProfiles, exportRetentionEvaluationReport, readExportRetentionProfiles,
   updateExportRetentionProfiles } from './export-retention-profiles';
 import type { applyExportRetentionProfileImport, exportRetentionProfileBundle,
-  previewExportRetentionProfileImport } from './export-retention-profile-bundles';
+  inspectExportRetentionProfileBundle, previewExportRetentionProfileImport } from './export-retention-profile-bundles';
+import type { applyExportRetentionAlertAction, previewExportRetentionAlertAction } from './export-retention-alert-actions';
 import type { exportRuleAuditDownload, exportRuleAuditQuery, exportRuleAuditView } from './export-rule-audit';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
@@ -361,8 +362,11 @@ export interface CloudRuntime {
   exportRetentionProfiles?(): Promise<ReturnType<typeof readExportRetentionProfiles>>;
   manageExportRetentionProfiles?(command: unknown): Promise<ReturnType<typeof updateExportRetentionProfiles>['result']>;
   downloadExportRetentionProfileBundle?(): Promise<ReturnType<typeof exportRetentionProfileBundle>>;
+  inspectExportRetentionProfileBundle?(input: unknown): Promise<Awaited<ReturnType<typeof inspectExportRetentionProfileBundle>>>;
   manageExportRetentionProfileImport?(command: unknown): Promise<Awaited<ReturnType<typeof previewExportRetentionProfileImport>> |
     Awaited<ReturnType<typeof applyExportRetentionProfileImport>>['result']>;
+  manageExportRetentionAlertAction?(command: unknown): Promise<Awaited<ReturnType<typeof previewExportRetentionAlertAction>> |
+    Awaited<ReturnType<typeof applyExportRetentionAlertAction>>['result']>;
   exportRetentionEvaluations?(query: Parameters<typeof exportRetentionEvaluationReport>[1]):
     Promise<ReturnType<typeof exportRetentionEvaluationReport>>;
   evaluateExportRetentionProfiles?(): Promise<ReturnType<typeof evaluateExportRetentionProfiles>['result']>;

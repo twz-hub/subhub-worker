@@ -392,6 +392,69 @@ test('retention profile bundles export safely and import by revision-bound atomi
   assert.deepEqual(view.stored.get('export-retention-profiles'), corruptProfiles);
 });
 
+test('retention bundle integrity and alert batch rollback APIs are read-only or atomic', async context => {
+  const view = fixture(context);
+  const profilePath = '/api/export/plans/history/retention-profiles';
+  const integrityPath = profilePath + '/integrity';
+  const created = await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 0,
+    name: 'Integrity and alert route', policy: { maxEntries: 5 } } });
+  assert.equal(created.status, 200, await created.clone().text());
+  const downloaded = await view.call(profilePath + '/export', { account: 'admin' });
+  const bundle = await downloaded.text();
+  const checked = await view.call(integrityPath, { account: 'admin', body: { bundle } });
+  assert.equal(checked.status, 200, await checked.clone().text());
+  const checkedBody = await checked.json() as any;
+  assert.equal(checkedBody.report.integrity, 'verified');
+  assert.equal(checked.headers.get('X-Subhub-Retention-Profile-Bundle-SHA256')?.length, 64);
+  assert.equal(Number(checked.headers.get('X-Subhub-Retention-Profile-Bundle-Bytes')), new TextEncoder().encode(bundle).byteLength);
+  const malformed = await view.call(integrityPath, { account: 'admin', body: { bundle: '{' } });
+  assert.equal(malformed.status, 200);
+  assert.equal((await malformed.json() as any).report.integrity, 'invalid');
+  assert.equal((await view.call(integrityPath, { account: 'reader', body: { bundle } })).status, 403);
+  const beforeProfiles = structuredClone(view.stored.get('export-retention-profiles'));
+  assert.equal((await view.call(integrityPath, { account: 'admin', body: { bundle, extra: true } })).status, 400);
+  assert.deepEqual(view.stored.get('export-retention-profiles'), beforeProfiles);
+
+  const run = await view.call('/api/export/plans/history/retention-evaluations/run', { account: 'admin', body: {} });
+  assert.equal(run.status, 200, await run.clone().text());
+  const incident = (view.stored.get('export-retention-alert-state') as any).incidents[0];
+  assert.equal(incident.issue, 'empty_history');
+  const batchPath = '/api/export/plans/history/retention-alerts/batch';
+  const selection = [{ code: 'EXPORT_RETENTION_ANOMALY', profileId: incident.profileId, issue: incident.issue }];
+  const preview = await view.call(batchPath, { account: 'admin', body: { action: 'preview', confirmed: true,
+    expectedRevision: 0, operation: 'resolve', selection } });
+  assert.equal(preview.status, 200, await preview.clone().text());
+  const plan = await preview.json() as any;
+  assert.equal(plan.canApply, true);
+  assert.equal(plan.selectedCount, 1);
+  const applied = await view.call(batchPath, { account: 'admin', body: { action: 'apply', confirmed: true,
+    expectedRevision: 0, operation: 'resolve', selection, fingerprint: plan.fingerprint } });
+  assert.equal(applied.status, 200, await applied.clone().text());
+  const appliedBody = await applied.json() as any;
+  assert.equal(appliedBody.resolvedCount, 1);
+  assert.equal(appliedBody.channelRouting.routes.length, 0);
+  assert.equal((view.stored.get('export-retention-alert-state') as any).incidents.length, 0);
+  assert.equal((view.stored.get('export-retention-alert-actions') as any).revision, 1);
+
+  const rollbackPreviewPath = '/api/export/plans/history/retention-alerts/rollback-preview';
+  const rollbackPreview = await view.call(rollbackPreviewPath, { account: 'admin', body: {
+    action: 'rollback-preview', confirmed: true, expectedRevision: 1, operationId: appliedBody.operationId,
+  } });
+  assert.equal(rollbackPreview.status, 200, await rollbackPreview.clone().text());
+  const rollbackPlan = await rollbackPreview.json() as any;
+  assert.equal(rollbackPlan.action, 'rollback');
+  const rollback = await view.call(batchPath, { account: 'admin', body: { action: 'rollback', confirmed: true,
+    expectedRevision: 1, operationId: appliedBody.operationId, fingerprint: rollbackPlan.fingerprint } });
+  assert.equal(rollback.status, 200, await rollback.clone().text());
+  assert.equal((await rollback.json() as any).restoredCount, 1);
+  assert.equal((view.stored.get('export-retention-alert-state') as any).incidents.length, 1);
+  assert.equal((view.stored.get('export-retention-alert-actions') as any).revision, 2);
+  const stale = await view.call(batchPath, { account: 'admin', body: { action: 'apply', confirmed: true,
+    expectedRevision: 0, operation: 'resolve', selection, fingerprint: plan.fingerprint } });
+  assert.equal(stale.status, 409);
+  assert.equal((view.stored.get('export-retention-alert-actions') as any).revision, 2);
+});
+
 test('retention evaluation routes fixed anomaly and recovery alerts through durable channel deduplication', async context => {
   const view = fixture(context);
   view.env.ALERT_CHANNEL_POLICY_JSON = JSON.stringify({ version: 1, enabled: true, channels: [{ id: 'retention-log', kind: 'log',

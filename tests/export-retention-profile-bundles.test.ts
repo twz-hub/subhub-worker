@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EXPORT_RETENTION_PROFILE_BUNDLE_LIMITS, EXPORT_RETENTION_PROFILE_BUNDLE_SCHEMA,
   EXPORT_RETENTION_PROFILE_BUNDLE_SCOPE, applyExportRetentionProfileImport, exportRetentionProfileBundle,
-  parseExportRetentionProfileBundle, previewExportRetentionProfileImport } from '../src/export-retention-profile-bundles';
+  inspectExportRetentionProfileBundle, parseExportRetentionProfileBundle, previewExportRetentionProfileImport } from '../src/export-retention-profile-bundles';
 import { EXPORT_RETENTION_PROFILE_LIMITS, updateExportRetentionProfiles, type ExportRetentionProfileState } from '../src/export-retention-profiles';
 
 const now = Date.parse('2026-12-18T01:08:00.000Z');
@@ -172,4 +172,32 @@ test('imports never reuse consumed profile ids and fail capacity checks without 
     expectedStateRevision: EXPORT_RETENTION_PROFILE_LIMITS.profiles, bundle: bundle([{ id: 'retention-z', name: 'Overflow' }]),
     conflictStrategy: 'reject', asOf: now, fingerprint: overflow.fingerprint }, now), /不可应用/);
   assert.deepEqual(full, before);
+});
+
+test('bundle integrity inspection reports a stable digest before and after strict parsing', async () => {
+  const valid = bundle([{ id: 'retention-1', name: 'Integrity', policy: { maxEntries: 4 } }]);
+  const report = await inspectExportRetentionProfileBundle(valid, now);
+  assert.equal(report.integrity, 'verified');
+  assert.equal(report.schema, EXPORT_RETENTION_PROFILE_BUNDLE_SCHEMA);
+  assert.equal(report.version, 1);
+  assert.equal(report.scope, EXPORT_RETENTION_PROFILE_BUNDLE_SCOPE);
+  assert.equal(report.profileCount, 1);
+  assert.equal(report.bytes, new TextEncoder().encode(valid).byteLength);
+  assert.match(report.sha256 ?? '', /^[a-f0-9]{64}$/);
+  assert.deepEqual(report.issues, []);
+  assert.doesNotMatch(JSON.stringify(report), /password|secret|content/i);
+});
+
+test('bundle integrity inspection is fail-closed and still returns evidence for malformed JSON', async () => {
+  const malformed = '{"schema":"subhub.export-retention-profile-bundle.v1",';
+  const report = await inspectExportRetentionProfileBundle(malformed, now);
+  assert.equal(report.integrity, 'invalid');
+  assert.equal(report.profileCount, null);
+  assert.ok(report.issues.includes('invalid_json'));
+  assert.equal(report.bytes, new TextEncoder().encode(malformed).byteLength);
+  assert.match(report.sha256 ?? '', /^[a-f0-9]{64}$/);
+  const nonText = await inspectExportRetentionProfileBundle({ bundle: true }, now);
+  assert.equal(nonText.integrity, 'invalid');
+  assert.deepEqual(nonText.issues, ['input_not_string']);
+  assert.equal(nonText.sha256, null);
 });

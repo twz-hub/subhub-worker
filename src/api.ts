@@ -1046,6 +1046,18 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'POST /api/export/plans/history/retention-profiles/integrity': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || Object.keys(ctx.data).length !== 1 || typeof ctx.data.bundle !== 'string') {
+      throw new PublicError('导出历史保留档案完整性校验参数无效');
+    }
+    if (!ctx.env.CLOUD?.inspectExportRetentionProfileBundle) return fail('导出历史保留档案完整性校验需要云端协调器', 503);
+    const report = await ctx.env.CLOUD.inspectExportRetentionProfileBundle(ctx.data.bundle);
+    const response = ok({ report });
+    if (report.sha256 !== null) response.headers.set('X-Subhub-Retention-Profile-Bundle-SHA256', report.sha256);
+    if (report.bytes !== null) response.headers.set('X-Subhub-Retention-Profile-Bundle-Bytes', String(report.bytes));
+    return response;
+  },
   'POST /api/export/plans/history/retention-profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('导出历史保留档案更新不接受查询参数');
@@ -1073,6 +1085,36 @@ const routes: Record<string, Handler> = {
         return fail(error.message, 409);
       }
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-alerts/batch': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史评估告警批量处置不接受查询参数');
+    if (!ctx.env.CLOUD?.manageExportRetentionAlertAction) return fail('导出历史评估告警批量处置需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageExportRetentionAlertAction(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突') || error.message.includes('预览已变更')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('状态损坏') || error.message.includes('记录损坏') || error.message.includes('渠道状态')) {
+        return fail(error.message, 503);
+      }
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-alerts/rollback-preview': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || ctx.data.action !== 'rollback-preview') throw new PublicError('导出历史评估告警回滚预览参数无效');
+    if (!ctx.env.CLOUD?.manageExportRetentionAlertAction) return fail('导出历史评估告警回滚预览需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageExportRetentionAlertAction(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('状态损坏') || error.message.includes('记录损坏')) return fail(error.message, 503);
       throw error;
     }
   },
@@ -3084,6 +3126,8 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
   'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute', 'POST /api/export/plans/history/prune',
   'POST /api/export/plans/history/retention-profiles', 'POST /api/export/plans/history/retention-evaluations/run',
+  'POST /api/export/plans/history/retention-profiles/integrity',
+  'POST /api/export/plans/history/retention-alerts/batch', 'POST /api/export/plans/history/retention-alerts/rollback-preview',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',
