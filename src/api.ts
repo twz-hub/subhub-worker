@@ -1031,6 +1031,21 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'GET /api/export/plans/history/retention-profiles/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史保留档案导出不接受查询参数');
+    if (!ctx.env.CLOUD?.downloadExportRetentionProfileBundle) return fail('导出历史保留档案导出需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.downloadExportRetentionProfileBundle();
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Retention-Profile-Bundle-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Retention-Profile-Bundle-Bytes', String(textEncoder.encode(result.text).byteLength));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'POST /api/export/plans/history/retention-profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('导出历史保留档案更新不接受查询参数');
@@ -1043,6 +1058,20 @@ const routes: Record<string, Handler> = {
         return fail(error.message, 409);
       }
       if (error instanceof PublicError && error.message.includes('不存在')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-profiles/import': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史保留档案导入不接受查询参数');
+    if (!ctx.env.CLOUD?.manageExportRetentionProfileImport) return fail('导出历史保留档案导入需要云端协调器', 503);
+    try {
+      return ok({ ...await ctx.env.CLOUD.manageExportRetentionProfileImport(ctx.data) });
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('预览已变更'))) {
+        return fail(error.message, 409);
+      }
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
       throw error;
     }

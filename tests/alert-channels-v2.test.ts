@@ -158,3 +158,23 @@ test('expired state is pruned at the maximum supported window boundary', () => {
   assert.equal(current.state.entries.length, 1);
   assert.notEqual(current.state.entries[0].key, expired.state.entries[0].key);
 });
+
+test('retention alert codes route with bounded diagnostic payloads and isolate profile fingerprints', () => {
+  const anomaly = 'EXPORT_RETENTION_ANOMALY';
+  const policy = { version: 1, enabled: true, channels: [{ ...webhook, codes: [anomaly] }] };
+  const first = routeAlertChannels(policy, [{ code: anomaly, fingerprint: 'a'.repeat(64), details: {
+    profileId: 'retention-2', issue: 'remove_spike', currentCount: 20, removeCount: 12,
+    retainedCount: 8, trendDelta: 7,
+  } }], undefined, 10_000);
+  assert.equal(first.routes[0]?.code, anomaly);
+  assert.deepEqual(first.routes[0]?.details, { profileId: 'retention-2', issue: 'remove_spike', currentCount: 20,
+    removeCount: 12, retainedCount: 8, trendDelta: 7 });
+  const otherProfile = routeAlertChannels(policy, [{ code: anomaly, fingerprint: 'b'.repeat(64), details: {
+    profileId: 'retention-3', issue: 'remove_spike', currentCount: 20, removeCount: 12,
+    retainedCount: 8, trendDelta: 7,
+  } }], first.state, 10_001);
+  assert.equal(otherProfile.routes[0]?.action, 'send');
+  assert.throws(() => routeAlertChannels(policy, [{ code: anomaly, details: { profileId: 'retention-2', password: 'secret' } } as any],
+    undefined, 10_000), /载荷无效/);
+  assert.doesNotMatch(JSON.stringify(first), /hooks\.example|PRIVATE|secret|a{64}/);
+});
