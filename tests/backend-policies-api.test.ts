@@ -211,6 +211,51 @@ test('protected export cleanup survives preview restart and preserves rejected e
   assert.equal(view.changes(), before);
 });
 
+test('export history retention preview survives restart and applies the same age/count format plan atomically', async context => {
+  const view = fixture(context);
+  const now = Date.now();
+  const day = 86_400_000;
+  const path = '/api/export/plans/history/prune';
+  const event = (format: 'clash' | 'links') => ({ format, status: 'completed' as const,
+    outcome: 'ready' as const, selectedCount: 1, bytes: 64, durationMs: 3 });
+  let history = appendExportExecutionHistory(null, event('clash'), now - 20 * day).state;
+  history = appendExportExecutionHistory(history, event('links'), now - 10 * day).state;
+  history = appendExportExecutionHistory(history, event('clash'), now - day).state;
+  history = appendExportExecutionHistory(history, event('links'), now).state;
+  view.stored.set('export-execution-history', history);
+
+  const selector = { retention: { maxAgeDays: 14, maxEntries: 2 } };
+  const preview = await view.call(path, { account: 'admin', body: { action: 'preview', ...selector } });
+  assert.equal(preview.status, 200);
+  const plan = (await preview.json() as any).plan;
+  assert.equal(plan.version, 3);
+  assert.equal(plan.throughId, 2);
+  assert.deepEqual(plan.byFormat.map((row: any) => [row.format, row.currentCount, row.removeCount, row.retainedCount]), [
+    ['clash', 2, 1, 1], ['mihomo', 0, 0, 0], ['singbox', 0, 0, 0], ['links', 2, 1, 1], ['base64', 0, 0, 0],
+  ]);
+  assert.deepEqual((view.stored.get('export-execution-history') as any).entries.map((entry: any) => entry.id), [1, 2, 3, 4]);
+  view.restart();
+
+  const command = { action: 'apply', ...selector, asOf: plan.retention.evaluatedAt,
+    expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint, confirmed: true };
+  const stale = await view.call(path, { account: 'admin', body: { ...command,
+    retention: { maxAgeDays: 14, maxEntries: 1 } } });
+  assert.equal(stale.status, 409);
+  assert.deepEqual((view.stored.get('export-execution-history') as any).entries.map((entry: any) => entry.id), [1, 2, 3, 4]);
+
+  const applied = await view.call(path, { account: 'admin', body: command });
+  assert.equal(applied.status, 200);
+  const result = await applied.json() as any;
+  assert.equal(result.removedCount, 2);
+  assert.equal(result.plan.fingerprint, plan.fingerprint);
+  assert.deepEqual((view.stored.get('export-execution-history') as any).entries.map((entry: any) => entry.id), [3, 4]);
+  assert.equal((view.stored.get('export-execution-history') as any).sequence, 4);
+  view.restart();
+  const report = await (await view.call('/api/export/plans/history?days=30', { account: 'admin' })).json() as any;
+  assert.deepEqual(report.entries.map((entry: any) => entry.id), [4, 3]);
+  assert.equal(report.partial, true);
+});
+
 test('admin policies persist across coordinator restart with no D1 mutations and reject malformed or missing node configuration', async context => {
   const view = fixture(context), before = view.changes();
   assert.equal((await view.call('/api/distribution/order', { account: 'admin', body: { policy } })).status, 200);
