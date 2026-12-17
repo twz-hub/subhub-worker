@@ -206,6 +206,8 @@ test('retention audit and alert subscriptions persist atomically across Durable 
   assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
   const preview = await previewResponse.json() as any;
   assert.deepEqual([preview.expectedSequence, preview.currentEntries, preview.entriesToPrune], [2, 2, 1]);
+  assert.deepEqual([preview.simulation.mode, preview.simulation.proposedMaxAgeDays,
+    preview.simulation.points.length, preview.simulation.points[0].newlyExpiredEntries], ['existing_entries_only', 1, 31, 1]);
   const updated = await call('/api/audit/retention-policy', { expectedRevision: 0, maxAgeDays: 1,
     expectedSequence: preview.expectedSequence, expectedPrunedEntries: preview.entriesToPrune, confirmed: true });
   assert.equal(updated.status, 200, await updated.clone().text());
@@ -250,6 +252,8 @@ test('retention audit and alert subscriptions persist atomically across Durable 
   assert.equal(exportResponse.headers.get('X-Subhub-Alert-Subscription-Audit-SHA256'), createHash('sha256').update(bytes).digest('hex'));
   assert.equal(exportResponse.headers.get('X-Subhub-Alert-Subscription-Audit-Bytes'), String(bytes.length));
   assert.equal(exportResponse.headers.get('X-Subhub-Alert-Subscription-Audit-Sequence'), '2');
+  assert.match(exportResponse.headers.get('X-Subhub-Audit-Signature') || '', /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(exportResponse.headers.get('X-Subhub-Audit-Filename'), 'alert-subscription-match-audit.csv');
   assert.match(bytes.toString(), /matched_subscription_ids/);
 });
 
@@ -399,6 +403,8 @@ test('template CRUD and rollback atomically populate a private field-level audit
   assert.doesNotMatch(JSON.stringify(audit), /Private name|Weekly/);
   const exported = await call('/api/audit/export-templates/audit/export?format=csv');
   assert.equal(exported.status, 200);
+  assert.match(exported.headers.get('X-Subhub-Audit-Signature') || '', /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(exported.headers.get('X-Subhub-Audit-Filename'), 'audit-export-template-audit.csv');
   assert.match(exported.headers.get('X-Subhub-Audit-Template-Audit-SHA256') || '', /^[a-f0-9]{64}$/);
   assert.match(await exported.text(), /template_id/);
   assert.equal((view.stored.get('audit-export-template-audit') as any).sequence, 3);
@@ -456,6 +462,10 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
     assert.equal((await call('/api/rate-limits/alerts', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/history', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/escalations/report', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/silence-audit', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', { action: 'subscribe' }, account)).status,
+      account ? 403 : 401);
   }
   const evidenceResponse = await call('/api/audit/export/verify', undefined, 'admin');
   assert.equal(evidenceResponse.status, 200, await evidenceResponse.clone().text());
@@ -503,6 +513,24 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
     recovery: { ...empty, utilizationPercent: 0 }, reminderSeconds: 60, silenceUntil }] };
   const configured = await call('/api/rate-limits/alerts', { action: 'configure', expectedRevision: 0, config: configuration }, 'admin');
   assert.equal(configured.status, 200, await configured.clone().text());
+  const silenceAuditResponse = await call('/api/rate-limits/alerts/silence-audit?category=write&limit=10', undefined, 'admin');
+  assert.equal(silenceAuditResponse.status, 200, await silenceAuditResponse.clone().text());
+  const silenceAudit = await silenceAuditResponse.json() as any;
+  assert.equal(silenceAudit.sequence, 1);
+  assert.equal(silenceAudit.entries[0].silenceUntil, silenceUntil);
+  assert.equal((await call('/api/rate-limits/alerts/silence-audit?category=unknown', undefined, 'admin')).status, 400);
+  assert.equal((await call('/api/rate-limits/alerts/report-subscriptions?extra=1', undefined, 'admin')).status, 400);
+  const subscriptionCommand = { action: 'subscribe', expectedStateRevision: 0, id: 'daily-write', name: 'Daily write alerts',
+    cadence: 'daily', ruleId: 'write-pressure', category: 'write' };
+  const subscriptionResponse = await call('/api/rate-limits/alerts/report-subscriptions', subscriptionCommand, 'admin');
+  assert.equal(subscriptionResponse.status, 200, await subscriptionResponse.clone().text());
+  const subscriptionState = await subscriptionResponse.json() as any;
+  assert.equal(subscriptionState.channel, 'coordinator_inbox');
+  assert.equal(subscriptionState.subscriptions[0].cadence, 'daily');
+  assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', { ...subscriptionCommand, expectedStateRevision: 1 }, 'admin'))
+    .status, 409);
+  assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', { ...subscriptionCommand, expectedStateRevision: 1,
+    id: 'INVALID' }, 'admin')).status, 400);
   assert.equal((await call('/api/rate-limits/alerts', { action: 'configure', expectedRevision: 0, config: configuration }, 'admin')).status, 409);
   assert.equal((await call('/api/rate-limits/alerts?extra=1', undefined, 'admin')).status, 400);
 
@@ -533,6 +561,10 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
   assert.deepEqual(afterRestart.entries.map((entry: any) => entry.id), history.entries.map((entry: any) => entry.id));
   const escalationAfterRestart = await (await call('/api/rate-limits/alerts/escalations/report?category=write', undefined, 'admin')).json() as any;
   assert.deepEqual(escalationAfterRestart.totals, escalationReport.totals);
+  const restoredSilenceAudit = await (await call('/api/rate-limits/alerts/silence-audit?category=write', undefined, 'admin')).json() as any;
+  assert.deepEqual(restoredSilenceAudit.entries.map((entry: any) => entry.id), [1]);
+  const restoredSubscriptions = await (await call('/api/rate-limits/alerts/report-subscriptions', undefined, 'admin')).json() as any;
+  assert.equal(restoredSubscriptions.subscriptions[0].id, 'daily-write');
   assert.equal((await call('/api/rate-limits/alerts/history?kind=unknown', undefined, 'admin')).status, 400);
 });
 

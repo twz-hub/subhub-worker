@@ -11,7 +11,7 @@ import { cleanupEffectQuery, cleanupEscalationComparison, cleanupEscalationCompa
 import { templateShareActions } from './cleanup-template-shares';
 import { previewRedriveDigest } from './redrive-digest';
 import { redactionEvent, redriveAuditQuery, redriveConflictStats } from './redrive-audit';
-import { auditAttachmentIntegrity } from './audit-export';
+import { signAuditExportAttachment, verifyAuditExportAttachmentSignature } from './audit-export-signature';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -76,6 +76,7 @@ import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuer
 import { parseScoreSnapshotComparisonExportQuery } from './score-snapshot-export';
 import { parseApiRateLimitReportQuery, parseApiRateLimitReportTrendQuery } from './api-rate-limit-reports';
 import { parseApiRateLimitAlertEscalationReportQuery, parseApiRateLimitAlertHistoryQuery } from './api-rate-limit-alerts';
+import { parseApiRateLimitSilenceAuditQuery } from './api-rate-limit-alert-silence-audit';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -117,10 +118,16 @@ function textResponse(ctx: Context, text: string, contentType: string, filename:
 }
 
 async function auditAttachment(ctx: Context, text: string, contentType: string, filename: string) {
-  const { sha256, bytes } = await auditAttachmentIntegrity(text);
+  if (!ctx.env.SESSION_SECRET) return fail('审计附件签名需要配置会话密钥', 503);
+  const signature = await signAuditExportAttachment(text, filename, ctx.env.SESSION_SECRET);
   const response = textResponse(ctx, text, contentType, filename, true);
-  response.headers.set('X-Subhub-Audit-SHA256', sha256);
-  response.headers.set('X-Subhub-Audit-Bytes', String(bytes));
+  response.headers.set('X-Subhub-Audit-SHA256', signature.sha256);
+  response.headers.set('X-Subhub-Audit-Bytes', String(signature.bytes));
+  response.headers.set('X-Subhub-Audit-Filename', signature.filename);
+  response.headers.set('X-Subhub-Audit-Signature-Algorithm', signature.algorithm);
+  response.headers.set('X-Subhub-Audit-Signature-Version', String(signature.version));
+  response.headers.set('X-Subhub-Audit-Key-Id', signature.keyId);
+  response.headers.set('X-Subhub-Audit-Signature', signature.signature);
   return response;
 }
 
@@ -559,6 +566,31 @@ const routes: Record<string, Handler> = {
     return ok(await ctx.env.CLOUD.rateLimitAlertEscalationReport(
       parseApiRateLimitAlertEscalationReportQuery(ctx.url.searchParams)));
   },
+  'GET /api/rate-limits/alerts/silence-audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.rateLimitAlertSilenceAudit) return fail('限流预警静默审计需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.rateLimitAlertSilenceAudit(parseApiRateLimitSilenceAuditQuery(ctx.url.searchParams)));
+  },
+  'GET /api/rate-limits/alerts/report-subscriptions': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流预警报表订阅查询不接受参数');
+    return ctx.env.CLOUD?.rateLimitAlertReportSubscriptions
+      ? ok(await ctx.env.CLOUD.rateLimitAlertReportSubscriptions()) : fail('限流预警报表订阅需要云端协调器', 503);
+  },
+  'POST /api/rate-limits/alerts/report-subscriptions': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流预警报表订阅更新不接受参数');
+    if (!ctx.env.CLOUD?.updateRateLimitAlertReportSubscriptions) return fail('限流预警报表订阅需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.updateRateLimitAlertReportSubscriptions(ctx.data));
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号冲突'))) {
+        return fail(error.message, 409);
+      }
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'GET /api/rate-limits/report/trends': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseApiRateLimitReportTrendQuery(ctx.url.searchParams);
@@ -839,7 +871,7 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (!ctx.env.CLOUD?.exportNegotiationArchive) return fail('导出协商审计归档需要云端协调器', 503);
     const result = ctx.env.CLOUD.exportNegotiationArchive(ctx.url.searchParams);
-    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    const response = await auditAttachment(ctx, result.text, result.contentType, result.filename);
     response.headers.set('X-Subhub-Archive-SHA256', await sha256(result.text));
     response.headers.set('X-Subhub-Archive-Bytes', String(textEncoder.encode(result.text).byteLength));
     return response;
@@ -1153,6 +1185,12 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.verifyAdminAuditEvidence) return fail('审计证据校验需要云端协调器', 503);
     return ok({ ...await ctx.env.CLOUD.verifyAdminAuditEvidence() });
   },
+  'POST /api/audit/export/signature/verify': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计附件签名校验不接受查询参数');
+    if (!ctx.env.SESSION_SECRET) return fail('审计附件签名校验需要配置会话密钥', 503);
+    return ok({ ...await verifyAuditExportAttachmentSignature(ctx.data, ctx.env.SESSION_SECRET) });
+  },
   'POST /api/audit/export/verify/batch': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('审计证据批量校验不接受查询参数');
@@ -1175,7 +1213,7 @@ const routes: Record<string, Handler> = {
     const { format, query } = parseAuditExportTemplateAuditQuery(ctx.url.searchParams, true);
     if (!ctx.env.CLOUD?.exportAuditExportTemplateAudit) return fail('审计导出模板审计导出需要云端协调器', 503);
     const result = await ctx.env.CLOUD.exportAuditExportTemplateAudit(query, format!);
-    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    const response = await auditAttachment(ctx, result.text, result.contentType, result.filename);
     response.headers.set('X-Subhub-Audit-Template-Audit-SHA256', result.sha256);
     response.headers.set('X-Subhub-Audit-Template-Audit-Bytes', String(result.bytes));
     response.headers.set('X-Subhub-Audit-Template-Audit-Sequence', String(result.sequence));
@@ -1878,7 +1916,7 @@ const routes: Record<string, Handler> = {
     const { format, query } = parseAuditRetentionHistoryExportQuery(ctx.url.searchParams);
     if (!ctx.env.CLOUD?.exportAuditRetentionHistory) return fail('审计保留策略账本导出需要云端协调器', 503);
     const result = await ctx.env.CLOUD.exportAuditRetentionHistory(query, format);
-    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    const response = await auditAttachment(ctx, result.text, result.contentType, result.filename);
     response.headers.set('X-Subhub-Audit-Retention-History-SHA256', result.sha256);
     response.headers.set('X-Subhub-Audit-Retention-History-Bytes', String(result.bytes));
     response.headers.set('X-Subhub-Audit-Retention-History-Sequence', String(result.sequence));
@@ -2052,7 +2090,7 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.exportAlertSubscriptionMatchAudit) return fail('告警订阅匹配审计导出需要云端协调器', 503);
     const { format, query } = parseAlertSubscriptionAuditExportQuery(ctx.url.searchParams);
     const result = await ctx.env.CLOUD.exportAlertSubscriptionMatchAudit(query, format);
-    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    const response = await auditAttachment(ctx, result.text, result.contentType, result.filename);
     response.headers.set('X-Subhub-Alert-Subscription-Audit-SHA256', result.sha256);
     response.headers.set('X-Subhub-Alert-Subscription-Audit-Bytes', String(result.bytes));
     response.headers.set('X-Subhub-Alert-Subscription-Audit-Sequence', String(result.sequence));
@@ -2666,7 +2704,9 @@ export async function subscriptionResponse(ctx: Context) {
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
   'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'POST /api/audit/retention-policy',
-  'POST /api/audit/retention-policy/audit/repair', 'POST /api/audit/export/verify/batch', 'POST /api/rate-limits/report',
+  'POST /api/audit/retention-policy/audit/repair', 'POST /api/audit/export/verify/batch',
+  'POST /api/audit/export/signature/verify', 'POST /api/rate-limits/report',
+  'POST /api/rate-limits/alerts/report-subscriptions',
   'POST /api/health/scores/snapshot-delta-alerts', 'POST /api/health/scores/snapshot-delta-alerts/evaluate',
   'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',

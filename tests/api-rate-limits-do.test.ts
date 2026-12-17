@@ -46,12 +46,27 @@ function fixture(context: TestContext) {
       : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
     delete: async (keys: string[]) => { for (const key of keys) stored.delete(key); },
+    transaction: async (operation: (transaction: any) => Promise<unknown>) => {
+      const working = new Map([...stored].map(([key, value]) => [key, structuredClone(value)]));
+      const transaction = {
+        get: async (keys: string | string[]) => typeof keys === 'string' ? structuredClone(working.get(keys))
+          : new Map(keys.filter(key => working.has(key)).map(key => [key, structuredClone(working.get(key))])),
+        put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) working.set(key, structuredClone(value)); },
+        delete: async (keys: string | string[]) => { for (const key of typeof keys === 'string' ? [keys] : keys) working.delete(key); },
+      };
+      const result = await operation(transaction);
+      stored.clear();
+      for (const [key, value] of working) stored.set(key, structuredClone(value));
+      return result;
+    },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;
   const secret = 'synthetic-api-rate-do-secret-at-least-32-characters';
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
-  return { stored, changes,
+  return { stored, changes, alarm: () => alarm,
+    cloud: async () => { await (coordinator as any).ready; return (coordinator as any).application.CLOUD; },
+    wake: async () => (coordinator as any).wake(), runAlarm: async () => (coordinator as any).alarm(),
     restart() { coordinator = new SubHubCoordinator(state, env); },
     call(path: string, body?: unknown) {
       const payload = Buffer.from(JSON.stringify({ id: 'private-owner', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
@@ -62,6 +77,39 @@ function fixture(context: TestContext) {
     },
   };
 }
+
+test('DO stores silence transition audits and scheduled alert reports across restart', async context => {
+  const view = fixture(context);
+  const cloud = await view.cloud();
+  const silenceUntil = Date.now() + 60_000;
+  const thresholds = (utilizationPercent: number | null) => ({ utilizationPercent, blockedByGlobal: null,
+    blockedByOwner: null, blockedByFairness: null, globalPressure: null });
+  const configured = await cloud.configureRateLimitAlerts({ action: 'configure', expectedRevision: 0,
+    config: { enabled: true, rules: [{ id: 'heavy_usage', category: 'heavy', warning: thresholds(80),
+      critical: thresholds(95), recovery: thresholds(60), reminderSeconds: 60, silenceUntil }] } });
+  assert.equal(configured.silenceAudit.recorded, 1);
+  const query = { beforeId: null, ruleId: 'heavy_usage', category: 'heavy', fromAt: null, throughAt: null, limit: 25 };
+  assert.equal((await cloud.rateLimitAlertSilenceAudit(query)).entries.length, 1);
+  const created = await cloud.updateRateLimitAlertReportSubscriptions({ action: 'subscribe', expectedStateRevision: 0,
+    id: 'daily-heavy', name: 'Daily heavy', cadence: 'daily', ruleId: 'heavy_usage', category: 'heavy' });
+  assert.equal(created.subscriptions.length, 1);
+  await view.wake();
+  assert.ok(view.alarm() !== null);
+  context.mock.timers.tick(created.subscriptions[0].nextAt - Date.now());
+  await view.runAlarm();
+  const delivered = await cloud.rateLimitAlertReportSubscriptions();
+  assert.equal(delivered.subscriptions[0].reports.length, 1);
+  assert.equal(delivered.subscriptions[0].reports[0].scheduledAt, created.subscriptions[0].nextAt);
+
+  view.restart();
+  const restarted = await view.cloud();
+  assert.equal((await restarted.rateLimitAlertSilenceAudit(query)).entries[0].silenceUntil, silenceUntil);
+  const subscriptions = await restarted.rateLimitAlertReportSubscriptions();
+  assert.equal(subscriptions.subscriptions[0].id, 'daily-heavy');
+  assert.equal(subscriptions.subscriptions[0].reports.length, 1);
+  assert.equal(view.stored.has('api-rate-limit-alert-silence-audit'), true);
+  assert.equal(view.stored.has('api-rate-limit-alert-report-subscriptions'), true);
+});
 
 test('DO charges body preauthorization once, persists account allowance across restart and expires it without D1 writes', async context => {
   const view = fixture(context), before = view.changes();

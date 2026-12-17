@@ -148,6 +148,8 @@ test('retention policy audit export is administrator-only and verifies the exact
   assert.equal(response.status, 200, await response.clone().text());
   assert.match(response.headers.get('Content-Disposition') ?? '', /audit-retention-policy-history\.csv/);
   const attachment = Buffer.from(await response.arrayBuffer());
+  assert.match(response.headers.get('X-Subhub-Audit-Signature') || '', /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(response.headers.get('X-Subhub-Audit-Filename'), 'audit-retention-policy-history.csv');
   assert.equal(response.headers.get('X-Subhub-Audit-Retention-History-Bytes'), String(attachment.length));
   assert.equal(response.headers.get('X-Subhub-Audit-Retention-History-SHA256'), createHash('sha256').update(attachment).digest('hex'));
   assert.equal(response.headers.get('X-Subhub-Audit-Retention-History-Sequence'), '1');

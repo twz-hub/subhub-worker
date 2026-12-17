@@ -64,6 +64,11 @@ import { apiRateLimitReportTrends, captureApiRateLimitReport, exportApiRateLimit
 import { apiRateLimitAlertEscalationReport, evaluateApiRateLimitAlerts, parseApiRateLimitAlertHistoryQuery,
   queryApiRateLimitAlertHistory,
   readApiRateLimitAlertConfig, readApiRateLimitAlertState, updateApiRateLimitAlertConfig } from './api-rate-limit-alerts';
+import { queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit, recordApiRateLimitSilenceChanges,
+  type ApiRateLimitSilenceAuditQuery } from './api-rate-limit-alert-silence-audit';
+import { apiRateLimitAlertReportSubscriptionsView, deliverApiRateLimitAlertReports,
+  nextApiRateLimitAlertReportSubscriptionAt, readApiRateLimitAlertReportSubscriptions,
+  updateApiRateLimitAlertReportSubscriptions, type ApiRateLimitAlertReportSubscriptions } from './api-rate-limit-alert-report-subscriptions';
 import { verifyAuditExportEvidence, verifyAuditExportEvidenceBatch } from './audit-export-evidence';
 import { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
@@ -132,6 +137,8 @@ const AUDIT_EXPORT_TEMPLATE_AUDIT = 'audit-export-template-audit';
 const API_RATE_LIMIT_REPORTS = 'api-rate-limit-reports';
 const API_RATE_LIMIT_ALERT_CONFIG = 'api-rate-limit-alert-config';
 const API_RATE_LIMIT_ALERT_STATE = 'api-rate-limit-alert-state';
+const API_RATE_LIMIT_ALERT_SILENCE_AUDIT = 'api-rate-limit-alert-silence-audit';
+const API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS = 'api-rate-limit-alert-report-subscriptions';
 const SCORE_SNAPSHOT_DELTA_ALERT_RULES = 'score-snapshot-delta-alert-rules';
 const SCORE_SNAPSHOT_DELTA_ALERT_STATE = 'score-snapshot-delta-alert-state';
 const ALERT_SUBSCRIPTION_MATCH_AUDIT = 'alert-subscription-match-audit';
@@ -313,6 +320,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private auditAlertActiveKeys = new Set<string>();
   private savedAuditAlertActiveKeys = '';
   private savedRateLimits = '';
+  private rateLimitAlertReportSubscriptions!: ApiRateLimitAlertReportSubscriptions;
+  private rateLimitAlertReportRetryAt = 0;
   private authenticationPending = 0;
   private smallBodyPending = 0;
   private bufferedBodyPending = 0;
@@ -326,7 +335,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'alert-subscriptions', ALERT_SUBSCRIPTION_MATCH_AUDIT,
         'source-labels', 'regional-probes',
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', API_RATE_LIMIT_ALERT_CONFIG,
-        API_RATE_LIMIT_ALERT_STATE, 'config-history', 'usage-history', 'audit-alert-suppression',
+        API_RATE_LIMIT_ALERT_STATE, API_RATE_LIMIT_ALERT_SILENCE_AUDIT, API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS,
+        'config-history', 'usage-history', 'audit-alert-suppression',
         AUDIT_ALERT_HISTORY, 'audit-alert-active',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
@@ -385,6 +395,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
           cleanup.metadataAt >= 0 && typeof cleanup.cursor === 'string' && /^[\w-]{0,128}$/.test(cleanup.cursor)) this.cleanupState = cleanup;
       this.rateLimits = normalizeApiRateLimits(stored.get('api-rate-limits'));
       this.savedRateLimits = JSON.stringify(this.rateLimits);
+      this.rateLimitAlertReportSubscriptions = readApiRateLimitAlertReportSubscriptions(
+        stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS)).state;
       this.staged = new StagedSync({
         get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
         put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
@@ -824,22 +836,48 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return queryApiRateLimitReports(stored.get(API_RATE_LIMIT_REPORTS), query);
         },
         rateLimitAlerts: async () => {
-          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_CONFIG, API_RATE_LIMIT_ALERT_STATE]);
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_CONFIG, API_RATE_LIMIT_ALERT_STATE,
+            API_RATE_LIMIT_ALERT_SILENCE_AUDIT]);
           const nowMs = Date.now();
           return { configuration: readApiRateLimitAlertConfig(stored.get(API_RATE_LIMIT_ALERT_CONFIG)),
-            state: readApiRateLimitAlertState(stored.get(API_RATE_LIMIT_ALERT_STATE), nowMs) };
+            state: readApiRateLimitAlertState(stored.get(API_RATE_LIMIT_ALERT_STATE), nowMs),
+            silenceAudit: readApiRateLimitSilenceAudit(stored.get(API_RATE_LIMIT_ALERT_SILENCE_AUDIT), nowMs) };
         },
         configureRateLimitAlerts: async command => ctx.storage.transaction(async transaction => {
           const currentConfig = await transaction.get(API_RATE_LIMIT_ALERT_CONFIG);
           const update = updateApiRateLimitAlertConfig(currentConfig, command);
           const reports = await transaction.get(API_RATE_LIMIT_REPORTS);
           const alertState = await transaction.get(API_RATE_LIMIT_ALERT_STATE);
+          const silenceAudit = recordApiRateLimitSilenceChanges(await transaction.get(API_RATE_LIMIT_ALERT_SILENCE_AUDIT),
+            currentConfig, update.state);
           const evaluation = evaluateApiRateLimitAlerts(update.state, reports, alertState, Date.now());
           const writes: Record<string, unknown> = { [API_RATE_LIMIT_ALERT_CONFIG]: update.state };
           if (evaluation.state) writes[API_RATE_LIMIT_ALERT_STATE] = evaluation.state;
+          if (silenceAudit.changed) writes[API_RATE_LIMIT_ALERT_SILENCE_AUDIT] = silenceAudit.state;
           await transaction.put(writes);
-          return { configuration: readApiRateLimitAlertConfig(update.state), evaluation };
+          return { configuration: readApiRateLimitAlertConfig(update.state), evaluation,
+            silenceAudit: { recorded: silenceAudit.recorded, sequence: silenceAudit.state.sequence } };
         }),
+        rateLimitAlertSilenceAudit: async (query: ApiRateLimitSilenceAuditQuery) => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_SILENCE_AUDIT]);
+          return queryApiRateLimitSilenceAudit(stored.get(API_RATE_LIMIT_ALERT_SILENCE_AUDIT), query, Date.now());
+        },
+        rateLimitAlertReportSubscriptions: async () => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]);
+          return apiRateLimitAlertReportSubscriptionsView(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), Date.now());
+        },
+        updateRateLimitAlertReportSubscriptions: async command => {
+          let nextState: ApiRateLimitAlertReportSubscriptions | undefined;
+          const view = await ctx.storage.transaction(async transaction => {
+            const stored = await transaction.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS);
+            const update = updateApiRateLimitAlertReportSubscriptions(stored, command, Date.now());
+            if (update.changed) await transaction.put({ [API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]: update.state });
+            nextState = update.state;
+            return apiRateLimitAlertReportSubscriptionsView(update.state, Date.now());
+          });
+          if (nextState) this.rateLimitAlertReportSubscriptions = nextState;
+          return view;
+        },
         rateLimitAlertHistory: async query => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_STATE]);
           return queryApiRateLimitAlertHistory(stored.get(API_RATE_LIMIT_ALERT_STATE), query);
@@ -1705,7 +1743,24 @@ export class SubHubCoordinator extends DurableObject<Env> {
     return Math.min(cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup),
       Math.max(this.calibrationRetryAt, this.recoveryReviews.autoCalibration?.nextAt ?? Infinity),
       cleanupEscalationAt(this.capacityCleanup, this.escalationRetryAt),
-      Math.max(this.subscriptionRetryAt, nextSubscriptionAt(this.subscriptions)));
+      Math.max(this.subscriptionRetryAt, nextSubscriptionAt(this.subscriptions)),
+      Math.max(this.rateLimitAlertReportRetryAt, nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions)));
+  }
+
+  private async deliverRateLimitAlertReportSubscriptions(nowMs: number) {
+    let nextState: ApiRateLimitAlertReportSubscriptions | undefined;
+    await this.ctx.storage.transaction(async transaction => {
+      const stored = await transaction.get([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS, API_RATE_LIMIT_ALERT_STATE]);
+      const result = deliverApiRateLimitAlertReports(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS),
+        stored.get(API_RATE_LIMIT_ALERT_STATE), nowMs);
+      const prior = readApiRateLimitAlertReportSubscriptions(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), nowMs).state;
+      if (JSON.stringify(result) !== JSON.stringify(prior)) {
+        await transaction.put({ [API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]: result });
+      }
+      nextState = result;
+    });
+    if (nextState) this.rateLimitAlertReportSubscriptions = nextState;
+    this.rateLimitAlertReportRetryAt = 0;
   }
 
   private async calibrateReviews(nowMs: number) {
@@ -2038,6 +2093,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
           } catch {
             console.error('redrive_report_delivery_failed');
             this.subscriptionRetryAt = startedAt + 60_000;
+          }
+        }
+        if (this.rateLimitAlertReportRetryAt <= startedAt &&
+            nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions) <= startedAt) {
+          try {
+            await this.deliverRateLimitAlertReportSubscriptions(startedAt);
+          } catch {
+            console.error('rate_limit_alert_report_delivery_failed');
+            this.rateLimitAlertReportRetryAt = startedAt + 60_000;
           }
         }
         if (this.scheduler.quotaPausedUntil > startedAt) {

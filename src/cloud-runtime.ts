@@ -57,6 +57,8 @@ import type { ApiRateLimitReportFormat, ApiRateLimitReportQuery, captureApiRateL
 import type { ApiRateLimitAlertHistoryQuery, ApiRateLimitAlertEscalationReportQuery,
   apiRateLimitAlertEscalationReport, evaluateApiRateLimitAlerts, queryApiRateLimitAlertHistory,
   readApiRateLimitAlertConfig, readApiRateLimitAlertState, updateApiRateLimitAlertConfig } from './api-rate-limit-alerts';
+import type { ApiRateLimitSilenceAuditQuery, queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit } from './api-rate-limit-alert-silence-audit';
+import type { apiRateLimitAlertReportSubscriptionsView, updateApiRateLimitAlertReportSubscriptions } from './api-rate-limit-alert-report-subscriptions';
 import type { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import type { NodeTagPolicy } from './node-tag-rules';
@@ -282,11 +284,15 @@ export interface CloudRuntime {
   rateLimitReports?(query: ApiRateLimitReportQuery): Promise<ReturnType<typeof queryApiRateLimitReports>>;
   rateLimitReportTrends?(query: ApiRateLimitReportTrendQuery): Promise<ReturnType<typeof apiRateLimitReportTrends>>;
   rateLimitAlerts?(): Promise<{ configuration: ReturnType<typeof readApiRateLimitAlertConfig>;
-    state: ReturnType<typeof readApiRateLimitAlertState> }>;
+    state: ReturnType<typeof readApiRateLimitAlertState>;
+    silenceAudit: ReturnType<typeof readApiRateLimitSilenceAudit> }>;
   configureRateLimitAlerts?(command: unknown): Promise<{ configuration: ReturnType<typeof readApiRateLimitAlertConfig>;
-    evaluation: ReturnType<typeof evaluateApiRateLimitAlerts> }>;
+    evaluation: ReturnType<typeof evaluateApiRateLimitAlerts>; silenceAudit: { recorded: number; sequence: number } }>;
   rateLimitAlertHistory?(query: ApiRateLimitAlertHistoryQuery): Promise<ReturnType<typeof queryApiRateLimitAlertHistory>>;
+  rateLimitAlertSilenceAudit?(query: ApiRateLimitSilenceAuditQuery): Promise<ReturnType<typeof queryApiRateLimitSilenceAudit>>;
   rateLimitAlertEscalationReport?(query: ApiRateLimitAlertEscalationReportQuery): Promise<ReturnType<typeof apiRateLimitAlertEscalationReport>>;
+  rateLimitAlertReportSubscriptions?(): Promise<ReturnType<typeof apiRateLimitAlertReportSubscriptionsView>>;
+  updateRateLimitAlertReportSubscriptions?(command: unknown): Promise<ReturnType<typeof apiRateLimitAlertReportSubscriptionsView>>;
   exportRateLimitReports?(query: ApiRateLimitReportQuery, format: ApiRateLimitReportFormat):
     Promise<Awaited<ReturnType<typeof exportApiRateLimitReports>>>;
   captureRateLimitReport?(expectedSequence: unknown): Promise<ReturnType<typeof captureApiRateLimitReport>['result']>;
