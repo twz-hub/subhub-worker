@@ -3013,9 +3013,28 @@ test('template library backup exports only portable settings and restores with e
   const exportHistoryClear = control('backup-export-history-clear');
   exportHistoryClear.click();
   assert.match(control('backup-export-history-status').textContent, /再次确认清除/);
+  const deleteReview = control('backup-export-history-delete-review');
+  assert.equal(deleteReview.hidden, false);
+  assert.equal(deleteReview.open, true);
+  assert.equal(exportHistoryClear.getAttribute('aria-describedby'), deleteReview.children[1].id);
+  assert.equal(control('backup-export-history-delete-review').children[2].children.length, 1);
+  assert.match(deleteReview.textContent, /2 个模板设置/);
   exportHistoryClear.click();
   assert.deepEqual(JSON.parse(localStorage.getItem(exportHistoryKey)).entries, []);
   assert.match(control('backup-export-history-status').textContent, /已下载的文件不会删除/);
+  const recoverExportHistory = control('backup-export-history-undo');
+  assert.equal(recoverExportHistory.hidden, false);
+  const undoReview = control('backup-export-history-undo-review');
+  assert.equal(undoReview.hidden, false);
+  assert.equal(recoverExportHistory.getAttribute('aria-describedby'), undoReview.children[1].id);
+  assert.equal(undoReview.children[2].children.length, 1);
+  assert.match(undoReview.textContent, /2 个模板设置/);
+  recoverExportHistory.click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(exportHistoryKey)), exportHistory);
+  assert.equal(recoverExportHistory.hidden, true);
+  exportHistoryClear.click();
+  exportHistoryClear.click();
+  assert.deepEqual(JSON.parse(localStorage.getItem(exportHistoryKey)).entries, []);
 
   const input = control('backup-input');
   const mode = control('backup-mode');
@@ -3079,7 +3098,7 @@ test('single template transfer package copies only one portable entry across iso
 
   const packageText = control('backup-input').value;
   const portable = JSON.parse(packageText);
-  assert.equal(portable.schema, 'subhub.report-template-library-backup.v1');
+  assert.equal(portable.schema, 'subhub.report-template-library-copy.v1');
   assert.equal(portable.version, 1);
   assert.deepEqual(portable.entries, [{ name: '跨账号日报', template: 'summary', favorite: true, group: '运营组' }]);
   assert.doesNotMatch(packageText, /alice|报告内容|另一个私用模板/);
@@ -3115,11 +3134,31 @@ test('template backup rejects malformed, over-capacity and stale restores withou
   input.dispatch('input');
   preview.click();
   assert.equal(apply.disabled, true);
-  assert.match(status.textContent, /结构或模板字段无效/);
+  assert.match(status.textContent, /字段或模板条目无效/);
+  input.value = JSON.stringify({ ...backup, extra: true });
+  input.dispatch('input');
+  preview.click();
+  assert.equal(apply.disabled, true);
+  assert.match(status.textContent, /字段或模板条目无效/);
+  input.value = JSON.stringify({ ...backup, entries: [...backup.entries, ...backup.entries] });
+  input.dispatch('input');
+  preview.click();
+  assert.equal(apply.disabled, true, 'duplicate case-insensitive template names are rejected');
+  input.value = JSON.stringify({ schema: 'subhub.report-template-library-copy.v1', version: 1,
+    entries: [{ name: '复制一', template: 'full' }, { name: '复制二', template: 'risk' }] });
+  input.dispatch('input');
+  preview.click();
+  assert.equal(apply.disabled, true, 'a single-template copy package cannot carry multiple entries');
+  const oversizedUtf8 = JSON.stringify({ ...backup, padding: '界'.repeat(2800) });
+  assert.ok(oversizedUtf8.length < 8192, 'test input is under the UTF-16 character cap');
+  input.value = oversizedUtf8;
+  input.dispatch('input');
+  preview.click();
+  assert.match(status.textContent, /UTF-8 8 KiB/);
   input.value = 'x'.repeat(8193);
   input.dispatch('input');
   preview.click();
-  assert.match(status.textContent, /超过 8 KiB/);
+  assert.match(status.textContent, /超过 UTF-8 8 KiB/);
   assert.equal(JSON.parse(localStorage.getItem(key)).entries[0].name, '本机模板');
 
   input.value = JSON.stringify(backup);
@@ -3329,9 +3368,46 @@ test('template export history removes selected records only after a snapshot-bou
   remove.click();
   assert.equal(localStorage.getItem(historyKey), original);
   assert.match(control('backup-export-history-status').textContent, /只清除已选 2 条.*确认前不会写入/);
+  const deleteReview = control('backup-export-history-delete-review');
+  assert.equal(deleteReview.hidden, false);
+  assert.equal(remove.getAttribute('aria-describedby'), deleteReview.children[1].id);
+  assert.equal(deleteReview.children[2].children.length, 2);
+  assert.match(deleteReview.textContent, /2026-12-17.*2 个模板设置/);
+  assert.match(deleteReview.textContent, /2026-12-15.*1 个模板设置/);
   remove.click();
   assert.deepEqual(JSON.parse(localStorage.getItem(historyKey)).entries, [records.entries[1]]);
   assert.match(control('backup-export-history-status').textContent, /已清除 2 条.*已下载文件不会删除/);
+});
+
+test('template export cleanup undo rejects clock rollback and the exact five-minute deadline', async () => {
+  const makeClockFixture = async () => {
+    let clock = Date.parse('2026-12-17T10:00:00.000Z');
+    class ClockDate extends Date { static now() { return clock; } }
+    const fixture = await templateLibraryFixture([{ name: '模板', template: 'risk' }], false, webcrypto, ClockDate);
+    const key = 'subhub.report-template-library-export-history.v1.11ht1wn';
+    const clear = () => {
+      fixture.control('backup-export-history-clear').click();
+      fixture.control('backup-export-history-clear').click();
+    };
+    fixture.control('backup-export').click();
+    clear();
+    return { ...fixture, key, clear, get clock() { return clock; }, set clock(value) { clock = value; } };
+  };
+
+  const rollback = await makeClockFixture();
+  const rollbackSnapshot = rollback.localStorage.getItem(rollback.key);
+  rollback.clock -= 1;
+  rollback.control('backup-export-history-undo').click();
+  assert.equal(rollback.localStorage.getItem(rollback.key), rollbackSnapshot);
+  assert.match(rollback.control('backup-export-history-status').textContent, /恢复窗口结束/);
+  assert.equal(rollback.control('backup-export-history-undo').hidden, true);
+
+  const exact = await makeClockFixture();
+  const exactSnapshot = exact.localStorage.getItem(exact.key);
+  exact.clock += 5 * 60 * 1000;
+  exact.control('backup-export-history-undo').click();
+  assert.equal(exact.localStorage.getItem(exact.key), exactSnapshot);
+  assert.match(exact.control('backup-export-history-status').textContent, /恢复窗口结束/);
 });
 
 test('template filter presets persist named filters, apply group and favorite state, and protect cross-tab edits', async () => {
@@ -5082,6 +5158,7 @@ test('undo trend reminder snooze is scoped to the matching alert and expires on 
   const reminder = control('bulk-history-trend-reminder');
   const snooze = trend('snooze');
   const restore = trend('snooze-restore');
+  const duration = trend('snooze-duration');
   trend('threshold').value = '1';
   trend('threshold').dispatch('change');
   assert.match(reminder.textContent, /趋势提醒/);
@@ -5090,6 +5167,12 @@ test('undo trend reminder snooze is scoped to the matching alert and expires on 
   assert.equal(restore.hidden, false);
   assert.equal(trend('acknowledge').hidden, true);
   assert.ok(![...storage.keys()].some(key => key.includes('snooze')));
+  duration.value = '21600000';
+  duration.dispatch('change');
+  assert.match(snooze.textContent, /调整暂缓/);
+  snooze.click();
+  assert.match(reminder.textContent, /剩余约 360 分钟/);
+  assert.match(reminder.textContent, /从现在重新计时/);
 
   trend('metric').value = 'restored';
   trend('metric').dispatch('change');
@@ -5100,9 +5183,15 @@ test('undo trend reminder snooze is scoped to the matching alert and expires on 
   trend('metric').dispatch('change');
   assert.match(reminder.textContent, /趋势提醒/);
 
+  assert.deepEqual(duration.children.map(item => item.value), ['3600000', '21600000', '86400000', '259200000', '604800000']);
+  duration.value = '3600000';
+  duration.dispatch('change');
+  assert.match(snooze.textContent, /1 小时/);
   snooze.click();
   assert.match(reminder.textContent, /已暂缓至/);
-  clock += 24 * 60 * 60 * 1000 + 1;
+  const exactExpiry = new Date(clock + 60 * 60 * 1000).toISOString().slice(0, 16).replace('T', ' ');
+  assert.match(reminder.textContent, new RegExp(exactExpiry));
+  clock += 60 * 60 * 1000;
   trend('format').dispatch('change');
   assert.match(reminder.textContent, /趋势提醒/);
   assert.equal(restore.hidden, true);
@@ -8323,7 +8412,7 @@ test('coverage comparison rejects invalid or excessive dates and empty windows w
   assert.equal(coverage('json').disabled, false);
 });
 
-test('trend preset comparison includes health and retention windows without mutating current controls', () => {
+test('trend preset comparison includes health and retention windows without mutating current controls', async () => {
   const groupFor = (status, healthy, assessed, unknown) => ({ group: '运营', group_type: '自动', status, current: {
     status, healthy_sources: healthy, assessed_sources: assessed, unknown_sources: unknown,
     health_percent: status === '已评估' && assessed ? Math.round(healthy * 100 / assessed) : null,
@@ -8339,7 +8428,7 @@ test('trend preset comparison includes health and retention windows without muta
     { name: '覆盖月', group: '自动:运营', metric: 'coverage', window: '30', period: '30', templateWindow: '30', template: 'risk' },
     { name: '缺失分组', group: '自动:不存在', metric: 'health', window: '7', period: '7', templateWindow: '7', template: 'all' },
   ];
-  const { control, storage, historyKey } = healthManagementFixture(entries, presets);
+  const { control, storage, historyKey, view } = healthManagementFixture(entries, presets);
   const trend = kind => control(`template-trend-preset-${kind}`);
   const choose = names => {
     for (const preset of presets) {
@@ -8438,6 +8527,23 @@ test('trend preset comparison includes health and retention windows without muta
   assert.equal(metric.value, 'coverage');
   assert.equal(templateWindow.value, '30');
   assert.equal(templateFilter.value, 'risk');
+  const exportReview = control('template-trend-preset-compare-export-review');
+  const exportJson = control('template-trend-preset-compare-export-json');
+  const exportCsv = control('template-trend-preset-compare-export-csv');
+  assert.equal(exportReview.disabled, false);
+  assert.equal(exportJson.disabled, true);
+  exportReview.checked = true;
+  exportReview.dispatch('change');
+  assert.equal(exportJson.disabled, false);
+  exportJson.click();
+  const comparisonExport = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(comparisonExport.schema, 'subhub.report-health-trend-preset-comparison.v1');
+  assert.equal(comparisonExport.rows.length, 2);
+  assert.doesNotMatch(JSON.stringify(comparisonExport), /隐私一|隐私二|隐私三|运营|alice/);
+  exportCsv.click();
+  const comparisonCsv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
+  assert.match(comparisonCsv, /^schema,version,generated_at_utc,filter_json,preset_name,metric_key,/);
+  assert.doesNotMatch(comparisonCsv, /隐私一|隐私二|隐私三|运营|alice/);
 
   choose(['健康周', '缺失分组']);
   trend('compare-run').click();

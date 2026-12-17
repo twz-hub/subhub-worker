@@ -26,6 +26,7 @@
   const REPORT_TEMPLATE_LIBRARY_LIMIT = 12;
   const REPORT_TEMPLATE_LIBRARY_SIZE = 4096;
   const REPORT_TEMPLATE_BACKUP_SCHEMA = 'subhub.report-template-library-backup.v1';
+  const REPORT_TEMPLATE_COPY_SCHEMA = 'subhub.report-template-library-copy.v1';
   const REPORT_TEMPLATE_BACKUP_SIZE = 8192;
   const REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_SCHEMA = 'subhub.report-template-backup-conflict-presets.v1';
   const REPORT_TEMPLATE_BACKUP_CONFLICT_PRESETS_LIMIT = 8;
@@ -33,6 +34,7 @@
   const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-library-export-history.v1';
   const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT = 12;
   const REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE = 4096;
+  const REPORT_TEMPLATE_BACKUP_EXPORT_UNDO_MS = 5 * 60 * 1000;
   const REPORT_SHARE_REGISTRY_SCHEMA = 'subhub.report-share-registry.v1';
   const REPORT_SHARE_REGISTRY_LIMIT = 12;
   const REPORT_SHARE_REGISTRY_SIZE = 32 * 1024;
@@ -2723,9 +2725,25 @@
     threshold.setAttribute('aria-describedby', reminderStatus.id);
     const locate = action('trend-locate', '定位最近达标日', reminderStatus);
     const acknowledge = action('trend-acknowledge', '已读此次提醒', reminderStatus);
+    const snoozeDurationLabel = create('label');
+    snoozeDurationLabel.textContent = '暂缓时长';
+    const snoozeDuration = create('select');
+    snoozeDuration.className = 'input';
+    snoozeDuration.dataset.sourceCardRead = 'share-template-bulk-history-trend-snooze-duration';
+    snoozeDuration.setAttribute('aria-describedby', reminderStatus.id);
+    const snoozeDurations = new Map([['3600000', '1 小时'], ['21600000', '6 小时'],
+      ['86400000', '1 天'], ['259200000', '3 天'], ['604800000', '7 天']]);
+    for (const [value, text] of snoozeDurations) {
+      const snoozeOption = create('option');
+      snoozeOption.value = value;
+      snoozeOption.textContent = text;
+      snoozeDuration.appendChild(snoozeOption);
+    }
+    snoozeDuration.value = '86400000';
+    snoozeDurationLabel.appendChild(snoozeDuration);
     const snooze = action('trend-snooze', '暂缓 1 天', reminderStatus);
     const restoreSnooze = action('trend-snooze-restore', '恢复提醒', reminderStatus);
-    reminder.append(reminderStatus, locate, acknowledge, snooze, restoreSnooze);
+    reminder.append(reminderStatus, locate, acknowledge, snoozeDurationLabel, snooze, restoreSnooze);
     const reminderSegments = create('details');
     reminderSegments.className = 'source-card-reminder-segments';
     const reminderSegmentsTitle = create('summary');
@@ -3636,7 +3654,11 @@
       lastMatch = null;
       locate.disabled = locate.hidden = !matches.length;
       acknowledge.disabled = acknowledge.hidden = !active;
-      snooze.disabled = snooze.hidden = !active;
+      const canManageSnooze = matches.length > 0 && !acknowledged;
+      snooze.disabled = !canManageSnooze;
+      snooze.hidden = !canManageSnooze;
+      snoozeDuration.disabled = !canManageSnooze;
+      snooze.textContent = snoozed ? '调整暂缓' : `暂缓 ${snoozeDurations.get(snoozeDuration.value) || '所选时长'}`;
       restoreSnooze.disabled = restoreSnooze.hidden = !snoozed;
       reminder.classList.toggle('is-active', active);
       if (!rows.length) {
@@ -3655,7 +3677,10 @@
       }
       const latest = matches.at(-1);
       const state = snoozed ? `已暂缓至 ${new Date(snoozedReminder.until).toISOString().slice(0, 16).replace('T', ' ')} UTC` : active ? '趋势提醒' : '已读';
-      reminderStatus.textContent = `${state} · ${prefix} · 连续达标日期 ${matches.map(row => row.date).join('、')}，最近 ${latest.date}（${latest[metric]}）。${snoozed ? '暂缓到期后将在下次趋势刷新时恢复提醒。' : ''}`;
+      const snoozeNote = snoozed
+        ? `剩余约 ${Math.max(1, Math.ceil((snoozedReminder.until - Date.now()) / 60000))} 分钟；调整时长会从现在重新计时。暂缓仅在本页面内存有效，刷新或条件变化会重新检查。`
+        : '';
+      reminderStatus.textContent = `${state} · ${prefix} · 连续达标日期 ${matches.map(row => row.date).join('、')}，最近 ${latest.date}（${latest[metric]}）。${snoozeNote}`;
       for (const row of matches) {
         const index = rows.indexOf(row);
         const item = trendRows.children[index];
@@ -3812,7 +3837,9 @@
     });
     snooze.addEventListener('click', () => {
       if (!current() || snooze.disabled || !snooze.isConnected || !unchanged('暂缓提醒')) return;
-      snoozedReminder = { key: reminderKey, until: Date.now() + DAY };
+      const duration = Number(snoozeDuration.value);
+      if (!snoozeDurations.has(String(duration))) return;
+      snoozedReminder = { key: reminderKey, until: Date.now() + duration };
       recordReminderActivity('snoozed');
       renderUndoTrend();
       restoreSnooze.focus();
@@ -3823,6 +3850,14 @@
       recordReminderActivity('resumed');
       renderUndoTrend();
       snooze.focus();
+    });
+    snoozeDuration.addEventListener('change', () => {
+      if (!current() || !snoozeDuration.isConnected || !snoozeDurations.has(snoozeDuration.value)) return;
+      const activeSnooze = snoozedReminder?.key === reminderKey && snoozedReminder.until > Date.now();
+      snooze.textContent = activeSnooze ? '调整暂缓' : `暂缓 ${snoozeDurations.get(snoozeDuration.value)}`;
+      reminderStatus.textContent = activeSnooze
+        ? `已选择 ${snoozeDurations.get(snoozeDuration.value)}；点击“调整暂缓”将从现在重新计时。仅本页面内存有效，不创建系统或后台通知。`
+        : `已选择 ${snoozeDurations.get(snoozeDuration.value)} 暂缓时长；仅本页面内存有效，不创建系统或后台通知。`;
     });
     trendFormat.addEventListener('change', renderUndoTrend);
     trendExport.addEventListener('click', exportUndoTrend);
@@ -6094,8 +6129,41 @@
     backupExportHistoryCancelDelete.dataset.sourceCardRead = 'share-template-backup-export-history-cancel-delete';
     backupExportHistoryCancelDelete.textContent = '取消清理';
     backupExportHistoryCancelDelete.hidden = true;
+    const backupExportHistoryUndo = create('button');
+    backupExportHistoryUndo.type = 'button';
+    backupExportHistoryUndo.className = 'btn btn-ghost btn-sm';
+    backupExportHistoryUndo.dataset.sourceCardRead = 'share-template-backup-export-history-undo';
+    backupExportHistoryUndo.textContent = '恢复刚清理记录';
+    backupExportHistoryUndo.hidden = true;
     backupExportHistoryControls.append(backupExportHistoryRefresh, backupExportHistoryDeleteSelected,
-      backupExportHistoryCancelDelete, backupExportHistoryClear);
+      backupExportHistoryCancelDelete, backupExportHistoryUndo, backupExportHistoryClear);
+    const backupExportHistoryDeleteReview = create('details');
+    backupExportHistoryDeleteReview.className = 'source-card-template-export-history-review';
+    backupExportHistoryDeleteReview.dataset.sourceCardRead = 'share-template-backup-export-history-delete-review';
+    const backupExportHistoryDeleteReviewTitle = create('summary');
+    backupExportHistoryDeleteReviewTitle.textContent = '查看将清理的记录';
+    const backupExportHistoryDeleteReviewSummary = create('p');
+    backupExportHistoryDeleteReviewSummary.id = `source-card-export-history-delete-review-${++groupSequence}`;
+    backupExportHistoryDeleteReviewSummary.setAttribute('role', 'note');
+    const backupExportHistoryDeleteReviewRows = create('ol');
+    backupExportHistoryDeleteReviewRows.setAttribute('aria-label', '确认前将清理的下载发起记录');
+    backupExportHistoryDeleteReview.append(backupExportHistoryDeleteReviewTitle, backupExportHistoryDeleteReviewSummary,
+      backupExportHistoryDeleteReviewRows);
+    const backupExportHistoryUndoReview = create('details');
+    backupExportHistoryUndoReview.className = 'source-card-template-export-history-review';
+    backupExportHistoryUndoReview.dataset.sourceCardRead = 'share-template-backup-export-history-undo-review';
+    const backupExportHistoryUndoReviewTitle = create('summary');
+    backupExportHistoryUndoReviewTitle.textContent = '查看将恢复的记录';
+    const backupExportHistoryUndoReviewSummary = create('p');
+    backupExportHistoryUndoReviewSummary.id = `source-card-export-history-undo-review-${++groupSequence}`;
+    backupExportHistoryUndoReviewSummary.setAttribute('role', 'note');
+    const backupExportHistoryUndoReviewRows = create('ol');
+    backupExportHistoryUndoReviewRows.setAttribute('aria-label', '清理撤销将恢复的下载发起记录');
+    backupExportHistoryUndoReview.append(backupExportHistoryUndoReviewTitle, backupExportHistoryUndoReviewSummary,
+      backupExportHistoryUndoReviewRows);
+    backupExportHistoryDeleteSelected.setAttribute('aria-describedby', backupExportHistoryDeleteReviewSummary.id);
+    backupExportHistoryClear.setAttribute('aria-describedby', backupExportHistoryDeleteReviewSummary.id);
+    backupExportHistoryUndo.setAttribute('aria-describedby', backupExportHistoryUndoReviewSummary.id);
     const backupExportHistoryStatus = create('p');
     backupExportHistoryStatus.id = `source-card-template-export-history-status-${++groupSequence}`;
     backupExportHistoryStatus.dataset.sourceCardRead = 'share-template-backup-export-history-status';
@@ -6105,7 +6173,7 @@
       input.setAttribute('aria-describedby', backupExportHistoryStatus.id);
     }
     backupExportHistory.append(backupExportHistoryTitle, backupExportHistoryHelp, backupExportHistoryFilters, backupExportHistoryRows,
-      backupExportHistoryControls, backupExportHistoryStatus);
+      backupExportHistoryControls, backupExportHistoryDeleteReview, backupExportHistoryUndoReview, backupExportHistoryStatus);
     backup.append(backupTitle, backupHelp, backupName, backupControls, backupConflictPresets, backupDiff, backupStatus, backupExportHistory);
     const bulk = create('details');
     bulk.className = 'source-card-template-bulk';
@@ -6203,6 +6271,7 @@
     let backupExportHistoryClearPending = false;
     let backupExportHistorySelected = new Set();
     let backupExportHistoryPendingDelete;
+    let backupExportHistoryCleanupUndo;
     let backupExportHistoryFeedback = '';
     let backupExportHistoryCountFilter = 'all';
     let backupExportHistoryWindowFilter = 'all';
@@ -6320,6 +6389,18 @@
         entry.template_count <= REPORT_TEMPLATE_LIBRARY_LIMIT);
     }
 
+    function backupExportHistoryLabels(entries) {
+      return entries.map(entry => `${entry.exported_at_utc.replace('T', ' ').replace('.000Z', ' UTC')} · ${entry.template_count} 个模板设置`);
+    }
+
+    function renderBackupExportHistoryReview(list, entries) {
+      list.replaceChildren(...backupExportHistoryLabels(entries).map(text => {
+        const item = create('li');
+        item.textContent = text;
+        return item;
+      }));
+    }
+
     function renderBackupExportHistory(message = '') {
       const filtered = filteredBackupExportHistory();
       backupExportHistoryRows.replaceChildren(...filtered.map(({ entry, index }) => {
@@ -6363,13 +6444,49 @@
         : `清除所选记录 (${backupExportHistorySelected.size})`;
       backupExportHistoryCancelDelete.hidden = !backupExportHistoryPendingDelete;
       backupExportHistoryCancelDelete.disabled = locked || !backupExportHistoryPendingDelete;
-      backupExportHistoryStatus.textContent = message || (backupExportHistoryPendingDelete
+      const reviewPending = Boolean(backupExportHistoryPendingDelete || backupExportHistoryClearPending);
+      const deleteReviewWasHidden = backupExportHistoryDeleteReview.hidden;
+      backupExportHistoryDeleteReview.hidden = !reviewPending;
+      backupExportHistoryDeleteReviewTitle.textContent = backupExportHistoryPendingDelete
+        ? `确认前预览所选 ${backupExportHistoryPendingDelete.indices.length} 条记录`
+        : `确认前预览全部 ${backupExportHistoryEntries.length} 条记录`;
+      const deletionEntries = backupExportHistoryPendingDelete
+        ? backupExportHistoryPendingDelete.indices.map(index => backupExportHistoryEntries[index]).filter(Boolean)
+        : backupExportHistoryClearPending ? backupExportHistoryEntries : [];
+      backupExportHistoryDeleteReviewSummary.textContent = backupExportHistoryPendingDelete
+        ? `清理后保留 ${Math.max(0, backupExportHistoryEntries.length - deletionEntries.length)} 条本机记录；筛选隐藏项也按选择清理，已下载文件不会删除。`
+        : backupExportHistoryClearPending
+          ? `将移除全部 ${deletionEntries.length} 条本机记录；已下载文件不会删除。` : '';
+      renderBackupExportHistoryReview(backupExportHistoryDeleteReviewRows, deletionEntries);
+      if (!reviewPending) backupExportHistoryDeleteReview.open = false;
+      else if (deleteReviewWasHidden) backupExportHistoryDeleteReview.open = true;
+      const undo = backupExportHistoryCleanupUndo;
+      const now = Date.now();
+      const canUndoCleanup = !locked && undo?.key === backupExportHistoryKey && undo.createdAt <= now &&
+        undo.afterSnapshot === backupExportHistorySnapshot && undo.expiresAt > now;
+      if (undo && !canUndoCleanup) backupExportHistoryCleanupUndo = undefined;
+      backupExportHistoryUndo.hidden = !canUndoCleanup;
+      backupExportHistoryUndo.disabled = !canUndoCleanup;
+      backupExportHistoryUndo.textContent = canUndoCleanup
+        ? `撤销刚才清理的 ${undo.entries.length} 条记录` : '恢复刚清理记录';
+      backupExportHistoryUndoReview.hidden = !canUndoCleanup;
+      backupExportHistoryUndoReviewTitle.textContent = canUndoCleanup
+        ? `预览将恢复的 ${undo.entries.length} 条本机记录` : '查看将恢复的记录';
+      backupExportHistoryUndoReviewSummary.textContent = canUndoCleanup
+        ? `恢复后本机共 ${backupExportHistoryEntries.length + undo.entries.length} 条下载发起记录；不会下载、删除或恢复模板文件。`
+        : '';
+      renderBackupExportHistoryReview(backupExportHistoryUndoReviewRows, canUndoCleanup ? undo.entries : []);
+      if (!canUndoCleanup) backupExportHistoryUndoReview.open = false;
+      const statusText = message || (backupExportHistoryPendingDelete
         ? `将只清除已选 ${backupExportHistoryPendingDelete.indices.length} 条本机记录（包含筛选外已选项）；确认前不写入，Escape 可取消。`
         : '') || backupExportHistoryFeedback || (locked
         ? '导出记录不可读取或账号不可用；不会覆盖未知内容。'
         : backupExportHistoryEntries.length
           ? `筛选命中 ${filtered.length}/${backupExportHistoryEntries.length} 条本机下载发起记录；只含时间和数量。已选 ${backupExportHistorySelected.size} 条，选择跨筛选保留。${filtered.length ? '' : '请调整筛选或清除筛选查看记录。'}清除记录会移除全部条目，包括筛选隐藏项。`
           : `本机尚无下载发起记录；最多留存 ${REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_LIMIT} 条，只含时间和数量。`);
+      backupExportHistoryStatus.textContent = statusText + (canUndoCleanup
+        ? ` 最近清理可在 ${Math.max(1, Math.ceil((undo.expiresAt - now) / 60000))} 分钟内于此标签页恢复；刷新或本机记录发生变化后撤销失效。`
+        : '');
     }
 
     function unchangedBackupExportHistory() {
@@ -6383,15 +6500,22 @@
       return false;
     }
 
-    function writeBackupExportHistory(next, message) {
+    function writeBackupExportHistory(next, message, { undoCleanup = false } = {}) {
       if (!current() || backupExportHistorySnapshot === undefined || backupExportHistoryWriteBlocked ||
           !unchangedBackupExportHistory()) return false;
       try {
+        const previousSnapshot = backupExportHistorySnapshot;
+        const previousEntries = backupExportHistoryEntries.map(entry => ({ ...entry }));
         const serialized = JSON.stringify({ schema: REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SCHEMA, entries: next });
         if (!validBackupExportHistory(next) || utf8ByteLength(serialized) > REPORT_TEMPLATE_BACKUP_EXPORT_HISTORY_SIZE) throw new Error();
         globalThis.localStorage.setItem(backupExportHistoryKey, serialized);
         backupExportHistoryEntries = next;
         backupExportHistorySnapshot = serialized;
+        const createdAt = Date.now();
+        backupExportHistoryCleanupUndo = undoCleanup && previousEntries.length ? {
+          key: backupExportHistoryKey, beforeSnapshot: previousSnapshot, entries: previousEntries,
+          afterSnapshot: serialized, createdAt, expiresAt: createdAt + REPORT_TEMPLATE_BACKUP_EXPORT_UNDO_MS,
+        } : undefined;
         backupExportHistorySelected.clear();
         backupExportHistoryClearPending = false;
         backupExportHistoryPendingDelete = undefined;
@@ -6424,8 +6548,14 @@
           backupExportHistoryEntries = data.entries;
         }
         backupExportHistorySnapshot = stored;
+        if (backupExportHistoryCleanupUndo && (backupExportHistoryCleanupUndo.key !== backupExportHistoryKey ||
+            backupExportHistoryCleanupUndo.afterSnapshot !== stored || backupExportHistoryCleanupUndo.createdAt > Date.now() ||
+            backupExportHistoryCleanupUndo.expiresAt <= Date.now())) {
+          backupExportHistoryCleanupUndo = undefined;
+        }
       } catch {
         backupExportHistorySnapshot = undefined;
+        backupExportHistoryCleanupUndo = undefined;
         backupExportHistoryWriteBlocked = true;
         backupExportHistoryFeedback = '导出记录损坏或不可读取；为保护原数据，已禁用覆盖。';
       }
@@ -6449,6 +6579,7 @@
         globalThis.localStorage.setItem(backupExportHistoryKey, serialized);
         backupExportHistoryEntries = next;
         backupExportHistorySnapshot = serialized;
+        backupExportHistoryCleanupUndo = undefined;
         backupExportHistorySelected.clear();
         backupExportHistoryPendingDelete = undefined;
         backupExportHistoryClearPending = false;
@@ -6490,12 +6621,18 @@
     }
 
     function parseTemplateBackup(raw) {
-      if (typeof raw !== 'string' || raw.length > REPORT_TEMPLATE_BACKUP_SIZE) return null;
+      if (typeof raw !== 'string' || utf8ByteLength(raw) > REPORT_TEMPLATE_BACKUP_SIZE) return null;
       try {
         const data = JSON.parse(raw);
-        if (!data || Object.keys(data).length !== 3 || data.schema !== REPORT_TEMPLATE_BACKUP_SCHEMA || data.version !== 1 || !Array.isArray(data.entries)) return null;
+        const rootKeys = data && Object.keys(data).sort().join(',');
+        const isCopy = data?.schema === REPORT_TEMPLATE_COPY_SCHEMA;
+        if (!data || rootKeys !== 'entries,schema,version' ||
+            ![REPORT_TEMPLATE_BACKUP_SCHEMA, REPORT_TEMPLATE_COPY_SCHEMA].includes(data.schema) || data.version !== 1 ||
+            !Array.isArray(data.entries) || data.entries.length > REPORT_TEMPLATE_LIBRARY_LIMIT ||
+            isCopy && data.entries.length !== 1) return null;
         const internal = parseReportTemplateLibrary(JSON.stringify({ schema: REPORT_TEMPLATE_LIBRARY_SCHEMA, entries: data.entries }));
-        return internal?.entries || null;
+        if (!internal?.entries || new Set(internal.entries.map(entry => entry.name.toLocaleLowerCase())).size !== internal.entries.length) return null;
+        return internal.entries;
       } catch { return null; }
     }
 
@@ -6547,7 +6684,7 @@
         }
       }
       const heading = create('strong');
-      heading.textContent = `备份 ${incoming.length} 项 · 本机 ${entries.length} 项 · 恢复后 ${next.length} 项 · 方式 ${mode === 'replace' ? '整库替换' : mode === 'merge-replace' ? '合并并替换同名项' : mode === 'merge-select' ? '逐项解决冲突' : '合并并保留同名项'}`;
+      heading.textContent = `${backupPreviewData?.kind === 'copy' ? '单模板复制包' : '模板库备份'} ${incoming.length} 项 · 本机 ${entries.length} 项 · 恢复后 ${next.length} 项 · 方式 ${mode === 'replace' ? '整库替换' : mode === 'merge-replace' ? '合并并替换同名项' : mode === 'merge-select' ? '逐项解决冲突' : '合并并保留同名项'}`;
       backupDiff.replaceChildren(heading, ...lines.map(text => {
         const line = create('span');
         line.textContent = text;
@@ -6893,7 +7030,7 @@
         ...(entry.group ? { group: entry.group } : {}),
       };
       backupInput.value = JSON.stringify({
-        schema: REPORT_TEMPLATE_BACKUP_SCHEMA,
+        schema: REPORT_TEMPLATE_COPY_SCHEMA,
         version: 1,
         entries: [portableEntry],
       }, null, 2);
@@ -6922,9 +7059,9 @@
       const incoming = parseTemplateBackup(backupInput.value.trim());
       resetBackupPreview();
       if (!incoming) {
-        backupStatus.textContent = backupInput.value.length > REPORT_TEMPLATE_BACKUP_SIZE
-          ? '备份超过 8 KiB，或包含过多/无效数据；本机模板库未更改。'
-          : '备份版本、结构或模板字段无效；本机模板库未更改。';
+        backupStatus.textContent = utf8ByteLength(backupInput.value.trim()) > REPORT_TEMPLATE_BACKUP_SIZE
+          ? '备份超过 UTF-8 8 KiB，或包含过多/无效数据；本机模板库未更改。'
+          : '备份版本、字段或模板条目无效；复制包必须恰含一个模板，本机模板库未更改。';
         return;
       }
       const mode = backupMode.value;
@@ -6939,6 +7076,7 @@
       backupPreviewData = {
         raw: backupInput.value, mode, snapshot: JSON.stringify({ entries, moves }), choiceSignature: backupConflictChoiceSignature(),
         incoming, next, decisions, fits, changed,
+        kind: JSON.parse(backupInput.value.trim()).schema === REPORT_TEMPLATE_COPY_SCHEMA ? 'copy' : 'backup',
       };
       showBackupPreview(incoming, next, mode, decisions);
       backupApply.disabled = !fits || !changed;
@@ -7078,6 +7216,7 @@
     });
     backupExportHistoryRefresh.addEventListener('click', () => {
       if (!current() || backupExportHistoryRefresh.disabled) return;
+      backupExportHistoryCleanupUndo = undefined;
       readBackupExportHistory('已重新读取本机模板下载发起记录。');
     });
     backupExportHistoryDeleteSelected.addEventListener('click', () => {
@@ -7109,7 +7248,7 @@
       }
       const removed = new Set(pending.indices);
       const next = backupExportHistoryEntries.filter((entry, index) => !removed.has(index));
-      writeBackupExportHistory(next, `已清除 ${removed.size} 条所选本机下载发起记录；已下载文件不会删除。`);
+      writeBackupExportHistory(next, `已清除 ${removed.size} 条所选本机下载发起记录；已下载文件不会删除。`, { undoCleanup: true });
       backupExportHistoryDeleteSelected.focus();
     });
     backupExportHistoryCancelDelete.addEventListener('click', () => {
@@ -7117,6 +7256,36 @@
       backupExportHistoryPendingDelete = undefined;
       renderBackupExportHistory('已取消所选记录清理；本机记录未更改。');
       backupExportHistoryDeleteSelected.focus();
+    });
+    backupExportHistoryUndo.addEventListener('click', () => {
+      const undo = backupExportHistoryCleanupUndo;
+      if (!current() || backupExportHistoryUndo.disabled || !undo) return;
+      if (Date.now() < undo.createdAt || undo.expiresAt <= Date.now() || undo.key !== backupExportHistoryKey ||
+          backupExportHistorySnapshot !== undo.afterSnapshot || !unchangedBackupExportHistory()) {
+        backupExportHistoryCleanupUndo = undefined;
+        renderBackupExportHistory('本机下载记录已变化或恢复窗口结束；没有覆盖当前记录。');
+        return;
+      }
+      try {
+        const restored = globalThis.localStorage.getItem(backupExportHistoryKey);
+        if (restored !== undo.afterSnapshot) {
+          readBackupExportHistory('其他标签页已更新下载记录；清理撤销已取消，当前数据保持不变。');
+          return;
+        }
+        if (undo.beforeSnapshot === null) globalThis.localStorage.removeItem(backupExportHistoryKey);
+        else globalThis.localStorage.setItem(backupExportHistoryKey, undo.beforeSnapshot);
+        backupExportHistoryEntries = undo.entries.map(entry => ({ ...entry }));
+        backupExportHistorySnapshot = undo.beforeSnapshot;
+        backupExportHistoryCleanupUndo = undefined;
+        backupExportHistorySelected.clear();
+        backupExportHistoryPendingDelete = undefined;
+        backupExportHistoryClearPending = false;
+        backupExportHistoryFeedback = '已在本标签页恢复刚清理的下载发起记录；不代表相关文件已下载或删除。';
+        renderBackupExportHistory();
+        backupExportHistoryClear.focus();
+      } catch {
+        renderBackupExportHistory('恢复清理记录失败；当前记录未更改，请检查浏览器存储权限。');
+      }
     });
     backupExportHistory.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || event.isComposing || !backupExportHistoryPendingDelete) return;
@@ -7137,7 +7306,7 @@
         backupExportHistoryClear.focus();
         return;
       }
-      if (writeBackupExportHistory([], '已清除本机下载发起记录；已下载的文件不会删除。')) backupExportHistoryClear.focus();
+      if (writeBackupExportHistory([], '已清除本机下载发起记录；已下载的文件不会删除。', { undoCleanup: true })) backupExportHistoryClear.focus();
     });
 
     function save(template) {
@@ -11586,17 +11755,41 @@
     trendPresetCompareRun.textContent = '生成并列复盘';
     trendPresetCompareRun.dataset.sourceCardRead = 'template-trend-preset-compare-run';
     trendPresetCompareActions.append(trendPresetCompareSelect, trendPresetCompareClear, trendPresetCompareRun);
+    const trendPresetCompareExportReviewLabel = create('label');
+    const trendPresetCompareExportReview = create('input');
+    trendPresetCompareExportReview.type = 'checkbox';
+    trendPresetCompareExportReview.dataset.sourceCardRead = 'template-trend-preset-compare-export-review';
+    const trendPresetCompareExportReviewText = create('span');
+    trendPresetCompareExportReviewText.textContent = '我已核对：导出含本机预设名称，名称可能敏感';
+    trendPresetCompareExportReview.disabled = true;
+    trendPresetCompareExportReviewLabel.append(trendPresetCompareExportReview, trendPresetCompareExportReviewText);
+    const trendPresetCompareExportControls = create('div');
+    trendPresetCompareExportControls.className = 'source-card-comparison-history-controls';
+    const trendPresetCompareExports = new Map();
+    for (const format of ['json', 'csv']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.textContent = `导出复盘 ${format.toUpperCase()}`;
+      button.dataset.sourceCardRead = `template-trend-preset-compare-export-${format}`;
+      button.disabled = true;
+      trendPresetCompareExportControls.appendChild(button);
+      trendPresetCompareExports.set(format, button);
+    }
     const trendPresetCompareStatus = create('p');
     trendPresetCompareStatus.dataset.sourceCardRead = 'template-trend-preset-compare-status';
     trendPresetCompareStatus.setAttribute('role', 'status');
     trendPresetCompareStatus.setAttribute('aria-live', 'polite');
+    trendPresetCompareExportReview.setAttribute('aria-describedby', trendPresetCompareStatus.id ||
+      (trendPresetCompareStatus.id = `source-card-trend-compare-status-${++groupSequence}`));
     const trendPresetCompareRows = create('div');
     trendPresetCompareRows.dataset.sourceCardRead = 'template-trend-preset-compare-results';
     trendPresetCompareRows.setAttribute('role', 'region');
     trendPresetCompareRows.setAttribute('aria-label', '趋势预设本机并列复盘结果');
     trendPresetCompareRows.tabIndex = -1;
     trendPresetComparePanel.append(trendPresetCompareLegend, trendPresetCompareHelp, trendPresetCompareChoices,
-      trendPresetCompareFilters, trendPresetCompareActions, trendPresetCompareStatus, trendPresetCompareRows);
+      trendPresetCompareFilters, trendPresetCompareActions, trendPresetCompareExportReviewLabel,
+      trendPresetCompareExportControls, trendPresetCompareStatus, trendPresetCompareRows);
     const trendPresetSave = create('button');
     trendPresetSave.type = 'button';
     trendPresetSave.className = 'btn btn-ghost btn-sm';
@@ -11897,6 +12090,7 @@
     let trendPresetComparison;
     const trendPresetCompareSelection = new Set();
     let trendPresetCompareData;
+    let trendPresetCompareVisibleRows = [];
     let trendPresetShareCode = '';
     let trendPresetSharePreviewData;
     const seriesSelectionState = new Set();
@@ -12449,7 +12643,14 @@
         ? { query, metric, direction, minimum, minimumChange, maximumChange } : null;
     }
 
+    function updateTrendPresetCompareExportState(enabled) {
+      if (!enabled) trendPresetCompareExportReview.checked = false;
+      trendPresetCompareExportReview.disabled = !enabled;
+      for (const button of trendPresetCompareExports.values()) button.disabled = !enabled || !trendPresetCompareExportReview.checked;
+    }
+
     function renderTrendPresetComparison() {
+      trendPresetCompareVisibleRows = [];
       for (const name of trendPresetCompareSelection) {
         if (!trendPresets.some(entry => entry.name === name)) trendPresetCompareSelection.delete(name);
       }
@@ -12476,6 +12677,7 @@
         label.append(checkbox, text);
         checkbox.addEventListener('change', () => {
           if (!ready(checkbox)) return;
+          trendPresetCompareExportReview.checked = false;
           if (checkbox.checked && trendPresetCompareSelection.size >= 4) checkbox.checked = false;
           else if (checkbox.checked) trendPresetCompareSelection.add(entry.name);
           else trendPresetCompareSelection.delete(entry.name);
@@ -12489,11 +12691,13 @@
       trendPresetCompareClear.disabled = locked || !selectedCount;
       trendPresetCompareRun.disabled = locked || selectedCount < 2 || selectedCount > 4;
       if (!filters) {
+        updateTrendPresetCompareExportState(false);
         trendPresetCompareStatus.textContent = '复盘筛选无效；请修正查找词、指标、方向、有效点数和百分点变化范围。';
         trendPresetCompareRows.replaceChildren();
         return;
       }
       if (!trendPresetCompareData) {
+        updateTrendPresetCompareExportState(false);
         trendPresetCompareStatus.textContent = locked ? '趋势复盘不可用；本机历史和预设不会被覆盖。'
           : `已选择 ${selectedCount}/4 份预设。并列复盘只读取本机趋势快照，不改动当前图表或筛选。`;
         trendPresetCompareRows.replaceChildren();
@@ -12503,6 +12707,7 @@
         trendPresetCompareData.presetSnapshot !== trendPresetSnapshot ||
         trendPresetCompareData.signature !== trendPresetCompareSignature();
       if (stale) {
+        updateTrendPresetCompareExportState(false);
         trendPresetCompareStatus.textContent = '历史、预设选择或高级筛选已变化；旧复盘已失效，请重新生成。';
         trendPresetCompareRows.replaceChildren();
         return;
@@ -12516,6 +12721,8 @@
           (filters.minimumChange === null || Number.isFinite(row.change) && row.change >= filters.minimumChange) &&
           (filters.maximumChange === null || Number.isFinite(row.change) && row.change <= filters.maximumChange);
       });
+      trendPresetCompareVisibleRows = rows;
+      updateTrendPresetCompareExportState(rows.length > 0);
       trendPresetCompareStatus.textContent = `复盘筛选命中 ${rows.length}/${trendPresetCompareData.rows.length} 份预设 · ` +
         `指标 ${filters.metric === 'all' ? '全部' : filters.metric === 'health' ? '健康率' : '来源评估覆盖率'} · ` +
         `稳健方向 ${filters.direction === 'all' ? '全部' : { improving: '改善', declining: '下降', stable: '稳定', insufficient: '样本不足' }[filters.direction]} · ` +
@@ -12558,6 +12765,57 @@
       }
       table.append(caption, head, body);
       trendPresetCompareRows.replaceChildren(table);
+    }
+
+    function exportTrendPresetComparison(format, button) {
+      if (!ready(button) || !['json', 'csv'].includes(format) || !trendPresetCompareExportReview.checked ||
+          !trendPresetCompareData || !trendPresetCompareVisibleRows.length || !historyUnchanged()) return;
+      let presetStorage;
+      try { presetStorage = globalThis.localStorage.getItem(trendPresetKey); } catch {}
+      if (presetStorage !== trendPresetSnapshot || trendPresetCompareData.presetSnapshot !== trendPresetSnapshot ||
+          trendPresetCompareData.historySnapshot !== snapshot ||
+          trendPresetCompareData.signature !== trendPresetCompareSignature()) {
+        trendPresetCompareExportReview.checked = false;
+        readTrendPresets('趋势历史或预设已变化；旧复盘与导出确认均已作废，请重新读取并生成。');
+        return;
+      }
+      try {
+        const filters = trendPresetComparisonFilterData();
+        if (!filters) return;
+        const report = {
+          schema: 'subhub.report-health-trend-preset-comparison.v1', version: 1,
+          generated_at_utc: new Date().toISOString(), scope: 'selected_local_trend_presets',
+          filter: { query_applied: Boolean(filters.query), metric: filters.metric, direction: filters.direction,
+            minimum_metric_points: filters.minimum, minimum_change_percentage_points: filters.minimumChange,
+            maximum_change_percentage_points: filters.maximumChange },
+          sampling: '仅当前浏览器保留历史与最多四份明确选择的趋势预设；不代表完整或连续观测，缺测/待评估/未知指标不补零。',
+          rows: trendPresetCompareVisibleRows.map(row => ({
+            preset_name: row.preset_name, metric_key: row.metric_key, metric: row.metric,
+            window_samples: row.samples, valid_metric_points: row.metric_samples,
+            robust_direction: row.direction, first_percent: row.first, last_percent: row.last,
+            change_percentage_points: row.change, linear_slope_percentage_points_per_day: row.linearSlope,
+            theil_sen_slope_percentage_points_per_day: row.slope,
+            theil_sen_slope_mad_percentage_points_per_day: row.slopeMad,
+            coverage_state: row.coverage, adjacent_health_periods: row.periodComparison,
+            template_retention_periods: row.templateRetention,
+          })),
+        };
+        const started = downloadExport(format, report, 'subhub-health-trend-preset-comparison', data => {
+          const columns = ['preset_name', 'metric_key', 'metric', 'window_samples', 'valid_metric_points',
+            'robust_direction', 'first_percent', 'last_percent', 'change_percentage_points',
+            'linear_slope_percentage_points_per_day', 'theil_sen_slope_percentage_points_per_day',
+            'theil_sen_slope_mad_percentage_points_per_day', 'coverage_state', 'adjacent_health_periods',
+            'template_retention_periods'];
+          return `\ufeffschema,version,generated_at_utc,filter_json,${columns.join(',')}\r\n${data.rows.map(row =>
+            [data.schema, data.version, data.generated_at_utc, JSON.stringify(data.filter),
+              ...columns.map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+        });
+        trendPresetCompareStatus.textContent = started
+          ? `已发起 ${format.toUpperCase()} 复盘导出（${report.rows.length} 项）。文件包含已确认的本机预设名称，不含组名、账号、历史名或来源标识。`
+          : '当前浏览器不支持文件下载；复盘保持在本页。';
+      } catch {
+        trendPresetCompareStatus.textContent = '趋势复盘导出失败；本机数据未更改，请检查下载权限后重试。';
+      }
     }
 
     function sameTrendPreset(left, right) {
@@ -14205,6 +14463,7 @@
     });
     trendPresetCompareSelect.addEventListener('click', () => {
       if (!ready(trendPresetCompareSelect)) return;
+      trendPresetCompareExportReview.checked = false;
       trendPresetCompareSelection.clear();
       for (const entry of trendPresets.slice(0, 4)) trendPresetCompareSelection.add(entry.name);
       trendPresetCompareData = null;
@@ -14213,6 +14472,7 @@
     });
     trendPresetCompareClear.addEventListener('click', () => {
       if (!ready(trendPresetCompareClear)) return;
+      trendPresetCompareExportReview.checked = false;
       trendPresetCompareSelection.clear();
       trendPresetCompareData = null;
       renderTrendPresets('已清除并列复盘选择；原趋势筛选未改变。');
@@ -14221,6 +14481,7 @@
     trendPresetCompareRun.addEventListener('click', () => {
       if (!ready(trendPresetCompareRun) || trendPresetCompareSelection.size < 2 ||
           trendPresetCompareSelection.size > 4 || !historyUnchanged()) return;
+      trendPresetCompareExportReview.checked = false;
       if (!healthTrendFilters()) {
         trendPresetCompareData = null;
         renderTrendPresets();
@@ -14263,7 +14524,7 @@
           const templateRetention = previousTemplateCount === undefined || currentTemplateCount === undefined
             ? '留存周期不可计算'
             : `按 UTC 保存日 ${templateLabel}：${previousTemplateCount} → ${currentTemplateCount}（${currentTemplateCount - previousTemplateCount > 0 ? '+' : ''}${currentTemplateCount - previousTemplateCount}，各 ${entry.templateWindow} 日）`;
-          rows.push(data ? { label: `${entry.name} · ${data.group.name} · ${data.group.type}`,
+          rows.push(data ? { preset_name: entry.name, label: `${entry.name} · ${data.group.name} · ${data.group.type}`,
             metric_key: entry.metric || 'health',
             metric: `${data.metric_label} · ${data.window_days ?? '全部留存'} 日`,
             samples: data.summary.window_sample_count,
@@ -14278,7 +14539,7 @@
             slopeMad: data.summary.theil_sen_slope_mad_percentage_points_per_day,
             coverage: Object.entries(data.summary.window_status_counts).map(([state, count]) => `${state} ${count}`).join(' · ') || '合法筛选下无样本',
             periodComparison, templateRetention }
-            : { label: `${entry.name} · ${entry.group}`, metric_key: entry.metric || 'health',
+            : { preset_name: entry.name, label: `${entry.name} · ${entry.group}`, metric_key: entry.metric || 'health',
               metric: entry.metric === 'coverage' ? '来源评估覆盖率' : '健康率',
               samples: '不可计算', measured: '不可计算', metric_samples: 0, direction: 'insufficient',
               first: null, last: null, change: null, linearSlope: null, slope: null, slopeMad: null,
@@ -16746,12 +17007,22 @@
           control === trendPresetCompareChangeMinimum || control === trendPresetCompareChangeMaximum
         ? ['input', 'change'] : ['change']) {
         control.addEventListener(eventName, () => {
-          if (ready(control)) renderTrendPresetComparison();
+          if (ready(control)) {
+            trendPresetCompareExportReview.checked = false;
+            renderTrendPresetComparison();
+          }
         });
       }
     }
+    trendPresetCompareExportReview.addEventListener('change', () => {
+      if (ready(trendPresetCompareExportReview)) renderTrendPresetComparison();
+    });
+    for (const [format, button] of trendPresetCompareExports) {
+      button.addEventListener('click', () => exportTrendPresetComparison(format, button));
+    }
     trendPresetCompareFilterClear.addEventListener('click', () => {
       if (!ready(trendPresetCompareFilterClear)) return;
+      trendPresetCompareExportReview.checked = false;
       trendPresetCompareSearch.value = '';
       trendPresetCompareMetric.value = 'all';
       trendPresetCompareDirection.value = 'all';

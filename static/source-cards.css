@@ -171,6 +171,11 @@
 .source-card-template-export-history ol { display: grid; gap: 4px; max-height: 180px; margin: 0; padding-inline-start: 22px; overflow: auto; }
 .source-card-template-export-history-controls { display: flex; flex-wrap: wrap; gap: 6px; }
 .source-card-template-export-history-controls .btn { min-height: 44px; }
+.source-card-template-export-history-review { min-width: 0; padding: 7px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); }
+.source-card-template-export-history-review summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
+.source-card-template-export-history-review p { margin: 4px 0 0; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-template-export-history-review ol { display: grid; gap: 4px; max-height: 160px; margin: 4px 0 0; padding-inline-start: 24px; overflow: auto; font-variant-numeric: tabular-nums; }
+.source-card-template-export-history-review li { min-width: 0; padding: 5px; border-radius: var(--radius-sm); background: var(--surface, var(--panel)); overflow-wrap: anywhere; }
 .source-card-template-export-history li label { display: flex; align-items: flex-start; gap: 8px; min-height: 40px; }
 .source-card-template-export-history li input[type="checkbox"] { flex: 0 0 auto; width: 20px; height: 20px; margin-block-start: 2px; }
 .source-card-template-export-history li span { min-width: 0; overflow-wrap: anywhere; }
@@ -214,6 +219,8 @@
 .source-card-undo-reminder { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; margin-block: 6px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); }
 .source-card-undo-reminder > span { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
 .source-card-undo-reminder .btn { min-width: 0; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+.source-card-undo-reminder label { display: grid; flex: 0 1 150px; gap: 3px; min-width: 0; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-undo-reminder select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; font: inherit; }
 .source-card-undo-trend-rows .is-threshold { border: 2px solid var(--warn); color: var(--text); }
 .source-card-undo-trend-bars .is-threshold { outline: 2px solid var(--warn); outline-offset: 1px; }
 .source-card-undo-reminder.is-active { border-color: var(--warn); color: var(--text); }
@@ -610,6 +617,8 @@
 .source-card-trend-preset-compare-filters :is(input, select, button) { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; min-height: 44px; font: inherit; }
 .source-card-trend-preset-compare-filters [aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 35%, transparent); }
 .source-card-trend-preset-compare-filters .btn { white-space: normal; overflow-wrap: anywhere; }
+.source-card-trend-preset-compare > .source-card-comparison-history-controls { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.source-card-trend-preset-compare > .source-card-comparison-history-controls .btn { flex: 1 1 150px; min-width: 0; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
 .source-card-history-management-actions [data-source-card-read="comparison-history-manage-undo"],
 .source-card-history-management-actions [data-source-card-read="comparison-history-manage-undo-cancel"] { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); }
 .source-card-share-registry-history-controls [data-source-card-read="share-registry-history-export-granularity"] { flex: 1 1 210px; }
