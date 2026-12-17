@@ -46,6 +46,8 @@ const now = Date.parse('2026-12-12T12:00:00Z');
 const walk = element => [element.textContent, ...element.children.map(walk)].join(' ');
 const allElements = element => [element, ...(element.children || []).flatMap(allElements)];
 const layoutProfileControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardLayoutProfile === action);
+const layoutProfileBatchControl = (root, name) => allElements(root).find(item =>
+  item.dataset?.dashboardLayoutProfile === 'batch-item' && item.dataset.dashboardLayoutProfileName === name);
 
 test('empty dashboard is bounded and explicitly unknown', () => {
   const api = fixture();
@@ -421,6 +423,93 @@ test('layout profile versions are bounded, comparable and restorable without app
   assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), liveOrder,
     'restoring a saved profile version does not silently apply it to the live dashboard');
   assert.equal(versionList.value, '');
+});
+
+test('layout profile history compares any two saved versions and the current profile accessibly', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+  name.value = '比较方案'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  api.moveWidget('metrics', 1); layoutProfileControl(root, 'update').events.click();
+  api.moveWidget('metrics', 1); layoutProfileControl(root, 'update').events.click();
+  api.moveWidget('metrics', -1); layoutProfileControl(root, 'update').events.click();
+
+  const baseline = layoutProfileControl(root, 'version-list');
+  const target = layoutProfileControl(root, 'version-compare-list');
+  const compare = layoutProfileControl(root, 'version-compare');
+  baseline.value = '0'; baseline.events.change();
+  target.value = 'history:1'; target.events.change();
+  assert.equal(compare.disabled, false);
+  compare.events.click();
+  assert.match(layoutProfileControl(root, 'preview-summary').textContent, /历史版本 1 与 历史版本 2 有/);
+  assert.ok(allElements(root).some(item => item.dataset?.dashboardLayoutPreviewItem === 'metrics'));
+  assert.equal(layoutProfileControl(root, 'apply').disabled, true, 'a history comparison cannot be confused with applying the selected profile');
+  assert.equal(api.document.activeElement, compare, 'comparison returns focus to its initiating control');
+
+  target.value = 'current'; target.events.change(); compare.events.click();
+  assert.match(layoutProfileControl(root, 'preview-summary').textContent, /历史版本 1 与 当前方案 有/);
+  target.value = 'history:0'; target.events.change();
+  assert.equal(compare.disabled, true, 'the same version cannot be selected as both comparison sides');
+  assert.equal(layoutProfileControl(root, 'preview').getAttribute('aria-labelledby'), 'panel-dashboard-v2-profile-preview-title');
+  assert.equal(layoutProfileControl(root, 'preview-summary').getAttribute('aria-live'), 'polite');
+});
+
+test('layout profile batch deletion is exact, confirmed, account-scoped and focus-safe', () => {
+  let user = 'alice';
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => user, getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+  const key = 'subhub_dashboard_layout_profiles_v1:alice';
+  const saveProfile = value => { name.value = value; name.events.input(); layoutProfileControl(root, 'save').events.click(); };
+  saveProfile('运维'); saveProfile('巡检'); saveProfile('紧凑');
+  const liveBefore = api.storage.get('subhub_dashboard_layout_v1:alice');
+  const operations = layoutProfileBatchControl(root, '运维');
+  const compact = layoutProfileBatchControl(root, '紧凑');
+  operations.checked = true; operations.events.change();
+  compact.checked = true; compact.events.change();
+  const batchDelete = layoutProfileControl(root, 'batch-delete');
+  assert.equal(batchDelete.disabled, false);
+  assert.match(layoutProfileControl(root, 'batch-summary').textContent, /已选择 2 \/ 3/);
+  batchDelete.events.click();
+  assert.match(batchDelete.textContent, /再次确认删除 2 份方案/);
+  assert.equal(JSON.parse(api.storage.get(key)).profiles.length, 3, 'first activation only previews the exact deletion');
+  batchDelete.events.click();
+  assert.deepEqual(JSON.parse(api.storage.get(key)).profiles.map(profile => profile.name), ['巡检']);
+  assert.equal(api.storage.get('subhub_dashboard_layout_v1:alice'), liveBefore, 'batch management does not change the current dashboard order');
+  assert.equal(api.document.activeElement, layoutProfileControl(root, 'list'), 'focus returns to the profile selector after deletion');
+  assert.match(layoutProfileControl(root, 'batch-summary').textContent, /已选择 0 \/ 1/);
+
+  const selectAll = layoutProfileControl(root, 'batch-all');
+  selectAll.checked = true; selectAll.events.change();
+  assert.equal(layoutProfileBatchControl(root, '巡检').checked, true);
+  selectAll.checked = false; selectAll.events.change();
+  assert.equal(layoutProfileControl(root, 'batch-delete').disabled, true);
+  user = 'bob'; api.update();
+  assert.match(layoutProfileControl(root, 'batch-summary').textContent, /已选择 0 \/ 0/);
+  user = 'alice'; api.update();
+  assert.deepEqual(JSON.parse(api.storage.get(key)).profiles.map(profile => profile.name), ['巡检']);
+});
+
+test('layout batch confirmation expires on selection or cross-tab storage changes', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+  name.value = 'A'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  name.value = 'B'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  const first = layoutProfileBatchControl(root, 'A'), remove = layoutProfileControl(root, 'batch-delete');
+  first.checked = true; first.events.change(); remove.events.click();
+  first.checked = false; first.events.change();
+  assert.doesNotMatch(remove.textContent, /再次确认/);
+  first.checked = true; first.events.change(); remove.events.click();
+
+  const key = 'subhub_dashboard_layout_profiles_v1:alice';
+  const snapshot = JSON.parse(api.storage.get(key));
+  snapshot.profiles.push({ name: '外部标签', order: snapshot.profiles[0].order, versions: [] });
+  api.storage.set(key, JSON.stringify(snapshot));
+  remove.events.click();
+  assert.equal(JSON.parse(api.storage.get(key)).profiles.length, 3, 'a stale confirmation never deletes from a changed archive');
+  assert.match(layoutProfileControl(root, 'status').textContent, /其他标签页已更改/);
+  assert.match(layoutProfileControl(root, 'batch-summary').textContent, /已选择 0 \/ 3/);
 });
 
 test('dashboard layout profiles isolate accounts and reject stale or malformed local storage', () => {

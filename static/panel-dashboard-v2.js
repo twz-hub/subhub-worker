@@ -7,13 +7,15 @@
   const DAY = 86400000;
   let dependencies = {}, root, heading, note, button, copyButton, content, status, resetLayoutButton, draggedWidget = null;
   let profilePanel, profileList, profileName, profileSave, profileApply, profileUpdate, profileDelete, profileStatus;
+  let profileBatchList, profileBatchAll, profileBatchDelete, profileBatchSummary;
   let profileJson, profileFile, profileExport, profileImportPreview, profileImportApply, profileImportRename, profileImportSkip;
-  let profileUndo, profileRedo, profileVersionList, profileVersionPreviewButton, profileVersionRestoreButton;
+  let profileUndo, profileRedo, profileVersionList, profileVersionCompareList, profileVersionPreviewButton, profileVersionCompareButton, profileVersionRestoreButton;
   let profilePreview, profilePreviewSummary, profilePreviewList;
   let profilePreviewTitle;
-  let profileOwner = null, profileSnapshot, profileEntries = [], selectedProfileName = '', pendingProfileDelete = '', profileWriteBlocked = false;
+  let profileOwner = null, profileSnapshot, profileEntries = [], selectedProfileName = '', pendingProfileDelete = '', pendingProfileBatchDelete = '', profileWriteBlocked = false;
+  let selectedBatchProfiles = new Set(), profileBatchInputs = new Map();
   let profileHistorySnapshot, profileHistory = { undo: [], redo: [] }, profileHistoryBlocked = false, stagedProfileImport = null;
-  let selectedProfileVersionPreview = false, profileFileReadToken = 0, keyboardReorder = null;
+  let selectedProfileVersionPreview = false, selectedProfileVersionComparison = false, profileFileReadToken = 0, keyboardReorder = null;
   const layoutKey = 'subhub_dashboard_layout_v1';
   const layoutProfileKey = 'subhub_dashboard_layout_profiles_v1:';
   const layoutProfileSchema = 'subhub.dashboard-layout-profiles.v2';
@@ -488,6 +490,19 @@
     const index = Number(value);
     return selected && Number.isInteger(index) && index >= 0 ? selected.versions[index] || null : null;
   }
+  function selectedProfileComparisonVersion() {
+    const selected = selectedProfile(), value = profileVersionCompareList?.value;
+    if (!selected || !value) return null;
+    if (value === 'current') return { order: selected.order, index: -1, isCurrent: true };
+    const match = /^history:(\d+)$/.exec(value);
+    if (!match) return null;
+    const index = Number(match[1]), version = selected.versions[index];
+    return version ? { ...version, index, isCurrent: false } : null;
+  }
+  function profileVersionName(version) {
+    return version.isCurrent ? text('当前方案', 'Current profile')
+      : text(`历史版本 ${version.index + 1}`, `History version ${version.index + 1}`);
+  }
   function profileVersionReason(reason) {
     return reason === 'import-overwrite' ? text('导入覆盖前', 'Before import overwrite')
       : reason === 'restore' ? text('版本恢复前', 'Before version restore') : text('方案更新前', 'Before profile update');
@@ -495,26 +510,81 @@
   function profileVersionTimestamp(savedAt) {
     return savedAt.replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
   }
+  function layoutProfileSelectionSignature(names) {
+    return JSON.stringify(names.slice().sort((left, right) => left.localeCompare(right)));
+  }
+  function renderLayoutProfileBatchControls(locked) {
+    if (!profileBatchList || !profileBatchAll || !profileBatchDelete || !profileBatchSummary) return;
+    const active = document.activeElement;
+    const preserveAllFocus = active === profileBatchAll;
+    const preserveDeleteFocus = active === profileBatchDelete;
+    const preserveListFocus = profileBatchList.contains(active);
+    const focusName = preserveListFocus ? active?.dataset?.dashboardLayoutProfileName : '';
+    profileBatchInputs = new Map();
+    profileBatchList.replaceChildren();
+    for (const profile of profileEntries) {
+      const item = create('label', undefined, 'panel-dashboard-v2-profile-batch-item');
+      const checkbox = create('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = selectedBatchProfiles.has(profile.name);
+      checkbox.disabled = locked;
+      checkbox.dataset.dashboardLayoutProfile = 'batch-item';
+      checkbox.dataset.dashboardLayoutProfileName = profile.name;
+      checkbox.setAttribute('aria-label', text(`批量选择布局方案“${profile.name}”`, `Select layout profile “${profile.name}” for batch management`));
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selectedBatchProfiles.add(profile.name);
+        else selectedBatchProfiles.delete(profile.name);
+        pendingProfileBatchDelete = '';
+        renderLayoutProfileControls();
+        profileBatchInputs.get(profile.name)?.focus?.({ preventScroll: true });
+      });
+      profileBatchInputs.set(profile.name, checkbox);
+      item.append(checkbox, create('span', profile.name));
+      profileBatchList.appendChild(item);
+    }
+    const selectedNames = profileEntries.filter(profile => selectedBatchProfiles.has(profile.name)).map(profile => profile.name);
+    const signature = layoutProfileSelectionSignature(selectedNames);
+    profileBatchAll.checked = profileEntries.length > 0 && selectedNames.length === profileEntries.length;
+    profileBatchAll.indeterminate = selectedNames.length > 0 && selectedNames.length < profileEntries.length;
+    profileBatchAll.disabled = locked || profileEntries.length === 0;
+    profileBatchDelete.disabled = locked || selectedNames.length === 0;
+    profileBatchDelete.textContent = pendingProfileBatchDelete && pendingProfileBatchDelete === signature
+      ? text(`再次确认删除 ${selectedNames.length} 份方案`, `Confirm deleting ${selectedNames.length} profiles`)
+      : text(`批量删除所选方案（${selectedNames.length}）`, `Delete selected profiles (${selectedNames.length})`);
+    profileBatchSummary.textContent = text(`已选择 ${selectedNames.length} / ${profileEntries.length} 份方案；批量删除会二次确认，且不会改变当前看板。`,
+      `${selectedNames.length} of ${profileEntries.length} profiles selected. Batch deletion requires confirmation and does not change the live dashboard.`);
+    if (preserveAllFocus) profileBatchAll.focus?.({ preventScroll: true });
+    else if (preserveDeleteFocus && !profileBatchDelete.disabled) profileBatchDelete.focus?.({ preventScroll: true });
+    else if (preserveListFocus && focusName && profileBatchInputs.has(focusName)) profileBatchInputs.get(focusName).focus?.({ preventScroll: true });
+    else if (preserveDeleteFocus) profileList.focus?.({ preventScroll: true });
+  }
   function renderLayoutProfilePreview() {
     if (!profilePreview || !profilePreviewSummary || !profilePreviewList) return;
     profilePreviewList.replaceChildren();
     const currentProfile = selectedProfile();
     const selectedVersion = selectedProfileVersion();
+    const comparisonVersion = selectedProfileComparisonVersion();
+    const comparisonPreview = selectedProfileVersionComparison && currentProfile && selectedVersion && comparisonVersion;
     const versionPreview = selectedProfileVersionPreview && currentProfile && selectedVersion;
     const importConflict = stagedProfileImport && profileEntries.find(item => item.name.toLocaleLowerCase() === stagedProfileImport.name.toLocaleLowerCase());
-    const selected = versionPreview ? { name: currentProfile.name, order: selectedVersion.order }
+    const selected = comparisonPreview ? { name: currentProfile.name, order: comparisonVersion.order }
+      : versionPreview ? { name: currentProfile.name, order: selectedVersion.order }
       : stagedProfileImport || currentProfile;
     if (!selected) {
       profilePreviewSummary.textContent = text('选择一份本机布局方案以查看位置差异。', 'Choose a local layout profile to preview position changes.');
       profilePreviewTitle.textContent = text('布局位置差异预览', 'Layout position difference preview');
       return;
     }
-    const current = versionPreview ? currentProfile.order : importConflict ? importConflict.order : currentLayoutOrder();
+    const current = comparisonPreview ? selectedVersion.order
+      : versionPreview ? currentProfile.order : importConflict ? importConflict.order : currentLayoutOrder();
     const versionIndex = versionPreview ? currentProfile.versions.indexOf(selectedVersion) : -1;
-    const fromLabel = versionPreview ? text('当前方案', 'Current profile') : importConflict ? text('本机同名方案', 'Local matching profile') : text('当前看板', 'Current dashboard');
-    const toLabel = versionPreview ? text(`历史版本 ${versionIndex + 1}`, `History version ${versionIndex + 1}`)
+    const fromLabel = comparisonPreview ? profileVersionName({ ...selectedVersion, index: currentProfile.versions.indexOf(selectedVersion), isCurrent: false })
+      : versionPreview ? text('当前方案', 'Current profile') : importConflict ? text('本机同名方案', 'Local matching profile') : text('当前看板', 'Current dashboard');
+    const toLabel = comparisonPreview ? profileVersionName(comparisonVersion)
+      : versionPreview ? text(`历史版本 ${versionIndex + 1}`, `History version ${versionIndex + 1}`)
       : stagedProfileImport ? text('导入后', 'After import') : text('应用后', 'After applying');
-    profilePreviewTitle.textContent = versionPreview ? text('方案版本差异预览', 'Profile version comparison')
+    profilePreviewTitle.textContent = comparisonPreview ? text('两个布局版本差异预览', 'Compare two layout versions')
+      : versionPreview ? text('方案版本差异预览', 'Profile version comparison')
       : importConflict ? text('导入冲突差异预览', 'Import conflict comparison')
         : stagedProfileImport ? text('导入前位置差异', 'Position changes before import') : text('应用前位置差异', 'Position changes before applying');
     const visible = new Set([...(content?.children || [])].map(widget => widget.dataset.dashboardWidget));
@@ -523,7 +593,9 @@
       return currentIndex === targetIndex ? [] : [{ id, currentIndex, targetIndex }];
     });
     if (!changes.length) {
-      profilePreviewSummary.textContent = versionPreview
+      profilePreviewSummary.textContent = comparisonPreview
+        ? text(`${fromLabel} 与 ${toLabel} 的组件顺序完全一致。`, `${fromLabel} and ${toLabel} have identical widget order.`)
+        : versionPreview
         ? text(`历史版本 ${versionIndex + 1} 与当前方案顺序一致，无需恢复。`, `History version ${versionIndex + 1} matches the current profile; no restore is needed.`)
         : stagedProfileImport
           ? text(importConflict ? `导入预览“${selected.name}”：与本机同名方案一致；覆盖不会新增版本。` : `导入预览“${selected.name}”：与当前看板顺序一致，无需调整。`,
@@ -531,7 +603,9 @@
           : text(`“${selected.name}”与当前看板顺序一致，无需调整。`, `“${selected.name}” already matches the current dashboard order; no positions will change.`);
       return;
     }
-    profilePreviewSummary.textContent = versionPreview
+    profilePreviewSummary.textContent = comparisonPreview
+      ? text(`${fromLabel} 与 ${toLabel} 有 ${changes.length}/${selected.order.length} 个组件位置不同。`, `${fromLabel} and ${toLabel} differ in ${changes.length} of ${selected.order.length} widget positions.`)
+      : versionPreview
       ? text(`历史版本 ${versionIndex + 1}（${profileVersionTimestamp(selectedVersion.savedAt)}）与当前方案有 ${changes.length}/${selected.order.length} 个组件位置不同；恢复只更新方案，不会立即应用看板。`,
         `History version ${versionIndex + 1} (${profileVersionTimestamp(selectedVersion.savedAt)}) differs from the current profile in ${changes.length}/${selected.order.length} widget positions; restore updates the profile only, not the live dashboard.`)
       : stagedProfileImport
@@ -562,6 +636,7 @@
     const owner = profileOwner && profileOwner === currentProfileOwner();
     const selectedName = profileList.value || selectedProfileName;
     const selectedVersionIndex = profileVersionList?.value;
+    const selectedCompareValue = profileVersionCompareList?.value || 'current';
     const placeholder = create('option', text('选择本机布局方案', 'Choose a local layout profile'));
     placeholder.value = '';
     profileList.replaceChildren(placeholder);
@@ -583,14 +658,28 @@
     }
     profileVersionList.value = (selected?.versions || []).some((_version, index) => String(index) === selectedVersionIndex)
       ? selectedVersionIndex : '';
-    if (!profileVersionList.value) selectedProfileVersionPreview = false;
+    if (!profileVersionList.value) {
+      selectedProfileVersionPreview = false;
+      selectedProfileVersionComparison = false;
+    }
+    const currentCompareOption = create('option', text('当前方案', 'Current profile'));
+    currentCompareOption.value = 'current';
+    profileVersionCompareList.replaceChildren(currentCompareOption);
+    for (const [index, version] of (selected?.versions || []).entries()) {
+      const option = create('option', `v${index + 1} · ${profileVersionTimestamp(version.savedAt)}`);
+      option.value = `history:${index}`;
+      profileVersionCompareList.appendChild(option);
+    }
+    profileVersionCompareList.value = selectedCompareValue === 'current' || (selected?.versions || []).some((_version, index) => selectedCompareValue === `history:${index}`)
+      ? selectedCompareValue : 'current';
+    if (!selectedProfileVersion() || !selectedProfileComparisonVersion()) selectedProfileVersionComparison = false;
     const locked = !owner || profileSnapshot === undefined || profileWriteBlocked;
     const draftName = cleanProfileName(profileName.value);
     profileList.disabled = !owner || profileSnapshot === undefined;
     profileName.disabled = locked;
     profileSave.disabled = locked || !draftName || profileEntries.length >= layoutProfileLimit ||
       profileEntries.some(item => item.name.toLocaleLowerCase() === draftName.toLocaleLowerCase());
-    profileApply.disabled = locked || !selected || selectedProfileVersionPreview;
+    profileApply.disabled = locked || !selected || selectedProfileVersionPreview || selectedProfileVersionComparison;
     profileUpdate.disabled = locked || !selected || !draftName ||
       profileEntries.some(item => item !== selected && item.name.toLocaleLowerCase() === draftName.toLocaleLowerCase());
     profileDelete.disabled = locked || !selected;
@@ -603,6 +692,9 @@
     profileRedo.disabled = historyLocked || !profileHistory.redo.length;
     profileVersionList.disabled = locked || !selected?.versions.length;
     profileVersionPreviewButton.disabled = locked || !selectedProfileVersion();
+    profileVersionCompareList.disabled = locked || !selected?.versions.length;
+    profileVersionCompareButton.disabled = locked || !selectedProfileVersion() || !selectedProfileComparisonVersion() ||
+      profileVersionCompareList.value === `history:${Number(profileVersionList.value)}`;
     profileVersionRestoreButton.disabled = locked || !selectedProfileVersionPreview || !selectedProfileVersion() ||
       sameProfileOrder(selected?.order, selectedProfileVersion()?.order);
     profileJson.disabled = locked;
@@ -618,6 +710,7 @@
     profileImportApply.textContent = stagedDuplicate
       ? text('覆盖同名并导入', 'Overwrite matching profile') : text('导入方案', 'Import profile');
     profileStatus.textContent = message || profileStatus.textContent || '';
+    renderLayoutProfileBatchControls(locked);
     renderLayoutProfilePreview();
   }
   function readLayoutProfiles(message = '') {
@@ -626,6 +719,9 @@
     profileFileReadToken++;
     stagedProfileImport = null;
     selectedProfileVersionPreview = false;
+    selectedProfileVersionComparison = false;
+    selectedBatchProfiles.clear();
+    pendingProfileBatchDelete = '';
     profileEntries = [];
     profileSnapshot = undefined;
     profileWriteBlocked = false;
@@ -636,6 +732,8 @@
       profileEntries = parsed;
       profileSnapshot = stored;
       if (!profileEntries.some(item => item.name === selectedProfileName)) selectedProfileName = '';
+      if (profileVersionList) profileVersionList.value = '';
+      if (profileVersionCompareList) profileVersionCompareList.value = 'current';
       profileStatus.textContent = message || (stored === null ? '' : text('已重新读取此账号的本机布局方案。', 'Local layout profiles reloaded for this account.'));
       return true;
     } catch {
@@ -659,8 +757,11 @@
     profileHistoryBlocked = false;
     stagedProfileImport = null;
     selectedProfileVersionPreview = false;
+    selectedProfileVersionComparison = false;
     selectedProfileName = '';
     pendingProfileDelete = '';
+    pendingProfileBatchDelete = '';
+    selectedBatchProfiles.clear();
     profileWriteBlocked = false;
     profileName.value = '';
     if (profileJson) profileJson.value = '';
@@ -702,7 +803,7 @@
       return true;
     } catch { return false; }
   }
-  function writeLayoutProfiles(next, selectedName, message) {
+  function writeLayoutProfiles(next, selectedName, message, options = {}) {
     if (!profileStorageUnchanged()) return false;
     const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 2, profiles: next.map(copyLayoutProfile) });
     const parsed = utf8ByteLength(serialized) <= layoutProfileStorageByteLimit ? parseLayoutProfiles(serialized) : null;
@@ -717,6 +818,13 @@
       selectedProfileName = selectedName;
       profileList.value = selectedName;
       pendingProfileDelete = '';
+      pendingProfileBatchDelete = '';
+      if (options.clearBatchSelection) selectedBatchProfiles.clear();
+      else selectedBatchProfiles = new Set([...selectedBatchProfiles].filter(name => parsed.some(item => item.name === name)));
+      selectedProfileVersionPreview = false;
+      selectedProfileVersionComparison = false;
+      profileVersionList.value = '';
+      profileVersionCompareList.value = 'current';
       profileStatus.textContent = message;
       renderLayoutProfileControls();
       profileStatus.textContent = message;
@@ -795,6 +903,7 @@
     profileFileReadToken++;
     stagedProfileImport = null;
     selectedProfileVersionPreview = false;
+    selectedProfileVersionComparison = false;
     if (!profileStorageUnchanged()) { renderLayoutProfileControls(); return false; }
     const imported = parseLayoutTransfer(profileJson.value);
     if (!imported) {
@@ -816,6 +925,7 @@
     const file = profileFile?.files?.[0];
     stagedProfileImport = null;
     selectedProfileVersionPreview = false;
+    selectedProfileVersionComparison = false;
     if (!profileStorageUnchanged()) { renderLayoutProfileControls(); return false; }
     if (!file) {
       profileStatus.textContent = text('请选择布局方案 JSON 文件。', 'Choose a layout profile JSON file.');
@@ -932,8 +1042,26 @@
       return false;
     }
     selectedProfileVersionPreview = true;
+    selectedProfileVersionComparison = false;
     renderLayoutProfileControls();
     profileVersionPreviewButton.focus?.({ preventScroll: true });
+    return true;
+  }
+  function previewLayoutProfileComparison() {
+    if (!profileStorageUnchanged()) { renderLayoutProfileControls(); return false; }
+    const from = selectedProfileVersion(), to = selectedProfileComparisonVersion();
+    if (!from || !to) {
+      profileStatus.textContent = text('请选择基准历史版本和目标版本后再比较。', 'Choose a baseline history version and a target version before comparing.');
+      return false;
+    }
+    if (profileVersionCompareList.value === `history:${Number(profileVersionList.value)}`) {
+      profileStatus.textContent = text('请选择与基准不同的目标版本。', 'Choose a target version different from the baseline.');
+      return false;
+    }
+    selectedProfileVersionPreview = false;
+    selectedProfileVersionComparison = true;
+    renderLayoutProfileControls();
+    profileVersionCompareButton.focus?.({ preventScroll: true });
     return true;
   }
   function restoreLayoutProfileVersion() {
@@ -978,7 +1106,44 @@
       return;
     }
     const next = profileEntries.filter(item => item.name !== selected.name);
-    writeLayoutProfiles(next, '', text(`已删除“${selected.name}”布局方案；当前看板顺序未变。`, `Deleted layout profile “${selected.name}”; the current dashboard order was not changed.`));
+    if (writeLayoutProfiles(next, '', text(`已删除“${selected.name}”布局方案；当前看板顺序未变。`, `Deleted layout profile “${selected.name}”; the current dashboard order was not changed.`))) {
+      profileList.focus?.({ preventScroll: true });
+    }
+  }
+  function deleteSelectedLayoutProfiles() {
+    if (!profileStorageUnchanged()) return false;
+    const selectedNames = profileEntries.filter(profile => selectedBatchProfiles.has(profile.name)).map(profile => profile.name);
+    if (!selectedNames.length) {
+      pendingProfileBatchDelete = '';
+      profileStatus.textContent = text('请先选择要批量管理的布局方案。', 'Select layout profiles to manage in a batch.');
+      renderLayoutProfileControls();
+      return false;
+    }
+    const signature = layoutProfileSelectionSignature(selectedNames);
+    if (pendingProfileBatchDelete !== signature) {
+      pendingProfileBatchDelete = signature;
+      const examples = selectedNames.slice(0, 3).map(name => `“${name}”`).join('、');
+      const remaining = selectedNames.length - Math.min(selectedNames.length, 3);
+      profileStatus.textContent = text(
+        `将删除 ${selectedNames.length} 份本机布局方案：${examples}${remaining ? `，另有 ${remaining} 份` : ''}。再次确认前不会更改存档；当前看板不受影响。`,
+        `${selectedNames.length} local layout profiles will be deleted: ${selectedNames.slice(0, 3).join(', ')}${remaining ? ` and ${remaining} more` : ''}. Storage is unchanged until confirmed again; the live dashboard is not affected.`);
+      renderLayoutProfileControls();
+      profileBatchDelete.focus?.({ preventScroll: true });
+      return false;
+    }
+    const removing = new Set(selectedNames);
+    const next = profileEntries.filter(profile => !removing.has(profile.name));
+    if (profileEntries.length - next.length !== selectedNames.length) {
+      pendingProfileBatchDelete = '';
+      profileStatus.textContent = text('所选方案已变化；请重新检查批量删除预览。', 'The selected profiles changed; review the batch deletion again.');
+      renderLayoutProfileControls();
+      return false;
+    }
+    const message = text(`已删除 ${selectedNames.length} 份本机布局方案；当前看板顺序未变。`,
+      `Deleted ${selectedNames.length} local layout profiles; the live dashboard order was not changed.`);
+    if (!writeLayoutProfiles(next, '', message, { clearBatchSelection: true })) return false;
+    profileList.focus?.({ preventScroll: true });
+    return true;
   }
   function percentage(part, total) {
     const rounded = Math.round(part / total * 1000) / 10;
@@ -1289,8 +1454,12 @@
     profileHistoryBlocked = false;
     stagedProfileImport = null;
     selectedProfileVersionPreview = false;
+    selectedProfileVersionComparison = false;
     selectedProfileName = '';
     pendingProfileDelete = '';
+    pendingProfileBatchDelete = '';
+    selectedBatchProfiles.clear();
+    profileBatchInputs.clear();
     profileWriteBlocked = false;
     if (profileList) {
       const placeholder = create('option', text('选择本机布局方案', 'Choose a local layout profile'));
@@ -1306,7 +1475,14 @@
       profileJson.value = '';
       profileFile.value = ''; profileFile.disabled = true;
       profileExport.disabled = profileImportPreview.disabled = profileImportApply.disabled = profileImportRename.disabled = profileImportSkip.disabled = true;
-      profileVersionList.disabled = profileVersionPreviewButton.disabled = profileVersionRestoreButton.disabled = true;
+      profileVersionList.disabled = profileVersionCompareList.disabled = profileVersionPreviewButton.disabled = profileVersionCompareButton.disabled = profileVersionRestoreButton.disabled = true;
+      profileVersionCompareList.value = 'current';
+      profileBatchAll.checked = false;
+      profileBatchAll.indeterminate = false;
+      profileBatchAll.disabled = true;
+      profileBatchList.replaceChildren();
+      profileBatchDelete.disabled = true;
+      profileBatchSummary.textContent = '';
       profileDelete.textContent = text('删除所选方案', 'Delete selected profile');
     }
   }
@@ -1368,12 +1544,51 @@
     profileName.setAttribute('aria-label', text('仪表盘布局方案名称', 'Dashboard layout profile name'));
     profileNameLabel.appendChild(profileName);
     profileControls.append(profileListLabel, profileNameLabel);
+    const profileBatchPanel = create('section', undefined, 'panel-dashboard-v2-profile-batch');
+    profileBatchPanel.setAttribute('role', 'group');
+    profileBatchPanel.setAttribute('aria-labelledby', 'panel-dashboard-v2-profile-batch-title');
+    const profileBatchTitle = create('h3', text('批量管理布局方案', 'Batch-manage layout profiles'));
+    profileBatchTitle.id = 'panel-dashboard-v2-profile-batch-title';
+    profileBatchPanel.appendChild(profileBatchTitle);
+    profileBatchPanel.appendChild(create('p', text('勾选多份方案后可一次性删除；操作需要二次确认，不会改变正在使用的看板顺序。',
+      'Select multiple profiles for one confirmed deletion. This does not change the active dashboard order.')));
+    const profileBatchSelectAllLabel = create('label', undefined, 'panel-dashboard-v2-profile-batch-all');
+    profileBatchAll = create('input'); profileBatchAll.type = 'checkbox';
+    profileBatchAll.dataset.dashboardLayoutProfile = 'batch-all';
+    profileBatchAll.setAttribute('aria-label', text('全选或取消全选布局方案', 'Select or clear all layout profiles'));
+    profileBatchSelectAllLabel.append(profileBatchAll, create('span', text('全选可见方案', 'Select all listed profiles')));
+    profileBatchPanel.appendChild(profileBatchSelectAllLabel);
+    profileBatchList = create('div', undefined, 'panel-dashboard-v2-profile-batch-list');
+    profileBatchList.setAttribute('role', 'group');
+    profileBatchList.setAttribute('aria-labelledby', 'panel-dashboard-v2-profile-batch-title');
+    profileBatchPanel.appendChild(profileBatchList);
+    profileBatchSummary = create('p', undefined, 'panel-dashboard-v2-profile-batch-summary');
+    profileBatchSummary.dataset.dashboardLayoutProfile = 'batch-summary';
+    profileBatchSummary.setAttribute('role', 'status');
+    profileBatchSummary.setAttribute('aria-live', 'polite');
+    profileBatchSummary.setAttribute('aria-atomic', 'true');
+    profileBatchPanel.appendChild(profileBatchSummary);
+    const profileBatchActions = create('div', undefined, 'panel-dashboard-v2-profile-batch-actions');
+    profileBatchDelete = create('button', undefined, 'btn btn-ghost btn-sm');
+    profileBatchDelete.type = 'button';
+    profileBatchDelete.dataset.dashboardLayoutProfile = 'batch-delete';
+    profileBatchDelete.addEventListener('click', deleteSelectedLayoutProfiles);
+    profileBatchActions.appendChild(profileBatchDelete);
+    profileBatchPanel.appendChild(profileBatchActions);
+    profileBatchAll.addEventListener('change', () => {
+      selectedBatchProfiles = profileBatchAll.checked ? new Set(profileEntries.map(profile => profile.name)) : new Set();
+      pendingProfileBatchDelete = '';
+      renderLayoutProfileControls();
+      profileBatchAll.focus?.({ preventScroll: true });
+    });
     profileList.addEventListener('change', () => {
       profileFileReadToken++;
       selectedProfileName = profileList.value;
       pendingProfileDelete = '';
       selectedProfileVersionPreview = false;
+      selectedProfileVersionComparison = false;
       profileVersionList.value = '';
+      profileVersionCompareList.value = 'current';
       profileName.value = selectedProfile()?.name || '';
       profileStatus.textContent = selectedProfile()
         ? text('已选择本机布局方案；可应用、更新名称/顺序或删除。', 'Local layout profile selected; apply it, update its name/order or delete it.')
@@ -1390,8 +1605,17 @@
     profileVersionList.setAttribute('aria-label', text('所选布局方案的历史版本', 'Saved versions of the selected layout profile'));
     profileVersionList.addEventListener('change', () => {
       selectedProfileVersionPreview = false;
+      selectedProfileVersionComparison = false;
       renderLayoutProfileControls();
       profileVersionList.focus?.({ preventScroll: true });
+    });
+    profileVersionCompareList = create('select');
+    profileVersionCompareList.dataset.dashboardLayoutProfile = 'version-compare-list';
+    profileVersionCompareList.setAttribute('aria-label', text('比较目标布局版本', 'Target layout version for comparison'));
+    profileVersionCompareList.addEventListener('change', () => {
+      selectedProfileVersionComparison = false;
+      renderLayoutProfileControls();
+      profileVersionCompareList.focus?.({ preventScroll: true });
     });
     const profileAction = (kind, chinese, english) => {
       const action = create('button', text(chinese, english), 'btn btn-ghost btn-sm');
@@ -1409,12 +1633,19 @@
     profileUndo = profileAction('undo', '撤销应用', 'Undo apply');
     profileRedo = profileAction('redo', '重做应用', 'Redo apply');
     const versionPanel = create('section', undefined, 'panel-dashboard-v2-profile-versions');
-    versionPanel.appendChild(create('h3', text('方案版本历史', 'Profile version history')));
+    versionPanel.setAttribute('role', 'group');
+    versionPanel.setAttribute('aria-labelledby', 'panel-dashboard-v2-profile-versions-title');
+    const versionTitle = create('h3', text('方案版本历史', 'Profile version history'));
+    versionTitle.id = 'panel-dashboard-v2-profile-versions-title';
+    versionPanel.appendChild(versionTitle);
     versionPanel.appendChild(create('p', text(`每份方案保留最近 ${layoutProfileVersionLimit} 个旧顺序；恢复只更新方案，需要单独应用到看板。`,
       `Keep the latest ${layoutProfileVersionLimit} prior orders per profile. Restoring edits the profile only; apply it separately to the dashboard.`)));
     const versionLabel = create('label', text('历史版本', 'Saved version'));
     versionLabel.appendChild(profileVersionList);
     versionPanel.appendChild(versionLabel);
+    const versionCompareLabel = create('label', text('比较目标版本（当前方案或另一历史版本）', 'Compare with (current profile or another history version)'));
+    versionCompareLabel.appendChild(profileVersionCompareList);
+    versionPanel.appendChild(versionCompareLabel);
     const versionActions = create('div', undefined, 'panel-dashboard-v2-profile-version-actions');
     const versionAction = (kind, chinese, english, callback) => {
       const action = create('button', text(chinese, english), 'btn btn-ghost btn-sm');
@@ -1424,6 +1655,7 @@
       return action;
     };
     profileVersionPreviewButton = versionAction('version-preview', '预览此版本差异', 'Preview version difference', previewLayoutProfileVersion);
+    profileVersionCompareButton = versionAction('version-compare', '比较两个版本', 'Compare two versions', previewLayoutProfileComparison);
     profileVersionRestoreButton = versionAction('version-restore', '恢复为所选方案', 'Restore to selected profile', restoreLayoutProfileVersion);
     versionPanel.appendChild(versionActions);
     const profileTransfer = create('section', undefined, 'panel-dashboard-v2-profile-transfer');
@@ -1438,6 +1670,7 @@
       profileFileReadToken++;
       stagedProfileImport = null;
       selectedProfileVersionPreview = false;
+      selectedProfileVersionComparison = false;
       renderLayoutProfileControls();
     });
     profileJsonLabel.appendChild(profileJson); profileTransfer.appendChild(profileJsonLabel);
@@ -1481,7 +1714,7 @@
     profileStatus.dataset.dashboardLayoutProfile = 'status';
     profileStatus.setAttribute('role', 'status');
     profileStatus.setAttribute('aria-live', 'polite');
-    profilePanel.append(profileSummary, profileHelp, profileControls, versionPanel, profileTransfer, profilePreview, profileStatus);
+    profilePanel.append(profileSummary, profileHelp, profileControls, profileBatchPanel, versionPanel, profileTransfer, profilePreview, profileStatus);
     root.appendChild(profilePanel);
     refresh(); parent.appendChild(root); return root;
   }
