@@ -58,6 +58,13 @@ export interface ApiRateLimitReportQuery {
   limit: number;
 }
 
+export interface ApiRateLimitReportTrendQuery {
+  fromAt: number | null;
+  throughAt: number | null;
+  category: ApiRateLimitReportCategory | null;
+  bucketMinutes: 15 | 60 | 360 | 1440;
+}
+
 const exactKeys = (value: Record<string, unknown>, keys: string[]) =>
   Object.keys(value).sort().join(',') === [...keys].sort().join(',');
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -202,6 +209,21 @@ export function parseApiRateLimitReportQuery(params: URLSearchParams, exporting 
   return { format: formatValue as ApiRateLimitReportFormat | null, query: { beforeId, fromAt, throughAt, category, limit } };
 }
 
+export function parseApiRateLimitReportTrendQuery(params: URLSearchParams): ApiRateLimitReportTrendQuery {
+  const allowed = new Set(['from', 'through', 'category', 'bucketMinutes']);
+  let invalid = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) invalid = true; });
+  const fromAt = parseTimestamp(params.get('from'));
+  const throughAt = parseTimestamp(params.get('through'));
+  const categoryValue = params.get('category');
+  const category = categoryValue === null ? null : validCategory(categoryValue) ? categoryValue : undefined;
+  const bucketText = params.get('bucketMinutes') ?? '60';
+  const bucketMinutes = /^(?:15|60|360|1440)$/.test(bucketText) ? Number(bucketText) as ApiRateLimitReportTrendQuery['bucketMinutes'] : undefined;
+  if (invalid || fromAt === undefined || throughAt === undefined || category === undefined || bucketMinutes === undefined ||
+      fromAt !== null && throughAt !== null && fromAt > throughAt) throw new PublicError('限流趋势查询参数无效');
+  return { fromAt, throughAt, category, bucketMinutes };
+}
+
 function reportView(input: unknown, query: ApiRateLimitReportQuery, nowMs: number, exporting: boolean) {
   if (!query || typeof query !== 'object' || !integer(nowMs, 0, MAX_TIMESTAMP) ||
       query.beforeId !== null && !integer(query.beforeId, 1) || query.fromAt !== null && !integer(query.fromAt, 0, MAX_TIMESTAMP) ||
@@ -225,6 +247,74 @@ function reportView(input: unknown, query: ApiRateLimitReportQuery, nowMs: numbe
 
 export function queryApiRateLimitReports(input: unknown, query: ApiRateLimitReportQuery, nowMs = Date.now()) {
   return reportView(input, query, nowMs, false);
+}
+
+export function apiRateLimitReportTrends(input: unknown, query: ApiRateLimitReportTrendQuery, nowMs = Date.now()) {
+  if (!query || typeof query !== 'object' || !integer(nowMs, 0, MAX_TIMESTAMP) ||
+      query.fromAt !== null && !integer(query.fromAt, 0, MAX_TIMESTAMP) ||
+      query.throughAt !== null && !integer(query.throughAt, 0, MAX_TIMESTAMP) ||
+      query.fromAt !== null && query.throughAt !== null && query.fromAt > query.throughAt ||
+      query.fromAt !== null && query.fromAt > nowMs || query.throughAt !== null && query.throughAt > nowMs ||
+      query.category !== null && !validCategory(query.category) || ![15, 60, 360, 1440].includes(query.bucketMinutes)) {
+    throw new PublicError('限流趋势查询参数无效');
+  }
+  const read = readApiRateLimitReports(input, nowMs);
+  const selected = read.state.entries.filter(entry => (query.fromAt === null || entry.capturedAt >= query.fromAt) &&
+    (query.throughAt === null || entry.capturedAt <= query.throughAt));
+  const selectedCategories = query.category === null ? categories : [query.category];
+  const bucketMs = query.bucketMinutes * 60_000;
+  const trends = selectedCategories.map(category => {
+    const buckets = new Map<number, { samples: Array<{ entry: ApiRateLimitReportEntry; metric: ApiRateLimitReportClass;
+      baseline: ApiRateLimitReportClass | null }> }>();
+    for (const entry of selected) {
+      const index = read.state.entries.findIndex(candidate => candidate.id === entry.id);
+      const previous = index > 0 ? read.state.entries[index - 1] : null;
+      const metric = entry.classes.find(item => item.category === category)!;
+      const baseline = previous?.classes.find(item => item.category === category) ?? null;
+      const start = Math.floor(entry.capturedAt / bucketMs) * bucketMs;
+      const bucket = buckets.get(start) ?? { samples: [] };
+      bucket.samples.push({ entry, metric, baseline });
+      buckets.set(start, bucket);
+    }
+    return { category, buckets: [...buckets].sort(([first], [second]) => first - second).map(([start, bucket]) => {
+      const { samples } = bucket;
+      const first = samples[0], last = samples.at(-1)!;
+      const baseline = first.baseline;
+      const windowStarts = samples.map(sample => sample.metric.windowStartedAt);
+      const counterWindowReset = baseline !== null && baseline.windowStartedAt !== first.metric.windowStartedAt ||
+        windowStarts.some((windowStart, index) => index > 0 && windowStart !== windowStarts[index - 1]);
+      const counterBaseline = baseline ?? (samples.length > 1 ? first.metric : null);
+      const sameCounterWindow = counterBaseline?.windowStartedAt !== null && counterBaseline?.windowStartedAt !== undefined &&
+        counterBaseline.windowStartedAt === first.metric.windowStartedAt && !counterWindowReset;
+      let pressureTransitions = 0;
+      let previousPressure = baseline?.globalPressure;
+      for (const sample of samples) {
+        if (previousPressure !== undefined && previousPressure !== sample.metric.globalPressure) pressureTransitions++;
+        previousPressure = sample.metric.globalPressure;
+      }
+      const utilization = samples.map(sample => sample.metric.utilizationPercent);
+      const blocked = (key: 'blockedByGlobal' | 'blockedByOwner' | 'blockedByFairness') =>
+        last.metric[key] - (baseline?.[key] ?? first.metric[key]);
+      const ownerUtilization = samples.flatMap(sample => sample.metric.maxOwnerUtilizationPercent === null
+        ? [] : [sample.metric.maxOwnerUtilizationPercent]);
+      return { startAt: new Date(start).toISOString(), endAt: new Date(start + bucketMs - 1).toISOString(),
+        sampleCount: samples.length, firstReportId: first.entry.id, lastReportId: last.entry.id,
+        firstCapturedAt: new Date(first.entry.capturedAt).toISOString(), lastCapturedAt: new Date(last.entry.capturedAt).toISOString(),
+        utilizationPercent: { average: Math.round(utilization.reduce((sum, value) => sum + value, 0) / utilization.length * 100) / 100,
+          minimum: Math.min(...utilization), maximum: Math.max(...utilization),
+          deltaFromPreviousSample: baseline === null && samples.length === 1 ? null :
+            Math.round((last.metric.utilizationPercent - (baseline?.utilizationPercent ?? first.metric.utilizationPercent)) * 100) / 100 },
+        requestCountDelta: sameCounterWindow ? last.metric.count - counterBaseline.count : null,
+        counterWindowReset, globalPressure: { first: first.metric.globalPressure, last: last.metric.globalPressure, transitions: pressureTransitions },
+        blockedOwnersDelta: { global: blocked('blockedByGlobal'), owner: blocked('blockedByOwner'), fairness: blocked('blockedByFairness') },
+        maxOwnerUtilizationPercent: ownerUtilization.length ? Math.max(...ownerUtilization) : null };
+    }) };
+  });
+  return { version: 1 as const, scope: 'api_rate_limit_capture_trends' as const, generatedAt: nowMs,
+    sequence: read.state.sequence, degraded: read.degraded, partial: read.partial,
+    filters: { category: query.category, from: query.fromAt === null ? null : new Date(query.fromAt).toISOString(),
+      through: query.throughAt === null ? null : new Date(query.throughAt).toISOString(), bucketMinutes: query.bucketMinutes },
+    sampleCount: selected.length, categories: trends };
 }
 
 function csvCell(value: unknown) {

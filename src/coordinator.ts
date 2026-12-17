@@ -59,8 +59,8 @@ import { applyRetentionHistoryPlan, createRetentionHistoryPlan, normalizeRetenti
   retentionPlanView, RETENTION_BATCH_SIZE, RETENTION_SCAN_INTERVAL_MS, rollbackRetentionHistoryPlan,
   type RetentionHistoryPlan, type RetentionPolicy } from './retention-policy';
 import { admitApiRequest, apiRateLimitView, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
-import { captureApiRateLimitReport, exportApiRateLimitReports, queryApiRateLimitReports,
-  type ApiRateLimitReportFormat, type ApiRateLimitReportQuery } from './api-rate-limit-reports';
+import { apiRateLimitReportTrends, captureApiRateLimitReport, exportApiRateLimitReports, queryApiRateLimitReports,
+  type ApiRateLimitReportFormat, type ApiRateLimitReportQuery, type ApiRateLimitReportTrendQuery } from './api-rate-limit-reports';
 import { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
@@ -816,6 +816,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_REPORTS]);
           return queryApiRateLimitReports(stored.get(API_RATE_LIMIT_REPORTS), query);
         },
+        rateLimitReportTrends: async (query: ApiRateLimitReportTrendQuery) => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_REPORTS]);
+          return apiRateLimitReportTrends(stored.get(API_RATE_LIMIT_REPORTS), query);
+        },
         exportRateLimitReports: async (query: ApiRateLimitReportQuery, format: ApiRateLimitReportFormat) => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_REPORTS]);
           return exportApiRateLimitReports(stored.get(API_RATE_LIMIT_REPORTS), query, format);
@@ -1172,7 +1176,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
             const audit = appendAuditExportTemplateAudit(auditInput, { action: 'rollback', templateId: planned.result.id,
               previousRevision: previous?.revision ?? null, revision: planned.result.newRevision,
               targetRevision: planned.result.targetRevision, stateRevision: planned.result.newStateRevision,
-              changedFields: planned.result.changes.map(change => change.field) }, Date.now());
+              changedFields: planned.result.changes.map(change => change.field),
+              ...(planned.result.changes.some(change => change.field === 'access')
+                ? { accessBefore: previous?.access ?? null, accessAfter: planned.result.template.access } : {}) }, Date.now());
             await transaction.put({ [AUDIT_EXPORT_TEMPLATES]: planned.state, [AUDIT_EXPORT_TEMPLATE_AUDIT]: audit.state });
             return planned.result;
           });
@@ -1200,9 +1206,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
               const changedFields = action === 'create' || action === 'delete' ? ['name', 'filters', 'output', 'access'] as const :
                 (['name', 'filters', 'output', 'access'] as const).filter(field =>
                   JSON.stringify(previous?.[field]) !== JSON.stringify(next?.[field]));
+              const permissionChanged = action === 'create' || action === 'delete' || changedFields.includes('access');
               const audit = appendAuditExportTemplateAudit(auditInput, { action, templateId,
                 previousRevision: previous?.revision ?? null, revision: next?.revision ?? null, targetRevision: null,
-                stateRevision: change.state.revision, changedFields: [...changedFields] }, Date.now());
+                stateRevision: change.state.revision, changedFields: [...changedFields],
+                ...(permissionChanged ? { accessBefore: previous?.access ?? null, accessAfter: next?.access ?? null } : {}) }, Date.now());
               await transaction.put({ [AUDIT_EXPORT_TEMPLATES]: change.state, [AUDIT_EXPORT_TEMPLATE_AUDIT]: audit.state });
               return { change, error: null };
             } catch (error) {

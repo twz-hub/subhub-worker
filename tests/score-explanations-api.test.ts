@@ -385,7 +385,7 @@ test('template CRUD and rollback atomically populate a private field-level audit
     output: { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false } });
   assert.equal(create.status, 200, await create.clone().text());
   await call('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1, expectedRevision: 1,
-    id: 'weekly', name: 'Private name', filters: { statusClass: '4xx' } });
+    id: 'weekly', name: 'Private name', filters: { statusClass: '4xx' }, access: 'authenticated-summary' });
   const preview = await (await call('/api/audit/export-templates/rollback-preview?id=weekly&targetRevision=1&fields=name,filters'))
     .json() as any;
   const rollback = await call('/api/audit/export-templates/rollback', { action: 'apply', id: 'weekly', targetRevision: 1,
@@ -394,6 +394,8 @@ test('template CRUD and rollback atomically populate a private field-level audit
   const audit = await (await call('/api/audit/export-templates/audit?templateId=weekly&limit=10')).json() as any;
   assert.deepEqual(audit.entries.map((entry: any) => entry.action), ['rollback', 'update', 'create']);
   assert.deepEqual(audit.entries[0].changedFields, ['name', 'filters']);
+  assert.deepEqual([audit.entries[1].accessBefore, audit.entries[1].accessAfter], ['admin', 'authenticated-summary']);
+  assert.deepEqual([audit.entries[2].accessBefore, audit.entries[2].accessAfter], [null, 'admin']);
   assert.doesNotMatch(JSON.stringify(audit), /Private name|Weekly/);
   const exported = await call('/api/audit/export-templates/audit/export?format=csv');
   assert.equal(exported.status, 200);
@@ -414,6 +416,13 @@ test('rate limit capture/export and score delta alert rule evaluation persist DO
   const captured = await call('/api/rate-limits/report', { action: 'capture', confirmed: true, expectedSequence: 0 });
   assert.equal(captured.status, 200, await captured.clone().text());
   assert.equal((await call('/api/rate-limits/report?category=alert_match')).status, 200);
+  assert.equal((await call('/api/rate-limits/report/trends?category=alert_match&bucketMinutes=15', undefined, 'reader')).status, 403);
+  const trendResponse = await call('/api/rate-limits/report/trends?category=alert_match&bucketMinutes=15');
+  assert.equal(trendResponse.status, 200, await trendResponse.clone().text());
+  const trend = await trendResponse.json() as any;
+  assert.equal(trend.scope, 'api_rate_limit_capture_trends');
+  assert.equal(trend.sampleCount, 1);
+  assert.equal(trend.categories[0].buckets[0].sampleCount, 1);
   const download = await call('/api/rate-limits/report/export?format=csv&category=alert_match');
   assert.equal(download.status, 200);
   assert.match(download.headers.get('X-Subhub-Rate-Limit-Report-SHA256') || '', /^[a-f0-9]{64}$/);

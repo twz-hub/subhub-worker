@@ -6,6 +6,7 @@ const MAX_TIMESTAMP = 8_640_000_000_000_000;
 const actions = ['create', 'update', 'delete', 'rollback'] as const;
 const fields = ['name', 'filters', 'output', 'access'] as const;
 const formats = ['json', 'ndjson', 'csv'] as const;
+const accessModes = ['admin', 'authenticated-summary'] as const;
 
 export type AuditExportTemplateAuditAction = typeof actions[number];
 export type AuditExportTemplateAuditField = typeof fields[number];
@@ -21,6 +22,8 @@ export interface AuditExportTemplateAuditEntry {
   targetRevision: number | null;
   stateRevision: number;
   changedFields: AuditExportTemplateAuditField[];
+  accessBefore?: typeof accessModes[number] | null;
+  accessAfter?: typeof accessModes[number] | null;
 }
 
 export interface AuditExportTemplateAuditState { version: 1; sequence: number; entries: AuditExportTemplateAuditEntry[] }
@@ -47,7 +50,8 @@ const empty = (): AuditExportTemplateAuditState => ({ version: 1, sequence: 0, e
 
 function normalizeEntry(value: unknown, expectedId: number, nowMs: number): AuditExportTemplateAuditEntry | null {
   if (!isRecord(value) || !exact(value, ['id', 'at', 'action', 'templateId', 'previousRevision', 'revision',
-    'targetRevision', 'stateRevision', 'changedFields']) || value.id !== expectedId || !integer(value.at, 0, nowMs) ||
+    'targetRevision', 'stateRevision', 'changedFields', ...(Object.hasOwn(value, 'accessBefore') ? ['accessBefore'] : []),
+    ...(Object.hasOwn(value, 'accessAfter') ? ['accessAfter'] : [])]) || value.id !== expectedId || !integer(value.at, 0, nowMs) ||
       !validAction(value.action) || !validTemplateId(value.templateId) ||
       value.previousRevision !== null && !integer(value.previousRevision, 1) ||
       value.revision !== null && !integer(value.revision, 1) ||
@@ -63,9 +67,21 @@ function normalizeEntry(value: unknown, expectedId: number, nowMs: number): Audi
         (value.action === 'update' && value.targetRevision !== null) || (value.action === 'rollback' && !integer(value.targetRevision, 1)))) return null;
   const changedFields = fields.filter(field => rawChangedFields.includes(field));
   if (changedFields.length !== rawChangedFields.length) return null;
+  const hasAccessBefore = Object.hasOwn(value, 'accessBefore'), hasAccessAfter = Object.hasOwn(value, 'accessAfter');
+  if (hasAccessBefore !== hasAccessAfter) return null;
+  if (hasAccessBefore) {
+    const before = value.accessBefore, after = value.accessAfter;
+    const validAccess = (access: unknown) => access === null || accessModes.includes(access as typeof accessModes[number]);
+    if (!validAccess(before) || !validAccess(after) || !changedFields.includes('access') || before === after ||
+        value.action === 'create' && (before !== null || after === null) ||
+        value.action === 'delete' && (before === null || after !== null) ||
+        (value.action === 'update' || value.action === 'rollback') && (before === null || after === null)) return null;
+  }
   return { id: expectedId, at: Number(value.at), action: value.action, templateId: value.templateId,
     previousRevision: value.previousRevision as number | null, revision: value.revision as number | null,
-    targetRevision: value.targetRevision as number | null, stateRevision: Number(value.stateRevision), changedFields };
+    targetRevision: value.targetRevision as number | null, stateRevision: Number(value.stateRevision), changedFields,
+    ...(hasAccessBefore ? { accessBefore: value.accessBefore as AuditExportTemplateAuditEntry['accessBefore'],
+      accessAfter: value.accessAfter as AuditExportTemplateAuditEntry['accessAfter'] } : {}) };
 }
 
 export function readAuditExportTemplateAudit(input: unknown, nowMs = Date.now()) {
@@ -188,14 +204,14 @@ export async function exportAuditExportTemplateAudit(input: unknown, query: Audi
   } else {
     const columns = ['record_type', 'version', 'scope', 'generated_at', 'sequence', 'degraded', 'partial', 'total',
       'template_id_filter', 'action_filter', 'from', 'through', 'id', 'at', 'action', 'template_id',
-      'previous_revision', 'revision', 'target_revision', 'state_revision', 'changed_fields'];
+      'previous_revision', 'revision', 'target_revision', 'state_revision', 'changed_fields', 'access_before', 'access_after'];
     const metadata = ['manifest', view.version, view.scope, new Date(view.generatedAt).toISOString(), view.sequence,
       view.degraded, view.partial, view.total, view.filters.templateId, view.filters.action, view.filters.from, view.filters.through];
     const rows: unknown[][] = [columns, [...metadata, ...Array(columns.length - metadata.length).fill(null)]];
     for (const entry of view.entries) rows.push(['mutation', view.version, view.scope, new Date(view.generatedAt).toISOString(),
       view.sequence, view.degraded, view.partial, view.total, view.filters.templateId, view.filters.action, view.filters.from,
       view.filters.through, entry.id, new Date(entry.at).toISOString(), entry.action, entry.templateId, entry.previousRevision,
-      entry.revision, entry.targetRevision, entry.stateRevision, entry.changedFields.join('|')]);
+      entry.revision, entry.targetRevision, entry.stateRevision, entry.changedFields.join('|'), entry.accessBefore, entry.accessAfter]);
     text = rows.map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n';
     contentType = 'text/csv; charset=utf-8';
   }

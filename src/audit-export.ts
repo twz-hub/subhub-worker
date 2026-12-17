@@ -135,6 +135,49 @@ export interface AuditChainProofExport {
   entries: unknown[];
 }
 
+function auditExportEvidence(input: unknown, retained: AuditEntry[], sequence: number, nowMs: number, retentionMs: number) {
+  if (input === null || input === undefined) {
+    return { integrity: 'verified' as const, expectedSequence: 0, retainedRange: null,
+      missingRanges: [] as Array<{ from: number; through: number }>, rejectedRetainedEntries: 0 };
+  }
+  const raw = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : null;
+  if (!raw || raw.version !== 1 || !Number.isSafeInteger(raw.sequence) || Number(raw.sequence) < 0 || !Array.isArray(raw.entries)) {
+    return { integrity: 'invalid' as const, expectedSequence: null, retainedRange: retained.length
+      ? { from: retained[0].id, through: retained.at(-1)!.id } : null,
+    missingRanges: [] as Array<{ from: number; through: number }>, rejectedRetainedEntries: 0 };
+  }
+
+  const normalizedIds = new Set(retained.map(entry => entry.id));
+  const rawIds = new Set<number>();
+  let rejectedRetainedEntries = 0;
+  for (const candidate of raw.entries.slice(-AUDIT_MAX_ENTRIES)) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+      rejectedRetainedEntries++;
+      continue;
+    }
+    const entry = candidate as Record<string, unknown>;
+    const at = typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
+    if (Number.isFinite(at) && at <= nowMs - retentionMs) continue;
+    const valid = Number.isSafeInteger(entry.id) && Number(entry.id) >= 1 && typeof entry.action === 'string' &&
+      isAuditedAction(entry.action) && Number.isInteger(entry.status) && Number(entry.status) >= 100 &&
+      Number(entry.status) <= 599 && Number.isFinite(at) && at <= nowMs;
+    if (!valid || !normalizedIds.has(Number(entry.id)) || rawIds.has(Number(entry.id))) rejectedRetainedEntries++;
+    if (valid) rawIds.add(Number(entry.id));
+  }
+  const missingRanges: Array<{ from: number; through: number }> = [];
+  let expected = 1;
+  for (const entry of retained) {
+    if (entry.id > expected) missingRanges.push({ from: expected, through: entry.id - 1 });
+    expected = entry.id + 1;
+  }
+  if (expected <= Number(raw.sequence)) missingRanges.push({ from: expected, through: Number(raw.sequence) });
+  const sequenceInvalid = Number(raw.sequence) < sequence || Number(raw.sequence) < (retained.at(-1)?.id ?? 0);
+  const integrity = sequenceInvalid || rejectedRetainedEntries > 0 ? 'invalid' : missingRanges.length ? 'partial' : 'verified';
+  return { integrity, expectedSequence: Number(raw.sequence), retainedRange: retained.length
+    ? { from: retained[0].id, through: retained.at(-1)!.id } : null,
+  missingRanges, rejectedRetainedEntries };
+}
+
 const chainEntryKeys = new Set(['id', 'at', 'action', 'status', 'actor', 'outcome', 'previousHash', 'hash']);
 const auditHash = /^[a-f0-9]{64}$/;
 const AUDIT_PROOF_CHAIN_LIMIT = 4096;
@@ -375,12 +418,13 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
   const paginationEnabled = pageSize !== null || cursor !== null;
   let entries = selected.entries;
   let page: AuditExportPage | null = null;
+  const evidence = auditExportEvidence(input, normalized.entries, normalized.sequence, nowMs, retentionMs);
   if (paginationEnabled) {
     const paged = pageAuditEntries(selected.retained, selected.entries, cursor?.sequence ?? normalized.sequence,
       cursor, pageSize ?? cursor!.pageSize, fingerprint, format as AuditExportCursor['format'], scope as AuditExportCursor['scope']);
     if (cursor && cursor.sequence !== normalized.sequence) throw new PublicError('审计导出快照已变化，请重新开始');
     entries = paged.entries;
-    page = paged.page;
+    page = { ...paged.page, partial: paged.page.partial || evidence.integrity !== 'verified' };
   }
   const computedSummary = summarizeAuditEntries(entries);
   const summary = scope === 'entries' || scope === 'statistics' ? undefined : computedSummary;
@@ -391,13 +435,13 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
   const includesHour = groupBy?.includes('hour') ?? false;
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: AUDIT_MAX_ENTRIES, retentionDays: retentionMs / 86_400_000, count: entries.length, completeHistory: false,
-    ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters: aggregation === null ? selected.filters : {
+    exportEvidence: evidence, ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters: aggregation === null ? selected.filters : {
       ...selected.filters, aggregation }, summary,
     ...(includeOutcomeRates ? { includeOutcomeRates: true } : {}),
     ...(page === null ? {} : { pagination: page }) };
   const rows = scope === 'summary' || scope === 'statistics' ? undefined : entries;
   if (format === 'csv') {
-    const columns = ['record_type', 'version', 'generated_at', 'scope', 'count', 'complete_history', 'filters', 'summary',
+    const columns = ['record_type', 'version', 'generated_at', 'scope', 'count', 'complete_history', 'export_evidence', 'filters', 'summary',
       'entry_id', 'entry_at', 'action', 'status', 'actor', 'outcome', 'stat_dimension', 'stat_action', 'stat_status',
       'stat_outcome', 'stat_day', 'stat_count', 'stat_success', 'stat_rejected', 'stat_failed', 'stat_total'];
     const rateColumns = includeOutcomeRates ? ['stat_success_rate_percentage', 'stat_rejected_rate_percentage',
@@ -407,13 +451,13 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
     if (page !== null) columns.push('pagination');
     const row = (values: unknown[]) => values.map(auditCsvCell).join(',') + '\r\n';
     const metadataRow = ['metadata', metadata.version, metadata.generatedAt, metadata.scope, metadata.count,
-      metadata.completeHistory, metadata.filters, metadata.summary, ...Array(16 + rateColumns.length).fill(null),
+      metadata.completeHistory, metadata.exportEvidence, metadata.filters, metadata.summary, ...Array(16 + rateColumns.length).fill(null),
       ...(includesHour ? [null] : []),
       ...(page === null ? [] : [metadata.pagination])];
-    const entryRows = (rows ?? []).map(entry => ['entry', null, null, null, null, null, null, null,
+    const entryRows = (rows ?? []).map(entry => ['entry', null, null, null, null, null, null, null, null,
       entry.id, entry.at, entry.action, entry.status, entry.actor, entry.outcome, ...Array(10 + rateColumns.length).fill(null),
       ...(page === null ? [] : [null])]);
-    const statisticRows = (statistics ?? []).map(statistic => ['statistic', null, null, null, null, null, null, null,
+    const statisticRows = (statistics ?? []).map(statistic => ['statistic', null, null, null, null, null, null, null, null,
       null, null, null, null, null, null, statistic.dimension, statistic.action, statistic.status,
       statistic.outcome, statistic.day, statistic.count, statistic.success, statistic.rejected, statistic.failed, statistic.total,
       ...(includeOutcomeRates ? [statistic.successRatePercentage, statistic.rejectedRatePercentage, statistic.failedRatePercentage] : []),

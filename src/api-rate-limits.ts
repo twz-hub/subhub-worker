@@ -30,7 +30,7 @@ const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/r
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
 const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '/api/config/compare', '/api/audit/alerts', '/api/nodes/import', '/api/nodes/import/statistics', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
   '/api/nodes/dedup-preview', '/api/nodes/dedup-plan-v2', '/api/nodes/pool-plan', '/api/export/compatibility', '/api/subs/failover/preview', '/api/alerts/channels/preview',
-  '/api/rate-limits/report/export', '/api/health/scores/snapshot-delta-alerts/evaluate',
+  '/api/rate-limits/report/export', '/api/rate-limits/report/trends', '/api/health/scores/snapshot-delta-alerts/evaluate',
   '/api/nodes/history/replay', '/api/analytics/probes', '/api/health/report', '/api/health/trends',
   '/api/audit/trends/profiles/statistics', '/api/audit/trends/profiles/batch-statistics',
   '/api/audit/trends/profiles/compare',

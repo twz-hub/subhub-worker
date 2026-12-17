@@ -37,7 +37,44 @@ test('isolates source, code and fingerprint streams and redacts decisions', () =
   ] });
   assert.equal(report.totals.sourceGroups, 4);
   assert.equal(report.totals.notifications, 4);
+  assert.equal(report.groups.length, 4);
+  assert.ok(report.groups.every(group => group.eventCount === 1 && group.highestNotificationSeverity === 'alert'));
   assert.doesNotMatch(JSON.stringify(report), /source-a|source-b|a{64}|b{64}/);
+});
+
+test('dedup preview emits actionable privacy-safe event bundles with input-index mappings', () => {
+  const report = planAlertDedup({ version: 1, nowMs: now, policy, events: [
+    event('private-origin', 60, { severity: 'notice' }),
+    event('private-origin', 50, { severity: 'critical' }),
+    event('private-origin', 19, { severity: 'alert' }),
+    event('other-origin', 10, { fingerprint: 'c'.repeat(64) }),
+  ] });
+  assert.deepEqual(report.groups, [
+    { code, firstIndex: 0, lastIndex: 1, eventIndices: [0, 1], firstOccurredAt: now - 60_000,
+      lastOccurredAt: now - 50_000, eventCount: 2, deduplicatedEvents: 1, suppressedEvents: 0, escalations: 1,
+      highestInputSeverity: 'critical', highestNotificationSeverity: 'critical' },
+    { code, firstIndex: 2, lastIndex: 2, eventIndices: [2], firstOccurredAt: now - 19_000,
+      lastOccurredAt: now - 19_000, eventCount: 1, deduplicatedEvents: 0, suppressedEvents: 1, escalations: 0,
+      highestInputSeverity: 'alert', highestNotificationSeverity: null },
+    { code, firstIndex: 3, lastIndex: 3, eventIndices: [3], firstOccurredAt: now - 10_000,
+      lastOccurredAt: now - 10_000, eventCount: 1, deduplicatedEvents: 0, suppressedEvents: 0, escalations: 0,
+      highestInputSeverity: 'alert', highestNotificationSeverity: 'alert' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(report.groups), /private-origin|other-origin|c{64}/);
+});
+
+test('a more severe repeat bypasses cooldown and upgrades the merged notification', () => {
+  const report = planAlertDedup({ version: 1, nowMs: now, policy, events: [
+    event('source-a', 20, { severity: 'notice' }), event('source-a', 10, { severity: 'critical' }),
+  ] });
+  assert.deepEqual(report.decisions.map(decision => [decision.action, decision.mergedIntoIndex, decision.severity]), [
+    ['notify', null, 'notice'], ['escalate', 0, 'critical'],
+  ]);
+  assert.deepEqual(report.totals, { sourceGroups: 1, events: 2, deduplicated: 0, suppressed: 0, notifications: 1, escalations: 1 });
+  assert.deepEqual(report.byCode, [{ code, sourceGroups: 1, events: 2, deduplicated: 0, suppressed: 0,
+    notifications: 1, escalations: 1, highestSeverity: 'critical' }]);
+  assert.equal(report.groups[0].deduplicatedEvents, 1);
+  assert.equal(report.groups[0].highestNotificationSeverity, 'critical');
 });
 
 test('sorts event time deterministically and uses explicit escalation window boundaries', () => {

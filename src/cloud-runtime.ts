@@ -52,7 +52,7 @@ import type { ProbeFairness, probeFairnessAudit } from './probe-fairness';
 import type { calibrateReviewSensitivity, calibrationRollbackHistory, probeRecoveryReviewView } from './probe-recovery-review';
 import type { apiRateLimitView } from './api-rate-limits';
 import type { ApiRateLimitReportFormat, ApiRateLimitReportQuery, captureApiRateLimitReport,
-  exportApiRateLimitReports, queryApiRateLimitReports } from './api-rate-limit-reports';
+  exportApiRateLimitReports, queryApiRateLimitReports, ApiRateLimitReportTrendQuery, apiRateLimitReportTrends } from './api-rate-limit-reports';
 import type { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import type { NodeTagPolicy } from './node-tag-rules';
@@ -276,6 +276,7 @@ export interface CloudRuntime {
   setNodeTagPolicy?(policy: NodeTagPolicy): void;
   rateLimitStatus?(): ReturnType<typeof apiRateLimitView>;
   rateLimitReports?(query: ApiRateLimitReportQuery): Promise<ReturnType<typeof queryApiRateLimitReports>>;
+  rateLimitReportTrends?(query: ApiRateLimitReportTrendQuery): Promise<ReturnType<typeof apiRateLimitReportTrends>>;
   exportRateLimitReports?(query: ApiRateLimitReportQuery, format: ApiRateLimitReportFormat):
     Promise<Awaited<ReturnType<typeof exportApiRateLimitReports>>>;
   captureRateLimitReport?(expectedSequence: unknown): Promise<ReturnType<typeof captureApiRateLimitReport>['result']>;

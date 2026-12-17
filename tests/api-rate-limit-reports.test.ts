@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { admitApiRequest } from '../src/api-rate-limits.ts';
-import { captureApiRateLimitReport, exportApiRateLimitReports, parseApiRateLimitReportQuery,
-  queryApiRateLimitReports, readApiRateLimitReports } from '../src/api-rate-limit-reports.ts';
+import { apiRateLimitReportTrends, captureApiRateLimitReport, exportApiRateLimitReports,
+  parseApiRateLimitReportQuery, parseApiRateLimitReportTrendQuery, queryApiRateLimitReports,
+  readApiRateLimitReports } from '../src/api-rate-limit-reports.ts';
 import { PublicError, sha256 } from '../src/util.ts';
 
 const now = Date.parse('2026-12-17T12:00:00.000Z');
@@ -80,4 +81,40 @@ test('report exports include full filtered history, stable formats and attachmen
   assert.match(csv.text, /report_id/);
   const json = await exportApiRateLimitReports(state, query, 'json', now + 5000);
   assert.deepEqual(JSON.parse(json.text).entries.map((entry: any) => entry.id), [1, 2, 3]);
+});
+
+test('rate-limit trends compare bounded snapshots without leaking owners or crossing counter windows', () => {
+  let limiter: unknown;
+  let reports: unknown;
+  for (let index = 0; index < 3; index++) {
+    limiter = admitApiRequest(limiter, 'GET', '/api/health/alerts', 'a'.repeat(64), now + index * 1000).state;
+    reports = captureApiRateLimitReport(reports, reports && typeof reports === 'object' ? (reports as any).sequence : 0,
+      limiter, now + index * 1000).state;
+  }
+  const query = parseApiRateLimitReportTrendQuery(new URLSearchParams(
+    `category=alert_match&from=${new Date(now).toISOString()}&through=${new Date(now + 2000).toISOString()}&bucketMinutes=15`));
+  const trend = apiRateLimitReportTrends(reports, query, now + 3000);
+  assert.equal(trend.scope, 'api_rate_limit_capture_trends');
+  assert.equal(trend.sampleCount, 3);
+  assert.deepEqual(trend.categories.map(item => item.category), ['alert_match']);
+  assert.equal(trend.categories[0].buckets.length, 1);
+  assert.equal(trend.categories[0].buckets[0].sampleCount, 3);
+  assert.equal(trend.categories[0].buckets[0].requestCountDelta, 2);
+  assert.equal(trend.categories[0].buckets[0].counterWindowReset, false);
+  assert.equal(trend.categories[0].buckets[0].globalPressure.first, 'normal');
+  assert.doesNotMatch(JSON.stringify(trend), /a{64}|ownerKey|accountId/);
+
+  const resetAt = now + 16 * 60_000;
+  const resetLimiter = admitApiRequest(limiter, 'GET', '/api/health/alerts', 'a'.repeat(64), resetAt).state;
+  const resetReports = captureApiRateLimitReport(reports, 3, resetLimiter, resetAt).state;
+  const withReset = apiRateLimitReportTrends(resetReports, { ...query, throughAt: resetAt }, resetAt + 1000);
+  assert.equal(withReset.categories[0].buckets.length, 2);
+  assert.equal(withReset.categories[0].buckets[1].counterWindowReset, true);
+  assert.equal(withReset.categories[0].buckets[1].requestCountDelta, null);
+
+  for (const input of ['category=unknown', 'bucketMinutes=5', 'from=2026-02-30T00:00:00.000Z',
+    'from=2026-12-17T12:00:00.000Z&through=2026-12-17T11:00:00.000Z', 'category=read&category=write', 'private=1']) {
+    assert.throws(() => parseApiRateLimitReportTrendQuery(new URLSearchParams(input)), PublicError);
+  }
+  assert.throws(() => apiRateLimitReportTrends(reports, query, now - 1), /查询参数无效/);
 });

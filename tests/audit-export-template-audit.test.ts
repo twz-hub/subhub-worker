@@ -50,3 +50,34 @@ test('template audit exports all selected records with stable formats and integr
   assert.throws(() => appendAuditExportTemplateAudit(corrupt, { action: 'delete', templateId: 'weekly', previousRevision: 2,
     revision: null, targetRevision: null, stateRevision: 5, changedFields: ['name', 'filters', 'output', 'access'] }, now + 3000), /存储损坏/);
 });
+
+test('template permission audit records safe access transitions without retaining template contents', async () => {
+  const created = appendAuditExportTemplateAudit(undefined, { action: 'create', templateId: 'shared', previousRevision: null,
+    revision: 1, targetRevision: null, stateRevision: 1, changedFields: ['name', 'filters', 'output', 'access'],
+    accessBefore: null, accessAfter: 'admin' }, now);
+  const granted = appendAuditExportTemplateAudit(created.state, { action: 'update', templateId: 'shared', previousRevision: 1,
+    revision: 2, targetRevision: null, stateRevision: 2, changedFields: ['access'], accessBefore: 'admin',
+    accessAfter: 'authenticated-summary' }, now + 1);
+  const revoked = appendAuditExportTemplateAudit(granted.state, { action: 'delete', templateId: 'shared', previousRevision: 2,
+    revision: null, targetRevision: null, stateRevision: 3, changedFields: ['name', 'filters', 'output', 'access'],
+    accessBefore: 'authenticated-summary', accessAfter: null }, now + 2);
+  const page = queryAuditExportTemplateAudit(revoked.state,
+    { beforeId: null, fromAt: null, throughAt: null, templateId: 'shared', action: null, limit: 10 }, now + 3);
+  assert.deepEqual(page.entries.map(entry => [entry.action, entry.accessBefore, entry.accessAfter]), [
+    ['delete', 'authenticated-summary', null], ['update', 'admin', 'authenticated-summary'], ['create', null, 'admin'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(page), /Private template name|secret filter|export body/);
+  const output = await exportAuditExportTemplateAudit(revoked.state,
+    { beforeId: null, fromAt: null, throughAt: null, templateId: null, action: null, limit: 25 }, 'csv', now + 3);
+  assert.match(output.text, /access_before,access_after/);
+  assert.match(output.text, /admin,authenticated-summary/);
+  for (const invalid of [
+    { action: 'update', previousRevision: 1, revision: 2, before: 'admin', after: 'admin' },
+    { action: 'create', previousRevision: null, revision: 1, before: null, after: 'public' },
+  ]) {
+    const { action, previousRevision, revision, before, after } = invalid;
+    assert.throws(() => appendAuditExportTemplateAudit(revoked.state, { action: action as any, templateId: 'bad',
+      previousRevision, revision, targetRevision: null, stateRevision: 4, changedFields: ['access'],
+      accessBefore: before as any, accessAfter: after as any }, now + 4), /审计事件无效/);
+  }
+});

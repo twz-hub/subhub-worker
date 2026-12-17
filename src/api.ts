@@ -74,7 +74,7 @@ import { parseAuditRetentionHistoryExportQuery, parseAuditRetentionHistoryQuery 
 import { parseAuditExportTemplateAuditQuery } from './audit-export-template-audit';
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
 import { parseScoreSnapshotComparisonExportQuery } from './score-snapshot-export';
-import { parseApiRateLimitReportQuery } from './api-rate-limit-reports';
+import { parseApiRateLimitReportQuery, parseApiRateLimitReportTrendQuery } from './api-rate-limit-reports';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -529,6 +529,12 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const { query } = parseApiRateLimitReportQuery(ctx.url.searchParams);
     return ctx.env.CLOUD?.rateLimitReports ? ok(await ctx.env.CLOUD.rateLimitReports(query)) : fail('限流报表需要云端协调器', 503);
+  },
+  'GET /api/rate-limits/report/trends': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseApiRateLimitReportTrendQuery(ctx.url.searchParams);
+    return ctx.env.CLOUD?.rateLimitReportTrends
+      ? ok(await ctx.env.CLOUD.rateLimitReportTrends(query)) : fail('限流趋势需要云端协调器', 503);
   },
   'GET /api/rate-limits/report/export': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
