@@ -35,6 +35,9 @@
   const REPORT_COMPARISON_HISTORY_SIZE = 24 * 1024;
   const REPORT_COMPARISON_HISTORY_ARCHIVE_SCHEMA = 'subhub.group-health-comparison-history-archive.v1';
   const REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE = 64 * 1024;
+  const HEALTH_TREND_ANOMALY_SETTINGS_SCHEMA = 'subhub.group-health-history-anomaly-settings.v1';
+  const HEALTH_TREND_ANOMALY_DEFAULTS = Object.freeze({ minimumSamples: 5, minimumDeviation: 5,
+    modifiedMadScore: 3.5, iqrMultiplier: 1.5 });
   const REPORT_HISTORY_TREND_PRESET_SCHEMA = 'subhub.group-health-history-trend-presets.v1';
   const REPORT_HISTORY_TREND_PRESET_LIMIT = 8;
   const REPORT_HISTORY_TREND_PRESET_SIZE = 8192;
@@ -92,6 +95,27 @@
 
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const create = tag => document.createElement(tag);
+
+  function utf8ByteLength(value) {
+    let bytes = 0;
+    for (const character of String(value)) {
+      const codePoint = character.codePointAt(0);
+      bytes += codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+    }
+    return bytes;
+  }
+
+  function normalizeHealthAnomalySettings(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        Object.keys(value).sort().join(',') !== 'iqrMultiplier,minimumDeviation,minimumSamples,modifiedMadScore') return null;
+    const { minimumSamples, minimumDeviation, modifiedMadScore, iqrMultiplier } = value;
+    const oneDecimal = number => Number.isFinite(number) && Number.isInteger(number * 10);
+    if (!Number.isInteger(minimumSamples) || minimumSamples < 3 || minimumSamples > 32 ||
+        !oneDecimal(minimumDeviation) || minimumDeviation < 0.1 || minimumDeviation > 100 ||
+        !oneDecimal(modifiedMadScore) || modifiedMadScore < 1 || modifiedMadScore > 10 ||
+        !oneDecimal(iqrMultiplier) || iqrMultiplier < 0.5 || iqrMultiplier > 3) return null;
+    return Object.freeze({ minimumSamples, minimumDeviation, modifiedMadScore, iqrMultiplier });
+  }
 
   function safeId(value) {
     if (value === null || value === undefined) return '';
@@ -372,7 +396,8 @@
     svg.appendChild(path);
   }
 
-  function classifyHealthTrendAnomalies(rows) {
+  function classifyHealthTrendAnomalies(rows, configuredSettings = HEALTH_TREND_ANOMALY_DEFAULTS) {
+    const settings = normalizeHealthAnomalySettings(configuredSettings) || HEALTH_TREND_ANOMALY_DEFAULTS;
     const measured = [];
     const observedTimes = new Set();
     for (const row of rows) {
@@ -402,9 +427,9 @@
     const firstQuartile = quantile(0.25);
     const thirdQuartile = quantile(0.75);
     const iqr = firstQuartile === null ? null : thirdQuartile - firstQuartile;
-    const lowerFence = iqr === null ? null : firstQuartile - 1.5 * iqr;
-    const upperFence = iqr === null ? null : thirdQuartile + 1.5 * iqr;
-    const enoughSamples = measured.length >= 5;
+    const lowerFence = iqr === null ? null : firstQuartile - settings.iqrMultiplier * iqr;
+    const upperFence = iqr === null ? null : thirdQuartile + settings.iqrMultiplier * iqr;
+    const enoughSamples = measured.length >= settings.minimumSamples;
     const method = !enoughSamples ? 'insufficient' : mad > 0 ? 'modified_mad' : iqr > 0 ? 'iqr_fence' : 'flat_baseline';
     const anomalies = [];
     const formatValue = value => Number.isInteger(value) ? String(value) : String(Number(value.toFixed(2)));
@@ -414,28 +439,29 @@
         const distance = Math.abs(delta);
         const modifiedMadScore = mad > 0 ? 0.6745 * distance / mad : null;
         const outlier = method === 'modified_mad'
-          ? distance >= 5 && modifiedMadScore >= 3.5
+          ? distance >= settings.minimumDeviation && modifiedMadScore >= settings.modifiedMadScore
           : method === 'iqr_fence'
             ? row.metric_value < lowerFence || row.metric_value > upperFence
-            : method === 'flat_baseline' && distance >= 5;
+            : method === 'flat_baseline' && distance >= settings.minimumDeviation;
         if (!outlier) continue;
         row.anomaly = true;
         row.anomaly_delta_percentage_points = delta;
         row.anomaly_explanation = method === 'modified_mad'
-          ? `判定：距中位数 ${formatValue(distance)} 个百分点（需至少 5），修正 MAD 分数 ${formatValue(modifiedMadScore)}（需至少 3.5）；中位数 ${formatValue(middle)}%，MAD ${formatValue(mad)}。`
+          ? `判定：距中位数 ${formatValue(distance)} 个百分点（需至少 ${formatValue(settings.minimumDeviation)}），修正 MAD 分数 ${formatValue(modifiedMadScore)}（需至少 ${formatValue(settings.modifiedMadScore)}）；中位数 ${formatValue(middle)}%，MAD ${formatValue(mad)}。`
           : method === 'iqr_fence'
-            ? `判定：${formatValue(row.metric_value)}% 超出 IQR 栅栏 ${formatValue(lowerFence)}%–${formatValue(upperFence)}%（Q1 ${formatValue(firstQuartile)}%、Q3 ${formatValue(thirdQuartile)}%、IQR ${formatValue(iqr)}，栅栏为 Q1−1.5×IQR 至 Q3+1.5×IQR）。`
-            : `判定：${formatValue(distance)} 个百分点超出平坦中位数基线 ${formatValue(middle)}% 至少 5 个百分点的规则。`;
+            ? `判定：${formatValue(row.metric_value)}% 超出 IQR 栅栏 ${formatValue(lowerFence)}%–${formatValue(upperFence)}%（Q1 ${formatValue(firstQuartile)}%、Q3 ${formatValue(thirdQuartile)}%、IQR ${formatValue(iqr)}，乘数 ${formatValue(settings.iqrMultiplier)}）。`
+            : `判定：${formatValue(distance)} 个百分点超出平坦中位数基线 ${formatValue(middle)}% 至少 ${formatValue(settings.minimumDeviation)} 个百分点的规则。`;
         anomalies.push(row);
       }
     }
-    const definition = method === 'modified_mad' ? '修正 MAD 分数至少 3.5 且偏离中位数至少 5 个百分点'
-      : method === 'iqr_fence' ? `低于 ${formatValue(lowerFence)}% 或高于 ${formatValue(upperFence)}%（Q1/Q3 的 1.5 倍 IQR 栅栏）`
-        : method === 'flat_baseline' ? '平坦基线偏离至少 5 个百分点'
-          : '至少需要 5 个不同 UTC 时刻的有效指标样本';
+    const definition = method === 'modified_mad' ? `修正 MAD 分数至少 ${formatValue(settings.modifiedMadScore)} 且偏离中位数至少 ${formatValue(settings.minimumDeviation)} 个百分点`
+      : method === 'iqr_fence' ? `低于 ${formatValue(lowerFence)}% 或高于 ${formatValue(upperFence)}%（Q1/Q3 的 ${formatValue(settings.iqrMultiplier)} 倍 IQR 栅栏）`
+        : method === 'flat_baseline' ? `平坦基线偏离至少 ${formatValue(settings.minimumDeviation)} 个百分点`
+          : `至少需要 ${settings.minimumSamples} 个不同 UTC 时刻的有效指标样本`;
     return { count: anomalies.length, sample_count: measured.length, median: middle, mad, iqr,
-      lower_fence: lowerFence, upper_fence: upperFence, minimum_deviation_percentage_points: 5,
-      modified_mad_score_threshold: 3.5, method, definition, rows: anomalies };
+      lower_fence: lowerFence, upper_fence: upperFence, minimum_deviation_percentage_points: settings.minimumDeviation,
+      modified_mad_score_threshold: settings.modifiedMadScore, minimum_sample_threshold: settings.minimumSamples,
+      iqr_multiplier: settings.iqrMultiplier, method, definition, rows: anomalies };
   }
 
   function healthTrendPlot(rows, metricLabel, anomalySummary = null) {
@@ -9144,6 +9170,7 @@
 
   function comparisonHistoryPanel(layout, current, getReport) {
     const key = safeId(layout.user) ? `${REPORT_COMPARISON_HISTORY_SCHEMA}.${layout.userKey}` : '';
+    const anomalySettingsKey = key ? `${key}.anomaly-settings.v1` : '';
     const panel = create('details');
     panel.className = 'source-card-comparison-history';
     const summary = create('summary');
@@ -9252,7 +9279,59 @@
     const reviewActions = create('div');
     reviewActions.className = 'source-card-history-review-actions';
     const reviewHelp = create('p');
-    reviewHelp.textContent = '复盘包按基准与目标历史导出 UTC 时间、留存范围、逐组状态和可计算差值；包含历史名称及组名，可能敏感。模板不一致、缺组、待评估或缺测时会说明不可比原因，不会补零。';
+    reviewHelp.textContent = '复盘包按基准与目标历史导出 UTC 时间、留存范围、逐组状态和可计算差值；包含历史名称、组名及当前筛选词，可能敏感。模板不一致、缺组、待评估或缺测时会说明不可比原因，不会补零。';
+    const reviewFilterPanel = create('fieldset');
+    reviewFilterPanel.className = 'source-card-history-review-filters';
+    const reviewFilterTitle = create('legend');
+    reviewFilterTitle.textContent = '筛选复盘组';
+    const reviewFilterControls = create('div');
+    reviewFilterControls.className = 'source-card-history-review-filter-controls';
+    const reviewSearchLabel = create('label');
+    reviewSearchLabel.textContent = '按组名查找';
+    const reviewSearch = create('input');
+    reviewSearch.type = 'search';
+    reviewSearch.className = 'input';
+    reviewSearch.maxLength = 80;
+    reviewSearch.autocomplete = 'off';
+    reviewSearch.dataset.sourceCardRead = 'comparison-history-review-search';
+    reviewSearchLabel.appendChild(reviewSearch);
+    function reviewFilterSelect(kind, text, options) {
+      const label = create('label');
+      label.textContent = text;
+      const select = create('select');
+      select.className = 'input';
+      select.dataset.sourceCardRead = `comparison-history-review-${kind}`;
+      for (const [value, description] of options) {
+        const option = create('option');
+        option.value = value;
+        option.textContent = description;
+        select.appendChild(option);
+      }
+      select.value = options[0]?.[0] || '';
+      label.appendChild(select);
+      reviewFilterControls.appendChild(label);
+      return select;
+    }
+    const reviewGroupType = reviewFilterSelect('group-type', '组类型', [
+      ['all', '全部类型'], ['自动', '自动分组'], ['自定义', '自定义分组'],
+    ]);
+    const reviewAvailability = reviewFilterSelect('availability', '健康率变化', [
+      ['all', '全部变化'], ['available', '可计算'], ['unavailable', '不可计算'],
+    ]);
+    const reviewState = reviewFilterSelect('state', '两侧状态', [
+      ['all', '全部状态'], ['evaluated', '两侧均已评估'], ['pending', '至少一侧非已评估'], ['missing', '单侧未存档'],
+    ]);
+    const reviewFilterReset = create('button');
+    reviewFilterReset.type = 'button';
+    reviewFilterReset.className = 'btn btn-ghost btn-sm';
+    reviewFilterReset.dataset.sourceCardRead = 'comparison-history-review-reset';
+    reviewFilterReset.textContent = '清除复盘筛选';
+    const reviewFilterStatus = create('span');
+    reviewFilterStatus.dataset.sourceCardRead = 'comparison-history-review-filter-status';
+    reviewFilterStatus.setAttribute('role', 'status');
+    reviewFilterStatus.setAttribute('aria-live', 'polite');
+    reviewFilterControls.append(reviewSearchLabel, reviewFilterReset, reviewFilterStatus);
+    reviewFilterPanel.append(reviewFilterTitle, reviewFilterControls);
     const reviewExports = new Map();
     for (const format of ['json', 'csv']) {
       const button = create('button');
@@ -9267,7 +9346,7 @@
     reviewStatus.dataset.sourceCardRead = 'comparison-history-review-status';
     reviewStatus.setAttribute('role', 'status');
     reviewStatus.setAttribute('aria-live', 'polite');
-    reviewActions.append(reviewHelp, reviewStatus);
+    reviewActions.append(reviewHelp, reviewFilterPanel, reviewStatus);
     const series = create('section');
     series.className = 'source-card-history-series';
     const seriesTitle = create('h4');
@@ -9702,6 +9781,10 @@
     status.dataset.sourceCardRead = 'comparison-history-status';
     status.id = `source-card-history-status-${++groupSequence}`;
     reviewStatus.id = `source-card-history-review-status-${++groupSequence}`;
+    reviewFilterStatus.id = `source-card-history-review-filter-status-${++groupSequence}`;
+    for (const control of [reviewSearch, reviewGroupType, reviewAvailability, reviewState]) {
+      control.setAttribute('aria-describedby', reviewFilterStatus.id);
+    }
     for (const button of reviewExports.values()) button.setAttribute('aria-describedby', reviewStatus.id);
     for (const input of [exportFrom, exportTo, exportDateBasis, exportWindow]) input.setAttribute('aria-describedby', status.id);
     const historyStatistics = create('details');
@@ -10007,6 +10090,59 @@
     healthAnomalyNext.className = 'btn btn-ghost btn-sm';
     healthAnomalyNext.textContent = '定位异常偏离';
     healthAnomalyNext.dataset.sourceCardRead = 'history-trend-anomaly-next';
+    const healthAnomalySettingsPanel = create('details');
+    healthAnomalySettingsPanel.className = 'source-card-history-anomaly-settings';
+    const healthAnomalySettingsTitle = create('summary');
+    healthAnomalySettingsTitle.textContent = '配置统计异常阈值';
+    const healthAnomalySettingsHelp = create('p');
+    healthAnomalySettingsHelp.textContent = '阈值仅影响当前账号本机的图表分类与说明，不是告警，不写入趋势 v4 文件。至少样本数为 3–32；百分点为 0.1–100；修正 MAD 分数为 1–10；IQR 乘数为 0.5–3。';
+    healthAnomalySettingsHelp.id = `source-card-health-anomaly-settings-help-${++groupSequence}`;
+    const healthAnomalySettingsControls = create('div');
+    healthAnomalySettingsControls.className = 'source-card-history-anomaly-settings-controls';
+    function anomalySettingInput(kind, labelText, min, max, step, value) {
+      const label = create('label');
+      label.textContent = labelText;
+      const input = create('input');
+      input.type = 'number';
+      input.className = 'input';
+      input.min = String(min);
+      input.max = String(max);
+      input.step = String(step);
+      input.value = String(value);
+      input.inputMode = 'decimal';
+      input.dataset.sourceCardRead = `history-trend-anomaly-${kind}`;
+      label.appendChild(input);
+      healthAnomalySettingsControls.appendChild(label);
+      return input;
+    }
+    const healthAnomalyMinimumSamples = anomalySettingInput('minimum-samples', '不同 UTC 时刻最少样本数', 3, 32, 1,
+      HEALTH_TREND_ANOMALY_DEFAULTS.minimumSamples);
+    const healthAnomalyMinimumDeviation = anomalySettingInput('minimum-deviation', 'MAD/平坦基线最小偏差百分点', 0.1, 100, 0.1,
+      HEALTH_TREND_ANOMALY_DEFAULTS.minimumDeviation);
+    const healthAnomalyMadScore = anomalySettingInput('mad-score', '修正 MAD 最低分数', 1, 10, 0.1,
+      HEALTH_TREND_ANOMALY_DEFAULTS.modifiedMadScore);
+    const healthAnomalyIqrMultiplier = anomalySettingInput('iqr-multiplier', 'IQR 栅栏乘数', 0.5, 3, 0.1,
+      HEALTH_TREND_ANOMALY_DEFAULTS.iqrMultiplier);
+    const healthAnomalySave = create('button');
+    healthAnomalySave.type = 'button';
+    healthAnomalySave.className = 'btn btn-ghost btn-sm';
+    healthAnomalySave.dataset.sourceCardRead = 'history-trend-anomaly-save';
+    healthAnomalySave.textContent = '保存并重算阈值';
+    const healthAnomalyReset = create('button');
+    healthAnomalyReset.type = 'button';
+    healthAnomalyReset.className = 'btn btn-ghost btn-sm';
+    healthAnomalyReset.dataset.sourceCardRead = 'history-trend-anomaly-reset';
+    healthAnomalyReset.textContent = '恢复默认并保存';
+    const healthAnomalySettingsStatus = create('p');
+    healthAnomalySettingsStatus.dataset.sourceCardRead = 'history-trend-anomaly-settings-status';
+    healthAnomalySettingsStatus.setAttribute('role', 'status');
+    healthAnomalySettingsStatus.setAttribute('aria-live', 'polite');
+    healthAnomalySettingsStatus.id = `source-card-health-anomaly-settings-${++groupSequence}`;
+    for (const input of [healthAnomalyMinimumSamples, healthAnomalyMinimumDeviation, healthAnomalyMadScore, healthAnomalyIqrMultiplier]) {
+      input.setAttribute('aria-describedby', `${healthAnomalySettingsHelp.id} ${healthAnomalySettingsStatus.id}`);
+    }
+    healthAnomalySettingsControls.append(healthAnomalySave, healthAnomalyReset, healthAnomalySettingsStatus);
+    healthAnomalySettingsPanel.append(healthAnomalySettingsTitle, healthAnomalySettingsHelp, healthAnomalySettingsControls);
     const healthTrendExports = create('div');
     healthTrendExports.className = 'source-card-history-trend-actions';
     const healthTrendExportButtons = new Map();
@@ -10028,7 +10164,7 @@
     for (const input of [healthFrom, healthTo, healthTemplate]) input.setAttribute('aria-describedby', healthTrendExportStatus.id);
     healthControls.append(healthGroupLabel, healthWindowLabel, healthSampleLimitLabel, healthPeriodLabel, healthMetricLabel,
       healthStateLabel, healthMinimumLabel, healthMaximumLabel, healthFromLabel, healthToLabel, healthTemplateLabel,
-      healthFilterReset, healthAnomalyNext, healthTrendExports);
+      healthFilterReset, healthAnomalyNext, healthAnomalySettingsPanel, healthTrendExports);
     const healthSummary = create('p');
     healthSummary.dataset.sourceCardRead = 'history-trend-summary';
     healthSummary.setAttribute('role', 'status');
@@ -10452,6 +10588,11 @@
     let snapshot;
     let pending = '';
     let archivePreviewData = null;
+    let historyReviewHasRendered = false;
+    let healthAnomalySettings = { ...HEALTH_TREND_ANOMALY_DEFAULTS };
+    let healthAnomalySettingsSnapshot = null;
+    let healthAnomalySettingsMessage = '';
+    let healthAnomalySettingsFeedback = '';
     const managedNames = new Set();
     let pendingManagement = '';
     let pendingManagementUndo = false;
@@ -12133,7 +12274,8 @@
     }
 
     function parseHistoryArchive(text) {
-      if (typeof text !== 'string' || !text.trim() || text.length > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) return null;
+      if (typeof text !== 'string' || !text.trim() || text.length > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE ||
+          utf8ByteLength(text) > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) return null;
       try {
         const archive = JSON.parse(text);
         if (!archive || Object.keys(archive).length !== 4 || archive.schema !== REPORT_COMPARISON_HISTORY_ARCHIVE_SCHEMA ||
@@ -12163,8 +12305,8 @@
         return;
       }
       const text = String(archiveInput.value || '').trim();
-      if (text.length > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) {
-        archiveStatus.textContent = `归档超过 ${REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE / 1024} KiB 上限；本机历史未更改。`;
+      if (text.length > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE || utf8ByteLength(text) > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) {
+        archiveStatus.textContent = `归档超过 ${REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE / 1024} KiB UTF-8 上限；本机历史未更改。`;
         refresh();
         return;
       }
@@ -12229,8 +12371,8 @@
       if (!entries.length) return;
       const archive = { schema: REPORT_COMPARISON_HISTORY_ARCHIVE_SCHEMA, version: 1,
         exported_at_utc: new Date().toISOString(), entries };
-      if (JSON.stringify(archive, null, 2).length > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) {
-        archiveStatus.textContent = '归档超过安全文件大小上限；本机历史未更改，也未发起下载。';
+      if (utf8ByteLength(JSON.stringify(archive, null, 2)) > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) {
+        archiveStatus.textContent = `归档超过 ${REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE / 1024} KiB UTF-8 上限；本机历史未更改，也未发起下载。`;
         return;
       }
       try {
@@ -12258,7 +12400,8 @@
       try {
         if (typeof file.text !== 'function') throw new Error();
         const text = await file.text();
-        if (text.length > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) throw new Error();
+        if (text.length > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE ||
+            utf8ByteLength(text) > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) throw new Error();
         archiveInput.value = text;
         archiveStatus.textContent = '文件已载入编辑区；请验证并预览后再确认导入。';
       } catch {
@@ -12830,6 +12973,97 @@
       }
     });
 
+    function syncHealthAnomalySettingsControls() {
+      healthAnomalyMinimumSamples.value = String(healthAnomalySettings.minimumSamples);
+      healthAnomalyMinimumDeviation.value = String(healthAnomalySettings.minimumDeviation);
+      healthAnomalyMadScore.value = String(healthAnomalySettings.modifiedMadScore);
+      healthAnomalyIqrMultiplier.value = String(healthAnomalySettings.iqrMultiplier);
+    }
+
+    function readHealthAnomalySettings() {
+      healthAnomalySettings = { ...HEALTH_TREND_ANOMALY_DEFAULTS };
+      healthAnomalySettingsSnapshot = undefined;
+      healthAnomalySettingsFeedback = '';
+      if (!anomalySettingsKey) {
+        healthAnomalySettingsMessage = '当前账号不可用，阈值配置保持默认且不会写入。';
+        syncHealthAnomalySettingsControls();
+        return;
+      }
+      try {
+        healthAnomalySettingsSnapshot = globalThis.localStorage.getItem(anomalySettingsKey);
+        if (healthAnomalySettingsSnapshot === null) healthAnomalySettingsMessage = '当前账号使用默认阈值；保存后仅写入本机偏好。';
+        else {
+          const stored = JSON.parse(healthAnomalySettingsSnapshot);
+          const settings = stored && Object.keys(stored).length === 2 &&
+            stored.schema === HEALTH_TREND_ANOMALY_SETTINGS_SCHEMA
+            ? normalizeHealthAnomalySettings(stored.settings) : null;
+          if (settings) {
+            healthAnomalySettings = { ...settings };
+            healthAnomalySettingsMessage = '已读取当前账号本机阈值；趋势 v4 导出不包含此配置。';
+          } else healthAnomalySettingsMessage = '本机阈值存档无效，当前使用安全默认值；保存或恢复默认值可替换损坏存档。';
+        }
+      } catch {
+        healthAnomalySettingsSnapshot = undefined;
+        healthAnomalySettingsMessage = '无法读取本机阈值存档；为避免覆盖未知内容，配置写入已禁用。';
+      }
+      syncHealthAnomalySettingsControls();
+    }
+
+    function healthAnomalySettingsDraft() {
+      const fields = [
+        [healthAnomalyMinimumSamples, 'minimumSamples', 3, 32, true],
+        [healthAnomalyMinimumDeviation, 'minimumDeviation', 0.1, 100, false],
+        [healthAnomalyMadScore, 'modifiedMadScore', 1, 10, false],
+        [healthAnomalyIqrMultiplier, 'iqrMultiplier', 0.5, 3, false],
+      ];
+      const settings = {};
+      let invalid = false;
+      for (const [input, keyName, minimum, maximum, wholeNumber] of fields) {
+        const text = String(input.value || '');
+        const value = Number(text);
+        const validText = wholeNumber ? /^\d{1,2}$/.test(text) : /^\d{1,3}(?:\.\d)?$/.test(text);
+        const validStep = wholeNumber || Number.isInteger(value * 10);
+        const valid = !input.validity?.badInput && validText && Number.isFinite(value) &&
+          value >= minimum && value <= maximum && validStep;
+        input.setAttribute('aria-invalid', String(!valid));
+        invalid ||= !valid;
+        settings[keyName] = value;
+      }
+      const normalized = invalid ? null : normalizeHealthAnomalySettings(settings);
+      healthAnomalySave.disabled = !normalized || !anomalySettingsKey || healthAnomalySettingsSnapshot === undefined ||
+        JSON.stringify(normalized) === JSON.stringify(healthAnomalySettings);
+      healthAnomalyReset.disabled = !anomalySettingsKey || healthAnomalySettingsSnapshot === undefined ||
+        !current() || !panel.isConnected;
+      return normalized;
+    }
+
+    function saveHealthAnomalySettings(next, button, message) {
+      if (!ready(button) || !next || healthAnomalySettingsSnapshot === undefined) return false;
+      try {
+        if (globalThis.localStorage.getItem(anomalySettingsKey) !== healthAnomalySettingsSnapshot) {
+          readHealthAnomalySettings();
+          healthAnomalySettingsFeedback = '检测到其它标签页更改阈值；已读取最新设置，当前图表未覆盖。';
+          healthAnomalySettingsStatus.textContent = healthAnomalySettingsFeedback;
+          renderHealthTrend();
+          return false;
+        }
+        const serialized = JSON.stringify({ schema: HEALTH_TREND_ANOMALY_SETTINGS_SCHEMA, settings: next });
+        globalThis.localStorage.setItem(anomalySettingsKey, serialized);
+        healthAnomalySettingsSnapshot = serialized;
+      } catch {
+        healthAnomalySettingsStatus.textContent = '本机阈值写入失败；当前图表保持原规则，未更改趋势历史。';
+        return false;
+      }
+      healthAnomalySettings = { ...next };
+      healthAnomalySettingsMessage = message;
+      healthAnomalySettingsFeedback = message;
+      syncHealthAnomalySettingsControls();
+      healthAnomalySettingsStatus.textContent = message;
+      renderHealthTrend();
+      healthAnomalySettingsStatus.focus?.();
+      return true;
+    }
+
     function healthTrendFilters() {
       const percent = input => {
         if (input.validity?.badInput) return NaN;
@@ -12907,7 +13141,7 @@
         }
         return true;
       });
-      const anomalySummary = classifyHealthTrendAnomalies(rows);
+      const anomalySummary = classifyHealthTrendAnomalies(rows, healthAnomalySettings);
       const metricValues = rows.map(row => row.metric_value).filter(value => Number.isFinite(value));
       const sortedValues = [...metricValues].sort((left, right) => left - right);
       const median = sortedValues.length ? sortedValues.length % 2
@@ -13078,6 +13312,12 @@
       renderHealthPeriod(timed);
       const data = healthTrendData();
       const locked = !key || snapshot === undefined || !current();
+      for (const input of [healthAnomalyMinimumSamples, healthAnomalyMinimumDeviation, healthAnomalyMadScore,
+        healthAnomalyIqrMultiplier]) input.disabled = locked;
+      healthAnomalySettingsStatus.textContent = healthAnomalySettingsFeedback || healthAnomalySettingsMessage;
+      healthAnomalySettingsStatus.hidden = false;
+      healthAnomalySettingsDraft();
+      if (locked) healthAnomalySave.disabled = healthAnomalyReset.disabled = true;
       healthAnomalyDefinition = data?.anomalySummary.definition || '当前没有有效异常分类样本';
       for (const button of healthTrendExportButtons.values()) button.disabled = locked || !data?.rows.length;
       healthAnomalyCursor = -1;
@@ -13128,8 +13368,10 @@
       const anomaly = data.anomalySummary;
       const anomalyMethod = anomaly.method === 'modified_mad' ? `中位数 ${anomaly.median}%、MAD ${anomaly.mad}、修正 MAD 分数` :
         anomaly.method === 'iqr_fence' ? `Q1 ${data.summary.lower_quartile_percent}%、Q3 ${data.summary.upper_quartile_percent}%、栅栏 ${anomaly.lower_fence}%–${anomaly.upper_fence}%` :
-          anomaly.method === 'flat_baseline' ? `平坦中位数基线 ${anomaly.median}%、5 个百分点下限` : anomaly.definition;
-      healthAnomalyStatus.textContent = `统计异常偏离 · ${anomaly.count} 点 · ${anomaly.sample_count} 个不同 UTC 时刻 · ${anomalyMethod}。${anomaly.definition}。修正 MAD 同时要求绝对偏差至少 ${anomaly.minimum_deviation_percentage_points} 个百分点和标准分至少 ${anomaly.modified_mad_score_threshold}；重复时刻只计首个，待评估、缺测和无效时间不进入分类。仅对当前筛选后的已评估指标作统计解释，不是服务事故或告警。`;
+          anomaly.method === 'flat_baseline' ? `平坦中位数基线 ${anomaly.median}%、${anomaly.minimum_deviation_percentage_points} 个百分点下限` : anomaly.definition;
+      const madThresholdHelp = anomaly.method === 'modified_mad'
+        ? `修正 MAD 同时要求绝对偏差至少 ${anomaly.minimum_deviation_percentage_points} 个百分点和标准分至少 ${anomaly.modified_mad_score_threshold}。` : '';
+      healthAnomalyStatus.textContent = `统计异常偏离 · ${anomaly.count} 点 · ${anomaly.sample_count}/${anomaly.minimum_sample_threshold} 个不同 UTC 时刻 · ${anomalyMethod}。${anomaly.definition}。${madThresholdHelp}阈值仅作当前账号本机统计浏览；重复时刻只计首个，待评估、缺测和无效时间不进入分类，不是服务事故或告警。`;
       for (const sample of data.rows) {
         const entry = sample.history_entry;
         const row = create('tr');
@@ -13211,7 +13453,11 @@
       compare.disabled = locked || !baseline.value || !target.value || baseline.value === target.value;
       const hasReviewPair = Boolean(baseline.value && target.value && baseline.value !== target.value &&
         entries.some(entry => entry.name === baseline.value) && entries.some(entry => entry.name === target.value));
-      for (const button of reviewExports.values()) button.disabled = locked || !hasReviewPair;
+      const reviewData = hasReviewPair ? filteredHistoryReviewData() : null;
+      for (const button of reviewExports.values()) button.disabled = locked || !hasReviewPair || !reviewData?.rows.length;
+      reviewFilterStatus.textContent = !hasReviewPair ? '选择两份不同历史后可筛选组级复盘。'
+        : !reviewData ? '复盘筛选无效；检查搜索文本与筛选选项。'
+          : `复盘筛选命中 ${reviewData.rows.length}/${reviewData.scope.unfiltered_aligned_stored_group_count} 组；筛选不更改本机历史。`;
       remove.disabled = locked || !item;
       clear.disabled = locked || !entries.length;
       const exportData = historyExportData();
@@ -13281,6 +13527,8 @@
       pendingManagement = '';
       pendingManagementUndo = false;
       historyDeletionUndo = null;
+      historyReviewHasRendered = false;
+      readHealthAnomalySettings();
       readTrendPresets();
       render(message, '', entries.length > 1 ? entries.at(-2).name : '', entries.at(-1)?.name || '');
     }
@@ -13313,6 +13561,7 @@
       entries = next;
       resetSnapshotSharing();
       output.replaceChildren();
+      historyReviewHasRendered = false;
       seriesOutput.replaceChildren();
       render(message, selectedName, next.length > 1 ? next.at(-2).name : '', next.at(-1)?.name || '');
       return true;
@@ -13411,10 +13660,53 @@
           interpretation: '本报告比较两个已保存快照，不表示连续监控、当前状态或服务事故' }, rows };
     }
 
+    function historyReviewFilters() {
+      const query = String(reviewSearch.value || '').trim().normalize('NFC');
+      const groupType = reviewGroupType.value;
+      const availability = reviewAvailability.value;
+      const stateFilter = reviewState.value;
+      const validQuery = query.length <= 80 && !/[\u0000-\u001f\u007f]/.test(query);
+      const validGroupType = ['all', '自动', '自定义'].includes(groupType);
+      const validAvailability = ['all', 'available', 'unavailable'].includes(availability);
+      const validState = ['all', 'evaluated', 'pending', 'missing'].includes(stateFilter);
+      reviewSearch.setAttribute('aria-invalid', String(!validQuery));
+      reviewGroupType.setAttribute('aria-invalid', String(!validGroupType));
+      reviewAvailability.setAttribute('aria-invalid', String(!validAvailability));
+      reviewState.setAttribute('aria-invalid', String(!validState));
+      return validQuery && validGroupType && validAvailability && validState
+        ? { query, group_type: groupType, availability, state: stateFilter } : null;
+    }
+
+    function filteredHistoryReviewData() {
+      const report = historyReviewData();
+      const filters = historyReviewFilters();
+      if (!report || !filters) return null;
+      const query = filters.query.normalize('NFKC').toLocaleLowerCase();
+      const rows = report.rows.filter(row => {
+        if (filters.group_type !== 'all' && row.group_type !== filters.group_type) return false;
+        if (query && !`${row.group} ${row.group_type}`.normalize('NFKC').toLocaleLowerCase().includes(query)) return false;
+        const deltaAvailable = row.changes.health_percentage_points.available;
+        if (filters.availability !== 'all' && deltaAvailable !== (filters.availability === 'available')) return false;
+        const baselineMissing = row.baseline.status === '未包含或未存档';
+        const targetMissing = row.target.status === '未包含或未存档';
+        const bothEvaluated = row.baseline.status === '已评估' && row.target.status === '已评估';
+        if (filters.state === 'evaluated' && !bothEvaluated) return false;
+        if (filters.state === 'pending' && (baselineMissing || targetMissing || bothEvaluated)) return false;
+        if (filters.state === 'missing' && !(baselineMissing || targetMissing)) return false;
+        return true;
+      });
+      const scope = { ...report.scope, unfiltered_aligned_stored_group_count: report.rows.length,
+        filtered_group_count: rows.length };
+      return { ...report, schema: 'subhub.group-health-history-review.v2', version: 2,
+        scope, filters, rows };
+    }
+
     function historyReviewCsv(data) {
       const columns = ['baseline_name', 'target_name', 'baseline_template', 'target_template',
         'baseline_saved_at_utc', 'target_saved_at_utc', 'baseline_observed_at_utc', 'target_observed_at_utc',
-        'same_template', 'same_stored_scope', 'group', 'group_type', 'baseline_status', 'target_status',
+        'same_template', 'same_stored_scope', 'filtered_group_count', 'unfiltered_aligned_stored_group_count',
+        'filter_group_type', 'filter_availability', 'filter_state', 'filter_group_query',
+        'group', 'group_type', 'baseline_status', 'target_status',
         'baseline_health_percent', 'target_health_percent', 'health_percentage_points_delta',
         'baseline_healthy_sources', 'target_healthy_sources', 'healthy_sources_delta',
         'baseline_assessed_sources', 'target_assessed_sources', 'assessed_sources_delta',
@@ -13422,7 +13714,9 @@
       const rows = data.rows.map(row => [data.baseline.name, data.target.name, data.baseline.template,
         data.target.template, data.baseline.saved_at_utc, data.target.saved_at_utc,
         data.baseline.observed_at_utc, data.target.observed_at_utc, data.scope.same_template,
-        data.scope.same_stored_scope, row.group, row.group_type, row.baseline.status, row.target.status,
+        data.scope.same_stored_scope, data.scope.filtered_group_count, data.scope.unfiltered_aligned_stored_group_count,
+        data.filters.group_type, data.filters.availability, data.filters.state, data.filters.query,
+        row.group, row.group_type, row.baseline.status, row.target.status,
         row.baseline.health_percent, row.target.health_percent, row.changes.health_percentage_points.delta,
         row.baseline.healthy_sources, row.target.healthy_sources, row.changes.healthy_sources.delta,
         row.baseline.assessed_sources, row.target.assessed_sources, row.changes.assessed_sources.delta,
@@ -13437,15 +13731,19 @@
         reviewStatus.textContent = '本机历史已变化或无法核对；未导出过期复盘包，请重新读取。';
         return;
       }
-      const data = historyReviewData();
+      const data = filteredHistoryReviewData();
       if (!data) {
-        reviewStatus.textContent = '请选择不同的基准与目标历史后再导出复盘包。';
+        reviewStatus.textContent = '请选择不同的基准与目标历史，并修正无效复盘筛选。';
+        return;
+      }
+      if (!data.rows.length) {
+        reviewStatus.textContent = '当前复盘筛选没有命中组；未生成空文件。';
         return;
       }
       try {
         const started = downloadExport(format, data, 'subhub-group-health-history-review', historyReviewCsv);
         reviewStatus.textContent = started
-          ? `已发起复盘 ${format.toUpperCase()} 下载 · ${data.rows.length} 个已存档组；文件包含历史名称和组名，可能敏感，请确认接收方。`
+          ? `已发起复盘 ${format.toUpperCase()} 下载 · 命中 ${data.rows.length}/${data.scope.unfiltered_aligned_stored_group_count} 组；文件含历史名称、组名和筛选词，请确认接收方。`
           : '当前浏览器不支持复盘文件下载。';
       } catch {
         reviewStatus.textContent = '复盘导出失败；本机历史未更改，请检查浏览器下载权限后重试。';
@@ -13456,6 +13754,13 @@
       const from = entries.find(entry => entry.name === baseline.value);
       const to = entries.find(entry => entry.name === target.value);
       if (!from || !to || from === to) return;
+      const review = filteredHistoryReviewData();
+      if (!review) {
+        output.replaceChildren();
+        reviewFilterStatus.textContent = '复盘筛选无效；请修正搜索文本或选项。';
+        return;
+      }
+      const visibleKeys = new Set(review.rows.map(row => `${row.group_type}:${row.group}`));
       const byKey = entry => new Map(entry.groups.map(group => [`${group.group_type}:${group.group}`, group]));
       const before = byKey(from);
       const after = byKey(to);
@@ -13477,10 +13782,11 @@
       const sharedGroups = [...before.keys()].filter(keyName => after.has(keyName)).length;
       const baselineOnly = [...before.keys()].filter(keyName => !after.has(keyName)).length;
       const targetOnly = [...after.keys()].filter(keyName => !before.has(keyName)).length;
-      scopeDetails.textContent = `${baselineScope} → ${targetScope} · 共同已存档组 ${sharedGroups} · 基准独有 ${baselineOnly} · 目标独有 ${targetOnly}。不同模板、组集合或省略数只表示留存范围有差异，不代表完整库存差异；未知组不补零。`;
+      scopeDetails.textContent = `${baselineScope} → ${targetScope} · 共同已存档组 ${sharedGroups} · 基准独有 ${baselineOnly} · 目标独有 ${targetOnly}。筛选显示 ${review.rows.length}/${keys.length} 个对齐组。不同模板、组集合或省略数只表示留存范围有差异，不代表完整库存差异；未知组不补零。`;
       scopeSummary.append(scopeHeading, scopeDetails);
       output.appendChild(scopeSummary);
       for (const keyName of keys) {
+        if (!visibleKeys.has(keyName)) continue;
         const left = before.get(keyName);
         const right = after.get(keyName);
         const heading = create('strong');
@@ -13509,7 +13815,7 @@
         note.textContent = `存档范围有限：基准省略 ${from.omitted_groups} 组、目标省略 ${to.omitted_groups} 组；受每份最多 32 组限制，未保存组名无法对齐。`;
         output.appendChild(note);
       }
-      status.textContent = `已比较“${from.name}”与“${to.name}” · ${keys.length} 个已存档组键；健康率仅在双方均已评估时计算，缺组不当作零。${sameStoredScope ? '' : ' 请同时阅读范围提示，不能据此推断未存档组。'}`;
+      status.textContent = `已比较“${from.name}”与“${to.name}” · 筛选 ${review.rows.length}/${keys.length} 个已存档组键；健康率仅在双方均已评估时计算，缺组不当作零。${sameStoredScope ? '' : ' 请同时阅读范围提示，不能据此推断未存档组。'}`;
     }
 
     save.addEventListener('click', () => {
@@ -13527,11 +13833,33 @@
       name.value = '';
       resetSnapshotSharing();
       output.replaceChildren();
+      historyReviewHasRendered = false;
       refresh();
     });
-    baseline.addEventListener('change', () => { if (ready(baseline)) { output.replaceChildren(); refresh(); } });
-    target.addEventListener('change', () => { if (ready(target)) { output.replaceChildren(); refresh(); } });
-    compare.addEventListener('click', () => { if (ready(compare)) compareEntries(); });
+    baseline.addEventListener('change', () => { if (ready(baseline)) { output.replaceChildren(); historyReviewHasRendered = false; refresh(); } });
+    target.addEventListener('change', () => { if (ready(target)) { output.replaceChildren(); historyReviewHasRendered = false; refresh(); } });
+    compare.addEventListener('click', () => {
+      if (!ready(compare)) return;
+      historyReviewHasRendered = true;
+      compareEntries();
+    });
+    for (const control of [reviewSearch, reviewGroupType, reviewAvailability, reviewState]) {
+      for (const eventName of control === reviewSearch ? ['input', 'change'] : ['change']) {
+        control.addEventListener(eventName, () => {
+          if (!ready(control)) return;
+          refresh();
+          if (historyReviewHasRendered) compareEntries();
+        });
+      }
+    }
+    reviewFilterReset.addEventListener('click', () => {
+      if (!ready(reviewFilterReset)) return;
+      reviewSearch.value = '';
+      reviewGroupType.value = reviewAvailability.value = reviewState.value = 'all';
+      refresh();
+      if (historyReviewHasRendered) compareEntries();
+      reviewSearch.focus();
+    });
     compareSeries.addEventListener('click', renderHistorySeries);
     seriesJson.addEventListener('click', () => exportHistorySeries('json'));
     seriesCsv.addEventListener('click', () => exportHistorySeries('csv'));
@@ -13823,6 +14151,34 @@
         refresh();
         archiveStatus.focus?.();
       }
+    });
+    for (const input of [healthAnomalyMinimumSamples, healthAnomalyMinimumDeviation, healthAnomalyMadScore,
+      healthAnomalyIqrMultiplier]) {
+      for (const eventName of ['input', 'change']) input.addEventListener(eventName, () => {
+        if (!ready(input)) return;
+        const next = healthAnomalySettingsDraft();
+        healthAnomalySettingsFeedback = next
+          ? JSON.stringify(next) === JSON.stringify(healthAnomalySettings)
+            ? '阈值与已保存设置相同。'
+            : '阈值草稿有效；保存后重算当前图表，取消输入不会更改偏好。'
+          : '阈值无效；检查每项范围、精度和浏览器数字输入，图表保持当前规则。';
+        healthAnomalySettingsStatus.textContent = healthAnomalySettingsFeedback;
+      });
+    }
+    healthAnomalySave.addEventListener('click', () => {
+      if (!ready(healthAnomalySave)) return;
+      const next = healthAnomalySettingsDraft();
+      if (!next) {
+        healthAnomalySettingsFeedback = '阈值无效；偏好和图表未更改。';
+        healthAnomalySettingsStatus.textContent = healthAnomalySettingsFeedback;
+        return;
+      }
+      saveHealthAnomalySettings(next, healthAnomalySave, '已保存并应用本机异常阈值；趋势 v4 文件保持原格式。');
+    });
+    healthAnomalyReset.addEventListener('click', () => {
+      if (!ready(healthAnomalyReset)) return;
+      saveHealthAnomalySettings({ ...HEALTH_TREND_ANOMALY_DEFAULTS }, healthAnomalyReset,
+        '已恢复并保存默认异常阈值；当前趋势已按默认规则重算。');
     });
     healthGroup.addEventListener('change', () => {
       if (!ready(healthGroup)) return;

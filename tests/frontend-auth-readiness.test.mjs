@@ -246,3 +246,29 @@ test('startup network errors offer explicit recheck instead of revealing a skele
   assert.equal(view.elements.get('panelTopbar').hidden, true);
   assert.equal(view.elements.get('panelShell').hidden, true);
 });
+
+test('startup failures distinguish network, timeout and service states without exposing errors or auto-retrying', async () => {
+  const failures = [
+    { message: '网络错误：offline', title: '暂时无法连接' },
+    { message: '请求超时（30 秒）', title: '检查超时' },
+    { status: 503, title: '服务暂不可用' },
+  ];
+  for (const failure of failures) {
+    let calls = 0;
+    const view = appFixture(async () => {
+      calls++;
+      throw Object.assign(new Error('private upstream response'), failure);
+    });
+    await view.init();
+    assert.equal(calls, 1, 'startup does not retry automatically');
+    assert.equal(view.elements.get('authBootTitle').textContent, failure.title);
+    assert.match(view.elements.get('authBootNetwork').textContent, /已联网但服务未响应/);
+    assert.match(view.elements.get('authBootMessage').textContent, /无法确认登录状态/);
+    assert.doesNotMatch(view.elements.get('authBootMessage').textContent, /private upstream/);
+    assert.doesNotMatch(view.elements.get('authBootNetwork').textContent, /private upstream/);
+    assert.equal(view.elements.get('authBootRetry').hidden, false);
+    assert.equal(view.elements.get('authBootRetry').attributes['aria-describedby'], 'authBootMessage authBootNetwork');
+    assert.equal(view.elements.get('panelTopbar').hidden, true);
+    assert.equal(view.elements.get('panelShell').hidden, true);
+  }
+});

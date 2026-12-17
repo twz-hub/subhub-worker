@@ -3286,9 +3286,8 @@ function isAdmin() { return state.me.authenticated && state.me.role === 'admin';
 
 async function loadMe() {
   const epoch = authEpoch;
-  const data = await api('/api/me').catch(() => {});
-  if (epoch !== authEpoch) return false;
-  if (!data) return globalThis.SubHubAuth?.failed();
+  const data = await api('/api/me').catch(error => epoch === authEpoch && globalThis.SubHubAuth.failed(error));
+  if (epoch !== authEpoch || !data) return false;
   state.me = { id: typeof data.id === 'string' ? data.id : '', authenticated: !!data.authenticated, username: data.username || '',
     role: data.role || 'user', protected: !!data.protected };
   if (!state.me.authenticated) {
