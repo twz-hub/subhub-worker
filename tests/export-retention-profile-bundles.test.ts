@@ -3,7 +3,8 @@ import test from 'node:test';
 import { EXPORT_RETENTION_PROFILE_BUNDLE_LIMITS, EXPORT_RETENTION_PROFILE_BUNDLE_SCHEMA,
   EXPORT_RETENTION_PROFILE_BUNDLE_SCOPE, applyExportRetentionProfileImport, exportRetentionProfileBundle,
   inspectExportRetentionProfileBundle, parseExportRetentionProfileBundle, previewExportRetentionProfileImport } from '../src/export-retention-profile-bundles';
-import { EXPORT_RETENTION_PROFILE_LIMITS, updateExportRetentionProfiles, type ExportRetentionProfileState } from '../src/export-retention-profiles';
+import { EXPORT_RETENTION_PROFILE_LIMITS, readExportRetentionProfiles, updateExportRetentionProfiles,
+  type ExportRetentionProfileState } from '../src/export-retention-profiles';
 
 const now = Date.parse('2026-12-18T01:08:00.000Z');
 
@@ -12,12 +13,53 @@ function create(state: unknown, name: string, policy: { maxAgeDays?: number; max
   return updateExportRetentionProfiles(state, { action: 'create', expectedStateRevision: revision, name, policy }, at).state;
 }
 
-function bundle(profiles: Array<{ id: string; name: string; policy?: unknown; createdAt?: number; updatedAt?: number }>) {
+function bundle(profiles: Array<{ id: string; name: string; policy?: unknown; createdAt?: number; updatedAt?: number;
+  spikeThreshold?: unknown }>) {
   return JSON.stringify({ schema: EXPORT_RETENTION_PROFILE_BUNDLE_SCHEMA, version: 1,
     scope: EXPORT_RETENTION_PROFILE_BUNDLE_SCOPE,
     profiles: profiles.map(profile => ({ id: profile.id, name: profile.name, policy: profile.policy ?? { maxEntries: 10 },
-      createdAt: profile.createdAt ?? now - 1000, updatedAt: profile.updatedAt ?? now - 500 })) });
+      createdAt: profile.createdAt ?? now - 1000, updatedAt: profile.updatedAt ?? now - 500,
+      ...(profile.spikeThreshold === undefined ? {} : { spikeThreshold: profile.spikeThreshold }) })) });
 }
+
+test('multi-profile imports commit under one global revision and survive state validation', async () => {
+  const input = bundle([{ id: 'retention-1', name: 'First' }, { id: 'retention-2', name: 'Second' }]);
+  const preview = await previewExportRetentionProfileImport(undefined, { action: 'preview', confirmed: true,
+    expectedStateRevision: 0, bundle: input, conflictStrategy: 'reject' }, now);
+  assert.equal(preview.canApply, true);
+  const imported = await applyExportRetentionProfileImport(undefined, { action: 'apply', confirmed: true,
+    expectedStateRevision: 0, asOf: now, fingerprint: preview.fingerprint, bundle: input,
+    conflictStrategy: 'reject' }, now);
+  assert.equal(imported.state.revision, 1);
+  assert.equal(imported.state.profiles.length, 2);
+  assert.equal(readExportRetentionProfiles(imported.state, now).degraded, false);
+  assert.deepEqual(imported.state.profiles.map(profile => profile.revision), [1, 1]);
+});
+
+test('bundle thresholds round-trip while legacy overwrites preserve local threshold settings', async () => {
+  const threshold = { minimumRemovals: 3, minimumDelta: 2, increasePercent: 125 };
+  const source = updateExportRetentionProfiles(undefined, { action: 'create', expectedStateRevision: 0,
+    name: 'Configured', policy: { maxEntries: 10 }, spikeThreshold: threshold }, now).state;
+  const portable = exportRetentionProfileBundle(source, now);
+  assert.deepEqual(JSON.parse(portable.text).profiles[0].spikeThreshold, threshold);
+  const roundTripPreview = await previewExportRetentionProfileImport(undefined, { action: 'preview', confirmed: true,
+    expectedStateRevision: 0, bundle: portable.text, conflictStrategy: 'reject' }, now);
+  const roundTrip = await applyExportRetentionProfileImport(undefined, { action: 'apply', confirmed: true,
+    expectedStateRevision: 0, asOf: now, fingerprint: roundTripPreview.fingerprint, bundle: portable.text,
+    conflictStrategy: 'reject' }, now);
+  assert.deepEqual(roundTrip.state.profiles[0]?.spikeThreshold, threshold);
+  assert.throws(() => parseExportRetentionProfileBundle(bundle([{ id: 'retention-1', name: 'Invalid threshold',
+    spikeThreshold: { minimumRemovals: 513, minimumDelta: 1, increasePercent: 50 } }]), now), /记录无效/);
+  const legacyInput = bundle([{ id: 'retention-1', name: 'Configured', policy: { maxEntries: 5 } }]);
+  const target = updateExportRetentionProfiles(undefined, { action: 'create', expectedStateRevision: 0,
+    name: 'Configured', policy: { maxEntries: 20 }, spikeThreshold: threshold }, now).state;
+  const preview = await previewExportRetentionProfileImport(target, { action: 'preview', confirmed: true,
+    expectedStateRevision: 1, bundle: legacyInput, conflictStrategy: 'overwrite' }, now);
+  const applied = await applyExportRetentionProfileImport(target, { action: 'apply', confirmed: true,
+    expectedStateRevision: 1, asOf: now, fingerprint: preview.fingerprint, bundle: legacyInput,
+    conflictStrategy: 'overwrite' }, now);
+  assert.deepEqual(applied.state.profiles[0]?.spikeThreshold, threshold);
+});
 
 test('bundle export is stable, bounded, and contains only the documented profile projection', () => {
   let state: unknown = create(undefined, 'Zeta', { maxEntries: 2 });

@@ -101,7 +101,9 @@ import { parseExportValidationStatisticsQuery } from './export-validation-statis
 import { parseImportStatisticsQuery, type ImportKind } from './import-statistics';
 import { parseExportExecutionHistoryQuery } from './export-execution-history';
 import { parseExportHistoryPruneCommand } from './export-history-management';
-import { parseExportRetentionProfileCommand, parseExportRetentionProfileQuery } from './export-retention-profiles';
+import { parseExportRetentionProfileCommand, parseExportRetentionProfileQuery,
+  parseExportRetentionEvaluationTrendQuery } from './export-retention-profiles';
+import { parseExportRetentionProfileHistoryQuery, parseExportRetentionProfileRollbackCommand } from './export-retention-profile-history';
 import { parseExportRetentionAuditExportQuery, parseExportRetentionAuditQuery } from './export-retention-audit';
 import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
@@ -1032,6 +1034,36 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'GET /api/export/plans/history/retention-profiles/history': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseExportRetentionProfileHistoryQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportRetentionProfileHistory) return fail('导出历史保留档案版本历史需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.exportRetentionProfileHistory(query));
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本不存在')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-profiles/rollback': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史保留档案回滚不接受查询参数');
+    const command = parseExportRetentionProfileRollbackCommand(ctx.data);
+    if (!ctx.env.CLOUD?.rollbackExportRetentionProfileVersion) return fail('导出历史保留档案回滚需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.rollbackExportRetentionProfileVersion(command));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('名称已存在')) return fail(error.message, 409);
+      if (error.message.includes('存储损坏') || error.message.includes('容量超限') || error.message.includes('已达上限')) {
+        return fail(error.message, 503);
+      }
+      throw error;
+    }
+  },
   'GET /api/export/plans/history/retention-profiles/export': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('导出历史保留档案导出不接受查询参数');
@@ -1258,6 +1290,22 @@ const routes: Record<string, Handler> = {
       const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
       response.headers.set('X-Subhub-Retention-Evaluation-SHA256', await sha256(result.text));
       response.headers.set('X-Subhub-Retention-Evaluation-Bytes', String(textEncoder.encode(result.text).byteLength));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/export/plans/history/retention-evaluations/trends': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseExportRetentionEvaluationTrendQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportRetentionEvaluationTrends) return fail('导出历史评估趋势需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.exportRetentionEvaluationTrends(query);
+      if (!ctx.url.searchParams.has('format')) return ok(JSON.parse(result.text));
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Retention-Trend-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Retention-Trend-Bytes', String(textEncoder.encode(result.text).byteLength));
       return response;
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
@@ -3256,6 +3304,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
   'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute', 'POST /api/export/plans/history/prune',
   'POST /api/export/plans/history/retention-profiles', 'POST /api/export/plans/history/retention-evaluations/run',
+  'POST /api/export/plans/history/retention-profiles/rollback',
   'POST /api/export/plans/history/retention-profiles/integrity',
   'POST /api/export/plans/history/retention-alerts/batch', 'POST /api/export/plans/history/retention-alerts/rollback-preview',
   'POST /api/export/plans/history/retention-alert-strategies',

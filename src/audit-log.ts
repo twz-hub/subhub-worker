@@ -37,6 +37,7 @@ const actions = new Set([
   'POST /api/export/plans/execute',
   'POST /api/export/plans/history/prune',
   'POST /api/export/plans/history/retention-profiles',
+  'POST /api/export/plans/history/retention-profiles/rollback',
   'GET /api/export/plans/history/retention-profiles/export',
   'POST /api/export/plans/history/retention-profiles/import',
   'POST /api/export/plans/history/retention-evaluations/run',

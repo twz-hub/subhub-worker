@@ -49,7 +49,8 @@ import type { appendExportValidationStatistic, exportValidationStatistics } from
 import type { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
 import type { manageExportExecutionHistory } from './export-history-management';
 import type { evaluateExportRetentionProfiles, exportRetentionEvaluationReport, readExportRetentionProfiles,
-  updateExportRetentionProfiles } from './export-retention-profiles';
+  exportRetentionEvaluationTrends, updateExportRetentionProfiles } from './export-retention-profiles';
+import type { queryExportRetentionProfileHistory, rollbackExportRetentionProfileVersion } from './export-retention-profile-history';
 import type { applyExportRetentionProfileImport, exportRetentionProfileBundle,
   inspectExportRetentionProfileBundle, previewExportRetentionProfileImport } from './export-retention-profile-bundles';
 import type { applyExportRetentionAlertAction, previewExportRetentionAlertAction } from './export-retention-alert-actions';
@@ -365,6 +366,9 @@ export interface CloudRuntime {
   recordExportExecutionHistory?(event: Parameters<typeof appendExportExecutionHistory>[1]): Promise<boolean>;
   manageExportExecutionHistory?(command: unknown): Promise<Awaited<ReturnType<typeof manageExportExecutionHistory>>['result']>;
   exportRetentionProfiles?(): Promise<ReturnType<typeof readExportRetentionProfiles>>;
+  exportRetentionProfileHistory?(query: Parameters<typeof queryExportRetentionProfileHistory>[2]):
+    Promise<ReturnType<typeof queryExportRetentionProfileHistory>>;
+  rollbackExportRetentionProfileVersion?(command: unknown): Promise<ReturnType<typeof rollbackExportRetentionProfileVersion>['result']>;
   manageExportRetentionProfiles?(command: unknown): Promise<ReturnType<typeof updateExportRetentionProfiles>['result']>;
   downloadExportRetentionProfileBundle?(): Promise<ReturnType<typeof exportRetentionProfileBundle>>;
   inspectExportRetentionProfileBundle?(input: unknown): Promise<Awaited<ReturnType<typeof inspectExportRetentionProfileBundle>>>;
@@ -385,6 +389,8 @@ export interface CloudRuntime {
   runExportRetentionIntegrityInspection?(): Promise<unknown>;
   exportRetentionEvaluations?(query: Parameters<typeof exportRetentionEvaluationReport>[1]):
     Promise<ReturnType<typeof exportRetentionEvaluationReport>>;
+  exportRetentionEvaluationTrends?(query: Parameters<typeof exportRetentionEvaluationTrends>[1]):
+    Promise<ReturnType<typeof exportRetentionEvaluationTrends>>;
   evaluateExportRetentionProfiles?(): Promise<ReturnType<typeof evaluateExportRetentionProfiles>['result']>;
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;

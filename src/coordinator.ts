@@ -48,9 +48,11 @@ import { appendExportRuleAudit, exportRuleAuditDownload, exportRuleAuditView, ty
 import { appendExportValidationStatistic, exportValidationStatistics, readExportValidationStatistics } from './export-validation-statistics';
 import { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
 import { manageExportExecutionHistory } from './export-history-management';
-import { evaluateExportRetentionProfiles, exportRetentionEvaluationReport, nextExportRetentionEvaluationAt,
+import { evaluateExportRetentionProfiles, exportRetentionEvaluationReport, exportRetentionEvaluationTrends, nextExportRetentionEvaluationAt,
   readExportRetentionEvaluations, readExportRetentionProfiles, updateExportRetentionProfiles,
   type ExportRetentionEvaluationState, type ExportRetentionProfileState } from './export-retention-profiles';
+import { appendExportRetentionProfileHistory, queryExportRetentionProfileHistory,
+  rollbackExportRetentionProfileVersion } from './export-retention-profile-history';
 import { applyExportRetentionProfileImport, exportRetentionProfileBundle, inspectExportRetentionProfileBundle,
   previewExportRetentionProfileImport } from './export-retention-profile-bundles';
 import { alertActionEventCode, alertActionEventDetails, applyExportRetentionAlertAction,
@@ -193,6 +195,7 @@ const HEALTH_REPORT_PROFILES = 'health-report-profiles';
 const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
 const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
 const EXPORT_RETENTION_PROFILES = 'export-retention-profiles';
+const EXPORT_RETENTION_PROFILE_HISTORY = 'export-retention-profile-history';
 const EXPORT_RETENTION_EVALUATIONS = 'export-retention-evaluations';
 const IMPORT_STATISTICS = 'import-statistics';
 
@@ -729,6 +732,26 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (read.degraded) throw new PublicError('导出历史保留档案存储损坏，拒绝读取');
           return { state: read.state, degraded: false };
         },
+        exportRetentionProfileHistory: async query => {
+          const stored = await ctx.storage.get<unknown>([EXPORT_RETENTION_PROFILES, EXPORT_RETENTION_PROFILE_HISTORY]);
+          return queryExportRetentionProfileHistory(stored.get(EXPORT_RETENTION_PROFILES),
+            stored.get(EXPORT_RETENTION_PROFILE_HISTORY), query);
+        },
+        rollbackExportRetentionProfileVersion: async command => {
+          const change = await ctx.storage.transaction(async transaction => {
+            const stored = await transaction.get([EXPORT_RETENTION_PROFILES, EXPORT_RETENTION_PROFILE_HISTORY]);
+            const update = rollbackExportRetentionProfileVersion(stored.get(EXPORT_RETENTION_PROFILES),
+              stored.get(EXPORT_RETENTION_PROFILE_HISTORY), command);
+            await transaction.put({ [EXPORT_RETENTION_PROFILES]: update.state,
+              [EXPORT_RETENTION_PROFILE_HISTORY]: update.historyState });
+            return update;
+          });
+          this.exportRetentionProfiles = change.state;
+          this.exportRetentionProfilesDegraded = false;
+          this.retentionEvaluationRequestedAt = Date.now() + 1000;
+          await this.ensureAlarm(this.retentionEvaluationRequestedAt, true);
+          return change.result;
+        },
         downloadExportRetentionProfileBundle: async () => {
           const storedState = await ctx.storage.get<unknown>([EXPORT_RETENTION_PROFILES]);
           return exportRetentionProfileBundle(storedState.get(EXPORT_RETENTION_PROFILES));
@@ -763,9 +786,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         manageExportRetentionProfiles: async command => {
           const change = await ctx.storage.transaction(async transaction => {
-            const current = await transaction.get(EXPORT_RETENTION_PROFILES);
+            const stored = await transaction.get([EXPORT_RETENTION_PROFILES, EXPORT_RETENTION_PROFILE_HISTORY]);
+            const current = stored.get(EXPORT_RETENTION_PROFILES);
             const update = updateExportRetentionProfiles(current, command);
-            if (update.changed) await transaction.put({ [EXPORT_RETENTION_PROFILES]: update.state });
+            const history = update.changed ? appendExportRetentionProfileHistory(stored.get(EXPORT_RETENTION_PROFILE_HISTORY),
+              current, update.state, update.result.action) : null;
+            if (update.changed && history) await transaction.put({ [EXPORT_RETENTION_PROFILES]: update.state,
+              [EXPORT_RETENTION_PROFILE_HISTORY]: history.state });
             return update;
           });
           if (change.changed) {
@@ -780,11 +807,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const applying = !!command && typeof command === 'object' && !Array.isArray(command) &&
             (command as { action?: unknown }).action === 'apply';
           const change = await ctx.storage.transaction(async transaction => {
-            const current = await transaction.get(EXPORT_RETENTION_PROFILES);
+            const stored = await transaction.get([EXPORT_RETENTION_PROFILES, EXPORT_RETENTION_PROFILE_HISTORY]);
+            const current = stored.get(EXPORT_RETENTION_PROFILES);
             if (!applying) return { action: 'preview' as const,
               result: await previewExportRetentionProfileImport(current, command) };
             const update = await applyExportRetentionProfileImport(current, command);
-            if (update.changed) await transaction.put({ [EXPORT_RETENTION_PROFILES]: update.state });
+            const history = update.changed ? appendExportRetentionProfileHistory(stored.get(EXPORT_RETENTION_PROFILE_HISTORY),
+              current, update.state, 'import') : null;
+            if (update.changed && history) await transaction.put({ [EXPORT_RETENTION_PROFILES]: update.state,
+              [EXPORT_RETENTION_PROFILE_HISTORY]: history.state });
             return { action: 'apply' as const, ...update };
           });
           if (change.action === 'apply' && change.changed) {
@@ -945,6 +976,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
         exportRetentionEvaluations: async query => {
           const storedState = await ctx.storage.get<unknown>([EXPORT_RETENTION_EVALUATIONS]);
           return exportRetentionEvaluationReport(storedState.get(EXPORT_RETENTION_EVALUATIONS), query);
+        },
+        exportRetentionEvaluationTrends: async query => {
+          const storedState = await ctx.storage.get<unknown>([EXPORT_RETENTION_EVALUATIONS]);
+          return exportRetentionEvaluationTrends(storedState.get(EXPORT_RETENTION_EVALUATIONS), query);
         },
         evaluateExportRetentionProfiles: async () => this.evaluateExportRetentionState(Date.now()),
         rollbackConfig: async (target, expected) => {

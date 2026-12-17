@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendExportExecutionHistory } from '../src/export-execution-history';
+import { advanceExportRetentionEvaluationAlerts } from '../src/export-retention-alerts';
 import { manageExportExecutionHistory } from '../src/export-history-management';
 import { EXPORT_RETENTION_PROFILE_LIMITS, evaluateExportRetentionProfiles, exportRetentionEvaluationReport,
-  nextExportRetentionEvaluationAt, parseExportRetentionProfileCommand, parseExportRetentionProfileQuery,
-  readExportRetentionEvaluations, readExportRetentionProfiles, updateExportRetentionProfiles } from '../src/export-retention-profiles';
+  exportRetentionEvaluationTrends, nextExportRetentionEvaluationAt, parseExportRetentionEvaluationTrendQuery,
+  parseExportRetentionProfileCommand, parseExportRetentionProfileQuery, readExportRetentionEvaluations,
+  readExportRetentionProfiles, updateExportRetentionProfiles } from '../src/export-retention-profiles';
 
 const dayMs = 86_400_000;
 const now = Date.parse('2026-12-17T12:00:00.000Z');
@@ -78,6 +80,9 @@ test('profile command limits reject empty, oversized, invalid, and unexpected fi
 });
 
 test('damaged and over-limit profile states fail closed without replacing the stored value', () => {
+  assert.equal(readExportRetentionProfiles(null, now).degraded, true);
+  assert.throws(() => updateExportRetentionProfiles(null, { action: 'create', expectedStateRevision: 0,
+    name: 'Must not replace null', policy: { maxEntries: 1 } }, now), /存储损坏/);
   const corrupt = { schema: 'subhub.export-retention-profiles.v1', version: 1, revision: 1, nextId: 2,
     profiles: [{ id: 'retention-1', name: 'Private', revision: 1, createdAt: now, updatedAt: now,
       policy: { maxEntries: 1 } }], privateMaterial: 'must not be accepted' };
@@ -92,6 +97,61 @@ test('damaged and over-limit profile states fail closed without replacing the st
     nextId: 1, profiles: new Array(EXPORT_RETENTION_PROFILE_LIMITS.profiles + 1).fill(null) };
   assert.equal(readExportRetentionProfiles(overLimit, now).degraded, true);
   assert.equal(readExportRetentionProfiles(null, Number.NaN).degraded, true);
+  const nullName = structuredClone(readExportRetentionProfiles(undefined, now).state) as any;
+  nullName.revision = 1;
+  nullName.nextId = 2;
+  nullName.profiles = [{ id: 'retention-1', name: null, revision: 1, createdAt: now, updatedAt: now,
+    policy: { maxEntries: 1 } }];
+  assert.equal(readExportRetentionProfiles(nullName, now).degraded, true);
+});
+
+test('spike thresholds are bounded, revisioned, resettable and captured per evaluation day', () => {
+  const initialThreshold = { minimumRemovals: 15, minimumDelta: 5, increasePercent: 40 };
+  const created = updateExportRetentionProfiles(undefined, { action: 'create', expectedStateRevision: 0,
+    name: 'Alert sensitivity', policy: { maxEntries: 0 }, spikeThreshold: initialThreshold }, now - dayMs);
+  assert.equal(readExportRetentionProfiles(created.state, now).degraded, false);
+  for (const spikeThreshold of [{}, { minimumRemovals: 0, minimumDelta: 1, increasePercent: 50 },
+    { minimumRemovals: 1, minimumDelta: 1, increasePercent: 1001 }]) {
+    assert.throws(() => parseExportRetentionProfileCommand({ action: 'update', expectedStateRevision: 1,
+      expectedRevision: 1, id: 'retention-1', spikeThreshold }));
+  }
+
+  const firstAt = Date.parse('2026-12-17T02:00:00.000Z');
+  const secondAt = firstAt + dayMs;
+  const thirdAt = secondAt + dayMs;
+  let history: unknown;
+  for (let index = 0; index < 6; index++) {
+    history = appendExportExecutionHistory(history, completed, firstAt - dayMs + index).state;
+  }
+  const first = evaluateExportRetentionProfiles(history, created.state, undefined, firstAt);
+  for (let index = 0; index < 6; index++) {
+    history = appendExportExecutionHistory(history, completed, secondAt - dayMs + index).state;
+  }
+  const second = evaluateExportRetentionProfiles(history, created.state, first.state, secondAt);
+  assert.equal(second.result.profiles[0]?.removeCount, 12);
+  assert.deepEqual(second.result.profiles[0]?.spikeThreshold, initialThreshold);
+  assert.deepEqual(advanceExportRetentionEvaluationAlerts(undefined, second.result).state.incidents, []);
+
+  const updated = updateExportRetentionProfiles(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'retention-1', spikeThreshold: { minimumRemovals: 10, minimumDelta: 5,
+      increasePercent: 40 } }, secondAt + 1);
+  for (let index = 0; index < 6; index++) {
+    history = appendExportExecutionHistory(history, completed, thirdAt - dayMs + index).state;
+  }
+  const third = evaluateExportRetentionProfiles(history, updated.state, second.state, thirdAt);
+  const alert = advanceExportRetentionEvaluationAlerts(undefined, third.result);
+  assert.equal(alert.state.incidents.some(incident => 'issue' in incident && incident.issue === 'remove_spike'), true);
+
+  const trend = JSON.parse(exportRetentionEvaluationTrends(third.state, { profileId: 'retention-1', days: 30,
+    format: 'json' }, thirdAt).text);
+  assert.deepEqual(trend.points[1].spikeThreshold, initialThreshold);
+  assert.equal(trend.points[1].comparison.spike, false);
+  assert.deepEqual(trend.points[2].spikeThreshold, updated.state.profiles[0]?.spikeThreshold);
+  assert.equal(trend.points[2].comparison.spike, true);
+  const reset = updateExportRetentionProfiles(updated.state, { action: 'update', expectedStateRevision: 2,
+    expectedRevision: 2, id: 'retention-1', spikeThreshold: null }, thirdAt + 1);
+  assert.equal(Object.hasOwn(reset.state.profiles[0]!, 'spikeThreshold'), false);
+  assert.equal(readExportRetentionProfiles(reset.state, thirdAt + 1).degraded, false);
 });
 
 test('profile-based prune previews bind profile revision and apply atomically against the same history sequence', async () => {
@@ -170,6 +230,7 @@ test('evaluation history is bounded and malformed report state fails closed with
     reports = evaluateExportRetentionProfiles(history, profiles, reports, asOf).state;
   }
   const read = readExportRetentionEvaluations(reports, now);
+  assert.equal(readExportRetentionEvaluations(null, now).degraded, true);
   assert.equal(read.degraded, false);
   assert.equal(read.state.reports.length, EXPORT_RETENTION_PROFILE_LIMITS.evaluationDays);
   assert.equal(read.state.reports[0]?.day, new Date(now - 29 * dayMs).toISOString().slice(0, 10));
@@ -181,6 +242,9 @@ test('evaluation history is bounded and malformed report state fails closed with
   assert.equal(readExportRetentionEvaluations(corrupt, now).degraded, true);
   assert.throws(() => evaluateExportRetentionProfiles(history, profiles, corrupt, now), /存储损坏/);
   assert.equal((corrupt as any).reports[0].profiles[0].secret, 'not a contract field');
+  const nullName = structuredClone(readExportRetentionEvaluations(reports, now).state) as any;
+  nullName.reports[0].profiles[0].profileName = null;
+  assert.equal(readExportRetentionEvaluations(nullName, now).degraded, true);
 });
 
 test('evaluation JSON, CSV, and NDJSON projections share a bounded redacted report contract', () => {
@@ -203,6 +267,62 @@ test('evaluation JSON, CSV, and NDJSON projections share a bounded redacted repo
   assert.throws(() => parseExportRetentionProfileQuery(new URLSearchParams('days=31')));
   assert.throws(() => parseExportRetentionProfileQuery(new URLSearchParams('format=json&format=csv')));
   assert.deepEqual(parseExportRetentionProfileQuery(new URLSearchParams('days=7&format=ndjson')), { days: 7, format: 'ndjson' });
+});
+
+test('retention trend projections explain daily deltas, spike thresholds, and anomaly-code changes', () => {
+  const profiles = createProfile(undefined, 'Trend policy', { maxEntries: 1 }, Date.parse('2026-12-16T12:00:00.000Z')).state;
+  const firstAt = Date.parse('2026-12-17T02:00:00.000Z');
+  let history: unknown;
+  for (let index = 0; index < 2; index++) history = appendExportExecutionHistory(history, completed, firstAt - dayMs + index).state;
+  const first = evaluateExportRetentionProfiles(history, profiles, undefined, firstAt);
+  const secondAt = Date.parse('2026-12-18T02:00:00.000Z');
+  for (let index = 0; index < 8; index++) history = appendExportExecutionHistory(history, completed, secondAt - dayMs + index).state;
+  const second = evaluateExportRetentionProfiles(history, profiles, first.state, secondAt);
+  const query = parseExportRetentionEvaluationTrendQuery(new URLSearchParams('profileId=retention-1&days=30'));
+  const trend = exportRetentionEvaluationTrends(second.state, query, secondAt);
+  const body = JSON.parse(trend.text);
+  assert.equal(body.pointCount, 2);
+  assert.equal(body.historyTruncated, false);
+  assert.deepEqual(body.spikeThreshold, { minimumRemovals: 5, minimumDelta: 5, increasePercent: 50 });
+  assert.equal(body.points[1].comparison.previousDay, '2026-12-17');
+  assert.equal(body.points[1].comparison.removeCountDelta, 8);
+  assert.equal(body.points[1].comparison.requiredSpikeDelta, 5);
+  assert.equal(body.points[1].comparison.spike, true);
+  assert.deepEqual(body.points[1].anomalyCodes, ['EXPORT_RETENTION_ANOMALY:remove_spike']);
+  assert.deepEqual(body.points[1].anomalyCodeChanges, { added: ['EXPORT_RETENTION_ANOMALY:remove_spike'], cleared: [] });
+  assert.equal(body.points[1].byFormat.length, 5);
+  const csv = exportRetentionEvaluationTrends(second.state, { ...query, format: 'csv' }, secondAt);
+  assert.match(csv.text, /requiredSpikeDelta/);
+  const ndjson = exportRetentionEvaluationTrends(second.state, { ...query, format: 'ndjson' }, secondAt);
+  assert.equal(JSON.parse(ndjson.text.split('\n')[0]!).type, 'metadata');
+  assert.equal(JSON.parse(ndjson.text.split('\n')[1]!).type, 'point');
+  assert.throws(() => parseExportRetentionEvaluationTrendQuery(new URLSearchParams('profileId=retention-1&days=0')));
+  assert.throws(() => parseExportRetentionEvaluationTrendQuery(new URLSearchParams('profileId=retention-1&profileId=retention-1')));
+  assert.doesNotMatch(trend.text, /password|subscriptionKey|nodeId|executionHistory/i);
+});
+
+test('trend exports report byte-evicted history and reconstruct only the persisted boundary comparison', () => {
+  let profiles: unknown;
+  for (let index = 0; index < EXPORT_RETENTION_PROFILE_LIMITS.profiles; index++) {
+    const current = readExportRetentionProfiles(profiles, now).state;
+    profiles = updateExportRetentionProfiles(profiles, { action: 'create', expectedStateRevision: current.revision,
+      name: `Profile ${String(index).padStart(2, '0')} ${'x'.repeat(60)}`, policy: { maxEntries: 1 } }, now - 40 * dayMs).state;
+  }
+  let evaluations: unknown;
+  for (let offset = 0; offset < 18; offset++) {
+    const asOf = now - (17 - offset) * dayMs;
+    evaluations = evaluateExportRetentionProfiles(undefined, profiles, evaluations, asOf).state;
+  }
+  const retained = readExportRetentionEvaluations(evaluations, now).state;
+  assert.ok(retained.reports.length < EXPORT_RETENTION_PROFILE_LIMITS.evaluationDays);
+  assert.ok(new TextEncoder().encode(JSON.stringify(retained)).byteLength <= EXPORT_RETENTION_PROFILE_LIMITS.evaluationBytes);
+  const trend = JSON.parse(exportRetentionEvaluationTrends(retained, { profileId: 'retention-1', days: 30,
+    format: 'json' }, now).text);
+  assert.equal(trend.historyTruncated, true);
+  assert.equal(trend.points[0].day, retained.reports[0]?.day);
+  assert.equal(trend.points[0].comparison.previousDay, retained.reports[0]?.profiles[0]?.trend?.previousDay);
+  assert.equal(trend.points[0].comparison.removeCountDelta, 0);
+  assert.equal(trend.points[0].comparison.spike, false);
 });
 
 test('scheduled evaluation runs once per UTC day and persists no scheduling need without profiles', () => {

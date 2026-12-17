@@ -312,6 +312,16 @@ test('named export retention profiles persist, bind atomic prune previews, and g
   const ndjsonResponse = await view.call(evaluationPath + '?format=ndjson', { account: 'admin' });
   assert.equal(ndjsonResponse.status, 200);
   assert.equal(JSON.parse(await ndjsonResponse.text()).type, 'evaluation');
+  const trendResponse = await view.call(evaluationPath + '/trends?profileId=retention-1&days=30', { account: 'admin' });
+  assert.equal(trendResponse.status, 200, await trendResponse.clone().text());
+  const trendBody = await trendResponse.json() as any;
+  assert.equal(trendBody.pointCount, 1);
+  assert.equal(trendBody.points[0].profileId, 'retention-1');
+  assert.deepEqual(trendBody.points[0].anomalyCodes, []);
+  const trendCsv = await view.call(evaluationPath + '/trends?profileId=retention-1&format=csv', { account: 'admin' });
+  assert.equal(trendCsv.status, 200);
+  assert.equal(trendCsv.headers.get('X-Subhub-Retention-Trend-SHA256')?.length, 64);
+  assert.match(await trendCsv.text(), /requiredSpikeDelta/);
 
   const reference = { id: createdBody.profile.id, revision: createdBody.profile.revision };
   const previewResponse = await view.call(prunePath, { account: 'admin', body: { action: 'preview', retentionProfile: reference } });
@@ -335,6 +345,64 @@ test('named export retention profiles persist, bind atomic prune previews, and g
   assert.equal((await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 2,
     name: 'Must not replace damage', policy: { maxEntries: 1 } } })).status, 503);
   assert.deepEqual(view.stored.get('export-retention-profiles'), corruptProfiles);
+});
+
+test('retention profile history records imports, compares versions, and atomically restores deleted profiles', async context => {
+  const view = fixture(context);
+  const profilePath = '/api/export/plans/history/retention-profiles';
+  const historyPath = profilePath + '/history';
+  const rollbackPath = profilePath + '/rollback';
+  const created = await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 0,
+    name: 'Original policy', policy: { maxEntries: 20 },
+    spikeThreshold: { minimumRemovals: 8, minimumDelta: 4, increasePercent: 75 } } });
+  assert.equal(created.status, 200, await created.clone().text());
+  const changed = await view.call(profilePath, { account: 'admin', body: { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'retention-1', name: 'Updated policy', policy: { maxEntries: 5 },
+    spikeThreshold: { minimumRemovals: 12, minimumDelta: 6, increasePercent: 90 } } });
+  assert.equal(changed.status, 200, await changed.clone().text());
+  const listed = await view.call(historyPath + '?id=retention-1&limit=1', { account: 'reader' });
+  assert.equal(listed.status, 403);
+  const comparisonResponse = await view.call(historyPath + '?id=retention-1&compareSequence=1', { account: 'admin' });
+  assert.equal(comparisonResponse.status, 200, await comparisonResponse.clone().text());
+  const comparison = await comparisonResponse.json() as any;
+  assert.deepEqual(comparison.entries.map((entry: any) => entry.source), ['update', 'create']);
+  assert.deepEqual(comparison.comparison.changedFields.map((field: any) => field.field), ['name', 'policy', 'spikeThreshold']);
+  assert.equal(comparison.comparison.version.policy.maxEntries, 20);
+  assert.equal(comparison.comparison.current.policy.maxEntries, 5);
+  assert.deepEqual(comparison.comparison.version.spikeThreshold,
+    { minimumRemovals: 8, minimumDelta: 4, increasePercent: 75 });
+
+  const stale = await view.call(rollbackPath, { account: 'admin', body: { action: 'rollback', confirmed: true,
+    id: 'retention-1', sequence: 1, expectedStateRevision: 2, expectedHistoryRevision: 1, expectedRevision: 2 } });
+  assert.equal(stale.status, 409);
+  const deleted = await view.call(profilePath, { account: 'admin', body: { action: 'delete', expectedStateRevision: 2,
+    expectedRevision: 2, id: 'retention-1', confirmed: true } });
+  assert.equal(deleted.status, 200, await deleted.clone().text());
+  view.restart();
+  const tombstone = await view.call(historyPath + '?id=retention-1&limit=1', { account: 'admin' });
+  assert.equal(tombstone.status, 200);
+  assert.equal(((await tombstone.json() as any).entries[0]).deleted, true);
+  const restored = await view.call(rollbackPath, { account: 'admin', body: { action: 'rollback', confirmed: true,
+    id: 'retention-1', sequence: 1, expectedStateRevision: 3, expectedHistoryRevision: 3, expectedRevision: null } });
+  assert.equal(restored.status, 200, await restored.clone().text());
+  const restoredBody = await restored.json() as any;
+  assert.equal(restoredBody.profile.revision, 3);
+  assert.equal(restoredBody.profile.name, 'Original policy');
+  assert.equal(restoredBody.profile.policy.maxEntries, 20);
+  assert.deepEqual(restoredBody.profile.spikeThreshold, { minimumRemovals: 8, minimumDelta: 4, increasePercent: 75 });
+  assert.equal(restoredBody.historyRevision, 4);
+  const latestHistory = await view.call(historyPath + '?id=retention-1&limit=1', { account: 'admin' });
+  assert.equal(((await latestHistory.json() as any).entries[0]).source, 'rollback');
+
+  const corruptHistory = { schema: 'subhub.export-retention-profile-history.v1', version: 1, revision: 8,
+    entries: [{ sequence: 8, profileId: 'retention-1', privateMaterial: 'must remain intact' }] };
+  view.stored.set('export-retention-profile-history', corruptHistory);
+  assert.equal((await view.call(historyPath + '?id=retention-1', { account: 'admin' })).status, 503);
+  const blockedUpdate = await view.call(profilePath, { account: 'admin', body: { action: 'update', expectedStateRevision: 4,
+    expectedRevision: 3, id: 'retention-1', name: 'Must not write without history' } });
+  assert.equal(blockedUpdate.status, 503);
+  assert.deepEqual(view.stored.get('export-retention-profile-history'), corruptHistory);
+  assert.equal((view.stored.get('export-retention-profiles') as any).profiles[0].name, 'Original policy');
 });
 
 test('retention profile bundles export safely and import by revision-bound atomic preview', async context => {
@@ -372,24 +440,70 @@ test('retention profile bundles export safely and import by revision-bound atomi
   assert.deepEqual((view.stored.get('export-retention-profiles') as any).profiles.map((profile: any) => profile.name),
     ['Portable policy', 'Portable policy (import 1)']);
 
+  const overwritePreviewResponse = await view.call(importPath, { account: 'admin', body: { action: 'preview', confirmed: true,
+    expectedStateRevision: 2, bundle, conflictStrategy: 'overwrite' } });
+  const overwritePreview = await overwritePreviewResponse.json() as any;
+  assert.equal(overwritePreviewResponse.status, 200);
+  const overwritten = await view.call(importPath, { account: 'admin', body: { action: 'apply', confirmed: true,
+    expectedStateRevision: overwritePreview.expectedStateRevision, asOf: overwritePreview.asOf,
+    fingerprint: overwritePreview.fingerprint, bundle, conflictStrategy: 'overwrite' } });
+  assert.equal(overwritten.status, 200, await overwritten.clone().text());
+  assert.equal((await overwritten.json() as any).stateRevision, 3);
+  const importedHistory = await view.call(profilePath + '/history?id=retention-1', { account: 'admin' });
+  assert.equal(importedHistory.status, 200);
+  assert.deepEqual(((await importedHistory.json() as any).entries as any[]).map(entry => entry.source), ['import', 'create']);
+
   const stalePreviewResponse = await view.call(importPath, { account: 'admin', body: { action: 'preview', confirmed: true,
-    expectedStateRevision: 2, bundle, conflictStrategy: 'skip' } });
+    expectedStateRevision: 3, bundle, conflictStrategy: 'skip' } });
   const stalePreview = await stalePreviewResponse.json() as any;
   assert.equal(stalePreviewResponse.status, 200);
   assert.equal(stalePreview.canApply, false);
   assert.equal(stalePreview.issues.includes('no_changes'), true);
   assert.equal((await view.call(importPath, { account: 'admin', body: { action: 'apply', confirmed: true,
-    expectedStateRevision: 2, asOf: stalePreview.asOf, fingerprint: stalePreview.fingerprint, bundle,
+    expectedStateRevision: 3, asOf: stalePreview.asOf, fingerprint: stalePreview.fingerprint, bundle,
     conflictStrategy: 'skip' } })).status, 400);
-  assert.equal((view.stored.get('export-retention-profiles') as any).revision, 2);
+  assert.equal((view.stored.get('export-retention-profiles') as any).revision, 3);
 
   const corruptProfiles = { version: 1, unexpected: true };
   view.stored.set('export-retention-profiles', corruptProfiles);
   assert.equal((await view.call(bundlePath, { account: 'admin' })).status, 503);
   const failedImport = await view.call(importPath, { account: 'admin', body: { action: 'preview', confirmed: true,
-    expectedStateRevision: 2, bundle, conflictStrategy: 'overwrite' } });
+    expectedStateRevision: 3, bundle, conflictStrategy: 'overwrite' } });
   assert.equal(failedImport.status, 503);
   assert.deepEqual(view.stored.get('export-retention-profiles'), corruptProfiles);
+});
+
+test('multi-profile import and version history persist atomically across a coordinator restart', async context => {
+  const view = fixture(context);
+  const profilePath = '/api/export/plans/history/retention-profiles';
+  const importPath = profilePath + '/import';
+  const at = Date.now() - 1000;
+  const bundle = JSON.stringify({ schema: 'subhub.export-retention-profile-bundle.v1', version: 1,
+    scope: 'export_retention_profiles', profiles: [
+      { id: 'retention-1', name: 'Batch first', policy: { maxEntries: 3 }, createdAt: at, updatedAt: at },
+      { id: 'retention-2', name: 'Batch second', policy: { maxAgeDays: 7 }, createdAt: at, updatedAt: at },
+    ] });
+  const previewResponse = await view.call(importPath, { account: 'admin', body: { action: 'preview', confirmed: true,
+    expectedStateRevision: 0, bundle, conflictStrategy: 'reject' } });
+  assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.canApply, true);
+  const applied = await view.call(importPath, { account: 'admin', body: { action: 'apply', confirmed: true,
+    expectedStateRevision: 0, asOf: preview.asOf, fingerprint: preview.fingerprint, bundle,
+    conflictStrategy: 'reject' } });
+  assert.equal(applied.status, 200, await applied.clone().text());
+  assert.equal((view.stored.get('export-retention-profiles') as any).revision, 1);
+  assert.equal((view.stored.get('export-retention-profiles') as any).profiles.length, 2);
+  assert.equal((view.stored.get('export-retention-profile-history') as any).entries.length, 2);
+  view.restart();
+  const listed = await view.call(profilePath, { account: 'admin' });
+  assert.equal(listed.status, 200, await listed.clone().text());
+  assert.equal((await listed.json() as any).state.revision, 1);
+  for (const id of ['retention-1', 'retention-2']) {
+    const response = await view.call(profilePath + '/history?id=' + id, { account: 'admin' });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal((await response.json() as any).entries[0].source, 'import');
+  }
 });
 
 test('retention bundle integrity and alert batch rollback APIs are read-only or atomic', async context => {
