@@ -10,6 +10,7 @@
   let profileBatchList, profileBatchAll, profileBatchDelete, profileBatchSummary;
   let profileJson, profileFile, profileExport, profileShare, profileImportPreview, profileImportApply, profileImportRename, profileImportSkip;
   let profileUndo, profileRedo, profileVersionList, profileVersionCompareList, profileVersionPreviewButton, profileVersionCompareButton, profileVersionRestoreButton;
+  let profileHistoryPanel, profileHistoryList, profileHistoryStatus, profileHistoryPointButtons = new Map();
   let profilePreview, profilePreviewSummary, profilePreviewList;
   let profilePreviewTitle;
   let profileOwner = null, profileSnapshot, profileEntries = [], selectedProfileName = '', pendingProfileDelete = '', pendingProfileBatchDelete = '', profileWriteBlocked = false;
@@ -24,7 +25,8 @@
   const layoutTransferSchema = 'subhub.dashboard-layout-profile-transfer.v1';
   const taggedLayoutTransferSchema = 'subhub.dashboard-layout-profile-transfer.v2';
   const layoutHistoryKey = 'subhub_dashboard_layout_history_v1:';
-  const layoutHistorySchema = 'subhub.dashboard-layout-history.v1';
+  const layoutHistorySchema = 'subhub.dashboard-layout-history.v2';
+  const previousLayoutHistorySchema = 'subhub.dashboard-layout-history.v1';
   const layoutProfileLimit = 8;
   const layoutProfileNameLimit = 32;
   const layoutProfileTagLimit = 6;
@@ -89,6 +91,7 @@
     const defaultVisible = defaultWidgetOrder.filter(id => order.includes(id));
     if (resetLayoutButton) resetLayoutButton.disabled = order.every((id, index) => id === defaultVisible[index]);
     renderLayoutProfilePreview();
+    renderLayoutHistoryControls();
   }
   function persistCurrentLayout(id) {
     const visible = [...content.children].map(widget => widget.dataset.dashboardWidget);
@@ -435,26 +438,41 @@
   function profileKey(owner = profileOwner) { return owner ? layoutProfileKey + owner : null; }
   function currentLayoutKey(owner = currentProfileOwner()) { return owner ? `${layoutKey}:${owner}` : layoutKey; }
   function profileHistoryKey(owner = profileOwner) { return owner ? layoutHistoryKey + owner : null; }
+  function cleanHistoryTimestamp(value) {
+    if (value === null) return null;
+    if (typeof value !== 'string') return undefined;
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value ? value : undefined;
+  }
   function parseLayoutHistory(raw) {
     if (raw === null) return { undo: [], redo: [] };
     if (typeof raw !== 'string' || utf8ByteLength(raw) > layoutTransferByteLimit * 2) return null;
     try {
       const data = JSON.parse(raw);
+      const legacy = data?.schema === previousLayoutHistorySchema && data?.version === 1;
+      const current = data?.schema === layoutHistorySchema && data?.version === 2;
       if (!record(data) || Object.keys(data).sort().join(',') !== 'redo,schema,undo,version' ||
-          data.schema !== layoutHistorySchema || data.version !== 1 || !Array.isArray(data.undo) ||
+          (!legacy && !current) || !Array.isArray(data.undo) ||
           !Array.isArray(data.redo) || data.undo.length + data.redo.length > layoutHistoryLimit) return null;
       const cleanStack = stack => {
         const result = [];
         for (const item of stack) {
           const name = cleanProfileName(item?.name);
-          if (!record(item) || Object.keys(item).sort().join(',') !== 'after,before,name' || name !== item.name ||
+          const action = legacy ? 'apply' : item?.action;
+          const at = legacy ? null : cleanHistoryTimestamp(item?.at);
+          const expectedKeys = legacy ? 'after,before,name' : 'action,after,at,before,name';
+          if (!record(item) || Object.keys(item).sort().join(',') !== expectedKeys || name !== item.name ||
+              !['apply', 'jump'].includes(action) || at === undefined ||
               !validProfileOrder(item.before) || !validProfileOrder(item.after)) return null;
-          result.push({ name, before: item.before.slice(), after: item.after.slice() });
+          result.push({ name, before: item.before.slice(), after: item.after.slice(), action, at });
         }
         return result;
       };
       const undo = cleanStack(data.undo), redo = cleanStack(data.redo);
-      return undo && redo ? { undo, redo } : null;
+      if (!undo || !redo) return null;
+      const transitions = [...undo, ...redo.slice().reverse()];
+      if (transitions.some((entry, index) => index > 0 && !sameProfileOrder(transitions[index - 1].after, entry.before))) return null;
+      return { undo, redo };
     } catch { return null; }
   }
   function readLayoutHistory(message = '') {
@@ -470,7 +488,7 @@
       const lastUndo = parsed.undo.at(-1), lastRedo = parsed.redo.at(-1);
       const matchesCurrent = (!lastUndo || lastUndo.after.every((id, index) => id === current[index])) &&
         (!lastRedo || lastRedo.before.every((id, index) => id === current[index]));
-      profileHistory = matchesCurrent ? parsed : { undo: [], redo: [] };
+      profileHistory = parsed;
       profileHistorySnapshot = raw;
       if (message) profileStatus.textContent = message;
       else if (!matchesCurrent) profileStatus.textContent = text('当前布局已变化；旧撤销记录保留但不再应用。',
@@ -508,13 +526,89 @@
     return false;
   }
   function copyHistory(history) {
-    return { undo: history.undo.map(item => ({ name: item.name, before: item.before.slice(), after: item.after.slice() })),
-      redo: history.redo.map(item => ({ name: item.name, before: item.before.slice(), after: item.after.slice() })) };
+    const copyStack = stack => stack.map(item => ({ name: item.name, before: item.before.slice(), after: item.after.slice(),
+      action: item.action, at: item.at }));
+    return { undo: copyStack(history.undo), redo: copyStack(history.redo) };
+  }
+  function layoutHistoryPoints() {
+    const transitions = [...profileHistory.undo, ...profileHistory.redo.slice().reverse()];
+    if (!transitions.length) return [];
+    const first = transitions[0];
+    return [{ index: 0, order: first.before.slice(), name: '', action: 'baseline', at: null, changes: 0 },
+      ...transitions.map((entry, index) => ({ index: index + 1, order: entry.after.slice(), name: entry.name,
+        action: entry.action, at: entry.at, changes: defaultWidgetOrder.filter(id => entry.before.indexOf(id) !== entry.after.indexOf(id)).length }))];
+  }
+  function layoutHistoryMatchesCurrent() {
+    const lastUndo = profileHistory.undo.at(-1), nextRedo = profileHistory.redo.at(-1);
+    const expected = lastUndo?.after || nextRedo?.before;
+    return !expected || sameProfileOrder(expected, currentLayoutOrder());
+  }
+  function layoutHistoryActionLabel(action) {
+    return action === 'jump' ? text('历史点跳转', 'History-point jump')
+      : action === 'apply' ? text('应用布局方案', 'Applied layout profile') : text('最早保留状态', 'Oldest retained state');
+  }
+  function renderLayoutHistoryControls() {
+    if (!profileHistoryPanel || !profileHistoryList || !profileHistoryStatus) return;
+    const active = document.activeElement;
+    const activePoint = profileHistoryList.contains(active) ? active?.dataset?.dashboardLayoutHistoryPoint : null;
+    profileHistoryPointButtons = new Map();
+    profileHistoryList.replaceChildren();
+    const owner = profileOwner && profileOwner === currentProfileOwner();
+    const currentMatches = layoutHistoryMatchesCurrent();
+    const locked = !owner || profileHistorySnapshot === undefined || profileHistoryBlocked || !currentMatches;
+    profileUndo.disabled = locked || !profileHistory.undo.length;
+    profileRedo.disabled = locked || !profileHistory.redo.length;
+    const points = layoutHistoryPoints();
+    const currentIndex = profileHistory.undo.length;
+    if (!owner) {
+      profileHistoryStatus.textContent = text('登录后可查看此账号的本机布局历史。', 'Sign in to view this account’s local layout history.');
+    } else if (profileHistoryBlocked) {
+      profileHistoryStatus.textContent = text('历史存档损坏或不可读取；为保护原数据，跳转、撤销和重做已禁用。',
+        'History storage is invalid or unreadable; jumping, undo and redo are disabled to protect it.');
+    } else if (!currentMatches) {
+      profileHistoryStatus.textContent = text('当前布局已偏离历史端点；历史仍可查看，但跳转、撤销和重做已禁用。',
+        'The current layout no longer matches the history endpoint. History remains visible, but jumping, undo and redo are disabled.');
+    } else if (!points.length) {
+      profileHistoryStatus.textContent = text('应用布局方案后，最近五步历史会显示在这里。',
+        'The latest five layout changes will appear here after a profile is applied.');
+    } else {
+      profileHistoryStatus.textContent = text(`保留 ${points.length - 1} 步布局变更；当前位置 ${currentIndex}/${points.length - 1}。跳转会作为一步新历史，可立即撤销。`,
+        `${points.length - 1} layout changes retained; current position ${currentIndex}/${points.length - 1}. A jump is recorded as a new, undoable step.`);
+    }
+    for (const point of points) {
+      const item = create('li', undefined, 'panel-dashboard-v2-layout-history-item');
+      item.dataset.dashboardLayoutHistoryIndex = String(point.index);
+      const state = point.index === currentIndex ? text('当前状态', 'Current state')
+        : point.index < currentIndex ? text('已应用状态', 'Applied state') : text('可重做状态', 'Redo state');
+      if (point.index === currentIndex) item.setAttribute('aria-current', 'step');
+      item.appendChild(create('strong', layoutHistoryActionLabel(point.action)));
+      item.appendChild(create('span', point.name || text('最近保留历史的起点', 'Start of retained history')));
+      item.appendChild(create('span', point.at ? profileVersionTimestamp(point.at) : text('时间未记录', 'Time not recorded')));
+      item.appendChild(create('span', point.index === 0 ? text('基准组件顺序', 'Baseline widget order')
+        : text(`${point.changes} 个组件位置变化`, `${point.changes} widget positions changed`)));
+      item.appendChild(create('span', state));
+      const jump = create('button', point.index === currentIndex ? text('当前状态', 'Current state') : text('跳到此状态', 'Jump to this state'), 'btn btn-ghost btn-sm');
+      jump.type = 'button';
+      jump.dataset.dashboardLayoutHistoryPoint = String(point.index);
+      jump.setAttribute('aria-label', text(`跳转到${point.name ? `“${point.name}”之后` : '最早保留历史之前'}的布局状态；${state}`,
+        `Jump to the layout state ${point.name ? `after “${point.name}”` : 'before the oldest retained change'}; ${state}`));
+      jump.disabled = locked || point.index === currentIndex;
+      jump.addEventListener('click', () => jumpToLayoutHistoryPoint(point.index));
+      profileHistoryPointButtons.set(String(point.index), jump);
+      item.appendChild(jump);
+      profileHistoryList.appendChild(item);
+    }
+    if (activePoint !== null) {
+      const preferred = profileHistoryPointButtons.get(activePoint);
+      const fallback = [...profileHistoryPointButtons.values()].find(button => !button.disabled) ||
+        (!profileUndo.disabled ? profileUndo : !profileRedo.disabled ? profileRedo : profileHistoryList);
+      (preferred && !preferred.disabled ? preferred : fallback)?.focus?.({ preventScroll: true });
+    }
   }
   function persistLayoutAndHistory(order, nextHistory) {
     if (!profileOwner || profileOwner !== currentProfileOwner() || !validProfileOrder(order) || !profileHistoryUnchanged()) return false;
     if (!layoutStorageUnchanged()) return false;
-    const serializedHistory = JSON.stringify({ schema: layoutHistorySchema, version: 1, undo: nextHistory.undo, redo: nextHistory.redo });
+    const serializedHistory = JSON.stringify({ schema: layoutHistorySchema, version: 2, undo: nextHistory.undo, redo: nextHistory.redo });
     if (utf8ByteLength(serializedHistory) > layoutTransferByteLimit * 2 || !parseLayoutHistory(serializedHistory)) return false;
     const serializedLayout = JSON.stringify(order);
     const oldHistory = profileHistorySnapshot;
@@ -545,7 +639,6 @@
     const current = currentLayoutOrder();
     const expected = undoing ? entry.after : entry.before;
     if (current.some((id, index) => id !== expected[index])) {
-      profileHistory = { undo: [], redo: [] };
       profileStatus.textContent = text('当前顺序已不同于撤销记录；未覆盖存档，请重新应用方案以建立新历史。',
         'The current order no longer matches history; the archive was not overwritten. Reapply a profile to start a new history.');
       renderLayoutProfileControls();
@@ -563,8 +656,36 @@
     refresh();
     profileStatus.textContent = text(undoing ? `已撤销“${entry.name}”布局应用。` : `已重做“${entry.name}”布局应用。`,
       undoing ? `Undid applying “${entry.name}”.` : `Redid applying “${entry.name}”.`);
-    (undoing ? profileUndo : profileRedo)?.focus?.({ preventScroll: true });
+    (undoing ? profileRedo : profileUndo)?.focus?.({ preventScroll: true });
     renderLayoutProfileControls();
+    return true;
+  }
+  function jumpToLayoutHistoryPoint(index) {
+    if (!profileOwner || profileOwner !== currentProfileOwner() || !profileHistoryUnchanged() || !layoutStorageUnchanged()) return false;
+    const point = layoutHistoryPoints().find(item => item.index === index);
+    if (!point) return false;
+    const before = currentLayoutOrder();
+    if (sameProfileOrder(before, point.order)) {
+      profileHistoryStatus.textContent = text('当前看板已处于此历史状态，无需跳转。', 'The dashboard is already at this history point; no jump was made.');
+      renderLayoutProfileControls();
+      profileHistoryPointButtons.get(String(index))?.focus?.({ preventScroll: true });
+      return false;
+    }
+    const next = copyHistory(profileHistory);
+    next.undo = [...next.undo, { name: text('历史点跳转', 'History jump'), before, after: point.order.slice(),
+      action: 'jump', at: new Date().toISOString() }].slice(-layoutHistoryLimit);
+    next.redo = [];
+    if (!persistLayoutAndHistory(point.order, next)) {
+      profileHistoryStatus.textContent = text('无法保存布局跳转和撤销记录；当前看板未更改。',
+        'Could not save the layout jump and its undo record; the dashboard was not changed.');
+      renderLayoutProfileControls();
+      return false;
+    }
+    refresh();
+    profileStatus.textContent = text('已跳转到所选布局历史点；这次跳转可用“撤销应用”还原。',
+      'Jumped to the selected layout history point; use Undo apply to reverse this jump.');
+    renderLayoutProfileControls();
+    profileUndo?.focus?.({ preventScroll: true });
     return true;
   }
   function selectedProfile() { return profileEntries.find(item => item.name === profileList?.value) || null; }
@@ -795,7 +916,7 @@
     profileDelete.textContent = pendingProfileDelete
       ? text(`再次确认删除“${pendingProfileDelete}”`, `Confirm deleting “${pendingProfileDelete}”`)
       : text('删除所选方案', 'Delete selected profile');
-    const historyLocked = !owner || profileHistorySnapshot === undefined || profileHistoryBlocked;
+    const historyLocked = !owner || profileHistorySnapshot === undefined || profileHistoryBlocked || !layoutHistoryMatchesCurrent();
     profileUndo.disabled = historyLocked || !profileHistory.undo.length;
     profileRedo.disabled = historyLocked || !profileHistory.redo.length;
     profileVersionList.disabled = locked || !selected?.versions.length;
@@ -820,6 +941,7 @@
       ? text('覆盖同名并导入', 'Overwrite matching profile') : text('导入方案', 'Import profile');
     profileStatus.textContent = message || profileStatus.textContent || '';
     renderLayoutProfileBatchControls(locked);
+    renderLayoutHistoryControls();
     renderLayoutProfilePreview();
     if (activeControl && activeControl !== 'list' && activeControl !== 'batch-item' && activeControl !== 'batch-all' && activeControl !== 'batch-delete') {
       const focusTargets = { search: profileSearch, sort: profileSort, name: profileName, tags: profileTags, export: profileExport, share: profileShare,
@@ -981,7 +1103,7 @@
     if (before.some((id, index) => id !== after[index])) {
       const lastUndo = nextHistory.undo.at(-1);
       if (lastUndo && lastUndo.after.some((id, index) => id !== before[index])) nextHistory.undo = [];
-      nextHistory.undo = [...nextHistory.undo, { name: selected.name, before, after }].slice(-layoutHistoryLimit);
+      nextHistory.undo = [...nextHistory.undo, { name: selected.name, before, after, action: 'apply', at: new Date().toISOString() }].slice(-layoutHistoryLimit);
       nextHistory.redo = [];
     }
     if (!persistLayoutAndHistory(after, nextHistory)) {
@@ -1626,6 +1748,9 @@
     profileHistory = { undo: [], redo: [] };
     profileHistorySnapshot = undefined;
     profileHistoryBlocked = false;
+    profileHistoryPointButtons.clear();
+    profileHistoryList?.replaceChildren();
+    if (profileHistoryStatus) profileHistoryStatus.textContent = '';
     stagedProfileImport = null;
     selectedProfileVersionPreview = false;
     selectedProfileVersionComparison = false;
@@ -1877,6 +2002,26 @@
     profileFavorite = profileAction('favorite', '收藏置顶', 'Favorite and pin');
     profileUndo = profileAction('undo', '撤销应用', 'Undo apply');
     profileRedo = profileAction('redo', '重做应用', 'Redo apply');
+    profileHistoryPanel = create('section', undefined, 'panel-dashboard-v2-layout-history');
+    profileHistoryPanel.setAttribute('role', 'group');
+    profileHistoryPanel.setAttribute('aria-labelledby', 'panel-dashboard-v2-layout-history-title');
+    profileHistoryPanel.tabIndex = -1;
+    const profileHistoryTitle = create('h3', text('布局应用历史', 'Applied layout history'));
+    profileHistoryTitle.id = 'panel-dashboard-v2-layout-history-title';
+    profileHistoryPanel.appendChild(profileHistoryTitle);
+    profileHistoryPanel.appendChild(create('p', text('按时间查看最近五步应用或跳转；组件位置变化按顺序差异计数。选择历史点会生成可撤销的新步骤。',
+      'Review the latest five applies or jumps by time. Position changes count widgets whose order differs; choosing a history point creates a new undoable step.')));
+    profileHistoryStatus = create('p', undefined, 'panel-dashboard-v2-layout-history-status');
+    profileHistoryStatus.dataset.dashboardLayoutProfile = 'history-status';
+    profileHistoryStatus.setAttribute('role', 'status');
+    profileHistoryStatus.setAttribute('aria-live', 'polite');
+    profileHistoryStatus.setAttribute('aria-atomic', 'true');
+    profileHistoryPanel.appendChild(profileHistoryStatus);
+    profileHistoryList = create('ol', undefined, 'panel-dashboard-v2-layout-history-list');
+    profileHistoryList.dataset.dashboardLayoutProfile = 'history-list';
+    profileHistoryList.tabIndex = -1;
+    profileHistoryList.setAttribute('aria-label', text('按时间排列的布局历史状态', 'Layout history states in time order'));
+    profileHistoryPanel.appendChild(profileHistoryList);
     const versionPanel = create('section', undefined, 'panel-dashboard-v2-profile-versions');
     versionPanel.setAttribute('role', 'group');
     versionPanel.setAttribute('aria-labelledby', 'panel-dashboard-v2-profile-versions-title');
@@ -1960,7 +2105,7 @@
     profileStatus.dataset.dashboardLayoutProfile = 'status';
     profileStatus.setAttribute('role', 'status');
     profileStatus.setAttribute('aria-live', 'polite');
-    profilePanel.append(profileSummary, profileHelp, profileControls, profileBatchPanel, versionPanel, profileTransfer, profilePreview, profileStatus);
+    profilePanel.append(profileSummary, profileHelp, profileControls, profileHistoryPanel, profileBatchPanel, versionPanel, profileTransfer, profilePreview, profileStatus);
     root.appendChild(profilePanel);
     refresh(); parent.appendChild(root); return root;
   }

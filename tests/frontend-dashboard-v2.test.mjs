@@ -48,6 +48,7 @@ const allElements = element => [element, ...(element.children || []).flatMap(all
 const layoutProfileControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardLayoutProfile === action);
 const layoutProfileBatchControl = (root, name) => allElements(root).find(item =>
   item.dataset?.dashboardLayoutProfile === 'batch-item' && item.dataset.dashboardLayoutProfileName === name);
+const layoutHistoryControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardLayoutProfile === `history-${action}`);
 
 test('empty dashboard is bounded and explicitly unknown', () => {
   const api = fixture();
@@ -1008,7 +1009,7 @@ test('applied profile undo and redo persist across refresh and remain account sc
   api.update();
   layoutProfileControl(root, 'undo').events.click();
   assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
-  assert.equal(api.document.activeElement, layoutProfileControl(root, 'undo'));
+  assert.equal(api.document.activeElement, layoutProfileControl(root, 'redo'));
   api.update();
   assert.equal(layoutProfileControl(root, 'redo').disabled, false);
   layoutProfileControl(root, 'redo').events.click();
@@ -1078,6 +1079,148 @@ test('undo reloads an externally changed layout without overwriting its history'
   assert.equal(layoutProfileControl(root, 'undo').disabled, true);
   assert.equal(api.storage.get(historyKey), historyBeforeExternalChange);
   assert.match(layoutProfileControl(root, 'status').textContent, /其他标签页已更改当前布局/);
+  assert.equal(layoutHistoryControl(root, 'list').children.length, 2, 'a stale endpoint stays visible for inspection');
+  assert.equal(layoutProfileControl(root, 'undo').disabled, true, 'a mismatched current order cannot be overwritten');
+  assert.match(layoutHistoryControl(root, 'status').textContent, /历史仍可查看/);
+});
+
+test('layout history timeline explains bounded changes and history-point jumps are undoable', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element()), order = () => root.children[4].children.map(widget => widget.dataset.dashboardWidget);
+  const name = layoutProfileControl(root, 'name'), list = layoutProfileControl(root, 'list');
+  const save = value => { name.value = value; name.events.input(); layoutProfileControl(root, 'save').events.click(); };
+  const apply = value => { list.value = value; list.events.change(); layoutProfileControl(root, 'apply').events.click(); };
+  save('Default');
+  api.moveWidget('metrics', 1);
+  const moved = order();
+  save('Moved');
+  api.resetLayout();
+  apply('Moved');
+  apply('Default');
+
+  const historyList = layoutHistoryControl(root, 'list'), historyStatus = layoutHistoryControl(root, 'status');
+  assert.equal(historyList.tagName, 'ol');
+  assert.equal(historyList.attributes['aria-label'], '按时间排列的布局历史状态');
+  assert.equal(historyStatus.attributes['aria-live'], 'polite');
+  assert.match(historyStatus.textContent, /保留 2 步布局变更；当前位置 2\/2/);
+  assert.equal(historyList.children.length, 3, 'the baseline and two retained transitions render as distinct states');
+  assert.equal(historyList.children.filter(item => item.attributes['aria-current'] === 'step').length, 1);
+  assert.equal(historyList.children[2].attributes['aria-current'], 'step');
+  assert.match(historyList.children[1].children[0].textContent, /应用布局方案/);
+  assert.match(historyList.children[1].children[2].textContent, /\d{4}/, 'the action timestamp is visible');
+  assert.match(historyList.children[1].children[3].textContent, /个组件位置变化/);
+  const stored = JSON.parse(api.storage.get('subhub_dashboard_layout_history_v1:alice'));
+  assert.equal(stored.schema, 'subhub.dashboard-layout-history.v2');
+  assert.equal(stored.undo.length, 2);
+  assert.equal(stored.undo.every(item => item.action === 'apply' && Number.isFinite(Date.parse(item.at))), true);
+
+  const jump = historyList.children[1].children.find(item => item.dataset.dashboardLayoutHistoryPoint === '1');
+  assert.equal(jump.disabled, false);
+  assert.match(jump.attributes['aria-label'], /跳转到“Moved”之后/);
+  jump.events.click();
+  assert.deepEqual(order(), moved);
+  assert.match(layoutHistoryControl(root, 'list').children.at(-1).children[0].textContent, /历史点跳转/);
+  assert.equal(layoutHistoryControl(root, 'list').children.at(-1).attributes['aria-current'], 'step');
+  assert.equal(api.document.activeElement, layoutProfileControl(root, 'undo'), 'a successful jump returns focus to its available undo action');
+  assert.match(historyStatus.textContent, /位置 .*。跳转会作为一步新历史/);
+
+  layoutProfileControl(root, 'undo').events.click();
+  assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
+  assert.equal(api.document.activeElement, layoutProfileControl(root, 'redo'), 'undo moves focus to the now-available redo action');
+  assert.equal(layoutHistoryControl(root, 'list').children[2].attributes['aria-current'], 'step');
+  layoutProfileControl(root, 'redo').events.click();
+  assert.deepEqual(order(), moved);
+  assert.equal(api.document.activeElement, layoutProfileControl(root, 'undo'), 'redo moves focus to the now-available undo action');
+  assert.equal(layoutHistoryControl(root, 'list').children.at(-1).attributes['aria-current'], 'step');
+});
+
+test('jumping from a partially undone timeline clears the redo branch and can itself be undone', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name'), list = layoutProfileControl(root, 'list');
+  const save = value => { name.value = value; name.events.input(); layoutProfileControl(root, 'save').events.click(); };
+  const apply = value => { list.value = value; list.events.change(); layoutProfileControl(root, 'apply').events.click(); };
+  save('Default'); api.moveWidget('metrics', 1); save('Moved'); api.resetLayout();
+  apply('Moved'); apply('Default');
+  layoutProfileControl(root, 'undo').events.click();
+  assert.equal(layoutProfileControl(root, 'redo').disabled, false);
+
+  const start = layoutHistoryControl(root, 'list').children[0].children.find(item => item.dataset.dashboardLayoutHistoryPoint === '0');
+  start.events.click();
+  const persisted = JSON.parse(api.storage.get('subhub_dashboard_layout_history_v1:alice'));
+  assert.equal(persisted.undo.length, 2);
+  assert.equal(persisted.undo.at(-1).action, 'jump');
+  assert.equal(persisted.redo.length, 0, 'jumping to a different branch invalidates future redo actions');
+  assert.equal(layoutProfileControl(root, 'redo').disabled, true);
+  assert.equal(layoutHistoryControl(root, 'list').children.at(-1).attributes['aria-current'], 'step');
+
+  layoutProfileControl(root, 'undo').events.click();
+  assert.equal(layoutProfileControl(root, 'redo').disabled, false, 'undoing the jump offers exactly that branch as redo');
+  assert.equal(JSON.parse(api.storage.get('subhub_dashboard_layout_history_v1:alice')).redo.at(-1).action, 'jump');
+});
+
+test('legacy v1 layout history displays unknown times and migrates only on a successful write', () => {
+  const before = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
+  const after = ['metrics', 'scope-nodes', 'scope-sources', 'empty', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
+  const historyKey = 'subhub_dashboard_layout_history_v1:alice';
+  const legacy = JSON.stringify({ schema: 'subhub.dashboard-layout-history.v1', version: 1,
+    undo: [{ name: 'Legacy apply', before, after }], redo: [] });
+  const initial = new Map([['subhub_dashboard_layout_v1:alice', JSON.stringify(after)], [historyKey, legacy]]);
+  let user = 'alice';
+  const api = fixture(() => 'zh-CN', initial);
+  api.bind({ authorized: () => true, getUser: () => user, getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element());
+  assert.equal(layoutHistoryControl(root, 'list').children.length, 2);
+  assert.match(walk(layoutHistoryControl(root, 'list')), /时间未记录/);
+  assert.equal(api.storage.get(historyKey), legacy, 'reading a legacy archive does not eagerly rewrite it');
+  assert.equal(layoutProfileControl(root, 'undo').disabled, false);
+
+  layoutProfileControl(root, 'undo').events.click();
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), before);
+  const upgraded = JSON.parse(api.storage.get(historyKey));
+  assert.equal(upgraded.schema, 'subhub.dashboard-layout-history.v2');
+  assert.equal(upgraded.version, 2);
+  assert.equal(upgraded.redo[0].action, 'apply');
+  assert.equal(upgraded.redo[0].at, null, 'legacy records stay explicitly undated during migration');
+  assert.equal(layoutHistoryControl(root, 'list').children[1].children[2].textContent, '时间未记录');
+
+  user = 'bob'; api.update();
+  assert.equal(layoutHistoryControl(root, 'list').children.length, 0, 'a different account cannot see Alice’s history');
+  assert.equal(layoutProfileControl(root, 'undo').disabled, true);
+  assert.equal(api.storage.has('subhub_dashboard_layout_history_v1:bob'), false);
+  user = 'alice'; api.update();
+  assert.equal(layoutHistoryControl(root, 'list').children.length, 2, 'returning to the owner reloads only that owner’s timeline');
+  assert.equal(api.storage.get(historyKey), JSON.stringify(upgraded));
+});
+
+test('damaged layout history remains untouched and disables all history writes', () => {
+  const historyKey = 'subhub_dashboard_layout_history_v1:alice';
+  const damaged = JSON.stringify({ schema: 'subhub.dashboard-layout-history.v2', version: 2,
+    undo: [{ name: 'Bad', before: [], after: [], action: 'apply', at: 'not-a-date', extra: true }], redo: [] });
+  const api = fixture(() => 'zh-CN', new Map([[historyKey, damaged]]));
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element());
+  assert.match(layoutHistoryControl(root, 'status').textContent, /历史存档损坏或不可读取/);
+  assert.equal(layoutHistoryControl(root, 'list').children.length, 0);
+  assert.equal(layoutProfileControl(root, 'undo').disabled, true);
+  assert.equal(layoutProfileControl(root, 'redo').disabled, true);
+  assert.equal(api.storage.get(historyKey), damaged, 'invalid bytes are not normalized or deleted');
+
+  const base = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
+  const moved = ['metrics', 'scope-nodes', 'scope-sources', 'empty', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
+  const disconnected = JSON.stringify({ schema: 'subhub.dashboard-layout-history.v2', version: 2, redo: [], undo: [
+    { name: 'First', before: base, after: moved, action: 'apply', at: '2026-12-17T00:00:00.000Z' },
+    { name: 'Second', before: base, after: moved, action: 'jump', at: '2026-12-17T00:01:00.000Z' },
+  ] });
+  const chainApi = fixture(() => 'zh-CN', new Map([
+    [historyKey, disconnected], ['subhub_dashboard_layout_v1:alice', JSON.stringify(moved)],
+  ]));
+  chainApi.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const chainRoot = chainApi.mount(new Element());
+  assert.match(layoutHistoryControl(chainRoot, 'status').textContent, /历史存档损坏或不可读取/);
+  assert.equal(layoutHistoryControl(chainRoot, 'list').children.length, 0, 'disconnected snapshots are not presented as a valid timeline');
+  assert.equal(chainApi.storage.get(historyKey), disconnected, 'the invalid transition chain stays byte-for-byte intact');
 });
 
 test('profile application history retains only the latest five snapshots', () => {
