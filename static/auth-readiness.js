@@ -1,29 +1,12 @@
 (function (root) {
   'use strict';
 
-  const phases = Object.freeze({
-    checking: Object.freeze({
-      title: '正在检查登录状态',
-      message: '正在安全检查登录状态…',
-      panelVisible: true,
-    }),
-    unavailable: Object.freeze({
-      title: '暂时无法连接',
-      message: '目前无法确认登录状态。请检查连接后重新检查。',
-      panelVisible: true,
-    }),
-    unauthenticated: Object.freeze({
-      title: '',
-      message: '',
-      panelVisible: false,
-    }),
-    authenticated: Object.freeze({
-      title: '',
-      message: '',
-      panelVisible: false,
-    }),
-  });
-
+  const phases = {
+    checking: ['正在检查登录状态', '正在安全检查登录状态…', true],
+    unavailable: ['暂时无法连接', '目前无法确认登录状态。请检查连接后重新检查。', true],
+    unauthenticated: ['', '', false],
+    authenticated: ['', '', false],
+  };
   function mount(options = {}) {
     const document = options.document || root.document;
     const eventTarget = options.window || root.window || root;
@@ -43,7 +26,6 @@
     const now = typeof options.now === 'function' ? options.now : Date.now;
     const schedule = options.setTimeout || root.setTimeout?.bind(root);
     const cancel = options.clearTimeout || root.clearTimeout?.bind(root);
-    title.setAttribute('tabindex', '-1');
     let phase = null;
     let online = root.navigator?.onLine !== false;
     let retryPending = false;
@@ -120,7 +102,7 @@
     }
 
     function setPhase(next) {
-      if (disposed || !Object.hasOwn(phases, next)) return false;
+      if (disposed) return false;
       if (phase === 'checking' && next !== 'checking') finishCheck(next);
       if (next === 'checking' && phase !== 'checking') beginCheck();
       phase = next;
@@ -129,9 +111,9 @@
       body.dataset.authState = phase;
       topbar.hidden = !ready;
       shell.hidden = !ready;
-      panel.hidden = !copy.panelVisible;
-      title.textContent = copy.title;
-      message.textContent = phase === 'checking' ? checkMessage() : copy.message;
+      panel.hidden = !copy[2];
+      title.textContent = copy[0];
+      message.textContent = phase === 'checking' ? checkMessage() : copy[1];
       panel.dataset.phase = phase;
       panel.setAttribute('aria-busy', String(phase === 'checking'));
       retryButton.hidden = phase !== 'unavailable';
@@ -139,7 +121,6 @@
       retryButton.setAttribute('aria-describedby', phase === 'unavailable'
         ? 'authBootMessage authBootNetwork'
         : 'authBootMessage');
-      retryButton.disabled = phase !== 'unavailable' || retryPending || !online;
       updateNetwork();
       return true;
     }
@@ -151,7 +132,6 @@
       const generation = ++retryGeneration;
       setPhase('checking');
       title.focus?.({ preventScroll: true });
-      retryButton.disabled = true;
       try {
         await onRetry();
         if (generation === retryGeneration && phase === 'checking') setPhase('unavailable');
@@ -187,7 +167,11 @@
     return Object.freeze({
       checking: () => setPhase('checking'),
       unavailable: () => setPhase('unavailable'),
-      failed: () => { setPhase('unavailable'); return false; },
+      failed(error) {
+        setPhase('unavailable');
+        if (error.status >= 500) title.textContent = '服务暂不可用';
+        else if (error.message.includes('超时')) title.textContent = '检查超时';
+      },
       unauthenticated: () => setPhase('unauthenticated'),
       async authenticated() {
         topbar.hidden = false;
