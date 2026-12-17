@@ -34,6 +34,9 @@ export interface AuditExportTemplateAuditQuery {
   throughAt: number | null;
   templateId: string | null;
   action: AuditExportTemplateAuditAction | null;
+  accessBefore?: typeof accessModes[number] | 'none' | null;
+  accessAfter?: typeof accessModes[number] | 'none' | null;
+  permissionChanged?: boolean | null;
   limit: number;
 }
 
@@ -134,7 +137,8 @@ export function parseAuditExportTemplateAuditQuery(params: URLSearchParams, expo
   format: AuditExportTemplateAuditFormat | null;
   query: AuditExportTemplateAuditQuery;
 } {
-  const allowed = new Set(['beforeId', 'from', 'through', 'templateId', 'action', 'limit', ...(exporting ? ['format'] : [])]);
+  const allowed = new Set(['beforeId', 'from', 'through', 'templateId', 'action', 'accessBefore', 'accessAfter',
+    'permissionChanged', 'limit', ...(exporting ? ['format'] : [])]);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) invalid = true; });
   const beforeId = parsePositive(params.get('beforeId'));
@@ -144,16 +148,27 @@ export function parseAuditExportTemplateAuditQuery(params: URLSearchParams, expo
   const templateId = templateIdValue === null ? null : validTemplateId(templateIdValue) ? templateIdValue : undefined;
   const actionValue = params.get('action');
   const action = actionValue === null ? null : validAction(actionValue) ? actionValue : undefined;
+  const accessFilter = (key: 'accessBefore' | 'accessAfter') => {
+    const value = params.get(key);
+    return value === null ? null : value === 'none' || accessModes.includes(value as typeof accessModes[number]) ? value : undefined;
+  };
+  const accessBefore = accessFilter('accessBefore');
+  const accessAfter = accessFilter('accessAfter');
+  const permissionChangedText = params.get('permissionChanged');
+  const permissionChanged = permissionChangedText === null ? null : permissionChangedText === 'true' ? true :
+    permissionChangedText === 'false' ? false : undefined;
   const limitText = params.get('limit') ?? '25';
   const limit = /^(?:[1-9]|[1-4]\d|50)$/.test(limitText) ? Number(limitText) : undefined;
   const formatValue = exporting ? params.get('format') ?? 'json' : null;
   if (invalid || beforeId === undefined || fromAt === undefined || throughAt === undefined || templateId === undefined ||
-      action === undefined || limit === undefined || fromAt !== null && throughAt !== null && fromAt > throughAt ||
+      action === undefined || accessBefore === undefined || accessAfter === undefined || permissionChanged === undefined ||
+      limit === undefined || fromAt !== null && throughAt !== null && fromAt > throughAt ||
       exporting && (beforeId !== null || params.has('limit') || !formats.includes(formatValue as AuditExportTemplateAuditFormat))) {
     throw new PublicError('审计导出模板审计查询参数无效');
   }
   return { format: formatValue as AuditExportTemplateAuditFormat | null,
-    query: { beforeId, fromAt, throughAt, templateId, action, limit } };
+    query: { beforeId, fromAt, throughAt, templateId, action, accessBefore: accessBefore as AuditExportTemplateAuditQuery['accessBefore'],
+      accessAfter: accessAfter as AuditExportTemplateAuditQuery['accessAfter'], permissionChanged, limit } };
 }
 
 function auditView(input: unknown, query: AuditExportTemplateAuditQuery, nowMs: number, exporting: boolean) {
@@ -162,20 +177,30 @@ function auditView(input: unknown, query: AuditExportTemplateAuditQuery, nowMs: 
       query.throughAt !== null && !integer(query.throughAt, 0, MAX_TIMESTAMP) ||
       query.fromAt !== null && query.throughAt !== null && query.fromAt > query.throughAt ||
       query.templateId !== null && !validTemplateId(query.templateId) || query.action !== null && !validAction(query.action) ||
+      query.accessBefore !== undefined && query.accessBefore !== null && query.accessBefore !== 'none' && !accessModes.includes(query.accessBefore) ||
+      query.accessAfter !== undefined && query.accessAfter !== null && query.accessAfter !== 'none' && !accessModes.includes(query.accessAfter) ||
+      query.permissionChanged !== undefined && query.permissionChanged !== null && typeof query.permissionChanged !== 'boolean' ||
       !integer(query.limit, 1, PAGE_LIMIT) || exporting && query.beforeId !== null) {
     throw new PublicError('审计导出模板审计查询参数无效');
   }
   const read = readAuditExportTemplateAudit(input, nowMs);
+  const accessBefore = query.accessBefore ?? null;
+  const accessAfter = query.accessAfter ?? null;
+  const permissionChanged = query.permissionChanged ?? null;
   const selected = read.state.entries.filter(entry => (query.templateId === null || entry.templateId === query.templateId) &&
     (query.action === null || entry.action === query.action) && (query.fromAt === null || entry.at >= query.fromAt) &&
-    (query.throughAt === null || entry.at <= query.throughAt));
+    (query.throughAt === null || entry.at <= query.throughAt) &&
+    (permissionChanged === null || entry.changedFields.includes('access') === permissionChanged) &&
+    (accessBefore === null || entry.accessBefore === (accessBefore === 'none' ? null : accessBefore)) &&
+    (accessAfter === null || entry.accessAfter === (accessAfter === 'none' ? null : accessAfter)));
   const before = query.beforeId === null ? selected : selected.filter(entry => entry.id < query.beforeId!);
   const entries = exporting ? before : before.slice(-query.limit).reverse();
   return { version: 1 as const, scope: 'audit_export_template_mutations', generatedAt: nowMs,
     sequence: read.state.sequence, degraded: read.degraded, partial: read.partial, total: selected.length,
     filters: { templateId: query.templateId, action: query.action,
       from: query.fromAt === null ? null : new Date(query.fromAt).toISOString(),
-      through: query.throughAt === null ? null : new Date(query.throughAt).toISOString() },
+      through: query.throughAt === null ? null : new Date(query.throughAt).toISOString(),
+      accessBefore, accessAfter, permissionChanged },
     entries: read.degraded ? [] : entries, nextBefore: !read.degraded && before.length > entries.length ? entries.at(-1)?.id ?? null : null };
 }
 
@@ -203,14 +228,17 @@ export async function exportAuditExportTemplateAudit(input: unknown, query: Audi
     contentType = 'application/x-ndjson; charset=utf-8';
   } else {
     const columns = ['record_type', 'version', 'scope', 'generated_at', 'sequence', 'degraded', 'partial', 'total',
-      'template_id_filter', 'action_filter', 'from', 'through', 'id', 'at', 'action', 'template_id',
+      'template_id_filter', 'action_filter', 'from', 'through', 'access_before_filter', 'access_after_filter',
+      'permission_changed_filter', 'id', 'at', 'action', 'template_id',
       'previous_revision', 'revision', 'target_revision', 'state_revision', 'changed_fields', 'access_before', 'access_after'];
     const metadata = ['manifest', view.version, view.scope, new Date(view.generatedAt).toISOString(), view.sequence,
-      view.degraded, view.partial, view.total, view.filters.templateId, view.filters.action, view.filters.from, view.filters.through];
+      view.degraded, view.partial, view.total, view.filters.templateId, view.filters.action, view.filters.from, view.filters.through,
+      view.filters.accessBefore, view.filters.accessAfter, view.filters.permissionChanged];
     const rows: unknown[][] = [columns, [...metadata, ...Array(columns.length - metadata.length).fill(null)]];
     for (const entry of view.entries) rows.push(['mutation', view.version, view.scope, new Date(view.generatedAt).toISOString(),
       view.sequence, view.degraded, view.partial, view.total, view.filters.templateId, view.filters.action, view.filters.from,
-      view.filters.through, entry.id, new Date(entry.at).toISOString(), entry.action, entry.templateId, entry.previousRevision,
+      view.filters.through, view.filters.accessBefore, view.filters.accessAfter, view.filters.permissionChanged,
+      entry.id, new Date(entry.at).toISOString(), entry.action, entry.templateId, entry.previousRevision,
       entry.revision, entry.targetRevision, entry.stateRevision, entry.changedFields.join('|'), entry.accessBefore, entry.accessAfter]);
     text = rows.map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n';
     contentType = 'text/csv; charset=utf-8';

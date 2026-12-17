@@ -44,6 +44,7 @@ const actions = new Set([
   'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'GET /api/audit/export-templates/execute',
   'POST /api/audit/retention-policy/audit/repair', 'POST /api/rate-limits/report',
   'POST /api/health/scores/snapshot-delta-alerts', 'POST /api/health/scores/snapshot-delta-alerts/evaluate',
+  'POST /api/rate-limits/alerts',
   'GET /api/audit/alerts/history/export', 'POST /api/audit/retention-policy',
   'POST /api/subs/changes/redrive-budget/subscriptions',
   'GET /api/export/profiles/audit/archive/export',

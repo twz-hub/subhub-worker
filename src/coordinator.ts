@@ -61,6 +61,9 @@ import { applyRetentionHistoryPlan, createRetentionHistoryPlan, normalizeRetenti
 import { admitApiRequest, apiRateLimitView, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
 import { apiRateLimitReportTrends, captureApiRateLimitReport, exportApiRateLimitReports, queryApiRateLimitReports,
   type ApiRateLimitReportFormat, type ApiRateLimitReportQuery, type ApiRateLimitReportTrendQuery } from './api-rate-limit-reports';
+import { evaluateApiRateLimitAlerts, parseApiRateLimitAlertHistoryQuery, queryApiRateLimitAlertHistory,
+  readApiRateLimitAlertConfig, readApiRateLimitAlertState, updateApiRateLimitAlertConfig } from './api-rate-limit-alerts';
+import { verifyAuditExportEvidence } from './audit-export-evidence';
 import { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
@@ -126,6 +129,8 @@ const AUDIT_RETENTION_CHECKSUM = 'audit-retention-history-sha256';
 const AUDIT_RETENTION_CHECKPOINT = 'audit-retention-history-checkpoint';
 const AUDIT_EXPORT_TEMPLATE_AUDIT = 'audit-export-template-audit';
 const API_RATE_LIMIT_REPORTS = 'api-rate-limit-reports';
+const API_RATE_LIMIT_ALERT_CONFIG = 'api-rate-limit-alert-config';
+const API_RATE_LIMIT_ALERT_STATE = 'api-rate-limit-alert-state';
 const SCORE_SNAPSHOT_DELTA_ALERT_RULES = 'score-snapshot-delta-alert-rules';
 const SCORE_SNAPSHOT_DELTA_ALERT_STATE = 'score-snapshot-delta-alert-state';
 const ALERT_SUBSCRIPTION_MATCH_AUDIT = 'alert-subscription-match-audit';
@@ -319,7 +324,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', AUDIT_RETENTION_POLICY,
         'alert-subscriptions', ALERT_SUBSCRIPTION_MATCH_AUDIT,
         'source-labels', 'regional-probes',
-        'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
+        'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', API_RATE_LIMIT_ALERT_CONFIG,
+        API_RATE_LIMIT_ALERT_STATE, 'config-history', 'usage-history', 'audit-alert-suppression',
         AUDIT_ALERT_HISTORY, 'audit-alert-active',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
@@ -816,6 +822,27 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_REPORTS]);
           return queryApiRateLimitReports(stored.get(API_RATE_LIMIT_REPORTS), query);
         },
+        rateLimitAlerts: async () => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_CONFIG, API_RATE_LIMIT_ALERT_STATE]);
+          const nowMs = Date.now();
+          return { configuration: readApiRateLimitAlertConfig(stored.get(API_RATE_LIMIT_ALERT_CONFIG)),
+            state: readApiRateLimitAlertState(stored.get(API_RATE_LIMIT_ALERT_STATE), nowMs) };
+        },
+        configureRateLimitAlerts: async command => ctx.storage.transaction(async transaction => {
+          const currentConfig = await transaction.get(API_RATE_LIMIT_ALERT_CONFIG);
+          const update = updateApiRateLimitAlertConfig(currentConfig, command);
+          const reports = await transaction.get(API_RATE_LIMIT_REPORTS);
+          const alertState = await transaction.get(API_RATE_LIMIT_ALERT_STATE);
+          const evaluation = evaluateApiRateLimitAlerts(update.state, reports, alertState, Date.now());
+          const writes: Record<string, unknown> = { [API_RATE_LIMIT_ALERT_CONFIG]: update.state };
+          if (evaluation.state) writes[API_RATE_LIMIT_ALERT_STATE] = evaluation.state;
+          await transaction.put(writes);
+          return { configuration: readApiRateLimitAlertConfig(update.state), evaluation };
+        }),
+        rateLimitAlertHistory: async query => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_STATE]);
+          return queryApiRateLimitAlertHistory(stored.get(API_RATE_LIMIT_ALERT_STATE), query);
+        },
         rateLimitReportTrends: async (query: ApiRateLimitReportTrendQuery) => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_REPORTS]);
           return apiRateLimitReportTrends(stored.get(API_RATE_LIMIT_REPORTS), query);
@@ -826,9 +853,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         captureRateLimitReport: async expectedSequence => ctx.storage.transaction(async transaction => {
           const stored = await transaction.get(API_RATE_LIMIT_REPORTS);
-          const captured = captureApiRateLimitReport(stored, expectedSequence, this.rateLimits);
-          await transaction.put({ [API_RATE_LIMIT_REPORTS]: captured.state });
-          return captured.result;
+          const nowMs = Date.now();
+          const captured = captureApiRateLimitReport(stored, expectedSequence, this.rateLimits, nowMs);
+          const configuration = await transaction.get(API_RATE_LIMIT_ALERT_CONFIG);
+          const alertState = await transaction.get(API_RATE_LIMIT_ALERT_STATE);
+          const evaluation = evaluateApiRateLimitAlerts(configuration, captured.state, alertState, nowMs);
+          const writes: Record<string, unknown> = { [API_RATE_LIMIT_REPORTS]: captured.state };
+          if (evaluation.state) writes[API_RATE_LIMIT_ALERT_STATE] = evaluation.state;
+          await transaction.put(writes);
+          return { ...captured.result, alerts: { degraded: evaluation.degraded, skipped: evaluation.skipped,
+            notifications: evaluation.notifications, incidents: evaluation.incidents } };
         }),
         scoreSnapshotDeltaAlertRules: async () => {
           const stored = await ctx.storage.get<unknown>([SCORE_SNAPSHOT_DELTA_ALERT_RULES, SCORE_SNAPSHOT_DELTA_ALERT_STATE]);
@@ -1140,6 +1174,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
             globalHead: this.auditChainHead, chainEntries: this.auditChainEntries.length,
             expectedRetainedEntries: this.auditLog.entries.length,
             entries: retainedCount ? this.auditChainEntries.slice(-retainedCount) : [] },
+            auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
+        },
+        verifyAdminAuditEvidence: async () => {
+          const storedAudit = (await ctx.storage.get<unknown>(['audit-log'])).get('audit-log');
+          return verifyAuditExportEvidence(storedAudit, Date.now(),
             auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
         },
         auditExportTemplates: async () => {

@@ -442,6 +442,56 @@ test('rate limit capture/export and score delta alert rule evaluation persist DO
   assert.equal(repeated.notifications.length, 0);
 });
 
+test('audit evidence verification and rate-limit alert transitions are admin-only and durable', async context => {
+  const view = fixture(context);
+  const auditNow = Date.now() - 1000;
+  view.stored.set('audit-log', appendAuditLog(undefined, { action: 'POST /api/settings', status: 200 }, auditNow));
+  let coordinator = view.restart();
+  const call = (path: string, body?: unknown, account?: string) => coordinator.fetch(view.request(path, body, account));
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await call('/api/audit/export/verify', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/history', undefined, account)).status, account ? 403 : 401);
+  }
+  const evidenceResponse = await call('/api/audit/export/verify', undefined, 'admin');
+  assert.equal(evidenceResponse.status, 200, await evidenceResponse.clone().text());
+  const evidence = await evidenceResponse.json() as any;
+  assert.equal(evidence.integrity, 'verified');
+  assert.equal(evidence.expectedSequence, 1);
+  assert.deepEqual(evidence.retainedRange, { from: 1, through: 1 });
+  assert.equal((await call('/api/audit/export/verify?format=csv', undefined, 'admin')).status, 400);
+
+  const empty = { utilizationPercent: null, blockedByGlobal: null, blockedByOwner: null, blockedByFairness: null,
+    globalPressure: null };
+  const configuration = { enabled: true, rules: [{ id: 'write-pressure', category: 'write',
+    warning: { ...empty, utilizationPercent: 1 }, critical: { ...empty, utilizationPercent: 3 },
+    recovery: { ...empty, utilizationPercent: 0 }, reminderSeconds: 60 }] };
+  const configured = await call('/api/rate-limits/alerts', { action: 'configure', expectedRevision: 0, config: configuration }, 'admin');
+  assert.equal(configured.status, 200, await configured.clone().text());
+  assert.equal((await call('/api/rate-limits/alerts', { action: 'configure', expectedRevision: 0, config: configuration }, 'admin')).status, 409);
+  assert.equal((await call('/api/rate-limits/alerts?extra=1', undefined, 'admin')).status, 400);
+
+  const captured = await call('/api/rate-limits/report', { action: 'capture', confirmed: true, expectedSequence: 0 }, 'admin');
+  assert.equal(captured.status, 200, await captured.clone().text());
+  const captureResult = await captured.json() as any;
+  assert.equal(captureResult.alerts.degraded, false);
+  assert.ok(captureResult.alerts.notifications.some((entry: any) => entry.kind === 'opened' || entry.kind === 'escalated'));
+  assert.equal(view.stored.has('api-rate-limit-alert-state'), true);
+  const historyResponse = await call('/api/rate-limits/alerts/history?category=write&limit=10', undefined, 'admin');
+  assert.equal(historyResponse.status, 200, await historyResponse.clone().text());
+  const history = await historyResponse.json() as any;
+  assert.ok(history.entries.length >= 1);
+  assert.ok(['opened', 'escalated'].includes(history.entries[0].kind));
+
+  coordinator = view.restart();
+  const restored = await (await call('/api/rate-limits/alerts', undefined, 'admin')).json() as any;
+  assert.equal(restored.configuration.state.revision, 1);
+  assert.equal(restored.state.state.incidents.length, 1);
+  const afterRestart = await (await call('/api/rate-limits/alerts/history?category=write', undefined, 'admin')).json() as any;
+  assert.deepEqual(afterRestart.entries.map((entry: any) => entry.id), history.entries.map((entry: any) => entry.id));
+  assert.equal((await call('/api/rate-limits/alerts/history?kind=unknown', undefined, 'admin')).status, 400);
+});
+
 test('live alerts persist subscription matches across restart while preview leaves no ledger and corruption blocks writes', async context => {
   const view = fixture(context);
   view.sqlite.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run('health_alert_rules',

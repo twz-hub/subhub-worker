@@ -75,6 +75,7 @@ import { parseAuditExportTemplateAuditQuery } from './audit-export-template-audi
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
 import { parseScoreSnapshotComparisonExportQuery } from './score-snapshot-export';
 import { parseApiRateLimitReportQuery, parseApiRateLimitReportTrendQuery } from './api-rate-limit-reports';
+import { parseApiRateLimitAlertHistoryQuery } from './api-rate-limit-alerts';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -529,6 +530,28 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const { query } = parseApiRateLimitReportQuery(ctx.url.searchParams);
     return ctx.env.CLOUD?.rateLimitReports ? ok(await ctx.env.CLOUD.rateLimitReports(query)) : fail('限流报表需要云端协调器', 503);
+  },
+  'GET /api/rate-limits/alerts': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流预警状态查询不接受查询参数');
+    return ctx.env.CLOUD?.rateLimitAlerts ? ok(await ctx.env.CLOUD.rateLimitAlerts()) : fail('限流预警需要云端协调器', 503);
+  },
+  'POST /api/rate-limits/alerts': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流预警配置不接受查询参数');
+    if (!ctx.env.CLOUD?.configureRateLimitAlerts) return fail('限流预警需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.configureRateLimitAlerts(ctx.data));
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/rate-limits/alerts/history': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.rateLimitAlertHistory) return fail('限流预警历史需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.rateLimitAlertHistory(parseApiRateLimitAlertHistoryQuery(ctx.url.searchParams)));
   },
   'GET /api/rate-limits/report/trends': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1117,6 +1140,12 @@ const routes: Record<string, Handler> = {
     const result = await ctx.env.CLOUD.exportAdminAudit(ctx.url);
     const filename = 'subhub-audit.' + result.format;
     return auditAttachment(ctx, result.text, result.contentType, filename);
+  },
+  'GET /api/audit/export/verify': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计导出证据校验不接受查询参数');
+    if (!ctx.env.CLOUD?.verifyAdminAuditEvidence) return fail('审计证据校验需要云端协调器', 503);
+    return ok({ ...await ctx.env.CLOUD.verifyAdminAuditEvidence() });
   },
   'GET /api/audit/export-templates': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);

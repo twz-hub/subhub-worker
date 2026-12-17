@@ -14,6 +14,7 @@ import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
+import type { AuditExportEvidenceReport, verifyAuditExportEvidence } from './audit-export-evidence';
 import type { AuditChainVerificationRange, AuditChainVerificationReport } from './audit-chain';
 import type { AuditAlertHistoryQuery, queryAuditAlertHistory } from './audit-alert-history';
 import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, AuditFilterPresetStatisticsQuery,
@@ -53,6 +54,8 @@ import type { calibrateReviewSensitivity, calibrationRollbackHistory, probeRecov
 import type { apiRateLimitView } from './api-rate-limits';
 import type { ApiRateLimitReportFormat, ApiRateLimitReportQuery, captureApiRateLimitReport,
   exportApiRateLimitReports, queryApiRateLimitReports, ApiRateLimitReportTrendQuery, apiRateLimitReportTrends } from './api-rate-limit-reports';
+import type { ApiRateLimitAlertHistoryQuery, evaluateApiRateLimitAlerts, queryApiRateLimitAlertHistory,
+  readApiRateLimitAlertConfig, readApiRateLimitAlertState, updateApiRateLimitAlertConfig } from './api-rate-limit-alerts';
 import type { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import type { NodeTagPolicy } from './node-tag-rules';
@@ -277,6 +280,11 @@ export interface CloudRuntime {
   rateLimitStatus?(): ReturnType<typeof apiRateLimitView>;
   rateLimitReports?(query: ApiRateLimitReportQuery): Promise<ReturnType<typeof queryApiRateLimitReports>>;
   rateLimitReportTrends?(query: ApiRateLimitReportTrendQuery): Promise<ReturnType<typeof apiRateLimitReportTrends>>;
+  rateLimitAlerts?(): Promise<{ configuration: ReturnType<typeof readApiRateLimitAlertConfig>;
+    state: ReturnType<typeof readApiRateLimitAlertState> }>;
+  configureRateLimitAlerts?(command: unknown): Promise<{ configuration: ReturnType<typeof readApiRateLimitAlertConfig>;
+    evaluation: ReturnType<typeof evaluateApiRateLimitAlerts> }>;
+  rateLimitAlertHistory?(query: ApiRateLimitAlertHistoryQuery): Promise<ReturnType<typeof queryApiRateLimitAlertHistory>>;
   exportRateLimitReports?(query: ApiRateLimitReportQuery, format: ApiRateLimitReportFormat):
     Promise<Awaited<ReturnType<typeof exportApiRateLimitReports>>>;
   captureRateLimitReport?(expectedSequence: unknown): Promise<ReturnType<typeof captureApiRateLimitReport>['result']>;
@@ -412,6 +420,7 @@ export interface CloudRuntime {
   adminAuditLog?(url: URL): Promise<Record<string, unknown>> | Record<string, unknown>;
   verifyAuditChain?(range?: AuditChainVerificationRange): Promise<AuditChainVerificationReport>;
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
+  verifyAdminAuditEvidence?(): Promise<AuditExportEvidenceReport>;
   auditExportTemplates?(): Promise<ReturnType<typeof readAuditExportTemplates>>;
   auditExportTemplateDiff?(id: string, fromRevision: number, toRevision: number): Promise<ReturnType<typeof diffAuditExportTemplateRevisions>>;
   auditExportTemplateRollback?(request: unknown): Promise<Awaited<ReturnType<typeof planAuditExportTemplateRollback>>['result']>;

@@ -81,3 +81,42 @@ test('template permission audit records safe access transitions without retainin
       accessBefore: before as any, accessAfter: after as any }, now + 4), /审计事件无效/);
   }
 });
+
+test('template permission filters isolate grants, revocations and non-permission changes in pages and CSV metadata', async () => {
+  const created = appendAuditExportTemplateAudit(undefined, { action: 'create', templateId: 'scope', previousRevision: null,
+    revision: 1, targetRevision: null, stateRevision: 1, changedFields: ['name', 'filters', 'output', 'access'],
+    accessBefore: null, accessAfter: 'admin' }, now);
+  const granted = appendAuditExportTemplateAudit(created.state, { action: 'update', templateId: 'scope', previousRevision: 1,
+    revision: 2, targetRevision: null, stateRevision: 2, changedFields: ['access'], accessBefore: 'admin',
+    accessAfter: 'authenticated-summary' }, now + 1000);
+  const renamed = appendAuditExportTemplateAudit(granted.state, { action: 'update', templateId: 'scope', previousRevision: 2,
+    revision: 3, targetRevision: null, stateRevision: 3, changedFields: ['name'] }, now + 2000);
+  const revoked = appendAuditExportTemplateAudit(renamed.state, { action: 'delete', templateId: 'scope', previousRevision: 3,
+    revision: null, targetRevision: null, stateRevision: 4, changedFields: ['name', 'filters', 'output', 'access'],
+    accessBefore: 'authenticated-summary', accessAfter: null }, now + 3000);
+
+  const grantedQuery = parseAuditExportTemplateAuditQuery(new URLSearchParams(
+    'templateId=scope&accessBefore=admin&accessAfter=authenticated-summary&permissionChanged=true'));
+  const grantedPage = queryAuditExportTemplateAudit(revoked.state, grantedQuery.query, now + 4000);
+  assert.deepEqual(grantedPage.entries.map(entry => [entry.action, entry.accessBefore, entry.accessAfter]), [
+    ['update', 'admin', 'authenticated-summary'],
+  ]);
+  const nonPermission = parseAuditExportTemplateAuditQuery(new URLSearchParams('permissionChanged=false'));
+  assert.deepEqual(queryAuditExportTemplateAudit(revoked.state, nonPermission.query, now + 4000).entries.map(entry => entry.id), [3]);
+  const newlyGranted = parseAuditExportTemplateAuditQuery(new URLSearchParams('accessBefore=none&accessAfter=admin'));
+  assert.deepEqual(queryAuditExportTemplateAudit(revoked.state, newlyGranted.query, now + 4000).entries.map(entry => entry.id), [1]);
+
+  const exported = await exportAuditExportTemplateAudit(revoked.state, grantedQuery.query, 'csv', now + 4000);
+  const [header, metadata, mutation] = exported.text.trim().split('\r\n').map(row => row.split(','));
+  assert.ok(header.includes('access_before_filter'));
+  assert.ok(header.includes('access_after_filter'));
+  assert.ok(header.includes('permission_changed_filter'));
+  assert.equal(metadata[header.indexOf('access_before_filter')], 'admin');
+  assert.equal(metadata[header.indexOf('access_after_filter')], 'authenticated-summary');
+  assert.equal(metadata[header.indexOf('permission_changed_filter')], 'true');
+  assert.equal(mutation[header.indexOf('access_before')], 'admin');
+  assert.equal(mutation[header.indexOf('access_after')], 'authenticated-summary');
+  for (const input of ['accessBefore=public', 'accessAfter=admin&accessAfter=admin', 'permissionChanged=1']) {
+    assert.throws(() => parseAuditExportTemplateAuditQuery(new URLSearchParams(input)), PublicError);
+  }
+});
