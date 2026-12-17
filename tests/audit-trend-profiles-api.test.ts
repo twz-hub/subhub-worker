@@ -432,24 +432,71 @@ test('profile definitions export portably and import preview/merge/replace use o
   const merged = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
     expectedStateRevision: 1, bundle: importBundle });
   assert.equal(merged.status, 200);
-  assert.deepEqual(((await merged.json() as any).result.addedIds), ['portable-two']);
+  const mergedBody = await merged.json() as any;
+  assert.deepEqual(mergedBody.result.addedIds, ['portable-two']);
+  assert.deepEqual(Object.keys(mergedBody.result), ['action', 'mode', 'addedIds', 'updatedIds', 'removedIds', 'stateRevision']);
 
   const collisionBundle = { ...importBundle, profiles: [
     { id: 'portable-one', name: 'Conflict', query: { bucket: 'day', periods: 1 } },
   ] };
   const collision = await admin.request('/api/audit/trends/profiles/import/preview', { mode: 'merge',
     expectedStateRevision: 2, bundle: collisionBundle });
-  assert.equal(((await collision.json() as any).canApply), false);
+  const collisionPreview = await collision.json() as any;
+  assert.equal(collisionPreview.canApply, false);
+  assert.equal(collisionPreview.conflictStrategy, 'reject');
+  assert.deepEqual(collisionPreview.plannedImports, [
+    { sourceId: 'portable-one', targetId: 'portable-one', action: 'conflict' },
+  ]);
   assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
     expectedStateRevision: 2, bundle: collisionBundle })).status, 409);
 
+  const skipBundle = { ...importBundle, profiles: [
+    ...collisionBundle.profiles,
+    { id: 'portable-three', name: 'Portable three', query: { bucket: 'day', periods: 1 } },
+  ] };
+  const skipPreviewResponse = await admin.request('/api/audit/trends/profiles/import/preview', { mode: 'merge',
+    expectedStateRevision: 2, conflictStrategy: 'skip', bundle: skipBundle });
+  const skipPreview = await skipPreviewResponse.json() as any;
+  assert.equal(skipPreviewResponse.status, 200);
+  assert.equal(skipPreview.canApply, true);
+  assert.deepEqual(skipPreview.skippedIds, ['portable-one']);
+  assert.deepEqual(skipPreview.addedIds, ['portable-three']);
+  const skipped = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
+    expectedStateRevision: 2, conflictStrategy: 'skip', bundle: skipBundle });
+  assert.equal(skipped.status, 200);
+  const skippedBody = await skipped.json() as any;
+  assert.deepEqual(skippedBody.result.skippedIds, skipPreview.skippedIds);
+  assert.deepEqual(skippedBody.result.addedIds, skipPreview.addedIds);
+  assert.equal(skippedBody.state.profiles.find((profile: any) => profile.id === 'portable-one').name, 'Portable one');
+
+  const skipOnlyPreview = await admin.request('/api/audit/trends/profiles/import/preview', { mode: 'merge',
+    expectedStateRevision: 3, conflictStrategy: 'skip', bundle: collisionBundle });
+  assert.equal(((await skipOnlyPreview.json() as any).issues).includes('no_changes'), true);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
+    expectedStateRevision: 3, conflictStrategy: 'skip', bundle: collisionBundle })).status, 400);
+
+  const overwritePreviewResponse = await admin.request('/api/audit/trends/profiles/import/preview', { mode: 'merge',
+    expectedStateRevision: 3, conflictStrategy: 'overwrite', bundle: collisionBundle });
+  const overwritePreview = await overwritePreviewResponse.json() as any;
+  assert.equal(overwritePreviewResponse.status, 200);
+  assert.equal(overwritePreview.canApply, true);
+  assert.deepEqual(overwritePreview.updatedIds, ['portable-one']);
+  const overwritten = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
+    expectedStateRevision: 3, conflictStrategy: 'overwrite', bundle: collisionBundle });
+  assert.equal(overwritten.status, 200);
+  const overwrittenBody = await overwritten.json() as any;
+  assert.deepEqual(overwrittenBody.result.updatedIds, overwritePreview.updatedIds);
+  assert.equal(overwrittenBody.state.profiles.find((profile: any) => profile.id === 'portable-one').name, 'Conflict');
+
   const unconfirmedReplace = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'replace',
-    expectedStateRevision: 2, bundle: collisionBundle });
+    expectedStateRevision: 4, bundle: collisionBundle });
   assert.equal(unconfirmedReplace.status, 400);
   const replaced = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'replace', confirmed: true,
-    expectedStateRevision: 2, bundle: collisionBundle });
+    expectedStateRevision: 4, bundle: collisionBundle });
   assert.equal(replaced.status, 200);
-  assert.deepEqual(((await replaced.json() as any).result.removedIds), ['portable-two']);
+  assert.deepEqual(((await replaced.json() as any).result.removedIds), ['portable-three', 'portable-two']);
+  assert.equal((await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'replace', confirmed: true,
+    expectedStateRevision: 5, conflictStrategy: 'skip', bundle: collisionBundle })).status, 400);
 
   const csv = await admin.read('/api/audit/trends/profiles/export?format=csv');
   const csvText = await csv.clone().text();
@@ -481,6 +528,45 @@ test('profile definitions export portably and import preview/merge/replace use o
     expectedStateRevision: 0, bundle: csvText });
   assert.equal(csvApplied.status, 200);
   assert.deepEqual(((await csvApplied.json() as any).state.profiles.map((profile: any) => profile.id)), ['portable-one']);
+});
+
+test('profile import rename plan is stable through the admin preview and one revision-guarded commit', async () => {
+  const admin = fixture('admin');
+  for (const [index, id] of ['shared', 'shared-import-1'].entries()) {
+    const response = await admin.request('/api/audit/trends/profiles', { action: 'create', expectedStateRevision: index,
+      id, name: 'Shared label', query: { bucket: 'day', periods: 1 } });
+    assert.equal(response.status, 200);
+  }
+  const bundle = { version: 1, scope: 'audit_trend_profile_definitions', profiles: [
+    { id: 'shared', name: 'Imported name', query: { bucket: 'week', periods: 3, outcome: 'failed' } },
+    { id: 'shared-import-2', name: 'Shared label', query: { bucket: 'hour', periods: 1 } },
+  ] };
+  const previewResponse = await admin.request('/api/audit/trends/profiles/import/preview', { mode: 'merge',
+    expectedStateRevision: 2, conflictStrategy: 'rename', bundle });
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.canApply, true);
+  assert.deepEqual(preview.renamedIds, [{ sourceId: 'shared', targetId: 'shared-import-3' }]);
+  assert.deepEqual(preview.plannedImports, [
+    { sourceId: 'shared', targetId: 'shared-import-3', action: 'rename' },
+    { sourceId: 'shared-import-2', targetId: 'shared-import-2', action: 'add' },
+  ]);
+
+  const appliedResponse = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
+    expectedStateRevision: 2, conflictStrategy: 'rename', bundle });
+  assert.equal(appliedResponse.status, 200);
+  const applied = await appliedResponse.json() as any;
+  assert.deepEqual(applied.result.renamedIds, preview.renamedIds);
+  assert.deepEqual(applied.result.addedIds, preview.addedIds);
+  assert.equal(applied.state.revision, preview.stateRevision + 1);
+  assert.deepEqual(applied.state.profiles.map((profile: any) => profile.id).sort(),
+    ['shared', 'shared-import-1', 'shared-import-2', 'shared-import-3']);
+  assert.equal(applied.state.profiles.find((profile: any) => profile.id === 'shared-import-3').name, 'Imported name');
+  assert.equal(applied.state.profiles.filter((profile: any) => profile.name === 'Shared label').length, 3);
+
+  const stale = await admin.request('/api/audit/trends/profiles', { action: 'import', mode: 'merge',
+    expectedStateRevision: 2, conflictStrategy: 'rename', bundle });
+  assert.equal(stale.status, 409);
 });
 
 test('trend profile comparisons are admin-only, share a window, and export integrity-checked formats', async () => {
