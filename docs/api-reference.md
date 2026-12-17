@@ -23,11 +23,17 @@
 - `POST /api/backups/refresh` 仅接受 `{ "confirmed": true }`，在写锁内生成或刷新当天滚动快照。每日自动调度频率不变；若当天数据变更需要立即推进恢复点，可由管理员显式调用。相同内容不会写库，校验损坏的既有快照会失败关闭。
 - `POST /api/backups/recovery-plan` 保留纯预览。`POST /api/backups/recovery-drill` 创建合成恢复演练，需显式确认后逐步推进；可用稳定 UUID `requestId` 对创建请求幂等去重，同一 ID 配不同计划会拒绝；`GET /api/backups/recovery-drill?id=...` 查询持久化状态/结果。检查、恢复、检查点和回滚均仅操作内存合成目标，不读取备份或修改业务库；最多保留 16 次。
 - `POST /api/alerts/dedup/preview` 保留纯预览。定时监控 webhook 发送路径另按告警码执行有状态同码合并、冷却和升级；成功通知启用时必须配置队列文件，否则失败关闭。默认通知仍关闭。
+- 管理员 `GET|POST /api/health/alert-subscriptions` 管理最多 32 个告警订阅。更新或删除使用全局和条目 revision。订阅仅保存名称、启用状态、允许的告警码和最低严重度，不接受发送目标或凭据。正式 `GET /api/health/alerts` 持久化每次匹配的订阅状态 revision、按码和严重度分组的匹配数、未匹配数及命中订阅 ID。没有待通知事件时记录空决定集。`preview=1` 不写匹配审计。订阅路由只做规则匹配，不发送网络通知。
+- 管理员 `GET /api/health/alert-subscriptions/audit` 按 `beforeId` 和 `limit=1..50` 倒序翻页。含首尾 `from`、`through` 限定 UTC 时间，`code`、`subscriptionId` 和 `result=matched|unmatched` 必须命中同一条分组决定才返回该次完整匹配。账本最多保留最近 128 次或 64 KiB，淘汰后标记 `partial`。损坏时查询返回 `degraded` 和空记录并拒绝覆盖。`GET /api/health/alert-subscriptions/audit/export` 接受相同筛选和 `format=json|ndjson|csv`，不接受分页参数，按 ID 升序导出所有保留命中记录，附 SHA-256、字节数和账本序号。
 - `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源支持 `equal_share`、`weighted_share`、`proportional_demand` 与 `priority_first`；权重优先策略只重排已到期且预算可承受的来源，不绕过同步间隔或写预算。管理员 `POST /api/settings` 的策略变更会记录审计事件。
 - `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
 - `GET /api/audit/export` 支持精确 `status=100..599`、`statusClass=2xx|3xx|4xx|5xx`、`method=GET|POST|ALARM`、固定动作/`actionPrefix`、结果和时间筛选；也可用 `actions`（最多 8 个审计动作）、`outcomes`（最多 3 个结果）和 `statuses`（最多 10 个 HTTP 状态）做有界 OR 集合筛选。每个集合内部取 OR，不同字段间取 AND，且集合字段不能与相同维度的精确单值字段并用；集合还会与动作前缀、方法、状态类别和其他条件取交集。空集合、未知/重复项、重复参数或越界返回 400。`idFrom`/`idThrough` 可按含首尾的审计序号收窄历史样本，并与其他筛选取交集。`failureRunMin`/`failureRunMax` 可筛选至少或至多指定数量的相邻保留 5xx 失败段，范围为 1–200；只给最大值时最小值默认为 2，最大值须不小于最小值。筛选在其他条件及分页之前按保留日志中的相邻 ID 连续失败段计算，不将失败段以外的记录拼接起来。可选 `expiring=24h` 导出按当前审计保留 TTL 将在 24 小时内到期的记录，不延长保留期。`scope=full`（默认）返回元数据、统计和记录，`scope=summary` 仅返回元数据与统计，`scope=entries` 仅返回元数据和脱敏记录，`scope=statistics` 返回不含明细的聚合行；统计默认结构不变，可用 `groupBy=action,status,outcome` 指定最多 3 个互异维度组合（`day` 可替代任一维，最多三维），例如 `groupBy=action,status,day`。对不含 `outcome` 的分组可加 `includeOutcomeRates=true`，逐组导出 success/rejected/failed 数量及百分率；该选择仅适用于 grouped statistics scope，并随续页游标绑定。JSON、NDJSON 与 CSV 均保持对应结构。下载响应带 `X-Subhub-Audit-SHA256`（正文 UTF-8 字节的小写 SHA-256）和 `X-Subhub-Audit-Bytes`，客户端可在落盘后复核完整附件。可选 `pageSize=1..100` 返回绑定格式、序号范围、分组和筛选指纹的 base64url `cursor`，续页期间检测快照漂移、筛选变化和序列缺口；CSV 每页列宽固定。`GET /api/audit` 使用相同集合、序号范围、失败段、方法、`statusClass` 与 `actionPrefix`，先执行范围和交集筛选，再做游标分页及匹配统计。
-- 管理员 `GET /api/audit/export-templates` 查询最多 24 个持久化导出模板；`POST /api/audit/export-templates` 接受 `create|update|restore|delete`，以 `expectedStateRevision` 保护整体状态，更新/删除/回滚还须提交模板 `expectedRevision`，版本冲突返回 409，损坏状态拒绝覆盖。更新会保留最多 8 个不可变历史定义；`restore` 还需提供 `targetRevision`，将历史定义作为新的当前修订提交，不回拨 revision；目标定义与当前定义相同时作为 no-op 拒绝。旧版模板读取时历史为空且权限按 `admin` 处理。模板固定 `format=json|ndjson|csv`、`scope=full|summary|entries|statistics`、可选最多 3 个 `groupBy` 维度和 `includeOutcomeRates`，并可保存固定动作/前缀、结果、HTTP 状态/类别与 1–7 日相对窗口。权限缺省为 `admin`；管理员可显式设置 `access=authenticated-summary`，但仅允许 `summary|statistics`，禁止暴露单条审计记录。`GET /api/audit/export-templates/execute?id=<id>` 要求登录；普通认证用户仅能执行显式授权的汇总模板。执行只接受 `action`、`actionPrefix`、`outcome`、`status`、`statusClass`、`lookbackDays` 作为额外收窄条件；它们与模板条件取交集，冲突或未知参数拒绝，调用方不能覆盖模板格式、范围、分组或权限。下载响应沿用审计附件 SHA-256/字节数响应头。
+- 管理员 `GET /api/audit/export-templates` 查询最多 24 个持久化导出模板；`POST /api/audit/export-templates` 接受 `create|update|restore|delete`，以 `expectedStateRevision` 保护整体状态，更新/删除/回滚还须提交模板 `expectedRevision`，版本冲突返回 409，损坏状态拒绝覆盖。更新会保留最多 16 个不可变历史定义；`restore` 还需提供 `targetRevision`，将历史定义作为新的当前修订提交，不回拨 revision；目标定义与当前定义相同时作为 no-op 拒绝。旧版模板读取时历史为空且权限按 `admin` 处理。模板固定 `format=json|ndjson|csv`、`scope=full|summary|entries|statistics`、可选最多 3 个 `groupBy` 维度和 `includeOutcomeRates`，并可保存固定动作/前缀、结果、HTTP 状态/类别与 1–7 日相对窗口。权限缺省为 `admin`；管理员可显式设置 `access=authenticated-summary`，但仅允许 `summary|statistics`，禁止暴露单条审计记录。`GET /api/audit/export-templates/execute?id=<id>` 要求登录；普通认证用户仅能执行显式授权的汇总模板。可选 `revision=<revision>` 下载仍在 16 版历史窗口内的不可变定义；普通用户还必须同时满足模板当前版和所选版本均明确授权汇总访问，已撤销的权限不会被历史版本恢复。执行只接受 `action`、`actionPrefix`、`outcome`、`status`、`statusClass`、`lookbackDays` 作为额外收窄条件；它们与选定版本条件取交集，冲突或未知参数拒绝，调用方不能覆盖模板格式、范围、分组或权限。下载响应沿用审计附件 SHA-256/字节数响应头，并用 `X-Subhub-Audit-Template-Id` 与 `X-Subhub-Audit-Template-Revision` 标明选定模板版本。
 - 管理员 `GET /api/audit/retention-policy` 查看审计留存版本、TTL 和当前保留计数；加 `maxAgeDays=1|3|7` 生成 dry-run。应用必须通过 `POST /api/audit/retention-policy` 提交带 `expectedRevision`、`expectedSequence`、`expectedPrunedEntries` 与 `confirmed:true` 的预览确认，数据变化或版本过期返回 409。TTL 更新和被裁剪审计状态在单次 DO 事务内提交；缩短 TTL 永久删除条目，增加 TTL 不恢复已删除数据。该配置独立于监控历史的 `/api/retention`。
+- 管理员 `GET /api/audit/retention-policy/audit` 查询独立的策略变更审计账本；可用 `beforeId`/`limit=1..50` 倒序续页，并按 `maxAgeDays` 或含首尾 `from`/`through` UTC 时间筛选。每个记录包括策略 revision、旧/新 TTL、确认时的日志序号、裁剪前/裁剪数/保留数，不保留请求正文、账号标识或凭据；固定保留最近 128 次成功策略变更。损坏账本读时降级为空并标记 `degraded`，同时拒绝新的策略更新，避免失去审计记录。
+- 管理员 `GET /api/audit/retention-policy/audit/export` 导出全部保留策略变更账本，支持 `format=json|ndjson|csv`（默认 JSON）及 `maxAgeDays`、含首尾 `from`/`through` 筛选；固定字段、不含凭据，响应含 SHA-256、字节数和账本序号。
+- 管理员 `GET /api/audit/export-templates/diff?id=<id>&fromRevision=<n>&toRevision=<n>` 比较当前版或仍保留历史版的 name、filters、output、access，返回固定字段顺序的 before/after 差异；缺失、过期或损坏模板不会被猜测补齐。
+- 管理员 `POST /api/health/scores/snapshot-retention` 用 `action=preview`、`maxAgeDays=7|14|30` 和 `keepPerNode=1..10` 预览一次性清理。先移除达到时限的快照，再按节点保留最新的指定条数。`action=apply` 须提交相同策略、`fingerprint` 和 `confirmed=true`。指纹绑定全部快照和清理结果，快照变化或跨过期边界导致计划变化时返回 409，损坏存储返回 503。清理只更新 DO 快照，不修改健康历史或定时保留策略。
 - `GET /api/audit/filter-presets` 查询协调器持久化的最多 24 个审计筛选预设及损坏降级标记；可组合 `q`（ID/名称不区分大小写子串）、`action`、受审计动作白名单约束的 `actionPrefix`、`outcome`、`status`、`statusClass` 与 `lookbackDays` 做交集筛选。`action` 与 `actionPrefix`、`status` 与 `statusClass` 可组合，但必须彼此一致。管理员 `POST /api/audit/filter-presets` 以 `create|update|delete` 管理预设，提交全局 `expectedStateRevision`，更新/删除还需提交当前预设 `expectedRevision`。预设只存固定审计动作/前缀、结果、HTTP 状态/类别与 1–7 日相对窗口，不保存审计正文；旧预设状态及 v1 导入/分享包缺少新筛选字段时规范化为空值，不丢失版本。状态及版本校验通过同一 DO 存储事务提交，版本冲突返回 409，损坏状态拒绝覆盖。`GET /api/audit` 和 `/api/audit/export` 支持最多 24 个唯一、可重复的 `presetId=<id>`：筛选字段按 AND 交集应用，同一前缀取更具体的兼容值、冲突条件返回 400，多相对窗口采用最窄窗口；显式 `since` 的冲突保护保持不变。管理员变更操作会进入既有管理员审计日志。
 - 管理员 `GET /api/audit/filter-presets/history?id=<id>` 查询单个预设保留的有界修订快照和当前状态版本；历史不包含审计正文。`POST /api/audit/filter-presets/restore` 接受 `{action:"restore",id,expectedStateRevision,expectedRevision,targetStateRevision}`，将选定历史快照恢复为新修订；恢复不存在的预设时 `expectedRevision` 必须为 `null`。全局/条目版本不匹配返回 409，历史不可用或损坏时拒绝覆盖。
 - `GET /api/audit/filter-presets/statistics` 逐预设实际应用当前固定筛选和相对时间窗到保留审计记录，返回匹配数量、HTTP 状态/结果分布、实际统计窗口及最近匹配的脱敏动作元数据。可组合 `q`、`minMatchingEntries`、`minSuccessEntries`、`minRejectedEntries`、`minFailedEntries`、`outcome`、`statusClass`、`status=100..599` 筛选预设；三个结果类别阈值分别对成功、拒绝和失败记录数做 AND 下限筛选，均为 0–999 整数。`minStatusEntries=1..200` 需同时指定 `status`，仅保留在该统计窗口内至少出现指定次数的预设；精确状态若与 `statusClass` 冲突则拒绝。所有条件取交集，新增条件只在显式传入时回显于 `filters`。`since`/`until` 提供含首尾的 UTC 毫秒 ISO 时间边界，并与各预设时间窗取交集。显式 `format=json|ndjson|csv` 下载同一结果（NDJSON 首行为元数据，后续逐预设一行），附 SHA-256/字节数。不会把统计持久化或更改预设 revision。
@@ -210,9 +216,12 @@
 | GET | /api/audit | admin | 有界脱敏审计记录 |
 | GET | /api/audit/retention-policy | admin | 查看审计保留 TTL 或预览裁剪影响 |
 | POST | /api/audit/retention-policy | admin | 确认应用版本保护的审计留存策略 |
+| GET | /api/audit/retention-policy/audit | admin | 分页查询策略变更审计账本 |
+| GET | /api/audit/retention-policy/audit/export | admin | 导出完整匹配的策略变更审计账本 |
 | GET | /api/audit/chain/verify | admin | 现场校验全链或指定上界的审计链与保留记录 |
 | GET | /api/audit/export | admin | JSON/NDJSON/CSV 保留审计导出 |
 | GET | /api/audit/export-templates | admin | 查询持久化审计导出模板 |
+| GET | /api/audit/export-templates/diff | admin | 比较模板当前或保留历史版本 |
 | POST | /api/audit/export-templates | admin | 以乐观版本管理审计导出模板 |
 | GET | /api/audit/export-templates/execute | user | 按模板权限下载审计附件（普通用户仅限汇总） |
 | GET | /api/audit/trends | admin | UTC 审计日/周趋势与相邻窗口报告下载 |
@@ -255,8 +264,13 @@
 | GET | /api/health/trends | admin | 有界保留历史评分/趋势 |
 | GET | /api/health/scores | admin | 评分解释与有界历史快照 |
 | POST | /api/health/scores/snapshot | admin | 显式保存 DO 评分快照 |
+| POST | /api/health/scores/snapshot-retention | admin | 预览并确认应用评分快照留存计划 |
 | GET | /api/health/alerts | admin | 按需规则评估，可能消费 DO 抑制窗口 |
 | POST | /api/health/alerts/preview | admin | 候选健康告警策略只读预览，不消费事件抑制状态 |
+| GET | /api/health/alert-subscriptions | admin | 查询告警订阅规则 |
+| POST | /api/health/alert-subscriptions | admin | 以乐观版本管理告警订阅规则 |
+| GET | /api/health/alert-subscriptions/audit | admin | 分页筛选告警订阅匹配决策审计 |
+| GET | /api/health/alert-subscriptions/audit/export | admin | 导出保留的告警订阅匹配审计 |
 | GET | /api/health/regional | admin | 管理员报告的多地区结果聚合 |
 | POST | /api/health/regional | admin | 手动提交结果，不启动探针 |
 | GET | /api/analytics/health | admin | 面板健康分析 |

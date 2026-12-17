@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { auditExportTemplateExecutionUrl, AUDIT_EXPORT_TEMPLATE_LIMITS, readAuditExportTemplates,
+import { auditExportTemplateExecutionUrl, AUDIT_EXPORT_TEMPLATE_LIMITS, diffAuditExportTemplateRevisions, readAuditExportTemplates,
   resolveAuditExportTemplate, updateAuditExportTemplates } from '../src/audit-export-templates';
 
 const now = Date.parse('2026-12-17T12:00:00.000Z');
@@ -56,6 +56,49 @@ test('template revisions retain bounded immutable definitions and restore as a n
     expectedRevision: 2, targetRevision: 1, id: 'failed-imports' }, 4000), /状态版本冲突/);
 });
 
+test('template revision diff returns ordered field changes across retained and current definitions', () => {
+  const created = updateAuditExportTemplates(null, create({ output: { format: 'json', scope: 'statistics', groupBy: ['action'],
+    includeOutcomeRates: false }, filters: { statusClass: '5xx' } }), now)!;
+  const updated = updateAuditExportTemplates(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', name: 'Recent failures',
+    output: { format: 'csv', scope: 'statistics', groupBy: ['status'], includeOutcomeRates: false },
+    filters: { statusClass: '4xx' }, access: 'authenticated-summary' }, now + 1)!;
+  const before = structuredClone(updated.state);
+  const diff = diffAuditExportTemplateRevisions(updated.state, 'failed-imports', 1, 2, now + 2);
+  assert.deepEqual(diff, { version: 1, scope: 'audit_export_template_revision_diff', generatedAt: now + 2,
+    id: 'failed-imports', fromRevision: 1, toRevision: 2, changed: true, changes: [
+      { field: 'name', before: 'Failed imports', after: 'Recent failures' },
+      { field: 'filters', before: { action: null, actionPrefix: null, outcome: null, status: null, statusClass: '5xx', lookbackDays: null },
+        after: { action: null, actionPrefix: null, outcome: null, status: null, statusClass: '4xx', lookbackDays: null } },
+      { field: 'output', before: { format: 'json', scope: 'statistics', groupBy: ['action'], includeOutcomeRates: false },
+        after: { format: 'csv', scope: 'statistics', groupBy: ['status'], includeOutcomeRates: false } },
+      { field: 'access', before: 'admin', after: 'authenticated-summary' },
+    ] });
+  const outputChange = diff.changes.find(change => change.field === 'output');
+  if (outputChange?.field === 'output') outputChange.after.groupBy?.push('hour');
+  assert.deepEqual(updated.state, before);
+  assert.deepEqual(diffAuditExportTemplateRevisions(updated.state, 'failed-imports', 2, 2, now + 2).changes, []);
+  assert.equal(diffAuditExportTemplateRevisions(updated.state, 'failed-imports', 2, 2, now + 2).changed, false);
+});
+
+test('template revision diff validates identifiers, time, retained revisions and degraded storage', () => {
+  const created = updateAuditExportTemplates(null, create(), now)!;
+  const updated = updateAuditExportTemplates(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', name: 'Changed' }, now + 1)!;
+  assert.throws(() => diffAuditExportTemplateRevisions(updated.state, 'bad/id', 1, 2, now + 2), /参数无效/);
+  assert.throws(() => diffAuditExportTemplateRevisions(updated.state, 'failed-imports', 0, 2, now + 2), /参数无效/);
+  assert.throws(() => diffAuditExportTemplateRevisions(updated.state, 'failed-imports', 1, 2, -1), /参数无效/);
+  assert.throws(() => diffAuditExportTemplateRevisions(updated.state, 'missing', 1, 2, now + 2), /模板不存在/);
+  assert.throws(() => diffAuditExportTemplateRevisions(updated.state, 'failed-imports', 1, 99, now + 2), /历史版本不存在/);
+  const corrupt = { ...updated.state, templates: [{ ...updated.state.templates[0], output: { ...output, extra: true } }] };
+  assert.throws(() => diffAuditExportTemplateRevisions(corrupt, 'failed-imports', 1, 2, now + 2), /存储损坏/);
+  const legacy = { version: 1, revision: 2, templates: [{ id: 'legacy', name: 'Legacy', filters: null,
+    output: { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false }, revision: 2,
+    createdAt: now, updatedAt: now + 1 }] };
+  assert.equal(diffAuditExportTemplateRevisions(legacy, 'legacy', 2, 2, now + 2).changed, false);
+  assert.throws(() => diffAuditExportTemplateRevisions(legacy, 'legacy', 1, 2, now + 2), /历史版本不存在/);
+});
+
 test('legacy templates normalize without history and malformed revision snapshots degrade safely', () => {
   const legacyOutput = { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false };
   const legacy = { version: 1, revision: 2, templates: [{ id: 'legacy', name: 'Legacy', filters: null,
@@ -71,16 +114,40 @@ test('legacy templates normalize without history and malformed revision snapshot
 
 test('template revision history stays capped and returned definitions are detached copies', () => {
   let current = updateAuditExportTemplates(null, create(), now)!;
-  for (let revision = 1; revision <= 12; revision++) {
+  for (let revision = 1; revision <= 20; revision++) {
     current = updateAuditExportTemplates(current.state, { action: 'update', expectedStateRevision: revision,
       expectedRevision: revision, id: 'failed-imports', name: `Revision ${revision}` }, now + revision)!;
   }
-  assert.equal(current.result.template.history.length, 8);
-  assert.deepEqual(current.result.template.history.map(item => item.revision), [5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.equal(current.result.template.history.length, 16);
+  assert.deepEqual(current.result.template.history.map(item => item.revision), Array.from({ length: 16 }, (_, index) => index + 5));
   current.result.template.history[0].name = 'mutated response';
   current.result.template.output.groupBy?.push('hour');
   assert.equal(readAuditExportTemplates(current.state, now + 20).state.templates[0].history[0].name, 'Revision 4');
   assert.deepEqual(readAuditExportTemplates(current.state, now + 20).state.templates[0].output.groupBy, ['action']);
+});
+
+test('execution can pin a retained template revision without weakening the current access grant', () => {
+  const created = updateAuditExportTemplates(null, create({ access: 'authenticated-summary',
+    output: { format: 'csv', scope: 'summary', groupBy: null, includeOutcomeRates: false },
+    filters: { statusClass: '5xx' } }), now)!;
+  const updated = updateAuditExportTemplates(created.state, { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', output: { format: 'json', scope: 'statistics', groupBy: ['action'],
+      includeOutcomeRates: true }, filters: { statusClass: '4xx' } }, now + 1)!;
+  const older = auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&revision=1'),
+    updated.state, now + 1, 'user');
+  assert.equal(older.searchParams.get('format'), 'csv');
+  assert.equal(older.searchParams.get('scope'), 'summary');
+  assert.equal(older.searchParams.get('statusClass'), '5xx');
+  const latest = auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&revision=2'),
+    updated.state, now + 1, 'user');
+  assert.equal(latest.searchParams.get('format'), 'json');
+  assert.equal(latest.searchParams.get('groupBy'), 'action');
+  assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&revision=9'),
+    updated.state, now + 1), /历史版本不存在/);
+  const revoked = updateAuditExportTemplates(updated.state, { action: 'update', expectedStateRevision: 2,
+    expectedRevision: 2, id: 'failed-imports', access: 'admin' }, now + 2)!;
+  assert.throws(() => auditExportTemplateExecutionUrl(new URL('https://panel.invalid/api/audit/export-templates/execute?id=failed-imports&revision=1'),
+    revoked.state, now + 2, 'user'), /权限不足/);
 });
 
 test('corrupt template state is visible but cannot be overwritten', () => {

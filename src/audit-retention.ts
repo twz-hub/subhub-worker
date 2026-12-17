@@ -79,6 +79,7 @@ export function updateAuditRetentionPolicy(policyInput: unknown, logInput: unkno
   const auditLog: AuditLogState = normalizeAuditLog(logInput, nowMs, auditRetentionDuration(policy.maxAgeDays));
   return { policy, auditLog, result: { previousMaxAgeDays: read.policy.maxAgeDays,
     maxAgeDays: policy.maxAgeDays, prunedEntries: preview.entriesToPrune, retainedEntries: auditLog.entries.length,
+    entriesBeforeApply: preview.currentEntries, expectedSequence: preview.expectedSequence,
     irreversible: preview.irreversible } };
 }
 

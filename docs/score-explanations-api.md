@@ -16,6 +16,7 @@
 
 - `previousObservedThrough` 为上次报告的 Unix 毫秒时间，`previousScore` 和 `previousSamples` 是当时的分数和实测样本数。`sampleDelta` 是当前样本数减去上次样本数，可为负数。
 - `observationIntervalMs` 是当前 `generatedAt` 与 `previousObservedThrough` 之间的实际经过毫秒数。采集间隔可能大于一小时；该值只描述两份报告的时间间隔，不插值或年化分数变化。
+- 新写入快照另保存评分分子/分母对应的成功数和失败数；`evidenceDelta` 返回两者的计数差及成功率百分点差，任一侧样本数为零时率差为 `null`。旧 v1 快照没有成功/失败计数时仍可用于分数比较，但 `evidenceDelta` 为 `null`，不会从取整分数反推历史证据。
 - 两次均有分数时，`scoreDelta` 是当前整数分数减去上次整数分数，`state` 为 `higher`、`lower` 或 `unchanged`。它与同一报告内比较早晚样本的 `trend` 分开计算。
 - 任何一次缺少分数时，`scoreDelta` 为 `null`。`newlyScored` 表示本次才有分数，`noLongerScored` 表示本次已无法评分，`bothUnscored` 表示两次都无法评分。缺少评分不计为降分。
 - 没有符合条件的快照时，`snapshotComparison` 为 `null`，该节点计入 `snapshotSummary.noBaseline`。其余节点按 `state` 同名字段计数，七项之和等于当前页节点数。无法读取协调器历史时，`history`、`snapshotSummary` 和各节点的 `snapshotComparison` 均为 `null`。
@@ -68,6 +69,6 @@ differ slightly from 100%. Skipped entries remain excluded from scoring.
 
 快照必须由管理员显式 `POST /api/health/scores/snapshot` 触发，而不是 GET 副作用。正文必须为空对象 `{}`，节点/窗口选择沿 URL 查询 `days/limit/after/ids` 参数。应用读取最新有界健康报告，再调用 `captureScoreSnapshots`，将返回 state 保存进 DO；无 DO 返回 503，不回退 D1。响应 `captured/skipped` 表示本次采样数量。报告采样时间不得比提交时刻旧超过 5 分钟，也不能来自未来；报告缓存命中时快照的 `observedThrough` 仍保留真实报告生成时间，不虚构新测量。
 
-每节点最多每小时一条，无论所选窗口如何；至多 100 个节点、每节点 10 条、总共 500 条，最长 30 天。节点名额已满时跳过新节点，不淘汰现存节点以伪造采样成功；历史容量不足时按时间保留较新记录，低频节点可能失去旧证据。没有快照不代表故障。快照只存 nodeId、score、samples、coverage、at、observedThrough、windowDays；不同窗口的样本分数不可直接当作同一时间序列比较。`scoreSnapshotReport` 只读取当前请求选中的真实节点，不改变状态；删除节点历史必须由查询层过滤。
+每节点最多每小时一条，无论所选窗口如何；至多 100 个节点、每节点 10 条、总共 500 条，最长 30 天。节点名额已满时跳过新节点，不淘汰现存节点以伪造采样成功；历史容量不足时按时间保留较新记录，低频节点可能失去旧证据。没有快照不代表故障。新快照保存 nodeId、score、samples、successes、failures、coverage、at、observedThrough、windowDays；成功与失败数须精确相加等于样本数，评分须与证据相符。旧 v1 快照缺少 successes/failures 时仍可用于分数比较，但明确不提供证据差值。不同窗口的样本分数不可直接当作同一时间序列比较。`scoreSnapshotReport` 只读取当前请求选中的真实节点，不改变状态；删除节点历史必须由查询层过滤。
 
 `normalizeScoreSnapshots` 仅恢复版本 1 白名单字段，剔除过期、未来、损坏及小时内重复样本，超大全局持久状态安全归零。状态为 DO 元数据，新增 D1 写为零，跨 JSON/DO 重启可恢复。本轮可选业务元数据备份不包含评分快照；业务恢复也不会回拨这些观测。备份范围见 `metadata-backup.md`。
