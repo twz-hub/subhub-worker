@@ -49,7 +49,7 @@
     let retryPending = false;
     let retryGeneration = 0;
     let retryCount = 0;
-    let checkStartedAt = 0;
+    let checkStartedAt = null;
     let slowCheckTimer = null;
     let mobileAssetRequest = null;
     let disposed = false;
@@ -64,29 +64,37 @@
       slowCheckTimer = null;
     }
 
+    function checkMessage() {
+      return retryCount
+        ? `手动重查（${retryCount} 次）；不会重发密码。`
+        : phases.checking.message;
+    }
+
     function beginCheck() {
       clearSlowCheck();
       checkStartedAt = now();
       elapsed.hidden = false;
       elapsed.textContent = '状态检查刚刚开始。';
-      message.textContent = phases.checking.message;
+      message.textContent = checkMessage();
       if (typeof schedule === 'function') {
         slowCheckTimer = schedule(() => {
           slowCheckTimer = null;
           if (disposed || phase !== 'checking') return;
           const waited = durationLabel(now() - checkStartedAt);
-          message.textContent = `仍在安全检查（已等待 ${waited}）；不会显示未验证的面板。`;
-          elapsed.textContent = '请求仍在等待响应；网络恢复后可在失败提示中手动重试。';
+          message.textContent = retryCount
+            ? `手动重查仍在等待（已 ${waited}）；不会显示未验证面板或自动重试。`
+            : `仍在安全检查（已等待 ${waited}）；不会显示未验证的面板。`;
+          elapsed.textContent = '等待检查结束；不会重复请求。';
         }, 8000);
       }
     }
 
     function finishCheck(next) {
       clearSlowCheck();
-      if (!checkStartedAt) return;
+      if (checkStartedAt === null) return;
       elapsed.textContent = `本次检查耗时 ${durationLabel(now() - checkStartedAt)}。`;
       elapsed.hidden = next !== 'unavailable';
-      checkStartedAt = 0;
+      checkStartedAt = null;
     }
 
     function loadMobileEnhancements() {
@@ -106,8 +114,8 @@
     function updateNetwork() {
       network.hidden = phase !== 'unavailable';
       network.textContent = online
-        ? '网络已连接；状态检查失败不会自动重试。'
-        : '设备目前处于离线状态。恢复连接后可重新检查。';
+        ? '已联网但服务未响应；不代表会话失效，不会自动重试。'
+        : '设备离线，状态未确认；恢复网络仅启用手动重试。';
       retryButton.disabled = phase !== 'unavailable' || retryPending || !online;
     }
 
@@ -123,11 +131,14 @@
       shell.hidden = !ready;
       panel.hidden = !copy.panelVisible;
       title.textContent = copy.title;
-      message.textContent = copy.message;
+      message.textContent = phase === 'checking' ? checkMessage() : copy.message;
       panel.dataset.phase = phase;
       panel.setAttribute('aria-busy', String(phase === 'checking'));
       retryButton.hidden = phase !== 'unavailable';
-      retryButton.textContent = retryCount ? `重新检查（已尝试 ${retryCount} 次）` : '重新检查';
+      retryButton.textContent = retryCount ? `重新检查（手动 ${retryCount} 次）` : '重新检查登录状态';
+      retryButton.setAttribute('aria-describedby', phase === 'unavailable'
+        ? 'authBootMessage authBootNetwork'
+        : 'authBootMessage');
       retryButton.disabled = phase !== 'unavailable' || retryPending || !online;
       updateNetwork();
       return true;
