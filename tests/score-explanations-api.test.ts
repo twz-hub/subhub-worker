@@ -463,7 +463,11 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
     assert.equal((await call('/api/rate-limits/alerts/history', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/escalations/report', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/silence-audit', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/silence-audit/report?format=csv', undefined, account)).status,
+      account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions/delivery-audit', undefined, account)).status,
+      account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', { action: 'subscribe' }, account)).status,
       account ? 403 : 401);
   }
@@ -519,6 +523,20 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
   assert.equal(silenceAudit.sequence, 1);
   assert.equal(silenceAudit.entries[0].silenceUntil, silenceUntil);
   assert.equal((await call('/api/rate-limits/alerts/silence-audit?category=unknown', undefined, 'admin')).status, 400);
+  const silenceReportResponse = await call('/api/rate-limits/alerts/silence-audit/report?category=write&granularity=day',
+    undefined, 'admin');
+  assert.equal(silenceReportResponse.status, 200, await silenceReportResponse.clone().text());
+  const silenceReport = await silenceReportResponse.json() as any;
+  assert.deepEqual([silenceReport.totals.changes, silenceReport.totals.started, silenceReport.totals.extended,
+    silenceReport.totals.ended], [1, 1, 0, 0]);
+  assert.ok(silenceReport.totals.requestedSilenceMs > 59_000 && silenceReport.totals.requestedSilenceMs <= 60_000);
+  const silenceCsvResponse = await call('/api/rate-limits/alerts/silence-audit/report?category=write&format=csv',
+    undefined, 'admin');
+  assert.equal(silenceCsvResponse.status, 200, await silenceCsvResponse.clone().text());
+  const silenceCsv = Buffer.from(await silenceCsvResponse.arrayBuffer());
+  assert.equal(silenceCsvResponse.headers.get('X-Subhub-Rate-Limit-Silence-Report-SHA256'), createHash('sha256').update(silenceCsv).digest('hex'));
+  assert.match(silenceCsv.toString(), /api_rate_limit_alert_silence_report/);
+  assert.equal((await call('/api/rate-limits/alerts/silence-audit/report?format=xml', undefined, 'admin')).status, 400);
   assert.equal((await call('/api/rate-limits/alerts/report-subscriptions?extra=1', undefined, 'admin')).status, 400);
   const subscriptionCommand = { action: 'subscribe', expectedStateRevision: 0, id: 'daily-write', name: 'Daily write alerts',
     cadence: 'daily', ruleId: 'write-pressure', category: 'write' };

@@ -94,7 +94,7 @@ test('audit retention API previews exact pruning and atomically applies only the
   state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 5 * 86_400_000);
   state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 2 * 86_400_000);
   admin.env.CLOUD!.auditRetentionPolicy = () => auditRetentionStatus(policy, state, now);
-  admin.env.CLOUD!.previewAuditRetentionPolicy = days => previewAuditRetention(policy, state, days, now);
+  admin.env.CLOUD!.previewAuditRetentionPolicy = (days, horizonDays) => previewAuditRetention(policy, state, days, now, horizonDays);
   admin.env.CLOUD!.auditRetentionHistory = query => queryAuditRetentionHistory(history, query, now);
   admin.env.CLOUD!.updateAuditRetentionPolicy = async command => {
     const change = updateAuditRetentionPolicy(policy, state, command, now);
@@ -113,6 +113,18 @@ test('audit retention API previews exact pruning and atomically applies only the
   const preview = await previewResponse.json() as any;
   assert.equal(preview.dryRun, true);
   assert.equal(preview.entriesToPrune, 1);
+  const simulationCsv = await admin.read('/api/audit/retention-policy?maxAgeDays=3&horizonDays=2&format=csv');
+  assert.equal(simulationCsv.status, 200, await simulationCsv.clone().text());
+  assert.match(simulationCsv.headers.get('Content-Disposition') ?? '', /audit-retention-simulation\.csv/);
+  const simulationRows = (await simulationCsv.text()).trim().split('\r\n');
+  assert.equal(simulationRows.length, 5);
+  assert.match(simulationRows[0], /projected_retained_entries/);
+  assert.match(simulationRows[1], /summary/);
+  const simulationNdjson = await admin.read('/api/audit/retention-policy?maxAgeDays=3&horizonDays=1&format=ndjson');
+  assert.equal(simulationNdjson.status, 200);
+  assert.equal((await simulationNdjson.text()).trim().split('\n').length, 3);
+  assert.equal((await admin.read('/api/audit/retention-policy?maxAgeDays=3&format=csv&format=json')).status, 400);
+  assert.equal((await admin.read('/api/audit/retention-policy?horizonDays=2')).status, 400);
   const applied = await admin.request('/api/audit/retention-policy', { expectedRevision: preview.policy.revision,
     maxAgeDays: 3, expectedSequence: preview.expectedSequence, expectedPrunedEntries: preview.entriesToPrune, confirmed: true });
   assert.equal(applied.status, 200, await applied.clone().text());

@@ -57,8 +57,10 @@ import type { ApiRateLimitReportFormat, ApiRateLimitReportQuery, captureApiRateL
 import type { ApiRateLimitAlertHistoryQuery, ApiRateLimitAlertEscalationReportQuery,
   apiRateLimitAlertEscalationReport, evaluateApiRateLimitAlerts, queryApiRateLimitAlertHistory,
   readApiRateLimitAlertConfig, readApiRateLimitAlertState, updateApiRateLimitAlertConfig } from './api-rate-limit-alerts';
-import type { ApiRateLimitSilenceAuditQuery, queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit } from './api-rate-limit-alert-silence-audit';
-import type { apiRateLimitAlertReportSubscriptionsView, updateApiRateLimitAlertReportSubscriptions } from './api-rate-limit-alert-report-subscriptions';
+import type { ApiRateLimitSilenceAuditQuery, ApiRateLimitSilenceAuditReportQuery,
+  apiRateLimitSilenceAuditReport, queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit } from './api-rate-limit-alert-silence-audit';
+import type { apiRateLimitAlertReportSubscriptionsView, queryApiRateLimitAlertReportDeliveryAudit,
+  updateApiRateLimitAlertReportSubscriptions, ApiRateLimitAlertReportDeliveryAuditQuery } from './api-rate-limit-alert-report-subscriptions';
 import type { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import type { NodeTagPolicy } from './node-tag-rules';
@@ -290,9 +292,12 @@ export interface CloudRuntime {
     evaluation: ReturnType<typeof evaluateApiRateLimitAlerts>; silenceAudit: { recorded: number; sequence: number } }>;
   rateLimitAlertHistory?(query: ApiRateLimitAlertHistoryQuery): Promise<ReturnType<typeof queryApiRateLimitAlertHistory>>;
   rateLimitAlertSilenceAudit?(query: ApiRateLimitSilenceAuditQuery): Promise<ReturnType<typeof queryApiRateLimitSilenceAudit>>;
+  rateLimitAlertSilenceReport?(query: ApiRateLimitSilenceAuditReportQuery): Promise<ReturnType<typeof apiRateLimitSilenceAuditReport>>;
   rateLimitAlertEscalationReport?(query: ApiRateLimitAlertEscalationReportQuery): Promise<ReturnType<typeof apiRateLimitAlertEscalationReport>>;
   rateLimitAlertReportSubscriptions?(): Promise<ReturnType<typeof apiRateLimitAlertReportSubscriptionsView>>;
   updateRateLimitAlertReportSubscriptions?(command: unknown): Promise<ReturnType<typeof apiRateLimitAlertReportSubscriptionsView>>;
+  rateLimitAlertReportDeliveryAudit?(query: ApiRateLimitAlertReportDeliveryAuditQuery):
+    Promise<ReturnType<typeof queryApiRateLimitAlertReportDeliveryAudit>>;
   exportRateLimitReports?(query: ApiRateLimitReportQuery, format: ApiRateLimitReportFormat):
     Promise<Awaited<ReturnType<typeof exportApiRateLimitReports>>>;
   captureRateLimitReport?(expectedSequence: unknown): Promise<ReturnType<typeof captureApiRateLimitReport>['result']>;
@@ -375,7 +380,7 @@ export interface CloudRuntime {
   auditRetentionRepairPreview?(): Promise<Awaited<ReturnType<typeof previewAuditRetentionLedgerRepair>>>;
   repairAuditRetentionLedger?(command: unknown): Promise<Pick<Awaited<ReturnType<typeof applyAuditRetentionLedgerRepair>>,
     'repaired' | 'expectedPolicyRevision' | 'fingerprint' | 'restoredEntries'>>;
-  previewAuditRetentionPolicy?(maxAgeDays: number): ReturnType<typeof previewAuditRetention>;
+  previewAuditRetentionPolicy?(maxAgeDays: number, horizonDays?: number): ReturnType<typeof previewAuditRetention>;
   updateAuditRetentionPolicy?(command: unknown): Promise<{ policy: AuditRetentionPolicy;
     status: ReturnType<typeof auditRetentionStatus>['status']; previousMaxAgeDays: number; maxAgeDays: number;
     entriesBeforeApply: number; expectedSequence: number; prunedEntries: number; retainedEntries: number; irreversible: boolean }>;

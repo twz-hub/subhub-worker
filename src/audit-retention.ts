@@ -46,6 +46,8 @@ export interface AuditRetentionRead {
   degraded: boolean;
 }
 
+export type AuditRetentionSimulationFormat = 'json' | 'ndjson' | 'csv';
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 const isRevision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
@@ -99,6 +101,42 @@ function simulateAuditRetentionEntries(entries: AuditLogState['entries'], propos
   const lastPoint = points.at(-1)!;
   return { mode: 'existing_entries_only', horizonDays, proposedMaxAgeDays: proposedDays, startingEntries: entries.length,
     projectedRetainedAtEnd: lastPoint.projectedRetainedEntries, projectedExpiredAtEnd: lastPoint.cumulativeExpiredEntries, points };
+}
+
+function csvCell(value: unknown): string {
+  let text = String(value ?? '');
+  if (/^[\s\u0000-\u001f]*[=+@\-]/.test(text)) text = `\t${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+export function exportAuditRetentionSimulation(preview: { dryRun: true } & AuditRetentionPreview,
+  format: AuditRetentionSimulationFormat) {
+  if (!preview || preview.dryRun !== true || !['json', 'ndjson', 'csv'].includes(format)) {
+    throw new PublicError('审计保留模拟导出参数无效');
+  }
+  const report = { version: 1, scope: 'audit_retention_simulation' as const, ...preview };
+  const filename = `audit-retention-simulation.${format === 'ndjson' ? 'ndjson' : format}`;
+  if (format === 'json') return { format, filename, contentType: 'application/json; charset=utf-8',
+    text: JSON.stringify(report, null, 2) + '\n' };
+  if (format === 'ndjson') {
+    const { simulation, ...summary } = report;
+    const lines = [JSON.stringify({ recordType: 'summary', ...summary, simulation: { ...simulation, points: undefined } }),
+      ...simulation.points.map(point => JSON.stringify({ recordType: 'projection', proposedMaxAgeDays: simulation.proposedMaxAgeDays,
+        horizonDays: simulation.horizonDays, ...point }))];
+    return { format, filename, contentType: 'application/x-ndjson; charset=utf-8', text: lines.join('\n') + '\n' };
+  }
+  const columns = ['record_type', 'mode', 'policy_revision', 'current_max_age_days', 'proposed_max_age_days', 'horizon_days',
+    'current_entries', 'entries_to_prune', 'entries_retained_after_apply', 'irreversible', 'elapsed_days', 'at',
+    'projected_retained_entries', 'newly_expired_entries', 'cumulative_expired_entries'];
+  const summary = ['summary', report.simulation.mode, report.policy.revision, report.policy.maxAgeDays,
+    report.proposedMaxAgeDays, report.simulation.horizonDays, report.currentEntries, report.entriesToPrune,
+    report.entriesRetainedAfterApply, report.irreversible, '', '', '', '', ''];
+  const rows = [columns, summary, ...report.simulation.points.map(point => ['projection', report.simulation.mode,
+    report.policy.revision, report.policy.maxAgeDays, report.proposedMaxAgeDays, report.simulation.horizonDays,
+    report.currentEntries, report.entriesToPrune, report.entriesRetainedAfterApply, report.irreversible,
+    point.elapsedDays, point.at, point.projectedRetainedEntries, point.newlyExpiredEntries, point.cumulativeExpiredEntries])];
+  return { format, filename, contentType: 'text/csv; charset=utf-8',
+    text: rows.map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n' };
 }
 
 export function updateAuditRetentionPolicy(policyInput: unknown, logInput: unknown, command: unknown, nowMs = Date.now()) {

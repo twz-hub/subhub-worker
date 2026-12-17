@@ -2,12 +2,14 @@
 
 Every administrator audit-evidence attachment download carries the UTF-8 byte count and SHA-256 digest
 alongside a server-authenticated signature. This covers administrator operation logs, export-template
-audit, retention ledgers, audit-alert history, alert-subscription match audit, negotiation archives,
+audit, retention ledgers, audit-alert history, alert-subscription match audit, rate-limit report-subscription
+delivery audit, negotiation archives,
 export-validation-rule audit, configuration-rollback audit, and redrive-subscription audit. It does not
 cover trend or statistics analysis downloads. The signature is an HMAC-SHA-256
 over a versioned, domain-separated tuple of the digest, exact byte count, and
-download filename. The signing key is derived from `SESSION_SECRET` with HKDF;
-it is never included in a response.
+download filename. By default the signing key is derived from `SESSION_SECRET`
+with HKDF; it is never included in a response. A dedicated keyring configured
+with `AUDIT_EXPORT_SIGNING_KEYS` supports controlled rotation.
 
 The response headers are:
 
@@ -24,11 +26,29 @@ To verify a saved attachment, first compute its SHA-256 and UTF-8 byte count
 locally and compare both values with the headers. Then submit the exact header
 values as JSON to `POST /api/audit/export/signature/verify` using an administrator
 session. A `valid: true` result confirms that the server signed that digest,
-size, and filename under the key identified in the response. A signature does
-not encrypt the export. It is intentionally server-verifiable rather than
-publicly verifiable because the signing key remains secret.
+size, and filename under the key identified in the response. `keyDisposition`
+reports whether the key remains configured as `current`, retained as `grace`,
+or is no longer configured as `unknown`; it does not replace `valid` and does
+not establish that a supplied signature is valid. A signature does not encrypt
+the export. It is intentionally server-verifiable rather than publicly
+verifiable because the signing key remains secret.
 
 The signature has no expiry and is deterministic for identical metadata while
-the signing key stays unchanged. Rotating `SESSION_SECRET` changes the key id
-and invalidates server verification for old signatures; retain the signature
-headers and do not treat an unverified attachment as trusted evidence.
+the signing key stays unchanged. Configure a keyring as
+`{"current":{"id":"<fingerprint>","secret":"<random secret>"},"grace":[{"id":"<old fingerprint>","secret":"<old random secret>"}]}`.
+Each key ID is the first 16 lowercase hexadecimal characters of
+`SHA-256("subhub-audit-export-signature-v1" + NUL + secret)`. Use independent,
+cryptographically random secrets of at least 32 UTF-8 bytes; do not use human
+passwords. The `current` key signs new attachments; the current key and up to
+four `grace` keys can verify signatures. Since the public fingerprint can
+assist offline guessing, all configured secrets need high entropy.
+
+For rotation from the legacy default, calculate IDs for the replacement and
+existing `SESSION_SECRET`; configure the replacement as `current` and the
+former secret as a `grace` entry. Keep it for the required evidence-verification
+period, then remove it when those signatures should stop verifying. Retired
+signatures return `valid: false` and `keyDisposition: "unknown"`. A configured
+keyring takes precedence over `SESSION_SECRET` and works without it; invalid
+configuration fails closed with HTTP 503. Rotating only `SESSION_SECRET`
+invalidates legacy-default signatures unless a keyring retains their derived
+key.

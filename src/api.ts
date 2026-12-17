@@ -26,6 +26,7 @@ import { validateMetadataBackup } from './metadata-backup';
 import { explainHealthScores, SCORE_SNAPSHOT_LIMITS } from './score-explanations';
 import { parseDistributionOrderHints, orderDistributionNodes, validateDistributionOrderPolicy } from './distribution-order';
 import { normalizeRetentionPolicy, retentionLimits } from './retention-policy';
+import { exportAuditRetentionSimulation, type AuditRetentionSimulationFormat } from './audit-retention';
 import { protocolCompatibilityMatrix } from './protocol-matrix';
 import { healthBudgetReport } from './health-budget-report';
 import { getFreePolicy } from './free-policy';
@@ -76,7 +77,9 @@ import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuer
 import { parseScoreSnapshotComparisonExportQuery } from './score-snapshot-export';
 import { parseApiRateLimitReportQuery, parseApiRateLimitReportTrendQuery } from './api-rate-limit-reports';
 import { parseApiRateLimitAlertEscalationReportQuery, parseApiRateLimitAlertHistoryQuery } from './api-rate-limit-alerts';
-import { parseApiRateLimitSilenceAuditQuery } from './api-rate-limit-alert-silence-audit';
+import { exportApiRateLimitSilenceAuditReport, parseApiRateLimitSilenceAuditQuery,
+  parseApiRateLimitSilenceAuditReportQuery } from './api-rate-limit-alert-silence-audit';
+import { exportApiRateLimitAlertReportDeliveryAudit, parseApiRateLimitAlertReportDeliveryAuditQuery } from './api-rate-limit-alert-report-subscriptions';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -118,8 +121,16 @@ function textResponse(ctx: Context, text: string, contentType: string, filename:
 }
 
 async function auditAttachment(ctx: Context, text: string, contentType: string, filename: string) {
-  if (!ctx.env.SESSION_SECRET) return fail('审计附件签名需要配置会话密钥', 503);
-  const signature = await signAuditExportAttachment(text, filename, ctx.env.SESSION_SECRET);
+  if (!ctx.env.SESSION_SECRET && !ctx.env.AUDIT_EXPORT_SIGNING_KEYS) {
+    return fail('审计附件签名需要配置签名密钥', 503);
+  }
+  let signature;
+  try {
+    signature = await signAuditExportAttachment(text, filename, ctx.env.SESSION_SECRET ?? '', ctx.env.AUDIT_EXPORT_SIGNING_KEYS);
+  } catch (error) {
+    if (error instanceof PublicError && error.message.includes('审计导出签名')) return fail('审计附件签名密钥配置不可用', 503);
+    throw error;
+  }
   const response = textResponse(ctx, text, contentType, filename, true);
   response.headers.set('X-Subhub-Audit-SHA256', signature.sha256);
   response.headers.set('X-Subhub-Audit-Bytes', String(signature.bytes));
@@ -571,11 +582,32 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.rateLimitAlertSilenceAudit) return fail('限流预警静默审计需要云端协调器', 503);
     return ok(await ctx.env.CLOUD.rateLimitAlertSilenceAudit(parseApiRateLimitSilenceAuditQuery(ctx.url.searchParams)));
   },
+  'GET /api/rate-limits/alerts/silence-audit/report': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.rateLimitAlertSilenceReport) return fail('限流预警静默报表需要云端协调器', 503);
+    const query = parseApiRateLimitSilenceAuditReportQuery(ctx.url.searchParams);
+    const report = await ctx.env.CLOUD.rateLimitAlertSilenceReport(query);
+    if (!query.format) return ok({ ...report });
+    const attachment = await exportApiRateLimitSilenceAuditReport(report, query.format);
+    const response = textResponse(ctx, attachment.text, attachment.contentType, attachment.filename, true);
+    response.headers.set('X-Subhub-Rate-Limit-Silence-Report-SHA256', attachment.sha256);
+    response.headers.set('X-Subhub-Rate-Limit-Silence-Report-Bytes', String(attachment.bytes));
+    return response;
+  },
   'GET /api/rate-limits/alerts/report-subscriptions': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('限流预警报表订阅查询不接受参数');
     return ctx.env.CLOUD?.rateLimitAlertReportSubscriptions
       ? ok(await ctx.env.CLOUD.rateLimitAlertReportSubscriptions()) : fail('限流预警报表订阅需要云端协调器', 503);
+  },
+  'GET /api/rate-limits/alerts/report-subscriptions/delivery-audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.rateLimitAlertReportDeliveryAudit) return fail('限流预警报表投递审计需要云端协调器', 503);
+    const query = parseApiRateLimitAlertReportDeliveryAuditQuery(ctx.url.searchParams);
+    const report = await ctx.env.CLOUD.rateLimitAlertReportDeliveryAudit(query);
+    if (!query.format) return ok(report);
+    const attachment = exportApiRateLimitAlertReportDeliveryAudit(report, query.format);
+    return auditAttachment(ctx, attachment.text, attachment.contentType, attachment.filename);
   },
   'POST /api/rate-limits/alerts/report-subscriptions': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1188,8 +1220,16 @@ const routes: Record<string, Handler> = {
   'POST /api/audit/export/signature/verify': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('审计附件签名校验不接受查询参数');
-    if (!ctx.env.SESSION_SECRET) return fail('审计附件签名校验需要配置会话密钥', 503);
-    return ok({ ...await verifyAuditExportAttachmentSignature(ctx.data, ctx.env.SESSION_SECRET) });
+    if (!ctx.env.SESSION_SECRET && !ctx.env.AUDIT_EXPORT_SIGNING_KEYS) {
+      return fail('审计附件签名校验需要配置签名密钥', 503);
+    }
+    try {
+      return ok({ ...await verifyAuditExportAttachmentSignature(ctx.data, ctx.env.SESSION_SECRET ?? '',
+        ctx.env.AUDIT_EXPORT_SIGNING_KEYS) });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('审计导出签名')) return fail('审计附件签名密钥配置不可用', 503);
+      throw error;
+    }
   },
   'POST /api/audit/export/verify/batch': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1851,8 +1891,19 @@ const routes: Record<string, Handler> = {
     ? ok(await ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
   'GET /api/audit/retention-policy': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const allowed = new Set(['maxAgeDays', 'horizonDays', 'format']);
+    let invalid = false;
+    ctx.url.searchParams.forEach((_value, key) => {
+      if (!allowed.delete(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true;
+    });
     const values = ctx.url.searchParams.getAll('maxAgeDays');
-    if (ctx.url.searchParams.size && (values.length !== 1 || ctx.url.searchParams.size !== 1)) {
+    const horizonText = ctx.url.searchParams.get('horizonDays') ?? '30';
+    const horizonDays = /^(?:[1-9]|[12]\d|30)$/.test(horizonText) ? Number(horizonText) : NaN;
+    const formatText = ctx.url.searchParams.get('format');
+    const format = formatText === null ? undefined : ['json', 'ndjson', 'csv'].includes(formatText)
+      ? formatText as AuditRetentionSimulationFormat : undefined;
+    if (invalid || values.length > 1 || !Number.isInteger(horizonDays) ||
+        formatText !== null && format === undefined || !values.length && ctx.url.searchParams.size) {
       throw new PublicError('审计保留策略查询参数无效');
     }
     if (!ctx.env.CLOUD?.auditRetentionPolicy) return fail('审计保留策略需要云端协调器', 503);
@@ -1861,7 +1912,12 @@ const routes: Record<string, Handler> = {
     if (!Number.isInteger(maxAgeDays)) throw new PublicError('审计保留策略查询参数无效');
     if (!ctx.env.CLOUD.previewAuditRetentionPolicy) return fail('审计保留预览需要云端协调器', 503);
     try {
-      return ok({ dryRun: true, ...ctx.env.CLOUD.previewAuditRetentionPolicy(maxAgeDays) });
+      const preview = { dryRun: true as const, ...ctx.env.CLOUD.previewAuditRetentionPolicy(maxAgeDays, horizonDays) };
+      if (format) {
+        const attachment = exportAuditRetentionSimulation(preview, format);
+        return textResponse(ctx, attachment.text, attachment.contentType, attachment.filename, true);
+      }
+      return ok(preview);
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('损坏')) return fail(error.message, 503);
       throw error;

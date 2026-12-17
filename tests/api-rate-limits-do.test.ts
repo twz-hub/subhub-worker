@@ -100,6 +100,16 @@ test('DO stores silence transition audits and scheduled alert reports across res
   const delivered = await cloud.rateLimitAlertReportSubscriptions();
   assert.equal(delivered.subscriptions[0].reports.length, 1);
   assert.equal(delivered.subscriptions[0].reports[0].scheduledAt, created.subscriptions[0].nextAt);
+  const deliveryAudit = await (await view.call('/api/rate-limits/alerts/report-subscriptions/delivery-audit')).json() as any;
+  assert.equal(deliveryAudit.sequence, 1);
+  assert.equal(deliveryAudit.entries[0].subscriptionId, 'daily-heavy');
+  assert.equal(deliveryAudit.entries[0].reportsGenerated, 1);
+  const auditCsvResponse = await view.call('/api/rate-limits/alerts/report-subscriptions/delivery-audit?format=csv');
+  assert.equal(auditCsvResponse.status, 200, await auditCsvResponse.clone().text());
+  assert.match(auditCsvResponse.headers.get('X-Subhub-Audit-Signature') ?? '', /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(auditCsvResponse.headers.get('X-Subhub-Audit-Filename'), 'api-rate-limit-report-delivery-audit.csv');
+  assert.match(await auditCsvResponse.text(), /daily-heavy/);
+  assert.equal((await view.call('/api/rate-limits/alerts/report-subscriptions/delivery-audit?format=xml')).status, 400);
 
   view.restart();
   const restarted = await view.cloud();
@@ -107,6 +117,9 @@ test('DO stores silence transition audits and scheduled alert reports across res
   const subscriptions = await restarted.rateLimitAlertReportSubscriptions();
   assert.equal(subscriptions.subscriptions[0].id, 'daily-heavy');
   assert.equal(subscriptions.subscriptions[0].reports.length, 1);
+  const deliveryAuditAfterRestart = await (await view.call('/api/rate-limits/alerts/report-subscriptions/delivery-audit')).json() as any;
+  assert.deepEqual(deliveryAuditAfterRestart.entries.map((entry: any) => entry.id), [1]);
+  assert.equal(deliveryAuditAfterRestart.entries[0].subscriptionId, 'daily-heavy');
   assert.equal(view.stored.has('api-rate-limit-alert-silence-audit'), true);
   assert.equal(view.stored.has('api-rate-limit-alert-report-subscriptions'), true);
 });

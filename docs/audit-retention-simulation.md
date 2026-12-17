@@ -13,3 +13,10 @@ recovers entries deleted under an earlier, shorter policy. Entry expiry uses
 the same exclusive cutoff as policy application. Stale-preview protection,
 revision checks, and the confirmation transaction remain required before an
 administrator can apply a policy.
+
+On `GET /api/audit/retention-policy?maxAgeDays=3`, optional `horizonDays=1..30`
+controls the number of simulated days (default 30). Add `format=json|ndjson|csv`
+to download the same projection: JSON contains the complete response, NDJSON
+contains one summary followed by one projection record per day, and CSV has a
+manifest row and daily projection rows. Export is read-only and does not apply
+the proposed policy.

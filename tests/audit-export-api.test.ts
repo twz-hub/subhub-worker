@@ -7,6 +7,7 @@ import { appendChainedAuditEntry, type ChainedAuditEntry } from '../src/audit-ch
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
 import { auditTrendDownload, auditTrendReport } from '../src/audit-trends';
+import { signAuditExportAttachment } from '../src/audit-export-signature';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -178,4 +179,28 @@ test('audit proof download exposes chain metadata and rejects ordinary filters',
   assert.equal(typeof lines[1].hash, 'string');
   const invalid = await admin.request('/api/audit/export?scope=proof&outcome=success');
   assert.equal(invalid.status, 400);
+});
+
+test('audit attachment keyring rotates current keys while grace verification remains explicit', async () => {
+  const admin = fixture('admin');
+  const oldSecret = 'old-random-audit-export-key-material-long-enough';
+  const currentSecret = 'current-random-audit-export-key-material-long-enough';
+  const old = await signAuditExportAttachment('retained evidence', 'legacy.csv', oldSecret);
+  const current = await signAuditExportAttachment('new evidence', 'current.csv', currentSecret);
+  const keyring = { current: { id: current.keyId, secret: currentSecret },
+    grace: [{ id: old.keyId, secret: oldSecret }] };
+  admin.env.AUDIT_EXPORT_SIGNING_KEYS = JSON.stringify(keyring);
+
+  const download = await admin.request('/api/audit/export?format=ndjson');
+  assert.equal(download.status, 200, await download.clone().text());
+  assert.equal(download.headers.get('X-Subhub-Audit-Key-Id'), current.keyId);
+  const oldCheck = await admin.request('/api/audit/export/signature/verify', true, 'POST', old);
+  assert.equal(oldCheck.status, 200, await oldCheck.clone().text());
+  assert.deepEqual(await oldCheck.json(), { valid: true, version: 1, algorithm: 'HMAC-SHA-256', keyId: old.keyId,
+    keyDisposition: 'grace', sha256: old.sha256, bytes: old.bytes, filename: old.filename, ok: true });
+  admin.env.AUDIT_EXPORT_SIGNING_KEYS = JSON.stringify({ current: keyring.current, grace: [] });
+  const retiredCheck = await admin.request('/api/audit/export/signature/verify', true, 'POST', old);
+  const retired = await retiredCheck.json() as any;
+  assert.equal(retired.valid, false);
+  assert.equal(retired.keyDisposition, 'unknown');
 });

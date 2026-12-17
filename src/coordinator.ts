@@ -64,10 +64,11 @@ import { apiRateLimitReportTrends, captureApiRateLimitReport, exportApiRateLimit
 import { apiRateLimitAlertEscalationReport, evaluateApiRateLimitAlerts, parseApiRateLimitAlertHistoryQuery,
   queryApiRateLimitAlertHistory,
   readApiRateLimitAlertConfig, readApiRateLimitAlertState, updateApiRateLimitAlertConfig } from './api-rate-limit-alerts';
-import { queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit, recordApiRateLimitSilenceChanges,
-  type ApiRateLimitSilenceAuditQuery } from './api-rate-limit-alert-silence-audit';
+import { apiRateLimitSilenceAuditReport, queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit,
+  recordApiRateLimitSilenceChanges, type ApiRateLimitSilenceAuditQuery, type ApiRateLimitSilenceAuditReportQuery }
+  from './api-rate-limit-alert-silence-audit';
 import { apiRateLimitAlertReportSubscriptionsView, deliverApiRateLimitAlertReports,
-  nextApiRateLimitAlertReportSubscriptionAt, readApiRateLimitAlertReportSubscriptions,
+  nextApiRateLimitAlertReportSubscriptionAt, queryApiRateLimitAlertReportDeliveryAudit, readApiRateLimitAlertReportSubscriptions,
   updateApiRateLimitAlertReportSubscriptions, type ApiRateLimitAlertReportSubscriptions } from './api-rate-limit-alert-report-subscriptions';
 import { verifyAuditExportEvidence, verifyAuditExportEvidenceBatch } from './audit-export-evidence';
 import { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
@@ -776,7 +777,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
           });
           return result;
         },
-        previewAuditRetentionPolicy: maxAgeDays => previewAuditRetention(this.auditRetentionPolicy, this.auditLog, maxAgeDays),
+        previewAuditRetentionPolicy: (maxAgeDays, horizonDays) =>
+          previewAuditRetention(this.auditRetentionPolicy, this.auditLog, maxAgeDays, Date.now(), horizonDays),
         updateAuditRetentionPolicy: async command => {
           if (this.auditRetentionPolicyDegraded) throw new PublicError('审计保留策略存储损坏');
           await this.auditPersistence;
@@ -862,6 +864,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_SILENCE_AUDIT]);
           return queryApiRateLimitSilenceAudit(stored.get(API_RATE_LIMIT_ALERT_SILENCE_AUDIT), query, Date.now());
         },
+        rateLimitAlertSilenceReport: async (query: ApiRateLimitSilenceAuditReportQuery) => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_SILENCE_AUDIT]);
+          return apiRateLimitSilenceAuditReport(stored.get(API_RATE_LIMIT_ALERT_SILENCE_AUDIT), query, Date.now());
+        },
         rateLimitAlertReportSubscriptions: async () => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]);
           return apiRateLimitAlertReportSubscriptionsView(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), Date.now());
@@ -877,6 +883,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
           });
           if (nextState) this.rateLimitAlertReportSubscriptions = nextState;
           return view;
+        },
+        rateLimitAlertReportDeliveryAudit: async query => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]);
+          return queryApiRateLimitAlertReportDeliveryAudit(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), query, Date.now());
         },
         rateLimitAlertHistory: async query => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_STATE]);

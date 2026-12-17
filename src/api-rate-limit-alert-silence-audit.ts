@@ -1,7 +1,7 @@
 import { API_RATE_LIMITS } from './api-rate-limits';
 import { readApiRateLimitAlertConfig } from './api-rate-limit-alerts';
 import type { ApiRateLimitReportCategory } from './api-rate-limit-reports';
-import { PublicError } from './util';
+import { PublicError, sha256 } from './util';
 
 const LIMIT = 128;
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
@@ -30,6 +30,29 @@ export interface ApiRateLimitSilenceAuditQuery {
   fromAt: number | null;
   throughAt: number | null;
   limit: number;
+}
+
+export interface ApiRateLimitSilenceAuditReportQuery {
+  ruleId: string | null;
+  category: ApiRateLimitReportCategory | null;
+  fromAt: number | null;
+  throughAt: number | null;
+  granularity: 'day' | 'week';
+  format?: 'json' | 'ndjson' | 'csv';
+}
+
+export interface ApiRateLimitSilenceAuditReport {
+  version: 1;
+  scope: 'api_rate_limit_alert_silence_report';
+  generatedAt: number;
+  degraded: boolean;
+  partial: boolean;
+  granularity: 'day' | 'week';
+  filters: { ruleId: string | null; category: ApiRateLimitReportCategory | null; from: string | null; through: string | null };
+  coverage: { sequence: number; retainedChanges: number; retainedFromId: number | null; retainedThroughId: number | null };
+  totals: { changes: number; started: number; extended: number; ended: number; requestedSilenceMs: number };
+  groups: Array<{ period: string; ruleId: string; category: ApiRateLimitReportCategory; changes: number; started: number;
+    extended: number; ended: number; requestedSilenceMs: number; lastAt: number; lastSilenceUntil: number | null }>;
 }
 
 const empty = (): ApiRateLimitSilenceAuditState => ({ version: 1, sequence: 0, entries: [] });
@@ -133,6 +156,29 @@ export function parseApiRateLimitSilenceAuditQuery(params: URLSearchParams): Api
   return { beforeId, ruleId, category, fromAt, throughAt, limit };
 }
 
+export function parseApiRateLimitSilenceAuditReportQuery(params: URLSearchParams): ApiRateLimitSilenceAuditReportQuery {
+  const allowed = new Set(['ruleId', 'category', 'from', 'through', 'granularity', 'format']);
+  let invalid = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) invalid = true; });
+  const ruleText = params.get('ruleId');
+  const ruleId = ruleText === null ? null : validRuleId(ruleText) ? ruleText : undefined;
+  const categoryText = params.get('category');
+  const category = categoryText === null ? null : categories.includes(categoryText)
+    ? categoryText as ApiRateLimitReportCategory : undefined;
+  const fromAt = parseTime(params.get('from'));
+  const throughAt = parseTime(params.get('through'));
+  const granularity = params.get('granularity') ?? 'day';
+  const formatText = params.get('format');
+  const format = formatText === null ? undefined : ['json', 'ndjson', 'csv'].includes(formatText)
+    ? formatText as NonNullable<ApiRateLimitSilenceAuditReportQuery['format']> : undefined;
+  if (invalid || ruleId === undefined || category === undefined || fromAt === undefined || throughAt === undefined ||
+      fromAt !== null && throughAt !== null && fromAt > throughAt || !['day', 'week'].includes(granularity) ||
+      formatText !== null && format === undefined) {
+    throw new PublicError('限流预警静默报表查询参数无效');
+  }
+  return { ruleId, category, fromAt, throughAt, granularity: granularity as 'day' | 'week', ...(format && { format }) };
+}
+
 export function queryApiRateLimitSilenceAudit(input: unknown, query: ApiRateLimitSilenceAuditQuery, nowMs = Date.now()) {
   const read = readApiRateLimitSilenceAudit(input, nowMs);
   if (!query || typeof query !== 'object' || query.beforeId !== null && !integer(query.beforeId, 1) ||
@@ -153,4 +199,113 @@ export function queryApiRateLimitSilenceAudit(input: unknown, query: ApiRateLimi
       through: query.throughAt === null ? null : new Date(query.throughAt).toISOString() },
     entries: read.degraded ? [] : entries,
     nextBefore: !read.degraded && before.length > entries.length ? entries.at(-1)?.id ?? null : null };
+}
+
+export function apiRateLimitSilenceAuditReport(input: unknown, query: ApiRateLimitSilenceAuditReportQuery,
+  nowMs = Date.now()): ApiRateLimitSilenceAuditReport {
+  const read = readApiRateLimitSilenceAudit(input, nowMs);
+  if (!query || typeof query !== 'object' || query.ruleId !== null && !validRuleId(query.ruleId) ||
+      query.category !== null && !categories.includes(query.category) ||
+      query.fromAt !== null && !timestamp(query.fromAt) || query.throughAt !== null && !timestamp(query.throughAt) ||
+      query.fromAt !== null && query.throughAt !== null && query.fromAt > query.throughAt ||
+      query.granularity !== 'day' && query.granularity !== 'week' ||
+      query.format !== undefined && !['json', 'ndjson', 'csv'].includes(query.format)) {
+    throw new PublicError('限流预警静默报表查询参数无效');
+  }
+  const selected = read.state.entries.filter(entry => (query.ruleId === null || entry.ruleId === query.ruleId) &&
+    (query.category === null || entry.category === query.category) && (query.fromAt === null || entry.at >= query.fromAt) &&
+    (query.throughAt === null || entry.at <= query.throughAt));
+  const startOfBucket = (at: number) => {
+    const date = new Date(at);
+    const day = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+    if (query.granularity === 'day') return day;
+    const weekday = new Date(day).getUTCDay();
+    return day - ((weekday + 6) % 7) * 86_400_000;
+  };
+  const groups = new Map<string, { period: string; ruleId: string; category: ApiRateLimitReportCategory;
+    changes: number; started: number; extended: number; ended: number; requestedSilenceMs: number;
+    lastAt: number; lastSilenceUntil: number | null }>();
+  for (const entry of selected) {
+    const period = new Date(startOfBucket(entry.at)).toISOString().slice(0, 10);
+    const key = `${period}\0${entry.ruleId}\0${entry.category}`;
+    const current = groups.get(key) ?? { period, ruleId: entry.ruleId, category: entry.category,
+      changes: 0, started: 0, extended: 0, ended: 0, requestedSilenceMs: 0,
+      lastAt: entry.at, lastSilenceUntil: entry.silenceUntil };
+    current.changes++;
+    if (entry.previousUntil === null && entry.silenceUntil !== null) current.started++;
+    else if (entry.previousUntil !== null && entry.silenceUntil !== null) current.extended++;
+    else if (entry.previousUntil !== null && entry.silenceUntil === null) current.ended++;
+    if (entry.silenceUntil !== null) current.requestedSilenceMs += Math.max(0, entry.silenceUntil - entry.at);
+    if (entry.at >= current.lastAt) {
+      current.lastAt = entry.at;
+      current.lastSilenceUntil = entry.silenceUntil;
+    }
+    groups.set(key, current);
+  }
+  const entries = [...groups.values()].sort((left, right) => right.period.localeCompare(left.period) ||
+    left.ruleId.localeCompare(right.ruleId, 'en') || left.category.localeCompare(right.category, 'en'));
+  return { version: 1 as const, scope: 'api_rate_limit_alert_silence_report' as const, generatedAt: nowMs,
+    degraded: read.degraded, partial: read.partial, granularity: query.granularity,
+    filters: { ruleId: query.ruleId, category: query.category,
+      from: query.fromAt === null ? null : new Date(query.fromAt).toISOString(),
+      through: query.throughAt === null ? null : new Date(query.throughAt).toISOString() },
+    coverage: { sequence: read.state.sequence, retainedChanges: read.state.entries.length,
+      retainedFromId: read.state.entries[0]?.id ?? null, retainedThroughId: read.state.entries.at(-1)?.id ?? null },
+    totals: { changes: selected.length, started: selected.filter(entry => entry.previousUntil === null && entry.silenceUntil !== null).length,
+      extended: selected.filter(entry => entry.previousUntil !== null && entry.silenceUntil !== null).length,
+      ended: selected.filter(entry => entry.previousUntil !== null && entry.silenceUntil === null).length,
+      requestedSilenceMs: selected.reduce((sum, entry) => sum + (entry.silenceUntil === null
+        ? 0 : Math.max(0, entry.silenceUntil - entry.at)), 0) },
+    groups: read.degraded ? [] : entries };
+}
+
+function csvCell(value: unknown): string {
+  let text = String(value ?? '');
+  if (/^[\s\u0000-\u001f]*[=+@\-]/.test(text)) text = `\t${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+export async function exportApiRateLimitSilenceAuditReport(report: ApiRateLimitSilenceAuditReport,
+  format: NonNullable<ApiRateLimitSilenceAuditReportQuery['format']>) {
+  if (!report || report.scope !== 'api_rate_limit_alert_silence_report' || !['json', 'ndjson', 'csv'].includes(format)) {
+    throw new PublicError('限流预警静默报表导出参数无效');
+  }
+  const filename = `api-rate-limit-silence-report.${format}`;
+  let text: string;
+  let contentType: string;
+  if (format === 'json') {
+    text = JSON.stringify(report, null, 2) + '\n';
+    contentType = 'application/json; charset=utf-8';
+  } else if (format === 'ndjson') {
+    const { groups, ...metadata } = report;
+    text = [JSON.stringify({ recordType: 'manifest', ...metadata }), ...groups.map(group =>
+      JSON.stringify({ recordType: 'period', ...group }))].join('\n') + '\n';
+    contentType = 'application/x-ndjson; charset=utf-8';
+  } else {
+    const columns = ['record_type', 'version', 'scope', 'generated_at', 'degraded', 'partial', 'granularity', 'sequence',
+      'retained_changes', 'retained_from_id', 'retained_through_id', 'filter_rule_id', 'filter_category', 'filter_from',
+      'filter_through', 'period', 'rule_id', 'category', 'changes', 'started', 'extended', 'ended', 'requested_silence_ms',
+      'last_at', 'last_silence_until'];
+    const generatedAt = new Date(report.generatedAt).toISOString();
+    const metadata = ['manifest', report.version, report.scope, generatedAt, report.degraded, report.partial, report.granularity,
+      report.coverage.sequence, report.coverage.retainedChanges, report.coverage.retainedFromId,
+      report.coverage.retainedThroughId, report.filters.ruleId, report.filters.category, report.filters.from,
+      report.filters.through];
+    const rows: unknown[][] = [columns, [...metadata, ...Array(columns.length - metadata.length).fill(null)]];
+    rows.push(['totals', report.version, report.scope, generatedAt, report.degraded, report.partial, report.granularity,
+      report.coverage.sequence, report.coverage.retainedChanges, report.coverage.retainedFromId,
+      report.coverage.retainedThroughId, report.filters.ruleId, report.filters.category, report.filters.from,
+      report.filters.through, null, null, null, report.totals.changes, report.totals.started, report.totals.extended,
+      report.totals.ended, report.totals.requestedSilenceMs, null, null]);
+    for (const group of report.groups) rows.push(['period', report.version, report.scope, generatedAt, report.degraded,
+      report.partial, report.granularity, report.coverage.sequence, report.coverage.retainedChanges,
+      report.coverage.retainedFromId, report.coverage.retainedThroughId, report.filters.ruleId,
+      report.filters.category, report.filters.from, report.filters.through, group.period, group.ruleId, group.category,
+      group.changes, group.started, group.extended, group.ended, group.requestedSilenceMs,
+      new Date(group.lastAt).toISOString(), group.lastSilenceUntil === null ? null : new Date(group.lastSilenceUntil).toISOString()]);
+    text = rows.map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n';
+    contentType = 'text/csv; charset=utf-8';
+  }
+  const bytes = new TextEncoder().encode(text).byteLength;
+  return { format, filename, contentType, text, bytes, sha256: await sha256(text) };
 }

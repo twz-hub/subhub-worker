@@ -6,6 +6,7 @@ import { PublicError } from './util';
 
 const SUBSCRIPTION_LIMIT = 8;
 const REPORT_LIMIT = 12;
+const DELIVERY_AUDIT_LIMIT = 128;
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
 const categories = Object.keys(API_RATE_LIMITS).filter(category => category !== 'external_auth');
 const countKeys = ['events', 'opened', 'escalated', 'reminders', 'recovered', 'delivered', 'silenced'] as const;
@@ -57,13 +58,43 @@ interface Subscription extends Policy {
   reports: Delivery[];
 }
 
-export interface ApiRateLimitAlertReportSubscriptions {
-  version: 1;
-  revision: number;
-  subscriptions: Subscription[];
+export interface ApiRateLimitAlertReportDeliveryAuditEntry {
+  id: number;
+  at: number;
+  subscriptionId: string;
+  cadence: Cadence;
+  firstScheduledAt: number;
+  lastScheduledAt: number;
+  fromAt: number;
+  throughAt: number;
+  duePeriods: number;
+  reportsGenerated: number;
+  skippedPeriods: number;
+  partial: boolean;
+  coverage: { sequence: number; retainedEvents: number; retainedFromId: number | null;
+    retainedThroughId: number | null; truncated: boolean };
+  totals: Record<(typeof countKeys)[number], number>;
 }
 
-const empty = (): ApiRateLimitAlertReportSubscriptions => ({ version: 1, revision: 0, subscriptions: [] });
+export interface ApiRateLimitAlertReportDeliveryAuditQuery {
+  beforeId: number | null;
+  subscriptionId: string | null;
+  fromAt: number | null;
+  throughAt: number | null;
+  limit: number;
+  format?: 'json' | 'ndjson' | 'csv';
+}
+
+export interface ApiRateLimitAlertReportSubscriptions {
+  version: 2;
+  revision: number;
+  subscriptions: Subscription[];
+  auditSequence: number;
+  deliveryAudit: ApiRateLimitAlertReportDeliveryAuditEntry[];
+}
+
+const empty = (): ApiRateLimitAlertReportSubscriptions => ({ version: 2, revision: 0, subscriptions: [],
+  auditSequence: 0, deliveryAudit: [] });
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 const integer = (value: unknown, minimum = 0, maximum = Number.MAX_SAFE_INTEGER): value is number =>
@@ -72,6 +103,16 @@ const timestamp = (value: unknown): value is number => integer(value, 0, MAX_TIM
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(value);
 const exactKeys = (value: Record<string, unknown>, keys: string[]) =>
   Object.keys(value).sort().join(',') === [...keys].sort().join(',');
+function validCoverage(value: unknown): value is NonNullable<SavedReport['coverage']> {
+  if (!isRecord(value) || !exactKeys(value, ['sequence', 'retainedEvents', 'retainedFromId', 'retainedThroughId', 'truncated']) ||
+      !integer(value.sequence) || !integer(value.retainedEvents, 0, 256) ||
+      value.retainedFromId !== null && !integer(value.retainedFromId, 1) ||
+      value.retainedThroughId !== null && !integer(value.retainedThroughId, 1) || typeof value.truncated !== 'boolean') return false;
+  if (value.retainedEvents === 0) return value.retainedFromId === null && value.retainedThroughId === null;
+  return value.retainedFromId !== null && value.retainedThroughId !== null &&
+    Number(value.retainedFromId) <= Number(value.retainedThroughId) && Number(value.retainedThroughId) <= Number(value.sequence) &&
+    Number(value.retainedEvents) <= Number(value.retainedThroughId) - Number(value.retainedFromId) + 1;
+}
 const dayStart = (at: number) => Math.floor(at / DAY_MS) * DAY_MS;
 const interval = (cadence: Cadence) => cadence === 'daily' ? DAY_MS : 7 * DAY_MS;
 
@@ -103,11 +144,7 @@ function readDurations(value: unknown) {
 
 function readSavedReport(value: unknown): SavedReport | null {
   if (!isRecord(value) || !exactKeys(value, ['partial', 'coverage', 'totals', 'groups']) || typeof value.partial !== 'boolean' ||
-      !isRecord(value.coverage) || !exactKeys(value.coverage, ['sequence', 'retainedEvents', 'retainedFromId', 'retainedThroughId', 'truncated']) ||
-      !integer(value.coverage.sequence) || !integer(value.coverage.retainedEvents, 0, 256) ||
-      value.coverage.retainedFromId !== null && !integer(value.coverage.retainedFromId, 1) ||
-      value.coverage.retainedThroughId !== null && !integer(value.coverage.retainedThroughId, 1) ||
-      typeof value.coverage.truncated !== 'boolean' || !isRecord(value.totals) ||
+      !validCoverage(value.coverage) || !isRecord(value.totals) ||
       !exactKeys(value.totals, [...countKeys]) || countKeys.some(key => !integer((value.totals as Record<string, unknown>)[key], 0, 256)) ||
       !Array.isArray(value.groups) || value.groups.length > 8) return null;
   const groups: ReportGroup[] = [];
@@ -164,16 +201,61 @@ function readSubscription(value: unknown, stateRevision: number, nowMs: number):
     nextAt: Number(value.nextAt), skippedPeriods: Number(value.skippedPeriods), reports };
 }
 
+function readDeliveryAuditEntry(value: unknown, expectedId: number, previousAt: number, nowMs: number):
+  ApiRateLimitAlertReportDeliveryAuditEntry | null {
+  if (!isRecord(value) || !exactKeys(value, ['id', 'at', 'subscriptionId', 'cadence', 'firstScheduledAt',
+    'lastScheduledAt', 'fromAt', 'throughAt', 'duePeriods', 'reportsGenerated', 'skippedPeriods', 'partial', 'coverage', 'totals']) ||
+      value.id !== expectedId || !timestamp(value.at) || value.at < previousAt || value.at > nowMs ||
+      !validId(value.subscriptionId) || value.cadence !== 'daily' && value.cadence !== 'weekly' ||
+      !timestamp(value.firstScheduledAt) || !timestamp(value.lastScheduledAt) ||
+      value.firstScheduledAt > value.lastScheduledAt || value.lastScheduledAt > value.at ||
+      value.firstScheduledAt % DAY_MS !== 0 || value.lastScheduledAt % DAY_MS !== 0 ||
+      value.cadence === 'weekly' && (new Date(value.firstScheduledAt).getUTCDay() !== 1 ||
+        new Date(value.lastScheduledAt).getUTCDay() !== 1) ||
+      (value.lastScheduledAt - value.firstScheduledAt) % interval(value.cadence) !== 0 ||
+      value.fromAt !== value.firstScheduledAt - interval(value.cadence) || value.throughAt !== value.lastScheduledAt - 1 ||
+      !integer(value.duePeriods, 1) || !integer(value.reportsGenerated, 1, REPORT_LIMIT) ||
+      !integer(value.skippedPeriods) || Number(value.reportsGenerated) + Number(value.skippedPeriods) !== Number(value.duePeriods) ||
+      typeof value.partial !== 'boolean' || !isRecord(value.coverage) ||
+      !validCoverage(value.coverage) || !isRecord(value.totals) ||
+      !exactKeys(value.totals, [...countKeys]) || countKeys.some(key =>
+        !integer((value.totals as Record<string, unknown>)[key], 0, REPORT_LIMIT * 256))) return null;
+  const totals = Object.fromEntries(countKeys.map(key => [key, Number((value.totals as Record<string, unknown>)[key])])) as
+    ApiRateLimitAlertReportDeliveryAuditEntry['totals'];
+  if (totals.events !== totals.opened + totals.escalated + totals.reminders + totals.recovered ||
+      totals.delivered + totals.silenced !== totals.events) return null;
+  return { id: expectedId, at: Number(value.at), subscriptionId: value.subscriptionId, cadence: value.cadence,
+    firstScheduledAt: Number(value.firstScheduledAt), lastScheduledAt: Number(value.lastScheduledAt),
+    fromAt: Number(value.fromAt), throughAt: Number(value.throughAt), duePeriods: Number(value.duePeriods),
+    reportsGenerated: Number(value.reportsGenerated), skippedPeriods: Number(value.skippedPeriods), partial: value.partial,
+    coverage: { sequence: Number(value.coverage.sequence), retainedEvents: Number(value.coverage.retainedEvents),
+      retainedFromId: value.coverage.retainedFromId as number | null,
+      retainedThroughId: value.coverage.retainedThroughId as number | null, truncated: value.coverage.truncated }, totals };
+}
+
 export function readApiRateLimitAlertReportSubscriptions(input: unknown, nowMs = Date.now()) {
   const fail = () => ({ state: empty(), degraded: true });
   if (!timestamp(nowMs)) return fail();
   if (input === undefined || input === null) return { state: empty(), degraded: false };
-  if (!isRecord(input) || !exactKeys(input, ['version', 'revision', 'subscriptions']) || input.version !== 1 ||
+  if (!isRecord(input) || (input.version === 1
+      ? !exactKeys(input, ['version', 'revision', 'subscriptions'])
+      : input.version !== 2 || !exactKeys(input, ['version', 'revision', 'subscriptions', 'auditSequence', 'deliveryAudit'])) ||
       !integer(input.revision) || !Array.isArray(input.subscriptions) || input.subscriptions.length > SUBSCRIPTION_LIMIT) return fail();
   const subscriptions = input.subscriptions.map(value => readSubscription(value, Number(input.revision), nowMs));
   if (subscriptions.some(value => !value) || new Set(subscriptions.map(value => value!.id)).size !== subscriptions.length) return fail();
-  return { state: { version: 1 as const, revision: Number(input.revision),
-    subscriptions: (subscriptions as Subscription[]).sort((a, b) => a.id.localeCompare(b.id, 'en')) }, degraded: false };
+  const auditSequence = input.version === 1 ? 0 : input.auditSequence;
+  const rawAudit = input.version === 1 ? [] : input.deliveryAudit;
+  if (!integer(auditSequence) || !Array.isArray(rawAudit) || rawAudit.length > DELIVERY_AUDIT_LIMIT || rawAudit.length > auditSequence) return fail();
+  const firstId = Number(auditSequence) - rawAudit.length + 1;
+  const deliveryAudit: ApiRateLimitAlertReportDeliveryAuditEntry[] = [];
+  for (const [index, raw] of rawAudit.entries()) {
+    const entry = readDeliveryAuditEntry(raw, firstId + index, deliveryAudit.at(-1)?.at ?? 0, nowMs);
+    if (!entry) return fail();
+    deliveryAudit.push(entry);
+  }
+  return { state: { version: 2 as const, revision: Number(input.revision),
+    subscriptions: (subscriptions as Subscription[]).sort((a, b) => a.id.localeCompare(b.id, 'en')),
+    auditSequence: Number(auditSequence), deliveryAudit }, degraded: false };
 }
 
 function commandPolicy(value: Record<string, unknown>): Policy | null {
@@ -199,7 +281,7 @@ export function updateApiRateLimitAlertReportSubscriptions(input: unknown, comma
     if (current.subscriptions.length >= SUBSCRIPTION_LIMIT) throw new PublicError('限流预警报表订阅数量已达上限');
     const subscription: Subscription = { ...policy, revision: 1, createdAt: nowMs, updatedAt: nowMs,
       nextAt: nextDelivery(policy.cadence, nowMs), skippedPeriods: 0, reports: [] };
-    return { changed: true, state: { version: 1 as const, revision,
+    return { changed: true, state: { ...current, revision,
       subscriptions: [...current.subscriptions, subscription].sort((a, b) => a.id.localeCompare(b.id, 'en')) } };
   }
   if (command.action === 'unsubscribe') {
@@ -208,7 +290,7 @@ export function updateApiRateLimitAlertReportSubscriptions(input: unknown, comma
     const subscription = current.subscriptions.find(item => item.id === command.id);
     if (!subscription) return { changed: false, state: current };
     if (subscription.revision !== command.expectedRevision) throw new PublicError('限流预警报表订阅版本冲突');
-    return { changed: true, state: { version: 1 as const, revision,
+    return { changed: true, state: { ...current, revision,
       subscriptions: current.subscriptions.filter(item => item.id !== subscription.id) } };
   }
   if (command.action !== 'update' || !exactKeys(command, ['action', 'expectedStateRevision', 'expectedRevision', 'id', 'name',
@@ -230,7 +312,7 @@ export function updateApiRateLimitAlertReportSubscriptions(input: unknown, comma
   }
   const subscription: Subscription = { ...policy, revision: previous.revision + 1, createdAt: previous.createdAt,
     updatedAt: nowMs, nextAt: nextDelivery(policy.cadence, nowMs), skippedPeriods: previous.skippedPeriods, reports: [] };
-  return { changed: true, state: { version: 1 as const, revision,
+  return { changed: true, state: { ...current, revision,
     subscriptions: current.subscriptions.map(item => item.id === subscription.id ? subscription : item) } };
 }
 
@@ -244,8 +326,8 @@ export function deliverApiRateLimitAlertReports(input: unknown, alertStateInput:
   if (nextApiRateLimitAlertReportSubscriptionAt(read.state) > nowMs) return read.state;
   const stateRead = readApiRateLimitAlertState(alertStateInput, nowMs);
   if (stateRead.degraded) throw new PublicError('限流预警历史存储损坏');
-  const subscriptions = read.state.subscriptions.map(subscription => {
-    if (subscription.nextAt > nowMs) return subscription;
+  const processed = read.state.subscriptions.map(subscription => {
+    if (subscription.nextAt > nowMs) return { subscription, audit: null };
     const duration = interval(subscription.cadence);
     const firstDueAt = subscription.nextAt;
     const nextAt = nextDelivery(subscription.cadence, nowMs);
@@ -253,6 +335,7 @@ export function deliverApiRateLimitAlertReports(input: unknown, alertStateInput:
     const omitted = Math.max(0, totalDue - REPORT_LIMIT);
     const reports = subscription.reports.filter(report => report.scheduledAt < firstDueAt || report.scheduledAt >= firstDueAt + totalDue * duration);
     const firstRetainedAt = firstDueAt + omitted * duration;
+    const generated: Delivery[] = [];
     for (let scheduledAt = firstRetainedAt; scheduledAt < nextAt; scheduledAt += duration) {
       const query: ApiRateLimitAlertEscalationReportQuery = { ruleId: subscription.ruleId, category: subscription.category,
         fromAt: scheduledAt - duration, throughAt: scheduledAt - 1 };
@@ -260,14 +343,139 @@ export function deliverApiRateLimitAlertReports(input: unknown, alertStateInput:
       const projection: SavedReport = { partial: report.partial, coverage: { ...report.coverage }, totals: { ...report.totals },
         groups: report.groups.map(group => ({ ...group, escalationDelay: { ...group.escalationDelay },
           recoveryDuration: { ...group.recoveryDuration } })) };
-      reports.push({ scheduledAt, generatedAt: nowMs, fromAt: query.fromAt!, throughAt: query.throughAt!, report: projection });
+      generated.push({ scheduledAt, generatedAt: nowMs, fromAt: query.fromAt!, throughAt: query.throughAt!, report: projection });
     }
     if (subscription.skippedPeriods > Number.MAX_SAFE_INTEGER - omitted) throw new PublicError('限流预警报表订阅跳过周期计数已达上限');
-    return { ...subscription, nextAt, skippedPeriods: subscription.skippedPeriods + omitted, reports: reports.sort((a, b) =>
-      a.scheduledAt - b.scheduledAt).slice(-REPORT_LIMIT) };
+    const newest = [...reports, ...generated].sort((a, b) => a.scheduledAt - b.scheduledAt).slice(-REPORT_LIMIT);
+    const totals = Object.fromEntries(countKeys.map(key => [key,
+      generated.reduce((sum, delivery) => sum + delivery.report.totals[key], 0)])) as SavedReport['totals'];
+    const duePeriods = totalDue;
+    const coverage = generated.reduce<ApiRateLimitAlertReportDeliveryAuditEntry['coverage']>((current, delivery) => ({
+      sequence: Math.max(current.sequence, delivery.report.coverage.sequence),
+      retainedEvents: Math.max(current.retainedEvents, delivery.report.coverage.retainedEvents),
+      retainedFromId: current.retainedFromId === null ? delivery.report.coverage.retainedFromId :
+        delivery.report.coverage.retainedFromId === null ? current.retainedFromId :
+          Math.min(current.retainedFromId, delivery.report.coverage.retainedFromId),
+      retainedThroughId: Math.max(current.retainedThroughId ?? 0, delivery.report.coverage.retainedThroughId ?? 0) || null,
+      truncated: current.truncated || delivery.report.coverage.truncated }), {
+      sequence: 0, retainedEvents: 0, retainedFromId: null, retainedThroughId: null, truncated: false });
+    const auditEntry: Omit<ApiRateLimitAlertReportDeliveryAuditEntry, 'id'> = { at: nowMs,
+      subscriptionId: subscription.id, cadence: subscription.cadence, firstScheduledAt: firstDueAt,
+      lastScheduledAt: nextAt - duration, fromAt: firstDueAt - duration, throughAt: nextAt - duration - 1,
+      duePeriods, reportsGenerated: generated.length, skippedPeriods: omitted,
+      partial: generated.some(delivery => delivery.report.partial), coverage, totals };
+    return { subscription: { ...subscription, nextAt, skippedPeriods: subscription.skippedPeriods + omitted, reports: newest },
+      audit: auditEntry };
   });
-  if (subscriptions.every((item, index) => item === read.state.subscriptions[index])) return read.state;
-  return { ...read.state, subscriptions };
+  const due = processed.filter((item): item is typeof item & { audit: Omit<ApiRateLimitAlertReportDeliveryAuditEntry, 'id'> } =>
+    item.audit !== null);
+  if (!due.length) return read.state;
+  let auditSequence = read.state.auditSequence;
+  if (auditSequence > Number.MAX_SAFE_INTEGER - due.length) throw new PublicError('限流预警报表投递审计序号已达上限');
+  const auditEntries = due.map(({ audit }) => ({ ...audit, id: ++auditSequence }));
+  const subscriptions = processed.map(item => item.subscription);
+  return { ...read.state, version: 2 as const, auditSequence,
+    deliveryAudit: [...read.state.deliveryAudit, ...auditEntries].slice(-DELIVERY_AUDIT_LIMIT), subscriptions };
+}
+
+function parsePositive(value: string | null): number | null | undefined {
+  if (value === null) return null;
+  return /^[1-9]\d{0,15}$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
+}
+
+function parseTime(value: string | null): number | null | undefined {
+  if (value === null) return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return undefined;
+  const parsed = Date.parse(value);
+  return timestamp(parsed) && new Date(parsed).toISOString() === value ? parsed : undefined;
+}
+
+export function parseApiRateLimitAlertReportDeliveryAuditQuery(params: URLSearchParams): ApiRateLimitAlertReportDeliveryAuditQuery {
+  const allowed = new Set(['beforeId', 'subscriptionId', 'from', 'through', 'limit', 'format']);
+  let invalid = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) invalid = true; });
+  const beforeId = parsePositive(params.get('beforeId'));
+  const subscriptionIdText = params.get('subscriptionId');
+  const subscriptionId = subscriptionIdText === null ? null : validId(subscriptionIdText) ? subscriptionIdText : undefined;
+  const fromAt = parseTime(params.get('from'));
+  const throughAt = parseTime(params.get('through'));
+  const limitText = params.get('limit') ?? '25';
+  const limit = /^(?:[1-9]|[1-4]\d|50)$/.test(limitText) ? Number(limitText) : undefined;
+  const formatText = params.get('format');
+  const format = formatText === null ? undefined : ['json', 'ndjson', 'csv'].includes(formatText)
+    ? formatText as NonNullable<ApiRateLimitAlertReportDeliveryAuditQuery['format']> : undefined;
+  if (invalid || beforeId === undefined || subscriptionId === undefined || fromAt === undefined || throughAt === undefined ||
+      fromAt !== null && throughAt !== null && fromAt > throughAt || limit === undefined ||
+      formatText !== null && format === undefined) {
+    throw new PublicError('限流预警报表投递审计查询参数无效');
+  }
+  return { beforeId, subscriptionId, fromAt, throughAt, limit, ...(format && { format }) };
+}
+
+export function queryApiRateLimitAlertReportDeliveryAudit(input: unknown, query: ApiRateLimitAlertReportDeliveryAuditQuery,
+  nowMs = Date.now()) {
+  const read = readApiRateLimitAlertReportSubscriptions(input, nowMs);
+  if (!query || typeof query !== 'object' || query.beforeId !== null && !integer(query.beforeId, 1) ||
+      query.subscriptionId !== null && !validId(query.subscriptionId) || query.fromAt !== null && !timestamp(query.fromAt) ||
+      query.throughAt !== null && !timestamp(query.throughAt) ||
+      query.fromAt !== null && query.throughAt !== null && query.fromAt > query.throughAt || !integer(query.limit, 1, 50)) {
+    throw new PublicError('限流预警报表投递审计查询参数无效');
+  }
+  const selected = read.state.deliveryAudit.filter(entry => (query.subscriptionId === null || entry.subscriptionId === query.subscriptionId) &&
+    (query.fromAt === null || entry.at >= query.fromAt) && (query.throughAt === null || entry.at <= query.throughAt));
+  const before = query.beforeId === null ? selected : selected.filter(entry => entry.id < query.beforeId!);
+  const entries = before.slice(-query.limit).reverse();
+  return { version: 1 as const, scope: 'api_rate_limit_alert_report_delivery_audit' as const, generatedAt: nowMs,
+    sequence: read.state.auditSequence, degraded: read.degraded, partial: read.state.auditSequence > read.state.deliveryAudit.length,
+    total: selected.length, filter: { subscriptionId: query.subscriptionId,
+      from: query.fromAt === null ? null : new Date(query.fromAt).toISOString(),
+      through: query.throughAt === null ? null : new Date(query.throughAt).toISOString(),
+      beforeId: query.beforeId, limit: query.limit },
+    entries: read.degraded ? [] : entries, nextBefore: !read.degraded && before.length > entries.length ? entries.at(-1)?.id ?? null : null };
+}
+
+function csvCell(value: unknown): string {
+  let text = String(value ?? '');
+  if (/^[\s\u0000-\u001f]*[=+@\-]/.test(text)) text = `\t${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+export function exportApiRateLimitAlertReportDeliveryAudit(report: ReturnType<typeof queryApiRateLimitAlertReportDeliveryAudit>,
+  format: NonNullable<ApiRateLimitAlertReportDeliveryAuditQuery['format']>) {
+  if (!report || report.scope !== 'api_rate_limit_alert_report_delivery_audit' || !['json', 'ndjson', 'csv'].includes(format)) {
+    throw new PublicError('限流预警报表投递审计导出参数无效');
+  }
+  const filename = `api-rate-limit-report-delivery-audit.${format}`;
+  if (format === 'json') return { format, filename, contentType: 'application/json; charset=utf-8',
+    text: JSON.stringify(report, null, 2) + '\n' };
+  if (format === 'ndjson') {
+    const { entries, ...metadata } = report;
+    return { format, filename, contentType: 'application/x-ndjson; charset=utf-8',
+      text: [JSON.stringify({ recordType: 'manifest', ...metadata }), ...entries.map(entry =>
+        JSON.stringify({ recordType: 'delivery', ...entry }))].join('\n') + '\n' };
+  }
+  const columns = ['record_type', 'version', 'scope', 'generated_at', 'sequence', 'degraded', 'partial', 'total',
+    'filter_subscription_id', 'filter_from', 'filter_through', 'before_id', 'page_limit', 'next_before', 'id', 'at',
+    'subscription_id', 'cadence', 'first_scheduled_at', 'last_scheduled_at', 'from_at', 'through_at', 'due_periods',
+    'reports_generated', 'skipped_periods', 'partial_reports', 'coverage_sequence', 'coverage_retained_events',
+    'coverage_retained_from_id', 'coverage_retained_through_id', 'coverage_truncated', 'events', 'opened', 'escalated',
+    'reminders', 'recovered', 'delivered', 'silenced'];
+  const metadata = ['manifest', report.version, report.scope, new Date(report.generatedAt).toISOString(), report.sequence,
+    report.degraded, report.partial, report.total, report.filter.subscriptionId, report.filter.from,
+    report.filter.through, report.filter.beforeId, report.filter.limit, report.nextBefore];
+  const rows: unknown[][] = [columns, [...metadata, ...Array(columns.length - metadata.length).fill(null)]];
+  for (const entry of report.entries) rows.push(['delivery', report.version, report.scope,
+    new Date(report.generatedAt).toISOString(), report.sequence, report.degraded, report.partial, report.total,
+    report.filter.subscriptionId, report.filter.from, report.filter.through, report.filter.beforeId,
+    report.filter.limit, report.nextBefore, entry.id, new Date(entry.at).toISOString(), entry.subscriptionId,
+    entry.cadence, new Date(entry.firstScheduledAt).toISOString(), new Date(entry.lastScheduledAt).toISOString(),
+    new Date(entry.fromAt).toISOString(), new Date(entry.throughAt).toISOString(), entry.duePeriods,
+    entry.reportsGenerated, entry.skippedPeriods, entry.partial, entry.coverage.sequence, entry.coverage.retainedEvents,
+    entry.coverage.retainedFromId, entry.coverage.retainedThroughId, entry.coverage.truncated, entry.totals.events,
+    entry.totals.opened, entry.totals.escalated, entry.totals.reminders, entry.totals.recovered,
+    entry.totals.delivered, entry.totals.silenced]);
+  return { format, filename, contentType: 'text/csv; charset=utf-8',
+    text: rows.map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n' };
 }
 
 export function apiRateLimitAlertReportSubscriptionsView(input: unknown, nowMs = Date.now()) {

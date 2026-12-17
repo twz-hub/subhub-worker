@@ -4,11 +4,13 @@ import { captureApiRateLimitReport, type ApiRateLimitReportEntry } from '../src/
 import { DAY_MS } from '../src/free-policy.ts';
 import { evaluateApiRateLimitAlerts, parseApiRateLimitAlertEscalationReportQuery,
   type ApiRateLimitAlertConfig, type ApiRateLimitAlertState } from '../src/api-rate-limit-alerts.ts';
-import { parseApiRateLimitSilenceAuditQuery, queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit,
+import { apiRateLimitSilenceAuditReport, exportApiRateLimitSilenceAuditReport, parseApiRateLimitSilenceAuditQuery,
+  parseApiRateLimitSilenceAuditReportQuery, queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit,
   recordApiRateLimitSilenceChanges } from '../src/api-rate-limit-alert-silence-audit.ts';
 import { apiRateLimitAlertReportSubscriptionsView, deliverApiRateLimitAlertReports,
-  nextApiRateLimitAlertReportSubscriptionAt, readApiRateLimitAlertReportSubscriptions,
-  updateApiRateLimitAlertReportSubscriptions } from '../src/api-rate-limit-alert-report-subscriptions.ts';
+  exportApiRateLimitAlertReportDeliveryAudit, nextApiRateLimitAlertReportSubscriptionAt,
+  parseApiRateLimitAlertReportDeliveryAuditQuery, queryApiRateLimitAlertReportDeliveryAudit,
+  readApiRateLimitAlertReportSubscriptions, updateApiRateLimitAlertReportSubscriptions } from '../src/api-rate-limit-alert-report-subscriptions.ts';
 
 const now = Date.parse('2026-12-17T12:00:00.000Z');
 
@@ -72,6 +74,34 @@ test('silence audit records rule removal, skips unchanged periods, and caps reta
   assert.equal(state.entries[0].id, 4);
 });
 
+test('silence reports aggregate daily and weekly transitions and export lossless summary data', async () => {
+  const first = { version: 1, revision: 1, config: alertConfig(now + 60_000) };
+  const extended = { version: 1, revision: 2, config: alertConfig(now + 120_000) };
+  const cleared = { version: 1, revision: 3, config: alertConfig(null) };
+  const state = recordApiRateLimitSilenceChanges(recordApiRateLimitSilenceChanges(
+    recordApiRateLimitSilenceChanges(null, null, first, now).state, first, extended, now + 1).state,
+  extended, cleared, now + 2).state;
+  const query = parseApiRateLimitSilenceAuditReportQuery(new URLSearchParams('ruleId=heavy_usage&granularity=day'));
+  const report = apiRateLimitSilenceAuditReport(state, query, now + 3);
+  assert.deepEqual([report.totals.changes, report.totals.started, report.totals.extended, report.totals.ended], [3, 1, 1, 1]);
+  assert.equal(report.totals.requestedSilenceMs, 179_999);
+  assert.equal(report.groups.length, 1);
+  assert.equal(report.groups[0].changes, 3);
+  const csvQuery = parseApiRateLimitSilenceAuditReportQuery(new URLSearchParams('format=csv&granularity=week'));
+  const weekly = apiRateLimitSilenceAuditReport(state, csvQuery, now + 3);
+  assert.equal(weekly.groups[0].period, '2026-12-14');
+  const csv = await exportApiRateLimitSilenceAuditReport(weekly, 'csv');
+  assert.match(csv.text, /api_rate_limit_alert_silence_report/);
+  assert.match(csv.text, /totals/);
+  assert.match(csv.text, /period/);
+  assert.equal(csv.bytes, new TextEncoder().encode(csv.text).byteLength);
+  const ndjson = await exportApiRateLimitSilenceAuditReport(report, 'ndjson');
+  assert.equal(JSON.parse(ndjson.text.trim().split('\n')[0]).recordType, 'manifest');
+  assert.equal((await exportApiRateLimitSilenceAuditReport(report, 'json')).sha256.length, 64);
+  assert.throws(() => parseApiRateLimitSilenceAuditReportQuery(new URLSearchParams('format=csv&format=json')), /参数无效/);
+  assert.throws(() => parseApiRateLimitSilenceAuditReportQuery(new URLSearchParams('format=xml')), /参数无效/);
+});
+
 test('report subscriptions persist, deliver daily reports, and use optimistic versions', () => {
   const created = updateApiRateLimitAlertReportSubscriptions(null, { action: 'subscribe', expectedStateRevision: 0,
     id: 'daily-heavy', name: 'Daily heavy', cadence: 'daily', ruleId: 'heavy_usage', category: 'heavy' }, now);
@@ -90,11 +120,29 @@ test('report subscriptions persist, deliver daily reports, and use optimistic ve
   assert.deepEqual(view.subscriptions[0].reports[0].report.totals, {
     events: 2, opened: 1, escalated: 1, reminders: 0, recovered: 0, delivered: 2, silenced: 0,
   });
+  assert.equal(delivered.auditSequence, 1);
+  assert.equal(delivered.deliveryAudit[0].subscriptionId, 'daily-heavy');
+  assert.equal(delivered.deliveryAudit[0].reportsGenerated, 1);
+  assert.deepEqual(delivered.deliveryAudit[0].totals, view.subscriptions[0].reports[0].report.totals);
+  const auditQuery = parseApiRateLimitAlertReportDeliveryAuditQuery(new URLSearchParams('subscriptionId=daily-heavy&limit=1'));
+  const deliveryAudit = queryApiRateLimitAlertReportDeliveryAudit(delivered, auditQuery, Date.parse('2026-12-18T00:01:00.000Z'));
+  assert.deepEqual(deliveryAudit.entries.map(entry => entry.id), [1]);
+  const attachment = exportApiRateLimitAlertReportDeliveryAudit(deliveryAudit, 'csv');
+  assert.match(attachment.text, /api_rate_limit_alert_report_delivery_audit/);
+  assert.match(attachment.text, /daily-heavy/);
+  assert.throws(() => parseApiRateLimitAlertReportDeliveryAuditQuery(new URLSearchParams('format=xml')), /参数无效/);
+  assert.throws(() => parseApiRateLimitAlertReportDeliveryAuditQuery(new URLSearchParams('limit=10&limit=11')), /参数无效/);
   assert.equal(nextApiRateLimitAlertReportSubscriptionAt(delivered), Date.parse('2026-12-19T00:00:00.000Z'));
   const restarted = readApiRateLimitAlertReportSubscriptions(JSON.parse(JSON.stringify(delivered)), Date.parse('2026-12-18T00:02:00.000Z'));
   assert.equal(restarted.degraded, false);
-  assert.equal(deliverApiRateLimitAlertReports(restarted.state, oldAlerts.state,
-    Date.parse('2026-12-18T00:02:00.000Z')).subscriptions[0].reports.length, 1);
+  const noDuplicate = deliverApiRateLimitAlertReports(restarted.state, oldAlerts.state, Date.parse('2026-12-18T00:02:00.000Z'));
+  assert.equal(noDuplicate.subscriptions[0].reports.length, 1);
+  assert.equal(noDuplicate.auditSequence, 1);
+  assert.equal(readApiRateLimitAlertReportSubscriptions({ ...delivered, deliveryAudit: [{ ...delivered.deliveryAudit[0], id: 2 }] },
+    Date.parse('2026-12-18T00:02:00.000Z')).degraded, true);
+  assert.equal(readApiRateLimitAlertReportSubscriptions({ ...delivered, deliveryAudit: [{ ...delivered.deliveryAudit[0],
+    coverage: { ...delivered.deliveryAudit[0].coverage, retainedFromId: 3, retainedThroughId: 2 } }] },
+  Date.parse('2026-12-18T00:02:00.000Z')).degraded, true);
   const changed = updateApiRateLimitAlertReportSubscriptions(restarted.state, { action: 'update',
     expectedStateRevision: 1, expectedRevision: 1, id: 'daily-heavy', name: 'Daily all', cadence: 'daily',
     ruleId: null, category: null }, Date.parse('2026-12-18T01:00:00.000Z'));
