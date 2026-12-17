@@ -7,13 +7,22 @@
   const DAY = 86400000;
   let dependencies = {}, root, heading, note, button, copyButton, content, status, resetLayoutButton, draggedWidget = null;
   let profilePanel, profileList, profileName, profileSave, profileApply, profileUpdate, profileDelete, profileStatus;
+  let profileJson, profileFile, profileExport, profileImportPreview, profileImportApply, profileImportRename, profileImportSkip;
+  let profileUndo, profileRedo;
   let profilePreview, profilePreviewSummary, profilePreviewList;
   let profileOwner = null, profileSnapshot, profileEntries = [], selectedProfileName = '', pendingProfileDelete = '', profileWriteBlocked = false;
+  let profileHistorySnapshot, profileHistory = { undo: [], redo: [] }, profileHistoryBlocked = false, stagedProfileImport = null;
+  let keyboardReorder = null;
   const layoutKey = 'subhub_dashboard_layout_v1';
   const layoutProfileKey = 'subhub_dashboard_layout_profiles_v1:';
   const layoutProfileSchema = 'subhub.dashboard-layout-profiles.v1';
+  const layoutTransferSchema = 'subhub.dashboard-layout-profile-transfer.v1';
+  const layoutHistoryKey = 'subhub_dashboard_layout_history_v1:';
+  const layoutHistorySchema = 'subhub.dashboard-layout-history.v1';
   const layoutProfileLimit = 8;
   const layoutProfileNameLimit = 32;
+  const layoutTransferByteLimit = 8192;
+  const layoutHistoryLimit = 5;
   const defaultWidgetOrder = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
   const widgetLabels = {
     'scope-nodes': ['节点范围', 'Node scope'], 'scope-sources': ['来源范围', 'Source scope'], empty: ['空状态', 'Empty state'],
@@ -37,11 +46,19 @@
   function saveLayout() {
     const visible = [...(content?.children || [])].map(widget => widget.dataset.dashboardWidget);
     widgetOrder = mergeVisibleLayoutOrder(widgetOrder, visible);
-    try { localStorage.setItem(layoutKey, JSON.stringify(widgetOrder)); return true; } catch { return false; }
+    try {
+      const serialized = JSON.stringify(widgetOrder);
+      localStorage.setItem(currentLayoutKey(), serialized);
+      layoutSnapshot = serialized;
+      return true;
+    } catch { return false; }
   }
+  let layoutSnapshot = null;
   function loadLayout() {
     try {
-      const stored = JSON.parse(localStorage.getItem(layoutKey) || 'null');
+      const raw = localStorage.getItem(currentLayoutKey());
+      layoutSnapshot = raw;
+      const stored = JSON.parse(raw || 'null');
       if (Array.isArray(stored) && stored.length <= defaultWidgetOrder.length && stored.every(id => defaultWidgetOrder.includes(id)) && new Set(stored).size === stored.length) {
         widgetOrder = [...stored, ...defaultWidgetOrder.filter(id => !stored.includes(id))];
         return;
@@ -75,23 +92,100 @@
     status.textContent = text(`${name} 已移至第 ${position} 项，共 ${visible.length} 项。${savedNote}`, `${name} moved to item ${position} of ${visible.length}. ${savedNote}`);
     syncLayoutControls();
   }
-  function moveWidget(id, offset) {
+  function reorderWidgetDom(id, offset) {
     const widgets = [...content.children], index = widgets.findIndex(widget => widget.dataset.dashboardWidget === id);
     const next = index + offset;
     if (index < 0 || next < 0 || next >= widgets.length) return false;
     const widget = widgets[index], target = widgets[next];
     content.insertBefore(widget, offset < 0 ? target : target.nextSibling);
-    persistCurrentLayout(id);
-    widget.querySelector?.(`[data-layout-move="${offset < 0 ? 'earlier' : 'later'}"]`)?.focus?.({ preventScroll: true });
+    widgetOrder = mergeVisibleLayoutOrder(widgetOrder, [...content.children].map(item => item.dataset.dashboardWidget));
+    syncLayoutControls();
     return true;
   }
+  function moveWidget(id, offset) {
+    if (keyboardReorder) cancelKeyboardReorder();
+    if (!reorderWidgetDom(id, offset)) return false;
+    persistCurrentLayout(id);
+    const moved = [...content.children].find(item => item.dataset.dashboardWidget === id);
+    moved?.querySelector?.(`[data-layout-move="${offset < 0 ? 'earlier' : 'later'}"]`)?.focus?.({ preventScroll: true });
+    return true;
+  }
+  function beginKeyboardReorder(id, handle) {
+    if (keyboardReorder || !content || dependencies.authorized?.() !== true) return false;
+    const index = [...content.children].findIndex(widget => widget.dataset.dashboardWidget === id);
+    if (index < 0) return false;
+    keyboardReorder = { id, before: currentLayoutOrder(), handle };
+    handle.setAttribute('aria-pressed', 'true');
+    const name = [...content.children][index].dataset.dashboardWidgetLabel || text('所选组件', 'Selected widget');
+    status.textContent = text(
+      `已抓取${name}，当前位置第 ${index + 1} 项。使用方向键移动，Enter 确认，Escape 取消。`,
+      `Picked up ${name} at item ${index + 1}. Use arrow keys to move, Enter to confirm, or Escape to cancel.`);
+    return true;
+  }
+  function cancelKeyboardReorder() {
+    if (!keyboardReorder) return false;
+    const session = keyboardReorder;
+    keyboardReorder = null;
+    session.handle?.setAttribute('aria-pressed', 'false');
+    widgetOrder = session.before.slice();
+    applyWidgetOrder();
+    const widget = [...content.children].find(item => item.dataset.dashboardWidget === session.id);
+    const handle = widget?.querySelector?.('.panel-dashboard-v2-drag');
+    handle?.focus?.({ preventScroll: true });
+    const position = [...content.children].findIndex(item => item.dataset.dashboardWidget === session.id) + 1;
+    status.textContent = text(`已取消重排；${widget?.dataset.dashboardWidgetLabel || '组件'}仍在第 ${position} 项。`,
+      `Reordering cancelled; ${widget?.dataset.dashboardWidgetLabel || 'Widget'} remains at item ${position}.`);
+    return true;
+  }
+  function finishKeyboardReorder() {
+    if (!keyboardReorder) return false;
+    const session = keyboardReorder;
+    keyboardReorder = null;
+    session.handle?.setAttribute('aria-pressed', 'false');
+    persistCurrentLayout(session.id);
+    [...content.children].find(item => item.dataset.dashboardWidget === session.id)
+      ?.querySelector?.('.panel-dashboard-v2-drag')?.focus?.({ preventScroll: true });
+    return true;
+  }
+  function handleKeyboardReorder(id, handle, event) {
+    if (!event || event.isComposing || event.keyCode === 229) return;
+    const active = keyboardReorder;
+    if (!active) {
+      if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+        event.preventDefault?.();
+        beginKeyboardReorder(id, handle);
+      }
+      return;
+    }
+    if (active.id !== id) return;
+    if (event.key === 'Escape') {
+      event.preventDefault?.();
+      cancelKeyboardReorder();
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+      event.preventDefault?.();
+      finishKeyboardReorder();
+      return;
+    }
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    const offset = event.key === 'ArrowUp' ? -1 : 1;
+    if (!reorderWidgetDom(id, offset)) return;
+    event.preventDefault?.();
+    const position = [...content.children].findIndex(item => item.dataset.dashboardWidget === id) + 1;
+    const widget = [...content.children].find(item => item.dataset.dashboardWidget === id);
+    status.textContent = text(`${widget?.dataset.dashboardWidgetLabel || '组件'}移至第 ${position} 项；Enter 确认或 Escape 取消。`,
+      `${widget?.dataset.dashboardWidgetLabel || 'Widget'} moved to item ${position}; press Enter to confirm or Escape to cancel.`);
+  }
   function dropWidget(sourceId, targetId, after) {
+    if (keyboardReorder) cancelKeyboardReorder();
     if (!sourceId || sourceId === targetId) return false;
     const source = [...content.children].find(widget => widget.dataset.dashboardWidget === sourceId);
     const target = [...content.children].find(widget => widget.dataset.dashboardWidget === targetId);
     if (!source || !target) return false;
     content.insertBefore(source, after ? target.nextSibling : target);
     persistCurrentLayout(sourceId);
+    source.querySelector?.('.panel-dashboard-v2-drag')?.focus?.({ preventScroll: true });
     return true;
   }
   function resetLayout() {
@@ -114,7 +208,12 @@
     controls.setAttribute('aria-label', text(labelPair[0] + '显示顺序', labelPair[1] + ' display order'));
     const drag = create('button', '⠿', 'btn btn-ghost btn-sm panel-dashboard-v2-drag');
     drag.type = 'button'; drag.setAttribute('draggable', 'true');
-    drag.setAttribute('aria-label', text('拖动以调整' + labelPair[0] + '顺序', 'Drag to reorder ' + labelPair[1]));
+    drag.setAttribute('aria-label', text(
+      `键盘重排${labelPair[0]}：Enter 开始，方向键移动，Enter 确认，Escape 取消`,
+      `Reorder ${labelPair[1]}: Enter to start, arrow keys to move, Enter to confirm, Escape to cancel`));
+    drag.setAttribute('aria-keyshortcuts', 'Enter Space ArrowUp ArrowDown Escape');
+    drag.setAttribute('aria-pressed', 'false');
+    drag.addEventListener('keydown', event => handleKeyboardReorder(id, drag, event));
     drag.addEventListener('dragstart', event => {
       draggedWidget = id;
       if (event.dataTransfer) { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', id); }
@@ -170,7 +269,7 @@
   }
   function parseLayoutProfiles(raw) {
     if (raw === null) return [];
-    if (typeof raw !== 'string' || raw.length > 8192) return null;
+    if (typeof raw !== 'string' || utf8ByteLength(raw) > layoutTransferByteLimit) return null;
     try {
       const data = JSON.parse(raw);
       if (!data || Object.keys(data).sort().join(',') !== 'profiles,schema,version' ||
@@ -188,16 +287,170 @@
       return profiles;
     } catch { return null; }
   }
+  function utf8ByteLength(value) {
+    let size = 0;
+    for (const character of value) {
+      const code = character.codePointAt(0);
+      size += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+    }
+    return size;
+  }
+  function parseLayoutTransfer(raw) {
+    if (typeof raw !== 'string' || !raw.trim() || utf8ByteLength(raw) > layoutTransferByteLimit) return null;
+    try {
+      const data = JSON.parse(raw);
+      if (!record(data) || Object.keys(data).sort().join(',') !== 'profile,schema,version' ||
+          data.schema !== layoutTransferSchema || data.version !== 1 || !record(data.profile) ||
+          Object.keys(data.profile).sort().join(',') !== 'name,order') return null;
+      const name = cleanProfileName(data.profile.name);
+      if (!name || name !== data.profile.name || !validProfileOrder(data.profile.order)) return null;
+      return { name, order: data.profile.order.slice() };
+    } catch { return null; }
+  }
   function currentProfileOwner() {
     const value = dependencies.getUser?.();
     return dependencies.authorized?.() === true && typeof value === 'string' && /^[\w-]{1,128}$/.test(value) ? value : null;
   }
   function profileKey(owner = profileOwner) { return owner ? layoutProfileKey + owner : null; }
+  function currentLayoutKey(owner = currentProfileOwner()) { return owner ? `${layoutKey}:${owner}` : layoutKey; }
+  function profileHistoryKey(owner = profileOwner) { return owner ? layoutHistoryKey + owner : null; }
+  function parseLayoutHistory(raw) {
+    if (raw === null) return { undo: [], redo: [] };
+    if (typeof raw !== 'string' || utf8ByteLength(raw) > layoutTransferByteLimit * 2) return null;
+    try {
+      const data = JSON.parse(raw);
+      if (!record(data) || Object.keys(data).sort().join(',') !== 'redo,schema,undo,version' ||
+          data.schema !== layoutHistorySchema || data.version !== 1 || !Array.isArray(data.undo) ||
+          !Array.isArray(data.redo) || data.undo.length + data.redo.length > layoutHistoryLimit) return null;
+      const cleanStack = stack => {
+        const result = [];
+        for (const item of stack) {
+          const name = cleanProfileName(item?.name);
+          if (!record(item) || Object.keys(item).sort().join(',') !== 'after,before,name' || name !== item.name ||
+              !validProfileOrder(item.before) || !validProfileOrder(item.after)) return null;
+          result.push({ name, before: item.before.slice(), after: item.after.slice() });
+        }
+        return result;
+      };
+      const undo = cleanStack(data.undo), redo = cleanStack(data.redo);
+      return undo && redo ? { undo, redo } : null;
+    } catch { return null; }
+  }
+  function readLayoutHistory(message = '') {
+    if (!profileOwner || profileOwner !== currentProfileOwner()) return false;
+    profileHistory = { undo: [], redo: [] };
+    profileHistorySnapshot = undefined;
+    profileHistoryBlocked = false;
+    try {
+      const raw = localStorage.getItem(profileHistoryKey());
+      const parsed = parseLayoutHistory(raw);
+      if (!parsed) throw new Error('invalid layout history');
+      const current = widgetOrder;
+      const lastUndo = parsed.undo.at(-1), lastRedo = parsed.redo.at(-1);
+      const matchesCurrent = (!lastUndo || lastUndo.after.every((id, index) => id === current[index])) &&
+        (!lastRedo || lastRedo.before.every((id, index) => id === current[index]));
+      profileHistory = matchesCurrent ? parsed : { undo: [], redo: [] };
+      profileHistorySnapshot = raw;
+      if (message) profileStatus.textContent = message;
+      else if (!matchesCurrent) profileStatus.textContent = text('当前布局已变化；旧撤销记录保留但不再应用。',
+        'The current layout changed; older undo history is preserved but will not be applied.');
+      return true;
+    } catch {
+      profileHistorySnapshot = undefined;
+      profileHistoryBlocked = true;
+      profileStatus.textContent = text('布局撤销记录损坏或不可读取；为保护原数据，已禁用撤销/重做。',
+        'Layout history is invalid or unreadable; undo and redo are disabled to protect the original data.');
+      return false;
+    }
+  }
+  function profileHistoryUnchanged() {
+    if (!profileOwner || profileOwner !== currentProfileOwner() || profileHistorySnapshot === undefined || profileHistoryBlocked) return false;
+    try {
+      if (localStorage.getItem(profileHistoryKey()) === profileHistorySnapshot) return true;
+    } catch { }
+    readLayoutHistory(text('其他标签页已更改撤销记录；已重新读取，本次操作未覆盖存档。',
+      'Another tab changed layout history; it was reloaded and this operation did not overwrite the archive.'));
+    renderLayoutProfileControls();
+    return false;
+  }
+  function layoutStorageUnchanged() {
+    if (!profileOwner || profileOwner !== currentProfileOwner()) return false;
+    try {
+      if (localStorage.getItem(currentLayoutKey(profileOwner)) === layoutSnapshot) return true;
+    } catch { }
+    loadLayout();
+    readLayoutHistory();
+    refresh();
+    profileStatus.textContent = text('其他标签页已更改当前布局；已重新读取，撤销/重做未执行。',
+      'Another tab changed the current layout; it was reloaded and undo/redo was not applied.');
+    renderLayoutProfileControls();
+    return false;
+  }
+  function copyHistory(history) {
+    return { undo: history.undo.map(item => ({ name: item.name, before: item.before.slice(), after: item.after.slice() })),
+      redo: history.redo.map(item => ({ name: item.name, before: item.before.slice(), after: item.after.slice() })) };
+  }
+  function persistLayoutAndHistory(order, nextHistory) {
+    if (!profileOwner || profileOwner !== currentProfileOwner() || !validProfileOrder(order) || !profileHistoryUnchanged()) return false;
+    if (!layoutStorageUnchanged()) return false;
+    const serializedHistory = JSON.stringify({ schema: layoutHistorySchema, version: 1, undo: nextHistory.undo, redo: nextHistory.redo });
+    if (utf8ByteLength(serializedHistory) > layoutTransferByteLimit * 2 || !parseLayoutHistory(serializedHistory)) return false;
+    const serializedLayout = JSON.stringify(order);
+    const oldHistory = profileHistorySnapshot;
+    const key = currentLayoutKey(profileOwner);
+    try {
+      localStorage.setItem(profileHistoryKey(), serializedHistory);
+      localStorage.setItem(key, serializedLayout);
+    } catch {
+      try {
+        if (oldHistory === null) localStorage.removeItem(profileHistoryKey());
+        else if (typeof oldHistory === 'string') localStorage.setItem(profileHistoryKey(), oldHistory);
+      } catch { profileHistoryBlocked = true; profileHistorySnapshot = undefined; }
+      return false;
+    }
+    profileHistory = copyHistory(nextHistory);
+    profileHistorySnapshot = serializedHistory;
+    layoutSnapshot = serializedLayout;
+    widgetOrder = order.slice();
+    return true;
+  }
+  function applyLayoutHistory(direction) {
+    if (!profileOwner || profileOwner !== currentProfileOwner() || !profileHistoryUnchanged() || !layoutStorageUnchanged()) return false;
+    const undoing = direction === 'undo';
+    const from = undoing ? profileHistory.undo : profileHistory.redo;
+    const to = undoing ? profileHistory.redo : profileHistory.undo;
+    if (!from.length) return false;
+    const entry = from[from.length - 1];
+    const current = currentLayoutOrder();
+    const expected = undoing ? entry.after : entry.before;
+    if (current.some((id, index) => id !== expected[index])) {
+      profileHistory = { undo: [], redo: [] };
+      profileStatus.textContent = text('当前顺序已不同于撤销记录；未覆盖存档，请重新应用方案以建立新历史。',
+        'The current order no longer matches history; the archive was not overwritten. Reapply a profile to start a new history.');
+      renderLayoutProfileControls();
+      return false;
+    }
+    const next = copyHistory(profileHistory);
+    const moved = next[undoing ? 'undo' : 'redo'].pop();
+    next[undoing ? 'redo' : 'undo'] = [...to, moved].slice(-layoutHistoryLimit);
+    const target = undoing ? entry.before : entry.after;
+    if (!persistLayoutAndHistory(target, next)) {
+      profileStatus.textContent = text('无法保存布局或撤销记录；当前布局未更改。', 'Could not save layout or history; the current layout was not changed.');
+      renderLayoutProfileControls();
+      return false;
+    }
+    refresh();
+    profileStatus.textContent = text(undoing ? `已撤销“${entry.name}”布局应用。` : `已重做“${entry.name}”布局应用。`,
+      undoing ? `Undid applying “${entry.name}”.` : `Redid applying “${entry.name}”.`);
+    (undoing ? profileUndo : profileRedo)?.focus?.({ preventScroll: true });
+    renderLayoutProfileControls();
+    return true;
+  }
   function selectedProfile() { return profileEntries.find(item => item.name === profileList?.value) || null; }
   function renderLayoutProfilePreview() {
     if (!profilePreview || !profilePreviewSummary || !profilePreviewList) return;
     profilePreviewList.replaceChildren();
-    const selected = selectedProfile();
+    const selected = stagedProfileImport || selectedProfile();
     if (!selected) {
       profilePreviewSummary.textContent = text('选择一份本机布局方案以查看位置差异。', 'Choose a local layout profile to preview position changes.');
       return;
@@ -209,12 +462,18 @@
       return currentIndex === targetIndex ? [] : [{ id, currentIndex, targetIndex }];
     });
     if (!changes.length) {
-      profilePreviewSummary.textContent = text(`“${selected.name}”与当前看板顺序一致，无需调整。`, `“${selected.name}” already matches the current dashboard order; no positions will change.`);
+      profilePreviewSummary.textContent = stagedProfileImport
+        ? text(`导入预览“${selected.name}”：与当前看板顺序一致，无需调整。`, `Import preview for “${selected.name}”: it matches the current dashboard order.`)
+        : text(`“${selected.name}”与当前看板顺序一致，无需调整。`, `“${selected.name}” already matches the current dashboard order; no positions will change.`);
       return;
     }
     profilePreviewSummary.textContent = text(
-      `应用“${selected.name}”将调整 ${changes.length} 个组件的位置（共 ${selected.order.length} 项）。`,
-      `Applying “${selected.name}” will move ${changes.length} of ${selected.order.length} widgets.`);
+      stagedProfileImport
+        ? `导入预览“${selected.name}”：导入后将调整 ${changes.length} 个组件的位置（共 ${selected.order.length} 项）。`
+        : `应用“${selected.name}”将调整 ${changes.length} 个组件的位置（共 ${selected.order.length} 项）。`,
+      stagedProfileImport
+        ? `Import preview for “${selected.name}”: importing it will move ${changes.length} of ${selected.order.length} widgets.`
+        : `Applying “${selected.name}” will move ${changes.length} of ${selected.order.length} widgets.`);
     for (const change of changes) {
       const item = create('li', undefined, 'panel-dashboard-v2-profile-preview-item');
       item.dataset.dashboardLayoutPreviewItem = change.id;
@@ -258,6 +517,21 @@
     profileDelete.textContent = pendingProfileDelete
       ? text(`再次确认删除“${pendingProfileDelete}”`, `Confirm deleting “${pendingProfileDelete}”`)
       : text('删除所选方案', 'Delete selected profile');
+    const historyLocked = !owner || profileHistorySnapshot === undefined || profileHistoryBlocked;
+    profileUndo.disabled = historyLocked || !profileHistory.undo.length;
+    profileRedo.disabled = historyLocked || !profileHistory.redo.length;
+    profileJson.disabled = locked;
+    profileFile.disabled = locked;
+    profileExport.disabled = locked || !selected;
+    profileImportPreview.disabled = locked;
+    const stagedDuplicate = stagedProfileImport && profileEntries.some(item => item.name.toLocaleLowerCase() === stagedProfileImport.name.toLocaleLowerCase());
+    const importName = cleanProfileName(profileName.value);
+    profileImportApply.disabled = locked || !stagedProfileImport || (!stagedDuplicate && profileEntries.length >= layoutProfileLimit);
+    profileImportRename.disabled = locked || !stagedProfileImport || profileEntries.length >= layoutProfileLimit || !importName ||
+      profileEntries.some(item => item.name.toLocaleLowerCase() === importName.toLocaleLowerCase());
+    profileImportSkip.disabled = !stagedProfileImport;
+    profileImportApply.textContent = stagedDuplicate
+      ? text('覆盖同名并导入', 'Overwrite matching profile') : text('导入方案', 'Import profile');
     profileStatus.textContent = message || profileStatus.textContent || '';
     renderLayoutProfilePreview();
   }
@@ -288,14 +562,24 @@
     const next = currentProfileOwner();
     if (next === profileOwner) return;
     profileOwner = next;
+    loadLayout();
     profileSnapshot = undefined;
     profileEntries = [];
+    profileHistory = { undo: [], redo: [] };
+    profileHistorySnapshot = undefined;
+    profileHistoryBlocked = false;
+    stagedProfileImport = null;
     selectedProfileName = '';
     pendingProfileDelete = '';
     profileWriteBlocked = false;
     profileName.value = '';
+    if (profileJson) profileJson.value = '';
+    if (profileFile) profileFile.value = '';
     profileStatus.textContent = '';
-    if (next) readLayoutProfiles();
+    if (next) {
+      readLayoutProfiles();
+      readLayoutHistory();
+    }
     renderLayoutProfileControls();
   }
   function profileStorageUnchanged() {
@@ -321,7 +605,9 @@
   function persistLayoutOrder(order) {
     if (!validProfileOrder(order)) return false;
     try {
-      localStorage.setItem(layoutKey, JSON.stringify(order));
+      const serialized = JSON.stringify(order);
+      localStorage.setItem(currentLayoutKey(), serialized);
+      layoutSnapshot = serialized;
       widgetOrder = order.slice();
       return true;
     } catch { return false; }
@@ -329,7 +615,7 @@
   function writeLayoutProfiles(next, selectedName, message) {
     if (!profileStorageUnchanged()) return false;
     const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 1, profiles: next });
-    if (serialized.length > 8192 || parseLayoutProfiles(serialized) === null) {
+    if (utf8ByteLength(serialized) > layoutTransferByteLimit || parseLayoutProfiles(serialized) === null) {
       profileStatus.textContent = text('布局方案无效或超出本机容量限制；原存档未更改。', 'Layout profiles are invalid or exceed the local storage limit; the original was not changed.');
       return false;
     }
@@ -366,14 +652,172 @@
     if (!profileStorageUnchanged()) return;
     const selected = selectedProfile();
     if (!selected || !validProfileOrder(selected.order)) return;
-    if (!persistLayoutOrder(selected.order)) {
-      profileStatus.textContent = text('方案已读取，但无法保存当前看板顺序；本页未应用。', 'Profile was read, but the current dashboard order could not be saved; it was not applied.');
+    if (!profileHistoryUnchanged() || !layoutStorageUnchanged()) return;
+    const before = currentLayoutOrder();
+    const after = selected.order.slice();
+    const nextHistory = copyHistory(profileHistory);
+    if (before.some((id, index) => id !== after[index])) {
+      const lastUndo = nextHistory.undo.at(-1);
+      if (lastUndo && lastUndo.after.some((id, index) => id !== before[index])) nextHistory.undo = [];
+      nextHistory.undo = [...nextHistory.undo, { name: selected.name, before, after }].slice(-layoutHistoryLimit);
+      nextHistory.redo = [];
+    }
+    if (!persistLayoutAndHistory(after, nextHistory)) {
+      profileStatus.textContent = text('方案已读取，但无法保存当前看板或撤销记录；本页未应用。',
+        'Profile was read, but the current layout or history could not be saved; it was not applied.');
       return;
     }
     refresh();
     profileStatus.textContent = text(`已应用“${selected.name}”；只调整组件顺序，不更改数据筛选。`, `Applied “${selected.name}”; only widget order changed, not data filters.`);
     renderLayoutProfileControls();
+    profileApply?.focus?.({ preventScroll: true });
   }
+  function exportLayoutProfile() {
+    if (!profileStorageUnchanged()) return false;
+    const selected = selectedProfile();
+    if (!selected) {
+      profileStatus.textContent = text('请先选择要导出的布局方案。', 'Select a layout profile to export.');
+      return false;
+    }
+    const serialized = JSON.stringify({ schema: layoutTransferSchema, version: 1,
+      profile: { name: selected.name, order: selected.order.slice() } }, null, 2);
+    if (utf8ByteLength(serialized) > layoutTransferByteLimit) {
+      profileStatus.textContent = text('导出内容超出 8 KiB 上限；未生成文件。', 'Export exceeds the 8 KiB limit; no file was created.');
+      return false;
+    }
+    profileJson.value = serialized;
+    profileJson.focus?.({ preventScroll: true });
+    profileJson.select?.();
+    try {
+      if (typeof globalThis.Blob === 'function' && typeof globalThis.URL?.createObjectURL === 'function') {
+        const url = globalThis.URL.createObjectURL(new globalThis.Blob([serialized], { type: 'application/json' }));
+        const link = create('a'); link.href = url; link.download = 'subhub-dashboard-layout.json'; link.click?.();
+        globalThis.setTimeout?.(() => globalThis.URL.revokeObjectURL?.(url), 0);
+      }
+    } catch { }
+    profileStatus.textContent = text(`已导出“${selected.name}”布局 JSON；内容已填入文本框，可复制或下载。`,
+      `Exported layout JSON for “${selected.name}”; copy it from the text box or use the downloaded file.`);
+    return true;
+  }
+  function previewLayoutProfileImport() {
+    stagedProfileImport = null;
+    if (!profileStorageUnchanged()) { renderLayoutProfileControls(); return false; }
+    const imported = parseLayoutTransfer(profileJson.value);
+    if (!imported) {
+      profileStatus.textContent = text('JSON 无效、字段不受支持或超过 8 KiB；未更改任何方案。',
+        'JSON is invalid, contains unsupported fields, or exceeds 8 KiB; no profiles were changed.');
+      renderLayoutProfileControls();
+      return false;
+    }
+    stagedProfileImport = imported;
+    profileName.value = imported.name;
+    profileStatus.textContent = text(`已预览“${imported.name}”；确认覆盖、另存为新名称或跳过前不会写入。`,
+      `Previewing “${imported.name}”; nothing is written until you overwrite, rename, or skip.`);
+    renderLayoutProfileControls();
+    profileImportPreview.focus?.({ preventScroll: true });
+    return true;
+  }
+  function loadLayoutProfileFile() {
+    const file = profileFile?.files?.[0];
+    stagedProfileImport = null;
+    if (!profileStorageUnchanged()) { renderLayoutProfileControls(); return false; }
+    if (!file) {
+      profileStatus.textContent = text('请选择布局方案 JSON 文件。', 'Choose a layout profile JSON file.');
+      return false;
+    }
+    if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > layoutTransferByteLimit || typeof file.text !== 'function') {
+      profileStatus.textContent = text('文件超过 8 KiB 或无法读取；未更改任何方案。', 'File exceeds 8 KiB or cannot be read; no profiles were changed.');
+      profileFile.value = '';
+      renderLayoutProfileControls();
+      return false;
+    }
+    const owner = profileOwner;
+    Promise.resolve().then(() => file.text()).then(raw => {
+      if (owner !== profileOwner || owner !== currentProfileOwner()) {
+        profileFile.value = '';
+        profileJson.value = '';
+        stagedProfileImport = null;
+        profileStatus.textContent = text('账号已切换；已取消文件导入。', 'Account changed; file import was cancelled.');
+        renderLayoutProfileControls();
+        return;
+      }
+      if (typeof raw !== 'string' || utf8ByteLength(raw) > layoutTransferByteLimit) {
+        profileStatus.textContent = text('文件实际 UTF-8 内容超过 8 KiB；未更改任何方案。',
+          'The file content exceeds 8 KiB UTF-8; no profiles were changed.');
+        profileFile.value = '';
+        renderLayoutProfileControls();
+        return;
+      }
+      profileJson.value = raw;
+      profileFile.value = '';
+      previewLayoutProfileImport();
+    }).catch(() => {
+      profileStatus.textContent = text('无法读取布局方案文件；未更改任何方案。', 'Could not read the layout profile file; no profiles were changed.');
+      profileFile.value = '';
+      renderLayoutProfileControls();
+    });
+    return true;
+  }
+  function finishLayoutProfileImport(action) {
+    if (!stagedProfileImport) return false;
+    if (action === 'skip') {
+      const skipped = stagedProfileImport.name;
+      stagedProfileImport = null;
+      profileStatus.textContent = text(`已跳过“${skipped}”；本机方案未更改。`, `Skipped “${skipped}”; local profiles were not changed.`);
+      renderLayoutProfileControls();
+      profileImportSkip?.focus?.({ preventScroll: true });
+      return true;
+    }
+    if (!profileStorageUnchanged()) { renderLayoutProfileControls(); return false; }
+    const imported = stagedProfileImport;
+    const duplicateIndex = profileEntries.findIndex(item => item.name.toLocaleLowerCase() === imported.name.toLocaleLowerCase());
+    let name = imported.name;
+    let next = profileEntries.map(item => ({ name: item.name, order: item.order.slice() }));
+    if (action === 'overwrite') {
+      if (duplicateIndex >= 0) name = next[duplicateIndex].name;
+      else if (next.length >= layoutProfileLimit) {
+        profileStatus.textContent = text('本机方案已达 8 份上限；请先删除一份或选择同名覆盖。',
+          'The local profile limit of 8 is reached; delete a profile or overwrite a name match.');
+        return false;
+      }
+      const replacement = { name, order: imported.order.slice() };
+      if (duplicateIndex >= 0) next[duplicateIndex] = replacement;
+      else next.push(replacement);
+    } else if (action === 'rename') {
+      name = cleanProfileName(profileName.value);
+      if (!name) {
+        profileStatus.textContent = text('请输入 1–32 个可见字符作为新名称。', 'Enter a new name of 1–32 visible characters.');
+        return false;
+      }
+      if (next.some(item => item.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+        profileStatus.textContent = text('新名称与现有方案重复；请改名或选择覆盖/跳过。',
+          'The new name matches an existing profile; rename it or choose overwrite/skip.');
+        return false;
+      }
+      if (next.length >= layoutProfileLimit) {
+        profileStatus.textContent = text('本机方案已达 8 份上限；请先删除一份。', 'The local profile limit of 8 is reached; delete one first.');
+        return false;
+      }
+      next.push({ name, order: imported.order.slice() });
+    } else return false;
+    if (next.length > layoutProfileLimit) return false;
+    const selected = next.find(item => item.name === name);
+    const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 1, profiles: next });
+    if (!selected || utf8ByteLength(serialized) > layoutTransferByteLimit || parseLayoutProfiles(serialized) === null) {
+      profileStatus.textContent = text('导入结果超出本机容量或格式限制；原存档未更改。',
+        'The imported result exceeds local storage limits or has an invalid format; the archive was not changed.');
+      return false;
+    }
+    if (!writeLayoutProfiles(next, name, text(`已导入“${name}”布局方案。`, `Imported layout profile “${name}”.`))) return false;
+    stagedProfileImport = null;
+    profileJson.value = '';
+    profileName.value = name;
+    renderLayoutProfileControls();
+    profileImportApply?.focus?.({ preventScroll: true });
+    return true;
+  }
+  function undoLayoutProfile() { return applyLayoutHistory('undo'); }
+  function redoLayoutProfile() { return applyLayoutHistory('redo'); }
   function updateLayoutProfile() {
     if (!profileStorageUnchanged()) return;
     const selected = selectedProfile();
@@ -593,6 +1037,7 @@
 
   function render(data, filtered = false) {
     if (!content) return;
+    if (keyboardReorder) cancelKeyboardReorder();
     const activeElement = document.activeElement;
     const activeWidget = [...content.children].find(widget => widget.contains?.(activeElement));
     const focusedAction = activeWidget && activeElement?.dataset?.layoutMove
@@ -696,11 +1141,16 @@
 
   function clear() {
     if (!root) return;
+    if (keyboardReorder) cancelKeyboardReorder();
     content.replaceChildren(); content.setAttribute('aria-busy', 'false');
     status.textContent = ''; root.hidden = true;
     profileOwner = null;
     profileSnapshot = undefined;
     profileEntries = [];
+    profileHistory = { undo: [], redo: [] };
+    profileHistorySnapshot = undefined;
+    profileHistoryBlocked = false;
+    stagedProfileImport = null;
     selectedProfileName = '';
     pendingProfileDelete = '';
     profileWriteBlocked = false;
@@ -714,6 +1164,10 @@
       profileName.disabled = true;
       profileStatus.textContent = '';
       profileSave.disabled = profileApply.disabled = profileUpdate.disabled = profileDelete.disabled = true;
+      profileUndo.disabled = profileRedo.disabled = true;
+      profileJson.value = '';
+      profileFile.value = ''; profileFile.disabled = true;
+      profileExport.disabled = profileImportPreview.disabled = profileImportApply.disabled = profileImportRename.disabled = profileImportSkip.disabled = true;
       profileDelete.textContent = text('删除所选方案', 'Delete selected profile');
     }
   }
@@ -790,7 +1244,8 @@
       const action = create('button', text(chinese, english), 'btn btn-ghost btn-sm');
       action.type = 'button'; action.dataset.dashboardLayoutProfile = kind;
       action.addEventListener('click', kind === 'save' ? saveLayoutProfile : kind === 'apply' ? applyLayoutProfile :
-        kind === 'update' ? updateLayoutProfile : deleteLayoutProfile);
+        kind === 'update' ? updateLayoutProfile : kind === 'delete' ? deleteLayoutProfile :
+          kind === 'undo' ? undoLayoutProfile : redoLayoutProfile);
       profileControls.appendChild(action);
       return action;
     };
@@ -798,6 +1253,37 @@
     profileApply = profileAction('apply', '应用所选方案', 'Apply selected profile');
     profileUpdate = profileAction('update', '更新名称/顺序', 'Update name/order');
     profileDelete = profileAction('delete', '删除所选方案', 'Delete selected profile');
+    profileUndo = profileAction('undo', '撤销应用', 'Undo apply');
+    profileRedo = profileAction('redo', '重做应用', 'Redo apply');
+    const profileTransfer = create('section', undefined, 'panel-dashboard-v2-profile-transfer');
+    profileTransfer.appendChild(create('h3', text('JSON 导入 / 导出', 'JSON import / export')));
+    profileTransfer.appendChild(create('p', text('一次传输一份方案；导出不含账号、节点或来源数据。导入仅接受白名单字段和完整组件顺序，UTF-8 上限 8 KiB。',
+      'Transfer one profile at a time. Exports omit account, node, and source data. Imports accept only allowlisted fields and a complete widget order, up to 8 KiB UTF-8.')));
+    const profileJsonLabel = create('label', text('布局方案 JSON', 'Layout profile JSON'));
+    profileJson = create('textarea'); profileJson.rows = 8; profileJson.maxLength = layoutTransferByteLimit;
+    profileJson.dataset.dashboardLayoutProfile = 'json';
+    profileJson.setAttribute('aria-label', text('导入或复制布局方案 JSON', 'Paste or copy layout profile JSON'));
+    profileJsonLabel.appendChild(profileJson); profileTransfer.appendChild(profileJsonLabel);
+    const profileFileLabel = create('label', text('或选择 JSON 文件（最大 8 KiB）', 'Or choose a JSON file (maximum 8 KiB)'));
+    profileFile = create('input'); profileFile.type = 'file'; profileFile.accept = '.json,application/json';
+    profileFile.dataset.dashboardLayoutProfile = 'file';
+    profileFile.setAttribute('aria-label', text('选择仪表盘布局 JSON 文件', 'Choose dashboard layout JSON file'));
+    profileFile.addEventListener('change', loadLayoutProfileFile);
+    profileFileLabel.appendChild(profileFile); profileTransfer.appendChild(profileFileLabel);
+    const transferActions = create('div', undefined, 'panel-dashboard-v2-profile-transfer-actions');
+    const transferAction = (kind, chinese, english, callback) => {
+      const action = create('button', text(chinese, english), 'btn btn-ghost btn-sm');
+      action.type = 'button'; action.dataset.dashboardLayoutProfile = kind;
+      action.addEventListener('click', callback);
+      transferActions.appendChild(action);
+      return action;
+    };
+    profileExport = transferAction('export', '导出所选方案 JSON', 'Export selected profile JSON', exportLayoutProfile);
+    profileImportPreview = transferAction('import-preview', '预览导入差异', 'Preview import changes', previewLayoutProfileImport);
+    profileImportApply = transferAction('import-apply', '导入方案', 'Import profile', () => finishLayoutProfileImport('overwrite'));
+    profileImportRename = transferAction('import-rename', '以新名称导入', 'Import with a new name', () => finishLayoutProfileImport('rename'));
+    profileImportSkip = transferAction('import-skip', '跳过导入', 'Skip import', () => finishLayoutProfileImport('skip'));
+    profileTransfer.appendChild(transferActions);
     profilePreview = create('section', undefined, 'panel-dashboard-v2-profile-preview');
     profilePreview.dataset.dashboardLayoutProfile = 'preview';
     profilePreview.setAttribute('role', 'group');
@@ -818,7 +1304,7 @@
     profileStatus.dataset.dashboardLayoutProfile = 'status';
     profileStatus.setAttribute('role', 'status');
     profileStatus.setAttribute('aria-live', 'polite');
-    profilePanel.append(profileSummary, profileHelp, profileControls, profilePreview, profileStatus);
+    profilePanel.append(profileSummary, profileHelp, profileControls, profileTransfer, profilePreview, profileStatus);
     root.appendChild(profilePanel);
     refresh(); parent.appendChild(root); return root;
   }
