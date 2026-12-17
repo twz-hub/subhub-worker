@@ -275,12 +275,20 @@
 .source-card-history-review-favorite-controls label { display: grid; flex: 1 1 180px; gap: 4px; min-width: 0; color: var(--text-dim); }
 .source-card-history-review-favorite-controls :is(input, select, button) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
 .source-card-history-review-favorite-controls [role="status"] { flex: 1 1 100%; min-width: 0; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-history-review-transfer, .source-card-anomaly-template-transfer { display: grid; flex: 1 1 100%; gap: 6px; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-history-review-transfer p, .source-card-anomaly-template-transfer p { margin: 0; color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
+.source-card-history-review-transfer textarea, .source-card-anomaly-template-transfer textarea { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; min-height: 72px; resize: vertical; overflow-wrap: anywhere; }
+.source-card-history-review-transfer [role="region"], .source-card-anomaly-template-transfer [role="region"] { max-height: 220px; min-width: 0; overflow: auto; overflow-wrap: anywhere; }
+.source-card-history-review-transfer :is(input, select, button), .source-card-anomaly-template-transfer :is(input, select, button) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
 .source-card-history-review-filters, .source-card-history-anomaly-settings { display: grid; gap: 6px; min-width: 0; }
 .source-card-history-review-filter-controls, .source-card-history-anomaly-settings-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
 .source-card-history-anomaly-settings-controls label { display: grid; flex: 1 1 180px; gap: 3px; min-width: 0; }
 .source-card-history-anomaly-settings-controls :is(input, select, button) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
 .source-card-history-anomaly-settings-controls [role="status"] { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
 .source-card-history-archive-preview { flex: 1 1 100%; max-height: 240px; overflow: auto; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.source-card-history-archive-diff-controls { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.source-card-history-archive-diff-controls label { display: flex; flex: 1 1 100%; align-items: start; gap: 6px; min-width: 0; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-history-archive-diff-controls [role="status"] { flex: 1 1 100%; min-width: 0; margin: 0; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-preference-sync-preview { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
 .source-card-preference-sync-preview .is-changed { color: var(--text); font-weight: 650; }
 .source-card-share-registry [role="status"], .source-card-comparison-history [role="status"] { min-width: 0; color: var(--text); overflow-wrap: anywhere; }

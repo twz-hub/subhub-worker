@@ -11,11 +11,16 @@ function fixture() {
   function makeElement(tagName = 'div', id = '', className = '') {
     const element = {
       tagName: tagName.toUpperCase(), id, className, hidden: false, disabled: false, textContent: '',
-      attributes: {}, handlers: {}, children: [], parentElement: null,
+      attributes: {}, dataset: {}, handlers: {}, children: [], parentElement: null, value: '',
       setAttribute(name, value) { this.attributes[name] = String(value); },
       getAttribute(name) { return this.attributes[name] ?? null; },
+      hasAttribute(name) { return Object.hasOwn(this.attributes, name); },
       removeAttribute(name) { delete this.attributes[name]; },
-      addEventListener(name, handler) { this.handlers[name] = handler; },
+      addEventListener(name, handler) {
+        if (!this.handlers[name]) this.handlers[name] = [];
+        this.handlers[name].push(handler);
+      },
+      dispatch(name) { for (const handler of this.handlers[name] || []) handler({ currentTarget: this }); },
       closest(selector) {
         for (let current = this; current; current = current.parentElement) {
           if (selector === '.auth-form' && current.className === 'auth-form') return current;
@@ -27,6 +32,11 @@ function fixture() {
         child.parentElement = this;
         this.children.push(child);
         return child;
+      },
+      append(...children) { for (const child of children) this.appendChild(child); },
+      replaceChildren(...children) {
+        this.children = [];
+        for (const child of children) this.appendChild(child);
       },
       insertBefore(child, reference) {
         child.parentElement = this;
@@ -69,7 +79,7 @@ function fixture() {
   setup.hidden = true;
   const confirm = form.appendChild(makeElement('div', 'authConfirmRow'));
   confirm.hidden = true;
-  for (const id of ['authUsername', 'authPassword', 'authConfirmPassword', 'authGo', 'authErr', 'authCapsLock', 'authNotice']) {
+  for (const id of ['authSetupToken', 'authUsername', 'authPassword', 'authConfirmPassword', 'authGo', 'authErr', 'authCapsLock', 'authNotice']) {
     makeElement(id === 'authGo' ? 'button' : 'input', id);
   }
   elements.get('authErr').hidden = true;
@@ -94,8 +104,21 @@ test('authentication onboarding follows setup, login and registration paths with
   assert.match(view.guide().textContent, /首次部署需要先由站点所有者初始化管理员/);
   assert.equal(view.guide().getAttribute('role'), 'status');
   assert.equal(view.guide().getAttribute('aria-live'), 'polite');
-  assert.equal(view.dialog.getAttribute('aria-describedby'), 'authSub authFlowGuide');
+  assert.equal(view.dialog.getAttribute('aria-describedby'), 'authSub authFlowGuide authFlowProgressSummary');
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /登录进度 0\/2/);
+  assert.match(view.elements.get('authFlowProgressSteps').children[0].textContent, /当前步骤/);
   assert.equal(view.form.children.indexOf(view.guide()), view.form.children.indexOf(view.subtitle) + 1);
+
+  const username = view.elements.get('authUsername');
+  username.value = 'private-login-name';
+  username.dispatch('input');
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /登录进度 1\/2/);
+  const password = view.elements.get('authPassword');
+  password.value = 'private-login-password';
+  password.dispatch('input');
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /登录进度 2\/2/);
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /所有必填项已填写/);
+  assert.doesNotMatch(view.form.children.map(child => child.textContent).join(' '), /private-login-name|private-login-password/);
 
   view.register.setAttribute('aria-pressed', 'true');
   view.title.textContent = '创建账号';
@@ -105,7 +128,18 @@ test('authentication onboarding follows setup, login and registration paths with
   assert.match(view.guide().textContent, /注册会创建普通用户账号/);
   assert.match(view.guide().textContent, /管理员审核/);
   assert.match(view.guide().textContent, /12 至 256 位/);
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /注册进度 2\/3/);
+  view.elements.get('authConfirmPassword').value = 'private-registration-password';
+  view.elements.get('authConfirmPassword').dispatch('input');
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /注册进度 2\/3/);
+  view.elements.get('authPassword').value = 'private-registration-password';
+  view.elements.get('authPassword').dispatch('input');
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /注册进度 3\/3/);
+  assert.match(view.elements.get('authFlowProgressSteps').children[2].getAttribute('aria-current') || '', /^$/);
 
+  view.elements.get('authUsername').value = '';
+  view.elements.get('authPassword').value = '';
+  view.elements.get('authConfirmPassword').value = '';
   view.setup.hidden = false;
   view.title.textContent = '创建管理员';
   view.subtitle.textContent = '输入初始化令牌，设置管理员账号与密码';
@@ -113,12 +147,18 @@ test('authentication onboarding follows setup, login and registration paths with
   assert.match(view.guide().textContent, /首次初始化会创建管理员/);
   assert.match(view.guide().textContent, /不要向他人发送令牌或密码/);
   assert.doesNotMatch(view.guide().textContent, /private-token|secret-password/);
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /初始化进度 0\/3/);
+  view.elements.get('authSetupToken').value = 'private-token';
+  view.elements.get('authSetupToken').dispatch('input');
+  assert.match(view.elements.get('authFlowProgressSummary').textContent, /初始化进度 1\/3/);
+  assert.doesNotMatch(view.elements.get('authFlowProgressSummary').textContent, /private-token/);
 
   view.setup.hidden = true;
   view.register.setAttribute('aria-pressed', 'false');
   view.title.textContent = '欢迎回来';
   view.observers[0].flush();
   assert.match(view.guide().textContent, /使用已创建的账号登录/);
+  assert.equal(view.elements.get('authFlowProgressSteps').children.length, 2);
   assert.equal(view.form.children.filter(child => child.id === 'authFlowGuide').length, 1);
 });
 

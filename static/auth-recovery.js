@@ -77,8 +77,12 @@
     const setup = field('authSetupRow');
     const register = field('authModeRegister');
     const subtitle = field('authSub');
+    const username = field('authUsername');
+    const password = field('authPassword');
+    const confirm = field('authConfirmPassword');
+    const token = field('authSetupToken');
     const form = title?.closest('.auth-form');
-    if (!title || !setup || !register || !subtitle || !form) return;
+    if (!title || !setup || !register || !subtitle || !username || !password || !confirm || !form) return;
     let guide = field('authFlowGuide');
     if (!guide) {
       guide = document.createElement('p');
@@ -88,6 +92,26 @@
       guide.setAttribute('aria-live', 'polite');
       subtitle.parentElement.insertBefore(guide, subtitle.nextSibling);
     }
+    let progress = field('authFlowProgress');
+    if (!progress) {
+      progress = document.createElement('div');
+      progress.id = 'authFlowProgress';
+      progress.className = 'auth-flow-progress';
+      progress.setAttribute('aria-label', '认证引导进度');
+      const progressSummary = document.createElement('p');
+      progressSummary.id = 'authFlowProgressSummary';
+      progressSummary.className = 'hint';
+      progressSummary.setAttribute('role', 'status');
+      progressSummary.setAttribute('aria-live', 'polite');
+      progressSummary.setAttribute('aria-atomic', 'true');
+      const progressSteps = document.createElement('ol');
+      progressSteps.id = 'authFlowProgressSteps';
+      progressSteps.setAttribute('aria-label', '认证流程步骤');
+      progress.append(progressSummary, progressSteps);
+      guide.parentElement.insertBefore(progress, guide.nextSibling);
+    }
+    const progressSummary = field('authFlowProgressSummary');
+    const progressSteps = field('authFlowProgressSteps');
     const mode = !setup.hidden ? 'setup' : register.getAttribute('aria-pressed') === 'true' ? 'register' : 'login';
     const text = mode === 'setup'
       ? '首次初始化会创建管理员。请使用站点部署者安全提供的初始化令牌；不要向他人发送令牌或密码。'
@@ -95,14 +119,48 @@
         ? '注册会创建普通用户账号，访问权限可能需要管理员审核。密码需为 12 至 256 位，并与确认项一致。'
         : '使用已创建的账号登录。没有账号可切换到注册；首次部署需要先由站点所有者初始化管理员。';
     if (guide.textContent !== text) guide.textContent = text;
+    const usernameReady = Boolean(username.value?.trim());
+    const passwordReady = Boolean(password.value) && (mode !== 'register' || password.value.length >= 12 && password.value.length <= 256);
+    const steps = mode === 'setup'
+      ? [{ label: '填写初始化令牌', complete: Boolean(token?.value?.trim()) },
+        { label: '填写管理员用户名', complete: usernameReady }, { label: '设置管理员密码', complete: Boolean(password.value) }]
+      : mode === 'register'
+        ? [{ label: '填写用户名', complete: usernameReady }, { label: '设置 12 至 256 位密码', complete: passwordReady },
+          { label: '确认两次密码一致', complete: Boolean(confirm.value) && confirm.value === password.value }]
+        : [{ label: '填写用户名', complete: usernameReady }, { label: '填写密码', complete: Boolean(password.value) }];
+    const completed = steps.filter(step => step.complete).length;
+    const nextIndex = steps.findIndex(step => !step.complete);
+    const progressMode = `${mode}:${steps.length}`;
+    if (progress.dataset.mode !== progressMode || progressSteps.children.length !== steps.length) {
+      progress.dataset.mode = progressMode;
+      progressSteps.replaceChildren(...steps.map(() => document.createElement('li')));
+    }
+    steps.forEach((step, index) => {
+      const item = progressSteps.children[index];
+      const state = step.complete ? '已完成' : index === nextIndex ? '当前步骤' : '待填写';
+      const label = `${step.label} · ${state}`;
+      if (item.textContent !== label) item.textContent = label;
+      if (index === nextIndex) {
+        if (item.getAttribute('aria-current') !== 'step') item.setAttribute('aria-current', 'step');
+      } else if (item.hasAttribute?.('aria-current')) item.removeAttribute('aria-current');
+      if (item.dataset.progress !== state) item.dataset.progress = state;
+    });
+    const nextStep = nextIndex < 0 ? '所有必填项已填写，可以继续提交。' : `下一步：${steps[nextIndex].label}。`;
+    const summaryText = `${mode === 'setup' ? '初始化' : mode === 'register' ? '注册' : '登录'}进度 ${completed}/${steps.length}。${nextStep}只检查填写状态，不记录凭据。`;
+    if (progressSummary.textContent !== summaryText) progressSummary.textContent = summaryText;
     const dialog = title.closest('.auth-panel');
-    if (dialog) dialog.setAttribute('aria-describedby', [subtitle.id, guide.id].filter(Boolean).join(' '));
+    if (dialog) dialog.setAttribute('aria-describedby', [subtitle.id, guide.id, progressSummary.id].filter(Boolean).join(' '));
   }
 
   if (typeof globalThis.MutationObserver === 'function') {
     const observer = new MutationObserver(syncOnboardingGuide);
     observer.observe(field('authMask'), { subtree: true, childList: true, characterData: true,
-      attributes: true, attributeFilter: ['hidden', 'aria-pressed'] });
+      attributes: true, attributeFilter: ['hidden', 'aria-pressed', 'disabled'] });
+  }
+  for (const id of ['authSetupToken', 'authUsername', 'authPassword', 'authConfirmPassword']) {
+    const control = field(id);
+    if (!control) continue;
+    for (const eventName of ['input', 'change']) control.addEventListener(eventName, syncOnboardingGuide);
   }
   syncOnboardingGuide();
   globalThis.SubHubAuthRecovery = { failure, refresh };

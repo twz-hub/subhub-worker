@@ -2187,6 +2187,104 @@ test('health anomaly templates load drafts, persist per account and protect cros
   assert.equal(control('history-trend-anomaly-template').children.some(option => option.value === 'custom:外部规则'), true);
 });
 
+test('anomaly templates export portable files and import through conflict-safe validated previews', async () => {
+  const measured = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
+    unknown_sources: 0, health_percent: percent });
+  const entries = [50, 51, 49, 50, 100].map((percent, index) => savedHealthEntry(`传输样本${index}`,
+    new Date(Date.parse('2026-12-01T00:00:00.000Z') + index * 86400000).toISOString(), [
+      { group: '传输组', group_type: '自动', status: '已评估', current: measured(percent) },
+    ]));
+  const sender = healthManagementFixture(entries);
+  const senderControl = sender.control;
+  const senderDeviation = senderControl('history-trend-anomaly-minimum-deviation');
+  senderDeviation.value = '8';
+  senderDeviation.dispatch('input');
+  const senderName = senderControl('history-trend-anomaly-template-name');
+  senderName.value = '轮值规则';
+  senderName.dispatch('input');
+  senderControl('history-trend-anomaly-template-save').click();
+  senderControl('history-trend-anomaly-template-export').click();
+  const exportCode = senderControl('history-trend-anomaly-template-export-code').value;
+  const transfer = JSON.parse(exportCode);
+  assert.equal(transfer.schema, 'subhub.group-health-history-anomaly-template-transfer.v1');
+  assert.deepEqual(transfer.entries, [{ name: '轮值规则', settings: {
+    minimumSamples: 5, minimumDeviation: 8, modifiedMadScore: 3.5, iqrMultiplier: 1.5,
+  } }]);
+  assert.equal(JSON.parse(await sender.view.files.at(-1).blob.text()).entries[0].name, '轮值规则');
+  assert.doesNotMatch(exportCode, /传输组|传输样本|alice|management-private-source/);
+
+  const historyKey = sender.historyKey;
+  const settingsKey = `${historyKey}.anomaly-settings.v1`;
+  const templatesKey = `${settingsKey}.templates.v1`;
+  const existing = { name: '轮值规则', settings: {
+    minimumSamples: 5, minimumDeviation: 4, modifiedMadScore: 3, iqrMultiplier: 1.5,
+  } };
+  const receiver = healthManagementFixture(entries, [], { extraStorage: [[templatesKey,
+    JSON.stringify({ schema: 'subhub.group-health-history-anomaly-templates.v1', entries: [existing] })]] });
+  const receive = receiver.control;
+  const file = receive('history-trend-anomaly-template-file');
+  file.files = [{ size: Buffer.byteLength(exportCode), async text() { return exportCode; } }];
+  file.dispatch('change');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(receive('history-trend-anomaly-template-import').value, exportCode);
+
+  const input = receive('history-trend-anomaly-template-import');
+  const conflict = receive('history-trend-anomaly-template-conflict');
+  const preview = receive('history-trend-anomaly-template-preview');
+  const apply = receive('history-trend-anomaly-template-import-apply');
+  preview.click();
+  assert.match(receive('history-trend-anomaly-template-preview-result').textContent, /新增 0 · 替换 0 · 保留本机 1/);
+  assert.equal(apply.disabled, true);
+  conflict.value = 'replace';
+  conflict.dispatch('change');
+  preview.click();
+  assert.match(receive('history-trend-anomaly-template-preview-result').textContent, /新增 0 · 替换 1 · 保留本机 0/);
+  assert.equal(apply.disabled, false);
+  apply.click();
+  assert.equal(JSON.parse(receiver.storage.get(templatesKey)).entries[0].settings.minimumDeviation, 8);
+  assert.equal(receive('history-trend-anomaly-minimum-deviation').value, '5',
+    'import stores a template without applying its threshold values');
+  assert.equal(receiver.storage.has(settingsKey), false);
+  assert.match(receive('history-trend-anomaly-template-transfer-status').textContent, /载入为草稿/);
+
+  const invalid = { ...transfer, account_id: 'alice' };
+  input.value = JSON.stringify(invalid);
+  input.dispatch('input');
+  preview.click();
+  assert.match(receive('history-trend-anomaly-template-transfer-status').textContent, /无效/);
+  assert.equal(apply.disabled, true);
+  assert.equal(JSON.parse(receiver.storage.get(templatesKey)).entries[0].settings.minimumDeviation, 8);
+  assert.equal(receiver.writes.filter(key => key === settingsKey).length, 0);
+});
+
+test('anomaly template file reads cannot replace newer pasted input or a later file selection', async () => {
+  const fixture = healthManagementFixture([]);
+  const control = fixture.control;
+  const file = control('history-trend-anomaly-template-file');
+  const input = control('history-trend-anomaly-template-import');
+  let resolveFirst;
+  file.files = [{ size: 12, text: () => new Promise(resolve => { resolveFirst = resolve; }) }];
+  file.dispatch('change');
+  input.value = '{"manual":"newer"}';
+  input.dispatch('input');
+  resolveFirst('{"file":"stale"}');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(input.value, '{"manual":"newer"}', 'typing while a file read is pending invalidates its result');
+
+  let resolveOlder;
+  let resolveNewer;
+  file.files = [{ size: 11, text: () => new Promise(resolve => { resolveOlder = resolve; }) }];
+  file.dispatch('change');
+  file.files = [{ size: 12, text: () => new Promise(resolve => { resolveNewer = resolve; }) }];
+  file.dispatch('change');
+  resolveNewer('{"file":"newer selection"}');
+  await new Promise(resolve => setImmediate(resolve));
+  resolveOlder('{"file":"older selection"}');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(input.value, '{"file":"newer selection"}', 'a late earlier file cannot overwrite the latest selection');
+  assert.match(control('history-trend-anomaly-template-transfer-status').textContent, /文件已载入编辑区/);
+});
+
 test('anomaly sample-count, MAD-score and IQR settings each affect classification', () => {
   const measured = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
     unknown_sources: 0, health_percent: percent });
@@ -7234,6 +7332,89 @@ test('history review favorites preserve account-local pair and filters with conf
   assert.equal(fixture.storage.get(fixture.historyKey), historyBefore, 'favorite edits never mutate saved history');
 });
 
+test('review favorite share packages require privacy review and merge only after a reference-safe preview', () => {
+  const evaluated = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
+    unknown_sources: 0, health_percent: percent });
+  const baseline = savedHealthEntry('可分享基准', '2026-12-10T00:00:00.000Z', [
+    { group: '共同组', group_type: '自动', status: '已评估', current: evaluated(50) },
+  ]);
+  const target = savedHealthEntry('可分享目标', '2026-12-11T00:00:00.000Z', [
+    { group: '共同组', group_type: '自动', status: '已评估', current: evaluated(70) },
+  ]);
+  const sender = healthManagementFixture([baseline, target]);
+  const senderControl = sender.control;
+  senderControl('comparison-history-baseline').value = baseline.name;
+  senderControl('comparison-history-target').value = target.name;
+  senderControl('comparison-history-compare').click();
+  const search = senderControl('comparison-history-review-search');
+  search.value = '共同组';
+  search.dispatch('input');
+  const name = senderControl('comparison-history-review-favorite-name');
+  name.value = '团队复盘';
+  name.dispatch('input');
+  senderControl('comparison-history-review-favorite-save').click();
+  const acknowledge = senderControl('comparison-history-review-favorite-share-review');
+  const share = senderControl('comparison-history-review-favorite-share');
+  assert.equal(share.disabled, true);
+  acknowledge.checked = true;
+  acknowledge.dispatch('change');
+  share.click();
+  const code = senderControl('comparison-history-review-favorite-share-code').value;
+  const packageData = JSON.parse(code);
+  assert.equal(packageData.schema, 'subhub.group-health-history-review-favorites-share.v1');
+  assert.equal(packageData.entries[0].filters.query, '共同组');
+  assert.doesNotMatch(code, /management-private-source|private\.example|healthy_sources|health_percent|alice/);
+
+  const nextFavoriteName = senderControl('comparison-history-review-favorite-name');
+  nextFavoriteName.value = '后续收藏';
+  nextFavoriteName.dispatch('input');
+  senderControl('comparison-history-review-favorite-save').click();
+  assert.equal(acknowledge.checked, false, 'changing favorites invalidates the previous privacy acknowledgement');
+  assert.equal(senderControl('comparison-history-review-favorite-share-code').value, '', 'old share text is cleared after a favorite mutation');
+  assert.equal(share.disabled, true);
+
+  const receiver = healthManagementFixture([baseline, target]);
+  const receive = receiver.control;
+  receive('comparison-history-baseline').value = baseline.name;
+  receive('comparison-history-target').value = target.name;
+  receive('comparison-history-compare').click();
+  receive('comparison-history-review-search').value = '本机条件';
+  receive('comparison-history-review-search').dispatch('input');
+  receive('comparison-history-review-favorite-name').value = '团队复盘';
+  receive('comparison-history-review-favorite-name').dispatch('input');
+  receive('comparison-history-review-favorite-save').click();
+  const imported = receive('comparison-history-review-favorite-import');
+  imported.value = code;
+  imported.dispatch('input');
+  const preview = receive('comparison-history-review-favorite-import-preview');
+  const apply = receive('comparison-history-review-favorite-import-apply');
+  preview.click();
+  assert.match(receive('comparison-history-review-favorite-import-preview-result').textContent, /新增 0 · 替换 0 · 保留本机 1/);
+  assert.equal(apply.disabled, true, 'keeping an identical local name does not cause a write');
+  const conflict = receive('comparison-history-review-favorite-import-conflict');
+  conflict.value = 'replace';
+  conflict.dispatch('change');
+  preview.click();
+  assert.match(receive('comparison-history-review-favorite-import-preview-result').textContent, /新增 0 · 替换 1 · 保留本机 0/);
+  assert.equal(apply.disabled, false);
+  apply.click();
+  const favoritesKey = `${receiver.historyKey}.review-favorites.v1`;
+  const stored = JSON.parse(receiver.storage.get(favoritesKey));
+  assert.equal(stored.entries[0].filters.query, '共同组');
+  assert.match(receive('comparison-history-review-transfer-status').textContent, /需载入对应历史后手动应用/);
+  assert.equal(receiver.writes.filter(key => key === receiver.historyKey).length, 0,
+    'imported favorites never write or replace health history');
+
+  const missingHistory = healthManagementFixture([baseline]);
+  const missingControl = missingHistory.control;
+  missingControl('comparison-history-review-favorite-import').value = code;
+  missingControl('comparison-history-review-favorite-import').dispatch('input');
+  missingControl('comparison-history-review-favorite-import-preview').click();
+  assert.match(missingControl('comparison-history-review-transfer-status').textContent, /先导入对应历史归档/);
+  assert.equal(missingControl('comparison-history-review-favorite-import-apply').disabled, true);
+  assert.equal(missingHistory.writes.length, 0);
+});
+
 test('full history archive export requires review and contains only validated local history data', async () => {
   const group = { group: '敏感组名', group_type: '自动', status: '已评估',
     current: { status: '已评估', healthy_sources: 1, assessed_sources: 1, unknown_sources: 0, health_percent: 100 } };
@@ -7327,6 +7508,52 @@ test('history archive import validates and previews merge choices before one sna
   previewArchive();
   assert.match(control('comparison-history-archive-status').textContent, /校验失败/);
   assert.equal(fixture.storage.get(fixture.historyKey), externalSnapshot);
+});
+
+test('history archive diff exports only the current preview after explicit privacy review', async () => {
+  const evaluated = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
+    unknown_sources: 0, health_percent: percent });
+  const local = savedHealthEntry('History', '2026-12-01T00:00:00.000Z', [
+    { group: '本机组', group_type: '自动', status: '已评估', current: evaluated(40) },
+  ]);
+  const incoming = savedHealthEntry('history', '2026-12-02T00:00:00.000Z', [
+    { group: '=共享组', group_type: '自动', status: '已评估', current: evaluated(80) },
+  ]);
+  const archive = { schema: 'subhub.group-health-comparison-history-archive.v1', version: 1,
+    exported_at_utc: '2026-12-17T00:00:00.000Z', entries: [incoming] };
+  const fixture = healthManagementFixture([local]);
+  const control = fixture.control;
+  const input = control('comparison-history-archive-input');
+  input.value = JSON.stringify(archive);
+  input.dispatch('input');
+  control('comparison-history-archive-preview').click();
+  const acknowledge = control('comparison-history-archive-diff-review');
+  const json = control('comparison-history-archive-diff-json');
+  const csv = control('comparison-history-archive-diff-csv');
+  assert.equal(json.disabled, true);
+  acknowledge.checked = true;
+  acknowledge.dispatch('change');
+  assert.equal(json.disabled, false, 'diff export can inspect a valid keep-local preview without importing it');
+  json.click();
+  const report = JSON.parse(await fixture.view.files.at(-1).blob.text());
+  assert.equal(report.schema, 'subhub.group-health-comparison-history-diff.v1');
+  assert.deepEqual(report.counts, { added: 0, replaced: 0, kept: 1 });
+  assert.equal(report.decisions[0].name, 'history');
+  assert.ok(report.decisions[0].changes.some(change => change.includes('历史名称：History → history')));
+  assert.ok(report.decisions[0].changes.some(change => change.includes('本机组')));
+  assert.ok(report.decisions[0].changes.some(change => change.includes('=共享组')));
+  assert.doesNotMatch(JSON.stringify(report), /management-private-source|private\.example|healthy_sources|account_id/);
+  csv.click();
+  const text = (await fixture.view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
+  assert.match(text, /^archive_decision,history_name,change_index,change/);
+  assert.match(text, /新增组：=共享组/);
+
+  input.value = '{"invalid":true}';
+  input.dispatch('input');
+  assert.equal(acknowledge.checked, false);
+  assert.equal(json.disabled, true, 'editing the archive invalidates both preview and privacy acknowledgement');
+  assert.equal(fixture.writes.filter(key => key === fixture.historyKey).length, 0,
+    'diff downloads never mutate the history snapshot');
 });
 
 test('history archive byte validation rejects multibyte text over the UTF-8 cap without writing', () => {
