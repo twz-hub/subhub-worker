@@ -39,8 +39,9 @@ test('matrix classifies every composed route with a bounded default for future r
   assert.equal(apiRateLimitClass('GET', '/api/v1/audit/trends/profiles/compare'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/nodes/import/statistics'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/v1/nodes/import/statistics'), 'heavy');
-  assert.equal(apiRateLimitClass('GET', '/api/health/alerts'), 'heavy');
-  assert.equal(apiRateLimitClass('POST', '/api/health/alerts/preview'), 'heavy');
+  assert.equal(apiRateLimitClass('GET', '/api/health/alerts'), 'alert_match');
+  assert.equal(apiRateLimitClass('GET', '/api/v1/health/alerts'), 'alert_match');
+  assert.equal(apiRateLimitClass('POST', '/api/health/alerts/preview'), 'alert_match');
   assert.equal(apiRateLimitClass('POST', '/api/backups/refresh'), 'heavy');
   for (const prefix of ['/api', '/api/v1']) {
     assert.equal(apiRateLimitClass('GET', `${prefix}/ops/consistency-audit`), 'heavy');
@@ -77,6 +78,25 @@ test('persisted owner/global budgets are isolated by class, bounded and reset by
   for (let index = 0; index < API_RATE_LIMITS.public_read.global; index++) global = admitApiRequest(global, 'GET', '/api/me', '', current).state;
   assert.equal(admitApiRequest(global, 'GET', '/api/me', '', current).retrySeconds, 60);
   assert.equal(admitApiRequest(global, 'POST', '/api/login', '', current).retrySeconds, 0);
+});
+
+test('live subscription matching has a dedicated conservative persisted per-account and global budget', () => {
+  let state = normalizeApiRateLimits(undefined, current);
+  for (let count = 0; count < API_RATE_LIMITS.alert_match.owner; count++) {
+    state = admitApiRequest(state, 'GET', '/api/health/alerts', owner, current).state;
+  }
+  const limited = admitApiRequest(state, 'GET', '/api/v1/health/alerts', owner, current + 1000);
+  assert.equal(limited.retrySeconds, 59);
+  assert.equal(limited.state.owners[0].windows.alert_match?.count, API_RATE_LIMITS.alert_match.owner);
+  assert.equal(admitApiRequest(limited.state, 'GET', '/api/health/trends', owner, current + 1000).retrySeconds, 0);
+  let anonymous = normalizeApiRateLimits(undefined, current);
+  for (let count = 0; count < API_RATE_LIMITS.alert_match.global; count++) {
+    anonymous = admitApiRequest(anonymous, 'GET', '/api/health/alerts', '', current).state;
+  }
+  assert.equal(admitApiRequest(anonymous, 'GET', '/api/health/alerts', '', current + 1000).retrySeconds, 59);
+  const report = apiRateLimitView(state, current + 1000).classes.find(item => item.category === 'alert_match');
+  assert.deepEqual({ limit: report?.limit, perOwnerLimit: report?.perOwnerLimit, count: report?.count },
+    { limit: 120, perOwnerLimit: 12, count: 12 });
 });
 
 test('rate limit view explains fixed fairness eligibility thresholds without owner data', () => {

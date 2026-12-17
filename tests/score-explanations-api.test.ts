@@ -130,6 +130,27 @@ test('score GET is read-only and explicit snapshots survive DO restart with hour
   assert.equal(view.changes(), before);
 });
 
+test('snapshot comparison export is admin-only, evidence-backed and carries attachment integrity headers', async context => {
+  const view = fixture(context);
+  const now = Date.now();
+  const snapshot = (at: number, successes: number) => ({ nodeId: 'node-a', score: Math.round(successes * 100 / 4),
+    samples: 4, successes, failures: 4 - successes, coverage: 'measured', at, observedThrough: at - 1000, windowDays: 7 });
+  const snapshots = [snapshot(now - 2 * 3_600_000, 2), snapshot(now - 3_600_000, 3)];
+  view.stored.set('score-snapshots', { version: 1, snapshots });
+  const coordinator = view.restart(), path = '/api/health/scores/snapshot-comparison?ids=node-a&days=7&format=csv';
+  assert.equal((await coordinator.fetch(view.request(path))).status, 401);
+  assert.equal((await coordinator.fetch(view.request(path, undefined, 'reader'))).status, 403);
+  const before = JSON.stringify(view.stored.get('score-snapshots'));
+  const response = await coordinator.fetch(view.request(path, undefined, 'admin'));
+  assert.equal(response.status, 200, await response.clone().text());
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.equal(response.headers.get('X-Subhub-Score-Snapshot-Comparison-SHA256'), createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(response.headers.get('X-Subhub-Score-Snapshot-Comparison-Bytes'), String(bytes.length));
+  assert.match(bytes.toString(), /success_rate_delta_percentage_points/);
+  assert.equal(JSON.stringify(view.stored.get('score-snapshots')), before);
+  assert.equal((await coordinator.fetch(view.request('/api/health/scores/snapshot-comparison?days=3', undefined, 'admin'))).status, 400);
+});
+
 test('snapshot retention previews exact age/per-node cleanup and rejects stale apply fingerprints', async context => {
   const view = fixture(context);
   const now = Date.now();
@@ -185,6 +206,8 @@ test('retention audit and alert subscriptions persist atomically across Durable 
   assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
   const preview = await previewResponse.json() as any;
   assert.deepEqual([preview.expectedSequence, preview.currentEntries, preview.entriesToPrune], [2, 2, 1]);
+  assert.deepEqual([preview.simulation.mode, preview.simulation.proposedMaxAgeDays,
+    preview.simulation.points.length, preview.simulation.points[0].newlyExpiredEntries], ['existing_entries_only', 1, 31, 1]);
   const updated = await call('/api/audit/retention-policy', { expectedRevision: 0, maxAgeDays: 1,
     expectedSequence: preview.expectedSequence, expectedPrunedEntries: preview.entriesToPrune, confirmed: true });
   assert.equal(updated.status, 200, await updated.clone().text());
@@ -229,7 +252,320 @@ test('retention audit and alert subscriptions persist atomically across Durable 
   assert.equal(exportResponse.headers.get('X-Subhub-Alert-Subscription-Audit-SHA256'), createHash('sha256').update(bytes).digest('hex'));
   assert.equal(exportResponse.headers.get('X-Subhub-Alert-Subscription-Audit-Bytes'), String(bytes.length));
   assert.equal(exportResponse.headers.get('X-Subhub-Alert-Subscription-Audit-Sequence'), '2');
+  assert.match(exportResponse.headers.get('X-Subhub-Audit-Signature') || '', /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(exportResponse.headers.get('X-Subhub-Audit-Filename'), 'alert-subscription-match-audit.csv');
   assert.match(bytes.toString(), /matched_subscription_ids/);
+});
+
+test('template rollback preview is read-only, apply is transactional and stale or overbroad plans fail closed', async context => {
+  const view = fixture(context);
+  let coordinator = view.restart();
+  const call = (path: string, body?: unknown, account = 'admin') => coordinator.fetch(view.request(path, body, account));
+  const create = await call('/api/audit/export-templates', { action: 'create', expectedStateRevision: 0,
+    id: 'weekly', name: 'Weekly', filters: { statusClass: '5xx' },
+    output: { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false } });
+  assert.equal(create.status, 200, await create.clone().text());
+  const update = await call('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'weekly', name: 'Current', filters: { statusClass: '4xx' } });
+  assert.equal(update.status, 200, await update.clone().text());
+  const query = '/api/audit/export-templates/rollback-preview?id=weekly&targetRevision=1&fields=name,filters';
+  assert.equal((await call(query, undefined, '')).status, 401);
+  assert.equal((await call(query, undefined, 'reader')).status, 403);
+  const previewResponse = await call(query);
+  assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.dryRun, true);
+  assert.deepEqual(preview.fields, ['name', 'filters']);
+  assert.equal(preview.changes.length, 2);
+  assert.equal(JSON.stringify(view.stored.get('audit-export-templates')).includes('Current'), true);
+  const apply = { action: 'apply', id: 'weekly', targetRevision: 1, fields: preview.fields,
+    fingerprint: preview.fingerprint, confirmed: true };
+  assert.equal((await call('/api/audit/export-templates/rollback', { ...apply, confirmed: false })).status, 400);
+  const applied = await call('/api/audit/export-templates/rollback', apply);
+  assert.equal(applied.status, 200, await applied.clone().text());
+  const result = await applied.json() as any;
+  assert.equal(result.newRevision, 3);
+  assert.equal(result.template.name, 'Weekly');
+  assert.equal(result.template.filters.statusClass, '5xx');
+  coordinator = view.restart();
+  assert.equal((await coordinator.fetch(view.request('/api/audit/export-templates/rollback', apply, 'admin'))).status, 409);
+
+  const createShared = await call('/api/audit/export-templates', { action: 'create', expectedStateRevision: 3,
+    id: 'access', name: 'Access', access: 'authenticated-summary',
+    output: { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false } });
+  assert.equal(createShared.status, 200, await createShared.clone().text());
+  const revoke = await call('/api/audit/export-templates', { action: 'update', expectedStateRevision: 4,
+    expectedRevision: 1, id: 'access', access: 'admin' });
+  assert.equal(revoke.status, 200, await revoke.clone().text());
+  const accessQuery = '/api/audit/export-templates/rollback-preview?id=access&targetRevision=1&fields=access';
+  const accessPlan = await (await call(accessQuery)).json() as any;
+  assert.equal(accessPlan.expandsAccess, true);
+  const restoreAccess = { action: 'apply', id: 'access', targetRevision: 1, fields: ['access'],
+    fingerprint: accessPlan.fingerprint, confirmed: true };
+  assert.equal((await call('/api/audit/export-templates/rollback', restoreAccess)).status, 403);
+  assert.equal((await call('/api/audit/export-templates/rollback', { ...restoreAccess, allowAccessExpansion: true })).status, 200);
+});
+
+test('retention ledger checksum survives restart and invalid data blocks reads, exports and policy commits', async context => {
+  const view = fixture(context);
+  let coordinator = view.restart();
+  const endpoint = '/api/audit/retention-policy';
+  const verify = `${endpoint}/audit/verify`;
+  const call = (path: string, data?: unknown) => coordinator.fetch(view.request(path, data, 'admin'));
+  const update = async (maxAgeDays: number) => {
+    const preview = await (await call(`${endpoint}?maxAgeDays=${maxAgeDays}`)).json() as any;
+    return call(endpoint, { expectedRevision: preview.policy.revision, maxAgeDays, expectedSequence: preview.expectedSequence,
+      expectedPrunedEntries: preview.entriesToPrune, confirmed: true });
+  };
+  assert.equal((await coordinator.fetch(view.request(verify))).status, 401);
+  assert.equal((await coordinator.fetch(view.request(verify, undefined, 'reader'))).status, 403);
+  assert.equal((await call(`${verify}?extra=1`)).status, 400);
+  assert.equal((await (await call(verify)).json() as any).integrity, 'empty');
+  assert.equal((await update(3)).status, 200);
+  assert.equal((await update(1)).status, 200);
+  coordinator = view.restart();
+  const checked = await (await call(verify)).json() as any;
+  assert.equal(checked.integrity, 'verified');
+  assert.equal(checked.sha256, view.stored.get('audit-retention-history-sha256'));
+  assert.equal(checked.sequence, 2);
+  const history = view.stored.get('audit-retention-history') as any;
+  history.entries[0].at--;
+  const damaged = structuredClone(history);
+  coordinator = view.restart();
+  const result = await (await call(verify)).json() as any;
+  assert.equal(result.issue, 'CHECKSUM_MISMATCH');
+  for (const path of [`${endpoint}/audit`, `${endpoint}/audit/export`]) {
+    const response = await (await call(path)).json() as any;
+    assert.equal(response.degraded, true);
+    assert.deepEqual(response.entries, []);
+  }
+  assert.equal((await update(7)).status, 503);
+  assert.equal((view.stored.get('audit-retention-policy') as any).revision, 2);
+  assert.deepEqual(view.stored.get('audit-retention-history'), damaged);
+  assert.equal(view.stored.get('audit-retention-history-sha256'), checked.sha256);
+});
+
+test('retention ledger repair restores only the latest verified policy checkpoint transactionally', async context => {
+  const view = fixture(context);
+  let coordinator = view.restart();
+  const endpoint = '/api/audit/retention-policy';
+  const call = (path: string, data?: unknown, account = 'admin') => coordinator.fetch(view.request(path, data, account));
+  const update = async (maxAgeDays: number) => {
+    const preview = await (await call(`${endpoint}?maxAgeDays=${maxAgeDays}`)).json() as any;
+    return call(endpoint, { expectedRevision: preview.policy.revision, maxAgeDays, expectedSequence: preview.expectedSequence,
+      expectedPrunedEntries: preview.entriesToPrune, confirmed: true });
+  };
+  assert.equal((await update(3)).status, 200);
+  assert.equal((await update(1)).status, 200);
+  const checkpoint = structuredClone(view.stored.get('audit-retention-history-checkpoint'));
+  assert.equal((checkpoint as any).policyRevision, 2);
+  const primary = view.stored.get('audit-retention-history') as any;
+  primary.entries[0].at--;
+  coordinator = view.restart();
+  assert.equal((await call('/api/audit/retention-policy/audit/repair-preview', undefined, 'reader')).status, 403);
+  const previewResponse = await call('/api/audit/retention-policy/audit/repair-preview');
+  assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.repairable, true);
+  assert.equal(preview.reason, 'VERIFIED_CHECKPOINT_AVAILABLE');
+  const before = structuredClone(view.stored.get('audit-retention-policy'));
+  const repaired = await call('/api/audit/retention-policy/audit/repair', { expectedPolicyRevision: preview.expectedPolicyRevision,
+    fingerprint: preview.fingerprint, confirmed: true });
+  assert.equal(repaired.status, 200, await repaired.clone().text());
+  assert.deepEqual(view.stored.get('audit-retention-history'), (checkpoint as any).ledger);
+  assert.equal(view.stored.get('audit-retention-history-sha256'), (checkpoint as any).checksum);
+  assert.deepEqual(view.stored.get('audit-retention-policy'), before);
+  coordinator = view.restart();
+  assert.equal((await (await call('/api/audit/retention-policy/audit/verify')).json() as any).integrity, 'verified');
+});
+
+test('template CRUD and rollback atomically populate a private field-level audit with queryable exports', async context => {
+  const view = fixture(context);
+  const coordinator = view.restart();
+  const call = (path: string, body?: unknown, account = 'admin') => coordinator.fetch(view.request(path, body, account));
+  assert.equal((await call('/api/audit/export-templates/audit', undefined, 'reader')).status, 403);
+  const create = await call('/api/audit/export-templates', { action: 'create', expectedStateRevision: 0,
+    id: 'weekly', name: 'Weekly', filters: { statusClass: '5xx' },
+    output: { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false } });
+  assert.equal(create.status, 200, await create.clone().text());
+  await call('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1, expectedRevision: 1,
+    id: 'weekly', name: 'Private name', filters: { statusClass: '4xx' }, access: 'authenticated-summary' });
+  const preview = await (await call('/api/audit/export-templates/rollback-preview?id=weekly&targetRevision=1&fields=name,filters'))
+    .json() as any;
+  const rollback = await call('/api/audit/export-templates/rollback', { action: 'apply', id: 'weekly', targetRevision: 1,
+    fields: preview.fields, fingerprint: preview.fingerprint, confirmed: true });
+  assert.equal(rollback.status, 200, await rollback.clone().text());
+  const audit = await (await call('/api/audit/export-templates/audit?templateId=weekly&limit=10')).json() as any;
+  assert.deepEqual(audit.entries.map((entry: any) => entry.action), ['rollback', 'update', 'create']);
+  assert.deepEqual(audit.entries[0].changedFields, ['name', 'filters']);
+  assert.deepEqual([audit.entries[1].accessBefore, audit.entries[1].accessAfter], ['admin', 'authenticated-summary']);
+  assert.deepEqual([audit.entries[2].accessBefore, audit.entries[2].accessAfter], [null, 'admin']);
+  assert.doesNotMatch(JSON.stringify(audit), /Private name|Weekly/);
+  const exported = await call('/api/audit/export-templates/audit/export?format=csv');
+  assert.equal(exported.status, 200);
+  assert.match(exported.headers.get('X-Subhub-Audit-Signature') || '', /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(exported.headers.get('X-Subhub-Audit-Filename'), 'audit-export-template-audit.csv');
+  assert.match(exported.headers.get('X-Subhub-Audit-Template-Audit-SHA256') || '', /^[a-f0-9]{64}$/);
+  assert.match(await exported.text(), /template_id/);
+  assert.equal((view.stored.get('audit-export-template-audit') as any).sequence, 3);
+});
+
+test('rate limit capture/export and score delta alert rule evaluation persist DO state', async context => {
+  const view = fixture(context);
+  const now = Date.now();
+  const snapshot = (at: number, score: number) => ({ nodeId: 'node-a', score, samples: 10, successes: score / 10,
+    failures: 10 - score / 10, coverage: 'measured', at, observedThrough: at - 1000, windowDays: 7 });
+  view.stored.set('score-snapshots', { version: 1, snapshots: [snapshot(now - 2 * 3_600_000, 90), snapshot(now - 3_600_000, 60)] });
+  let coordinator = view.restart();
+  const call = (path: string, body?: unknown, account = 'admin') => coordinator.fetch(view.request(path, body, account));
+  assert.equal((await call('/api/rate-limits/report', undefined, 'reader')).status, 403);
+  const captured = await call('/api/rate-limits/report', { action: 'capture', confirmed: true, expectedSequence: 0 });
+  assert.equal(captured.status, 200, await captured.clone().text());
+  assert.equal((await call('/api/rate-limits/report?category=alert_match')).status, 200);
+  assert.equal((await call('/api/rate-limits/report/trends?category=alert_match&bucketMinutes=15', undefined, 'reader')).status, 403);
+  const trendResponse = await call('/api/rate-limits/report/trends?category=alert_match&bucketMinutes=15');
+  assert.equal(trendResponse.status, 200, await trendResponse.clone().text());
+  const trend = await trendResponse.json() as any;
+  assert.equal(trend.scope, 'api_rate_limit_capture_trends');
+  assert.equal(trend.sampleCount, 1);
+  assert.equal(trend.categories[0].buckets[0].sampleCount, 1);
+  const download = await call('/api/rate-limits/report/export?format=csv&category=alert_match');
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('X-Subhub-Rate-Limit-Report-SHA256') || '', /^[a-f0-9]{64}$/);
+  assert.match(await download.text(), /report_id/);
+
+  const config = { enabled: true, rules: [{ id: 'quality-drop', metric: 'score-drop', windowDays: 7,
+    threshold: 20, recoveryThreshold: 5, minSamples: 3, maxAgeHours: 24, maxGapHours: 24, suppressSeconds: 300 }] };
+  assert.equal((await call('/api/health/scores/snapshot-delta-alerts', { action: 'configure', expectedRevision: 0, config })).status, 200);
+  const evaluated = await call('/api/health/scores/snapshot-delta-alerts/evaluate', {});
+  assert.equal(evaluated.status, 200, await evaluated.clone().text());
+  assert.equal((await evaluated.json() as any).notifications[0].code, 'SCORE_SNAPSHOT_SCORE_DROP');
+  coordinator = view.restart();
+  const status = await (await call('/api/health/scores/snapshot-delta-alerts')).json() as any;
+  assert.equal(status.configuration.state.revision, 1);
+  assert.equal(status.alertState.incidents.length, 1);
+  const repeated = await (await call('/api/health/scores/snapshot-delta-alerts/evaluate', {})).json() as any;
+  assert.equal(repeated.notifications.length, 0);
+});
+
+test('audit evidence verification and rate-limit alert transitions are admin-only and durable', async context => {
+  const view = fixture(context);
+  const auditNow = Date.now() - 1000;
+  view.stored.set('audit-log', appendAuditLog(undefined, { action: 'POST /api/settings', status: 200 }, auditNow));
+  const oldEvidence = appendAuditLog(undefined, { action: 'POST /api/nodes/import', status: 200 }, Date.now() - 2 * 86_400_000);
+  let coordinator = view.restart();
+  const call = (path: string, body?: unknown, account?: string) => coordinator.fetch(view.request(path, body, account));
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await call('/api/audit/export/verify', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/audit/export/verify/batch', { items: [{ id: 'sample', log: null }] }, account)).status,
+      account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/history', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/escalations/report', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/silence-audit', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', undefined, account)).status, account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', { action: 'subscribe' }, account)).status,
+      account ? 403 : 401);
+  }
+  const evidenceResponse = await call('/api/audit/export/verify', undefined, 'admin');
+  assert.equal(evidenceResponse.status, 200, await evidenceResponse.clone().text());
+  const evidence = await evidenceResponse.json() as any;
+  assert.equal(evidence.integrity, 'verified');
+  assert.equal(evidence.expectedSequence, 1);
+  assert.deepEqual(evidence.retainedRange, { from: 1, through: 1 });
+  assert.deepEqual([evidence.retentionPolicy.revision, evidence.retentionPolicy.maxAgeDays,
+    evidence.retentionPolicy.retentionMs, evidence.retentionPolicy.degraded], [0, 7, 7 * 86_400_000, false]);
+  assert.equal((await call('/api/audit/export/verify?format=csv', undefined, 'admin')).status, 400);
+  assert.equal((await call('/api/audit/export/verify/batch?extra=1', { items: [{ id: 'sample', log: oldEvidence }] }, 'admin')).status, 400);
+
+  const batchResponse = await call('/api/audit/export/verify/batch', { items: [{ id: 'two-days-old', log: oldEvidence }] }, 'admin');
+  assert.equal(batchResponse.status, 200, await batchResponse.clone().text());
+  const batch = await batchResponse.json() as any;
+  assert.deepEqual([batch.total, batch.verified, batch.partial, batch.invalid], [1, 1, 0, 0]);
+  assert.deepEqual([batch.retentionPolicy.revision, batch.retentionPolicy.maxAgeDays,
+    batch.retentionPolicy.retentionMs, batch.retentionPolicy.degraded], [0, 7, 7 * 86_400_000, false]);
+  assert.equal(batch.entries[0].report.integrity, 'verified');
+
+  const retentionPreview = await (await call('/api/audit/retention-policy?maxAgeDays=1', undefined, 'admin')).json() as any;
+  const retentionUpdate = await call('/api/audit/retention-policy', { expectedRevision: retentionPreview.policy.revision,
+    maxAgeDays: 1, expectedSequence: retentionPreview.expectedSequence,
+    expectedPrunedEntries: retentionPreview.entriesToPrune, confirmed: true }, 'admin');
+  assert.equal(retentionUpdate.status, 200, await retentionUpdate.clone().text());
+  const afterPolicyChange = await call('/api/audit/export/verify/batch', { items: [{ id: 'two-days-old', log: oldEvidence }] }, 'admin');
+  assert.equal(afterPolicyChange.status, 200, await afterPolicyChange.clone().text());
+  const expiredBatch = await afterPolicyChange.json() as any;
+  assert.deepEqual([expiredBatch.retentionPolicy.revision, expiredBatch.retentionPolicy.maxAgeDays,
+    expiredBatch.retentionPolicy.retentionMs], [1, 1, 86_400_000]);
+  assert.equal(expiredBatch.entries[0].report.integrity, 'partial');
+  assert.equal(expiredBatch.entries[0].report.expiredEntries, 1);
+  view.stored.set('audit-retention-policy', { version: 1, revision: 2, maxAgeDays: 2 });
+  const degradedPolicyBatch = await call('/api/audit/export/verify/batch', { items: [{ id: 'two-days-old', log: oldEvidence }] }, 'admin');
+  assert.equal(degradedPolicyBatch.status, 200, await degradedPolicyBatch.clone().text());
+  const degradedPolicy = await degradedPolicyBatch.json() as any;
+  assert.deepEqual([degradedPolicy.retentionPolicy.revision, degradedPolicy.retentionPolicy.maxAgeDays,
+    degradedPolicy.retentionPolicy.degraded], [0, 7, true]);
+
+  const empty = { utilizationPercent: null, blockedByGlobal: null, blockedByOwner: null, blockedByFairness: null,
+    globalPressure: null };
+  const silenceUntil = Date.now() + 60_000;
+  const configuration = { enabled: true, rules: [{ id: 'write-pressure', category: 'write',
+    warning: { ...empty, utilizationPercent: 1 }, critical: { ...empty, utilizationPercent: 3 },
+    recovery: { ...empty, utilizationPercent: 0 }, reminderSeconds: 60, silenceUntil }] };
+  const configured = await call('/api/rate-limits/alerts', { action: 'configure', expectedRevision: 0, config: configuration }, 'admin');
+  assert.equal(configured.status, 200, await configured.clone().text());
+  const silenceAuditResponse = await call('/api/rate-limits/alerts/silence-audit?category=write&limit=10', undefined, 'admin');
+  assert.equal(silenceAuditResponse.status, 200, await silenceAuditResponse.clone().text());
+  const silenceAudit = await silenceAuditResponse.json() as any;
+  assert.equal(silenceAudit.sequence, 1);
+  assert.equal(silenceAudit.entries[0].silenceUntil, silenceUntil);
+  assert.equal((await call('/api/rate-limits/alerts/silence-audit?category=unknown', undefined, 'admin')).status, 400);
+  assert.equal((await call('/api/rate-limits/alerts/report-subscriptions?extra=1', undefined, 'admin')).status, 400);
+  const subscriptionCommand = { action: 'subscribe', expectedStateRevision: 0, id: 'daily-write', name: 'Daily write alerts',
+    cadence: 'daily', ruleId: 'write-pressure', category: 'write' };
+  const subscriptionResponse = await call('/api/rate-limits/alerts/report-subscriptions', subscriptionCommand, 'admin');
+  assert.equal(subscriptionResponse.status, 200, await subscriptionResponse.clone().text());
+  const subscriptionState = await subscriptionResponse.json() as any;
+  assert.equal(subscriptionState.channel, 'coordinator_inbox');
+  assert.equal(subscriptionState.subscriptions[0].cadence, 'daily');
+  assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', { ...subscriptionCommand, expectedStateRevision: 1 }, 'admin'))
+    .status, 409);
+  assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', { ...subscriptionCommand, expectedStateRevision: 1,
+    id: 'INVALID' }, 'admin')).status, 400);
+  assert.equal((await call('/api/rate-limits/alerts', { action: 'configure', expectedRevision: 0, config: configuration }, 'admin')).status, 409);
+  assert.equal((await call('/api/rate-limits/alerts?extra=1', undefined, 'admin')).status, 400);
+
+  const captured = await call('/api/rate-limits/report', { action: 'capture', confirmed: true, expectedSequence: 0 }, 'admin');
+  assert.equal(captured.status, 200, await captured.clone().text());
+  const captureResult = await captured.json() as any;
+  assert.equal(captureResult.alerts.degraded, false);
+  assert.equal(captureResult.alerts.notifications.length, 0);
+  assert.equal(view.stored.has('api-rate-limit-alert-state'), true);
+  const historyResponse = await call('/api/rate-limits/alerts/history?category=write&limit=10', undefined, 'admin');
+  assert.equal(historyResponse.status, 200, await historyResponse.clone().text());
+  const history = await historyResponse.json() as any;
+  assert.ok(history.entries.length >= 1);
+  assert.ok(['opened', 'escalated'].includes(history.entries[0].kind));
+  assert.equal(history.entries[0].delivery, 'silenced');
+  const escalationResponse = await call('/api/rate-limits/alerts/escalations/report?category=write', undefined, 'admin');
+  assert.equal(escalationResponse.status, 200, await escalationResponse.clone().text());
+  const escalationReport = await escalationResponse.json() as any;
+  assert.equal(escalationReport.totals.opened, 1);
+  assert.equal(escalationReport.totals.silenced, 1);
+  assert.equal(escalationReport.totals.delivered, 0);
+
+  coordinator = view.restart();
+  const restored = await (await call('/api/rate-limits/alerts', undefined, 'admin')).json() as any;
+  assert.equal(restored.configuration.state.revision, 1);
+  assert.equal(restored.state.state.incidents.length, 1);
+  const afterRestart = await (await call('/api/rate-limits/alerts/history?category=write', undefined, 'admin')).json() as any;
+  assert.deepEqual(afterRestart.entries.map((entry: any) => entry.id), history.entries.map((entry: any) => entry.id));
+  const escalationAfterRestart = await (await call('/api/rate-limits/alerts/escalations/report?category=write', undefined, 'admin')).json() as any;
+  assert.deepEqual(escalationAfterRestart.totals, escalationReport.totals);
+  const restoredSilenceAudit = await (await call('/api/rate-limits/alerts/silence-audit?category=write', undefined, 'admin')).json() as any;
+  assert.deepEqual(restoredSilenceAudit.entries.map((entry: any) => entry.id), [1]);
+  const restoredSubscriptions = await (await call('/api/rate-limits/alerts/report-subscriptions', undefined, 'admin')).json() as any;
+  assert.equal(restoredSubscriptions.subscriptions[0].id, 'daily-write');
+  assert.equal((await call('/api/rate-limits/alerts/history?kind=unknown', undefined, 'admin')).status, 400);
 });
 
 test('live alerts persist subscription matches across restart while preview leaves no ledger and corruption blocks writes', async context => {

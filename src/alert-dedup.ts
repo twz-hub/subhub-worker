@@ -71,6 +71,7 @@ function nextSeverity(severity: Severity): Severity {
 interface StreamState {
   lastEventAt: number | null;
   lastNotifiedAt: number | null;
+  notifiedSeverity: Severity | null;
   groupIndex: number;
   window: EventInput[];
 }
@@ -82,6 +83,21 @@ interface Decision {
   cooldownRemainingMs: number;
   windowEvents: number;
   severity: Severity | null;
+}
+
+interface Group {
+  code: AlertChannelCode;
+  firstIndex: number;
+  lastIndex: number;
+  eventIndices: number[];
+  firstOccurredAt: number;
+  lastOccurredAt: number;
+  eventCount: number;
+  deduplicatedEvents: number;
+  suppressedEvents: number;
+  escalations: number;
+  highestInputSeverity: Severity;
+  highestNotificationSeverity: Severity | null;
 }
 
 export function planAlertDedup(input: unknown) {
@@ -96,12 +112,13 @@ export function planAlertDedup(input: unknown) {
     .sort((first, second) => first.occurredAt - second.occurredAt || first.index - second.index);
   const streams = new Map<string, StreamState>();
   const decisions: Decision[] = [];
+  const groups = new Map<number, Group>();
   const totals = new Map<AlertChannelCode, { sourceGroups: number; events: number; deduplicated: number;
     suppressed: number; notifications: number; escalations: number; highestSeverity: Severity | null }>();
   const severityRank = (severity: Severity) => severities.indexOf(severity);
   for (const event of events) {
     const key = `${event.sourceId}\u0000${event.code}\u0000${event.fingerprint || ''}`;
-    const current: StreamState = streams.get(key) ?? { lastEventAt: null, lastNotifiedAt: null,
+    const current: StreamState = streams.get(key) ?? { lastEventAt: null, lastNotifiedAt: null, notifiedSeverity: null,
       groupIndex: event.index, window: [] };
     const aggregate = totals.get(event.code) ?? { sourceGroups: 0, events: 0, deduplicated: 0, suppressed: 0,
       notifications: 0, escalations: 0, highestSeverity: null };
@@ -114,11 +131,23 @@ export function planAlertDedup(input: unknown) {
     current.window.push(event);
     const cooldownRemainingMs = current.lastNotifiedAt === null ? 0 :
       Math.max(0, policy.cooldownSeconds * 1000 - (event.occurredAt - current.lastNotifiedAt));
+    const severityUpgrade = cooldownRemainingMs > 0 && current.notifiedSeverity !== null &&
+      severityRank(event.severity) > severityRank(current.notifiedSeverity);
     let action: Decision['action'];
     let severity: Severity | null = null;
-    if (duplicate) {
+    if (duplicate && !severityUpgrade) {
       aggregate.deduplicated++;
       action = 'deduplicated';
+    } else if (severityUpgrade) {
+      aggregate.escalations++;
+      action = 'escalate';
+      const next = nextSeverity(current.notifiedSeverity!);
+      severity = severityRank(event.severity) > severityRank(next) ? event.severity : next;
+      current.lastNotifiedAt = event.occurredAt;
+      current.notifiedSeverity = severity;
+      if (aggregate.highestSeverity === null || severityRank(severity) > severityRank(aggregate.highestSeverity)) {
+        aggregate.highestSeverity = severity;
+      }
     } else if (cooldownRemainingMs > 0) {
       aggregate.suppressed++;
       action = 'suppressed';
@@ -131,16 +160,33 @@ export function planAlertDedup(input: unknown) {
       const highest = current.window.reduce<Severity>((level, previous) =>
         severityRank(previous.severity) > severityRank(level) ? previous.severity : level, event.severity);
       severity = escalated ? nextSeverity(highest) : highest;
+      current.notifiedSeverity = severity;
       if (aggregate.highestSeverity === null || severityRank(severity) > severityRank(aggregate.highestSeverity)) {
         aggregate.highestSeverity = severity;
       }
     }
     decisions[event.index] = { index: event.index, action, mergedIntoIndex: duplicate ? current.groupIndex : null,
       cooldownRemainingMs, windowEvents: current.window.length, severity };
+    const group = groups.get(current.groupIndex) ?? { code: event.code, firstIndex: event.index, lastIndex: event.index,
+      eventIndices: [], firstOccurredAt: event.occurredAt, lastOccurredAt: event.occurredAt, eventCount: 0,
+      deduplicatedEvents: 0, suppressedEvents: 0, escalations: 0, highestInputSeverity: event.severity,
+      highestNotificationSeverity: null };
+    group.eventIndices.push(event.index);
+    group.eventCount++;
+    group.lastIndex = event.index;
+    group.lastOccurredAt = event.occurredAt;
+    if (severityRank(event.severity) > severityRank(group.highestInputSeverity)) group.highestInputSeverity = event.severity;
+    if (duplicate) group.deduplicatedEvents++;
+    if (action === 'suppressed') group.suppressedEvents++;
+    if (action === 'escalate') group.escalations++;
+    if (severity !== null && (group.highestNotificationSeverity === null ||
+        severityRank(severity) > severityRank(group.highestNotificationSeverity))) group.highestNotificationSeverity = severity;
+    groups.set(current.groupIndex, group);
     streams.set(key, current);
     totals.set(event.code, aggregate);
   }
   return { version: 1 as const, scope: 'bounded_alert_dedup_preview' as const, dryRun: true as const, generatedAt: nowMs, decisions,
+    groups: [...groups.values()].sort((first, second) => first.firstIndex - second.firstIndex),
     events: events.length, policy: { ...policy }, byCode: [...totals].sort(([first], [second]) =>
       first < second ? -1 : first > second ? 1 : 0).map(([code, counts]) => ({ code, ...counts })),
     totals: [...totals.values()].reduce((result, row) => ({ sourceGroups: result.sourceGroups + row.sourceGroups,

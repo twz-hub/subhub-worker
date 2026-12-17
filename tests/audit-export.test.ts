@@ -207,17 +207,17 @@ test('statistics scope exports deterministic action, status, outcome and UTC-day
   const csv = auditExport(state,
     new URL('https://panel.invalid/api/audit/export?scope=statistics&format=csv'), now).text;
   const csvRows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
-  assert.equal(csvRows[0].length, 24);
+  assert.equal(csvRows[0].length, 25);
   assert.equal(csvRows[1][0], 'metadata');
-  assert.equal(csvRows[1][7], '');
+  assert.equal(csvRows[1][8], '');
   const statRows = csvRows.slice(2);
   assert.equal(statRows.length, json.statistics.length);
   assert.ok(statRows.every(row => row[0] === 'statistic' && row.length === csvRows[0].length));
-  assert.deepEqual(JSON.parse(JSON.stringify(statRows.map(row => ({ dimension: row[14], action: row[15] || undefined,
-    status: row[16] === '' ? undefined : Number(row[16]), outcome: row[17] || undefined, day: row[18] || undefined,
-    count: row[19] === '' ? undefined : Number(row[19]), success: row[20] === '' ? undefined : Number(row[20]),
-    rejected: row[21] === '' ? undefined : Number(row[21]), failed: row[22] === '' ? undefined : Number(row[22]),
-    total: row[23] === '' ? undefined : Number(row[23]) })))), json.statistics);
+  assert.deepEqual(JSON.parse(JSON.stringify(statRows.map(row => ({ dimension: row[15], action: row[16] || undefined,
+    status: row[17] === '' ? undefined : Number(row[17]), outcome: row[18] || undefined, day: row[19] || undefined,
+    count: row[20] === '' ? undefined : Number(row[20]), success: row[21] === '' ? undefined : Number(row[21]),
+    rejected: row[22] === '' ? undefined : Number(row[22]), failed: row[23] === '' ? undefined : Number(row[23]),
+    total: row[24] === '' ? undefined : Number(row[24]) })))), json.statistics);
 
   const filtered = JSON.parse(auditExport(state,
     new URL('https://panel.invalid/api/audit/export?scope=statistics&status=500'), now).text);
@@ -265,10 +265,10 @@ test('grouped audit statistics aggregate selected evidence consistently across J
   url.searchParams.set('format', 'csv');
   const csv = auditExport(state, url, now).text;
   const csvRows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
-  assert.ok(csvRows.every(row => row.length === 24));
-  assert.deepEqual(JSON.parse(csvRows[1][6]), json.filters);
-  assert.deepEqual(csvRows.slice(2).map(row => ({ dimension: row[14], action: row[15], status: Number(row[16]),
-    day: row[18], count: Number(row[19]) })), statistics);
+  assert.ok(csvRows.every(row => row.length === 25));
+  assert.deepEqual(JSON.parse(csvRows[1][7]), json.filters);
+  assert.deepEqual(csvRows.slice(2).map(row => ({ dimension: row[15], action: row[16], status: Number(row[17]),
+    day: row[19], count: Number(row[20]) })), statistics);
 });
 
 test('audit statistics support each single dimension and stable multi-dimension ordering including empty results', () => {
@@ -336,10 +336,10 @@ test('hourly audit statistics use UTC buckets across JSON, NDJSON and CSV includ
   url.searchParams.set('format', 'csv');
   const csv = auditExport(state, url, now).text;
   const csvRows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
-  assert.ok(csvRows.every(row => row.length === 25));
-  assert.equal(csvRows[0][24], 'stat_hour');
+  assert.ok(csvRows.every(row => row.length === 26));
+  assert.equal(csvRows[0][25], 'stat_hour');
   assert.equal(csvRows[1][4], '5');
-  assert.deepEqual(csvRows.slice(2).map(row => ({ dimension: row[14], count: Number(row[19]), hour: row[24] })),
+  assert.deepEqual(csvRows.slice(2).map(row => ({ dimension: row[15], count: Number(row[20]), hour: row[25] })),
     expected.map(({ dimension, count, hour }) => ({ dimension, count, hour })));
 
   url.searchParams.set('groupBy', 'action,hour');
@@ -353,9 +353,9 @@ test('hourly audit statistics use UTC buckets across JSON, NDJSON and CSV includ
   url.searchParams.set('format', 'csv');
   url.searchParams.set('pageSize', '2');
   const pagedCsvRows = auditExport(state, url, now).text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
-  assert.ok(pagedCsvRows.every(row => row.length === 26));
-  assert.equal(pagedCsvRows[0][24], 'stat_hour');
-  assert.equal(pagedCsvRows[0][25], 'pagination');
+  assert.ok(pagedCsvRows.every(row => row.length === 27));
+  assert.equal(pagedCsvRows[0][25], 'stat_hour');
+  assert.equal(pagedCsvRows[0][26], 'pagination');
 
   url.searchParams.set('idFrom', '99');
   url.searchParams.delete('pageSize');
@@ -373,7 +373,7 @@ test('hourly audit statistics use UTC buckets across JSON, NDJSON and CSV includ
     } else {
       const emptyRows = output.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
       assert.equal(emptyRows.length, 2);
-      assert.ok(emptyRows.every(row => row.length === 25));
+      assert.ok(emptyRows.every(row => row.length === 26));
       assert.equal(emptyRows[1][4], '0');
     }
   }
@@ -451,7 +451,7 @@ test('CSV audit export preserves scoped projections and redacts fixed entry rows
     assert.equal(rows[1][0], 'metadata');
     assert.equal(rows[1][4], '2');
     assert.equal(rows.filter(row => row[0] === 'entry').length, scope === 'summary' ? 0 : 2);
-    assert.equal(rows[1][7] === '', scope === 'entries');
+    assert.equal(rows[1][8] === '', scope === 'entries');
   }
 });
 
@@ -506,16 +506,45 @@ test('paged audit export rejects cursor selector changes and snapshot drift', ()
   assert.throws(() => auditExport(state, malformed, now), /^PublicError: 审计导出续页游标无效$/);
 });
 
+test('audit exports disclose retained evidence loss instead of implying a complete clean export', () => {
+  const now = Date.parse('2026-12-17T12:00:00.000Z');
+  let complete = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 1000);
+  complete = appendAuditLog(complete, { action: 'POST /api/restore', status: 403 }, now);
+  const verified = JSON.parse(auditExport(complete, new URL('https://panel.invalid/api/audit/export'), now).text);
+  assert.equal(verified.exportEvidence.integrity, 'verified');
+  assert.deepEqual(verified.exportEvidence, { integrity: 'verified', expectedSequence: 2,
+    retainedRange: { from: 1, through: 2 }, missingRanges: [], rejectedRetainedEntries: 0 });
+
+  const gap = { ...complete, sequence: 4 };
+  const partial = JSON.parse(auditExport(gap, new URL('https://panel.invalid/api/audit/export?scope=entries&pageSize=1'), now).text);
+  assert.equal(partial.exportEvidence.integrity, 'partial');
+  assert.deepEqual(partial.exportEvidence.missingRanges, [{ from: 3, through: 4 }]);
+  assert.equal(partial.pagination.partial, true);
+
+  const damaged = { ...complete, entries: [{ ...complete.entries[0], action: 'POST /api/private' }, complete.entries[1]] };
+  const damagedExport = JSON.parse(auditExport(damaged, new URL('https://panel.invalid/api/audit/export'), now).text);
+  assert.equal(damagedExport.exportEvidence.integrity, 'invalid');
+  assert.equal(damagedExport.exportEvidence.rejectedRetainedEntries, 1);
+  assert.equal(damagedExport.count, 1);
+  assert.doesNotMatch(JSON.stringify(damagedExport), /private/);
+
+  const csv = auditExport(gap, new URL('https://panel.invalid/api/audit/export?format=csv'), now).text;
+  const rows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.ok(rows.every(row => row.length === rows[0].length));
+  assert.equal(rows[0].includes('export_evidence'), true);
+  assert.equal(JSON.parse(rows[1][6]).integrity, 'partial');
+});
+
 test('paged CSV exports keep a fixed row width and expose pagination proof', () => {
   const now = Date.parse('2026-12-12T12:00:00.000Z');
   let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 1000);
   state = appendAuditLog(state, { action: 'POST /api/restore', status: 403 }, now);
   const output = auditExport(state, new URL('https://panel.invalid/api/audit/export?format=csv&scope=full&pageSize=1'), now);
   const rows = output.text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
-  assert.equal(rows[0].length, 25);
+  assert.equal(rows[0].length, 26);
   assert.ok(rows.every(row => row.length === rows[0].length));
   assert.equal(rows[1][0], 'metadata');
-  assert.match(rows[1][24], /snapshotSequence/);
+  assert.match(rows[1][25], /snapshotSequence/);
 });
 
 test('audit export summary follows since filter and remains bounded and deterministic', () => {

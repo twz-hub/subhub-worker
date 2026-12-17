@@ -2,6 +2,7 @@ import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, normalizeAuditLog, type AuditLog
 import { PublicError } from './util';
 
 const DAY_MS = 86_400_000;
+const MAX_DATE_MS = 8_640_000_000_000_000;
 export const AUDIT_RETENTION_DAYS = [1, 3, 7] as const;
 export const DEFAULT_AUDIT_RETENTION_POLICY = Object.freeze({ version: 1 as const, revision: 0, maxAgeDays: 7 as const });
 
@@ -19,6 +20,25 @@ export interface AuditRetentionPreview {
   entriesRetainedAfterApply: number;
   expectedSequence: number;
   irreversible: boolean;
+  simulation: AuditRetentionSimulation;
+}
+
+export interface AuditRetentionSimulationPoint {
+  elapsedDays: number;
+  at: string;
+  projectedRetainedEntries: number;
+  newlyExpiredEntries: number;
+  cumulativeExpiredEntries: number;
+}
+
+export interface AuditRetentionSimulation {
+  mode: 'existing_entries_only';
+  horizonDays: number;
+  proposedMaxAgeDays: typeof AUDIT_RETENTION_DAYS[number];
+  startingEntries: number;
+  projectedRetainedAtEnd: number;
+  projectedExpiredAtEnd: number;
+  points: AuditRetentionSimulationPoint[];
 }
 
 export interface AuditRetentionRead {
@@ -46,16 +66,39 @@ export function readAuditRetentionPolicy(input: unknown): AuditRetentionRead {
 }
 
 export function previewAuditRetention(policyInput: unknown, logInput: unknown, proposedDays: unknown,
-  nowMs = Date.now()): AuditRetentionPreview {
+  nowMs = Date.now(), horizonDays = 30): AuditRetentionPreview {
   const read = readAuditRetentionPolicy(policyInput);
   if (read.degraded) throw new PublicError('审计保留策略存储损坏');
-  if (!isDays(proposedDays) || !Number.isSafeInteger(nowMs) || nowMs < 0) throw new PublicError('审计保留预览参数无效');
+  if (!isDays(proposedDays) || !Number.isSafeInteger(nowMs) || nowMs < 0 || !Number.isInteger(horizonDays) ||
+      horizonDays < 1 || horizonDays > 30 || nowMs + horizonDays * DAY_MS > MAX_DATE_MS) {
+    throw new PublicError('审计保留预览参数无效');
+  }
   const currentLog = normalizeAuditLog(logInput, nowMs, auditRetentionDuration(read.policy.maxAgeDays));
   const cutoff = nowMs - auditRetentionDuration(proposedDays);
   const entriesToPrune = currentLog.entries.filter(entry => Date.parse(entry.at) <= cutoff).length;
   return { policy: read.policy, proposedMaxAgeDays: proposedDays, currentEntries: currentLog.entries.length,
     entriesToPrune, entriesRetainedAfterApply: currentLog.entries.length - entriesToPrune,
-    expectedSequence: currentLog.sequence, irreversible: entriesToPrune > 0 };
+    expectedSequence: currentLog.sequence, irreversible: entriesToPrune > 0,
+    simulation: simulateAuditRetentionEntries(currentLog.entries, proposedDays, nowMs, horizonDays) };
+}
+
+function simulateAuditRetentionEntries(entries: AuditLogState['entries'], proposedDays: typeof AUDIT_RETENTION_DAYS[number],
+  nowMs: number, horizonDays: number): AuditRetentionSimulation {
+  const duration = auditRetentionDuration(proposedDays);
+  let previousRetained = entries.length;
+  const points: AuditRetentionSimulationPoint[] = [];
+  for (let elapsedDays = 0; elapsedDays <= horizonDays; elapsedDays++) {
+    const atMs = nowMs + elapsedDays * DAY_MS;
+    const cutoff = atMs - duration;
+    const retained = entries.reduce((count, entry) => count + Number(Date.parse(entry.at) > cutoff), 0);
+    const newlyExpiredEntries = previousRetained - retained;
+    points.push({ elapsedDays, at: new Date(atMs).toISOString(), projectedRetainedEntries: retained,
+      newlyExpiredEntries, cumulativeExpiredEntries: entries.length - retained });
+    previousRetained = retained;
+  }
+  const lastPoint = points.at(-1)!;
+  return { mode: 'existing_entries_only', horizonDays, proposedMaxAgeDays: proposedDays, startingEntries: entries.length,
+    projectedRetainedAtEnd: lastPoint.projectedRetainedEntries, projectedExpiredAtEnd: lastPoint.cumulativeExpiredEntries, points };
 }
 
 export function updateAuditRetentionPolicy(policyInput: unknown, logInput: unknown, command: unknown, nowMs = Date.now()) {

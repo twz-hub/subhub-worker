@@ -44,8 +44,9 @@ function fixture(role: 'admin' | 'user') {
   } } as unknown as Env;
   const payload = Buffer.from(JSON.stringify({ id: 'account', version: 'v1', exp: Date.now() + 60000 })).toString('base64url');
   const cookie = `__Host-subhub_panel=${payload}.${createHmac('sha256', secret).update(payload).digest('hex')}`;
-  const request = (path: string, auth = true) => applicationFetch(new Request('https://panel.invalid' + path, {
-    method: 'GET', headers: auth ? { Cookie: cookie } : {},
+  const request = (path: string, auth = true, method = 'GET', body?: unknown) => applicationFetch(new Request('https://panel.invalid' + path, {
+    method, headers: { ...(auth ? { Cookie: cookie } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }), env);
   return { request, env, events, log };
 }
@@ -59,8 +60,20 @@ test('audit export requires admin, is bounded and returns download headers witho
   const body = await response.text();
   assert.match(body, /retained_admin_operations/);
   assert.doesNotMatch(body, /private|password|cookie|PRIVATE/);
+  const signature = { version: Number(response.headers.get('X-Subhub-Audit-Signature-Version')),
+    algorithm: response.headers.get('X-Subhub-Audit-Signature-Algorithm'), keyId: response.headers.get('X-Subhub-Audit-Key-Id'),
+    sha256: response.headers.get('X-Subhub-Audit-SHA256'), bytes: Number(response.headers.get('X-Subhub-Audit-Bytes')),
+    filename: response.headers.get('X-Subhub-Audit-Filename'), signature: response.headers.get('X-Subhub-Audit-Signature') };
+  assert.equal(signature.filename, 'subhub-audit.ndjson');
+  assert.match(signature.signature || '', /^[A-Za-z0-9_-]{43}$/);
+  const verified = await admin.request('/api/audit/export/signature/verify', true, 'POST', signature);
+  assert.equal(verified.status, 200, await verified.clone().text());
+  assert.equal((await verified.json() as any).valid, true);
+  const tampered = await admin.request('/api/audit/export/signature/verify', true, 'POST', { ...signature, bytes: signature.bytes + 1 });
+  assert.equal((await tampered.json() as any).valid, false);
   assert.deepEqual(admin.events, [{ action: 'GET /api/audit/export', status: 200 }]);
   assert.equal((await fixture('user').request('/api/audit/export')).status, 403);
+  assert.equal((await fixture('user').request('/api/audit/export/signature/verify', true, 'POST', signature)).status, 403);
   assert.equal((await admin.request('/api/audit/export', false)).status, 401);
 });
 
@@ -70,6 +83,8 @@ test('hourly grouped audit export is available through the authenticated downloa
   assert.equal(response.status, 200);
   const bytes = Buffer.from(await response.arrayBuffer());
   assert.equal(response.headers.get('X-Subhub-Audit-SHA256'), createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(response.headers.get('X-Subhub-Audit-Bytes'), String(bytes.length));
+  assert.equal(response.headers.get('X-Subhub-Audit-Signature-Algorithm'), 'HMAC-SHA-256');
   const report = JSON.parse(bytes.toString('utf8'));
   const expectedHour = `${admin.log.entries[0].at.slice(0, 13)}:00:00.000Z`;
   assert.deepEqual(report.statistics, [{ dimension: 'hour', hour: expectedHour, count: 1 }]);

@@ -1,5 +1,5 @@
 import { normalizeAuditFilterPresetFilters, type AuditFilterPresetFilters } from './audit-filter-presets';
-import { PublicError } from './util';
+import { PublicError, sha256 } from './util';
 
 export const AUDIT_EXPORT_TEMPLATE_LIMITS = Object.freeze({ templates: 24, idLength: 64, nameLength: 80 });
 
@@ -81,6 +81,9 @@ const filterKeys = new Set(['action', 'actionPrefix', 'outcome', 'status', 'stat
 const outputDimensions: AuditExportTemplateGroup[] = ['action', 'status', 'outcome', 'day', 'hour'];
 const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const accessModes: AuditExportTemplateAccess[] = ['admin', 'authenticated-summary'];
+const rollbackFields: AuditExportTemplateRevisionDiffChange['field'][] = ['name', 'filters', 'output', 'access'];
+const rollbackPreviewKeys = new Set(['action', 'id', 'targetRevision', 'fields']);
+const rollbackApplyKeys = new Set([...rollbackPreviewKeys, 'fingerprint', 'confirmed', 'allowAccessExpansion']);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
@@ -330,22 +333,14 @@ export function resolveAuditExportTemplate(input: unknown, id: string, nowMs = D
     output: copyOutput(historical.output), access: historical.access, revision: historical.revision, updatedAt: historical.updatedAt } : null;
 }
 
-export function diffAuditExportTemplateRevisions(input: unknown, id: string, fromRevision: number, toRevision: number,
-  nowMs = Date.now()): AuditExportTemplateRevisionDiff {
-  if (!validId(id) || !isItemRevision(fromRevision) || !isItemRevision(toRevision) ||
-      !Number.isSafeInteger(nowMs) || nowMs < 0) throw new PublicError('审计导出模板差异参数无效');
-  const read = readAuditExportTemplates(input, nowMs);
-  if (read.degraded) throw new PublicError('审计导出模板存储损坏');
-  const current = read.state.templates.find(template => template.id === id);
-  if (!current) throw new PublicError('审计导出模板不存在');
-  const resolveRevision = (revision: number): AuditExportTemplateRevision | null => {
-    if (revision === current.revision) return revisionOf(current);
-    const historical = current.history.find(item => item.revision === revision);
-    return historical ? copyRevision(historical) : null;
-  };
-  const from = resolveRevision(fromRevision);
-  const to = resolveRevision(toRevision);
-  if (!from || !to) throw new PublicError('审计导出模板历史版本不存在');
+function resolveRevision(current: AuditExportTemplate, revision: number): AuditExportTemplateRevision {
+  if (revision === current.revision) return revisionOf(current);
+  const historical = current.history.find(item => item.revision === revision);
+  if (!historical) throw new PublicError('审计导出模板历史版本不存在');
+  return historical;
+}
+
+function revisionChanges(from: AuditExportTemplateRevision, to: AuditExportTemplateRevision) {
   const changes: AuditExportTemplateRevisionDiffChange[] = [];
   if (from.name !== to.name) changes.push({ field: 'name', before: from.name, after: to.name });
   if (JSON.stringify(from.filters) !== JSON.stringify(to.filters)) {
@@ -355,8 +350,69 @@ export function diffAuditExportTemplateRevisions(input: unknown, id: string, fro
     changes.push({ field: 'output', before: copyOutput(from.output), after: copyOutput(to.output) });
   }
   if (from.access !== to.access) changes.push({ field: 'access', before: from.access, after: to.access });
+  return changes;
+}
+
+export function diffAuditExportTemplateRevisions(input: unknown, id: string, fromRevision: number, toRevision: number,
+  nowMs = Date.now()): AuditExportTemplateRevisionDiff {
+  if (!validId(id) || !isItemRevision(fromRevision) || !isItemRevision(toRevision) ||
+      !Number.isSafeInteger(nowMs) || nowMs < 0) throw new PublicError('审计导出模板差异参数无效');
+  const read = readAuditExportTemplates(input, nowMs);
+  if (read.degraded) throw new PublicError('审计导出模板存储损坏');
+  const current = read.state.templates.find(template => template.id === id);
+  if (!current) throw new PublicError('审计导出模板不存在');
+  const changes = revisionChanges(resolveRevision(current, fromRevision), resolveRevision(current, toRevision));
   return { version: 1, scope: 'audit_export_template_revision_diff', generatedAt: nowMs, id,
     fromRevision, toRevision, changed: changes.length > 0, changes };
+}
+
+function parseRollbackCommand(request: unknown) {
+  if (!isRecord(request) || request.action !== 'preview' && request.action !== 'apply' ||
+      !onlyKeys(request, request.action === 'preview' ? rollbackPreviewKeys : rollbackApplyKeys) ||
+      !validId(request.id) || !isItemRevision(request.targetRevision)) throw new PublicError('审计导出模板回滚参数无效');
+  const selected = Object.hasOwn(request, 'fields') ? request.fields : rollbackFields;
+  if (!Array.isArray(selected) || !selected.length || selected.length > rollbackFields.length) {
+    throw new PublicError('审计导出模板回滚字段无效');
+  }
+  const fields = rollbackFields.filter(field => selected.includes(field));
+  if (fields.length !== selected.length) throw new PublicError('审计导出模板回滚字段无效');
+  const selector = { id: request.id, targetRevision: request.targetRevision, fields };
+  if (request.action === 'preview') return { action: request.action, ...selector } as const;
+  if (request.confirmed !== true || typeof request.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(request.fingerprint) ||
+      Object.hasOwn(request, 'allowAccessExpansion') && typeof request.allowAccessExpansion !== 'boolean') {
+    throw new PublicError('审计导出模板回滚需要有效预览和显式确认');
+  }
+  return { action: request.action, ...selector, fingerprint: request.fingerprint,
+    allowAccessExpansion: request.allowAccessExpansion === true } as const;
+}
+
+export async function planAuditExportTemplateRollback(input: unknown, request: unknown, nowMs = Date.now()) {
+  const command = parseRollbackCommand(request);
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new PublicError('审计导出模板回滚参数无效');
+  const { id, targetRevision, fields } = command;
+  const read = readAuditExportTemplates(input, nowMs);
+  if (read.degraded) throw new PublicError('审计导出模板存储损坏');
+  const current = read.state.templates.find(template => template.id === id);
+  if (!current) throw new PublicError('审计导出模板不存在');
+  const target = resolveRevision(current, targetRevision);
+  const expectedStateRevision = read.state.revision;
+  const expectedRevision = current.revision;
+  const fingerprint = await sha256(JSON.stringify({ operation: 'audit_export_template_rollback_v1', id, fields,
+    expectedStateRevision, current: revisionOf(current), target }));
+  if (command.action === 'apply' && command.fingerprint !== fingerprint) {
+    throw new PublicError('审计导出模板回滚预览已变更，请重新预览');
+  }
+  const patch = Object.fromEntries(fields.map(field => [field, target[field]]));
+  const update = updateAuditExportTemplates(read.state, { action: 'update', id, expectedStateRevision, expectedRevision,
+    ...patch }, nowMs);
+  if (update?.result.action !== 'updated') throw new PublicError('审计导出模板不存在');
+  const changes = revisionChanges(current, update.result.template);
+  const expandsAccess = current.access === 'admin' && update.result.template.access === 'authenticated-summary';
+  const plan = { id, targetRevision, fields, changes, expectedStateRevision, expectedRevision, expandsAccess, fingerprint };
+  if (command.action === 'preview') return { state: null, result: { dryRun: true as const, ...plan } };
+  if (expandsAccess && !command.allowAccessExpansion) throw new PublicError('审计导出模板回滚扩大访问权限需显式确认');
+  return { state: update.state, result: { dryRun: false as const, ...plan, newStateRevision: update.state.revision,
+    newRevision: update.result.template.revision, template: update.result.template } };
 }
 
 function mergeFilters(base: AuditFilterPresetFilters | null, added: AuditFilterPresetFilters | null): AuditFilterPresetFilters | null {

@@ -14,6 +14,7 @@ import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
+import type { AuditExportEvidenceReport, verifyAuditExportEvidence, verifyAuditExportEvidenceBatch } from './audit-export-evidence';
 import type { AuditChainVerificationRange, AuditChainVerificationReport } from './audit-chain';
 import type { AuditAlertHistoryQuery, queryAuditAlertHistory } from './audit-alert-history';
 import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, AuditFilterPresetStatisticsQuery,
@@ -23,10 +24,16 @@ import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, Au
 import type { AuditFilterPresetShareListQuery, auditFilterPresetShareListing, createAuditFilterPresetShare,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, AuditFilterPresetShareUpdateResult } from './audit-filter-preset-shares';
 import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
-import type { diffAuditExportTemplateRevisions, readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
+import type { diffAuditExportTemplateRevisions, planAuditExportTemplateRollback, readAuditExportTemplates,
+  updateAuditExportTemplates } from './audit-export-templates';
+import type { AuditExportTemplateAuditFormat, AuditExportTemplateAuditQuery, queryAuditExportTemplateAudit,
+  exportAuditExportTemplateAudit } from './audit-export-template-audit';
 import type { AuditRetentionPolicy, auditRetentionStatus, previewAuditRetention } from './audit-retention';
+import type { AuditRetentionIntegrity } from './audit-retention-integrity';
+import type { ScoreSnapshotComparisonExportQuery, exportScoreSnapshotComparison } from './score-snapshot-export';
 import type { AuditRetentionHistoryExportFormat, AuditRetentionHistoryQuery, queryAuditRetentionHistory,
   exportAuditRetentionHistory } from './audit-retention-history';
+import type { previewAuditRetentionLedgerRepair, applyAuditRetentionLedgerRepair } from './audit-retention-repair';
 import type { AlertSubscriptionEvent, matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from './alert-subscriptions';
 import type { AlertSubscriptionAuditFormat, AlertSubscriptionAuditQuery, exportAlertSubscriptionMatchAudit,
   queryAlertSubscriptionMatchAudit } from './alert-subscription-audit';
@@ -45,6 +52,15 @@ import type { OperationsPolicy, operationsObservabilityView } from './operations
 import type { ProbeFairness, probeFairnessAudit } from './probe-fairness';
 import type { calibrateReviewSensitivity, calibrationRollbackHistory, probeRecoveryReviewView } from './probe-recovery-review';
 import type { apiRateLimitView } from './api-rate-limits';
+import type { ApiRateLimitReportFormat, ApiRateLimitReportQuery, captureApiRateLimitReport,
+  exportApiRateLimitReports, queryApiRateLimitReports, ApiRateLimitReportTrendQuery, apiRateLimitReportTrends } from './api-rate-limit-reports';
+import type { ApiRateLimitAlertHistoryQuery, ApiRateLimitAlertEscalationReportQuery,
+  apiRateLimitAlertEscalationReport, evaluateApiRateLimitAlerts, queryApiRateLimitAlertHistory,
+  readApiRateLimitAlertConfig, readApiRateLimitAlertState, updateApiRateLimitAlertConfig } from './api-rate-limit-alerts';
+import type { ApiRateLimitSilenceAuditQuery, queryApiRateLimitSilenceAudit, readApiRateLimitSilenceAudit } from './api-rate-limit-alert-silence-audit';
+import type { apiRateLimitAlertReportSubscriptionsView, updateApiRateLimitAlertReportSubscriptions } from './api-rate-limit-alert-report-subscriptions';
+import type { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
+  updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import type { NodeTagPolicy } from './node-tag-rules';
 import type { AuditAlertPolicy } from './audit-alerts';
 import type { evaluateAuditAlerts } from './audit-alerts';
@@ -265,6 +281,25 @@ export interface CloudRuntime {
   nodeTagPolicy?(): NodeTagPolicy;
   setNodeTagPolicy?(policy: NodeTagPolicy): void;
   rateLimitStatus?(): ReturnType<typeof apiRateLimitView>;
+  rateLimitReports?(query: ApiRateLimitReportQuery): Promise<ReturnType<typeof queryApiRateLimitReports>>;
+  rateLimitReportTrends?(query: ApiRateLimitReportTrendQuery): Promise<ReturnType<typeof apiRateLimitReportTrends>>;
+  rateLimitAlerts?(): Promise<{ configuration: ReturnType<typeof readApiRateLimitAlertConfig>;
+    state: ReturnType<typeof readApiRateLimitAlertState>;
+    silenceAudit: ReturnType<typeof readApiRateLimitSilenceAudit> }>;
+  configureRateLimitAlerts?(command: unknown): Promise<{ configuration: ReturnType<typeof readApiRateLimitAlertConfig>;
+    evaluation: ReturnType<typeof evaluateApiRateLimitAlerts>; silenceAudit: { recorded: number; sequence: number } }>;
+  rateLimitAlertHistory?(query: ApiRateLimitAlertHistoryQuery): Promise<ReturnType<typeof queryApiRateLimitAlertHistory>>;
+  rateLimitAlertSilenceAudit?(query: ApiRateLimitSilenceAuditQuery): Promise<ReturnType<typeof queryApiRateLimitSilenceAudit>>;
+  rateLimitAlertEscalationReport?(query: ApiRateLimitAlertEscalationReportQuery): Promise<ReturnType<typeof apiRateLimitAlertEscalationReport>>;
+  rateLimitAlertReportSubscriptions?(): Promise<ReturnType<typeof apiRateLimitAlertReportSubscriptionsView>>;
+  updateRateLimitAlertReportSubscriptions?(command: unknown): Promise<ReturnType<typeof apiRateLimitAlertReportSubscriptionsView>>;
+  exportRateLimitReports?(query: ApiRateLimitReportQuery, format: ApiRateLimitReportFormat):
+    Promise<Awaited<ReturnType<typeof exportApiRateLimitReports>>>;
+  captureRateLimitReport?(expectedSequence: unknown): Promise<ReturnType<typeof captureApiRateLimitReport>['result']>;
+  scoreSnapshotDeltaAlertRules?(): Promise<{ configuration: ReturnType<typeof readScoreSnapshotDeltaAlertRules>;
+    alertState: ReturnType<typeof normalizeScoreSnapshotDeltaAlertState>; alertStateDegraded: boolean }>;
+  configureScoreSnapshotDeltaAlertRules?(command: unknown): Promise<Awaited<ReturnType<typeof updateScoreSnapshotDeltaAlertRules>>>;
+  evaluateScoreSnapshotDeltaAlerts?(): Promise<Awaited<ReturnType<typeof evaluateScoreSnapshotDeltaAlerts>>>;
   exportTemplate?(): ExportTemplatePolicy;
   setExportTemplate?(policy: ExportTemplatePolicy): void;
   configHistory?(): ReturnType<typeof configHistoryView>;
@@ -333,9 +368,13 @@ export interface CloudRuntime {
   retentionPolicy?(): RetentionPolicy;
   setRetentionPolicy?(policy: RetentionPolicy): void;
   auditRetentionPolicy?(): ReturnType<typeof auditRetentionStatus>;
+  verifyAuditRetentionHistory?(): Promise<AuditRetentionIntegrity>;
   auditRetentionHistory?(query: AuditRetentionHistoryQuery): Promise<ReturnType<typeof queryAuditRetentionHistory>>;
   exportAuditRetentionHistory?(query: AuditRetentionHistoryQuery, format: AuditRetentionHistoryExportFormat):
     Promise<Awaited<ReturnType<typeof exportAuditRetentionHistory>>>;
+  auditRetentionRepairPreview?(): Promise<Awaited<ReturnType<typeof previewAuditRetentionLedgerRepair>>>;
+  repairAuditRetentionLedger?(command: unknown): Promise<Pick<Awaited<ReturnType<typeof applyAuditRetentionLedgerRepair>>,
+    'repaired' | 'expectedPolicyRevision' | 'fingerprint' | 'restoredEntries'>>;
   previewAuditRetentionPolicy?(maxAgeDays: number): ReturnType<typeof previewAuditRetention>;
   updateAuditRetentionPolicy?(command: unknown): Promise<{ policy: AuditRetentionPolicy;
     status: ReturnType<typeof auditRetentionStatus>['status']; previousMaxAgeDays: number; maxAgeDays: number;
@@ -359,6 +398,7 @@ export interface CloudRuntime {
   revokeDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
   restoreMetadataBackup?(metadata: MetadataBackup): void;
   scoreSnapshots?(ids: string[]): ReturnType<typeof scoreSnapshotReport>;
+  exportScoreSnapshotComparison?(query: ScoreSnapshotComparisonExportQuery): Promise<Awaited<ReturnType<typeof exportScoreSnapshotComparison>>>;
   previewScoreSnapshotRetention?(policy: unknown): ReturnType<typeof previewScoreSnapshotRetention>;
   applyScoreSnapshotRetention?(request: unknown): Promise<Pick<Awaited<ReturnType<typeof applyScoreSnapshotRetention>>,
     'applied' | 'changed' | 'removedSnapshots' | 'removedBy' | 'fingerprint'> & { retainedSnapshots: number }>;
@@ -388,9 +428,17 @@ export interface CloudRuntime {
   adminAuditLog?(url: URL): Promise<Record<string, unknown>> | Record<string, unknown>;
   verifyAuditChain?(range?: AuditChainVerificationRange): Promise<AuditChainVerificationReport>;
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
+  verifyAdminAuditEvidence?(): Promise<AuditExportEvidenceReport & { retentionPolicy: AuditRetentionPolicy & { retentionMs: number; degraded: boolean } }>;
+  verifyAdminAuditEvidenceBatch?(input: unknown): Promise<ReturnType<typeof verifyAuditExportEvidenceBatch> & {
+    retentionPolicy: AuditRetentionPolicy & { retentionMs: number; degraded: boolean }
+  }>;
   auditExportTemplates?(): Promise<ReturnType<typeof readAuditExportTemplates>>;
   auditExportTemplateDiff?(id: string, fromRevision: number, toRevision: number): Promise<ReturnType<typeof diffAuditExportTemplateRevisions>>;
+  auditExportTemplateRollback?(request: unknown): Promise<Awaited<ReturnType<typeof planAuditExportTemplateRollback>>['result']>;
   updateAuditExportTemplates?(command: unknown): Promise<ReturnType<typeof updateAuditExportTemplates> | null>;
+  auditExportTemplateAudit?(query: AuditExportTemplateAuditQuery): Promise<ReturnType<typeof queryAuditExportTemplateAudit>>;
+  exportAuditExportTemplateAudit?(query: AuditExportTemplateAuditQuery, format: AuditExportTemplateAuditFormat):
+    Promise<Awaited<ReturnType<typeof exportAuditExportTemplateAudit>>>;
   executeAuditExportTemplate?(url: URL, requesterRole?: 'admin' | 'user'):
     Promise<ReturnType<typeof auditExport> & { templateId: string; templateRevision: number }>;
   exportAuditAlertHistory?(filters: AuditAlertHistoryExportFilters, format: 'json' | 'ndjson' | 'csv'):

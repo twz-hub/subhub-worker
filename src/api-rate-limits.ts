@@ -1,6 +1,6 @@
 import { canonicalApiPath } from './api-version';
 
-export type ApiRateClass = 'read' | 'write' | 'heavy' | 'recovery' | 'public_read' | 'external_auth';
+export type ApiRateClass = 'read' | 'write' | 'heavy' | 'alert_match' | 'recovery' | 'public_read' | 'external_auth';
 type ManagedClass = Exclude<ApiRateClass, 'external_auth'>;
 interface RateWindow { at: number; count: number }
 interface OwnerWindows { key: string; windows: Partial<Record<ManagedClass, RateWindow>> }
@@ -13,14 +13,14 @@ export const API_RATE_WINDOW_MS = 60_000;
 export const API_RATE_OWNER_LIMIT = 128;
 export const API_RATE_LIMITS = Object.freeze({
   read: { owner: 240, global: 1200 }, write: { owner: 60, global: 300 },
-  heavy: { owner: 20, global: 100 }, recovery: { owner: 30, global: 120 },
+  heavy: { owner: 20, global: 100 }, alert_match: { owner: 12, global: 120 }, recovery: { owner: 30, global: 120 },
   public_read: { owner: 120, global: 600 },
 });
 const FAIRNESS_RESERVE_PERCENT: Partial<Record<ManagedClass, number>> = Object.freeze({
-  read: 0.1, write: 0.2, heavy: 0.2,
+  read: 0.1, write: 0.2, heavy: 0.2, alert_match: 0.2,
 });
 const FAIRNESS_BURST_ALLOWANCE: Partial<Record<ManagedClass, number>> = Object.freeze({
-  read: 12, write: 3, heavy: 2,
+  read: 12, write: 3, heavy: 2, alert_match: 1,
 });
 const externalAuth = new Set(['/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/password', '/api/users/create']);
 const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/revoke', '/api/me/sessions/revoke-all',
@@ -30,11 +30,15 @@ const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/r
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
 const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '/api/config/compare', '/api/audit/alerts', '/api/nodes/import', '/api/nodes/import/statistics', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
   '/api/nodes/dedup-preview', '/api/nodes/dedup-plan-v2', '/api/nodes/pool-plan', '/api/export/compatibility', '/api/subs/failover/preview', '/api/alerts/channels/preview',
+  '/api/rate-limits/report/export', '/api/rate-limits/report/trends', '/api/health/scores/snapshot-delta-alerts/evaluate',
+  '/api/rate-limits/alerts/history', '/api/rate-limits/alerts/escalations/report',
+  '/api/audit/export/verify', '/api/audit/export/verify/batch',
   '/api/nodes/history/replay', '/api/analytics/probes', '/api/health/report', '/api/health/trends',
   '/api/audit/trends/profiles/statistics', '/api/audit/trends/profiles/batch-statistics',
   '/api/audit/trends/profiles/compare',
   '/api/health/alerts', '/api/health/alerts/preview', '/api/subs/conflicts/preview',
   '/api/subs/preflight', '/api/my/subscription/check', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
+  '/api/health/scores/snapshot-comparison', '/api/audit/retention-policy/audit/verify',
   '/api/restore', '/api/backup', '/api/backups/download', '/api/backups/refresh', '/api/backups/recovery-plan', '/api/ops/consistency-audit',
   '/api/backups/restore-preview', '/api/backups/restore', '/api/subs/sla/preview',
   '/api/ops/capacity-alerts',
@@ -57,6 +61,7 @@ export function apiRateLimitClass(method: string, path: string): ApiRateClass {
   if (method === 'POST' && externalAuth.has(path)) return 'external_auth';
   if (recovery.has(path)) return 'recovery';
   if (method === 'GET' && ['/api/panel/status', '/api/me'].includes(path)) return 'public_read';
+  if (path === '/api/health/alerts' || path === '/api/health/alerts/preview') return 'alert_match';
   if (method === 'GET' && path === '/api/subs/sync/staged') return 'read';
   if (heavy.has(path) || path.startsWith('/api/export/')) return 'heavy';
   return method === 'GET' ? 'read' : 'write';

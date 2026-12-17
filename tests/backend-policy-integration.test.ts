@@ -452,6 +452,8 @@ test('archive downloads are private, audited attachments across aliases and only
   assert.equal(response.headers.get('Content-Disposition'), 'attachment; filename="subhub-negotiation-archive.json"');
   assert.match(response.headers.get('Cache-Control')!, /no-store/);
   assert.match(response.headers.get('Content-Type')!, /^application\/json/);
+  assert.match(response.headers.get('X-Subhub-Audit-Signature') || '', /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(response.headers.get('X-Subhub-Audit-Filename'), 'subhub-negotiation-archive.json');
   const archiveText = await response.text();
   assert.equal(response.headers.get('X-Subhub-Archive-SHA256'), createHash('sha256').update(archiveText).digest('hex'));
   const report = JSON.parse(archiveText);
@@ -461,6 +463,7 @@ test('archive downloads are private, audited attachments across aliases and only
   assert.equal(alternate.status, 200);
   assert.match(alternate.headers.get('Content-Type')!, /^application\/x-ndjson/);
   assert.match(alternate.headers.get('Content-Disposition')!, /archive\.ndjson/);
+  assert.match(alternate.headers.get('X-Subhub-Audit-Signature') || '', /^[A-Za-z0-9_-]{43}$/);
   const ndjson = await alternate.text();
   assert.equal(alternate.headers.get('X-Subhub-Archive-SHA256'), createHash('sha256').update(ndjson).digest('hex'));
   const lines = ndjson.trimEnd().split('\n').map(line => JSON.parse(line));
