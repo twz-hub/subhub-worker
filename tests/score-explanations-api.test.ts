@@ -459,6 +459,8 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
     assert.equal((await call('/api/audit/export/verify', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/audit/export/verify/batch', { items: [{ id: 'sample', log: null }] }, account)).status,
       account ? 403 : 401);
+    assert.equal((await call('/api/audit/export/signature/rotation-report', undefined, account)).status,
+      account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/history', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/escalations/report', undefined, account)).status, account ? 403 : 401);
@@ -468,7 +470,12 @@ test('audit evidence verification and rate-limit alert transitions are admin-onl
     assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', undefined, account)).status, account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/report-subscriptions/delivery-audit', undefined, account)).status,
       account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions/retry-policy', undefined, account)).status,
+      account ? 403 : 401);
     assert.equal((await call('/api/rate-limits/alerts/report-subscriptions', { action: 'subscribe' }, account)).status,
+      account ? 403 : 401);
+    assert.equal((await call('/api/rate-limits/alerts/report-subscriptions/retry-policy', { expectedRevision: 0,
+      initialDelayMs: 60_000, maxDelayMs: 3_600_000, multiplier: 2, maxAttempts: 8 }, account)).status,
       account ? 403 : 401);
   }
   const evidenceResponse = await call('/api/audit/export/verify', undefined, 'admin');

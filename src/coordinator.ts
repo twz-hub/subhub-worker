@@ -69,8 +69,13 @@ import { apiRateLimitSilenceAuditReport, queryApiRateLimitSilenceAudit, readApiR
   from './api-rate-limit-alert-silence-audit';
 import { apiRateLimitAlertReportSubscriptionsView, deliverApiRateLimitAlertReports,
   nextApiRateLimitAlertReportSubscriptionAt, queryApiRateLimitAlertReportDeliveryAudit, readApiRateLimitAlertReportSubscriptions,
-  updateApiRateLimitAlertReportSubscriptions, type ApiRateLimitAlertReportSubscriptions } from './api-rate-limit-alert-report-subscriptions';
+  updateApiRateLimitAlertReportSubscriptions, type ApiRateLimitAlertReportSubscriptions,
+  type ApiRateLimitAlertReportSubscriptionQuery } from './api-rate-limit-alert-report-subscriptions';
+import { apiRateLimitAlertDeliveryRetryView, readApiRateLimitAlertDeliveryRetryState,
+  recordApiRateLimitAlertDeliveryFailure, recordApiRateLimitAlertDeliverySuccess,
+  updateApiRateLimitAlertDeliveryRetryPolicy, type ApiRateLimitAlertDeliveryRetryState } from './api-rate-limit-alert-delivery-retry';
 import { verifyAuditExportEvidence, verifyAuditExportEvidenceBatch } from './audit-export-evidence';
+import { appendSigningRotationAudit, signingRotationReport, type SigningRotationEvent, type SigningRotationReportQuery } from './audit-signing-rotation';
 import { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
   updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
@@ -135,11 +140,13 @@ const AUDIT_RETENTION_HISTORY = 'audit-retention-history';
 const AUDIT_RETENTION_CHECKSUM = 'audit-retention-history-sha256';
 const AUDIT_RETENTION_CHECKPOINT = 'audit-retention-history-checkpoint';
 const AUDIT_EXPORT_TEMPLATE_AUDIT = 'audit-export-template-audit';
+const AUDIT_SIGNING_ROTATION = 'audit-export-signing-rotation';
 const API_RATE_LIMIT_REPORTS = 'api-rate-limit-reports';
 const API_RATE_LIMIT_ALERT_CONFIG = 'api-rate-limit-alert-config';
 const API_RATE_LIMIT_ALERT_STATE = 'api-rate-limit-alert-state';
 const API_RATE_LIMIT_ALERT_SILENCE_AUDIT = 'api-rate-limit-alert-silence-audit';
 const API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS = 'api-rate-limit-alert-report-subscriptions';
+const API_RATE_LIMIT_ALERT_DELIVERY_RETRY = 'api-rate-limit-alert-delivery-retry';
 const SCORE_SNAPSHOT_DELTA_ALERT_RULES = 'score-snapshot-delta-alert-rules';
 const SCORE_SNAPSHOT_DELTA_ALERT_STATE = 'score-snapshot-delta-alert-state';
 const ALERT_SUBSCRIPTION_MATCH_AUDIT = 'alert-subscription-match-audit';
@@ -322,7 +329,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedAuditAlertActiveKeys = '';
   private savedRateLimits = '';
   private rateLimitAlertReportSubscriptions!: ApiRateLimitAlertReportSubscriptions;
-  private rateLimitAlertReportRetryAt = 0;
+  private rateLimitAlertDeliveryRetry!: ApiRateLimitAlertDeliveryRetryState;
+  private rateLimitAlertDeliveryRetryDegraded = false;
   private authenticationPending = 0;
   private smallBodyPending = 0;
   private bufferedBodyPending = 0;
@@ -337,6 +345,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'source-labels', 'regional-probes',
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', API_RATE_LIMIT_ALERT_CONFIG,
         API_RATE_LIMIT_ALERT_STATE, API_RATE_LIMIT_ALERT_SILENCE_AUDIT, API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS,
+        API_RATE_LIMIT_ALERT_DELIVERY_RETRY,
         'config-history', 'usage-history', 'audit-alert-suppression',
         AUDIT_ALERT_HISTORY, 'audit-alert-active',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
@@ -398,6 +407,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.savedRateLimits = JSON.stringify(this.rateLimits);
       this.rateLimitAlertReportSubscriptions = readApiRateLimitAlertReportSubscriptions(
         stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS)).state;
+      const deliveryRetry = readApiRateLimitAlertDeliveryRetryState(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY));
+      this.rateLimitAlertDeliveryRetry = deliveryRetry.state;
+      this.rateLimitAlertDeliveryRetryDegraded = deliveryRetry.degraded;
       this.staged = new StagedSync({
         get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
         put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
@@ -868,9 +880,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_SILENCE_AUDIT]);
           return apiRateLimitSilenceAuditReport(stored.get(API_RATE_LIMIT_ALERT_SILENCE_AUDIT), query, Date.now());
         },
-        rateLimitAlertReportSubscriptions: async () => {
+        rateLimitAlertReportSubscriptions: async (query?: ApiRateLimitAlertReportSubscriptionQuery) => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]);
-          return apiRateLimitAlertReportSubscriptionsView(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), Date.now());
+          return apiRateLimitAlertReportSubscriptionsView(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), Date.now(), query);
         },
         updateRateLimitAlertReportSubscriptions: async command => {
           let nextState: ApiRateLimitAlertReportSubscriptions | undefined;
@@ -887,6 +899,25 @@ export class SubHubCoordinator extends DurableObject<Env> {
         rateLimitAlertReportDeliveryAudit: async query => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]);
           return queryApiRateLimitAlertReportDeliveryAudit(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), query, Date.now());
+        },
+        rateLimitAlertDeliveryRetryPolicy: async () => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_DELIVERY_RETRY]);
+          return apiRateLimitAlertDeliveryRetryView(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY), Date.now());
+        },
+        updateRateLimitAlertDeliveryRetryPolicy: async command => {
+          let nextState: ApiRateLimitAlertDeliveryRetryState | undefined;
+          const view = await ctx.storage.transaction(async transaction => {
+            const stored = await transaction.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY);
+            const update = updateApiRateLimitAlertDeliveryRetryPolicy(stored, command, Date.now());
+            if (update.changed) await transaction.put({ [API_RATE_LIMIT_ALERT_DELIVERY_RETRY]: update.state });
+            nextState = update.state;
+            return apiRateLimitAlertDeliveryRetryView(update.state, Date.now());
+          });
+          if (nextState) {
+            this.rateLimitAlertDeliveryRetry = nextState;
+            this.rateLimitAlertDeliveryRetryDegraded = false;
+          }
+          return view;
         },
         rateLimitAlertHistory: async query => {
           const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_ALERT_STATE]);
@@ -1243,6 +1274,17 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const retentionMs = auditRetentionDuration(retention.policy.maxAgeDays);
           return { ...verifyAuditExportEvidenceBatch(input, Date.now(), retentionMs), retentionPolicy: {
             ...retention.policy, retentionMs, degraded: retention.degraded } };
+        },
+        recordAuditSigningRotationEvent: async (event: Omit<SigningRotationEvent, 'id' | 'at'>) => {
+          await ctx.storage.transaction(async transaction => {
+            const stored = await transaction.get(AUDIT_SIGNING_ROTATION);
+            const next = appendSigningRotationAudit(stored, event, Date.now());
+            await transaction.put({ [AUDIT_SIGNING_ROTATION]: next });
+          });
+        },
+        auditSigningRotationReport: async (query: SigningRotationReportQuery) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_SIGNING_ROTATION]);
+          return signingRotationReport(stored.get(AUDIT_SIGNING_ROTATION), query, Date.now());
         },
         auditExportTemplates: async () => {
           const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
@@ -1750,27 +1792,37 @@ export class SubHubCoordinator extends DurableObject<Env> {
   }
 
   private maintenanceAt() {
+    const reportRetryAt = this.rateLimitAlertDeliveryRetryDegraded || this.rateLimitAlertDeliveryRetry.exhausted
+      ? Infinity : this.rateLimitAlertDeliveryRetry.nextAt ?? nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions);
     return Math.min(cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup),
       Math.max(this.calibrationRetryAt, this.recoveryReviews.autoCalibration?.nextAt ?? Infinity),
       cleanupEscalationAt(this.capacityCleanup, this.escalationRetryAt),
       Math.max(this.subscriptionRetryAt, nextSubscriptionAt(this.subscriptions)),
-      Math.max(this.rateLimitAlertReportRetryAt, nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions)));
+      reportRetryAt);
   }
 
   private async deliverRateLimitAlertReportSubscriptions(nowMs: number) {
     let nextState: ApiRateLimitAlertReportSubscriptions | undefined;
+    let nextRetry: ApiRateLimitAlertDeliveryRetryState | undefined;
     await this.ctx.storage.transaction(async transaction => {
-      const stored = await transaction.get([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS, API_RATE_LIMIT_ALERT_STATE]);
+      const stored = await transaction.get([API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS, API_RATE_LIMIT_ALERT_STATE,
+        API_RATE_LIMIT_ALERT_DELIVERY_RETRY]);
       const result = deliverApiRateLimitAlertReports(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS),
         stored.get(API_RATE_LIMIT_ALERT_STATE), nowMs);
       const prior = readApiRateLimitAlertReportSubscriptions(stored.get(API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS), nowMs).state;
-      if (JSON.stringify(result) !== JSON.stringify(prior)) {
-        await transaction.put({ [API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS]: result });
-      }
+      const retryRead = readApiRateLimitAlertDeliveryRetryState(stored.get(API_RATE_LIMIT_ALERT_DELIVERY_RETRY), nowMs);
+      if (retryRead.degraded) throw new PublicError('限流报表投递重试状态损坏');
+      const retry = recordApiRateLimitAlertDeliverySuccess(retryRead.state, nowMs);
+      const writes: Record<string, unknown> = {};
+      if (JSON.stringify(result) !== JSON.stringify(prior)) writes[API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS] = result;
+      if (JSON.stringify(retry) !== JSON.stringify(retryRead.state)) writes[API_RATE_LIMIT_ALERT_DELIVERY_RETRY] = retry;
+      if (Object.keys(writes).length) await transaction.put(writes);
       nextState = result;
+      nextRetry = retry;
     });
     if (nextState) this.rateLimitAlertReportSubscriptions = nextState;
-    this.rateLimitAlertReportRetryAt = 0;
+    if (nextRetry) this.rateLimitAlertDeliveryRetry = nextRetry;
+    this.rateLimitAlertDeliveryRetryDegraded = false;
   }
 
   private async calibrateReviews(nowMs: number) {
@@ -2105,13 +2157,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
             this.subscriptionRetryAt = startedAt + 60_000;
           }
         }
-        if (this.rateLimitAlertReportRetryAt <= startedAt &&
+        if (!this.rateLimitAlertDeliveryRetryDegraded && !this.rateLimitAlertDeliveryRetry.exhausted &&
+            (this.rateLimitAlertDeliveryRetry.nextAt === null || this.rateLimitAlertDeliveryRetry.nextAt <= startedAt) &&
             nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions) <= startedAt) {
           try {
             await this.deliverRateLimitAlertReportSubscriptions(startedAt);
           } catch {
             console.error('rate_limit_alert_report_delivery_failed');
-            this.rateLimitAlertReportRetryAt = startedAt + 60_000;
+            if (!this.rateLimitAlertDeliveryRetryDegraded) {
+              try {
+                const failed = recordApiRateLimitAlertDeliveryFailure(this.rateLimitAlertDeliveryRetry, startedAt);
+                await this.ctx.storage.put({ [API_RATE_LIMIT_ALERT_DELIVERY_RETRY]: failed });
+                this.rateLimitAlertDeliveryRetry = failed;
+              } catch {
+                this.rateLimitAlertDeliveryRetryDegraded = true;
+              }
+            }
           }
         }
         if (this.scheduler.quotaPausedUntil > startedAt) {

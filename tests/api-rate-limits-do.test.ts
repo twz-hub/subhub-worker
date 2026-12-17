@@ -41,6 +41,7 @@ function fixture(context: TestContext) {
   } };
   const stored = new Map<string, unknown>();
   let alarm: number | null = null;
+  let failTransactionPutKey: string | null = null;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
       : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
@@ -51,7 +52,13 @@ function fixture(context: TestContext) {
       const transaction = {
         get: async (keys: string | string[]) => typeof keys === 'string' ? structuredClone(working.get(keys))
           : new Map(keys.filter(key => working.has(key)).map(key => [key, structuredClone(working.get(key))])),
-        put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) working.set(key, structuredClone(value)); },
+        put: async (values: Record<string, unknown>) => {
+          if (failTransactionPutKey && Object.hasOwn(values, failTransactionPutKey)) {
+            failTransactionPutKey = null;
+            throw new Error('INJECTED_TRANSACTION_FAILURE');
+          }
+          for (const [key, value] of Object.entries(values)) working.set(key, structuredClone(value));
+        },
         delete: async (keys: string | string[]) => { for (const key of typeof keys === 'string' ? [keys] : keys) working.delete(key); },
       };
       const result = await operation(transaction);
@@ -64,7 +71,7 @@ function fixture(context: TestContext) {
   const secret = 'synthetic-api-rate-do-secret-at-least-32-characters';
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
-  return { stored, changes, alarm: () => alarm,
+  return { stored, changes, alarm: () => alarm, failNextTransactionPut(key: string) { failTransactionPutKey = key; },
     cloud: async () => { await (coordinator as any).ready; return (coordinator as any).application.CLOUD; },
     wake: async () => (coordinator as any).wake(), runAlarm: async () => (coordinator as any).alarm(),
     restart() { coordinator = new SubHubCoordinator(state, env); },
@@ -77,6 +84,55 @@ function fixture(context: TestContext) {
     },
   };
 }
+
+test('delivery retry policy is configurable and backoff recovers after a coordinator restart', async context => {
+  const view = fixture(context);
+  const cloud = await view.cloud();
+  const subscription = await cloud.updateRateLimitAlertReportSubscriptions({ action: 'subscribe', expectedStateRevision: 0,
+    id: 'retry-heavy', name: 'Retry heavy', cadence: 'daily', ruleId: null, category: null });
+  await cloud.updateRateLimitAlertReportSubscriptions({ action: 'subscribe', expectedStateRevision: 1,
+    id: 'retry-ops', groupId: 'ops', name: 'Retry ops', cadence: 'daily', ruleId: null, category: null });
+  const filteredSubscriptions = await view.call('/api/rate-limits/alerts/report-subscriptions?groupId=ops');
+  assert.equal(filteredSubscriptions.status, 200, await filteredSubscriptions.clone().text());
+  assert.deepEqual(((await filteredSubscriptions.json() as any).subscriptions as any[]).map(item => item.id), ['retry-ops']);
+  assert.equal((await view.call('/api/rate-limits/alerts/report-subscriptions?unknown=1')).status, 400);
+  const policyResponse = await view.call('/api/rate-limits/alerts/report-subscriptions/retry-policy');
+  assert.equal(policyResponse.status, 200, await policyResponse.clone().text());
+  const policy = (await policyResponse.json() as any).policy;
+  assert.deepEqual(policy, { initialDelayMs: 60_000, maxDelayMs: 3_600_000, multiplier: 2, maxAttempts: 8 });
+  const updated = await view.call('/api/rate-limits/alerts/report-subscriptions/retry-policy', {
+    expectedRevision: 0, initialDelayMs: 2_000, maxDelayMs: 8_000, multiplier: 2, maxAttempts: 3,
+  });
+  assert.equal(updated.status, 200, await updated.clone().text());
+  assert.equal((await updated.json() as any).revision, 1);
+  assert.equal((await view.call('/api/rate-limits/alerts/report-subscriptions/retry-policy', {
+    expectedRevision: 0, initialDelayMs: 3_000, maxDelayMs: 8_000, multiplier: 2, maxAttempts: 3,
+  })).status, 409);
+
+  await view.wake();
+  context.mock.timers.tick(subscription.subscriptions[0].nextAt - Date.now());
+  view.failNextTransactionPut('api-rate-limit-alert-report-subscriptions');
+  await view.runAlarm();
+  let retryView = await (await view.call('/api/rate-limits/alerts/report-subscriptions/retry-policy')).json() as any;
+  assert.equal(retryView.attempts, 1);
+  assert.equal(retryView.retryAt, Date.now() + 2_000);
+  assert.equal(retryView.history.at(-1).action, 'failed');
+
+  view.restart();
+  await view.cloud();
+  await view.runAlarm();
+  retryView = await (await view.call('/api/rate-limits/alerts/report-subscriptions/retry-policy')).json() as any;
+  assert.equal(retryView.attempts, 1);
+  context.mock.timers.tick(2_000);
+  await view.runAlarm();
+  const delivered = await (await view.cloud()).rateLimitAlertReportSubscriptions();
+  assert.equal(delivered.subscriptions[0].reports.length, 1);
+  retryView = await (await view.call('/api/rate-limits/alerts/report-subscriptions/retry-policy')).json() as any;
+  assert.equal(retryView.attempts, 0);
+  assert.equal(retryView.retryAt, null);
+  assert.equal(retryView.history.at(-1).action, 'recovered');
+  assert.equal(view.stored.has('api-rate-limit-alert-delivery-retry'), true);
+});
 
 test('DO stores silence transition audits and scheduled alert reports across restart', async context => {
   const view = fixture(context);

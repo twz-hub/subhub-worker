@@ -33,6 +33,21 @@ not establish that a supplied signature is valid. A signature does not encrypt
 the export. It is intentionally server-verifiable rather than publicly
 verifiable because the signing key remains secret.
 
+For a one-step server-assisted body check, submit
+`{"signature":<the header metadata object>,"content":"<exact UTF-8 text>"}`.
+The response returns `contentIntegrity: "verified"|"mismatch"` and the
+declared/actual digest and UTF-8 byte count independently of the HMAC `valid`
+result. Omitting `content` preserves metadata-only verification and returns
+`contentIntegrity: "not_provided"`; it must not be treated as a body check.
+An authentic signature can still have a mismatched supplied body, and a body
+whose digest matches unauthenticated metadata does not make `valid` true.
+
+Signing and verification events persist only the key fingerprint, disposition,
+operation, HMAC result, body-check result, and timestamp; body text and secrets
+are never recorded. The bounded 256-event ledger feeds the admin-only
+`GET /api/audit/export/signature/rotation-report` endpoint, which groups usage
+and key disposition by UTC day or week. Truncated history is marked partial.
+
 The signature has no expiry and is deterministic for identical metadata while
 the signing key stays unchanged. Configure a keyring as
 `{"current":{"id":"<fingerprint>","secret":"<random secret>"},"grace":[{"id":"<old fingerprint>","secret":"<old random secret>"}]}`.

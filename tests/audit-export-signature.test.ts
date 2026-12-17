@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { signAuditExportAttachment, verifyAuditExportAttachmentSignature } from '../src/audit-export-signature.ts';
+import { signAuditExportAttachment, verifyAuditExportAttachmentContent,
+  verifyAuditExportAttachmentSignature } from '../src/audit-export-signature.ts';
 
 const secret = 'synthetic-audit-signing-secret-that-is-long-enough-for-hkdf';
 
@@ -33,6 +34,53 @@ test('audit attachment signature verification rejects changed metadata and a rot
   }
   assert.equal((await verifyAuditExportAttachmentSignature(signed,
     'rotated-audit-signing-secret-that-is-long-enough')).valid, false);
+});
+
+test('attachment content verification compares exact UTF-8 bytes and keeps signature validity independent', async () => {
+  const text = '{"entry":"猫"}\r\n';
+  const signed = await signAuditExportAttachment(text, 'audit.json', secret);
+  const verified = await verifyAuditExportAttachmentContent(signed, text, secret);
+  assert.equal(verified.valid, true);
+  assert.equal(verified.contentIntegrity, 'verified');
+  assert.deepEqual(verified.declaredContent, { sha256: signed.sha256, bytes: new TextEncoder().encode(text).byteLength });
+  assert.deepEqual(verified.actualContent, verified.declaredContent);
+
+  const sameByteLengthText = '{"entry":"狗"}\r\n';
+  assert.equal(new TextEncoder().encode(sameByteLengthText).byteLength, signed.bytes);
+  const mismatch = await verifyAuditExportAttachmentContent(signed, sameByteLengthText, secret);
+  assert.equal(mismatch.valid, true);
+  assert.equal(mismatch.contentIntegrity, 'mismatch');
+  assert.deepEqual(mismatch.declaredContent, { sha256: signed.sha256, bytes: signed.bytes });
+  assert.deepEqual(mismatch.actualContent, { sha256: mismatch.actualContent?.sha256,
+    bytes: new TextEncoder().encode(sameByteLengthText).byteLength });
+  assert.notEqual(mismatch.actualContent?.sha256, mismatch.declaredContent.sha256);
+
+  const signatureTampered = { ...signed, signature: signed.signature.slice(0, -1) +
+    (signed.signature.endsWith('A') ? 'B' : 'A') };
+  const invalidSignature = await verifyAuditExportAttachmentContent(signatureTampered, text, secret);
+  assert.equal(invalidSignature.valid, false);
+  assert.equal(invalidSignature.contentIntegrity, 'verified');
+});
+
+test('attachment content verification marks omitted body and validates grace-key exports', async () => {
+  const previousSecret = 'previous-content-audit-signing-key-secret';
+  const currentSecret = 'current-content-audit-signing-key-secret';
+  const oldContent = 'older evidence\n';
+  const oldSignature = await signAuditExportAttachment(oldContent, 'audit.ndjson', previousSecret);
+  const currentSignature = await signAuditExportAttachment('current', 'audit.ndjson', currentSecret);
+  const keyring = { current: { id: currentSignature.keyId, secret: currentSecret },
+    grace: [{ id: oldSignature.keyId, secret: previousSecret }] };
+  const noContent = await verifyAuditExportAttachmentContent(oldSignature, undefined, '', keyring);
+  assert.equal(noContent.valid, true);
+  assert.equal(noContent.keyDisposition, 'grace');
+  assert.equal(noContent.contentIntegrity, 'not_provided');
+  assert.equal(noContent.actualContent, undefined);
+  assert.deepEqual(noContent.declaredContent, { sha256: oldSignature.sha256, bytes: oldSignature.bytes });
+  const oldVerified = await verifyAuditExportAttachmentContent(oldSignature, oldContent, '', keyring);
+  assert.equal(oldVerified.valid, true);
+  assert.equal(oldVerified.keyDisposition, 'grace');
+  assert.equal(oldVerified.contentIntegrity, 'verified');
+  await assert.rejects(verifyAuditExportAttachmentContent(oldSignature, null, '', keyring), /正文必须为文本/);
 });
 
 test('audit attachment signing rejects unsafe filenames and weak or placeholder keys', async () => {

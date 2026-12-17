@@ -9,7 +9,8 @@ import { apiRateLimitSilenceAuditReport, exportApiRateLimitSilenceAuditReport, p
   recordApiRateLimitSilenceChanges } from '../src/api-rate-limit-alert-silence-audit.ts';
 import { apiRateLimitAlertReportSubscriptionsView, deliverApiRateLimitAlertReports,
   exportApiRateLimitAlertReportDeliveryAudit, nextApiRateLimitAlertReportSubscriptionAt,
-  parseApiRateLimitAlertReportDeliveryAuditQuery, queryApiRateLimitAlertReportDeliveryAudit,
+  parseApiRateLimitAlertReportDeliveryAuditQuery, parseApiRateLimitAlertReportSubscriptionQuery,
+  queryApiRateLimitAlertReportDeliveryAudit,
   readApiRateLimitAlertReportSubscriptions, updateApiRateLimitAlertReportSubscriptions } from '../src/api-rate-limit-alert-report-subscriptions.ts';
 
 const now = Date.parse('2026-12-17T12:00:00.000Z');
@@ -149,6 +150,109 @@ test('report subscriptions persist, deliver daily reports, and use optimistic ve
   assert.equal(changed.state.subscriptions[0].revision, 2);
   assert.equal(changed.state.subscriptions[0].reports.length, 0);
   assert.equal(changed.state.subscriptions[0].nextAt, Date.parse('2026-12-19T00:00:00.000Z'));
+});
+
+test('report subscription groups upgrade legacy state and update atomically with item revisions', () => {
+  const first = updateApiRateLimitAlertReportSubscriptions(null, { action: 'subscribe', expectedStateRevision: 0,
+    id: 'daily-heavy', name: 'Daily heavy', cadence: 'daily', ruleId: 'heavy_usage', category: 'heavy' }, now).state;
+  const second = updateApiRateLimitAlertReportSubscriptions(first, { action: 'subscribe', expectedStateRevision: 1,
+    id: 'weekly-heavy', name: 'Weekly heavy', cadence: 'weekly', ruleId: 'heavy_usage', category: 'heavy' }, now).state;
+  const third = updateApiRateLimitAlertReportSubscriptions(second, { action: 'subscribe', expectedStateRevision: 2,
+    id: 'other-group', groupId: 'ops', name: 'Other group', cadence: 'daily', ruleId: null, category: null }, now).state;
+  assert.equal(third.version, 3);
+  assert.deepEqual(third.subscriptions.map(item => [item.id, item.groupId]), [
+    ['daily-heavy', 'default'], ['other-group', 'ops'], ['weekly-heavy', 'default'],
+  ]);
+  const opsView = apiRateLimitAlertReportSubscriptionsView(third, now,
+    parseApiRateLimitAlertReportSubscriptionQuery(new URLSearchParams('groupId=ops')));
+  assert.deepEqual(opsView.subscriptions.map(item => item.id), ['other-group']);
+  assert.throws(() => parseApiRateLimitAlertReportSubscriptionQuery(new URLSearchParams('groupId=ops&unknown=1')), /参数无效/);
+
+  const legacyV1Subscription = { ...third.subscriptions[0] } as Record<string, unknown>;
+  delete legacyV1Subscription.groupId;
+  const legacyV1 = readApiRateLimitAlertReportSubscriptions({ version: 1, revision: 1,
+    subscriptions: [legacyV1Subscription] }, now);
+  assert.equal(legacyV1.degraded, false);
+  assert.equal(legacyV1.state.version, 3);
+  assert.equal(legacyV1.state.subscriptions[0].groupId, 'default');
+
+  const due = deliverApiRateLimitAlertReports(third, null, Date.parse('2026-12-18T00:01:00.000Z'));
+  const legacyV2 = structuredClone(due) as unknown as Record<string, any>;
+  legacyV2.version = 2;
+  for (const subscription of legacyV2.subscriptions) {
+    delete subscription.groupId;
+    for (const report of subscription.reports) delete report.groupId;
+  }
+  for (const entry of legacyV2.deliveryAudit) delete entry.groupId;
+  const upgradedV2 = readApiRateLimitAlertReportSubscriptions(legacyV2, Date.parse('2026-12-18T00:02:00.000Z'));
+  assert.equal(upgradedV2.degraded, false);
+  assert.ok(upgradedV2.state.subscriptions.every(item => item.groupId === 'default'));
+  assert.ok(upgradedV2.state.deliveryAudit.every(item => item.groupId === 'default'));
+
+  const command = { action: 'update-many', expectedStateRevision: 3, updates: [
+    { id: 'daily-heavy', expectedRevision: 1, groupId: 'ops' },
+    { id: 'weekly-heavy', expectedRevision: 1, groupId: 'ops' },
+  ] };
+  assert.throws(() => updateApiRateLimitAlertReportSubscriptions(third, { ...command, updates: [
+    command.updates[0], { ...command.updates[1], expectedRevision: 2 },
+  ] }, now), /版本冲突/);
+  assert.throws(() => updateApiRateLimitAlertReportSubscriptions(third, { ...command, updates: [
+    command.updates[0], command.updates[0],
+  ] }, now), /重复/);
+  assert.throws(() => updateApiRateLimitAlertReportSubscriptions(third, { ...command, updates: [
+    command.updates[0], { id: 'missing', expectedRevision: 1, groupId: 'ops' },
+  ] }, now), /不存在/);
+  assert.equal(third.subscriptions[0].groupId, 'default');
+  assert.equal(third.revision, 3);
+
+  const changed = updateApiRateLimitAlertReportSubscriptions(third, command, now + 1000);
+  assert.equal(changed.changed, true);
+  assert.equal(changed.state.revision, 4);
+  assert.deepEqual(changed.state.subscriptions.filter(item => ['daily-heavy', 'weekly-heavy'].includes(item.id))
+    .map(item => [item.id, item.groupId, item.revision]), [
+    ['daily-heavy', 'ops', 2], ['weekly-heavy', 'ops', 2],
+  ]);
+  assert.equal(readApiRateLimitAlertReportSubscriptions(changed.state, now + 1001).degraded, false);
+});
+
+test('delivery audit keeps historical group ownership and filters paged exports by group', () => {
+  const first = updateApiRateLimitAlertReportSubscriptions(null, { action: 'subscribe', expectedStateRevision: 0,
+    id: 'daily-heavy', groupId: 'platform', name: 'Daily platform', cadence: 'daily',
+    ruleId: 'heavy_usage', category: 'heavy' }, now).state;
+  const second = updateApiRateLimitAlertReportSubscriptions(first, { action: 'subscribe', expectedStateRevision: 1,
+    id: 'daily-all', groupId: 'security', name: 'Daily security', cadence: 'daily',
+    ruleId: null, category: null }, now).state;
+  const third = updateApiRateLimitAlertReportSubscriptions(second, { action: 'subscribe', expectedStateRevision: 2,
+    id: 'daily-platform-two', groupId: 'platform', name: 'Daily platform two', cadence: 'daily',
+    ruleId: 'heavy_usage', category: 'heavy' }, now).state;
+  const delivered = deliverApiRateLimitAlertReports(third, null, Date.parse('2026-12-18T00:01:00.000Z'));
+  assert.deepEqual(delivered.deliveryAudit.map(entry => [entry.subscriptionId, entry.groupId]), [
+    ['daily-all', 'security'], ['daily-heavy', 'platform'], ['daily-platform-two', 'platform'],
+  ]);
+  const groupedQuery = parseApiRateLimitAlertReportDeliveryAuditQuery(new URLSearchParams('groupId=platform&limit=1'));
+  const page = queryApiRateLimitAlertReportDeliveryAudit(delivered, groupedQuery, Date.parse('2026-12-18T00:02:00.000Z'));
+  assert.equal(page.total, 2);
+  assert.equal(page.filter.groupId, 'platform');
+  assert.deepEqual(page.entries.map(entry => entry.subscriptionId), ['daily-platform-two']);
+  assert.equal(page.nextBefore, 3);
+  const nextPage = queryApiRateLimitAlertReportDeliveryAudit(delivered, { ...groupedQuery, beforeId: page.nextBefore },
+    Date.parse('2026-12-18T00:02:00.000Z'));
+  assert.deepEqual(nextPage.entries.map(entry => entry.subscriptionId), ['daily-heavy']);
+  const attachment = exportApiRateLimitAlertReportDeliveryAudit(page, 'csv');
+  assert.match(attachment.text, /filter_group_id/);
+  assert.match(attachment.text, /group_id/);
+  assert.match(attachment.text, /platform/);
+  const ndjson = exportApiRateLimitAlertReportDeliveryAudit(page, 'ndjson');
+  assert.equal(JSON.parse(ndjson.text.trim().split('\n')[1]).groupId, 'platform');
+  assert.throws(() => parseApiRateLimitAlertReportDeliveryAuditQuery(new URLSearchParams('groupId=BadGroup')), /参数无效/);
+
+  const regrouped = updateApiRateLimitAlertReportSubscriptions(delivered, { action: 'update', expectedStateRevision: 3,
+    expectedRevision: 1, id: 'daily-heavy', groupId: 'reliability', name: 'Daily platform', cadence: 'daily',
+    ruleId: 'heavy_usage', category: 'heavy' }, Date.parse('2026-12-18T01:00:00.000Z'));
+  assert.equal(regrouped.state.subscriptions.find(item => item.id === 'daily-heavy')?.groupId, 'reliability');
+  assert.equal(regrouped.state.subscriptions.find(item => item.id === 'daily-heavy')?.reports[0]?.groupId, 'platform');
+  assert.equal(regrouped.state.deliveryAudit.find(entry => entry.subscriptionId === 'daily-heavy')?.groupId, 'platform');
+  assert.equal(readApiRateLimitAlertReportSubscriptions(regrouped.state, Date.parse('2026-12-18T01:01:00.000Z')).degraded, false);
 });
 
 test('report subscriptions bound missed periods and stored report size', () => {

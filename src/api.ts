@@ -11,7 +11,8 @@ import { cleanupEffectQuery, cleanupEscalationComparison, cleanupEscalationCompa
 import { templateShareActions } from './cleanup-template-shares';
 import { previewRedriveDigest } from './redrive-digest';
 import { redactionEvent, redriveAuditQuery, redriveConflictStats } from './redrive-audit';
-import { signAuditExportAttachment, verifyAuditExportAttachmentSignature } from './audit-export-signature';
+import { signAuditExportAttachment, verifyAuditExportAttachmentContent } from './audit-export-signature';
+import { parseSigningRotationReportQuery } from './audit-signing-rotation';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -79,7 +80,8 @@ import { parseApiRateLimitReportQuery, parseApiRateLimitReportTrendQuery } from 
 import { parseApiRateLimitAlertEscalationReportQuery, parseApiRateLimitAlertHistoryQuery } from './api-rate-limit-alerts';
 import { exportApiRateLimitSilenceAuditReport, parseApiRateLimitSilenceAuditQuery,
   parseApiRateLimitSilenceAuditReportQuery } from './api-rate-limit-alert-silence-audit';
-import { exportApiRateLimitAlertReportDeliveryAudit, parseApiRateLimitAlertReportDeliveryAuditQuery } from './api-rate-limit-alert-report-subscriptions';
+import { exportApiRateLimitAlertReportDeliveryAudit, parseApiRateLimitAlertReportDeliveryAuditQuery,
+  parseApiRateLimitAlertReportSubscriptionQuery } from './api-rate-limit-alert-report-subscriptions';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -130,6 +132,14 @@ async function auditAttachment(ctx: Context, text: string, contentType: string, 
   } catch (error) {
     if (error instanceof PublicError && error.message.includes('审计导出签名')) return fail('审计附件签名密钥配置不可用', 503);
     throw error;
+  }
+  if (ctx.env.CLOUD?.recordAuditSigningRotationEvent) {
+    try {
+      await ctx.env.CLOUD.recordAuditSigningRotationEvent({ kind: 'signed', keyId: signature.keyId,
+        disposition: 'current', valid: true, contentIntegrity: null });
+    } catch {
+      return fail('签名轮换审计暂不可用', 503);
+    }
   }
   const response = textResponse(ctx, text, contentType, filename, true);
   response.headers.set('X-Subhub-Audit-SHA256', signature.sha256);
@@ -596,9 +606,9 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/rate-limits/alerts/report-subscriptions': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (ctx.url.search) throw new PublicError('限流预警报表订阅查询不接受参数');
+    const query = parseApiRateLimitAlertReportSubscriptionQuery(ctx.url.searchParams);
     return ctx.env.CLOUD?.rateLimitAlertReportSubscriptions
-      ? ok(await ctx.env.CLOUD.rateLimitAlertReportSubscriptions()) : fail('限流预警报表订阅需要云端协调器', 503);
+      ? ok(await ctx.env.CLOUD.rateLimitAlertReportSubscriptions(query)) : fail('限流预警报表订阅需要云端协调器', 503);
   },
   'GET /api/rate-limits/alerts/report-subscriptions/delivery-audit': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -608,6 +618,25 @@ const routes: Record<string, Handler> = {
     if (!query.format) return ok(report);
     const attachment = exportApiRateLimitAlertReportDeliveryAudit(report, query.format);
     return auditAttachment(ctx, attachment.text, attachment.contentType, attachment.filename);
+  },
+  'GET /api/rate-limits/alerts/report-subscriptions/retry-policy': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流报表投递重试策略查询不接受参数');
+    return ctx.env.CLOUD?.rateLimitAlertDeliveryRetryPolicy
+      ? ok(await ctx.env.CLOUD.rateLimitAlertDeliveryRetryPolicy()) : fail('限流报表投递重试策略需要云端协调器', 503);
+  },
+  'POST /api/rate-limits/alerts/report-subscriptions/retry-policy': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('限流报表投递重试策略更新不接受参数');
+    if (!ctx.env.CLOUD?.updateRateLimitAlertDeliveryRetryPolicy) return fail('限流报表投递重试策略需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.updateRateLimitAlertDeliveryRetryPolicy(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
   },
   'POST /api/rate-limits/alerts/report-subscriptions': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1224,12 +1253,30 @@ const routes: Record<string, Handler> = {
       return fail('审计附件签名校验需要配置签名密钥', 503);
     }
     try {
-      return ok({ ...await verifyAuditExportAttachmentSignature(ctx.data, ctx.env.SESSION_SECRET ?? '',
-        ctx.env.AUDIT_EXPORT_SIGNING_KEYS) });
+      const wrapped = ctx.data && typeof ctx.data === 'object' && !Array.isArray(ctx.data) &&
+        Object.keys(ctx.data).sort().join(',') === 'content,signature';
+      const signature = wrapped ? ctx.data.signature : ctx.data;
+      const content = wrapped ? ctx.data.content : undefined;
+      const verification = await verifyAuditExportAttachmentContent(signature, content, ctx.env.SESSION_SECRET ?? '',
+        ctx.env.AUDIT_EXPORT_SIGNING_KEYS);
+      if (ctx.env.CLOUD?.recordAuditSigningRotationEvent) {
+        try {
+          await ctx.env.CLOUD.recordAuditSigningRotationEvent({ kind: 'verified', keyId: verification.keyId,
+            disposition: verification.keyDisposition, valid: verification.valid, contentIntegrity: verification.contentIntegrity });
+        } catch {
+          return fail('签名轮换审计暂不可用', 503);
+        }
+      }
+      return ok({ ...verification });
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('审计导出签名')) return fail('审计附件签名密钥配置不可用', 503);
       throw error;
     }
+  },
+  'GET /api/audit/export/signature/rotation-report': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.auditSigningRotationReport) return fail('签名轮换报表需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.auditSigningRotationReport(parseSigningRotationReportQuery(ctx.url.searchParams)));
   },
   'POST /api/audit/export/verify/batch': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -2763,6 +2810,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/audit/retention-policy/audit/repair', 'POST /api/audit/export/verify/batch',
   'POST /api/audit/export/signature/verify', 'POST /api/rate-limits/report',
   'POST /api/rate-limits/alerts/report-subscriptions',
+  'POST /api/rate-limits/alerts/report-subscriptions/retry-policy',
   'POST /api/health/scores/snapshot-delta-alerts', 'POST /api/health/scores/snapshot-delta-alerts/evaluate',
   'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',

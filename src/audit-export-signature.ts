@@ -30,6 +30,12 @@ export interface AuditExportSignatureVerification {
   filename: string;
 }
 
+export interface AuditExportAttachmentContentVerification extends AuditExportSignatureVerification {
+  contentIntegrity: 'verified' | 'mismatch' | 'not_provided';
+  declaredContent: { sha256: string; bytes: number };
+  actualContent?: { sha256: string; bytes: number };
+}
+
 export interface AuditExportSigningKey {
   id: string;
   secret: string;
@@ -184,4 +190,16 @@ export async function verifyAuditExportAttachmentSignature(input: unknown, secre
   return { valid, version: 1, algorithm: 'HMAC-SHA-256', keyId: parsed.keyId,
     keyDisposition: matchingKey ? matchingKey.id === keyring.current.id ? 'current' : 'grace' : 'unknown', sha256: parsed.sha256,
     bytes: parsed.bytes, filename: parsed.filename };
+}
+
+export async function verifyAuditExportAttachmentContent(input: unknown, content: unknown, secret: string,
+  configuredKeyring?: unknown): Promise<AuditExportAttachmentContentVerification> {
+  const signature = await verifyAuditExportAttachmentSignature(input, secret, configuredKeyring);
+  const declaredContent = { sha256: signature.sha256, bytes: signature.bytes };
+  if (content === undefined) return { ...signature, contentIntegrity: 'not_provided', declaredContent };
+  if (typeof content !== 'string') throw new PublicError('审计附件正文必须为文本');
+  const actualContent = { sha256: await sha256(content), bytes: textEncoder.encode(content).byteLength };
+  const contentIntegrity = actualContent.sha256 === declaredContent.sha256 && actualContent.bytes === declaredContent.bytes
+    ? 'verified' : 'mismatch';
+  return { ...signature, contentIntegrity, declaredContent, actualContent };
 }
