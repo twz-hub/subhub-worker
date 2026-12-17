@@ -3152,6 +3152,220 @@
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },
+    "/api/export/plans/history/retention-alert-audit": {
+      "get": {
+        "operationId": "getApiExportPlansHistoryRetentionAlertAudit",
+        "summary": "查询导出历史评估告警处置审计",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/plans/history/retention-alert-audit"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/export/plans/history/retention-alert-audit/download": {
+      "get": {
+        "operationId": "getApiExportPlansHistoryRetentionAlertAuditDownload",
+        "summary": "下载导出历史评估告警处置审计",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/plans/history/retention-alert-audit/download"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/export/plans/history/retention-alert-strategies": {
+      "get": {
+        "operationId": "getApiExportPlansHistoryRetentionAlertStrategies",
+        "summary": "查询导出历史评估告警处置策略模板",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/plans/history/retention-alert-strategies"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      },
+      "post": {
+        "operationId": "postApiExportPlansHistoryRetentionAlertStrategies",
+        "summary": "管理导出历史评估告警处置策略模板",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/plans/history/retention-alert-strategies"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/export/plans/history/retention-alert-strategies/apply": {
+      "post": {
+        "operationId": "postApiExportPlansHistoryRetentionAlertStrategiesApply",
+        "summary": "应用导出历史评估告警处置策略",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/plans/history/retention-alert-strategies/apply"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/export/plans/history/retention-alert-strategies/preview": {
+      "post": {
+        "operationId": "postApiExportPlansHistoryRetentionAlertStrategiesPreview",
+        "summary": "预览导出历史评估告警处置策略",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/plans/history/retention-alert-strategies/preview"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
     "/api/export/plans/history/retention-alerts/batch": {
       "post": {
         "operationId": "postApiExportPlansHistoryRetentionAlertsBatch",
@@ -3292,6 +3506,112 @@
         "x-subhub-access-class": "admin",
         "x-subhub-api-aliases": [
           "/api/v1/export/plans/history/retention-evaluations/run"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/export/plans/history/retention-integrity/run": {
+      "post": {
+        "operationId": "postApiExportPlansHistoryRetentionIntegrityRun",
+        "summary": "手动运行保留包完整性巡检",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/plans/history/retention-integrity/run"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/export/plans/history/retention-integrity/scheduler": {
+      "get": {
+        "operationId": "getApiExportPlansHistoryRetentionIntegrityScheduler",
+        "summary": "查询保留包完整性巡检调度",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/plans/history/retention-integrity/scheduler"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      },
+      "post": {
+        "operationId": "postApiExportPlansHistoryRetentionIntegrityScheduler",
+        "summary": "配置保留包完整性巡检调度",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/plans/history/retention-integrity/scheduler"
         ],
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }

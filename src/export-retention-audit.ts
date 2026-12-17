@@ -20,7 +20,7 @@ export interface ExportRetentionAuditIntegritySnapshot {
   schema: string | null;
   version: number | null;
   scope: string | null;
-  integrity: 'verified' | 'invalid';
+  integrity: 'verified' | 'invalid' | 'failed';
   sha256: string | null;
   bytes: number | null;
   profileCount: number | null;
@@ -72,7 +72,7 @@ const exactKeys = (value: Record<string, unknown>, keys: string[]) => Object.key
 const operations = new Set<ExportRetentionAuditOperation>(['resolve', 'rollback']);
 const issueCodes = new Set([
   'input_not_string', 'invalid_json', 'invalid_size', 'invalid_structure', 'duplicate_profile',
-  'invalid_profile', 'limit_exceeded', 'invalid_bundle',
+  'invalid_profile', 'limit_exceeded', 'invalid_bundle', 'inspection_failed',
 ]);
 
 function validTimestamp(value: unknown): value is number {
@@ -101,7 +101,7 @@ function normalizeIntegritySnapshot(input: unknown): ExportRetentionAuditIntegri
       (input.schema !== null && (typeof input.schema !== 'string' || input.schema.length > EXPORT_RETENTION_AUDIT_LIMITS.integritySchemaLength)) ||
       (input.version !== null && !integer(input.version, 1, 100)) ||
       (input.scope !== null && (typeof input.scope !== 'string' || input.scope.length > EXPORT_RETENTION_AUDIT_LIMITS.integrityScopeLength)) ||
-      (input.integrity !== 'verified' && input.integrity !== 'invalid') ||
+      (input.integrity !== 'verified' && input.integrity !== 'invalid' && input.integrity !== 'failed') ||
       (input.sha256 !== null && (typeof input.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(input.sha256))) ||
       (input.bytes !== null && !integer(input.bytes, 0, 32 * 1024)) ||
       (input.profileCount !== null && !integer(input.profileCount, 0, 32)) ||
