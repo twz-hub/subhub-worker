@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { createContext, runInContext } from 'node:vm';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const authUx = readFileSync(new URL('../static/auth-ux.js', import.meta.url), 'utf8');
+const authRecovery = readFileSync(new URL('../static/auth-recovery.js', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 function section(startMarker, endMarker) {
   const start = app.indexOf(startMarker), end = app.indexOf(endMarker, start);
@@ -13,8 +14,11 @@ function section(startMarker, endMarker) {
 }
 const authKeyHandlers = section("$('#authSetupToken').addEventListener('keydown'", '/* 密码可见切换 */');
 
-function fixture() {
+function fixture({ lazyRecovery = false, recoveryLoads = true } = {}) {
   const listeners = new Map();
+  const intervals = new Map();
+  let nextInterval = 1;
+  let now = Date.now();
   function dispatchDocument(type, event) {
     for (const listener of [...(listeners.get(type) || [])]) listener(event);
   }
@@ -32,7 +36,7 @@ function fixture() {
     const item = {
       id, tagName: tagName.toUpperCase(), parentElement, children: [],
       hidden: false, inert: false, disabled: false, isConnected: true,
-      href: '', tabIndex: controls.has(tagName.toUpperCase()) || options.href ? 0 : -1, attributes: {},
+      href: '', tabIndex: controls.has(tagName.toUpperCase()) || options.href ? 0 : -1, attributes: {}, dataset: {},
       classList: { add() {}, remove() {} }, style: {}, handlers: {},
       addEventListener(type, handler) { item.handlers[type] = handler; },
       setAttribute(name, value) { item.attributes[name] = String(value); },
@@ -137,8 +141,32 @@ function fixture() {
   document.activeElement = opener;
   const state = { authMode: 'login', me: { authenticated: true, role: 'admin' }, nodes: [], tokens: [], subs: [], users: [],
     selected: new Set(), countries: [], filters: { q: '', status: '', country: '' } };
-  const actions = runInNewContext(`(() => {
+  const deferredLoads = [];
+  const sandbox = {
+    state, document, $: selector => selector.startsWith('.') ? element(selector) : element(selector),
+    $$: (selector, root) => root.querySelectorAll(selector),
+    window: {}, stopCheckPolling() {}, closeDetail() {}, resetScheduleForm() {},
+    setNodeFilters() {}, applyRole() {}, setAuthPasswordVisible() {}, btnBusy() {},
+    clearSortedNodeCache() {},
+    setTimeout() {},
+    Date: class extends Date { static now() { return now; } },
+    setInterval(callback) { const id = nextInterval++; intervals.set(id, callback); return id; },
+    clearInterval(id) { intervals.delete(id); },
+    tryLogin() { submits++; },
+    SubHubPanelDeferredAssets: null,
+  };
+  const context = createContext(sandbox);
+  if (lazyRecovery) sandbox.SubHubPanelDeferredAssets = {
+    loadAsset(name) {
+      deferredLoads.push(name);
+      if (name !== 'authRecovery' || !recoveryLoads) return Promise.resolve(false);
+      runInContext(authRecovery, context);
+      return Promise.resolve(true);
+    },
+  };
+  const actions = runInContext(`(() => {
     ${authUx}
+    ${lazyRecovery ? '' : authRecovery}
     let authEpoch = 0, setupRequired = false, cancelActiveModal = null, cancelImportPreview = null;
     let nodeLoadRequest = 0, subLoadRequest = 0, tokenLoadRequest = 0;
     ${section('const dialogFocusStack = [];', '/* 带输入框的弹窗')}
@@ -147,18 +175,11 @@ function fixture() {
     ${section('function renderAuthMode()', 'function switchAuthMode(')}
     ${authKeyHandlers}
     return { showAuthMask, closeDialogFocus, dialogFocusStack, authUx: globalThis.SubHubAuthUx, invalidateAuthEpoch: () => authEpoch++ };
-  })()`, {
-    state, document, $: selector => selector.startsWith('.') ? element(selector) : element(selector),
-    $$: (selector, root) => root.querySelectorAll(selector),
-    window: {}, stopCheckPolling() {}, closeDetail() {}, resetScheduleForm() {},
-    setNodeFilters() {}, applyRole() {}, setAuthPasswordVisible() {}, btnBusy() {},
-    clearSortedNodeCache() {},
-    setTimeout() {},
-    tryLogin() { submits++; },
-  });
+  })()`, context);
   return { ...actions, document, listeners, dispatchDocument, main, opener, outside, toastRoot, modalMask,
     mask, setupRow, setupToken, password, username, reveal, submit, theme, modeLogin, modeRegister,
     confirmRow, disabledAction, negativeTabindex, capsWarning, authErr,
+    authNotice, intervals, deferredLoads, advance(milliseconds) { now += milliseconds; for (const callback of [...intervals.values()]) callback(); },
     get submits() { return submits; } };
 }
 
@@ -291,4 +312,106 @@ test('authentication validation marks and focuses the missing field, then clears
   assert.equal(view.document.activeElement, view.password);
   assert.match(html, /id="authUsername"[^>]*aria-describedby="authErr"/);
   assert.match(html, /id="authConfirmPassword"[^>]*aria-describedby="authErr"/);
+});
+
+test('authentication recovery errors stay attached to their field and retain the username', () => {
+  const view = fixture();
+  view.username.value = 'named-user';
+  view.showAuthMask();
+  view.authUx.invalid('username');
+  view.password.handlers.input({ currentTarget: view.password });
+  assert.equal(view.authErr.hidden, false, 'editing an unrelated password must not clear the username error');
+  assert.equal(view.username.getAttribute('aria-invalid'), 'true');
+
+  view.username.handlers.input({ currentTarget: view.username });
+  assert.equal(view.authErr.hidden, true);
+  assert.equal(view.username.getAttribute('aria-invalid'), null);
+  assert.equal(view.username.value, 'named-user');
+
+  view.authUx.failure(401, { error: '用户名或密码不正确' }, { headers: { get: () => null } }, false);
+  assert.equal(view.document.activeElement, view.password);
+  assert.equal(view.password.getAttribute('aria-invalid'), 'true');
+  assert.match(view.authNotice.textContent, /不要发送密码/);
+  assert.equal(view.username.value, 'named-user');
+  view.username.handlers.input({ currentTarget: view.username });
+  assert.equal(view.authErr.hidden, false, 'editing the username does not silently dismiss a generic server rejection');
+  view.password.handlers.input({ currentTarget: view.password });
+  assert.equal(view.authErr.hidden, true);
+  assert.equal(view.password.getAttribute('aria-invalid'), null);
+  assert.equal(view.password.value, '');
+});
+
+test('authentication rate-limit recovery waits without auto-submitting or losing username', () => {
+  const view = fixture();
+  view.username.value = 'retry-user';
+  view.authUx.failure(429, { retry_after: 12 }, { headers: { get: () => null } }, false);
+  assert.equal(view.submit.disabled, true);
+  assert.match(view.authNotice.textContent, /12 秒后可重试/);
+  assert.equal(view.username.value, 'retry-user');
+  assert.equal(view.submits, 0);
+
+  view.submit.disabled = false;
+  view.authUx.afterRequest();
+  assert.equal(view.submit.disabled, true, 'request cleanup does not override a live cooldown');
+  view.authUx.reset();
+  assert.equal(view.authNotice.hidden, false, 'opening or resetting the auth dialog preserves an active cooldown');
+  assert.match(view.authNotice.textContent, /12 秒后可重试/);
+  view.advance(7000);
+  assert.equal(view.submit.disabled, true);
+  assert.match(view.authNotice.textContent, /5 秒后可重试/);
+  view.advance(5000);
+  assert.equal(view.submit.disabled, false);
+  assert.equal(view.submit.disabled, false);
+  assert.match(view.authNotice.textContent, /可以安全重试/);
+  assert.equal(view.submits, 0, 'cooldown expiry never replays the previous credential request');
+});
+
+test('uninitialized authentication recovery returns focus to the setup token', () => {
+  const view = fixture();
+  view.showAuthMask(true);
+  view.authUx.failure('setup', { error: '请先初始化管理员' }, null, false);
+  assert.equal(view.document.activeElement, view.setupToken);
+  assert.match(view.authErr.textContent, /初始化管理员/);
+  assert.match(view.authNotice.textContent, /向站点管理员取得初始化令牌/);
+});
+
+test('authentication recovery loads on demand and loaded handlers leave retry controls enabled', async () => {
+  const view = fixture({ lazyRecovery: true });
+  view.username.value = 'deferred-user';
+  view.authUx.failure(401, { error: '用户名或密码不正确' }, { headers: { get: () => null } }, false);
+  assert.equal(view.submit.disabled, true, 'the retry action stays blocked until recovery UI is ready');
+  view.submit.disabled = false;
+  view.authUx.afterRequest();
+  assert.equal(view.submit.disabled, true, 'request cleanup does not expose a second submit while recovery loads');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(view.deferredLoads, ['authRecovery']);
+  assert.equal(view.submit.disabled, false);
+  assert.equal(view.document.activeElement, view.password);
+  assert.equal(view.username.value, 'deferred-user');
+
+  view.authUx.failure(401, { error: '用户名或密码不正确' }, { headers: { get: () => null } }, false);
+  assert.equal(view.submit.disabled, false, 'a later failure takes the already-loaded recovery path without getting stuck');
+});
+
+test('authentication recovery asset failure restores manual retry', async () => {
+  const view = fixture({ lazyRecovery: true, recoveryLoads: false });
+  view.authUx.failure(500, { error: 'temporary error' }, { headers: { get: () => null } }, false);
+  assert.equal(view.submit.disabled, true);
+  view.submit.disabled = false;
+  view.authUx.afterRequest();
+  assert.equal(view.submit.disabled, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.submit.disabled, false);
+  assert.match(view.authNotice.textContent, /恢复提示加载失败/);
+  assert.deepEqual(view.deferredLoads, ['authRecovery']);
+});
+
+test('reset during recovery loading cannot leave stale errors or a disabled login action', async () => {
+  const view = fixture({ lazyRecovery: true, recoveryLoads: false });
+  view.authUx.failure(500, { error: 'temporary error' }, { headers: { get: () => null } }, false);
+  view.authUx.reset();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.submit.disabled, false);
+  assert.equal(view.authErr.hidden, true);
+  assert.equal(view.authNotice.hidden, true);
 });

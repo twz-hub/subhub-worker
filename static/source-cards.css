@@ -29,6 +29,7 @@
 .source-card-trend-line { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
 .source-card-trend-label { fill: var(--text-dim); font: 8px system-ui, sans-serif; }
 .source-card-trend-point { fill: var(--accent); stroke: var(--panel); stroke-width: 1; }
+.source-card-trend-anomaly-point { fill: var(--bad); stroke: var(--panel); stroke-width: 2; }
 .source-card-comparison { min-width: 0; margin: 0 0 10px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-comparison legend, .source-card-comparison figcaption { font-weight: 650; color: var(--text); }
 .source-card-comparison .source-card-layout-label { display: flex; flex-wrap: wrap; justify-content: start; }
@@ -267,6 +268,9 @@
 .source-card-comparison-history input, .source-card-comparison-history select { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; font: inherit; overflow-wrap: anywhere; }
 .source-card-preference-sync-actions, .source-card-share-registry-controls, .source-card-comparison-history-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .source-card-preference-sync-actions .btn, .source-card-share-registry-controls .btn, .source-card-comparison-history-controls .btn { min-height: 40px; }
+.source-card-history-review-actions, .source-card-history-archive { display: grid; gap: 6px; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-history-review-actions p, .source-card-history-archive p { margin: 0; color: var(--text-dim); line-height: 1.5; }
+.source-card-history-archive-preview { flex: 1 1 100%; max-height: 240px; overflow: auto; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-preference-sync-preview { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
 .source-card-preference-sync-preview .is-changed { color: var(--text); font-weight: 650; }
 .source-card-share-registry [role="status"], .source-card-comparison-history [role="status"] { min-width: 0; color: var(--text); overflow-wrap: anywhere; }
@@ -383,6 +387,16 @@
 .source-card-history-management-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 4px; }
 .source-card-history-management-choices label { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; padding: 4px 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-history-management-choices input { flex: 0 0 auto; width: 20px; height: 20px; }
+.source-card-history-delete-preview { display: grid; gap: 6px; min-width: 0; padding: 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--bad) 6%, transparent); }
+.source-card-history-delete-preview[hidden] { display: none; }
+.source-card-history-delete-preview p { margin: 0; color: var(--text-dim); }
+.source-card-history-delete-preview ol { display: grid; gap: 4px; max-height: 220px; overflow: auto; margin: 0; padding-inline-start: 24px; }
+.source-card-history-delete-preview li { overflow-wrap: anywhere; }
+.source-card-history-delete-preview :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.source-card-history-comparison-scope { display: grid; gap: 4px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.source-card-history-anomaly-status { padding: 6px 8px; border-inline-start: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); overflow-wrap: anywhere; }
+.source-card-history-anomaly-badge { display: inline-flex; max-width: 100%; padding: 2px 6px; border: 1px solid var(--bad); border-radius: 999px; color: var(--bad); font-size: 11px; font-weight: 650; overflow-wrap: anywhere; }
+.source-card-history-anomaly-row:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .source-card-history-management-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .source-card-history-management-actions .btn { min-height: 40px; }
 .source-card-history-management :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

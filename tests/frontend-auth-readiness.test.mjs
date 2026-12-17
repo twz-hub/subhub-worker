@@ -146,10 +146,35 @@ test('offline state blocks retry until connectivity returns without auto-submitt
 
   view.listeners.get('online')();
   assert.equal(retry.disabled, false);
-  assert.match(view.elements.get('authBootNetwork').textContent, /网络已连接/);
+  assert.match(view.elements.get('authBootNetwork').textContent, /已联网/);
   assert.equal(attempts, 0, 'online only enables an explicit retry');
   view.listeners.get('offline')();
   assert.equal(retry.disabled, true);
+});
+
+test('connectivity wording does not infer session validity and retry exposes its next step', async () => {
+  let finishRetry;
+  const view = readinessFixture({ onRetry: () => new Promise(resolve => { finishRetry = resolve; }) });
+  const { controller, elements, listeners } = view;
+  const retry = elements.get('authBootRetry');
+
+  controller.unavailable();
+  assert.match(elements.get('authBootNetwork').textContent, /不代表会话失效/);
+  assert.equal(retry.attributes['aria-describedby'], 'authBootMessage authBootNetwork');
+
+  const pending = controller.retry();
+  assert.equal(controller.snapshot().phase, 'checking');
+  assert.match(elements.get('authBootMessage').textContent, /手动重查（1 次）/);
+  assert.match(elements.get('authBootMessage').textContent, /不会重发密码/);
+  assert.equal(retry.attributes['aria-describedby'], 'authBootMessage');
+  listeners.get('offline')();
+  assert.equal(controller.snapshot().online, false);
+  assert.match(elements.get('authBootMessage').textContent, /不会重发密码/);
+
+  finishRetry();
+  assert.equal(await pending, false);
+  assert.equal(controller.snapshot().phase, 'unavailable');
+  assert.equal(retry.textContent, '重新检查（手动 1 次）');
 });
 
 test('failed retry returns focus to its control and keeps the shell concealed', async () => {
@@ -180,10 +205,22 @@ test('failed retries preserve a bounded, non-sensitive attempt count and elapsed
   const view = readinessFixture({ now: () => currentTime, onRetry: async () => { currentTime += 2400; throw new Error('secret'); } });
   view.controller.unavailable();
   await view.controller.retry();
-  assert.equal(view.elements.get('authBootRetry').textContent, '重新检查（已尝试 1 次）');
+  assert.equal(view.elements.get('authBootRetry').textContent, '重新检查（手动 1 次）');
   assert.match(view.elements.get('authBootElapsed').textContent, /本次检查耗时 2 秒/);
   assert.doesNotMatch(view.elements.get('authBootElapsed').textContent, /secret/);
   assert.equal(view.elements.get('panelShell').hidden, true);
+});
+
+test('a check that starts at the zero clock still reports its elapsed time', async () => {
+  let currentTime = 0;
+  const view = readinessFixture({
+    now: () => currentTime,
+    onRetry: async () => { currentTime = 1200; throw new Error('private'); },
+  });
+  view.controller.unavailable();
+  await view.controller.retry();
+  assert.match(view.elements.get('authBootElapsed').textContent, /本次检查耗时 1 秒/);
+  assert.doesNotMatch(view.elements.get('authBootElapsed').textContent, /private/);
 });
 
 test('startup reveals the shell only after /api/me confirms an authenticated session', async () => {

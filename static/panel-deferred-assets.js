@@ -3,6 +3,7 @@
 (() => {
   const definitions = Object.freeze({
     userWorkspace: { mount: '', button: '', label: '个人工作区', script: 'user-workspace', style: 'user-workspace' },
+    authRecovery: { script: 'auth-recovery', style: 'auth-recovery' },
     personalDownload: { mount: '', button: '', label: '个人订阅下载', script: 'personal-download', style: 'user-workspace' },
     healthAnalytics: { mount: '', button: '', label: '节点健康分析', script: 'health-analytics', style: 'health-analytics' },
     sourceCards: { script: 'source-cards', style: 'source-cards' },

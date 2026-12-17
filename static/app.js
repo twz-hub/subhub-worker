@@ -295,20 +295,19 @@ async function tryLogin() {
       toast('欢迎回来，' + (d.username || username) + '（' + (d.role === 'admin' ? '管理员' : '普通用户') + '）');
       await init();
     } else {
-      err.hidden = false;
       if (d.setup_required) showAuthMask(true);
-      err.textContent = d.error || '用户名或密码不正确';
+      globalThis.SubHubAuthUx?.failure?.(d.setup_required ? 'setup' : r.status, d, r, registering);
       const panel = $('.auth-panel');
       panel.classList.remove('shake');
       void panel.offsetWidth;   // 重置动画
       panel.classList.add('shake');
     }
-  } catch (e) {
+  } catch {
     if (epoch !== authEpoch) return;
-    err.hidden = false;
-    err.textContent = (registering ? '注册请求失败：' : '登录请求失败：') + e.message;
+    globalThis.SubHubAuthUx?.failure?.('network', null, null, registering);
   } finally {
     btnBusy(loginButton, false);
+    globalThis.SubHubAuthUx?.afterRequest?.();
     $('#authModeLogin').disabled = false;
     $('#authModeRegister').disabled = false;
     renderAuthMode();
