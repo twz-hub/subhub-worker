@@ -30,18 +30,22 @@ class Element {
 }
 function fixture(getLang = () => 'zh-CN') {
   const values = new Map();
+  let blockedStorageKey = '';
   const document = { activeElement: null };
   const context = { globalThis: null, SubHubI18n: { getLang },
-    localStorage: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) },
+    localStorage: { getItem: key => values.get(key) ?? null, setItem(key, value) { if (blockedStorageKey === key) throw new Error('blocked'); values.set(key, String(value)); }, removeItem: key => values.delete(key) },
     document: { ...document, createElement: tag => new Element(tag), createElementNS: () => new Element('svg') } };
   context.globalThis = context;
   activeDocument = context.document;
   runInNewContext(qualitySource, context);
   runInNewContext(source, context);
-  return { ...context.SubHubPanelDashboardV2, storage: values, document: context.document };
+  return { ...context.SubHubPanelDashboardV2, storage: values, document: context.document,
+    blockStorageKey: key => { blockedStorageKey = key; } };
 }
 const now = Date.parse('2026-12-12T12:00:00Z');
 const walk = element => [element.textContent, ...element.children.map(walk)].join(' ');
+const allElements = element => [element, ...(element.children || []).flatMap(allElements)];
+const layoutProfileControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardLayoutProfile === action);
 
 test('empty dashboard is bounded and explicitly unknown', () => {
   const api = fixture();
@@ -260,7 +264,7 @@ test('rare failures remain visible on cards, daily evidence and the distribution
 
 test('dashboard widget order supports keyboard moves, drag drops, persistence and reset', () => {
   const api = fixture(); const parent = new Element();
-  api.bind({ authorized: () => true, getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
   const root = api.mount(parent), content = root.children[4], reset = root.children[5];
   const order = () => content.children.map(widget => widget.dataset.dashboardWidget);
   assert.deepEqual(order().slice(0, 4), ['metrics', 'attention', 'generated', 'distribution']);
@@ -268,18 +272,449 @@ test('dashboard widget order supports keyboard moves, drag drops, persistence an
   before.querySelector('[data-layout-move="earlier"]').events.click();
   assert.deepEqual(order().slice(0, 3), ['attention', 'metrics', 'generated']);
   assert.match(root.children[3].textContent, /优先关注 已移至第 1 项，共 6 项/);
-  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1')).slice(0, 3), ['attention', 'metrics', 'generated']);
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), ['scope-nodes', 'scope-sources', 'empty', 'attention', 'limit', 'metrics', 'generated', 'distribution', 'evidence', 'origins']);
 
   const first = content.children[0], target = content.children[2];
   first.children[0].children[0].events.dragstart({ dataTransfer: { setData() {}, effectAllowed: '' } });
   target.events.drop({ preventDefault() {}, clientY: 90, dataTransfer: { getData: () => first.dataset.dashboardWidget } });
   assert.equal(order()[2], 'attention');
   assert.match(root.children[3].textContent, /优先关注 已移至第 3 项，共 6 项/);
-  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1')), order().concat(['scope-nodes', 'scope-sources', 'empty', 'limit', 'evidence', 'origins']).filter((id, index, all) => all.indexOf(id) === index));
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'generated', 'attention', 'distribution', 'evidence', 'origins']);
   reset.events.click();
   assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
-  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1')), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins', 'scope-nodes', 'scope-sources', 'empty', 'limit']);
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
   assert.equal(reset.disabled, true);
+});
+
+test('named dashboard layout profiles save, rename, apply and delete local widget orders', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const parent = new Element(), root = api.mount(parent), content = root.children[4];
+  const order = () => content.children.map(widget => widget.dataset.dashboardWidget);
+  const completeOrder = () => {
+    const visible = order(), visibleSet = new Set(visible);
+    let nextVisible = 0;
+    return ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins']
+      .map(id => visibleSet.has(id) ? visible[nextVisible++] : id);
+  };
+  const key = 'subhub_dashboard_layout_profiles_v1:alice';
+  const list = layoutProfileControl(root, 'list');
+  const name = layoutProfileControl(root, 'name');
+  const save = layoutProfileControl(root, 'save');
+  const apply = layoutProfileControl(root, 'apply');
+  const update = layoutProfileControl(root, 'update');
+  const remove = layoutProfileControl(root, 'delete');
+  const previewSummary = layoutProfileControl(root, 'preview-summary');
+
+  assert.equal(list.disabled, false);
+  name.value = '运维看板'; name.events.input();
+  save.events.click();
+  let stored = JSON.parse(api.storage.get(key));
+  assert.equal(stored.schema, 'subhub.dashboard-layout-profiles.v1');
+  assert.equal(stored.version, 1);
+  assert.deepEqual(stored.profiles[0], { name: '运维看板', order: completeOrder() });
+  assert.equal(list.value, '运维看板');
+  assert.equal(apply.disabled, false);
+
+  const metrics = content.children.find(widget => widget.dataset.dashboardWidget === 'metrics');
+  metrics.querySelector('[data-layout-move="later"]').events.click();
+  const changedOrder = completeOrder();
+  assert.notDeepEqual(changedOrder, stored.profiles[0].order);
+  name.value = '每日巡检'; name.events.input();
+  update.events.click();
+  stored = JSON.parse(api.storage.get(key));
+  assert.deepEqual(stored.profiles[0], { name: '每日巡检', order: changedOrder });
+  assert.equal(list.value, '每日巡检');
+
+  name.value = '每日巡检'; name.events.input();
+  assert.equal(save.disabled, true, 'a case-insensitive duplicate cannot be saved as a new profile');
+  api.resetLayout();
+  assert.notDeepEqual(order(), changedOrder);
+  assert.match(previewSummary.textContent, /将调整 2 个组件的位置/);
+  const preview = layoutProfileControl(root, 'preview');
+  const previewItems = allElements(preview).filter(item => item.dataset?.dashboardLayoutPreviewItem);
+  assert.deepEqual(previewItems.map(item => item.dataset.dashboardLayoutPreviewItem), ['attention', 'metrics']);
+  assert.match(walk(preview), /优先关注.*当前第 6 项 → 应用后第 4 项/);
+  assert.match(walk(preview), /关键指标.*当前第 4 项 → 应用后第 6 项/);
+  apply.events.click();
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), changedOrder, 'applying a profile restores all widget positions including currently hidden widgets');
+  assert.deepEqual(order(), changedOrder.filter(id => order().includes(id)));
+  assert.match(previewSummary.textContent, /与当前看板顺序一致/);
+  const beforeDeleteOrder = order();
+  remove.events.click();
+  assert.match(remove.textContent, /再次确认删除/);
+  assert.equal(JSON.parse(api.storage.get(key)).profiles.length, 1);
+  remove.events.click();
+  assert.deepEqual(JSON.parse(api.storage.get(key)).profiles, []);
+  assert.deepEqual(order(), beforeDeleteOrder, 'deleting a profile does not change the active layout');
+});
+
+test('dashboard layout profiles preserve hidden widget slots when visible widgets are reordered', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [], filtered: () => true });
+  const root = api.mount(new Element()), content = root.children[4];
+  const visibleOrder = () => content.children.map(widget => widget.dataset.dashboardWidget);
+  assert.deepEqual(visibleOrder(), ['scope-nodes', 'metrics', 'generated']);
+  content.children[2].querySelector('[data-layout-move="earlier"]').events.click();
+  assert.deepEqual(visibleOrder(), ['scope-nodes', 'generated', 'metrics']);
+
+  const name = layoutProfileControl(root, 'name');
+  const save = layoutProfileControl(root, 'save');
+  name.value = '稀疏视图'; name.events.input(); save.events.click();
+  const stored = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice'));
+  assert.deepEqual(stored.profiles[0].order, ['scope-nodes', 'scope-sources', 'empty', 'generated', 'limit', 'attention', 'metrics', 'distribution', 'evidence', 'origins']);
+
+  api.resetLayout();
+  const preview = layoutProfileControl(root, 'preview');
+  const previewItems = allElements(preview).filter(item => item.dataset?.dashboardLayoutPreviewItem);
+  assert.deepEqual(previewItems.map(item => item.dataset.dashboardLayoutPreviewItem), ['generated', 'metrics']);
+  assert.doesNotMatch(walk(preview), /统计范围|优先关注/);
+  assert.doesNotMatch(walk(preview), /当前未显示/);
+});
+
+test('dashboard layout profiles isolate accounts and reject stale or malformed local storage', () => {
+  let user = 'alice';
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => user, getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element());
+  const keyFor = id => 'subhub_dashboard_layout_profiles_v1:' + id;
+  const list = layoutProfileControl(root, 'list');
+  const name = layoutProfileControl(root, 'name');
+  const save = layoutProfileControl(root, 'save');
+  const profileNames = () => JSON.parse(api.storage.get(keyFor(user)) || '{"profiles":[]}').profiles.map(item => item.name);
+
+  name.value = 'Alice'; name.events.input(); save.events.click();
+  assert.deepEqual(profileNames(), ['Alice']);
+  user = 'bob'; api.update();
+  assert.equal(list.value, '');
+  assert.deepEqual(profileNames(), []);
+  name.value = 'Bob'; name.events.input(); save.events.click();
+  assert.deepEqual(profileNames(), ['Bob']);
+  assert.equal(JSON.parse(api.storage.get(keyFor('alice'))).profiles[0].name, 'Alice');
+
+  user = 'alice'; api.update();
+  assert.deepEqual(profileNames(), ['Alice']);
+  const aliceData = JSON.parse(api.storage.get(keyFor('alice')));
+  const externalData = { ...aliceData, profiles: [...aliceData.profiles, { name: '外部标签', order: aliceData.profiles[0].order }] };
+  const externalRaw = JSON.stringify(externalData);
+  api.storage.set(keyFor('alice'), externalRaw);
+  name.value = '不应覆盖'; name.events.input(); save.events.click();
+  assert.equal(api.storage.get(keyFor('alice')), externalRaw);
+  assert.match(layoutProfileControl(root, 'status').textContent, /其他标签页已更改/);
+
+  const corrupted = fixture();
+  corrupted.storage.set(keyFor('alice'), JSON.stringify({ schema: 'subhub.dashboard-layout-profiles.v1', version: 1,
+    profiles: [{ name: '错误顺序', order: ['metrics'] }] }));
+  corrupted.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const damagedRoot = corrupted.mount(new Element());
+  assert.match(layoutProfileControl(damagedRoot, 'status').textContent, /存档损坏/);
+  assert.equal(layoutProfileControl(damagedRoot, 'save').disabled, true);
+  assert.equal(layoutProfileControl(damagedRoot, 'list').disabled, true);
+});
+
+test('dashboard layout JSON export is allowlisted and import previews then resolves case-insensitive conflicts', () => {
+  const exporter = fixture();
+  exporter.bind({ authorized: () => true, getUser: () => 'alice',
+    getNodes: () => [{ id: 'PRIVATE_NODE', host: 'private.example', status: 'alive' }],
+    getSubs: () => [{ name: 'PRIVATE_SOURCE', url: 'https://secret.invalid/token' }] });
+  const exportRoot = exporter.mount(new Element());
+  const exportName = layoutProfileControl(exportRoot, 'name');
+  exportName.value = '运维布局'; exportName.events.input();
+  layoutProfileControl(exportRoot, 'save').events.click();
+  layoutProfileControl(exportRoot, 'export').events.click();
+  const raw = layoutProfileControl(exportRoot, 'json').value;
+  const payload = JSON.parse(raw);
+  assert.deepEqual(Object.keys(payload).sort(), ['profile', 'schema', 'version']);
+  assert.equal(payload.schema, 'subhub.dashboard-layout-profile-transfer.v1');
+  assert.deepEqual(Object.keys(payload.profile).sort(), ['name', 'order']);
+  assert.equal(payload.profile.name, '运维布局');
+  assert.doesNotMatch(raw, /alice|PRIVATE_NODE|private\.example|PRIVATE_SOURCE|secret\.invalid/);
+
+  const imported = { ...payload, profile: { ...payload.profile, name: '运维布局', order: [...payload.profile.order].reverse() } };
+  const receiver = fixture();
+  receiver.bind({ authorized: () => true, getUser: () => 'bob', getNodes: () => [], getSubs: () => [] });
+  const root = receiver.mount(new Element()), textarea = layoutProfileControl(root, 'json');
+  textarea.value = JSON.stringify(imported);
+  const beforeOrder = root.children[4].children.map(widget => widget.dataset.dashboardWidget);
+  assert.equal(layoutProfileControl(root, 'import-preview').events.click(), true);
+  assert.match(layoutProfileControl(root, 'preview-summary').textContent, /导入预览.*将调整/);
+  assert.equal(receiver.storage.has('subhub_dashboard_layout_profiles_v1:bob'), false, 'preview does not mutate storage');
+  assert.deepEqual(root.children[4].children.map(widget => widget.dataset.dashboardWidget), beforeOrder);
+  layoutProfileControl(root, 'import-apply').events.click();
+  const saved = JSON.parse(receiver.storage.get('subhub_dashboard_layout_profiles_v1:bob'));
+  assert.deepEqual(saved.profiles, [imported.profile]);
+  assert.deepEqual(root.children[4].children.map(widget => widget.dataset.dashboardWidget), beforeOrder,
+    'import stores a profile but does not apply its widget order');
+  assert.equal(layoutProfileControl(root, 'list').value, '运维布局');
+});
+
+test('dashboard profile import supports rename, overwrite and skip without cross-account writes', () => {
+  const api = fixture();
+  let user = 'alice';
+  api.bind({ authorized: () => true, getUser: () => user, getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element());
+  const name = layoutProfileControl(root, 'name');
+  name.value = 'Existing'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  const originalRaw = api.storage.get('subhub_dashboard_layout_profiles_v1:alice');
+  const originalOrder = JSON.parse(originalRaw).profiles[0].order;
+  const incomingOrder = [...originalOrder].reverse();
+  const incoming = JSON.stringify({ schema: 'subhub.dashboard-layout-profile-transfer.v1', version: 1,
+    profile: { name: 'existing', order: incomingOrder } });
+  const json = layoutProfileControl(root, 'json');
+
+  json.value = incoming; layoutProfileControl(root, 'import-preview').events.click();
+  layoutProfileControl(root, 'import-skip').events.click();
+  assert.equal(api.storage.get('subhub_dashboard_layout_profiles_v1:alice'), originalRaw);
+
+  json.value = incoming; layoutProfileControl(root, 'import-preview').events.click();
+  name.value = 'Renamed'; name.events.input();
+  layoutProfileControl(root, 'import-rename').events.click();
+  let entries = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice')).profiles;
+  assert.deepEqual(entries.map(item => item.name), ['Existing', 'Renamed']);
+  assert.deepEqual(entries[1].order, incomingOrder);
+
+  json.value = incoming; layoutProfileControl(root, 'import-preview').events.click();
+  layoutProfileControl(root, 'import-apply').events.click();
+  entries = JSON.parse(api.storage.get('subhub_dashboard_layout_profiles_v1:alice')).profiles;
+  assert.deepEqual(entries.map(item => item.name), ['Existing', 'Renamed']);
+  assert.deepEqual(entries[0].order, incomingOrder, 'overwrite is case-insensitive and preserves the local display name');
+
+  user = 'bob'; api.update();
+  const bobProfilesBefore = api.storage.get('subhub_dashboard_layout_profiles_v1:bob');
+  json.value = incoming; layoutProfileControl(root, 'import-preview').events.click();
+  layoutProfileControl(root, 'import-apply').events.click();
+  assert.equal(api.storage.get('subhub_dashboard_layout_profiles_v1:alice'), JSON.stringify({
+    schema: 'subhub.dashboard-layout-profiles.v1', version: 1, profiles: entries,
+  }));
+  assert.equal(api.storage.get('subhub_dashboard_layout_profiles_v1:bob'), JSON.stringify({
+    schema: 'subhub.dashboard-layout-profiles.v1', version: 1, profiles: [{ name: 'existing', order: incomingOrder }],
+  }));
+  assert.notEqual(api.storage.get('subhub_dashboard_layout_profiles_v1:bob'), bobProfilesBefore);
+});
+
+test('dashboard import respects the eight-profile cap while allowing an exact-name overwrite', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+  name.value = 'Base'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  for (let index = 1; index < 8; index++) {
+    name.value = 'Profile ' + index; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  }
+  const profilesKey = 'subhub_dashboard_layout_profiles_v1:alice';
+  const original = api.storage.get(profilesKey);
+  const order = ['scope-nodes', 'scope-sources', 'empty', 'attention', 'limit', 'metrics', 'generated', 'distribution', 'evidence', 'origins'];
+  const transfer = profileName => JSON.stringify({ schema: 'subhub.dashboard-layout-profile-transfer.v1', version: 1,
+    profile: { name: profileName, order } });
+  const json = layoutProfileControl(root, 'json');
+  json.value = transfer('Ninth'); layoutProfileControl(root, 'import-preview').events.click();
+  assert.equal(layoutProfileControl(root, 'import-apply').disabled, true);
+  assert.equal(layoutProfileControl(root, 'import-rename').disabled, true);
+  assert.equal(api.storage.get(profilesKey), original);
+
+  json.value = transfer('base'); layoutProfileControl(root, 'import-preview').events.click();
+  assert.equal(layoutProfileControl(root, 'import-apply').disabled, false);
+  layoutProfileControl(root, 'import-apply').events.click();
+  const saved = JSON.parse(api.storage.get(profilesKey));
+  assert.equal(saved.profiles.length, 8);
+  assert.equal(saved.profiles[0].name, 'Base');
+  assert.deepEqual(saved.profiles[0].order, order);
+});
+
+test('failed profile application rolls its history write back and keeps the active layout unchanged', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+  name.value = 'Default'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  api.moveWidget('metrics', 1);
+  name.value = 'Moved'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  api.resetLayout();
+  const before = [...api.storage.entries()];
+  api.blockStorageKey('subhub_dashboard_layout_v1:alice');
+  layoutProfileControl(root, 'apply').events.click();
+  assert.deepEqual([...api.storage.entries()], before, 'a history write is rolled back if the layout write fails');
+  assert.match(layoutProfileControl(root, 'status').textContent, /无法保存当前看板或撤销记录/);
+  assert.deepEqual(root.children[4].children.map(widget => widget.dataset.dashboardWidget),
+    ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
+});
+
+test('invalid, oversized, multibyte oversized and unknown-field layout imports make zero storage changes', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), json = layoutProfileControl(root, 'json');
+  const before = [...api.storage.entries()];
+  const order = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
+  const base = { schema: 'subhub.dashboard-layout-profile-transfer.v1', version: 1, profile: { name: 'Safe', order } };
+  const invalidValues = [
+    '{broken',
+    JSON.stringify({ ...base, extra: 'rejected' }),
+    JSON.stringify({ ...base, profile: { name: 'Safe', order: order.slice(1) } }),
+    JSON.stringify({ ...base, profile: { name: 7, order } }),
+    ' '.repeat(8193),
+    JSON.stringify({ ...base, profile: { name: '界'.repeat(3000), order } }),
+  ];
+  for (const value of invalidValues) {
+    json.value = value;
+    layoutProfileControl(root, 'import-preview').events.click();
+    assert.match(layoutProfileControl(root, 'status').textContent, /JSON 无效/);
+    assert.deepEqual([...api.storage.entries()], before);
+  }
+});
+
+test('layout file import rejects declared and actual UTF-8 size before storage changes and cancels across accounts', async () => {
+  let user = 'alice';
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => user, getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), fileInput = layoutProfileControl(root, 'file');
+  const before = [...api.storage.entries()];
+  let reads = 0;
+  fileInput.files = [{ size: 8193, text() { reads++; return ''; } }];
+  fileInput.events.change();
+  assert.equal(reads, 0, 'File.size is checked before reading');
+  assert.match(layoutProfileControl(root, 'status').textContent, /文件超过 8 KiB/);
+  assert.deepEqual([...api.storage.entries()], before);
+
+  fileInput.files = [{ size: 1, text: () => '界'.repeat(3000) }];
+  fileInput.events.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(layoutProfileControl(root, 'status').textContent, /实际 UTF-8 内容超过 8 KiB/);
+  assert.deepEqual([...api.storage.entries()], before);
+
+  const transfer = JSON.stringify({ schema: 'subhub.dashboard-layout-profile-transfer.v1', version: 1,
+    profile: { name: 'Alice draft', order: ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'] } });
+  fileInput.files = [{ size: Buffer.byteLength(transfer), text: () => transfer }];
+  fileInput.events.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(layoutProfileControl(root, 'preview-summary').textContent, /导入预览/);
+  assert.deepEqual([...api.storage.entries()], before, 'a valid file is previewed without committing it');
+
+  let resolveFile;
+  fileInput.files = [{ size: Buffer.byteLength(transfer), text: () => new Promise(resolve => { resolveFile = resolve; }) }];
+  fileInput.events.change();
+  await Promise.resolve();
+  user = 'bob'; api.update();
+  resolveFile(transfer);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(layoutProfileControl(root, 'status').textContent, /账号已切换/);
+  assert.equal(api.storage.has('subhub_dashboard_layout_profiles_v1:alice'), false);
+  assert.equal(api.storage.has('subhub_dashboard_layout_profiles_v1:bob'), false);
+  assert.deepEqual([...api.storage.entries()].filter(([key]) => key.startsWith('subhub_dashboard_layout_profiles_v1:')), []);
+});
+
+test('applied profile undo and redo persist across refresh and remain account scoped', () => {
+  let user = 'alice';
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => user, getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element()), order = () => root.children[4].children.map(widget => widget.dataset.dashboardWidget);
+  const name = layoutProfileControl(root, 'name');
+  name.value = 'Default'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  api.moveWidget('metrics', 1);
+  name.value = 'Moved'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  const moved = order();
+  api.resetLayout();
+  layoutProfileControl(root, 'apply').events.click();
+  assert.deepEqual(order(), moved);
+  assert.equal(layoutProfileControl(root, 'undo').disabled, false);
+  api.update();
+  layoutProfileControl(root, 'undo').events.click();
+  assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
+  assert.equal(api.document.activeElement, layoutProfileControl(root, 'undo'));
+  api.update();
+  assert.equal(layoutProfileControl(root, 'redo').disabled, false);
+  layoutProfileControl(root, 'redo').events.click();
+  assert.deepEqual(order(), moved);
+  const aliceOrder = api.storage.get('subhub_dashboard_layout_v1:alice');
+  const aliceHistory = api.storage.get('subhub_dashboard_layout_history_v1:alice');
+  assert.equal(JSON.parse(aliceHistory).undo.length, 1);
+
+  user = 'bob'; api.update();
+  assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
+  assert.equal(layoutProfileControl(root, 'undo').disabled, true);
+  assert.equal(api.storage.has('subhub_dashboard_layout_v1:bob'), false);
+  assert.equal(api.storage.get('subhub_dashboard_layout_v1:alice'), aliceOrder);
+  assert.equal(api.storage.get('subhub_dashboard_layout_history_v1:alice'), aliceHistory);
+  user = 'alice'; api.update();
+  assert.deepEqual(order(), moved);
+  assert.equal(layoutProfileControl(root, 'undo').disabled, false);
+});
+
+test('undo reloads an externally changed layout without overwriting its history', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element()), order = () => root.children[4].children.map(widget => widget.dataset.dashboardWidget);
+  const name = layoutProfileControl(root, 'name');
+  name.value = 'Default'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  api.moveWidget('metrics', 1);
+  name.value = 'Moved'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+  api.resetLayout();
+  layoutProfileControl(root, 'apply').events.click();
+  const historyKey = 'subhub_dashboard_layout_history_v1:alice';
+  const historyBeforeExternalChange = api.storage.get(historyKey);
+  const externalOrder = ['attention', 'generated', 'metrics', 'distribution', 'evidence', 'origins'];
+  api.storage.set('subhub_dashboard_layout_v1:alice', JSON.stringify(externalOrder));
+
+  layoutProfileControl(root, 'undo').events.click();
+
+  assert.deepEqual(order(), externalOrder);
+  assert.equal(layoutProfileControl(root, 'undo').disabled, true);
+  assert.equal(api.storage.get(historyKey), historyBeforeExternalChange);
+  assert.match(layoutProfileControl(root, 'status').textContent, /其他标签页已更改当前布局/);
+});
+
+test('profile application history retains only the latest five snapshots', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+  for (let index = 0; index < 7; index++) {
+    name.value = 'Layout ' + index; name.events.input(); layoutProfileControl(root, 'save').events.click();
+    api.moveWidget('metrics', index % 2 === 0 ? 1 : -1);
+  }
+  const list = layoutProfileControl(root, 'list'), apply = layoutProfileControl(root, 'apply');
+  for (let index = 0; index < 7; index++) {
+    list.value = 'Layout ' + index; list.events.change(); apply.events.click();
+  }
+  const history = JSON.parse(api.storage.get('subhub_dashboard_layout_history_v1:alice'));
+  assert.equal(history.undo.length, 5);
+  for (let index = 0; index < 5; index++) layoutProfileControl(root, 'undo').events.click();
+  assert.equal(JSON.parse(api.storage.get('subhub_dashboard_layout_history_v1:alice')).undo.length, 0);
+  assert.equal(layoutProfileControl(root, 'undo').disabled, true);
+});
+
+test('keyboard widget reordering supports focus, movement, confirmation, cancellation and live announcements', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element()), content = root.children[4];
+  const order = () => content.children.map(widget => widget.dataset.dashboardWidget);
+  const initial = order();
+  const widget = content.children.find(item => item.dataset.dashboardWidget === 'metrics');
+  const handle = widget.querySelector('.panel-dashboard-v2-drag');
+  assert.equal(handle.attributes['aria-keyshortcuts'], 'Enter Space ArrowUp ArrowDown Escape');
+  assert.match(handle.attributes['aria-label'], /Enter 开始.*方向键移动.*Escape 取消/);
+  const key = (value) => {
+    let prevented = false;
+    handle.events.keydown({ key: value, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  assert.equal(key('Enter'), true);
+  assert.equal(handle.attributes['aria-pressed'], 'true');
+  assert.equal(key('ArrowDown'), true);
+  assert.notDeepEqual(order(), initial);
+  assert.equal(api.storage.has('subhub_dashboard_layout_v1:alice'), false, 'movement remains a draft until confirmed');
+  assert.match(root.children[3].textContent, /Enter 确认或 Escape 取消/);
+  assert.equal(key('Escape'), true);
+  assert.deepEqual(order(), initial);
+  assert.equal(handle.attributes['aria-pressed'], 'false');
+  assert.equal(api.storage.has('subhub_dashboard_layout_v1:alice'), false);
+  assert.equal(api.document.activeElement, handle);
+
+  assert.equal(key('Enter'), true);
+  assert.equal(key('ArrowDown'), true);
+  assert.equal(key('Enter'), true);
+  assert.equal(handle.attributes['aria-pressed'], 'false');
+  assert.notDeepEqual(order(), initial);
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')),
+    ['scope-nodes', 'scope-sources', 'empty', 'attention', 'limit', 'metrics', 'generated', 'distribution', 'evidence', 'origins']);
+  assert.equal(api.document.activeElement, handle);
+  assert.equal(root.children[3].getAttribute('aria-live'), 'polite');
 });
 
 test('dashboard data refresh restores the same widget reorder control without stealing external focus', () => {

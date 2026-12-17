@@ -3728,7 +3728,7 @@ globalThis.SubHubPanelDeferredAssets?.register('sharePage', parent => {
   globalThis.SubHubPanelSharePageV2?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('dashboardV2', parent => {
-  globalThis.SubHubPanelDashboardV2?.bind({ authorized: isAdmin, epoch: () => authEpoch,
+  globalThis.SubHubPanelDashboardV2?.bind({ authorized: isAdmin, epoch: () => authEpoch, getUser: () => state.me.id,
     getNodes: () => state.nodeQueryKey === null ? null : state.nodes, getSubs: () => subsLoaded ? state.subs : null,
     filtered: () => !!state.nodeQueryKey });
   globalThis.SubHubPanelDashboardV2?.mount(parent);
