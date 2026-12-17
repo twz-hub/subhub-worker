@@ -47,6 +47,9 @@ import { appendExportRuleAudit, exportRuleAuditDownload, exportRuleAuditView, ty
 import { appendExportValidationStatistic, exportValidationStatistics, readExportValidationStatistics } from './export-validation-statistics';
 import { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
 import { manageExportExecutionHistory } from './export-history-management';
+import { evaluateExportRetentionProfiles, exportRetentionEvaluationReport, nextExportRetentionEvaluationAt,
+  readExportRetentionEvaluations, readExportRetentionProfiles, updateExportRetentionProfiles,
+  type ExportRetentionEvaluationState, type ExportRetentionProfileState } from './export-retention-profiles';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
 import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
@@ -173,6 +176,8 @@ const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
 const HEALTH_REPORT_PROFILES = 'health-report-profiles';
 const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
 const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
+const EXPORT_RETENTION_PROFILES = 'export-retention-profiles';
+const EXPORT_RETENTION_EVALUATIONS = 'export-retention-evaluations';
 const IMPORT_STATISTICS = 'import-statistics';
 
 function exportRuleAuditFailure(error: PublicError): ExportRuleAuditReason {
@@ -348,6 +353,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private rateLimitAlertReportSubscriptions!: ApiRateLimitAlertReportSubscriptions;
   private rateLimitAlertDeliveryRetry!: ApiRateLimitAlertDeliveryRetryState;
   private rateLimitAlertDeliveryRetryDegraded = false;
+  private exportRetentionProfiles!: ExportRetentionProfileState;
+  private exportRetentionProfilesDegraded = false;
+  private exportRetentionEvaluations!: ExportRetentionEvaluationState;
+  private exportRetentionEvaluationsDegraded = false;
+  private retentionEvaluationRequestedAt = Number.POSITIVE_INFINITY;
+  private retentionEvaluationRetryAt = Number.POSITIVE_INFINITY;
   private rotationNoticeSchedule: AuditSigningRotationNoticeSchedule | null = null;
   private rotationNoticeConfigDegraded = false;
   private rotationNoticeState!: AuditSigningRotationNoticeState;
@@ -381,7 +392,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
         CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS, AUDIT_FILTER_PRESET_SHARES,
-        AUDIT_TREND_PROFILES, HEALTH_REPORT_PROFILES]);
+        AUDIT_TREND_PROFILES, HEALTH_REPORT_PROFILES, EXPORT_EXECUTION_HISTORY, EXPORT_RETENTION_PROFILES,
+        EXPORT_RETENTION_EVALUATIONS]);
+      const retentionProfiles = readExportRetentionProfiles(stored.get(EXPORT_RETENTION_PROFILES));
+      this.exportRetentionProfiles = retentionProfiles.state;
+      this.exportRetentionProfilesDegraded = retentionProfiles.degraded;
+      const retentionEvaluations = readExportRetentionEvaluations(stored.get(EXPORT_RETENTION_EVALUATIONS));
+      this.exportRetentionEvaluations = retentionEvaluations.state;
+      this.exportRetentionEvaluationsDegraded = retentionEvaluations.degraded;
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
       const reviews = stored.get('probe-recovery-reviews');
@@ -672,11 +690,38 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return true;
         }),
         manageExportExecutionHistory: async command => ctx.storage.transaction(async transaction => {
-          const current = await transaction.get(EXPORT_EXECUTION_HISTORY);
-          const change = await manageExportExecutionHistory(current, command);
+          const storedState = await transaction.get([EXPORT_EXECUTION_HISTORY, EXPORT_RETENTION_PROFILES]);
+          const change = await manageExportExecutionHistory(storedState.get(EXPORT_EXECUTION_HISTORY), command, Date.now(),
+            storedState.get(EXPORT_RETENTION_PROFILES));
           if (change.changed) await transaction.put({ [EXPORT_EXECUTION_HISTORY]: change.state });
           return change.result;
         }),
+        exportRetentionProfiles: async () => {
+          const storedState = await ctx.storage.get<unknown>([EXPORT_RETENTION_PROFILES]);
+          const read = readExportRetentionProfiles(storedState.get(EXPORT_RETENTION_PROFILES));
+          if (read.degraded) throw new PublicError('导出历史保留档案存储损坏，拒绝读取');
+          return { state: read.state, degraded: false };
+        },
+        manageExportRetentionProfiles: async command => {
+          const change = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(EXPORT_RETENTION_PROFILES);
+            const update = updateExportRetentionProfiles(current, command);
+            if (update.changed) await transaction.put({ [EXPORT_RETENTION_PROFILES]: update.state });
+            return update;
+          });
+          if (change.changed) {
+            this.exportRetentionProfiles = change.state;
+            this.exportRetentionProfilesDegraded = false;
+            this.retentionEvaluationRequestedAt = Date.now() + 1000;
+            await this.ensureAlarm(this.retentionEvaluationRequestedAt, true);
+          }
+          return change.result;
+        },
+        exportRetentionEvaluations: async query => {
+          const storedState = await ctx.storage.get<unknown>([EXPORT_RETENTION_EVALUATIONS]);
+          return exportRetentionEvaluationReport(storedState.get(EXPORT_RETENTION_EVALUATIONS), query);
+        },
+        evaluateExportRetentionProfiles: async () => this.evaluateExportRetentionState(Date.now()),
         rollbackConfig: async (target, expected) => {
           const targetRevision = Number(target), expectedRevision = Number(expected);
           try {
@@ -1988,14 +2033,45 @@ export class SubHubCoordinator extends DurableObject<Env> {
     }
   }
 
-  private maintenanceAt() {
+  private async evaluateExportRetentionState(asOf: number) {
+    try {
+      const change = await this.ctx.storage.transaction(async transaction => {
+        const stored = await transaction.get([EXPORT_EXECUTION_HISTORY, EXPORT_RETENTION_PROFILES, EXPORT_RETENTION_EVALUATIONS]);
+        const result = evaluateExportRetentionProfiles(stored.get(EXPORT_EXECUTION_HISTORY),
+          stored.get(EXPORT_RETENTION_PROFILES), stored.get(EXPORT_RETENTION_EVALUATIONS), asOf);
+        if (result.changed) await transaction.put({ [EXPORT_RETENTION_EVALUATIONS]: result.state });
+        return result;
+      });
+      this.exportRetentionEvaluations = change.state;
+      this.exportRetentionEvaluationsDegraded = false;
+      this.retentionEvaluationRequestedAt = Number.POSITIVE_INFINITY;
+      this.retentionEvaluationRetryAt = Number.POSITIVE_INFINITY;
+      return change.result;
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('损坏') || error.message.includes('超限'))) {
+        this.exportRetentionEvaluationsDegraded = true;
+        this.retentionEvaluationRequestedAt = Number.POSITIVE_INFINITY;
+        this.retentionEvaluationRetryAt = Number.POSITIVE_INFINITY;
+      } else {
+        this.retentionEvaluationRequestedAt = Number.POSITIVE_INFINITY;
+        this.retentionEvaluationRetryAt = asOf + 60_000;
+      }
+      throw error;
+    }
+  }
+
+  private maintenanceAt(nowMs = Date.now()) {
     const reportRetryAt = this.rateLimitAlertDeliveryRetryDegraded || this.rateLimitAlertDeliveryRetry.exhausted
       ? Infinity : this.rateLimitAlertDeliveryRetry.nextAt ?? nextApiRateLimitAlertReportSubscriptionAt(this.rateLimitAlertReportSubscriptions);
+    const retentionEvaluationAt = this.exportRetentionProfilesDegraded || this.exportRetentionEvaluationsDegraded ? Infinity :
+      Math.min(this.retentionEvaluationRequestedAt, this.retentionEvaluationRetryAt,
+        nextExportRetentionEvaluationAt(this.exportRetentionProfiles, this.exportRetentionEvaluations, nowMs,
+          this.retentionEvaluationRetryAt));
     return Math.min(cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup),
       Math.max(this.calibrationRetryAt, this.recoveryReviews.autoCalibration?.nextAt ?? Infinity),
       cleanupEscalationAt(this.capacityCleanup, this.escalationRetryAt),
       Math.max(this.subscriptionRetryAt, nextSubscriptionAt(this.subscriptions)),
-      reportRetryAt, this.nextAuditSigningRotationNoticeAt());
+      reportRetryAt, this.nextAuditSigningRotationNoticeAt(), retentionEvaluationAt);
   }
 
   private async deliverRateLimitAlertReportSubscriptions(nowMs: number) {
@@ -2396,7 +2472,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
   async alarm(): Promise<void> {
     return this.serialized(async () => {
       const startedAt = Date.now();
-      if (this.maintenanceAt() <= startedAt) {
+      if (this.maintenanceAt(startedAt) <= startedAt) {
+        if (!this.exportRetentionProfilesDegraded && !this.exportRetentionEvaluationsDegraded &&
+            (this.retentionEvaluationRequestedAt <= startedAt || this.retentionEvaluationRetryAt <= startedAt ||
+              nextExportRetentionEvaluationAt(this.exportRetentionProfiles, this.exportRetentionEvaluations, startedAt,
+                this.retentionEvaluationRetryAt) <= startedAt)) {
+          await this.evaluateExportRetentionState(startedAt).catch(() => console.error('export_retention_evaluation_failed'));
+        }
         await this.calibrateReviews(startedAt);
         if (cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup) <= startedAt) {
           await this.cleanCapacityRetries('alarm', startedAt).catch(() => console.error('capacity_retry_cleanup_failed'));

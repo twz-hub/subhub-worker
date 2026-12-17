@@ -256,6 +256,83 @@ test('export history retention preview survives restart and applies the same age
   assert.equal(report.partial, true);
 });
 
+test('named export retention profiles persist, bind atomic prune previews, and generate read-only daily projections', async context => {
+  const view = fixture(context);
+  const profilePath = '/api/export/plans/history/retention-profiles';
+  const evaluationPath = '/api/export/plans/history/retention-evaluations';
+  const runPath = evaluationPath + '/run';
+  const prunePath = '/api/export/plans/history/prune';
+  const at = Date.now();
+  let history: unknown = appendExportExecutionHistory(undefined, { format: 'clash', status: 'completed', outcome: 'ready',
+    selectedCount: 1, bytes: 64, durationMs: 2 }, at - 10 * 86_400_000).state;
+  history = appendExportExecutionHistory(history, { format: 'links', status: 'completed', outcome: 'ready',
+    selectedCount: 1, bytes: 48, durationMs: 3 }, at - 86_400_000).state;
+  view.stored.set('export-execution-history', history);
+
+  assert.equal((await view.call(profilePath)).status, 401);
+  assert.equal((await view.call(profilePath, { account: 'reader' })).status, 403);
+  const created = await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 0,
+    name: 'Keep one recent', policy: { maxAgeDays: 5, maxEntries: 1 } } });
+  assert.equal(created.status, 200, await created.clone().text());
+  const createdBody = await created.json() as any;
+  assert.equal(createdBody.stateRevision, 1);
+  assert.equal(createdBody.profile.id, 'retention-1');
+  assert.equal((await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 1,
+    name: ' keep ONE recent ', policy: { maxEntries: 1 } } })).status, 409);
+
+  view.restart();
+  const listed = await view.call(profilePath, { account: 'admin' });
+  assert.equal(listed.status, 200);
+  assert.equal(((await listed.json() as any).state.profiles[0]).revision, 1);
+  await view.alarm();
+  assert.equal((view.stored.get('export-retention-evaluations') as any).reports.length, 1);
+  const beforeEvaluationHistory = structuredClone(view.stored.get('export-execution-history'));
+  const evaluated = await view.call(runPath, { account: 'admin', body: {} });
+  assert.equal(evaluated.status, 200, await evaluated.clone().text());
+  const report = await evaluated.json() as any;
+  assert.equal(report.day, new Date().toISOString().slice(0, 10));
+  assert.equal(report.profiles[0].currentCount, 2);
+  assert.equal(report.profiles[0].removeCount, 1);
+  assert.equal(report.profiles[0].retainedCount, 1);
+  assert.equal(report.profiles[0].byFormat.length, 5);
+  assert.deepEqual(view.stored.get('export-execution-history'), beforeEvaluationHistory);
+
+  const jsonResponse = await view.call(evaluationPath + '?days=7', { account: 'admin' });
+  assert.equal(jsonResponse.status, 200);
+  assert.equal(((await jsonResponse.json() as any).reports.length), 1);
+  const csvResponse = await view.call(evaluationPath + '?format=csv', { account: 'admin' });
+  assert.equal(csvResponse.status, 200);
+  assert.match(csvResponse.headers.get('content-type') ?? '', /text\/csv/);
+  assert.equal(csvResponse.headers.get('X-Subhub-Retention-Evaluation-SHA256')?.length, 64);
+  assert.match(await csvResponse.text(), /byFormat/);
+  const ndjsonResponse = await view.call(evaluationPath + '?format=ndjson', { account: 'admin' });
+  assert.equal(ndjsonResponse.status, 200);
+  assert.equal(JSON.parse(await ndjsonResponse.text()).type, 'evaluation');
+
+  const reference = { id: createdBody.profile.id, revision: createdBody.profile.revision };
+  const previewResponse = await view.call(prunePath, { account: 'admin', body: { action: 'preview', retentionProfile: reference } });
+  assert.equal(previewResponse.status, 200);
+  const plan = (await previewResponse.json() as any).plan;
+  assert.equal(plan.version, 4);
+  assert.equal(plan.retentionProfile.revision, 1);
+  const staleApply = { action: 'apply', retentionProfile: reference, asOf: plan.retention.evaluatedAt,
+    expectedSequence: plan.expectedSequence, fingerprint: plan.fingerprint, confirmed: true };
+  const changed = await view.call(profilePath, { account: 'admin', body: { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: reference.id, name: 'Keep recent' } });
+  assert.equal(changed.status, 200, await changed.clone().text());
+  assert.equal((await view.call(prunePath, { account: 'admin', body: staleApply })).status, 409);
+  assert.deepEqual((view.stored.get('export-execution-history') as any).entries.map((entry: any) => entry.id), [1, 2]);
+
+  assert.equal((await view.call(profilePath, { account: 'admin', body: { action: 'delete', expectedStateRevision: 2,
+    expectedRevision: 2, id: reference.id, confirmed: false } })).status, 400);
+  const corruptProfiles = { version: 1, unexpected: true };
+  view.stored.set('export-retention-profiles', corruptProfiles);
+  assert.equal((await view.call(profilePath, { account: 'admin' })).status, 503);
+  assert.equal((await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 2,
+    name: 'Must not replace damage', policy: { maxEntries: 1 } } })).status, 503);
+  assert.deepEqual(view.stored.get('export-retention-profiles'), corruptProfiles);
+});
+
 test('admin policies persist across coordinator restart with no D1 mutations and reject malformed or missing node configuration', async context => {
   const view = fixture(context), before = view.changes();
   assert.equal((await view.call('/api/distribution/order', { account: 'admin', body: { policy } })).status, 200);
