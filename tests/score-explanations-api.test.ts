@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
@@ -93,6 +93,8 @@ test('score APIs reject anonymous and ordinary accounts before reading or sampli
     assert.equal((await coordinator.fetch(view.request('/api/health/scores', undefined, account))).status, account ? 403 : 401);
     assert.equal((await coordinator.fetch(view.request('/api/health/scores?minDrops=1', undefined, account))).status, account ? 403 : 401);
     assert.equal((await coordinator.fetch(view.request('/api/health/scores/snapshot', {}, account))).status, account ? 403 : 401);
+    assert.equal((await coordinator.fetch(view.request('/api/health/scores/snapshot-retention', { action: 'preview', maxAgeDays: 7,
+      keepPerNode: 10 }, account))).status, account ? 403 : 401);
   }
   assert.ok(view.queries.every(query => !query.includes('length(history)')));
   assert.equal(view.changes(), before);
@@ -126,6 +128,49 @@ test('score GET is read-only and explicit snapshots survive DO restart with hour
   assert.equal((await coordinator.fetch(view.request('/api/health/scores/snapshot', { unknown: true }, 'admin'))).status, 400);
   assert.doesNotMatch(JSON.stringify(restored), /PRIVATE|password|server/);
   assert.equal(view.changes(), before);
+});
+
+test('snapshot retention previews exact age/per-node cleanup and rejects stale apply fingerprints', async context => {
+  const view = fixture(context);
+  const now = Date.now();
+  const snapshot = (at: number) => ({ nodeId: 'node-a', score: 67, samples: 3, successes: 2, failures: 1,
+    coverage: 'measured', at, observedThrough: at - 100, windowDays: 7 });
+  const original = { version: 1, snapshots: [snapshot(now - 31 * 86_400_000), snapshot(now - 3_600_000)] };
+  view.stored.set('score-snapshots', structuredClone(original));
+  let coordinator = view.restart();
+  const policy = { maxAgeDays: 7, keepPerNode: 10 };
+  const previewResponse = await coordinator.fetch(view.request('/api/health/scores/snapshot-retention', { action: 'preview', ...policy }, 'admin'));
+  assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.dryRun, true);
+  assert.deepEqual([preview.sourceSnapshots, preview.retainedSnapshots, preview.removedSnapshots], [2, 1, 1]);
+  assert.deepEqual(preview.removedBy, { age: 1, perNodeLimit: 0 });
+  assert.deepEqual(view.stored.get('score-snapshots'), original);
+  coordinator = view.restart();
+  const applied = await coordinator.fetch(view.request('/api/health/scores/snapshot-retention', { action: 'apply', ...policy,
+    confirmed: true, fingerprint: preview.fingerprint }, 'admin'));
+  assert.equal(applied.status, 200, await applied.clone().text());
+  assert.equal((await applied.json() as any).removedSnapshots, 1);
+  assert.equal((view.stored.get('score-snapshots') as any).snapshots.length, 1);
+  coordinator = view.restart();
+  const stale = await coordinator.fetch(view.request('/api/health/scores/snapshot-retention', { action: 'apply', ...policy,
+    confirmed: true, fingerprint: preview.fingerprint }, 'admin'));
+  assert.equal(stale.status, 409, await stale.clone().text());
+  assert.equal((await coordinator.fetch(view.request('/api/health/scores/snapshot-retention', { action: 'preview', ...policy,
+    extra: true }, 'admin'))).status, 400);
+});
+
+test('snapshot retention refuses to overwrite corrupted snapshots during preview or confirmed apply', async context => {
+  const view = fixture(context);
+  const corrupt = { version: 1, snapshots: [{ nodeId: 'node-a', score: 500 }] };
+  view.stored.set('score-snapshots', structuredClone(corrupt));
+  const coordinator = view.restart();
+  const path = '/api/health/scores/snapshot-retention';
+  for (const command of [{ action: 'preview' }, { action: 'apply', confirmed: true, fingerprint: 'f'.repeat(64) }]) {
+    const response = await coordinator.fetch(view.request(path, { ...command, maxAgeDays: 7, keepPerNode: 10 }, 'admin'));
+    assert.equal(response.status, 503, await response.clone().text());
+    assert.deepEqual(view.stored.get('score-snapshots'), corrupt);
+  }
 });
 
 test('retention audit and alert subscriptions persist atomically across Durable Object restarts', async context => {
@@ -165,6 +210,63 @@ test('retention audit and alert subscriptions persist atomically across Durable 
   assert.deepEqual((coordinator as any).application.CLOUD.matchAlertSubscriptions([
     { code: 'HEALTH_LATENCY_HIGH', severity: 'alert' },
   ]).routes.map((route: any) => route.subscriptionId), ['latency']);
+  const matched = (coordinator as any).application.CLOUD.matchAlertSubscriptions([
+    { code: 'HEALTH_LATENCY_HIGH', severity: 'alert' }, { code: 'HEALTH_SUCCESS_RATE_LOW', severity: 'notice' },
+  ]);
+  assert.deepEqual(matched.audit, { recorded: true, sequence: 2, degraded: false });
+  const auditResponse = await coordinator.fetch(view.request('/api/health/alert-subscriptions/audit?result=unmatched', undefined, 'admin'));
+  assert.equal(auditResponse.status, 200, await auditResponse.clone().text());
+  const audit = await auditResponse.json() as any;
+  assert.equal(audit.sequence, 2);
+  assert.equal(audit.total, 1);
+  assert.equal(audit.entries[0].unmatchedEvents, 1);
+  assert.equal((await coordinator.fetch(view.request('/api/health/alert-subscriptions/audit', undefined))).status, 401);
+  assert.equal((await coordinator.fetch(view.request('/api/health/alert-subscriptions/audit/export', undefined, 'reader'))).status, 403);
+  coordinator = view.restart();
+  const exportResponse = await coordinator.fetch(view.request('/api/health/alert-subscriptions/audit/export?format=csv', undefined, 'admin'));
+  assert.equal(exportResponse.status, 200, await exportResponse.clone().text());
+  const bytes = Buffer.from(await exportResponse.arrayBuffer());
+  assert.equal(exportResponse.headers.get('X-Subhub-Alert-Subscription-Audit-SHA256'), createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(exportResponse.headers.get('X-Subhub-Alert-Subscription-Audit-Bytes'), String(bytes.length));
+  assert.equal(exportResponse.headers.get('X-Subhub-Alert-Subscription-Audit-Sequence'), '2');
+  assert.match(bytes.toString(), /matched_subscription_ids/);
+});
+
+test('live alerts persist subscription matches across restart while preview leaves no ledger and corruption blocks writes', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run('health_alert_rules',
+    JSON.stringify({ enabled: true, rules: [{ id: 'low-rate', metric: 'success-rate-below', threshold: 80,
+      minSamples: 3, suppressSeconds: 300 }] }));
+  const ledger = 'alert-subscription-match-audit';
+  let coordinator = view.restart();
+  const call = (path: string, body?: unknown) => coordinator.fetch(view.request(path, body, 'admin'));
+  const created = await call('/api/health/alert-subscriptions', { action: 'create', expectedStateRevision: 0,
+    id: 'quality', name: 'PRIVATE_TEAM', enabled: true, codes: ['HEALTH_SUCCESS_RATE_LOW'], minimumSeverity: 'alert' });
+  assert.equal(created.status, 200, await created.clone().text());
+  const preview = await call('/api/health/alerts?ids=node-a&preview=1');
+  assert.equal(preview.status, 200, await preview.clone().text());
+  const projected = (await preview.json() as any).subscriptionRouting;
+  assert.equal(projected.matched, 1);
+  assert.equal(projected.audit.recorded, false);
+  assert.equal(view.stored.has(ledger), false);
+  const live = await call('/api/health/alerts?ids=node-a');
+  assert.equal(live.status, 200, await live.clone().text());
+  assert.deepEqual((await live.json() as any).subscriptionRouting.audit, { recorded: true, degraded: false, sequence: 1 });
+  assert.doesNotMatch(JSON.stringify(view.stored.get(ledger)), /PRIVATE|node-a|password/);
+  coordinator = view.restart();
+  const filtered = await call('/api/health/alert-subscriptions/audit?subscriptionId=quality&result=matched');
+  const history = await filtered.json() as any;
+  assert.equal(history.total, 1);
+  assert.deepEqual(history.entries[0].decisions[0].matchedSubscriptionIds, ['quality']);
+  const corrupt = { version: 1, sequence: 1, entries: [{ id: 1, unexpected: 'PRIVATE_DATA' }] };
+  view.stored.set(ledger, structuredClone(corrupt));
+  coordinator = view.restart();
+  const next = await call('/api/health/alerts?ids=node-a');
+  assert.deepEqual((await next.json() as any).subscriptionRouting.audit, { recorded: false, degraded: true });
+  const degraded = await (await call('/api/health/alert-subscriptions/audit')).json() as any;
+  assert.equal(degraded.degraded, true);
+  assert.deepEqual(degraded.entries, []);
+  assert.deepEqual(view.stored.get(ledger), corrupt);
 });
 
 test('administrator score pages compare only selected nodes across restart and reuse cached observations', async context => {

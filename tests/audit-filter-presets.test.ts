@@ -529,7 +529,7 @@ test('preset statistics support bounded filters and deterministic CSV export', (
     'minSuccessEntries=0&minSuccessEntries=1',
     'since=bad', 'until=2026-12-17T00%3A00%3A00.000Z',
     'since=2026-12-15T12%3A00%3A00.000Z&until=2026-12-15T11%3A00%3A00.000Z', 'q=errors&q=server']) {
-    assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams(value)), /查询参数无效/);
+    assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams(value), now), /查询参数无效/);
   }
   assert.throws(() => parseAuditFilterPresetStatisticsQuery(new URLSearchParams('compare=previous')),
     /查询参数无效/);

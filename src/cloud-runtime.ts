@@ -8,7 +8,7 @@ import type { buildHealthTrends } from './health-trends';
 import type { RegionalProbe, regionalProbeReport } from './regional-probes';
 import type { sourceLabelsView } from './source-labels';
 import type { MetadataBackup } from './metadata-backup';
-import type { captureScoreSnapshots, scoreSnapshotReport } from './score-explanations';
+import type { applyScoreSnapshotRetention, captureScoreSnapshots, previewScoreSnapshotRetention, scoreSnapshotReport } from './score-explanations';
 import type { DeviceSession, DeviceSessionView } from './device-sessions';
 import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
@@ -23,10 +23,13 @@ import type { AuditFilterPresetBundleExportQuery, AuditFilterPresetListQuery, Au
 import type { AuditFilterPresetShareListQuery, auditFilterPresetShareListing, createAuditFilterPresetShare,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, AuditFilterPresetShareUpdateResult } from './audit-filter-preset-shares';
 import type { auditFilterPresetShareStatisticsDownload, AuditFilterPresetShareStatisticsQuery } from './audit-filter-preset-shares';
-import type { readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
+import type { diffAuditExportTemplateRevisions, readAuditExportTemplates, updateAuditExportTemplates } from './audit-export-templates';
 import type { AuditRetentionPolicy, auditRetentionStatus, previewAuditRetention } from './audit-retention';
-import type { AuditRetentionHistoryQuery, queryAuditRetentionHistory } from './audit-retention-history';
+import type { AuditRetentionHistoryExportFormat, AuditRetentionHistoryQuery, queryAuditRetentionHistory,
+  exportAuditRetentionHistory } from './audit-retention-history';
 import type { AlertSubscriptionEvent, matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from './alert-subscriptions';
+import type { AlertSubscriptionAuditFormat, AlertSubscriptionAuditQuery, exportAlertSubscriptionMatchAudit,
+  queryAlertSubscriptionMatchAudit } from './alert-subscription-audit';
 import type { AuditAlertHistoryExportFilters, auditAlertHistoryDownload } from './audit-alert-history-export';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
@@ -331,13 +334,19 @@ export interface CloudRuntime {
   setRetentionPolicy?(policy: RetentionPolicy): void;
   auditRetentionPolicy?(): ReturnType<typeof auditRetentionStatus>;
   auditRetentionHistory?(query: AuditRetentionHistoryQuery): Promise<ReturnType<typeof queryAuditRetentionHistory>>;
+  exportAuditRetentionHistory?(query: AuditRetentionHistoryQuery, format: AuditRetentionHistoryExportFormat):
+    Promise<Awaited<ReturnType<typeof exportAuditRetentionHistory>>>;
   previewAuditRetentionPolicy?(maxAgeDays: number): ReturnType<typeof previewAuditRetention>;
   updateAuditRetentionPolicy?(command: unknown): Promise<{ policy: AuditRetentionPolicy;
     status: ReturnType<typeof auditRetentionStatus>['status']; previousMaxAgeDays: number; maxAgeDays: number;
     entriesBeforeApply: number; expectedSequence: number; prunedEntries: number; retainedEntries: number; irreversible: boolean }>;
   alertSubscriptions?(): Promise<ReturnType<typeof readAlertSubscriptions>>;
   updateAlertSubscriptions?(command: unknown): Promise<ReturnType<typeof updateAlertSubscriptions> | null>;
-  matchAlertSubscriptions?(events: AlertSubscriptionEvent[]): ReturnType<typeof matchAlertSubscriptions>;
+  matchAlertSubscriptions?(events: AlertSubscriptionEvent[], recordAudit?: boolean): ReturnType<typeof matchAlertSubscriptions> & {
+    audit?: { recorded: boolean; sequence?: number; degraded: boolean } };
+  alertSubscriptionMatchAudit?(query: AlertSubscriptionAuditQuery): ReturnType<typeof queryAlertSubscriptionMatchAudit>;
+  exportAlertSubscriptionMatchAudit?(query: AlertSubscriptionAuditQuery, format: AlertSubscriptionAuditFormat):
+    Promise<Awaited<ReturnType<typeof exportAlertSubscriptionMatchAudit>>>;
   previewRetentionCleanup?(): Promise<{ version: number; policy: RetentionPolicy; createdAt: number; digest: string; affectedNodes: number;
     removedSamples: number; rollbackBytes: number; expiresAt: number; scanned: number; complete: boolean }>;
   applyRetentionCleanup?(digest: string): Promise<{ changed: number; digest: string; expiresAt: number; scanned: number; complete: boolean }>;
@@ -350,6 +359,9 @@ export interface CloudRuntime {
   revokeDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
   restoreMetadataBackup?(metadata: MetadataBackup): void;
   scoreSnapshots?(ids: string[]): ReturnType<typeof scoreSnapshotReport>;
+  previewScoreSnapshotRetention?(policy: unknown): ReturnType<typeof previewScoreSnapshotRetention>;
+  applyScoreSnapshotRetention?(request: unknown): Promise<Pick<Awaited<ReturnType<typeof applyScoreSnapshotRetention>>,
+    'applied' | 'changed' | 'removedSnapshots' | 'removedBy' | 'fingerprint'> & { retainedSnapshots: number }>;
   captureScoreSnapshots?(trends: ReturnType<typeof buildHealthTrends>): Pick<ReturnType<typeof captureScoreSnapshots>, 'captured' | 'skipped'>;
   syncWriteBudget?(): { remaining: number; limit: number };
   recordAdminAudit?(event: { action: string; status: number }): void;
@@ -377,6 +389,7 @@ export interface CloudRuntime {
   verifyAuditChain?(range?: AuditChainVerificationRange): Promise<AuditChainVerificationReport>;
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
   auditExportTemplates?(): Promise<ReturnType<typeof readAuditExportTemplates>>;
+  auditExportTemplateDiff?(id: string, fromRevision: number, toRevision: number): Promise<ReturnType<typeof diffAuditExportTemplateRevisions>>;
   updateAuditExportTemplates?(command: unknown): Promise<ReturnType<typeof updateAuditExportTemplates> | null>;
   executeAuditExportTemplate?(url: URL, requesterRole?: 'admin' | 'user'):
     Promise<ReturnType<typeof auditExport> & { templateId: string; templateRevision: number }>;

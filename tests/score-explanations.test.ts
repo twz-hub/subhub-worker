@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildHealthTrends } from '../src/health-trends.ts';
-import { captureScoreSnapshots, explainHealthScores, normalizeScoreSnapshots, scoreSnapshotReport, SCORE_SNAPSHOT_LIMITS } from '../src/score-explanations.ts';
+import { applyScoreSnapshotRetention, captureScoreSnapshots, explainHealthScores, normalizeScoreSnapshots,
+  previewScoreSnapshotRetention, scoreSnapshotReport, SCORE_SNAPSHOT_LIMITS } from '../src/score-explanations.ts';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
 const report = (at = now) => buildHealthTrends([
@@ -229,4 +230,93 @@ test('normalization bounds retention, nodes, samples, versions and per-node hist
   assert.equal(normalizeScoreSnapshots({ version: 1, snapshots: nodes }, now).snapshots.length, 100);
   assert.equal(normalizeScoreSnapshots({ version: 1, snapshots: [value] }, now + SCORE_SNAPSHOT_LIMITS.retentionMs).snapshots.length, 0);
   assert.throws(() => scoreSnapshotReport(normalized, ['measured', 'measured'], now), /节点选择/);
+});
+
+const retentionSnapshot = (nodeId: string, at: number) => ({ nodeId, score: 67, samples: 3,
+  coverage: 'measured', at, observedThrough: at, windowDays: 7 });
+
+test('snapshot retention preview applies the exact age boundary and returns confirmation-ready removals', async () => {
+  const cutoff = now - 7 * 86_400_000;
+  const input = { version: 1, snapshots: [retentionSnapshot('older', cutoff - 1), retentionSnapshot('boundary', cutoff),
+    retentionSnapshot('newer', cutoff + 1)] };
+  const original = structuredClone(input);
+  const preview = await previewScoreSnapshotRetention(input, { maxAgeDays: 7, keepPerNode: 10 }, now);
+  assert.equal(preview.sourceSnapshots, 3);
+  assert.equal(preview.retainedSnapshots, 1);
+  assert.equal(preview.removedSnapshots, 2);
+  assert.deepEqual(preview.removedBy, { age: 2, perNodeLimit: 0 });
+  assert.deepEqual(preview.removals, [
+    { nodeId: 'boundary', at: cutoff, reason: 'age' },
+    { nodeId: 'older', at: cutoff - 1, reason: 'age' },
+  ]);
+  assert.deepEqual(input, original);
+  assert.match(preview.fingerprint, /^[a-f0-9]{64}$/);
+});
+
+test('snapshot retention keeps newest rows per node deterministically and distinguishes removal reasons', async () => {
+  const input = { version: 1, snapshots: [
+    retentionSnapshot('node-a', now - 3 * 3_600_000),
+    retentionSnapshot('node-a', now - 2 * 3_600_000),
+    retentionSnapshot('node-a', now - 3_600_000),
+    retentionSnapshot('node-b', now - 9 * 86_400_000),
+  ] };
+  const preview = await previewScoreSnapshotRetention(input, { maxAgeDays: 7, keepPerNode: 2 }, now);
+  assert.equal(preview.retainedSnapshots, 2);
+  assert.deepEqual(preview.removedBy, { age: 1, perNodeLimit: 1 });
+  assert.deepEqual(preview.removals, [
+    { nodeId: 'node-a', at: now - 3 * 3_600_000, reason: 'perNodeLimit' },
+    { nodeId: 'node-b', at: now - 9 * 86_400_000, reason: 'age' },
+  ]);
+  const applied = await applyScoreSnapshotRetention(input, { maxAgeDays: 7, keepPerNode: 2,
+    fingerprint: preview.fingerprint, confirmed: true }, now);
+  assert.equal(applied.removedSnapshots, 2);
+  assert.deepEqual(applied.state.snapshots.map(item => [item.nodeId, item.at]), [
+    ['node-a', now - 3_600_000], ['node-a', now - 2 * 3_600_000],
+  ]);
+});
+
+test('snapshot retention refuses malformed state and policy values instead of silently pruning', async () => {
+  const valid = { version: 1, snapshots: [retentionSnapshot('node-a', now)] };
+  await assert.rejects(previewScoreSnapshotRetention({ ...valid, snapshots: [{ ...valid.snapshots[0], score: 101 }] },
+    { maxAgeDays: 7, keepPerNode: 2 }, now), /存储损坏/);
+  for (const policy of [
+    { maxAgeDays: 1, keepPerNode: 2 },
+    { maxAgeDays: '7', keepPerNode: 2 },
+    { maxAgeDays: [7], keepPerNode: 2 },
+    { maxAgeDays: 7, keepPerNode: 0 },
+    { maxAgeDays: 7, keepPerNode: 11 },
+    { maxAgeDays: 7, keepPerNode: 2, extra: true },
+  ]) {
+    await assert.rejects(previewScoreSnapshotRetention(valid, policy, now), /保留策略无效/);
+  }
+});
+
+test('snapshot retention apply requires a matching fresh fingerprint and explicit confirmation', async () => {
+  const input = { version: 1, snapshots: [retentionSnapshot('node-a', now)] };
+  const policy = { maxAgeDays: 14, keepPerNode: 5 };
+  const preview = await previewScoreSnapshotRetention(input, policy, now);
+  await assert.rejects(applyScoreSnapshotRetention(input, { ...policy, fingerprint: preview.fingerprint,
+    confirmed: false }, now), /确认无效/);
+  const changed = { version: 1, snapshots: [...input.snapshots, retentionSnapshot('node-b', now - 1000)] };
+  await assert.rejects(applyScoreSnapshotRetention(changed, { ...policy, fingerprint: preview.fingerprint,
+    confirmed: true }, now), /预览已变更/);
+  await assert.rejects(applyScoreSnapshotRetention(input, { ...policy, fingerprint: '0'.repeat(64),
+    confirmed: true }, now), /预览已变更/);
+  await assert.rejects(applyScoreSnapshotRetention(input, { ...policy, fingerprint: preview.fingerprint,
+    confirmed: true }, now + 14 * 86_400_000), /预览已变更/);
+});
+
+test('snapshot retention confirmed no-op returns a detached unchanged state', async () => {
+  const input = { version: 1, snapshots: [retentionSnapshot('node-a', now)] };
+  const policy = { maxAgeDays: 30, keepPerNode: 10 };
+  const preview = await previewScoreSnapshotRetention(input, policy, now);
+  const original = structuredClone(input);
+  const result = await applyScoreSnapshotRetention(input, { ...policy, fingerprint: preview.fingerprint,
+    confirmed: true }, now);
+  assert.equal(result.applied, true);
+  assert.equal(result.changed, false);
+  assert.equal(result.removedSnapshots, 0);
+  assert.deepEqual(result.state, original);
+  result.state.snapshots[0].score = 0;
+  assert.deepEqual(input, original);
 });

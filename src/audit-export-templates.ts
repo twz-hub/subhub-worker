@@ -36,6 +36,23 @@ export interface AuditExportTemplateRevision {
   updatedAt: number;
 }
 
+export type AuditExportTemplateRevisionDiffChange =
+  | { field: 'name'; before: string; after: string }
+  | { field: 'filters'; before: AuditFilterPresetFilters | null; after: AuditFilterPresetFilters | null }
+  | { field: 'output'; before: AuditExportTemplateOutput; after: AuditExportTemplateOutput }
+  | { field: 'access'; before: AuditExportTemplateAccess; after: AuditExportTemplateAccess };
+
+export interface AuditExportTemplateRevisionDiff {
+  version: 1;
+  scope: 'audit_export_template_revision_diff';
+  generatedAt: number;
+  id: string;
+  fromRevision: number;
+  toRevision: number;
+  changed: boolean;
+  changes: AuditExportTemplateRevisionDiffChange[];
+}
+
 export interface AuditExportTemplatesState {
   version: 1;
   revision: number;
@@ -311,6 +328,35 @@ export function resolveAuditExportTemplate(input: unknown, id: string, nowMs = D
   const historical = template.history.find(item => item.revision === revision);
   return historical ? { ...copyTemplate(template), name: historical.name, filters: copyFilters(historical.filters),
     output: copyOutput(historical.output), access: historical.access, revision: historical.revision, updatedAt: historical.updatedAt } : null;
+}
+
+export function diffAuditExportTemplateRevisions(input: unknown, id: string, fromRevision: number, toRevision: number,
+  nowMs = Date.now()): AuditExportTemplateRevisionDiff {
+  if (!validId(id) || !isItemRevision(fromRevision) || !isItemRevision(toRevision) ||
+      !Number.isSafeInteger(nowMs) || nowMs < 0) throw new PublicError('审计导出模板差异参数无效');
+  const read = readAuditExportTemplates(input, nowMs);
+  if (read.degraded) throw new PublicError('审计导出模板存储损坏');
+  const current = read.state.templates.find(template => template.id === id);
+  if (!current) throw new PublicError('审计导出模板不存在');
+  const resolveRevision = (revision: number): AuditExportTemplateRevision | null => {
+    if (revision === current.revision) return revisionOf(current);
+    const historical = current.history.find(item => item.revision === revision);
+    return historical ? copyRevision(historical) : null;
+  };
+  const from = resolveRevision(fromRevision);
+  const to = resolveRevision(toRevision);
+  if (!from || !to) throw new PublicError('审计导出模板历史版本不存在');
+  const changes: AuditExportTemplateRevisionDiffChange[] = [];
+  if (from.name !== to.name) changes.push({ field: 'name', before: from.name, after: to.name });
+  if (JSON.stringify(from.filters) !== JSON.stringify(to.filters)) {
+    changes.push({ field: 'filters', before: copyFilters(from.filters), after: copyFilters(to.filters) });
+  }
+  if (JSON.stringify(from.output) !== JSON.stringify(to.output)) {
+    changes.push({ field: 'output', before: copyOutput(from.output), after: copyOutput(to.output) });
+  }
+  if (from.access !== to.access) changes.push({ field: 'access', before: from.access, after: to.access });
+  return { version: 1, scope: 'audit_export_template_revision_diff', generatedAt: nowMs, id,
+    fromRevision, toRevision, changed: changes.length > 0, changes };
 }
 
 function mergeFilters(base: AuditFilterPresetFilters | null, added: AuditFilterPresetFilters | null): AuditFilterPresetFilters | null {

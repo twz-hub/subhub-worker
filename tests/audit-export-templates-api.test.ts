@@ -4,7 +4,7 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
-import { auditExportTemplateExecutionUrl, readAuditExportTemplates, resolveAuditExportTemplate,
+import { auditExportTemplateExecutionUrl, diffAuditExportTemplateRevisions, readAuditExportTemplates, resolveAuditExportTemplate,
   updateAuditExportTemplates } from '../src/audit-export-templates';
 import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
 import { FINGERPRINT_VERSION } from '../src/parser';
@@ -27,6 +27,8 @@ function fixture(role: 'admin' | 'user') {
   const events: AdminAuditEvent[] = [];
   const env = { SESSION_SECRET: secret, CLOUD: {
     auditExportTemplates: async () => readAuditExportTemplates(state, now),
+    auditExportTemplateDiff: async (id: string, fromRevision: number, toRevision: number) =>
+      diffAuditExportTemplateRevisions(state, id, fromRevision, toRevision, now),
     updateAuditExportTemplates: async (command: unknown) => {
       const change = updateAuditExportTemplates(state, command, now);
       if (change) state = structuredClone(change.state);
@@ -112,6 +114,32 @@ test('template CRUD returns stale revisions as conflicts', async () => {
   assert.equal((await admin.request('/api/audit/export-templates', { ...body, id: 'stale' })).status, 409);
   assert.equal((await admin.request('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1,
     expectedRevision: 2, id: 'report', name: 'Stale report' })).status, 409);
+});
+
+test('template revision diff API is admin-only and reports immutable field-level changes', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  const first = await admin.request('/api/audit/export-templates', { action: 'create', expectedStateRevision: 0,
+    id: 'diffable', name: 'First', output: { format: 'json', scope: 'summary', groupBy: null, includeOutcomeRates: false },
+    filters: { statusClass: '5xx' } });
+  assert.equal(first.status, 200);
+  const second = await admin.request('/api/audit/export-templates', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'diffable', name: 'Second', access: 'authenticated-summary',
+    filters: { statusClass: '4xx' } });
+  assert.equal(second.status, 200);
+  const path = '/api/audit/export-templates/diff?id=diffable&fromRevision=1&toRevision=2';
+  assert.equal((await admin.read(path, false)).status, 401);
+  assert.equal((await user.read(path)).status, 403);
+  const response = await admin.read(path);
+  assert.equal(response.status, 200, await response.clone().text());
+  const diff = await response.json() as any;
+  assert.equal(diff.scope, 'audit_export_template_revision_diff');
+  assert.equal(diff.changed, true);
+  assert.deepEqual(diff.changes.map((change: any) => change.field), ['name', 'filters', 'access']);
+  assert.equal(diff.changes[1].before.statusClass, '5xx');
+  assert.equal(diff.changes[1].after.statusClass, '4xx');
+  assert.equal((await admin.read('/api/audit/export-templates/diff?id=diffable&fromRevision=1&toRevision=9')).status, 404);
+  assert.equal((await admin.read('/api/audit/export-templates/diff?id=diffable&fromRevision=1')).status, 400);
 });
 
 test('template history restore is audited and creates a new optimistic revision', async () => {

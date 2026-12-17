@@ -8,18 +8,20 @@ import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, t
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { auditRetentionDuration, auditRetentionStatus, previewAuditRetention, readAuditRetentionPolicy,
   updateAuditRetentionPolicy, DEFAULT_AUDIT_RETENTION_POLICY, type AuditRetentionPolicy } from './audit-retention';
-import { appendAuditRetentionHistory, queryAuditRetentionHistory, readAuditRetentionHistory,
+import { appendAuditRetentionHistory, exportAuditRetentionHistory, queryAuditRetentionHistory, readAuditRetentionHistory,
   type AuditRetentionHistoryQuery } from './audit-retention-history';
 import { matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions,
   type AlertSubscriptionEvent, type AlertSubscriptionsState } from './alert-subscriptions';
+import { appendAlertSubscriptionMatchAudit, exportAlertSubscriptionMatchAudit, queryAlertSubscriptionMatchAudit,
+  readAlertSubscriptionAudit, type AlertSubscriptionAuditState } from './alert-subscription-audit';
 import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFilterPresetBundle as exportPresetsBundle,
   auditFilterPresetStatistics, auditFilterPresetStatisticsDownload, filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle,
   readAuditFilterPresets, readAuditFilterPresetHistory, restoreAuditFilterPresetRevision, updateAuditFilterPresets,
   type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
 import { auditFilterPresetShareListing, auditFilterPresetShareStatisticsDownload, createAuditFilterPresetShare,
   redeemAuditFilterPresetShare, revokeAuditFilterPresetShare, updateAuditFilterPresetShareCommand } from './audit-filter-preset-shares';
-import { auditExportTemplateExecutionUrl, readAuditExportTemplates, resolveAuditExportTemplate,
-  updateAuditExportTemplates } from './audit-export-templates';
+import { auditExportTemplateExecutionUrl, diffAuditExportTemplateRevisions, readAuditExportTemplates,
+  resolveAuditExportTemplate, updateAuditExportTemplates } from './audit-export-templates';
 import { appendAuditAlertHistory, queryAuditAlertHistory, readAuditAlertHistory, type AuditAlertHistoryQuery,
   type AuditAlertHistoryState } from './audit-alert-history';
 import { auditAlertHistoryDownload, type AuditAlertHistoryExportFilters } from './audit-alert-history-export';
@@ -53,7 +55,8 @@ import { applyRetentionHistoryPlan, createRetentionHistoryPlan, normalizeRetenti
   type RetentionHistoryPlan, type RetentionPolicy } from './retention-policy';
 import { admitApiRequest, apiRateLimitView, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
-import { captureScoreSnapshots, normalizeScoreSnapshots, scoreSnapshotReport, type ScoreSnapshotsState } from './score-explanations';
+import { applyScoreSnapshotRetention, captureScoreSnapshots, normalizeScoreSnapshots, previewScoreSnapshotRetention,
+  scoreSnapshotReport, type ScoreSnapshotsState } from './score-explanations';
 import { isSmallJsonPost, prepareSmallJsonRequest } from './request-body';
 import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQueue,
   extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerAlarmRepairAt,
@@ -110,6 +113,7 @@ const AUDIT_EXPORT_TEMPLATES = 'audit-export-templates';
 const AUDIT_ALERT_HISTORY = 'audit-alert-history';
 const AUDIT_RETENTION_POLICY = 'audit-retention-policy';
 const AUDIT_RETENTION_HISTORY = 'audit-retention-history';
+const ALERT_SUBSCRIPTION_MATCH_AUDIT = 'alert-subscription-match-audit';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
 const AUDIT_TREND_COMPARISONS = 'audit-trend-comparisons';
@@ -253,6 +257,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private auditRetentionPolicyDegraded = false;
   private alertSubscriptions!: AlertSubscriptionsState;
   private alertSubscriptionsDegraded = false;
+  private alertSubscriptionMatchAudit!: AlertSubscriptionAuditState;
+  private alertSubscriptionMatchAuditDegraded = false;
+  private savedAlertSubscriptionMatchAudit?: AlertSubscriptionAuditState;
   private sourceLabelState!: SourceLabelsState;
   private regionalState!: RegionalProbesState;
   private savedSourceLabels = '';
@@ -295,7 +302,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'probe-fairness', 'probe-source-ledger', 'download-budget',
         'sync-observations', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
         'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', AUDIT_RETENTION_POLICY,
-        AUDIT_RETENTION_HISTORY, 'alert-subscriptions',
+        AUDIT_RETENTION_HISTORY, 'alert-subscriptions', ALERT_SUBSCRIPTION_MATCH_AUDIT,
         'source-labels', 'regional-probes',
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
         AUDIT_ALERT_HISTORY, 'audit-alert-active',
@@ -328,7 +335,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.usageHistory = normalizeUsageRollup(stored.get('usage-history'));
       this.savedHistory = JSON.stringify(this.policyHistory);
       this.savedUsageHistory = JSON.stringify(this.usageHistory);
-      this.scoreSnapshots = normalizeScoreSnapshots(stored.get('score-snapshots'));
+      this.scoreSnapshots = normalizeScoreSnapshots(stored.get('score-snapshots'), Date.now(), Number.MAX_SAFE_INTEGER);
+      this.savedScoreSnapshots = JSON.stringify(this.scoreSnapshots);
       this.deviceSessionState = normalizeDeviceSessions(stored.get('device-sessions'));
       this.savedDeviceSessions = JSON.stringify(this.deviceSessionState);
       const extra = stored.get('backend-policies') as Record<string, unknown> | undefined;
@@ -371,6 +379,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
       const alertSubscriptionsRead = readAlertSubscriptions(stored.get('alert-subscriptions'));
       this.alertSubscriptions = alertSubscriptionsRead.state;
       this.alertSubscriptionsDegraded = alertSubscriptionsRead.degraded;
+      const subscriptionAuditRead = readAlertSubscriptionAudit(stored.get(ALERT_SUBSCRIPTION_MATCH_AUDIT));
+      this.alertSubscriptionMatchAudit = subscriptionAuditRead.state;
+      this.alertSubscriptionMatchAuditDegraded = subscriptionAuditRead.degraded;
+      this.savedAlertSubscriptionMatchAudit = subscriptionAuditRead.state;
       this.auditLog = normalizeAuditLog(stored.get('audit-log'), Date.now(),
         auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
       this.configRollbackAudits = normalizeConfigRollbackAudit(stored.get('config-rollback-audit'));
@@ -689,11 +701,30 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (result.state) this.alertSubscriptions = result.state;
           return result.change;
         },
-        matchAlertSubscriptions: (events: AlertSubscriptionEvent[]) => matchAlertSubscriptions(
-          this.alertSubscriptionsDegraded ? { version: 2 } : this.alertSubscriptions, events),
+        matchAlertSubscriptions: (events: AlertSubscriptionEvent[], recordAudit = true) => {
+          const report = matchAlertSubscriptions(this.alertSubscriptionsDegraded ? { version: 2 } : this.alertSubscriptions, events);
+          if (!recordAudit) return { ...report, audit: { recorded: false, degraded: this.alertSubscriptionMatchAuditDegraded } };
+          if (this.alertSubscriptionMatchAuditDegraded) return { ...report, audit: { recorded: false, degraded: true } };
+          try {
+            const appended = appendAlertSubscriptionMatchAudit(this.alertSubscriptionMatchAudit, events, report);
+            this.alertSubscriptionMatchAudit = appended.state;
+            return { ...report, audit: { recorded: true, sequence: appended.appended.id, degraded: false } };
+          } catch (error) {
+            if (error instanceof PublicError && error.message.includes('存储损坏')) this.alertSubscriptionMatchAuditDegraded = true;
+            return { ...report, audit: { recorded: false, degraded: true } };
+          }
+        },
+        alertSubscriptionMatchAudit: query => queryAlertSubscriptionMatchAudit(
+          this.alertSubscriptionMatchAuditDegraded ? { version: 2 } : this.alertSubscriptionMatchAudit, query),
+        exportAlertSubscriptionMatchAudit: (query, format) => exportAlertSubscriptionMatchAudit(
+          this.alertSubscriptionMatchAuditDegraded ? { version: 2 } : this.alertSubscriptionMatchAudit, query, format),
         auditRetentionHistory: async (query: AuditRetentionHistoryQuery) => {
           const stored = await ctx.storage.get<unknown>([AUDIT_RETENTION_HISTORY]);
           return queryAuditRetentionHistory(stored.get(AUDIT_RETENTION_HISTORY), query);
+        },
+        exportAuditRetentionHistory: async (query, format) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_RETENTION_HISTORY]);
+          return exportAuditRetentionHistory(stored.get(AUDIT_RETENTION_HISTORY), query, format);
         },
         previewAuditRetentionPolicy: maxAgeDays => previewAuditRetention(this.auditRetentionPolicy, this.auditLog, maxAgeDays),
         updateAuditRetentionPolicy: async command => {
@@ -798,6 +829,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
           }
         },
         scoreSnapshots: ids => scoreSnapshotReport(this.scoreSnapshots, ids),
+        previewScoreSnapshotRetention: async policy => {
+          const stored = await ctx.storage.get<unknown>(['score-snapshots']);
+          return previewScoreSnapshotRetention(stored.get('score-snapshots'), policy);
+        },
+        applyScoreSnapshotRetention: async request => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get<unknown>('score-snapshots');
+            const applied = await applyScoreSnapshotRetention(current, request);
+            if (applied.changed) await transaction.put({ 'score-snapshots': applied.state });
+            return applied;
+          });
+          this.scoreSnapshots = result.state;
+          this.savedScoreSnapshots = JSON.stringify(result.state);
+          return { applied: result.applied, changed: result.changed, removedSnapshots: result.removedSnapshots,
+            removedBy: result.removedBy, fingerprint: result.fingerprint, retainedSnapshots: result.state.snapshots.length };
+        },
         captureScoreSnapshots: trends => {
           const result = captureScoreSnapshots(this.scoreSnapshots, trends);
           this.scoreSnapshots = result.state;
@@ -1017,6 +1064,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
         auditExportTemplates: async () => {
           const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
           return readAuditExportTemplates(stored.get(AUDIT_EXPORT_TEMPLATES));
+        },
+        auditExportTemplateDiff: async (id, fromRevision, toRevision) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
+          return diffAuditExportTemplateRevisions(stored.get(AUDIT_EXPORT_TEMPLATES), id, fromRevision, toRevision);
         },
         updateAuditExportTemplates: async command => {
           const result = await ctx.storage.transaction(async transaction => {
@@ -1617,6 +1668,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const update: Record<string, unknown> = {};
     if (deviceSessions !== this.savedDeviceSessions) update['device-sessions'] = this.deviceSessionState;
     if (scoreSnapshots !== this.savedScoreSnapshots) update['score-snapshots'] = this.scoreSnapshots;
+    if (!this.alertSubscriptionMatchAuditDegraded && this.alertSubscriptionMatchAudit !== this.savedAlertSubscriptionMatchAudit) {
+      update[ALERT_SUBSCRIPTION_MATCH_AUDIT] = this.alertSubscriptionMatchAudit;
+    }
     if (sourceLabels !== this.savedSourceLabels) update['source-labels'] = this.sourceLabelState;
     if (regionalProbes !== this.savedRegionalProbes) update['regional-probes'] = this.regionalState;
     if (auditLog !== this.savedAuditLog) void this.persistAuditLog().catch(error => console.error('audit_persistence_failed', error));
@@ -1668,6 +1722,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedSourceLabels = sourceLabels;
     this.savedRegionalProbes = regionalProbes;
     this.savedScoreSnapshots = scoreSnapshots;
+    if (!this.alertSubscriptionMatchAuditDegraded) this.savedAlertSubscriptionMatchAudit = this.alertSubscriptionMatchAudit;
     this.savedDeviceSessions = deviceSessions;
   }
 

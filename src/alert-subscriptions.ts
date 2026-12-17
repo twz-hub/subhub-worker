@@ -212,5 +212,6 @@ export function matchAlertSubscriptions(input: unknown, eventsInput: unknown, no
     }
   }
   return { version: 1 as const, scope: 'configured_alert_subscriptions' as const, generatedAt: nowMs,
-    degraded: read.degraded, eventCount: events.length, matched: routes.length, routes };
+    degraded: read.degraded, subscriptionRevision: read.degraded ? null : read.state.revision,
+    eventCount: events.length, matched: routes.length, routes };
 }

@@ -1,5 +1,5 @@
 import { AUDIT_RETENTION_DAYS } from './audit-retention';
-import { PublicError } from './util';
+import { PublicError, sha256, textEncoder } from './util';
 
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
 export const AUDIT_RETENTION_HISTORY_LIMITS = Object.freeze({ entries: 128, page: 50 });
@@ -24,6 +24,7 @@ export interface AuditRetentionHistoryQuery {
   maxAgeDays: typeof AUDIT_RETENTION_DAYS[number] | null;
   limit: number;
 }
+export type AuditRetentionHistoryExportFormat = 'json' | 'ndjson' | 'csv';
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const integer = (value: unknown, minimum = 0, maximum = Number.MAX_SAFE_INTEGER): value is number => Number.isSafeInteger(value) &&
@@ -123,21 +124,82 @@ export function parseAuditRetentionHistoryQuery(params: URLSearchParams): AuditR
 }
 
 export function queryAuditRetentionHistory(input: unknown, query: AuditRetentionHistoryQuery, nowMs = Date.now()) {
+  return retentionHistoryView(input, query, nowMs, false);
+}
+
+function retentionHistoryView(input: unknown, query: AuditRetentionHistoryQuery, nowMs: number, exporting: boolean) {
   if (!query || typeof query !== 'object' || !integer(nowMs, 0, MAX_TIMESTAMP) ||
       query.beforeId !== null && !integer(query.beforeId, 1) || query.fromAt !== null && !integer(query.fromAt, 0, MAX_TIMESTAMP) ||
       query.throughAt !== null && !integer(query.throughAt, 0, MAX_TIMESTAMP) ||
       query.fromAt !== null && query.throughAt !== null && query.fromAt > query.throughAt ||
-      query.maxAgeDays !== null && !validDays(query.maxAgeDays) || !integer(query.limit, 1, AUDIT_RETENTION_HISTORY_LIMITS.page)) {
+      query.maxAgeDays !== null && !validDays(query.maxAgeDays) || !integer(query.limit, 1, AUDIT_RETENTION_HISTORY_LIMITS.page) ||
+      exporting && query.beforeId !== null) {
     throw new PublicError('审计保留策略审计查询无效');
   }
   const read = readAuditRetentionHistory(input, nowMs);
   const selected = read.state.entries.filter(entry => (query.maxAgeDays === null || entry.maxAgeDays === query.maxAgeDays) &&
     (query.fromAt === null || entry.at >= query.fromAt) && (query.throughAt === null || entry.at <= query.throughAt));
   const before = query.beforeId === null ? selected : selected.filter(entry => entry.id < query.beforeId!);
-  const entries = before.slice(-query.limit).reverse();
+  const entries = exporting ? before : before.slice(-query.limit).reverse();
   return { version: 1 as const, scope: 'audit_retention_policy_changes', sequence: read.state.sequence,
     generatedAt: nowMs, degraded: read.degraded, partial: read.partial, total: selected.length,
     filters: { maxAgeDays: query.maxAgeDays, from: query.fromAt === null ? null : new Date(query.fromAt).toISOString(),
       through: query.throughAt === null ? null : new Date(query.throughAt).toISOString() },
     entries: read.degraded ? [] : entries, nextBefore: !read.degraded && before.length > entries.length ? entries.at(-1)?.id ?? null : null };
+}
+
+function csvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+export function parseAuditRetentionHistoryExportQuery(params: URLSearchParams): {
+  format: AuditRetentionHistoryExportFormat;
+  query: AuditRetentionHistoryQuery;
+} {
+  const format = params.get('format') ?? 'json';
+  if ((format !== 'json' && format !== 'ndjson' && format !== 'csv') || params.getAll('format').length > 1 ||
+      params.has('beforeId') || params.has('limit')) throw new PublicError('审计保留策略账本导出参数无效');
+  const filters = new URLSearchParams(params);
+  filters.delete('format');
+  try {
+    return { format, query: parseAuditRetentionHistoryQuery(filters) };
+  } catch (error) {
+    if (error instanceof PublicError) throw new PublicError('审计保留策略账本导出参数无效');
+    throw error;
+  }
+}
+
+export async function exportAuditRetentionHistory(input: unknown, query: AuditRetentionHistoryQuery,
+  format: AuditRetentionHistoryExportFormat, nowMs = Date.now()) {
+  if (!['json', 'ndjson', 'csv'].includes(format)) throw new PublicError('审计保留策略账本导出格式无效');
+  const view = retentionHistoryView(input, query, nowMs, true);
+  let text: string, contentType: string, extension: string;
+  if (format === 'json') {
+    text = JSON.stringify(view, null, 2) + '\n';
+    contentType = 'application/json; charset=utf-8';
+    extension = 'json';
+  } else if (format === 'ndjson') {
+    const manifest = { version: view.version, scope: view.scope, sequence: view.sequence, generatedAt: view.generatedAt,
+      degraded: view.degraded, partial: view.partial, total: view.total, filters: view.filters };
+    text = [JSON.stringify({ type: 'manifest', ...manifest }), ...view.entries.map(entry => JSON.stringify({ type: 'change', ...entry }))].join('\n') + '\n';
+    contentType = 'application/x-ndjson; charset=utf-8';
+    extension = 'ndjson';
+  } else {
+    const columns = ['record_type', 'version', 'scope', 'sequence', 'generated_at', 'degraded', 'partial', 'total',
+      'max_age_days', 'from', 'through', 'id', 'at', 'policy_revision', 'previous_max_age_days', 'max_age_days_after',
+      'expected_sequence', 'entries_before_apply', 'pruned_entries', 'retained_entries'];
+    const rows: unknown[][] = [columns, ['manifest', view.version, view.scope, view.sequence, new Date(view.generatedAt).toISOString(),
+      view.degraded, view.partial, view.total, view.filters.maxAgeDays, view.filters.from, view.filters.through,
+      ...Array(columns.length - 11).fill(null)]];
+    for (const entry of view.entries) rows.push(['change', view.version, view.scope, view.sequence, new Date(view.generatedAt).toISOString(),
+      view.degraded, view.partial, view.total, view.filters.maxAgeDays, view.filters.from, view.filters.through, entry.id,
+      new Date(entry.at).toISOString(), entry.policyRevision, entry.previousMaxAgeDays, entry.maxAgeDays, entry.expectedSequence,
+      entry.entriesBeforeApply, entry.prunedEntries, entry.retainedEntries]);
+    text = rows.map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n';
+    contentType = 'text/csv; charset=utf-8';
+    extension = 'csv';
+  }
+  return { ...view, format, text, contentType, filename: `audit-retention-policy-history.${extension}`,
+    bytes: textEncoder.encode(text).byteLength, sha256: await sha256(text) };
 }

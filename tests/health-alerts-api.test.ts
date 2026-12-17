@@ -25,6 +25,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   let latencies: Array<number | null> = [null, null, null];
   let state: HealthAlertState | undefined;
   let subscriptionState: unknown;
+  const matchModes: boolean[] = [];
   const statements: string[] = [];
   const env = { SESSION_SECRET: secret, DB: { prepare(sql: string) {
     statements.push(sql);
@@ -60,7 +61,10 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
       if (change) subscriptionState = structuredClone(change.state);
       return change;
     },
-    matchAlertSubscriptions: events => matchAlertSubscriptions(subscriptionState, events),
+    matchAlertSubscriptions: (events, recordAudit = true) => {
+      matchModes.push(recordAudit);
+      return matchAlertSubscriptions(subscriptionState, events);
+    },
   } as Env['CLOUD'];
   const payload = Buffer.from(JSON.stringify({ id: 'account', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
   const signature = createHmac('sha256', secret).update(payload).digest('hex');
@@ -76,7 +80,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
       ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }), env);
-  return { request, requestPath, env, reads: () => healthReads, statements, state: () => state,
+  return { request, requestPath, env, reads: () => healthReads, statements, state: () => state, matchModes,
     setSamples(values: number[]) { samples = values; }, setLatencies(values: Array<number | null>) { latencies = values; } };
 }
 
@@ -117,6 +121,7 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   };
   const prospective = await preview();
   assert.deepEqual(prospective.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(view.matchModes, [false]);
   assert.deepEqual(prospective.summary, { rules: 1, matchedRules: 1, matchedRuleNodePairs: 1, unknownRules: 0,
     nodeImpact: { matched: 1, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 },
     recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 1, notificationCodes: 1 });
@@ -287,6 +292,7 @@ test('alert subscriptions are admin-managed and filter live and preview notifica
   const quiet = await (await admin.request(true, '?preview=1&days=7')).json() as any;
   assert.deepEqual(quiet.subscriptionRouting.routes, []);
   assert.equal(quiet.subscriptionRouting.matched, 0);
+  assert.deepEqual(admin.matchModes, [false, false]);
 });
 
 test('latency alert subscriptions use the monitor alert severity instead of being silently filtered', async () => {
@@ -302,4 +308,7 @@ test('latency alert subscriptions use the monitor alert severity instead of bein
   const report = await preview.json() as any;
   assert.deepEqual(report.wouldNotify, ['HEALTH_LATENCY_HIGH']);
   assert.deepEqual(report.subscriptionRouting.routes.map((route: any) => [route.code, route.severity]), [['HEALTH_LATENCY_HIGH', 'alert']]);
+  const live = await view.request(true, '?days=7');
+  assert.equal(live.status, 200, await live.clone().text());
+  assert.deepEqual(view.matchModes, [false, true]);
 });

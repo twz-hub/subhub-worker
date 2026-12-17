@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types.ts';
 import { auditExport } from '../src/audit-export.ts';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log.ts';
 import { auditRetentionStatus, DEFAULT_AUDIT_RETENTION_POLICY, previewAuditRetention, updateAuditRetentionPolicy } from '../src/audit-retention.ts';
-import { appendAuditRetentionHistory, queryAuditRetentionHistory } from '../src/audit-retention-history.ts';
+import { appendAuditRetentionHistory, exportAuditRetentionHistory, parseAuditRetentionHistoryExportQuery,
+  queryAuditRetentionHistory } from '../src/audit-retention-history.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -130,6 +131,31 @@ test('audit retention API previews exact pruning and atomically applies only the
   const stale = await admin.request('/api/audit/retention-policy', { expectedRevision: 0, maxAgeDays: 1,
     expectedSequence: preview.expectedSequence, expectedPrunedEntries: 1, confirmed: true });
   assert.equal(stale.status, 409);
+});
+
+test('retention policy audit export is administrator-only and verifies the exact attachment bytes', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  let history: unknown = null;
+  history = appendAuditRetentionHistory(history, { policyRevision: 1, previousMaxAgeDays: 7, maxAgeDays: 3,
+    expectedSequence: 2, entriesBeforeApply: 5, prunedEntries: 2, retainedEntries: 3 }, Date.now() - 1000).state;
+  admin.env.CLOUD!.exportAuditRetentionHistory = async (query, format) => exportAuditRetentionHistory(history,
+    query, format, Date.now());
+  const path = '/api/audit/retention-policy/audit/export?format=csv&maxAgeDays=3';
+  assert.equal((await admin.read(path, false)).status, 401);
+  assert.equal((await user.read(path)).status, 403);
+  const response = await admin.read(path);
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.match(response.headers.get('Content-Disposition') ?? '', /audit-retention-policy-history\.csv/);
+  const attachment = Buffer.from(await response.arrayBuffer());
+  assert.equal(response.headers.get('X-Subhub-Audit-Retention-History-Bytes'), String(attachment.length));
+  assert.equal(response.headers.get('X-Subhub-Audit-Retention-History-SHA256'), createHash('sha256').update(attachment).digest('hex'));
+  assert.equal(response.headers.get('X-Subhub-Audit-Retention-History-Sequence'), '1');
+  assert.match(attachment.toString(), /audit_retention_policy_changes/);
+  assert.deepEqual(admin.events, [{ action: 'GET /api/audit/retention-policy/audit/export', status: 200 }]);
+  assert.equal((await admin.read('/api/audit/retention-policy/audit/export?format=csv&format=json')).status, 400);
+  assert.equal((await admin.read('/api/audit/retention-policy/audit/export?format=xml')).status, 400);
+  assert.equal(parseAuditRetentionHistoryExportQuery(new URLSearchParams('format=ndjson')).format, 'ndjson');
 });
 
 test('audit API supports an after cursor for newer entries while preserving the full match count', async () => {
