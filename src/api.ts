@@ -105,6 +105,7 @@ import { parseExportRetentionProfileCommand, parseExportRetentionProfileQuery,
   parseExportRetentionEvaluationTrendQuery } from './export-retention-profiles';
 import { parseExportRetentionProfileHistoryQuery, parseExportRetentionProfileRollbackCommand } from './export-retention-profile-history';
 import { parseExportRetentionAuditExportQuery, parseExportRetentionAuditQuery } from './export-retention-audit';
+import { parseExportRetentionIntegrityReportExportQuery, parseExportRetentionIntegrityReportQuery } from './export-retention-integrity-report';
 import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
 import { ALERT_CHANNEL_CODES, readConfiguredAlertChannelPolicy, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
@@ -1275,6 +1276,33 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.runExportRetentionIntegrityInspection) return fail('保留包完整性巡检需要云端协调器', 503);
     try {
       return ok(await ctx.env.CLOUD.runExportRetentionIntegrityInspection() as Record<string, unknown>);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/export/plans/history/retention-integrity/history': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseExportRetentionIntegrityReportQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportRetentionIntegrityReport) return fail('保留包完整性巡检报告需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.exportRetentionIntegrityReport(query) as unknown as Record<string, unknown>);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/export/plans/history/retention-integrity/history/download': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const { format, query } = parseExportRetentionIntegrityReportExportQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.downloadExportRetentionIntegrityReport) return fail('保留包完整性巡检报告导出需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.downloadExportRetentionIntegrityReport(query, format);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Retention-Integrity-SHA256', result.sha256);
+      response.headers.set('X-Subhub-Retention-Integrity-Bytes', String(result.bytes));
+      response.headers.set('X-Subhub-Retention-Integrity-Sequence', String(result.sequence));
+      return response;
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
       throw error;

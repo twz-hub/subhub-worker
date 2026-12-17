@@ -64,6 +64,7 @@ import { previewExportRetentionAlertStrategy, readExportRetentionAlertStrategies
 import { claimExportRetentionIntegrityInspection, nextExportRetentionIntegrityInspectionAt,
   readExportRetentionIntegrityScheduler, updateExportRetentionIntegrityScheduler,
   type ExportRetentionIntegritySchedulerState } from './export-retention-integrity-scheduler';
+import { exportExportRetentionIntegrityReport, queryExportRetentionIntegrityReport } from './export-retention-integrity-report';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
 import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
@@ -959,6 +960,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const read = readExportRetentionIntegrityScheduler(stored.get(EXPORT_RETENTION_INTEGRITY_SCHEDULER));
           if (read.degraded) throw new PublicError('保留包完整性巡检调度状态损坏，拒绝读取');
           return { state: read.state, degraded: false };
+        },
+        exportRetentionIntegrityReport: async query => {
+          const stored = await ctx.storage.get<unknown>([EXPORT_RETENTION_INTEGRITY_SCHEDULER]);
+          return queryExportRetentionIntegrityReport(stored.get(EXPORT_RETENTION_INTEGRITY_SCHEDULER), query);
+        },
+        downloadExportRetentionIntegrityReport: async (query, format) => {
+          const stored = await ctx.storage.get<unknown>([EXPORT_RETENTION_INTEGRITY_SCHEDULER]);
+          return exportExportRetentionIntegrityReport(stored.get(EXPORT_RETENTION_INTEGRITY_SCHEDULER), query, format);
         },
         configureExportRetentionIntegrityScheduler: async command => {
           const change = await ctx.storage.transaction(async transaction => {

@@ -672,6 +672,31 @@ test('retention alert strategy templates, signed audit export, and scheduled bun
   assert.equal((await afterRestart.json() as any).state.history.length, 2);
 });
 
+test('retention integrity history report enforces admin access and exports a bounded cursor view', async context => {
+  const view = fixture(context);
+  const profilePath = '/api/export/plans/history/retention-profiles';
+  const schedulerPath = '/api/export/plans/history/retention-integrity/scheduler';
+  assert.equal((await view.call('/api/export/plans/history/retention-integrity/history', { account: 'reader' })).status, 403);
+  assert.equal((await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 0,
+    name: 'Integrity report target', policy: { maxEntries: 10 } } })).status, 200);
+  assert.equal((await view.call(schedulerPath, { account: 'admin', body: { action: 'configure', expectedRevision: 0,
+    enabled: true, intervalMs: 15 * 60_000 } })).status, 200);
+  assert.equal((await view.call('/api/export/plans/history/retention-integrity/run', { account: 'admin', body: {} })).status, 200);
+  const historyReport = await view.call('/api/export/plans/history/retention-integrity/history?limit=1', { account: 'admin' });
+  assert.equal(historyReport.status, 200, await historyReport.clone().text());
+  const historyBody = await historyReport.json() as any;
+  assert.equal(historyBody.sequence, 1);
+  assert.equal(historyBody.rows.length, 1);
+  assert.equal(historyBody.rows[0].id, 1);
+  assert.equal(historyBody.rows[0].status, 'verified');
+  assert.equal(historyBody.nextBefore, null);
+  const historyDownload = await view.call('/api/export/plans/history/retention-integrity/history/download?format=ndjson&status=verified', { account: 'admin' });
+  assert.equal(historyDownload.status, 200, await historyDownload.clone().text());
+  assert.equal(historyDownload.headers.get('X-Subhub-Retention-Integrity-SHA256')?.length, 64);
+  assert.equal(historyDownload.headers.get('X-Subhub-Retention-Integrity-Sequence'), '1');
+  assert.match(await historyDownload.text(), /"type":"manifest"/);
+});
+
 test('retention evaluation routes fixed anomaly and recovery alerts through durable channel deduplication', async context => {
   const view = fixture(context);
   view.env.ALERT_CHANNEL_POLICY_JSON = JSON.stringify({ version: 1, enabled: true, channels: [{ id: 'retention-log', kind: 'log',

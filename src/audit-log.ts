@@ -40,6 +40,7 @@ const actions = new Set([
   'POST /api/export/plans/history/retention-profiles/rollback',
   'GET /api/export/plans/history/retention-profiles/export',
   'POST /api/export/plans/history/retention-profiles/import',
+  'GET /api/export/plans/history/retention-integrity/history/download',
   'POST /api/export/plans/history/retention-evaluations/run',
   'POST /api/ops/capacity-alerts',
   'POST /api/ops/capacity-alerts/idempotency/cleanup',
