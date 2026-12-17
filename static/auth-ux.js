@@ -127,6 +127,7 @@
   function activate() {
     if (!active) {
       active = true;
+      globalThis.SubHubPanelDeferredAssets?.loadAsset('authRecovery');
       for (const id of inputIds) field(id).addEventListener('input', clearError);
       for (const id of ['authPassword', 'authConfirmPassword']) {
         const input = field(id);

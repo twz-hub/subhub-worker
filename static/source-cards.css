@@ -270,9 +270,16 @@
 .source-card-preference-sync-actions .btn, .source-card-share-registry-controls .btn, .source-card-comparison-history-controls .btn { min-height: 40px; }
 .source-card-history-review-actions, .source-card-history-archive { display: grid; gap: 6px; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-history-review-actions p, .source-card-history-archive p { margin: 0; color: var(--text-dim); line-height: 1.5; }
+.source-card-history-review-favorites { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-history-review-favorite-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
+.source-card-history-review-favorite-controls label { display: grid; flex: 1 1 180px; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-history-review-favorite-controls :is(input, select, button) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.source-card-history-review-favorite-controls [role="status"] { flex: 1 1 100%; min-width: 0; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-history-review-filters, .source-card-history-anomaly-settings { display: grid; gap: 6px; min-width: 0; }
 .source-card-history-review-filter-controls, .source-card-history-anomaly-settings-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
-.source-card-history-anomaly-settings-controls label { display: grid; gap: 3px; min-width: min(100%, 180px); }
+.source-card-history-anomaly-settings-controls label { display: grid; flex: 1 1 180px; gap: 3px; min-width: 0; }
+.source-card-history-anomaly-settings-controls :is(input, select, button) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.source-card-history-anomaly-settings-controls [role="status"] { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
 .source-card-history-archive-preview { flex: 1 1 100%; max-height: 240px; overflow: auto; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-preference-sync-preview { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
 .source-card-preference-sync-preview .is-changed { color: var(--text); font-weight: 650; }

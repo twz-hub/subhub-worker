@@ -72,5 +72,39 @@
     }
   }
 
+  function syncOnboardingGuide() {
+    const title = field('authTitle');
+    const setup = field('authSetupRow');
+    const register = field('authModeRegister');
+    const subtitle = field('authSub');
+    const form = title?.closest('.auth-form');
+    if (!title || !setup || !register || !subtitle || !form) return;
+    let guide = field('authFlowGuide');
+    if (!guide) {
+      guide = document.createElement('p');
+      guide.id = 'authFlowGuide';
+      guide.className = 'hint auth-flow-guide';
+      guide.setAttribute('role', 'status');
+      guide.setAttribute('aria-live', 'polite');
+      subtitle.parentElement.insertBefore(guide, subtitle.nextSibling);
+    }
+    const mode = !setup.hidden ? 'setup' : register.getAttribute('aria-pressed') === 'true' ? 'register' : 'login';
+    const text = mode === 'setup'
+      ? '首次初始化会创建管理员。请使用站点部署者安全提供的初始化令牌；不要向他人发送令牌或密码。'
+      : mode === 'register'
+        ? '注册会创建普通用户账号，访问权限可能需要管理员审核。密码需为 12 至 256 位，并与确认项一致。'
+        : '使用已创建的账号登录。没有账号可切换到注册；首次部署需要先由站点所有者初始化管理员。';
+    if (guide.textContent !== text) guide.textContent = text;
+    const dialog = title.closest('.auth-panel');
+    if (dialog) dialog.setAttribute('aria-describedby', [subtitle.id, guide.id].filter(Boolean).join(' '));
+  }
+
+  if (typeof globalThis.MutationObserver === 'function') {
+    const observer = new MutationObserver(syncOnboardingGuide);
+    observer.observe(field('authMask'), { subtree: true, childList: true, characterData: true,
+      attributes: true, attributeFilter: ['hidden', 'aria-pressed'] });
+  }
+  syncOnboardingGuide();
   globalThis.SubHubAuthRecovery = { failure, refresh };
+  globalThis.SubHubAuthOnboarding = Object.freeze({ sync: syncOnboardingGuide });
 })();

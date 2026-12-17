@@ -35,9 +35,22 @@
   const REPORT_COMPARISON_HISTORY_SIZE = 24 * 1024;
   const REPORT_COMPARISON_HISTORY_ARCHIVE_SCHEMA = 'subhub.group-health-comparison-history-archive.v1';
   const REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE = 64 * 1024;
+  const REPORT_HISTORY_REVIEW_FAVORITES_SCHEMA = 'subhub.group-health-history-review-favorites.v1';
+  const REPORT_HISTORY_REVIEW_FAVORITES_LIMIT = 12;
+  const REPORT_HISTORY_REVIEW_FAVORITES_SIZE = 12 * 1024;
+  const HEALTH_TREND_ANOMALY_TEMPLATES_SCHEMA = 'subhub.group-health-history-anomaly-templates.v1';
+  const HEALTH_TREND_ANOMALY_TEMPLATES_LIMIT = 8;
+  const HEALTH_TREND_ANOMALY_TEMPLATES_SIZE = 4096;
   const HEALTH_TREND_ANOMALY_SETTINGS_SCHEMA = 'subhub.group-health-history-anomaly-settings.v1';
   const HEALTH_TREND_ANOMALY_DEFAULTS = Object.freeze({ minimumSamples: 5, minimumDeviation: 5,
     modifiedMadScore: 3.5, iqrMultiplier: 1.5 });
+  const HEALTH_TREND_ANOMALY_BUILTINS = Object.freeze([
+    Object.freeze({ id: 'builtin:balanced', name: '平衡', settings: HEALTH_TREND_ANOMALY_DEFAULTS }),
+    Object.freeze({ id: 'builtin:sensitive', name: '敏感', settings: Object.freeze({ minimumSamples: 3,
+      minimumDeviation: 3, modifiedMadScore: 3, iqrMultiplier: 1.2 }) }),
+    Object.freeze({ id: 'builtin:conservative', name: '保守', settings: Object.freeze({ minimumSamples: 8,
+      minimumDeviation: 8, modifiedMadScore: 4, iqrMultiplier: 2 }) }),
+  ]);
   const REPORT_HISTORY_TREND_PRESET_SCHEMA = 'subhub.group-health-history-trend-presets.v1';
   const REPORT_HISTORY_TREND_PRESET_LIMIT = 8;
   const REPORT_HISTORY_TREND_PRESET_SIZE = 8192;
@@ -9171,6 +9184,8 @@
   function comparisonHistoryPanel(layout, current, getReport) {
     const key = safeId(layout.user) ? `${REPORT_COMPARISON_HISTORY_SCHEMA}.${layout.userKey}` : '';
     const anomalySettingsKey = key ? `${key}.anomaly-settings.v1` : '';
+    const anomalyTemplatesKey = anomalySettingsKey ? `${anomalySettingsKey}.templates.v1` : '';
+    const reviewFavoritesKey = key ? `${key}.review-favorites.v1` : '';
     const panel = create('details');
     panel.className = 'source-card-comparison-history';
     const summary = create('summary');
@@ -9279,7 +9294,7 @@
     const reviewActions = create('div');
     reviewActions.className = 'source-card-history-review-actions';
     const reviewHelp = create('p');
-    reviewHelp.textContent = '复盘包按基准与目标历史导出 UTC 时间、留存范围、逐组状态和可计算差值；包含历史名称、组名及当前筛选词，可能敏感。模板不一致、缺组、待评估或缺测时会说明不可比原因，不会补零。';
+    reviewHelp.textContent = '复盘包按基准与目标历史导出 UTC 时间、留存范围、逐组状态和可计算差值；包含历史名称、组名及当前筛选词，可能敏感。模板不一致、缺组、待评估或缺测时会说明不可比原因，不会补零。复盘收藏每账号最多 12 项，只保存历史名称和筛选，不复制快照；载入前检查引用历史仍存在。';
     const reviewFilterPanel = create('fieldset');
     reviewFilterPanel.className = 'source-card-history-review-filters';
     const reviewFilterTitle = create('legend');
@@ -9332,6 +9347,49 @@
     reviewFilterStatus.setAttribute('aria-live', 'polite');
     reviewFilterControls.append(reviewSearchLabel, reviewFilterReset, reviewFilterStatus);
     reviewFilterPanel.append(reviewFilterTitle, reviewFilterControls);
+    const reviewFavorites = create('fieldset');
+    reviewFavorites.className = 'source-card-history-review-favorites';
+    const reviewFavoritesTitle = create('legend');
+    reviewFavoritesTitle.textContent = '复盘收藏';
+    const reviewFavoriteControls = create('div');
+    reviewFavoriteControls.className = 'source-card-history-review-favorite-controls';
+    const reviewFavoriteNameLabel = create('label');
+    reviewFavoriteNameLabel.textContent = '收藏名称';
+    const reviewFavoriteName = create('input');
+    reviewFavoriteName.type = 'text';
+    reviewFavoriteName.className = 'input';
+    reviewFavoriteName.maxLength = 40;
+    reviewFavoriteName.autocomplete = 'off';
+    reviewFavoriteName.dataset.sourceCardRead = 'comparison-history-review-favorite-name';
+    reviewFavoriteNameLabel.appendChild(reviewFavoriteName);
+    const reviewFavoriteLabel = create('label');
+    reviewFavoriteLabel.textContent = '已保存的复盘收藏';
+    const reviewFavoriteList = create('select');
+    reviewFavoriteList.className = 'input';
+    reviewFavoriteList.dataset.sourceCardRead = 'comparison-history-review-favorite-list';
+    reviewFavoriteLabel.appendChild(reviewFavoriteList);
+    const reviewFavoriteSave = create('button');
+    reviewFavoriteSave.type = 'button';
+    reviewFavoriteSave.className = 'btn btn-ghost btn-sm';
+    reviewFavoriteSave.dataset.sourceCardRead = 'comparison-history-review-favorite-save';
+    reviewFavoriteSave.textContent = '收藏当前复盘';
+    const reviewFavoriteApply = create('button');
+    reviewFavoriteApply.type = 'button';
+    reviewFavoriteApply.className = 'btn btn-ghost btn-sm';
+    reviewFavoriteApply.dataset.sourceCardRead = 'comparison-history-review-favorite-apply';
+    reviewFavoriteApply.textContent = '载入收藏';
+    const reviewFavoriteDelete = create('button');
+    reviewFavoriteDelete.type = 'button';
+    reviewFavoriteDelete.className = 'btn btn-ghost btn-sm';
+    reviewFavoriteDelete.dataset.sourceCardRead = 'comparison-history-review-favorite-delete';
+    reviewFavoriteDelete.textContent = '删除收藏';
+    const reviewFavoriteStatus = create('p');
+    reviewFavoriteStatus.dataset.sourceCardRead = 'comparison-history-review-favorite-status';
+    reviewFavoriteStatus.setAttribute('role', 'status');
+    reviewFavoriteStatus.setAttribute('aria-live', 'polite');
+    reviewFavoriteControls.append(reviewFavoriteNameLabel, reviewFavoriteLabel, reviewFavoriteSave,
+      reviewFavoriteApply, reviewFavoriteDelete, reviewFavoriteStatus);
+    reviewFavorites.append(reviewFavoritesTitle, reviewFavoriteControls);
     const reviewExports = new Map();
     for (const format of ['json', 'csv']) {
       const button = create('button');
@@ -9346,7 +9404,7 @@
     reviewStatus.dataset.sourceCardRead = 'comparison-history-review-status';
     reviewStatus.setAttribute('role', 'status');
     reviewStatus.setAttribute('aria-live', 'polite');
-    reviewActions.append(reviewHelp, reviewFilterPanel, reviewStatus);
+    reviewActions.append(reviewHelp, reviewFilterPanel, reviewFavorites, reviewStatus);
     const series = create('section');
     series.className = 'source-card-history-series';
     const seriesTitle = create('h4');
@@ -9782,9 +9840,12 @@
     status.id = `source-card-history-status-${++groupSequence}`;
     reviewStatus.id = `source-card-history-review-status-${++groupSequence}`;
     reviewFilterStatus.id = `source-card-history-review-filter-status-${++groupSequence}`;
+    reviewFavoriteStatus.id = `source-card-history-review-favorite-status-${++groupSequence}`;
     for (const control of [reviewSearch, reviewGroupType, reviewAvailability, reviewState]) {
       control.setAttribute('aria-describedby', reviewFilterStatus.id);
     }
+    reviewFavoriteName.setAttribute('aria-describedby', reviewFavoriteStatus.id);
+    reviewFavoriteList.setAttribute('aria-describedby', reviewFavoriteStatus.id);
     for (const button of reviewExports.values()) button.setAttribute('aria-describedby', reviewStatus.id);
     for (const input of [exportFrom, exportTo, exportDateBasis, exportWindow]) input.setAttribute('aria-describedby', status.id);
     const historyStatistics = create('details');
@@ -10095,10 +10156,40 @@
     const healthAnomalySettingsTitle = create('summary');
     healthAnomalySettingsTitle.textContent = '配置统计异常阈值';
     const healthAnomalySettingsHelp = create('p');
-    healthAnomalySettingsHelp.textContent = '阈值仅影响当前账号本机的图表分类与说明，不是告警，不写入趋势 v4 文件。至少样本数为 3–32；百分点为 0.1–100；修正 MAD 分数为 1–10；IQR 乘数为 0.5–3。';
+    healthAnomalySettingsHelp.textContent = '阈值仅影响当前账号本机的图表分类与说明，不是告警，不写入趋势 v4 文件。至少样本数为 3–32；百分点为 0.1–100；修正 MAD 分数为 1–10；IQR 乘数为 0.5–3。可先载入内置或自定义模板作草稿；模板不会自动应用，点击保存阈值后才重算。每账号最多 8 个自定义模板。';
     healthAnomalySettingsHelp.id = `source-card-health-anomaly-settings-help-${++groupSequence}`;
     const healthAnomalySettingsControls = create('div');
     healthAnomalySettingsControls.className = 'source-card-history-anomaly-settings-controls';
+    const healthAnomalyTemplateNameLabel = create('label');
+    healthAnomalyTemplateNameLabel.textContent = '阈值模板名称';
+    const healthAnomalyTemplateName = create('input');
+    healthAnomalyTemplateName.type = 'text';
+    healthAnomalyTemplateName.className = 'input';
+    healthAnomalyTemplateName.maxLength = 40;
+    healthAnomalyTemplateName.autocomplete = 'off';
+    healthAnomalyTemplateName.dataset.sourceCardRead = 'history-trend-anomaly-template-name';
+    healthAnomalyTemplateNameLabel.appendChild(healthAnomalyTemplateName);
+    const healthAnomalyTemplateLabel = create('label');
+    healthAnomalyTemplateLabel.textContent = '阈值模板';
+    const healthAnomalyTemplate = create('select');
+    healthAnomalyTemplate.className = 'input';
+    healthAnomalyTemplate.dataset.sourceCardRead = 'history-trend-anomaly-template';
+    healthAnomalyTemplateLabel.appendChild(healthAnomalyTemplate);
+    const healthAnomalyTemplateSave = create('button');
+    healthAnomalyTemplateSave.type = 'button';
+    healthAnomalyTemplateSave.className = 'btn btn-ghost btn-sm';
+    healthAnomalyTemplateSave.dataset.sourceCardRead = 'history-trend-anomaly-template-save';
+    healthAnomalyTemplateSave.textContent = '保存为模板';
+    const healthAnomalyTemplateApply = create('button');
+    healthAnomalyTemplateApply.type = 'button';
+    healthAnomalyTemplateApply.className = 'btn btn-ghost btn-sm';
+    healthAnomalyTemplateApply.dataset.sourceCardRead = 'history-trend-anomaly-template-apply';
+    healthAnomalyTemplateApply.textContent = '载入为草稿';
+    const healthAnomalyTemplateDelete = create('button');
+    healthAnomalyTemplateDelete.type = 'button';
+    healthAnomalyTemplateDelete.className = 'btn btn-ghost btn-sm';
+    healthAnomalyTemplateDelete.dataset.sourceCardRead = 'history-trend-anomaly-template-delete';
+    healthAnomalyTemplateDelete.textContent = '删除自定义模板';
     function anomalySettingInput(kind, labelText, min, max, step, value) {
       const label = create('label');
       label.textContent = labelText;
@@ -10138,10 +10229,19 @@
     healthAnomalySettingsStatus.setAttribute('role', 'status');
     healthAnomalySettingsStatus.setAttribute('aria-live', 'polite');
     healthAnomalySettingsStatus.id = `source-card-health-anomaly-settings-${++groupSequence}`;
+    const healthAnomalyTemplateStatus = create('p');
+    healthAnomalyTemplateStatus.dataset.sourceCardRead = 'history-trend-anomaly-template-status';
+    healthAnomalyTemplateStatus.setAttribute('role', 'status');
+    healthAnomalyTemplateStatus.setAttribute('aria-live', 'polite');
+    healthAnomalyTemplateStatus.id = `source-card-health-anomaly-template-status-${++groupSequence}`;
     for (const input of [healthAnomalyMinimumSamples, healthAnomalyMinimumDeviation, healthAnomalyMadScore, healthAnomalyIqrMultiplier]) {
       input.setAttribute('aria-describedby', `${healthAnomalySettingsHelp.id} ${healthAnomalySettingsStatus.id}`);
     }
-    healthAnomalySettingsControls.append(healthAnomalySave, healthAnomalyReset, healthAnomalySettingsStatus);
+    healthAnomalyTemplateName.setAttribute('aria-describedby', `${healthAnomalySettingsHelp.id} ${healthAnomalyTemplateStatus.id}`);
+    healthAnomalyTemplate.setAttribute('aria-describedby', `${healthAnomalySettingsHelp.id} ${healthAnomalyTemplateStatus.id}`);
+    healthAnomalySettingsControls.append(healthAnomalyTemplateNameLabel, healthAnomalyTemplateLabel,
+      healthAnomalyTemplateSave, healthAnomalyTemplateApply, healthAnomalyTemplateDelete,
+      healthAnomalyTemplateStatus, healthAnomalySave, healthAnomalyReset, healthAnomalySettingsStatus);
     healthAnomalySettingsPanel.append(healthAnomalySettingsTitle, healthAnomalySettingsHelp, healthAnomalySettingsControls);
     const healthTrendExports = create('div');
     healthTrendExports.className = 'source-card-history-trend-actions';
@@ -10597,6 +10697,16 @@
     let pendingManagement = '';
     let pendingManagementUndo = false;
     let historyDeletionUndo = null;
+    let reviewFavoriteEntries = [];
+    let reviewFavoriteSnapshot;
+    let reviewFavoriteWriteBlocked = false;
+    let reviewFavoriteFeedback = '';
+    let pendingReviewFavoriteDelete = '';
+    let healthAnomalyTemplateEntries = [];
+    let healthAnomalyTemplateSnapshot;
+    let healthAnomalyTemplateWriteBlocked = false;
+    let healthAnomalyTemplateFeedback = '';
+    let pendingHealthAnomalyTemplateDelete = '';
     const managementPresets = savedFilters({
       key: key ? `${key}.management-filter-presets.v1` : '',
       scope: 'comparison-history-manage-',
@@ -12295,6 +12405,46 @@
         archivePreviewData.conflict === archiveConflict.value);
     }
 
+    function historyArchiveDiff(before, after) {
+      const changes = [];
+      const addField = (label, oldValue, newValue) => {
+        if (oldValue !== newValue) changes.push(`${label}：${oldValue ?? '未知'} → ${newValue ?? '未知'}`);
+      };
+      addField('模板', REPORT_TEMPLATES.get(before.template)?.label || before.template,
+        REPORT_TEMPLATES.get(after.template)?.label || after.template);
+      addField('保存时间', before.saved_at_utc, after.saved_at_utc);
+      addField('观察时间', before.current.observed_at_utc, after.current.observed_at_utc);
+      addField('未包含组数', before.omitted_groups, after.omitted_groups);
+      const previous = new Map(before.groups.map(group => [`${group.group_type}:${group.group}`, group]));
+      const incoming = new Map(after.groups.map(group => [`${group.group_type}:${group.group}`, group]));
+      for (const groupKey of new Set([...previous.keys(), ...incoming.keys()])) {
+        const left = previous.get(groupKey);
+        const right = incoming.get(groupKey);
+        const label = group => `${group.group} · ${group.group_type}`;
+        if (!left) {
+          changes.push(`新增组：${label(right)}（${archiveGroupSummary(right)}）`);
+          continue;
+        }
+        if (!right) {
+          changes.push(`移除组：${label(left)}（${archiveGroupSummary(left)}）`);
+          continue;
+        }
+        if (archiveGroupSummary(left) !== archiveGroupSummary(right)) {
+          changes.push(`${label(right)}：${archiveGroupSummary(left)} → ${archiveGroupSummary(right)}`);
+        }
+      }
+      return changes.length ? changes : ['归档与本机同名历史没有可见字段或分组变化。'];
+    }
+
+    function archiveGroupSummary(group) {
+      const value = group.current;
+      if (!value) return group.status;
+      if (value.status === '缺测') return '缺测';
+      return value.status === '已评估'
+        ? `已评估 · 健康率 ${value.health_percent}% · 健康 ${value.healthy_sources}/${value.assessed_sources} · 待评估 ${value.unknown_sources}`
+        : `${value.status} · 健康 ${value.healthy_sources}/${value.assessed_sources} · 待评估 ${value.unknown_sources}`;
+    }
+
     function renderHistoryArchivePreview() {
       if (!ready(archivePreviewButton)) return;
       archivePreviewData = null;
@@ -12331,14 +12481,15 @@
         if (index < 0) {
           next.push(incoming);
           added++;
-          decisions.push({ name: incoming.name, action: '新增' });
+          decisions.push({ name: incoming.name, action: '新增', incoming });
         } else if (archiveConflict.value === 'replace') {
+          const previous = next[index];
           next[index] = incoming;
           replaced++;
-          decisions.push({ name: incoming.name, action: '替换本机同名项' });
+          decisions.push({ name: incoming.name, action: '替换本机同名项', before: previous, incoming });
         } else {
           kept++;
-          decisions.push({ name: incoming.name, action: '保留本机同名项' });
+          decisions.push({ name: incoming.name, action: '保留本机同名项', before: next[index], incoming });
         }
       }
       const serialized = JSON.stringify({ schema: REPORT_COMPARISON_HISTORY_SCHEMA, entries: next });
@@ -12349,7 +12500,24 @@
       const list = create('ul');
       for (const decision of decisions) {
         const item = create('li');
-        item.textContent = `${decision.name}：${decision.action}`;
+        const heading = create('strong');
+        heading.textContent = `${decision.name}：${decision.action}`;
+        item.appendChild(heading);
+        if (decision.before && decision.incoming) {
+          const details = create('details');
+          const summary = create('summary');
+          summary.textContent = archiveConflict.value === 'replace'
+            ? `替换差异 · ${historyArchiveDiff(decision.before, decision.incoming).length} 项`
+            : '保留本机 · 归档候选差异';
+          const differences = create('ul');
+          for (const change of historyArchiveDiff(decision.before, decision.incoming)) {
+            const detail = create('li');
+            detail.textContent = change;
+            differences.appendChild(detail);
+          }
+          details.append(summary, differences);
+          item.appendChild(details);
+        }
         list.appendChild(item);
       }
       archivePreview.append(heading, list);
@@ -12980,6 +13148,123 @@
       healthAnomalyIqrMultiplier.value = String(healthAnomalySettings.iqrMultiplier);
     }
 
+    function validHealthAnomalyTemplateEntries(value) {
+      return Array.isArray(value) && value.length <= HEALTH_TREND_ANOMALY_TEMPLATES_LIMIT &&
+        value.every(item => {
+          const name = safeReportTemplateName(item?.name);
+          const settings = normalizeHealthAnomalySettings(item?.settings);
+          return item && Object.keys(item).sort().join(',') === 'name,settings' && name === item.name && Boolean(name) &&
+            !HEALTH_TREND_ANOMALY_BUILTINS.some(builtin => builtin.name.toLocaleLowerCase() === name.toLocaleLowerCase()) &&
+            settings && Object.keys(settings).every(field => settings[field] === item.settings[field]);
+        }) && new Set(value.map(item => item.name.toLocaleLowerCase())).size === value.length;
+    }
+
+    function readHealthAnomalyTemplates(message = '') {
+      healthAnomalyTemplateEntries = [];
+      healthAnomalyTemplateSnapshot = undefined;
+      healthAnomalyTemplateWriteBlocked = false;
+      pendingHealthAnomalyTemplateDelete = '';
+      healthAnomalyTemplateFeedback = message;
+      try {
+        if (!anomalyTemplatesKey) throw new Error();
+        const stored = globalThis.localStorage.getItem(anomalyTemplatesKey);
+        if (stored !== null) {
+          if (typeof stored !== 'string' || utf8ByteLength(stored) > HEALTH_TREND_ANOMALY_TEMPLATES_SIZE) throw new Error();
+          const data = JSON.parse(stored);
+          if (!data || Object.keys(data).length !== 2 || data.schema !== HEALTH_TREND_ANOMALY_TEMPLATES_SCHEMA ||
+              !validHealthAnomalyTemplateEntries(data.entries)) throw new Error();
+          healthAnomalyTemplateEntries = data.entries;
+        }
+        healthAnomalyTemplateSnapshot = stored;
+        if (!message) healthAnomalyTemplateFeedback = healthAnomalyTemplateEntries.length
+          ? `已读取 ${healthAnomalyTemplateEntries.length} 个当前账号自定义阈值模板；内置模板始终可用。`
+          : '内置模板可直接载入为草稿；自定义模板只保存在当前账号本机。';
+      } catch {
+        healthAnomalyTemplateSnapshot = undefined;
+        healthAnomalyTemplateWriteBlocked = true;
+        healthAnomalyTemplateFeedback = message || '阈值模板存档无效或不可读取；为避免覆盖未知内容，写入已禁用。';
+      }
+      healthAnomalyTemplate.value = 'builtin:balanced';
+    }
+
+    function selectedHealthAnomalyTemplate() {
+      const selected = healthAnomalyTemplate.value;
+      const builtin = HEALTH_TREND_ANOMALY_BUILTINS.find(item => item.id === selected);
+      if (builtin) return { name: builtin.name, settings: builtin.settings, builtin: true };
+      const name = selected.startsWith('custom:') ? selected.slice('custom:'.length) : '';
+      const custom = healthAnomalyTemplateEntries.find(item => item.name === name);
+      return custom ? { ...custom, builtin: false } : null;
+    }
+
+    function renderHealthAnomalyTemplates() {
+      const chosen = healthAnomalyTemplate.value || 'builtin:balanced';
+      const options = [
+        ...HEALTH_TREND_ANOMALY_BUILTINS.map(item => [item.id, `內置 · ${item.name}`]),
+        ...healthAnomalyTemplateEntries.map(item => [`custom:${item.name}`, `自定义 · ${item.name}`]),
+      ].map(([value, text]) => {
+        const option = create('option');
+        option.value = value;
+        option.textContent = text;
+        return option;
+      });
+      healthAnomalyTemplate.replaceChildren(...options);
+      healthAnomalyTemplate.value = options.some(option => option.value === chosen) ? chosen : 'builtin:balanced';
+      const selected = selectedHealthAnomalyTemplate();
+      const name = safeReportTemplateName(healthAnomalyTemplateName.value);
+      const duplicate = HEALTH_TREND_ANOMALY_BUILTINS.some(item => item.name.toLocaleLowerCase() === name.toLocaleLowerCase()) ||
+        healthAnomalyTemplateEntries.some(item => item.name.toLocaleLowerCase() === name.toLocaleLowerCase());
+      const locked = !current() || !anomalyTemplatesKey || healthAnomalyTemplateSnapshot === undefined ||
+        healthAnomalyTemplateWriteBlocked;
+      const selectedIsCustom = Boolean(selected && !selected.builtin);
+      healthAnomalyTemplateName.disabled = locked;
+      healthAnomalyTemplate.disabled = !current();
+      healthAnomalyTemplateSave.disabled = locked || !healthAnomalySettingsDraft() || !name ||
+        name !== healthAnomalyTemplateName.value.trim() || duplicate ||
+        healthAnomalyTemplateEntries.length >= HEALTH_TREND_ANOMALY_TEMPLATES_LIMIT;
+      healthAnomalyTemplateApply.disabled = !current() || !selected;
+      healthAnomalyTemplateDelete.disabled = locked || !selectedIsCustom;
+      healthAnomalyTemplateDelete.textContent = pendingHealthAnomalyTemplateDelete
+        ? '确认删除自定义模板' : '删除自定义模板';
+      healthAnomalyTemplateStatus.textContent = locked ? '阈值模板不可写入；已有本机存档不会被覆盖。'
+        : healthAnomalyTemplateFeedback || (pendingHealthAnomalyTemplateDelete
+          ? `再次确认删除“${pendingHealthAnomalyTemplateDelete}”；按 Esc 可取消。`
+          : duplicate ? '模板名称与内置或自定义模板重复。'
+            : healthAnomalyTemplateEntries.length >= HEALTH_TREND_ANOMALY_TEMPLATES_LIMIT
+              ? `自定义阈值模板已达 ${HEALTH_TREND_ANOMALY_TEMPLATES_LIMIT} 个；删除后才能新增。`
+              : '载入模板只填入阈值草稿；点击“保存并重算阈值”后才会应用。');
+    }
+
+    function writeHealthAnomalyTemplates(next, selectedValue, message) {
+      const serialized = JSON.stringify({ schema: HEALTH_TREND_ANOMALY_TEMPLATES_SCHEMA, entries: next });
+      if (!current() || !anomalyTemplatesKey || healthAnomalyTemplateSnapshot === undefined || healthAnomalyTemplateWriteBlocked ||
+          !validHealthAnomalyTemplateEntries(next) || utf8ByteLength(serialized) > HEALTH_TREND_ANOMALY_TEMPLATES_SIZE) {
+        healthAnomalyTemplateFeedback = '阈值模板无效、超出容量或账号不可用；原存档未更改。';
+        renderHealthAnomalyTemplates();
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(anomalyTemplatesKey) !== healthAnomalyTemplateSnapshot) {
+          readHealthAnomalyTemplates('检测到其他标签页更改阈值模板；操作已取消并载入最新内容。');
+          renderHealthAnomalyTemplates();
+          return false;
+        }
+        globalThis.localStorage.setItem(anomalyTemplatesKey, serialized);
+      } catch {
+        healthAnomalyTemplateFeedback = '阈值模板保存失败；原本机存档保持不变。';
+        renderHealthAnomalyTemplates();
+        return false;
+      }
+      healthAnomalyTemplateSnapshot = serialized;
+      healthAnomalyTemplateEntries = next;
+      pendingHealthAnomalyTemplateDelete = '';
+      healthAnomalyTemplate.value = selectedValue;
+      if (next.some(item => item.name === healthAnomalyTemplateName.value.trim())) healthAnomalyTemplateName.value = '';
+      healthAnomalyTemplateFeedback = message;
+      renderHealthAnomalyTemplates();
+      healthAnomalyTemplateStatus.focus?.();
+      return true;
+    }
+
     function readHealthAnomalySettings() {
       healthAnomalySettings = { ...HEALTH_TREND_ANOMALY_DEFAULTS };
       healthAnomalySettingsSnapshot = undefined;
@@ -13317,6 +13602,7 @@
       healthAnomalySettingsStatus.textContent = healthAnomalySettingsFeedback || healthAnomalySettingsMessage;
       healthAnomalySettingsStatus.hidden = false;
       healthAnomalySettingsDraft();
+      renderHealthAnomalyTemplates();
       if (locked) healthAnomalySave.disabled = healthAnomalyReset.disabled = true;
       healthAnomalyDefinition = data?.anomalySummary.definition || '当前没有有效异常分类样本';
       for (const button of healthTrendExportButtons.values()) button.disabled = locked || !data?.rows.length;
@@ -13454,6 +13740,7 @@
       const hasReviewPair = Boolean(baseline.value && target.value && baseline.value !== target.value &&
         entries.some(entry => entry.name === baseline.value) && entries.some(entry => entry.name === target.value));
       const reviewData = hasReviewPair ? filteredHistoryReviewData() : null;
+      renderHistoryReviewFavorites(locked, hasReviewPair, Boolean(reviewData));
       for (const button of reviewExports.values()) button.disabled = locked || !hasReviewPair || !reviewData?.rows.length;
       reviewFilterStatus.textContent = !hasReviewPair ? '选择两份不同历史后可筛选组级复盘。'
         : !reviewData ? '复盘筛选无效；检查搜索文本与筛选选项。'
@@ -13529,6 +13816,8 @@
       historyDeletionUndo = null;
       historyReviewHasRendered = false;
       readHealthAnomalySettings();
+      readHealthAnomalyTemplates();
+      readHistoryReviewFavorites();
       readTrendPresets();
       render(message, '', entries.length > 1 ? entries.at(-2).name : '', entries.at(-1)?.name || '');
     }
@@ -13675,6 +13964,152 @@
       reviewState.setAttribute('aria-invalid', String(!validState));
       return validQuery && validGroupType && validAvailability && validState
         ? { query, group_type: groupType, availability, state: stateFilter } : null;
+    }
+
+    function validReviewFavoriteEntries(value) {
+      const favoriteKeys = ['baseline', 'filters', 'name', 'target'].join(',');
+      const filterKeys = ['availability', 'group_type', 'query', 'state'].join(',');
+      return Array.isArray(value) && value.length <= REPORT_HISTORY_REVIEW_FAVORITES_LIMIT &&
+        value.every(item => {
+          const filters = item?.filters;
+          const name = safeReportTemplateName(item?.name);
+          const baselineName = safeReportTemplateName(item?.baseline);
+          const targetName = safeReportTemplateName(item?.target);
+          return item && Object.keys(item).sort().join(',') === favoriteKeys && name === item.name && Boolean(name) &&
+            baselineName === item.baseline && Boolean(baselineName) && targetName === item.target && Boolean(targetName) &&
+            baselineName !== targetName && filters && Object.keys(filters).sort().join(',') === filterKeys &&
+            typeof filters.query === 'string' && filters.query.length <= 80 &&
+            filters.query === filters.query.normalize('NFC') && !/[\u0000-\u001f\u007f]/.test(filters.query) &&
+            ['all', '自动', '自定义'].includes(filters.group_type) &&
+            ['all', 'available', 'unavailable'].includes(filters.availability) &&
+            ['all', 'evaluated', 'pending', 'missing'].includes(filters.state);
+        }) && new Set(value.map(item => item.name.toLocaleLowerCase())).size === value.length;
+    }
+
+    function readHistoryReviewFavorites(message = '') {
+      pendingReviewFavoriteDelete = '';
+      reviewFavoriteWriteBlocked = false;
+      reviewFavoriteEntries = [];
+      reviewFavoriteSnapshot = undefined;
+      reviewFavoriteName.value = '';
+      reviewFavoriteFeedback = message;
+      try {
+        if (!reviewFavoritesKey) throw new Error();
+        const stored = globalThis.localStorage.getItem(reviewFavoritesKey);
+        if (stored !== null) {
+          if (typeof stored !== 'string' || utf8ByteLength(stored) > REPORT_HISTORY_REVIEW_FAVORITES_SIZE) throw new Error();
+          const data = JSON.parse(stored);
+          if (!data || Object.keys(data).length !== 2 || data.schema !== REPORT_HISTORY_REVIEW_FAVORITES_SCHEMA ||
+              !validReviewFavoriteEntries(data.entries)) throw new Error();
+          reviewFavoriteEntries = data.entries;
+        }
+        reviewFavoriteSnapshot = stored;
+        if (!message) reviewFavoriteFeedback = reviewFavoriteEntries.length
+          ? `已读取 ${reviewFavoriteEntries.length} 份当前账号的本机复盘收藏；只保存历史名称与筛选条件。`
+          : '保存的复盘收藏只记录基准、目标和筛选条件，不包含快照或组数据。';
+      } catch {
+        reviewFavoriteWriteBlocked = true;
+        reviewFavoriteSnapshot = undefined;
+        reviewFavoriteFeedback = message || '复盘收藏存档无效或不可读取；为避免覆盖未知内容，写入已禁用。';
+      }
+      reviewFavoriteList.value = '';
+    }
+
+    function renderHistoryReviewFavorites(locked, hasReviewPair, hasReviewData) {
+      const chosen = reviewFavoriteList.value;
+      reviewFavoriteList.replaceChildren(...[['', reviewFavoriteEntries.length ? '选择复盘收藏' : '暂无复盘收藏'],
+        ...reviewFavoriteEntries.map(item => [item.name, `${item.name} · ${item.baseline} → ${item.target}`])]
+        .map(([value, text]) => {
+          const option = create('option');
+          option.value = value;
+          option.textContent = text;
+          return option;
+        }));
+      reviewFavoriteList.value = reviewFavoriteEntries.some(item => item.name === chosen) ? chosen : '';
+      const selected = reviewFavoriteEntries.find(item => item.name === reviewFavoriteList.value);
+      const name = safeReportTemplateName(reviewFavoriteName.value);
+      const duplicate = reviewFavoriteEntries.some(item => item.name.toLocaleLowerCase() === name.toLocaleLowerCase());
+      const writeLocked = locked || reviewFavoriteWriteBlocked || reviewFavoriteSnapshot === undefined;
+      reviewFavoriteName.disabled = writeLocked;
+      reviewFavoriteList.disabled = locked || !reviewFavoriteEntries.length;
+      reviewFavoriteSave.disabled = writeLocked || !hasReviewPair || !hasReviewData || !name ||
+        name !== reviewFavoriteName.value.trim() || duplicate || reviewFavoriteEntries.length >= REPORT_HISTORY_REVIEW_FAVORITES_LIMIT;
+      reviewFavoriteApply.disabled = locked || !selected;
+      reviewFavoriteDelete.disabled = locked || !selected;
+      reviewFavoriteDelete.textContent = pendingReviewFavoriteDelete ? '确认删除复盘收藏' : '删除复盘收藏';
+      reviewFavoriteStatus.textContent = locked ? '本机历史不可用或账号不可用；复盘收藏保持只读。'
+        : reviewFavoriteFeedback || (pendingReviewFavoriteDelete
+          ? `再次确认删除“${pendingReviewFavoriteDelete}”；按 Esc 可取消。`
+          : duplicate ? '收藏名称已存在；请使用不同名称。'
+            : reviewFavoriteEntries.length >= REPORT_HISTORY_REVIEW_FAVORITES_LIMIT
+              ? `复盘收藏已达 ${REPORT_HISTORY_REVIEW_FAVORITES_LIMIT} 份；删除后才能新增。`
+              : `已保存 ${reviewFavoriteEntries.length}/${REPORT_HISTORY_REVIEW_FAVORITES_LIMIT} 份收藏；${hasReviewPair ? '可收藏当前基准、目标和筛选。' : '选择两份不同历史后可收藏复盘。'}`);
+    }
+
+    function writeHistoryReviewFavorites(next, selectedName, message) {
+      const serialized = JSON.stringify({ schema: REPORT_HISTORY_REVIEW_FAVORITES_SCHEMA, entries: next });
+      if (!current() || !reviewFavoritesKey || reviewFavoriteSnapshot === undefined || reviewFavoriteWriteBlocked ||
+          !validReviewFavoriteEntries(next) || utf8ByteLength(serialized) > REPORT_HISTORY_REVIEW_FAVORITES_SIZE) {
+        reviewFavoriteFeedback = '复盘收藏无效、超出本机容量或账号不可用；原存档未更改。';
+        refresh();
+        return false;
+      }
+      try {
+        if (globalThis.localStorage.getItem(reviewFavoritesKey) !== reviewFavoriteSnapshot) {
+          readHistoryReviewFavorites('检测到其他标签页更改复盘收藏；操作已取消并载入最新内容。');
+          refresh();
+          return false;
+        }
+        globalThis.localStorage.setItem(reviewFavoritesKey, serialized);
+      } catch {
+        reviewFavoriteFeedback = '复盘收藏保存失败；原本机存档保持不变。';
+        refresh();
+        return false;
+      }
+      reviewFavoriteSnapshot = serialized;
+      reviewFavoriteEntries = next;
+      pendingReviewFavoriteDelete = '';
+      reviewFavoriteList.value = selectedName;
+      if (next.some(item => item.name === reviewFavoriteName.value.trim())) reviewFavoriteName.value = '';
+      reviewFavoriteFeedback = message;
+      refresh();
+      reviewFavoriteStatus.focus?.();
+      return true;
+    }
+
+    function historyReviewFavoritesUnchanged() {
+      try {
+        return reviewFavoriteSnapshot !== undefined &&
+          globalThis.localStorage.getItem(reviewFavoritesKey) === reviewFavoriteSnapshot;
+      } catch {
+        return false;
+      }
+    }
+
+    function applyHistoryReviewFavorite() {
+      const favorite = reviewFavoriteEntries.find(item => item.name === reviewFavoriteList.value);
+      if (!ready(reviewFavoriteApply) || !favorite || !historyUnchanged()) return;
+      if (!historyReviewFavoritesUnchanged()) {
+        readHistoryReviewFavorites('本机复盘收藏已由其他标签页更改；请重新选择。');
+        refresh();
+        return;
+      }
+      if (!entries.some(entry => entry.name === favorite.baseline) || !entries.some(entry => entry.name === favorite.target)) {
+        reviewFavoriteFeedback = `收藏“${favorite.name}”引用的历史已被删除或更名；筛选未应用。`;
+        refresh();
+        return;
+      }
+      baseline.value = favorite.baseline;
+      target.value = favorite.target;
+      reviewSearch.value = favorite.filters.query;
+      reviewGroupType.value = favorite.filters.group_type;
+      reviewAvailability.value = favorite.filters.availability;
+      reviewState.value = favorite.filters.state;
+      historyReviewHasRendered = true;
+      reviewFavoriteFeedback = `已载入“${favorite.name}”复盘条件；当前历史未修改。`;
+      refresh();
+      compareEntries();
+      reviewFavoriteStatus.focus?.();
     }
 
     function filteredHistoryReviewData() {
@@ -13836,8 +14271,14 @@
       historyReviewHasRendered = false;
       refresh();
     });
-    baseline.addEventListener('change', () => { if (ready(baseline)) { output.replaceChildren(); historyReviewHasRendered = false; refresh(); } });
-    target.addEventListener('change', () => { if (ready(target)) { output.replaceChildren(); historyReviewHasRendered = false; refresh(); } });
+    for (const select of [baseline, target]) select.addEventListener('change', () => {
+      if (!ready(select)) return;
+      output.replaceChildren();
+      historyReviewHasRendered = false;
+      reviewFavoriteFeedback = '';
+      pendingReviewFavoriteDelete = '';
+      refresh();
+    });
     compare.addEventListener('click', () => {
       if (!ready(compare)) return;
       historyReviewHasRendered = true;
@@ -13847,6 +14288,8 @@
       for (const eventName of control === reviewSearch ? ['input', 'change'] : ['change']) {
         control.addEventListener(eventName, () => {
           if (!ready(control)) return;
+          reviewFavoriteFeedback = '';
+          pendingReviewFavoriteDelete = '';
           refresh();
           if (historyReviewHasRendered) compareEntries();
         });
@@ -13856,9 +14299,57 @@
       if (!ready(reviewFilterReset)) return;
       reviewSearch.value = '';
       reviewGroupType.value = reviewAvailability.value = reviewState.value = 'all';
+      reviewFavoriteFeedback = '';
+      pendingReviewFavoriteDelete = '';
       refresh();
       if (historyReviewHasRendered) compareEntries();
       reviewSearch.focus();
+    });
+    reviewFavoriteName.addEventListener('input', () => {
+      if (!current() || !reviewFavoriteName.isConnected) return;
+      pendingReviewFavoriteDelete = '';
+      reviewFavoriteFeedback = '';
+      refresh();
+    });
+    reviewFavoriteList.addEventListener('change', () => {
+      if (!ready(reviewFavoriteList)) return;
+      pendingReviewFavoriteDelete = '';
+      reviewFavoriteFeedback = '';
+      refresh();
+    });
+    reviewFavoriteSave.addEventListener('click', () => {
+      if (!ready(reviewFavoriteSave) || !historyUnchanged()) return;
+      const clean = safeReportTemplateName(reviewFavoriteName.value);
+      const filters = historyReviewFilters();
+      const hasPair = baseline.value !== target.value && entries.some(entry => entry.name === baseline.value) &&
+        entries.some(entry => entry.name === target.value);
+      const data = hasPair ? filteredHistoryReviewData() : null;
+      if (!clean || clean !== reviewFavoriteName.value.trim() || !filters || !data ||
+          reviewFavoriteEntries.some(item => item.name.toLocaleLowerCase() === clean.toLocaleLowerCase()) ||
+          reviewFavoriteEntries.length >= REPORT_HISTORY_REVIEW_FAVORITES_LIMIT) {
+        reviewFavoriteFeedback = '请提供未重复且有效的名称，选择不同历史并确保复盘筛选有效；未保存收藏。';
+        refresh();
+        return;
+      }
+      const favorite = { name: clean, baseline: baseline.value, target: target.value, filters };
+      if (writeHistoryReviewFavorites([...reviewFavoriteEntries, favorite], clean,
+        `已收藏“${clean}”复盘条件；只保存历史名称与筛选，不复制快照数据。`)) {
+        reviewFavoriteName.value = '';
+      }
+    });
+    reviewFavoriteApply.addEventListener('click', applyHistoryReviewFavorite);
+    reviewFavoriteDelete.addEventListener('click', () => {
+      const favorite = reviewFavoriteEntries.find(item => item.name === reviewFavoriteList.value);
+      if (!ready(reviewFavoriteDelete) || !favorite) return;
+      if (pendingReviewFavoriteDelete !== favorite.name) {
+        pendingReviewFavoriteDelete = favorite.name;
+        reviewFavoriteFeedback = `将删除“${favorite.name}”收藏；再次确认后只移除本机条件记录。按 Esc 可取消。`;
+        refresh();
+        reviewFavoriteDelete.focus();
+        return;
+      }
+      writeHistoryReviewFavorites(reviewFavoriteEntries.filter(item => item !== favorite), '',
+        `已删除“${favorite.name}”复盘收藏；历史快照和筛选内容未更改。`);
     });
     compareSeries.addEventListener('click', renderHistorySeries);
     seriesJson.addEventListener('click', () => exportHistorySeries('json'));
@@ -14157,14 +14648,86 @@
       for (const eventName of ['input', 'change']) input.addEventListener(eventName, () => {
         if (!ready(input)) return;
         const next = healthAnomalySettingsDraft();
+        healthAnomalyTemplateFeedback = '';
         healthAnomalySettingsFeedback = next
           ? JSON.stringify(next) === JSON.stringify(healthAnomalySettings)
             ? '阈值与已保存设置相同。'
             : '阈值草稿有效；保存后重算当前图表，取消输入不会更改偏好。'
           : '阈值无效；检查每项范围、精度和浏览器数字输入，图表保持当前规则。';
         healthAnomalySettingsStatus.textContent = healthAnomalySettingsFeedback;
+        renderHealthAnomalyTemplates();
       });
     }
+    healthAnomalyTemplateName.addEventListener('input', () => {
+      if (!current() || !healthAnomalyTemplateName.isConnected) return;
+      pendingHealthAnomalyTemplateDelete = '';
+      healthAnomalyTemplateFeedback = '';
+      renderHealthAnomalyTemplates();
+    });
+    healthAnomalyTemplate.addEventListener('change', () => {
+      if (!ready(healthAnomalyTemplate)) return;
+      pendingHealthAnomalyTemplateDelete = '';
+      healthAnomalyTemplateFeedback = '';
+      renderHealthAnomalyTemplates();
+    });
+    healthAnomalyTemplateSave.addEventListener('click', () => {
+      if (!ready(healthAnomalyTemplateSave)) return;
+      const nameValue = safeReportTemplateName(healthAnomalyTemplateName.value);
+      const settings = healthAnomalySettingsDraft();
+      if (!nameValue || nameValue !== healthAnomalyTemplateName.value.trim() || !settings ||
+          HEALTH_TREND_ANOMALY_BUILTINS.some(item => item.name.toLocaleLowerCase() === nameValue.toLocaleLowerCase()) ||
+          healthAnomalyTemplateEntries.some(item => item.name.toLocaleLowerCase() === nameValue.toLocaleLowerCase()) ||
+          healthAnomalyTemplateEntries.length >= HEALTH_TREND_ANOMALY_TEMPLATES_LIMIT) {
+        healthAnomalyTemplateFeedback = '请填写未重复名称并校验四项阈值；未保存模板。';
+        renderHealthAnomalyTemplates();
+        return;
+      }
+      const next = [...healthAnomalyTemplateEntries, { name: nameValue, settings }];
+      writeHealthAnomalyTemplates(next, `custom:${nameValue}`,
+        `已保存“${nameValue}”阈值模板；当前分析规则未改变。`);
+    });
+    healthAnomalyTemplateApply.addEventListener('click', () => {
+      const selected = selectedHealthAnomalyTemplate();
+      if (!ready(healthAnomalyTemplateApply) || !selected) return;
+      if (!selected.builtin) {
+        try {
+          if (globalThis.localStorage.getItem(anomalyTemplatesKey) !== healthAnomalyTemplateSnapshot) {
+            readHealthAnomalyTemplates('检测到其他标签页更改阈值模板；已载入最新内容，未应用旧模板。');
+            renderHealthAnomalyTemplates();
+            return;
+          }
+        } catch {
+          readHealthAnomalyTemplates('无法核对本机阈值模板；未应用。');
+          renderHealthAnomalyTemplates();
+          return;
+        }
+      }
+      healthAnomalyMinimumSamples.value = String(selected.settings.minimumSamples);
+      healthAnomalyMinimumDeviation.value = String(selected.settings.minimumDeviation);
+      healthAnomalyMadScore.value = String(selected.settings.modifiedMadScore);
+      healthAnomalyIqrMultiplier.value = String(selected.settings.iqrMultiplier);
+      healthAnomalySettingsFeedback = `已载入“${selected.name}”为阈值草稿；点击保存并重算后才会应用。`;
+      healthAnomalySettingsStatus.textContent = healthAnomalySettingsFeedback;
+      healthAnomalyTemplateFeedback = `“${selected.name}”已载入；仅更新草稿，尚未保存或重算。`;
+      healthAnomalyTemplateStatus.textContent = healthAnomalyTemplateFeedback;
+      healthAnomalySettingsDraft();
+      renderHealthAnomalyTemplates();
+      renderHealthTrend();
+      healthAnomalyMinimumSamples.focus();
+    });
+    healthAnomalyTemplateDelete.addEventListener('click', () => {
+      const selected = selectedHealthAnomalyTemplate();
+      if (!ready(healthAnomalyTemplateDelete) || !selected || selected.builtin) return;
+      if (pendingHealthAnomalyTemplateDelete !== selected.name) {
+        pendingHealthAnomalyTemplateDelete = selected.name;
+        healthAnomalyTemplateFeedback = `将删除“${selected.name}”自定义阈值模板；再次确认后不可撤销。按 Esc 可取消。`;
+        renderHealthAnomalyTemplates();
+        healthAnomalyTemplateDelete.focus();
+        return;
+      }
+      writeHealthAnomalyTemplates(healthAnomalyTemplateEntries.filter(item => item.name !== selected.name),
+        'builtin:balanced', `已删除“${selected.name}”阈值模板；已保存阈值不变。`);
+    });
     healthAnomalySave.addEventListener('click', () => {
       if (!ready(healthAnomalySave)) return;
       const next = healthAnomalySettingsDraft();
@@ -14251,11 +14814,16 @@
     });
     panel.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || event.isComposing ||
-          (!pending && !pendingManagement && !pendingManagementUndo && !pendingTrendPreset && !pendingTrendEdit)) return;
+          (!pending && !pendingManagement && !pendingManagementUndo && !pendingTrendPreset && !pendingTrendEdit &&
+            !pendingReviewFavoriteDelete && !pendingHealthAnomalyTemplateDelete)) return;
       const editing = Boolean(pendingTrendEdit);
       const undoing = pendingManagementUndo;
+      const deletingFavorite = Boolean(pendingReviewFavoriteDelete);
+      const deletingAnomalyTemplate = Boolean(pendingHealthAnomalyTemplateDelete);
       const returnControl = editing ? trendPresetUpdate : undoing ? managementUndo
-        : pendingManagement ? managementDelete : pendingTrendPreset ? trendPresetDelete : pending === 'clear' ? clear : remove;
+        : pendingManagement ? managementDelete : pendingTrendPreset ? trendPresetDelete
+          : deletingFavorite ? reviewFavoriteDelete : deletingAnomalyTemplate ? healthAnomalyTemplateDelete
+            : pending === 'clear' ? clear : remove;
       event.preventDefault();
       event.stopPropagation();
       pending = '';
@@ -14263,8 +14831,13 @@
       pendingManagementUndo = false;
       pendingTrendPreset = '';
       pendingTrendEdit = null;
+      pendingReviewFavoriteDelete = '';
+      pendingHealthAnomalyTemplateDelete = '';
+      if (deletingFavorite) reviewFavoriteFeedback = '已取消删除复盘收藏；本机收藏未更改。';
+      if (deletingAnomalyTemplate) healthAnomalyTemplateFeedback = '已取消删除阈值模板；本机模板未更改。';
       renderHistoryManagement(undoing ? '已取消撤销；本机历史保持删除后的状态。' : '已取消删除；历史未更改。');
       renderTrendPresets(editing ? '已取消更新；趋势预设未更改。' : '已取消预设删除；预设未更改。');
+      renderHealthAnomalyTemplates();
       refresh(undoing ? '已取消撤销。' : '已取消删除。');
       returnControl.focus();
     });

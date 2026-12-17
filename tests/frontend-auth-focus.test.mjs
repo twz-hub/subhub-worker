@@ -24,6 +24,8 @@ function fixture({ lazyRecovery = false, recoveryLoads = true } = {}) {
   }
   const document = {
     activeElement: null,
+    head: { appendChild() {} },
+    createElement() { return {}; },
     getElementById(id) { return element('#' + id); },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, new Set());
