@@ -11,6 +11,9 @@ import { auditRetentionDuration, auditRetentionStatus, previewAuditRetention, re
 import { sealAuditRetentionLedger, verifyAuditRetentionLedger } from './audit-retention-integrity';
 import { appendAuditRetentionHistory, exportAuditRetentionHistory, queryAuditRetentionHistory,
   type AuditRetentionHistoryQuery } from './audit-retention-history';
+import { applyAuditRetentionLedgerRepair, createAuditRetentionLedgerCheckpoint, previewAuditRetentionLedgerRepair } from './audit-retention-repair';
+import { appendAuditExportTemplateAudit, exportAuditExportTemplateAudit, queryAuditExportTemplateAudit,
+  type AuditExportTemplateAuditQuery } from './audit-export-template-audit';
 import { exportScoreSnapshotComparison } from './score-snapshot-export';
 import { matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions,
   type AlertSubscriptionEvent, type AlertSubscriptionsState } from './alert-subscriptions';
@@ -56,6 +59,10 @@ import { applyRetentionHistoryPlan, createRetentionHistoryPlan, normalizeRetenti
   retentionPlanView, RETENTION_BATCH_SIZE, RETENTION_SCAN_INTERVAL_MS, rollbackRetentionHistoryPlan,
   type RetentionHistoryPlan, type RetentionPolicy } from './retention-policy';
 import { admitApiRequest, apiRateLimitView, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
+import { captureApiRateLimitReport, exportApiRateLimitReports, queryApiRateLimitReports,
+  type ApiRateLimitReportFormat, type ApiRateLimitReportQuery } from './api-rate-limit-reports';
+import { evaluateScoreSnapshotDeltaAlerts, normalizeScoreSnapshotDeltaAlertState, readScoreSnapshotDeltaAlertRules,
+  updateScoreSnapshotDeltaAlertRules } from './score-snapshot-delta-alerts';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
 import { applyScoreSnapshotRetention, captureScoreSnapshots, normalizeScoreSnapshots, previewScoreSnapshotRetention,
   scoreSnapshotReport, type ScoreSnapshotsState } from './score-explanations';
@@ -116,6 +123,11 @@ const AUDIT_ALERT_HISTORY = 'audit-alert-history';
 const AUDIT_RETENTION_POLICY = 'audit-retention-policy';
 const AUDIT_RETENTION_HISTORY = 'audit-retention-history';
 const AUDIT_RETENTION_CHECKSUM = 'audit-retention-history-sha256';
+const AUDIT_RETENTION_CHECKPOINT = 'audit-retention-history-checkpoint';
+const AUDIT_EXPORT_TEMPLATE_AUDIT = 'audit-export-template-audit';
+const API_RATE_LIMIT_REPORTS = 'api-rate-limit-reports';
+const SCORE_SNAPSHOT_DELTA_ALERT_RULES = 'score-snapshot-delta-alert-rules';
+const SCORE_SNAPSHOT_DELTA_ALERT_STATE = 'score-snapshot-delta-alert-state';
 const ALERT_SUBSCRIPTION_MATCH_AUDIT = 'alert-subscription-match-audit';
 const AUDIT_FILTER_PRESET_SHARES = 'audit-filter-preset-shares';
 const AUDIT_TREND_PROFILES = 'audit-trend-profiles';
@@ -726,6 +738,25 @@ export class SubHubCoordinator extends DurableObject<Env> {
           queryAuditRetentionHistory((await this.readRetentionLedger()).state ?? { version: 0 }, query),
         exportAuditRetentionHistory: async (query, format) =>
           exportAuditRetentionHistory((await this.readRetentionLedger()).state ?? { version: 0 }, query, format),
+        auditRetentionRepairPreview: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_RETENTION_HISTORY, AUDIT_RETENTION_CHECKSUM,
+            AUDIT_RETENTION_POLICY, AUDIT_RETENTION_CHECKPOINT]);
+          return previewAuditRetentionLedgerRepair(stored.get(AUDIT_RETENTION_HISTORY), stored.get(AUDIT_RETENTION_CHECKSUM),
+            stored.get(AUDIT_RETENTION_POLICY), stored.get(AUDIT_RETENTION_CHECKPOINT));
+        },
+        repairAuditRetentionLedger: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const primary = await transaction.get(AUDIT_RETENTION_HISTORY);
+            const primaryChecksum = await transaction.get(AUDIT_RETENTION_CHECKSUM);
+            const policy = await transaction.get(AUDIT_RETENTION_POLICY);
+            const checkpoint = await transaction.get(AUDIT_RETENTION_CHECKPOINT);
+            const repaired = await applyAuditRetentionLedgerRepair(primary, primaryChecksum, policy, checkpoint, command);
+            await transaction.put({ [AUDIT_RETENTION_HISTORY]: repaired.ledger, [AUDIT_RETENTION_CHECKSUM]: repaired.checksum });
+            return { repaired: repaired.repaired, expectedPolicyRevision: repaired.expectedPolicyRevision,
+              fingerprint: repaired.fingerprint, restoredEntries: repaired.restoredEntries };
+          });
+          return result;
+        },
         previewAuditRetentionPolicy: maxAgeDays => previewAuditRetention(this.auditRetentionPolicy, this.auditLog, maxAgeDays),
         updateAuditRetentionPolicy: async command => {
           if (this.auditRetentionPolicyDegraded) throw new PublicError('审计保留策略存储损坏');
@@ -747,9 +778,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
               expectedSequence: updated.result.expectedSequence, entriesBeforeApply: updated.result.entriesBeforeApply,
               prunedEntries: updated.result.prunedEntries, retainedEntries: updated.result.retainedEntries }, nowMs);
             const sealed = await sealAuditRetentionLedger(history.state, updated.policy);
+            const checkpoint = await createAuditRetentionLedgerCheckpoint(sealed.ledger, sealed.checksum, updated.policy, nowMs);
             const compacted = this.auditChainHealthy && updated.auditLog.entries.length === 0;
             await transaction.put({ [AUDIT_RETENTION_POLICY]: updated.policy, [AUDIT_RETENTION_HISTORY]: sealed.ledger,
-              [AUDIT_RETENTION_CHECKSUM]: sealed.checksum,
+              [AUDIT_RETENTION_CHECKSUM]: sealed.checksum, [AUDIT_RETENTION_CHECKPOINT]: checkpoint,
               'audit-log': updated.auditLog,
               ...(compacted ? { 'audit-chain': { anchor: this.auditChainHead, entries: [] },
                 'audit-chain-head': this.auditChainHead, 'audit-chain-initialized': true } : {}) });
@@ -780,6 +812,45 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return result.retrySeconds;
         },
         rateLimitStatus: () => apiRateLimitView(this.rateLimits),
+        rateLimitReports: async (query: ApiRateLimitReportQuery) => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_REPORTS]);
+          return queryApiRateLimitReports(stored.get(API_RATE_LIMIT_REPORTS), query);
+        },
+        exportRateLimitReports: async (query: ApiRateLimitReportQuery, format: ApiRateLimitReportFormat) => {
+          const stored = await ctx.storage.get<unknown>([API_RATE_LIMIT_REPORTS]);
+          return exportApiRateLimitReports(stored.get(API_RATE_LIMIT_REPORTS), query, format);
+        },
+        captureRateLimitReport: async expectedSequence => ctx.storage.transaction(async transaction => {
+          const stored = await transaction.get(API_RATE_LIMIT_REPORTS);
+          const captured = captureApiRateLimitReport(stored, expectedSequence, this.rateLimits);
+          await transaction.put({ [API_RATE_LIMIT_REPORTS]: captured.state });
+          return captured.result;
+        }),
+        scoreSnapshotDeltaAlertRules: async () => {
+          const stored = await ctx.storage.get<unknown>([SCORE_SNAPSHOT_DELTA_ALERT_RULES, SCORE_SNAPSHOT_DELTA_ALERT_STATE]);
+          const configuration = readScoreSnapshotDeltaAlertRules(stored.get(SCORE_SNAPSHOT_DELTA_ALERT_RULES));
+          try {
+            return { configuration, alertState: normalizeScoreSnapshotDeltaAlertState(
+              stored.get(SCORE_SNAPSHOT_DELTA_ALERT_STATE)), alertStateDegraded: false };
+          } catch {
+            return { configuration, alertState: { version: 1 as const, incidents: [] }, alertStateDegraded: true };
+          }
+        },
+        configureScoreSnapshotDeltaAlertRules: async command => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(SCORE_SNAPSHOT_DELTA_ALERT_RULES);
+          const updated = updateScoreSnapshotDeltaAlertRules(current, command);
+          if (updated.changed) await transaction.put({ [SCORE_SNAPSHOT_DELTA_ALERT_RULES]: updated.state });
+          return updated;
+        }),
+        evaluateScoreSnapshotDeltaAlerts: async () => ctx.storage.transaction(async transaction => {
+          const snapshots = await transaction.get('score-snapshots');
+          const rules = readScoreSnapshotDeltaAlertRules(await transaction.get(SCORE_SNAPSHOT_DELTA_ALERT_RULES));
+          if (rules.degraded) throw new PublicError('评分快照差异告警配置存储损坏');
+          const state = await transaction.get(SCORE_SNAPSHOT_DELTA_ALERT_STATE);
+          const result = await evaluateScoreSnapshotDeltaAlerts(rules.state.config, snapshots, state);
+          await transaction.put({ [SCORE_SNAPSHOT_DELTA_ALERT_STATE]: result.state });
+          return result;
+        }),
         nodeTagPolicy: () => structuredClone(this.nodeTagPolicy),
         setNodeTagPolicy: policy => { this.nodeTagPolicy = policy; this.cache.clear(); },
         auditAlertPolicy: () => structuredClone(this.auditAlertPolicy),
@@ -1075,6 +1146,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATES]);
           return diffAuditExportTemplateRevisions(stored.get(AUDIT_EXPORT_TEMPLATES), id, fromRevision, toRevision);
         },
+        auditExportTemplateAudit: async (query: AuditExportTemplateAuditQuery) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATE_AUDIT]);
+          return queryAuditExportTemplateAudit(stored.get(AUDIT_EXPORT_TEMPLATE_AUDIT), query);
+        },
+        exportAuditExportTemplateAudit: async (query: AuditExportTemplateAuditQuery, format) => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_EXPORT_TEMPLATE_AUDIT]);
+          return exportAuditExportTemplateAudit(stored.get(AUDIT_EXPORT_TEMPLATE_AUDIT), query, format);
+        },
         auditExportTemplateRollback: async request => {
           const isApply = !!request && typeof request === 'object' && !Array.isArray(request) &&
             (request as Record<string, unknown>).action === 'apply';
@@ -1084,9 +1163,17 @@ export class SubHubCoordinator extends DurableObject<Env> {
           }
           return ctx.storage.transaction(async transaction => {
             const current = await transaction.get(AUDIT_EXPORT_TEMPLATES);
+            const auditInput = await transaction.get(AUDIT_EXPORT_TEMPLATE_AUDIT);
+            const currentRead = readAuditExportTemplates(current);
+            const previous = currentRead.state.templates.find(template => template.id ===
+              ((request as Record<string, unknown>).id as string));
             const planned = await planAuditExportTemplateRollback(current, request);
             if (!planned.state) throw new PublicError('审计导出模板回滚未生成变更');
-            await transaction.put({ [AUDIT_EXPORT_TEMPLATES]: planned.state });
+            const audit = appendAuditExportTemplateAudit(auditInput, { action: 'rollback', templateId: planned.result.id,
+              previousRevision: previous?.revision ?? null, revision: planned.result.newRevision,
+              targetRevision: planned.result.targetRevision, stateRevision: planned.result.newStateRevision,
+              changedFields: planned.result.changes.map(change => change.field) }, Date.now());
+            await transaction.put({ [AUDIT_EXPORT_TEMPLATES]: planned.state, [AUDIT_EXPORT_TEMPLATE_AUDIT]: audit.state });
             return planned.result;
           });
         },
@@ -1097,10 +1184,26 @@ export class SubHubCoordinator extends DurableObject<Env> {
           }
           const result = await ctx.storage.transaction(async transaction => {
             const current = await transaction.get(AUDIT_EXPORT_TEMPLATES);
+            const auditInput = await transaction.get(AUDIT_EXPORT_TEMPLATE_AUDIT);
             try {
               const change = updateAuditExportTemplates(current, command);
               if (!change) return { change: null, error: null };
-              await transaction.put({ [AUDIT_EXPORT_TEMPLATES]: change.state });
+              const parsed = readAuditExportTemplates(current);
+              const action = change.result.action === 'created' ? 'create' :
+                change.result.action === 'deleted' ? 'delete' : 'update';
+              const requestedId = command && typeof command === 'object' && !Array.isArray(command) &&
+                typeof (command as Record<string, unknown>).id === 'string' ? (command as Record<string, unknown>).id : '';
+              const previous = parsed.state.templates.find(template => template.id === requestedId);
+              const next = 'template' in change.result ? change.result.template : null;
+              const templateId = next?.id ?? previous?.id;
+              if (!templateId) throw new PublicError('审计导出模板变更目标不存在');
+              const changedFields = action === 'create' || action === 'delete' ? ['name', 'filters', 'output', 'access'] as const :
+                (['name', 'filters', 'output', 'access'] as const).filter(field =>
+                  JSON.stringify(previous?.[field]) !== JSON.stringify(next?.[field]));
+              const audit = appendAuditExportTemplateAudit(auditInput, { action, templateId,
+                previousRevision: previous?.revision ?? null, revision: next?.revision ?? null, targetRevision: null,
+                stateRevision: change.state.revision, changedFields: [...changedFields] }, Date.now());
+              await transaction.put({ [AUDIT_EXPORT_TEMPLATES]: change.state, [AUDIT_EXPORT_TEMPLATE_AUDIT]: audit.state });
               return { change, error: null };
             } catch (error) {
               if (!(error instanceof PublicError)) throw error;

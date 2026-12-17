@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { appendAuditExportTemplateAudit, exportAuditExportTemplateAudit, parseAuditExportTemplateAuditQuery,
+  queryAuditExportTemplateAudit, readAuditExportTemplateAudit } from '../src/audit-export-template-audit.ts';
+import { PublicError, sha256 } from '../src/util.ts';
+
+const now = Date.parse('2026-12-17T12:00:00.000Z');
+
+function seed() {
+  const created = appendAuditExportTemplateAudit(undefined, { action: 'create', templateId: 'weekly', previousRevision: null,
+    revision: 1, targetRevision: null, stateRevision: 3, changedFields: ['name', 'filters', 'output', 'access'] }, now);
+  return appendAuditExportTemplateAudit(created.state, { action: 'rollback', templateId: 'weekly', previousRevision: 1,
+    revision: 2, targetRevision: 1, stateRevision: 4, changedFields: ['name', 'filters'] }, now + 1000).state;
+}
+
+test('template audit keeps only version and changed-field metadata with strict filters', async () => {
+  const state = seed();
+  const read = readAuditExportTemplateAudit(state, now + 2000);
+  assert.equal(read.degraded, false);
+  assert.equal(read.state.sequence, 2);
+  assert.deepEqual(read.state.entries[1].changedFields, ['name', 'filters']);
+  assert.doesNotMatch(JSON.stringify(read), /password|templateBody|privateName/);
+
+  const parsed = parseAuditExportTemplateAuditQuery(new URLSearchParams('templateId=weekly&action=rollback&limit=1'));
+  const page = queryAuditExportTemplateAudit(state, parsed.query, now + 2000);
+  assert.deepEqual(page.entries.map(entry => [entry.action, entry.revision, entry.targetRevision]), [['rollback', 2, 1]]);
+  for (const input of ['action=unknown', 'templateId=../private', 'limit=51', 'action=create&action=delete', 'unexpected=1']) {
+    assert.throws(() => parseAuditExportTemplateAuditQuery(new URLSearchParams(input)), PublicError);
+  }
+  assert.throws(() => parseAuditExportTemplateAuditQuery(new URLSearchParams('format=xml'), true), PublicError);
+});
+
+test('template audit exports all selected records with stable formats and integrity metadata', async () => {
+  const state = seed();
+  const { format, query } = parseAuditExportTemplateAuditQuery(new URLSearchParams('action=create&format=json'), true);
+  const output = await exportAuditExportTemplateAudit(state, query, format!, now + 2000);
+  assert.equal(output.total, 1);
+  assert.equal(output.entries[0].action, 'create');
+  assert.equal(output.sha256, await sha256(output.text));
+  assert.equal(output.bytes, new TextEncoder().encode(output.text).byteLength);
+  const csv = await exportAuditExportTemplateAudit(state, query, 'csv', now + 2000);
+  assert.match(csv.text, /changed_fields/);
+  assert.match(csv.text, /name\|filters\|output\|access/);
+
+  const corrupt = structuredClone(state);
+  corrupt.entries[0].changedFields = ['access', 'unexpected'];
+  const damaged = readAuditExportTemplateAudit(corrupt, now + 2000);
+  assert.equal(damaged.degraded, true);
+  assert.deepEqual(queryAuditExportTemplateAudit(corrupt, query, now + 2000).entries, []);
+  assert.throws(() => appendAuditExportTemplateAudit(corrupt, { action: 'delete', templateId: 'weekly', previousRevision: 2,
+    revision: null, targetRevision: null, stateRevision: 5, changedFields: ['name', 'filters', 'output', 'access'] }, now + 3000), /存储损坏/);
+});

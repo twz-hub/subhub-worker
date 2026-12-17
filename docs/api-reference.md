@@ -31,14 +31,19 @@
 - 管理员 `GET /api/audit/export-templates` 查询最多 24 个持久化导出模板；`POST /api/audit/export-templates` 接受 `create|update|delete`，以 `expectedStateRevision` 保护整体状态，更新/删除还须提交模板 `expectedRevision`。旧版模板读取时历史为空且权限按 `admin` 处理。更新会保留最多 16 个不可变历史定义；`GET /api/audit/export-templates/rollback-preview?id=<id>&targetRevision=<revision>&fields=name,filters,output,access` 预览恢复哪些字段，`fields` 可省略以选择全部字段。`POST /api/audit/export-templates/rollback` 提交预览返回的 `fingerprint` 与 `confirmed:true`，再次在 DO 事务中校验后生成新修订，不能绕过模板当前状态更改。权限从 `admin` 放宽为 `authenticated-summary` 时另需 `allowAccessExpansion:true`；输出必须仍限汇总范围。预览变化返回 409，损坏状态拒绝覆盖。
 
   模板固定 `format=json|ndjson|csv`、`scope=full|summary|entries|statistics`、可选最多 3 个 `groupBy` 维度和 `includeOutcomeRates`，并可保存固定动作/前缀、结果、HTTP 状态/类别与 1–7 日相对窗口。权限缺省为 `admin`；管理员可显式设置 `access=authenticated-summary`，但仅允许 `summary|statistics`，禁止暴露单条审计记录。`GET /api/audit/export-templates/execute?id=<id>` 要求登录；普通认证用户仅能执行显式授权的汇总模板。可选 `revision=<revision>` 下载仍在 16 版历史窗口内的不可变定义；普通用户还必须同时满足模板当前版和所选版本均明确授权汇总访问，已撤销的权限不会被历史版本恢复。执行只接受 `action`、`actionPrefix`、`outcome`、`status`、`statusClass`、`lookbackDays` 作为额外收窄条件；它们与选定版本条件取交集，冲突或未知参数拒绝，调用方不能覆盖模板格式、范围、分组或权限。下载响应沿用审计附件 SHA-256/字节数响应头，并用 `X-Subhub-Audit-Template-Id` 与 `X-Subhub-Audit-Template-Revision` 标明选定模板版本。
+
+  每次成功创建、更新、删除或回滚会与模板版本在同一 DO 事务追加最多 256 条字段级审计；仅记录模板 ID、状态/模板 revision、动作、目标回滚 revision 和变化字段名，不记录名称、过滤器或输出正文。管理员 `GET /api/audit/export-templates/audit` 支持 `templateId`、`action=create|update|delete|rollback`、含首尾 UTC `from`/`through`、`beforeId` 与 `limit=1..50`；`GET /api/audit/export-templates/audit/export` 导出全部匹配保留记录，支持 `format=json|ndjson|csv` 并返回 SHA-256、UTF-8 字节数与账本序号。损坏审计状态会拒绝后续模板变更，防止审计缺口。
 - 管理员 `GET /api/audit/retention-policy` 查看审计留存版本、TTL 和当前保留计数；加 `maxAgeDays=1|3|7` 生成 dry-run。应用必须通过 `POST /api/audit/retention-policy` 提交带 `expectedRevision`、`expectedSequence`、`expectedPrunedEntries` 与 `confirmed:true` 的预览确认，数据变化或版本过期返回 409。TTL 更新和被裁剪审计状态在单次 DO 事务内提交；缩短 TTL 永久删除条目，增加 TTL 不恢复已删除数据。该配置独立于监控历史的 `/api/retention`。
 - 管理员 `GET /api/audit/retention-policy/audit` 查询独立的策略变更审计账本；可用 `beforeId`/`limit=1..50` 倒序续页，并按 `maxAgeDays` 或含首尾 `from`/`through` UTC 时间筛选。每个记录包括策略 revision、旧/新 TTL、确认时的日志序号、裁剪前/裁剪数/保留数，不保留请求正文、账号标识或凭据；固定保留最近 128 次成功策略变更。损坏账本读时降级为空并标记 `degraded`，同时拒绝新的策略更新，避免失去审计记录。
 - 管理员 `GET /api/audit/retention-policy/audit/export` 导出全部保留策略变更账本，支持 `format=json|ndjson|csv`（默认 JSON）及 `maxAgeDays`、含首尾 `from`/`through` 筛选；固定字段、不含凭据，响应含 SHA-256、字节数和账本序号。
 - 管理员 `GET /api/audit/retention-policy/audit/verify` 校验账本完整性。旧版未封账记录明确标为 `unsealed`，新修订记录在策略事务中原子保存 64 位 SHA-256 摘要；校验计数、序号、连续 TTL 转换、当前策略和摘要，异常状态报告固定原因并使账本查询/导出失败关闭，阻止新策略提交。
+- 管理员 `GET /api/audit/retention-policy/audit/repair-preview` 只读检查账本修复资格。只有独立 checkpoint 自身通过 v2 摘要/结构校验且策略 revision/TTL 与当前策略一致，才允许恢复；缺少、损坏或策略漂移的检查点以及已验证主账本均不能修复，也不会合成丢失记录。`POST /api/audit/retention-policy/audit/repair` 提交 `{expectedPolicyRevision,fingerprint,confirmed:true}`，在 DO 事务中复核预览输入并仅原子恢复主账本及摘要，不改当前策略。每次成功留存策略封账在同一事务更新恢复检查点。
 - 管理员 `GET /api/audit/export-templates/diff?id=<id>&fromRevision=<n>&toRevision=<n>` 比较当前版或仍保留历史版的 name、filters、output、access，返回固定字段顺序的 before/after 差异；缺失、过期或损坏模板不会被猜测补齐。
 - 管理员 `POST /api/health/scores/snapshot-retention` 用 `action=preview`、`maxAgeDays=7|14|30` 和 `keepPerNode=1..10` 预览一次性清理。先移除达到时限的快照，再按节点保留最新的指定条数。`action=apply` 须提交相同策略、`fingerprint` 和 `confirmed=true`。指纹绑定全部快照和清理结果，快照变化或跨过期边界导致计划变化时返回 409，损坏存储返回 503。清理只更新 DO 快照，不修改健康历史或定时保留策略。
+- 管理员 `GET /api/health/scores/snapshot-delta-alerts` 查询带 revision 的规则和持久事件状态；`POST` 使用 `{action:"configure",expectedRevision,config:{enabled,rules}}` 原子替换配置。每条规则固定 `id`、`metric=score-drop|success-rate-drop`、`windowDays=1|7|14|30`、下降阈值/恢复阈值、最低样本、最大证据年龄/间隔及重报静默秒数，最多 8 条。管理员 `POST /api/health/scores/snapshot-delta-alerts/evaluate` 对同节点同窗口的最近两份有效快照做显式评估，在单个 DO 事务持久事件状态；打开、提醒和恢复通知通过既有告警订阅规则匹配。旧快照没有成功率证据、样本不足、证据过旧或观察间隔过大时状态为 `unknown`，不推断告警。
 - 管理员 `GET /api/health/scores/snapshot-comparison` 导出指定或全部保留评分快照的同节点、同窗口比较，支持 `ids`、`days=1|7|14|30`、成对的 `currentBefore`/`previousBefore` UTC 截止和 `format=json|ndjson|csv`。无可比基线和旧版快照缺少成功/失败计数均显式标明，不从整数评分反推成功率；下载附 SHA-256 和 UTF-8 字节数。
 - `GET /api/health/alerts` 正式匹配使用独立的 `alert_match` 预算，每账户每分钟至多 12 次、全局至多 120 次；窗口和公平性状态持久化，与常规读取及重型请求配额隔离。限流响应含 `Retry-After`。此预算仅限健康告警评估/匹配请求。
+- 管理员 `GET /api/rate-limits/report` 查询协调器显式捕获的限流窗口快照，可用 `category`、含首尾 UTC `from`/`through`、`beforeId` 与 `limit=1..50` 筛选和倒序续页；每个快照固定记录所有限流类别的全局窗口与脱敏 owner 汇总，不保存 owner key。`POST /api/rate-limits/report` 仅接受 `{action:"capture",confirmed:true,expectedSequence}`，用预期序号防止并发覆盖并最多保留 128 份；管理员 `GET /api/rate-limits/report/export` 按全部筛选匹配记录导出 JSON/NDJSON/CSV，响应含 SHA-256 与 UTF-8 字节数。损坏快照状态会阻止新捕获。
 - `GET /api/audit/filter-presets` 查询协调器持久化的最多 24 个审计筛选预设及损坏降级标记；可组合 `q`（ID/名称不区分大小写子串）、`action`、受审计动作白名单约束的 `actionPrefix`、`outcome`、`status`、`statusClass` 与 `lookbackDays` 做交集筛选。`action` 与 `actionPrefix`、`status` 与 `statusClass` 可组合，但必须彼此一致。管理员 `POST /api/audit/filter-presets` 以 `create|update|delete` 管理预设，提交全局 `expectedStateRevision`，更新/删除还需提交当前预设 `expectedRevision`。预设只存固定审计动作/前缀、结果、HTTP 状态/类别与 1–7 日相对窗口，不保存审计正文；旧预设状态及 v1 导入/分享包缺少新筛选字段时规范化为空值，不丢失版本。状态及版本校验通过同一 DO 存储事务提交，版本冲突返回 409，损坏状态拒绝覆盖。`GET /api/audit` 和 `/api/audit/export` 支持最多 24 个唯一、可重复的 `presetId=<id>`：筛选字段按 AND 交集应用，同一前缀取更具体的兼容值、冲突条件返回 400，多相对窗口采用最窄窗口；显式 `since` 的冲突保护保持不变。管理员变更操作会进入既有管理员审计日志。
 - 管理员 `GET /api/audit/filter-presets/history?id=<id>` 查询单个预设保留的有界修订快照和当前状态版本；历史不包含审计正文。`POST /api/audit/filter-presets/restore` 接受 `{action:"restore",id,expectedStateRevision,expectedRevision,targetStateRevision}`，将选定历史快照恢复为新修订；恢复不存在的预设时 `expectedRevision` 必须为 `null`。全局/条目版本不匹配返回 409，历史不可用或损坏时拒绝覆盖。
 - `GET /api/audit/filter-presets/statistics` 逐预设实际应用当前固定筛选和相对时间窗到保留审计记录，返回匹配数量、HTTP 状态/结果分布、实际统计窗口及最近匹配的脱敏动作元数据。可组合 `q`、`minMatchingEntries`、`minSuccessEntries`、`minRejectedEntries`、`minFailedEntries`、`outcome`、`statusClass`、`status=100..599` 筛选预设；三个结果类别阈值分别对成功、拒绝和失败记录数做 AND 下限筛选，均为 0–999 整数。`minStatusEntries=1..200` 需同时指定 `status`，仅保留在该统计窗口内至少出现指定次数的预设；精确状态若与 `statusClass` 冲突则拒绝。所有条件取交集，新增条件只在显式传入时回显于 `filters`。`since`/`until` 提供含首尾的 UTC 毫秒 ISO 时间边界，并与各预设时间窗取交集。显式 `format=json|ndjson|csv` 下载同一结果（NDJSON 首行为元数据，后续逐预设一行），附 SHA-256/字节数。不会把统计持久化或更改预设 revision。
@@ -152,6 +157,9 @@
 | GET | /api/subs/anomalies | admin | 保留同步观测的异常检测 |
 | GET | /api/nodes/history/replay | admin | 有界测活历史时间点回放 |
 | GET | /api/rate-limits | admin | 限流类别使用量及公平保留容量 |
+| GET | /api/rate-limits/report | admin | 分页查询持久化限流窗口快照 |
+| GET | /api/rate-limits/report/export | admin | 导出 JSON/NDJSON/CSV 限流窗口报表 |
+| POST | /api/rate-limits/report | admin | 以预期序号确认捕获限流报表 |
 | GET | /api/subs/quality | admin | 来源同步质量预测，有界脱敏 |
 | GET | /api/nodes/dedup-preview | admin | 库存身份重复与端点冲突只读预览 |
 | GET | /api/nodes/dedup-plan-v2 | admin | 跨来源去重字段冲突只读计划 |
@@ -224,9 +232,13 @@
 | GET | /api/audit/retention-policy/audit | admin | 分页查询策略变更审计账本 |
 | GET | /api/audit/retention-policy/audit/export | admin | 导出完整匹配的策略变更审计账本 |
 | GET | /api/audit/retention-policy/audit/verify | admin | 校验策略变更账本摘要和连续性 |
+| GET | /api/audit/retention-policy/audit/repair-preview | admin | 只读预览账本 checkpoint 修复资格 |
+| POST | /api/audit/retention-policy/audit/repair | admin | 确认从已验证 checkpoint 原子恢复账本 |
 | GET | /api/audit/chain/verify | admin | 现场校验全链或指定上界的审计链与保留记录 |
 | GET | /api/audit/export | admin | JSON/NDJSON/CSV 保留审计导出 |
 | GET | /api/audit/export-templates | admin | 查询持久化审计导出模板 |
+| GET | /api/audit/export-templates/audit | admin | 分页查询模板字段级变更审计 |
+| GET | /api/audit/export-templates/audit/export | admin | 导出匹配模板变更审计 |
 | GET | /api/audit/export-templates/diff | admin | 比较模板当前或保留历史版本 |
 | GET | /api/audit/export-templates/rollback-preview | admin | 预览字段级模板回滚和权限变化 |
 | POST | /api/audit/export-templates | admin | 以乐观版本管理审计导出模板 |
@@ -272,6 +284,9 @@
 | GET | /api/health/trends | admin | 有界保留历史评分/趋势 |
 | GET | /api/health/scores | admin | 评分解释与有界历史快照 |
 | GET | /api/health/scores/snapshot-comparison | admin | 导出历史快照比较附件 |
+| GET | /api/health/scores/snapshot-delta-alerts | admin | 查询快照差异告警规则和持久事件 |
+| POST | /api/health/scores/snapshot-delta-alerts | admin | 以乐观版本管理差异告警规则 |
+| POST | /api/health/scores/snapshot-delta-alerts/evaluate | admin | 持久评估快照差异并匹配告警订阅 |
 | POST | /api/health/scores/snapshot | admin | 显式保存 DO 评分快照 |
 | POST | /api/health/scores/snapshot-retention | admin | 预览并确认应用评分快照留存计划 |
 | GET | /api/health/alerts | admin | 按需规则评估，可能消费 DO 抑制窗口 |

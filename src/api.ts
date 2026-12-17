@@ -71,8 +71,10 @@ import { buildNodeExportManifest, pageExportManifest } from './export-incrementa
 import { validateAuditAlertPolicy } from './audit-alerts';
 import type { AuditAlertCode } from './audit-alerts';
 import { parseAuditRetentionHistoryExportQuery, parseAuditRetentionHistoryQuery } from './audit-retention-history';
+import { parseAuditExportTemplateAuditQuery } from './audit-export-template-audit';
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
 import { parseScoreSnapshotComparisonExportQuery } from './score-snapshot-export';
+import { parseApiRateLimitReportQuery } from './api-rate-limit-reports';
 import { AUDIT_ALERT_HISTORY_LIMITS } from './audit-alert-history';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
@@ -88,7 +90,7 @@ import { parseExportExecutionHistoryQuery } from './export-execution-history';
 import { parseExportHistoryPruneCommand } from './export-history-management';
 import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
-import { ALERT_CHANNEL_CODES, routeAlertChannels } from './alert-channels-v2';
+import { ALERT_CHANNEL_CODES, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
 import { buildRecoveryPlan } from './recovery-plan';
@@ -522,6 +524,35 @@ const routes: Record<string, Handler> = {
   'GET /api/rate-limits': async ctx => {
     if (ctx.url.search) throw new PublicError('限流状态查询参数无效');
     return ctx.env.CLOUD?.rateLimitStatus ? ok(ctx.env.CLOUD.rateLimitStatus()) : fail('限流状态需要云端协调器', 503);
+  },
+  'GET /api/rate-limits/report': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const { query } = parseApiRateLimitReportQuery(ctx.url.searchParams);
+    return ctx.env.CLOUD?.rateLimitReports ? ok(await ctx.env.CLOUD.rateLimitReports(query)) : fail('限流报表需要云端协调器', 503);
+  },
+  'GET /api/rate-limits/report/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const { format, query } = parseApiRateLimitReportQuery(ctx.url.searchParams, true);
+    if (!ctx.env.CLOUD?.exportRateLimitReports) return fail('限流报表导出需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.exportRateLimitReports(query, format!);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Rate-Limit-Report-SHA256', result.sha256);
+    response.headers.set('X-Subhub-Rate-Limit-Report-Bytes', String(result.bytes));
+    return response;
+  },
+  'POST /api/rate-limits/report': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || Object.keys(ctx.data).sort().join(',') !== 'action,confirmed,expectedSequence' ||
+        ctx.data.action !== 'capture' || ctx.data.confirmed !== true || !Number.isSafeInteger(ctx.data.expectedSequence) ||
+        ctx.data.expectedSequence < 0) throw new PublicError('限流报表捕获参数无效');
+    if (!ctx.env.CLOUD?.captureRateLimitReport) return fail('限流报表需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.captureRateLimitReport(ctx.data.expectedSequence));
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
   },
   'GET /api/subs/quality': async ctx => {
     const rows = await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>();
@@ -1087,6 +1118,22 @@ const routes: Record<string, Handler> = {
     return ctx.env.CLOUD?.auditExportTemplates
       ? ok({ ...await ctx.env.CLOUD.auditExportTemplates() }) : fail('审计导出模板需要云端协调器', 503);
   },
+  'GET /api/audit/export-templates/audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.auditExportTemplateAudit) return fail('审计导出模板审计需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.auditExportTemplateAudit(parseAuditExportTemplateAuditQuery(ctx.url.searchParams).query));
+  },
+  'GET /api/audit/export-templates/audit/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const { format, query } = parseAuditExportTemplateAuditQuery(ctx.url.searchParams, true);
+    if (!ctx.env.CLOUD?.exportAuditExportTemplateAudit) return fail('审计导出模板审计导出需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.exportAuditExportTemplateAudit(query, format!);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Audit-Template-Audit-SHA256', result.sha256);
+    response.headers.set('X-Subhub-Audit-Template-Audit-Bytes', String(result.bytes));
+    response.headers.set('X-Subhub-Audit-Template-Audit-Sequence', String(result.sequence));
+    return response;
+  },
   'GET /api/audit/export-templates/diff': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const params = ctx.url.searchParams;
@@ -1440,6 +1487,39 @@ const routes: Record<string, Handler> = {
     return ok({ ...scores, nodes, history: history && { ...history, nodes: history.nodes.filter(node => matches.has(node.id)) },
       filter: { minDrops, selectedNodes: scores.nodes.length, matchingNodes: nodes.length }, nextCursor: trends.nextCursor });
   },
+  'GET /api/health/scores/snapshot-delta-alerts': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('评分快照差异告警查询不接受参数');
+    if (!ctx.env.CLOUD?.scoreSnapshotDeltaAlertRules) return fail('评分快照差异告警需要云端协调器', 503);
+    const status = await ctx.env.CLOUD.scoreSnapshotDeltaAlertRules();
+    return ok({ ...status, degraded: status.configuration.degraded || status.alertStateDegraded });
+  },
+  'POST /api/health/scores/snapshot-delta-alerts': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('评分快照差异告警更新不接受查询参数');
+    if (!ctx.env.CLOUD?.configureScoreSnapshotDeltaAlertRules) return fail('评分快照差异告警需要云端协调器', 503);
+    try { return ok(await ctx.env.CLOUD.configureScoreSnapshotDeltaAlertRules(ctx.data)); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/health/scores/snapshot-delta-alerts/evaluate': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || Object.keys(ctx.data).length) throw new PublicError('评分快照差异告警评估参数无效');
+    if (!ctx.env.CLOUD?.evaluateScoreSnapshotDeltaAlerts) return fail('评分快照差异告警需要云端协调器', 503);
+    try {
+      const report = await ctx.env.CLOUD.evaluateScoreSnapshotDeltaAlerts();
+      const severityByKind = new Map<string, 'notice' | 'alert'>([['recovered', 'notice'], ['opened', 'alert'], ['reminder', 'alert']]);
+      const events = [...new Map(report.notifications.map(item => [String(item.code) + ':' + String(item.kind),
+        { code: item.code as AlertChannelCode, severity: severityByKind.get(String(item.kind)) ?? 'alert' as const }])).values()];
+      return ok({ ...report, subscriptionRouting: ctx.env.CLOUD.matchAlertSubscriptions?.(events) ?? null });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'GET /api/health/scores/snapshot-comparison': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (!ctx.env.CLOUD?.exportScoreSnapshotComparison) return fail('评分快照比较导出需要云端协调器', 503);
@@ -1726,6 +1806,25 @@ const routes: Record<string, Handler> = {
     if (ctx.url.search) throw new PublicError('审计保留策略账本校验不接受查询参数');
     if (!ctx.env.CLOUD?.verifyAuditRetentionHistory) return fail('审计保留策略账本校验需要云端协调器', 503);
     return ok({ ...await ctx.env.CLOUD.verifyAuditRetentionHistory() });
+  },
+  'GET /api/audit/retention-policy/audit/repair-preview': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计保留策略账本修复预览不接受查询参数');
+    if (!ctx.env.CLOUD?.auditRetentionRepairPreview) return fail('审计保留策略账本修复需要云端协调器', 503);
+    return ok({ ...await ctx.env.CLOUD.auditRetentionRepairPreview() });
+  },
+  'POST /api/audit/retention-policy/audit/repair': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计保留策略账本修复不接受查询参数');
+    if (!ctx.env.CLOUD?.repairAuditRetentionLedger) return fail('审计保留策略账本修复需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.repairAuditRetentionLedger(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('预览已变更') || error.message.includes('没有可验证的修复来源')) return fail(error.message, 409);
+      if (error.message.includes('存储') || error.message.includes('检查点不可用')) return fail(error.message, 503);
+      throw error;
+    }
   },
   'GET /api/audit/retention-policy/audit/export': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -2520,6 +2619,8 @@ export async function subscriptionResponse(ctx: Context) {
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
   'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'POST /api/audit/retention-policy',
+  'POST /api/audit/retention-policy/audit/repair', 'POST /api/rate-limits/report',
+  'POST /api/health/scores/snapshot-delta-alerts', 'POST /api/health/scores/snapshot-delta-alerts/evaluate',
   'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',
   'POST /api/health/report/profiles',
