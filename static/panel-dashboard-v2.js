@@ -25,6 +25,8 @@
   let aggregateSnapshotMessage = '', aggregateSnapshotClearPending = '', aggregateSnapshotBaselineId = '', aggregateSnapshotTargetId = '';
   let aggregateSnapshotTrendPointButtons = new Map();
   let aggregateSnapshotTrendMetricId = 'nodes';
+  let dashboardGroupDimension = 'source', dashboardGroupLeft = '', dashboardGroupRight = '';
+  let dashboardGroupControls = new Map();
   const layoutKey = 'subhub_dashboard_layout_v1';
   const layoutProfileKey = 'subhub_dashboard_layout_profiles_v1:';
   const layoutProfileSchema = 'subhub.dashboard-layout-profiles.v3';
@@ -54,6 +56,24 @@
     metrics: ['关键指标', 'Key metrics'], limit: ['统计范围', 'Data scope'], attention: ['优先关注', 'Needs attention'],
     generated: ['生成时间', 'Snapshot time'], distribution: ['质量分布', 'Quality distribution'],
     evidence: ['测活证据', 'Probe evidence'], origins: ['来源构成', 'Source composition'],
+  };
+  const dashboardGroupDefinitions = {
+    source: [
+      { key: 'text', label: origins.text }, { key: 'url', label: origins.url },
+      { key: 'manual', label: origins.manual }, { key: 'subscription', label: origins.subscription },
+      { key: 'restore', label: origins.restore }, { key: 'sample', label: origins.sample },
+      { key: 'other', label: ['其他来源', 'Other'] },
+    ],
+    status: [
+      { key: 'alive', label: ['存活', 'Alive'] }, { key: 'dead', label: ['失效', 'Unavailable'] },
+      { key: 'unknown', label: ['待检测', 'Unprobed'] },
+    ],
+    quality: grades.map(grade => ({ key: grade, label: gradeLabels[grade] })),
+  };
+  const dashboardGroupDimensionLabels = {
+    source: ['当前来源类别', 'Current source category'],
+    status: ['当前状态', 'Current status'],
+    quality: ['质量等级', 'Quality grade'],
   };
   let widgetOrder = defaultWidgetOrder.slice();
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -284,6 +304,56 @@
     return result && grades.includes(result.grade) ? result : { grade: 'unknown', score: null };
   };
   const bounded = (value, max) => Array.isArray(value) ? value.slice(0, max).filter(record) : [];
+  function emptyDashboardGroup() {
+    return { nodes: 0, alive: 0, dead: 0, unknown: 0, stale: 0, scored: 0, scoreTotal: 0,
+      grades: Object.fromEntries(grades.map(grade => [grade, 0])), sampledNodes: 0, samples: 0, failures: 0 };
+  }
+  function createDashboardGroups() {
+    return Object.fromEntries(Object.entries(dashboardGroupDefinitions).map(([dimension, options]) => [
+      dimension, Object.fromEntries(options.map(option => [option.key, emptyDashboardGroup()])),
+    ]));
+  }
+  function dashboardGroupKeys(node, result) {
+    const source = node.source === 'demo' ? 'sample' : Object.hasOwn(origins, node.source) && node.source !== 'demo' ? node.source : 'other';
+    const status = node.status === 'alive' || node.status === 'dead' ? node.status : 'unknown';
+    return { source, status, quality: grades.includes(result.grade) ? result.grade : 'unknown' };
+  }
+  function recordDashboardGroup(groups, node, result, freshnessMissing, samples, failures) {
+    for (const [dimension, key] of Object.entries(dashboardGroupKeys(node, result))) {
+      const group = groups[dimension][key];
+      group.nodes++;
+      if (node.status === 'alive') group.alive++;
+      else if (node.status === 'dead') group.dead++;
+      else group.unknown++;
+      if (freshnessMissing) group.stale++;
+      group.grades[result.grade]++;
+      if (finite(result.score) && result.score >= 0 && result.score <= 100) {
+        group.scored++;
+        group.scoreTotal += result.score;
+      }
+      if (samples > 0) group.sampledNodes++;
+      group.samples += samples;
+      group.failures += failures;
+    }
+  }
+  function finalizeDashboardGroups(groups) {
+    return Object.fromEntries(Object.entries(groups).map(([dimension, values]) => [dimension,
+      Object.fromEntries(Object.entries(values).map(([key, group]) => {
+        const probed = group.alive + group.dead;
+        return [key, {
+          nodes: group.nodes, alive: group.alive, dead: group.dead, unknown: group.unknown, stale: group.stale,
+          scored: group.scored,
+          averageScore: group.scored ? Math.round(group.scoreTotal / group.scored) : null,
+          scoreCoverage: group.nodes ? Math.round(group.scored / group.nodes * 1000) / 10 : null,
+          grades: group.grades,
+          availability: probed ? Math.round(group.alive / probed * 1000) / 10 : null,
+          sampledNodes: group.sampledNodes,
+          sampleCoverage: group.nodes ? Math.round(group.sampledNodes / group.nodes * 1000) / 10 : null,
+          samples: group.samples, failures: group.failures,
+          failureRate: group.samples ? Math.round(group.failures / group.samples * 1000) / 10 : null,
+        }];
+      }))]));
+  }
   function validProfileOrder(value) {
     return Array.isArray(value) && value.length === defaultWidgetOrder.length &&
       new Set(value).size === defaultWidgetOrder.length && value.every(id => defaultWidgetOrder.includes(id));
@@ -1485,6 +1555,7 @@
     const sampleCountsByDay = recentTrend.map(() => []);
     const sampleCountsBySourceDay = Object.fromEntries(sourceKeys.map(source => [source, recentTrend.map(() => [])]));
     const distribution = Object.fromEntries(grades.map(grade => [grade, 0]));
+    const groupedNodes = createDashboardGroups();
     const originCounts = new Map();
     let alive = 0, dead = 0, stale = 0, scoreTotal = 0, scored = 0, sourceFresh = 0, sourceStale = 0;
     let quotaKnown = 0, quotaExhausted = 0, remaining = 0;
@@ -1500,6 +1571,7 @@
       const sourceTrend = recentTrendBySource[source];
       const sourceSamplesByDay = Array(recentTrend.length).fill(0);
       const nodeSamplesByDay = Array(recentTrend.length).fill(0);
+      let nodeFailures = 0;
       for (const entry of (Array.isArray(node.history) ? node.history : []).slice(-14)) {
         if (!record(entry) || ![0, 1].includes(entry.ok) || ['dns', 'udp_unsupported', 'platform_restricted'].includes(entry.reason)) continue;
         const timestamp = date(entry.t);
@@ -1507,7 +1579,7 @@
         if (!Number.isFinite(timestamp) || timestamp > clock || index < 0 || index > 6) continue;
         recentTrend[index].samples++;
         nodeSamplesByDay[index]++;
-        if (entry.ok === 0) recentTrend[index].failures++;
+        if (entry.ok === 0) { recentTrend[index].failures++; nodeFailures++; }
         sourceTrend[index].samples++;
         sourceSamplesByDay[index]++;
         if (entry.ok === 0) sourceTrend[index].failures++;
@@ -1532,6 +1604,8 @@
         else if (samples <= 5) day.steadyNodes++;
         else day.denseNodes++;
       });
+      recordDashboardGroup(groupedNodes, node, result, freshnessMissing,
+        nodeSamplesByDay.reduce((total, count) => total + count, 0), nodeFailures);
       originCounts.set(source, (originCounts.get(source) || 0) + 1);
     }
     for (const source of subscriptions) {
@@ -1580,8 +1654,213 @@
       nodesLoaded: Array.isArray(nodes), sourcesLoaded: Array.isArray(sources),
       nodesTruncated: Array.isArray(nodes) && nodes.length > 5000, sourcesTruncated: Array.isArray(sources) && sources.length > 100,
       scored, averageScore: scored ? Math.round(scoreTotal / scored) : null,
+      groupComparisons: finalizeDashboardGroups(groupedNodes),
       origins: [...originCounts].map(([key, count]) => ({ key, label: Object.hasOwn(origins, key) ? origins[key] : ['其他来源', 'Other'], count })).sort((a, b) => b.count - a.count || a.key.localeCompare(b.key)),
       sources: subscriptions.length, sourceFresh, sourceStale, quotaKnown, quotaExhausted, remaining: quotaKnown ? remaining : null, generatedAt: new Date(clock).toISOString() };
+  }
+
+  function dashboardGroupValue(group, key, denominator) {
+    if (denominator === 'nodes') return group.nodes ? `${group[key]} / ${group.nodes} · ${percentage(group[key], group.nodes)}` : text('未知（无节点）', 'Unknown (no nodes)');
+    if (denominator === 'probed') {
+      const total = group.alive + group.dead;
+      return total ? `${group[key]} / ${total} · ${percentage(group[key], total)}` : text('未知（无测活节点）', 'Unknown (no probed nodes)');
+    }
+    if (denominator === 'scored') return group.scored ? `${group[key]} / ${group.scored}` : text('未知（无评分节点）', 'Unknown (no rated nodes)');
+    if (denominator === 'samples') return group.samples ? `${group[key]} / ${group.samples}` : text('未知（无样本）', 'Unknown (no samples)');
+    return String(group[key]);
+  }
+  function dashboardGroupMetricRows() {
+    const count = (key, title, denominator = '') => ({
+      key, title: text(title[0], title[1]), kind: 'count', value: group => group[key],
+      display: group => dashboardGroupValue(group, key, denominator),
+    });
+    const rate = (key, title, numerator, getDenominator, unit = 'percent') => ({
+      key, title: text(title[0], title[1]), kind: unit,
+      value: group => group[key],
+      display: group => {
+        const total = getDenominator(group);
+        if (!total) return text('未知（无有效样本）', 'Unknown (no valid samples)');
+        return `${group[numerator]} / ${total} · ${group[key].toFixed(1)}%`;
+      },
+    });
+    return [
+      count('nodes', ['节点数', 'Nodes']),
+      count('alive', ['存活节点', 'Alive nodes'], 'nodes'),
+      count('dead', ['失效节点', 'Unavailable nodes'], 'nodes'),
+      count('unknown', ['待检测节点', 'Unprobed nodes'], 'nodes'),
+      rate('availability', ['已测活节点可用率', 'Availability among probed nodes'], 'alive', group => group.alive + group.dead),
+      count('stale', ['测活陈旧或未知', 'Stale or unknown checks'], 'nodes'),
+      count('scored', ['有质量评分节点', 'Rated nodes'], 'nodes'),
+      {
+        key: 'scoreCoverage', title: text('评分覆盖率', 'Quality score coverage'), kind: 'percent', value: group => group.scoreCoverage,
+        display: group => group.nodes ? `${group.scored} / ${group.nodes} · ${group.scoreCoverage.toFixed(1)}%` : text('未知（无节点）', 'Unknown (no nodes)'),
+      },
+      {
+        key: 'averageScore', title: text('平均质量评分', 'Average quality score'), kind: 'score', value: group => group.averageScore,
+        display: group => group.averageScore == null ? text('未知（无评分节点）', 'Unknown (no rated nodes)') : `${group.averageScore} / 100 · ${group.scored} ${text('个有评分节点', 'rated nodes')}`,
+      },
+      ...grades.map(grade => ({
+        key: 'grade:' + grade, title: label(gradeLabels[grade]), kind: 'percent',
+        value: group => group.nodes ? Math.round(group.grades[grade] / group.nodes * 1000) / 10 : null,
+        display: group => group.nodes ? `${group.grades[grade]} / ${group.nodes} · ${percentage(group.grades[grade], group.nodes)}` : text('未知（无节点）', 'Unknown (no nodes)'),
+      })),
+      {
+        key: 'sampleCoverage', title: text('7 日有样本节点覆盖', '7-day sampled-node coverage'), kind: 'percent', value: group => group.sampleCoverage,
+        display: group => group.nodes ? `${group.sampledNodes} / ${group.nodes} · ${group.sampleCoverage.toFixed(1)}%` : text('未知（无节点）', 'Unknown (no nodes)'),
+      },
+      count('samples', ['7 日有效 TCP 样本', '7-day valid TCP samples']),
+      count('failures', ['7 日失败样本', '7-day failed samples'], 'samples'),
+      rate('failureRate', ['7 日失败样本比例', '7-day failed-sample share'], 'failures', group => group.samples),
+    ];
+  }
+  function dashboardGroupDifference(left, right, kind) {
+    const before = left.value, after = right.value;
+    if (!finite(before) || !finite(after)) return text('未知（缺少可比数据）', 'Unknown (missing comparable data)');
+    const difference = Math.round((after - before) * 10) / 10;
+    const sign = difference > 0 ? '+' : difference < 0 ? '−' : '';
+    const number = String(Math.abs(difference));
+    if (kind === 'percent') return sign + number + text(' 个百分点', ' pp');
+    if (kind === 'score') return sign + number + text(' 分', ' points');
+    return sign + number;
+  }
+  function dashboardGroupOptions(dimension, data) {
+    return (dashboardGroupDefinitions[dimension] || dashboardGroupDefinitions.source).map(definition => ({
+      ...definition,
+      value: data.groupComparisons?.[dimension]?.[definition.key] || emptyDashboardGroup(),
+    }));
+  }
+  function ensureDashboardGroupPair(options) {
+    const keys = new Set(options.map(option => option.key));
+    if (keys.has(dashboardGroupLeft) && keys.has(dashboardGroupRight) && dashboardGroupLeft !== dashboardGroupRight) return;
+    const populated = options.filter(option => option.value.nodes > 0);
+    const pair = populated.length > 1 ? populated : options;
+    dashboardGroupLeft = pair[0]?.key || '';
+    dashboardGroupRight = pair.find(option => option.key !== dashboardGroupLeft)?.key || '';
+  }
+  function renderDashboardGroupComparison(data, filtered) {
+    const section = create('section', undefined, 'panel-dashboard-v2-group-comparison');
+    section.setAttribute('aria-labelledby', 'panel-dashboard-v2-group-comparison-title');
+    const title = create('h4', text('当前节点分组对照', 'Current node group comparison'));
+    title.id = 'panel-dashboard-v2-group-comparison-title';
+    section.appendChild(title);
+    section.appendChild(create('p', text(
+      '按当前来源类别、状态或质量等级分别比较；每项使用自己的有效分母。来源取当前节点记录，不代表历史测活来源；缺测保持未知，不用于 SLA 或因果判断。',
+      'Compare current source category, status, or quality grade using an independent valid denominator for each metric. Source means the node’s current record, not the historical probe source. Missing evidence remains unknown; this is not an SLA or causal analysis.'
+    ), 'panel-dashboard-v2-group-comparison-note'));
+    if (filtered) section.appendChild(create('p', text('本比较仅覆盖当前节点筛选范围。', 'This comparison uses only the current node-filter scope.'), 'panel-dashboard-v2-group-comparison-scope'));
+    if (data.nodesTruncated) section.appendChild(create('p', text('节点输入已截断；以下分组仅涵盖前 5,000 个已加载节点。', 'Node input is truncated; groups include only the first 5,000 loaded nodes.'), 'panel-dashboard-v2-group-comparison-scope'));
+    const controls = create('div', undefined, 'panel-dashboard-v2-group-comparison-controls');
+    const resultHost = create('div', undefined, 'panel-dashboard-v2-group-comparison-result');
+    const status = create('p', undefined, 'panel-dashboard-v2-group-comparison-status');
+    status.dataset.dashboardGroupComparison = 'status';
+    status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
+    const labels = {
+      dimension: text('分组维度', 'Group by'),
+      left: text('组 A', 'Group A'),
+      right: text('组 B', 'Group B'),
+    };
+    let controlRefs = {};
+    const options = () => dashboardGroupOptions(dashboardGroupDimension, data);
+    const selected = key => options().find(option => option.key === key) || null;
+    const renderTable = () => {
+      const left = selected(dashboardGroupLeft), right = selected(dashboardGroupRight);
+      resultHost.replaceChildren();
+      if (!left || !right) {
+        resultHost.appendChild(create('p', text('请选择两个不同分组。', 'Choose two distinct groups.')));
+        status.textContent = text('尚未选择可比较的分组。', 'No comparable groups are selected.');
+        return;
+      }
+      const tableHost = create('div', undefined, 'panel-dashboard-v2-group-comparison-table-host');
+      tableHost.dataset.dashboardGroupComparison = 'table';
+      tableHost.setAttribute('role', 'region');
+      tableHost.setAttribute('tabindex', '0');
+      tableHost.setAttribute('aria-label', text('分组对照结果表，可横向滚动查看完整表格', 'Group comparison results table; scroll horizontally to view all columns'));
+      dashboardGroupControls.set('table', tableHost);
+      const table = create('table', undefined, 'panel-dashboard-v2-group-comparison-table');
+      const caption = create('caption', text(
+        `${label(left.label)} 与 ${label(right.label)} · 组 B − 组 A`,
+        `${label(left.label)} versus ${label(right.label)} · Group B − Group A`
+      ));
+      table.appendChild(caption);
+      const head = create('thead'), header = create('tr');
+      for (const value of [text('指标', 'Metric'), label(left.label), label(right.label), text('差值', 'Difference')]) {
+        const cell = create('th', value); cell.setAttribute('scope', 'col'); header.appendChild(cell);
+      }
+      head.appendChild(header); table.appendChild(head);
+      const body = create('tbody');
+      for (const metric of dashboardGroupMetricRows()) {
+        const leftText = metric.display(left.value), rightText = metric.display(right.value);
+        const leftValue = metric.value(left.value), rightValue = metric.value(right.value);
+        const row = create('tr'); row.dataset.dashboardGroupComparisonMetric = metric.key;
+        const name = create('th', metric.title); name.setAttribute('scope', 'row');
+        row.append(name, create('td', leftText), create('td', rightText),
+          create('td', dashboardGroupDifference({ value: leftValue }, { value: rightValue }, metric.kind)));
+        body.appendChild(row);
+      }
+      table.appendChild(body); tableHost.appendChild(table); resultHost.appendChild(tableHost);
+      const smallSample = left.value.nodes < 5 || right.value.nodes < 5 || left.value.samples < 20 || right.value.samples < 20;
+      if (smallSample) resultHost.appendChild(create('p', text(
+        '小样本提示：至少一组少于 5 个节点或 20 个七日 TCP 样本；样本不足时比例不应被当作稳定结论。',
+        'Small-sample note: at least one group has fewer than 5 nodes or 20 seven-day TCP samples; sparse ratios are not stable conclusions.'
+      ), 'panel-dashboard-v2-group-comparison-small-sample'));
+      status.textContent = text(
+        `已比较${label(left.label)}（${left.value.nodes} 个节点）和${label(right.label)}（${right.value.nodes} 个节点）；计数差为组 B 减组 A。`,
+        `Compared ${label(left.label)} (${left.value.nodes} nodes) with ${label(right.label)} (${right.value.nodes} nodes); count differences are Group B minus Group A.`
+      );
+    };
+    const renderControls = focusKey => {
+      const currentOptions = options();
+      ensureDashboardGroupPair(currentOptions);
+      controls.replaceChildren();
+      controlRefs = {};
+      const createSelect = (key, choices, currentValue, disabledKey) => {
+        const controlLabel = create('label');
+        controlLabel.appendChild(create('span', labels[key]));
+        const select = create('select');
+        select.dataset.dashboardGroupComparison = key;
+        select.setAttribute('aria-label', labels[key]);
+        for (const choice of choices) {
+          const option = create('option', `${label(choice.label)} · ${choice.value.nodes} ${text('个节点', 'nodes')}`);
+          option.value = choice.key;
+          option.disabled = choice.key === disabledKey;
+          select.appendChild(option);
+        }
+        select.value = currentValue;
+        controlRefs[key] = select;
+        select.addEventListener('change', () => {
+          if (key === 'dimension') {
+            dashboardGroupDimension = select.value;
+            dashboardGroupLeft = '';
+            dashboardGroupRight = '';
+          } else if (key === 'left') dashboardGroupLeft = select.value;
+          else dashboardGroupRight = select.value;
+          ensureDashboardGroupPair(options());
+          renderControls(key);
+          renderTable();
+          controlRefs[key]?.focus?.({ preventScroll: true });
+        });
+        controlLabel.appendChild(select);
+        controls.appendChild(controlLabel);
+      };
+      createSelect('dimension', Object.keys(dashboardGroupDefinitions).map(key => ({ key, label: dashboardGroupDimensionLabels[key], value: { nodes: 0 } })), dashboardGroupDimension);
+      createSelect('left', currentOptions, dashboardGroupLeft, dashboardGroupRight);
+      createSelect('right', currentOptions, dashboardGroupRight, dashboardGroupLeft);
+      const swap = create('button', text('交换组 A / B', 'Swap groups A / B'), 'btn btn-ghost btn-sm');
+      swap.type = 'button'; swap.dataset.dashboardGroupComparison = 'swap';
+      controlRefs.swap = swap;
+      swap.addEventListener('click', () => {
+        [dashboardGroupLeft, dashboardGroupRight] = [dashboardGroupRight, dashboardGroupLeft];
+        renderControls('swap'); renderTable();
+        controlRefs.swap?.focus?.({ preventScroll: true });
+      });
+      controls.appendChild(swap);
+      dashboardGroupControls = new Map(Object.entries(controlRefs));
+      if (focusKey) controlRefs[focusKey]?.focus?.({ preventScroll: true });
+    };
+    renderControls();
+    section.append(controls, status, resultHost);
+    renderTable();
+    return section;
   }
 
   function metric(title, value, note, tone = '') {
@@ -2009,7 +2288,7 @@
     return { section, refreshSource };
   }
 
-  function renderEvidence(data) {
+  function renderEvidence(data, filtered = false) {
     const section = create('section', undefined, 'panel-dashboard-v2-details');
     section.appendChild(create('h3', text('最近 7 个 UTC 日的测活证据', 'Probe evidence over the last 7 UTC days')));
     section.appendChild(create('p', text(
@@ -2148,6 +2427,7 @@
     metricSelect.addEventListener('change', updateSourceView);
     comparison = renderEvidenceComparison(data, sourceSelect);
     section.appendChild(comparison.section);
+    section.appendChild(renderDashboardGroupComparison(data, filtered));
     updateSourceView();
     return section;
   }
@@ -2171,6 +2451,7 @@
     if (keyboardReorder) cancelKeyboardReorder();
     const activeElement = document.activeElement;
     const activeWidget = [...content.children].find(widget => widget.contains?.(activeElement));
+    const focusedGroupControl = activeWidget && activeElement?.dataset?.dashboardGroupComparison;
     const focusedAction = activeWidget && activeElement?.dataset?.layoutMove
       ? 'move:' + activeElement.dataset.layoutMove
       : activeWidget && activeElement?.className?.includes?.('panel-dashboard-v2-drag') ? 'drag' : null;
@@ -2184,11 +2465,11 @@
       '没有符合筛选的节点。请在节点列表调整搜索、状态或地区。',
       'No nodes match. Adjust search, status or region in the node list.'), 'panel-dashboard-v2-scope'));
     if (!data.sourcesLoaded) appendWidget('scope-sources', ['来源范围', 'Source scope'], create('p', text('来源列表尚未加载。打开「导入」可重新读取。', 'Source list not loaded yet. Open Import to reload it.'), 'panel-dashboard-v2-scope'));
-    if (!data.nodesLoaded && !data.sourcesLoaded) { applyWidgetOrder(); restoreWidgetFocus(focusedWidgetId, focusedAction); return; }
+    if (!data.nodesLoaded && !data.sourcesLoaded) { applyWidgetOrder(); restoreWidgetFocus(focusedWidgetId, focusedAction, focusedGroupControl); return; }
     if (data.nodesLoaded && data.sourcesLoaded && !filtered && !data.total && !data.sources) {
       const empty = create('div', undefined, 'panel-dashboard-v2-empty');
       empty.append(create('h3', text('暂无面板数据', 'No dashboard data yet')), create('p', text('导入节点或加载来源后即可查看本地汇总。', 'Import nodes or load sources to see the local summary.')));
-      appendWidget('empty', ['空状态', 'Empty state'], empty); applyWidgetOrder(); restoreWidgetFocus(focusedWidgetId, focusedAction); return;
+      appendWidget('empty', ['空状态', 'Empty state'], empty); applyWidgetOrder(); restoreWidgetFocus(focusedWidgetId, focusedAction, focusedGroupControl); return;
     }
     const metrics = create('div', undefined, 'panel-dashboard-v2-metrics');
     if (data.nodesLoaded) metrics.append(metric(text('节点总数', 'Nodes'), data.total, data.total ? text('当前已加载节点', 'Currently loaded nodes') : text('无节点', 'No nodes')));
@@ -2209,9 +2490,9 @@
     if (data.nodesTruncated || data.sourcesTruncated) appendWidget('limit', ['统计范围', 'Data scope'], create('p', text('仅汇总前 5,000 个节点与前 100 个来源；超出部分未计入。', 'Summarizes only the first 5,000 nodes and 100 sources; additional records are excluded.'), 'panel-dashboard-v2-limit'));
     if (data.dead || data.stale || data.sourceStale || data.quotaExhausted || (data.total && data.sourcesLoaded)) appendWidget('attention', ['优先关注', 'Needs attention'], renderAttention(data));
     appendWidget('generated', ['生成时间', 'Snapshot time'], create('p', text('统计范围限本页已加载的快照。生成时间 ', 'This summary covers data loaded on this page. Generated ') + data.generatedAt));
-    if (!data.total) { applyWidgetOrder(); restoreWidgetFocus(focusedWidgetId, focusedAction); return; }
+    if (!data.total) { applyWidgetOrder(); restoreWidgetFocus(focusedWidgetId, focusedAction, focusedGroupControl); return; }
     appendWidget('distribution', ['质量分布', 'Quality distribution'], renderChart(data));
-    appendWidget('evidence', ['测活证据', 'Probe evidence'], renderEvidence(data));
+    appendWidget('evidence', ['测活证据', 'Probe evidence'], renderEvidence(data, filtered));
     const details = create('section', undefined, 'panel-dashboard-v2-details'); details.appendChild(create('h3', text('来源构成', 'Source composition')));
     const sourceList = create('ul');
     for (const item of data.origins) {
@@ -2221,7 +2502,7 @@
     details.appendChild(sourceList);
     appendWidget('origins', ['来源构成', 'Source composition'], details);
     applyWidgetOrder();
-    restoreWidgetFocus(focusedWidgetId, focusedAction);
+    restoreWidgetFocus(focusedWidgetId, focusedAction, focusedGroupControl);
   }
 
   function summaryText(data) {
@@ -3044,10 +3325,15 @@
     aggregateSnapshotPanel.hidden = !owner || dependencies.authorized?.() !== true;
   }
 
-  function restoreWidgetFocus(widgetId, action) {
-    if (!widgetId || !action) return;
+  function restoreWidgetFocus(widgetId, action, dashboardControl) {
+    if (!widgetId) return;
     const widget = [...(content?.children || [])].find(item => item.dataset.dashboardWidget === widgetId);
-    if (!widget) { resetLayoutButton?.focus?.({ preventScroll: true }); return; }
+    if (!widget) { if (action || dashboardControl) resetLayoutButton?.focus?.({ preventScroll: true }); return; }
+    if (dashboardControl && widgetId === 'evidence') {
+      dashboardGroupControls.get(dashboardControl)?.focus?.({ preventScroll: true });
+      return;
+    }
+    if (!action) return;
     const selector = action === 'drag' ? '.panel-dashboard-v2-drag' : `[data-layout-move="${action.slice(5)}"]`;
     let replacement = widget.querySelector?.(selector);
     if (replacement?.disabled) replacement = widget.querySelector?.('[data-layout-move="earlier"]:not(:disabled)') || widget.querySelector?.('[data-layout-move="later"]:not(:disabled)');
@@ -3074,6 +3360,10 @@
     aggregateSnapshotComparisonRequested = false;
     aggregateSnapshotTrendMetricId = 'nodes';
     aggregateSnapshotTrendPointButtons = new Map();
+    dashboardGroupDimension = 'source';
+    dashboardGroupLeft = '';
+    dashboardGroupRight = '';
+    dashboardGroupControls = new Map();
     if (aggregateSnapshotPanel) aggregateSnapshotPanel.hidden = true;
     profileHistory = { undo: [], redo: [] };
     profileHistorySnapshot = undefined;

@@ -60,6 +60,9 @@ const layoutHistoryControl = (root, action) => allElements(root).find(item => it
 const aggregateSnapshotControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardAggregateSnapshot === action);
 const aggregateSnapshotPointControl = (root, id, side) => allElements(root).find(item =>
   item.dataset?.dashboardAggregateSnapshotPoint === side && item.dataset.dashboardAggregateSnapshotId === id);
+const dashboardGroupControl = (root, name) => allElements(root).find(item => item.dataset?.dashboardGroupComparison === name);
+const dashboardGroupPanel = root => allElements(root).find(item => item.className === 'panel-dashboard-v2-group-comparison');
+const dashboardGroupMetricRow = (root, key) => allElements(root).find(item => item.dataset?.dashboardGroupComparisonMetric === key);
 
 test('empty dashboard is bounded and explicitly unknown', () => {
   const api = fixture();
@@ -97,6 +100,155 @@ test('dashboard aggregates availability, quality, origins and complete quota evi
   assert.equal(data.total, 3); assert.equal(data.alive, 1); assert.equal(data.dead, 1); assert.equal(data.unknown, 1); assert.equal(data.availability, 50);
   assert.equal(data.distribution.excellent, 1); assert.equal(data.distribution.poor, 1); assert.equal(data.distribution.unknown, 1); assert.equal(data.averageScore, 45);
   assert.equal(data.origins[0].count, 1); assert.equal(data.sourceFresh, 1); assert.equal(data.sourceStale, 1); assert.equal(data.quotaKnown, 1); assert.equal(data.remaining, 700);
+});
+
+test('dashboard group aggregates use current classifications and independent probe denominators', () => {
+  const api = fixture();
+  const checked = `${utcDay(0)}T11:00:00Z`;
+  const data = api.analyze([
+    { id: 'PRIVATE_NODE_A', host: 'private-a.invalid', source: 'manual', status: 'alive', last_check: checked, latency_ms: 45,
+      history: [{ t: `${utcDay(-1)}T08:00:00Z`, ok: 1 }, { t: `${utcDay(0)}T09:00:00Z`, ok: 0 }] },
+    { id: 'PRIVATE_NODE_B', source: 'text', status: 'dead', last_check: checked, latency_ms: 60,
+      history: [{ t: `${utcDay(0)}T10:00:00Z`, ok: 0 }] },
+    { id: 'PRIVATE_NODE_C', source: 'PRIVATE_ORIGIN', status: 'pending', history: [{ t: checked, ok: 0, reason: 'dns' }] },
+    { id: 'PRIVATE_NODE_D', source: 'demo', status: 'alive', last_check: checked, latency_ms: 80,
+      history: [{ t: `${utcDay(0)}T09:30:00Z`, ok: 1 }] },
+  ], [], now);
+  const groups = data.groupComparisons;
+  assert.equal(groups.source.manual.nodes, 1);
+  assert.equal(groups.source.manual.samples, 2);
+  assert.equal(groups.source.manual.failures, 1);
+  assert.equal(groups.source.sample.nodes, 1, 'demo and sample use one safe display category');
+  assert.equal(groups.source.other.nodes, 1);
+  assert.equal(groups.status.alive.nodes, 2);
+  assert.equal(groups.status.alive.samples, 3);
+  assert.equal(groups.status.alive.failures, 1);
+  assert.equal(groups.status.dead.availability, 0);
+  assert.equal(groups.status.dead.failureRate, 100);
+  assert.equal(groups.status.unknown.nodes, 1);
+  assert.equal(groups.status.unknown.failureRate, null, 'excluded DNS history is not turned into a zero failure rate');
+  assert.equal(groups.quality.unknown.nodes, 1);
+  assert.equal(Object.values(groups.quality).reduce((total, group) => total + group.nodes, 0), data.total);
+  assert.doesNotMatch(JSON.stringify(groups), /PRIVATE_NODE|private-a|PRIVATE_ORIGIN/);
+});
+
+test('dashboard group comparison is accessible, switchable and uses per-metric denominators', () => {
+  let language = 'zh-CN';
+  const api = fixture(() => language, new Map(), null, now);
+  const checked = `${utcDay(0)}T11:00:00Z`;
+  const nodes = [
+    { id: 'HIDDEN_ALIVE', name: 'Hidden host', source: 'manual', status: 'alive', last_check: checked, latency_ms: 40,
+      history: [{ t: `${utcDay(-1)}T10:00:00Z`, ok: 1 }] },
+    { id: 'HIDDEN_DEAD', url: 'https://secret.invalid/key', source: 'text', status: 'dead', last_check: checked, latency_ms: 70,
+      history: [{ t: `${utcDay(-1)}T10:00:00Z`, ok: 0 }] },
+    { id: 'HIDDEN_UNKNOWN', source: 'PRIVATE_RAW_ORIGIN', status: 'pending' },
+  ];
+  const data = api.analyze(nodes, [], now);
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => nodes, getSubs: () => [], filtered: () => true });
+  const root = api.mount(new Element());
+  api.render(data, true);
+  let panel = dashboardGroupPanel(root);
+  assert.ok(panel);
+  assert.equal(panel.getAttribute('aria-labelledby'), 'panel-dashboard-v2-group-comparison-title');
+  const tableHost = allElements(panel).find(item => item.className === 'panel-dashboard-v2-group-comparison-table-host');
+  assert.equal(tableHost.getAttribute('role'), 'region');
+  assert.equal(tableHost.getAttribute('tabindex'), '0');
+  assert.match(tableHost.getAttribute('aria-label'), /横向滚动|scroll horizontally/);
+  tableHost.focus();
+  api.update();
+  const refreshedPanel = dashboardGroupPanel(root);
+  const refreshedTableHost = allElements(refreshedPanel).find(item => item.className === 'panel-dashboard-v2-group-comparison-table-host');
+  assert.equal(api.document.activeElement, refreshedTableHost, 'refresh keeps keyboard focus on the rebuilt scroll region');
+  panel = refreshedPanel;
+  assert.match(walk(panel), /当前节点筛选范围/);
+  const dimension = dashboardGroupControl(panel, 'dimension');
+  assert.deepEqual(dimension.children.map(option => option.value), ['source', 'status', 'quality']);
+  assert.equal(dashboardGroupControl(panel, 'status').getAttribute('aria-live'), 'polite');
+  assert.equal(dashboardGroupControl(panel, 'swap').tagName, 'button');
+  assert.match(walk(panel), /质量评分|7 日有效 TCP 样本/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'availability')), /未知|%/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'failureRate')), /%|未知/);
+  assert.match(walk(panel), /小样本提示/);
+  assert.doesNotMatch(walk(panel), /HIDDEN_|secret\.invalid|PRIVATE_RAW_ORIGIN|Hidden host/);
+
+  dimension.value = 'status';
+  dimension.events.change();
+  const statusDimension = dashboardGroupControl(panel, 'dimension');
+  assert.equal(statusDimension.value, 'status');
+  assert.equal(api.document.activeElement, statusDimension, 'dimension focus survives rebuilding its dependent controls');
+  const left = dashboardGroupControl(panel, 'left');
+  left.value = 'unknown'; left.events.change();
+  assert.equal(api.document.activeElement, dashboardGroupControl(panel, 'left'));
+  const right = dashboardGroupControl(panel, 'right');
+  right.value = 'dead'; right.events.change();
+  assert.equal(api.document.activeElement, dashboardGroupControl(panel, 'right'));
+  assert.match(dashboardGroupControl(panel, 'status').textContent, /待检测.*1 个节点.*失效.*1 个节点/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'availability')), /未知（无有效样本）.*0 \/ 1 · 0\.0%/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'failureRate')), /未知（无有效样本）.*100\.0%/);
+
+  dashboardGroupControl(panel, 'swap').events.click();
+  assert.equal(api.document.activeElement, dashboardGroupControl(panel, 'swap'));
+  assert.match(walk(panel), /失效 与 待检测/);
+  api.update();
+  assert.equal(api.document.activeElement, dashboardGroupControl(dashboardGroupPanel(root), 'swap'),
+    'dashboard refresh preserves focus on the rebuilt comparison control');
+  language = 'en';
+  api.render(data, true);
+  assert.match(walk(dashboardGroupPanel(root)), /Current node group comparison.*Group by.*Group A.*Group B/);
+  assert.match(walk(dashboardGroupPanel(root)), /current node-filter scope/);
+  assert.equal(api.document.activeElement, dashboardGroupControl(dashboardGroupPanel(root), 'swap'));
+});
+
+test('dashboard group grade differences use percentage points and absent score averages stay unknown', () => {
+  const api = fixture();
+  const data = api.analyze([{ status: 'alive', source: 'manual' }, { status: 'dead', source: 'text' }], [], now);
+  const gradeGroup = (excellent, good) => ({
+    nodes: 10, alive: 10, dead: 0, unknown: 0, stale: 0, scored: 10, averageScore: 80,
+    scoreCoverage: 100, grades: { excellent, good, fair: 0, poor: 0, unknown: 10 - excellent - good },
+    availability: 100, sampledNodes: 0, sampleCoverage: 0, samples: 0, failures: 0, failureRate: null,
+  });
+  data.groupComparisons.quality.excellent = gradeGroup(6, 4);
+  data.groupComparisons.quality.good = gradeGroup(2, 8);
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  api.render(data);
+  const panel = dashboardGroupPanel(root);
+  const dimension = dashboardGroupControl(panel, 'dimension');
+  dimension.value = 'quality'; dimension.events.change();
+  const excellentRow = dashboardGroupMetricRow(panel, 'grade:excellent');
+  assert.match(walk(excellentRow), /6 \/ 10 · 60%.*2 \/ 10 · 20%.*−40 个百分点/);
+
+  data.groupComparisons = {};
+  api.render(data);
+  const emptyPanel = dashboardGroupPanel(root);
+  const emptyDimension = dashboardGroupControl(emptyPanel, 'dimension');
+  emptyDimension.value = 'quality'; emptyDimension.events.change();
+  const averageScoreRow = dashboardGroupMetricRow(emptyPanel, 'averageScore');
+  assert.match(walk(averageScoreRow), /未知（无评分节点）/);
+  assert.doesNotMatch(walk(averageScoreRow), /undefined\s*\/ 100/);
+});
+
+test('dashboard group comparison marks empty denominators unknown and reports truncation bounds', () => {
+  const api = fixture();
+  const data = api.analyze([{ source: 'manual', status: 'alive' }, { source: 'unknown-private', status: 'pending' }], [], now);
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  api.render(data);
+  const panel = dashboardGroupPanel(root);
+  const dimension = dashboardGroupControl(panel, 'dimension');
+  dimension.value = 'source'; dimension.events.change();
+  const left = dashboardGroupControl(panel, 'left'), right = dashboardGroupControl(panel, 'right');
+  left.value = 'url'; left.events.change();
+  dashboardGroupControl(panel, 'right').value = 'manual'; dashboardGroupControl(panel, 'right').events.change();
+  assert.match(walk(dashboardGroupMetricRow(panel, 'availability')), /未知（无有效样本）/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'failureRate')), /未知（无有效样本）/);
+  assert.match(walk(panel), /未知（无节点）/);
+
+  const many = Array.from({ length: 5001 }, (_, index) => ({ status: 'alive', source: index < 5000 ? 'manual' : 'private-outside-bound' }));
+  const bounded = api.analyze(many, [], now);
+  assert.equal(bounded.nodesTruncated, true);
+  assert.equal(bounded.groupComparisons.source.manual.nodes, 5000);
+  assert.equal(bounded.groupComparisons.source.other.nodes, 0);
 });
 
 test('quota coverage separates exhausted snapshots from missing fields, even without loaded nodes', () => {
