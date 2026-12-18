@@ -4,6 +4,7 @@
   const HOUR_MS = 60 * 60 * 1000;
   const MAX_HOURS = 24 * 30;
   const MAX_SOURCES = 100;
+  const PAGE_SIZES = [10, 25, 50];
   const MAX_TIMESTAMP = 8_640_000_000_000_000;
   const STATUSES = new Set(['within_sla', 'breached', 'unknown']);
   const UNKNOWN_REASONS = new Set(['disabled', 'insufficient_attempts', 'missing_success_timestamp']);
@@ -41,6 +42,33 @@
   let currentOutput = null;
   let previewOutput = null;
   let pending = false;
+  let currentControls = null;
+  let currentCount = null;
+  let currentTableOutput = null;
+  let currentPrevious = null;
+  let currentNext = null;
+  let currentPageStatus = null;
+  let currentStatusFilter = null;
+  let currentFindingFilter = null;
+  let currentSearch = null;
+  let currentSort = null;
+  let currentPageSize = null;
+  let currentPage = 0;
+  let currentExportCsv = null;
+  let currentExportJson = null;
+  let previewControls = null;
+  let previewCount = null;
+  let previewTableOutput = null;
+  let previewPrevious = null;
+  let previewNext = null;
+  let previewPageStatus = null;
+  let previewFindingFilter = null;
+  let previewSearch = null;
+  let previewSort = null;
+  let previewPageSize = null;
+  let previewPage = 0;
+  let previewExportCsv = null;
+  let previewExportJson = null;
 
   const create = (tag, value, className) => {
     const node = document.createElement(tag);
@@ -214,41 +242,158 @@
     return section;
   }
 
-  function renderCurrent() {
-    currentOutput.replaceChildren();
-    currentAliases = new Map();
-    if (!report) {
-      currentOutput.appendChild(create('p', '点击“读取当前证据”后显示本次匿名汇总。'));
+  function sourceOrdinal(sourceId) {
+    const match = currentAliases.get(sourceId)?.match(/\d+$/);
+    return match ? Number(match[0]) : Number.MAX_SAFE_INTEGER;
+  }
+
+  function currentRows() {
+    if (!report) return [];
+    const query = currentSearch?.value.trim().toLocaleLowerCase() || '';
+    const status = currentStatusFilter?.value || 'all';
+    const finding = currentFindingFilter?.value || 'all';
+    const rows = report.sources.filter(source => {
+      const alias = currentAliases.get(source.sourceId) || '';
+      const matchesFinding = finding === 'all' || finding === 'none' && source.findings.length === 0 ||
+        source.findings.includes(finding);
+      return (!query || alias.toLocaleLowerCase().includes(query)) &&
+        (status === 'all' || source.status === status) &&
+        matchesFinding;
+    });
+    const aliasOrder = (left, right) => sourceOrdinal(left.sourceId) - sourceOrdinal(right.sourceId);
+    if (currentSort?.value === 'failure_rate') {
+      rows.sort((left, right) => {
+        const rate = source => source.attempts ? (source.attempts - source.successes) / source.attempts : -1;
+        return rate(right) - rate(left) || aliasOrder(left, right);
+      });
+    } else if (currentSort?.value === 'attempts') {
+      rows.sort((left, right) => right.attempts - left.attempts || aliasOrder(left, right));
+    } else if (currentSort?.value === 'freshness') {
+      rows.sort((left, right) => (right.successAgeMs ?? -1) - (left.successAgeMs ?? -1) || aliasOrder(left, right));
+    } else {
+      rows.sort(aliasOrder);
+    }
+    return rows;
+  }
+
+  function previewRows() {
+    if (!preview) return [];
+    const query = previewSearch?.value.trim().toLocaleLowerCase() || '';
+    const filter = previewFindingFilter?.value || 'all';
+    const rows = preview.changes.filter(change => {
+      const alias = currentAliases.get(change.sourceId) || '';
+      const hasStatusChange = change.before.status !== change.after.status;
+      const hasIntroduced = change.introducedFindings.length > 0;
+      const hasCleared = change.clearedFindings.length > 0;
+      const hasPolicyChange = change.relevantPolicyDimensions.length > 0;
+      return (!query || alias.toLocaleLowerCase().includes(query)) &&
+        (filter === 'all' || filter === 'status' && hasStatusChange ||
+          filter === 'introduced' && hasIntroduced || filter === 'cleared' && hasCleared ||
+          filter === 'policy' && hasPolicyChange);
+    });
+    const aliasOrder = (left, right) => sourceOrdinal(left.sourceId) - sourceOrdinal(right.sourceId);
+    if (previewSort?.value === 'status') {
+      rows.sort((left, right) => Number(right.before.status !== right.after.status) -
+        Number(left.before.status !== left.after.status) || aliasOrder(left, right));
+    } else if (previewSort?.value === 'findings') {
+      rows.sort((left, right) => (right.introducedFindings.length + right.clearedFindings.length) -
+        (left.introducedFindings.length + left.clearedFindings.length) || aliasOrder(left, right));
+    } else {
+      rows.sort(aliasOrder);
+    }
+    return rows;
+  }
+
+  function visiblePage(rows, page, pageSize) {
+    const size = PAGE_SIZES.includes(pageSize) ? pageSize : PAGE_SIZES[1];
+    const pages = Math.max(1, Math.ceil(rows.length / size));
+    const safePage = Math.max(0, Math.min(page, pages - 1));
+    return { page: safePage, pages, size, rows: rows.slice(safePage * size, (safePage + 1) * size),
+      start: rows.length ? safePage * size + 1 : 0, end: Math.min(rows.length, (safePage + 1) * size) };
+  }
+
+  function updatePagination(rows, page, pageSize, previous, next, pageStatus, countStatus, label) {
+    const pageView = visiblePage(rows, page, pageSize);
+    if (previous) previous.disabled = pageView.page === 0;
+    if (next) next.disabled = pageView.page >= pageView.pages - 1;
+    if (pageStatus) pageStatus.textContent = `第 ${pageView.page + 1} / ${pageView.pages} 页`;
+    if (countStatus) countStatus.textContent = rows.length
+      ? `显示 ${pageView.start}–${pageView.end} / ${rows.length} 个${label}`
+      : `没有匹配的${label}`;
+    return pageView;
+  }
+
+  function renderCurrentRows() {
+    if (!currentTableOutput || !currentCount) return;
+    currentTableOutput.replaceChildren();
+    if (report && report.sources.length === 0) {
+      currentPage = 0;
+      currentCount.textContent = '当前没有可评估的订阅来源。';
+      currentPageStatus.textContent = '第 1 / 1 页';
+      currentPrevious.disabled = true;
+      currentNext.disabled = true;
+      currentExportCsv.disabled = true;
+      currentExportJson.disabled = true;
+      currentTableOutput.appendChild(create('p', '当前没有可评估的订阅来源。', 'panel-source-sla-empty'));
       return;
     }
-    const summary = report.summary;
-    const header = create('div', undefined, 'panel-source-sla-summaries');
-    header.appendChild(summaryPanel('当前累计证据', summary));
-    currentOutput.appendChild(header);
-    currentOutput.appendChild(create('p', `管理员已读取 ${summary.sourceCount} 个来源，其中 ${summary.enabledSources} 个当前启用。观察为首次保留记录以来的累计值，不是固定时间窗。列表仅使用本次响应内的匿名序号。成功新鲜度按读取时的服务端时钟计算。`, 'panel-source-sla-scope'));
-    if (!summary.sourceCount) {
-      currentOutput.appendChild(create('p', '当前没有可评估的订阅来源。'));
+    const rows = currentRows();
+    const pageView = updatePagination(rows, currentPage, Number(currentPageSize?.value), currentPrevious,
+      currentNext, currentPageStatus, currentCount, '来源');
+    currentPage = pageView.page;
+    if (!rows.length) {
+      currentTableOutput.appendChild(create('p', report?.sources.length
+        ? '没有来源符合当前搜索和筛选条件。' : '当前没有可评估的订阅来源。', 'panel-source-sla-empty'));
+      currentExportCsv.disabled = true;
+      currentExportJson.disabled = true;
       return;
     }
+    currentExportCsv.disabled = !authorized();
+    currentExportJson.disabled = !authorized();
     const table = create('table');
-    const caption = create('caption', '当前各来源状态与累计尝试证据；匿名序号只在本次读取中有效。');
+    const caption = create('caption', `当前各来源状态与累计尝试证据；匿名序号在本次读取内固定。当前筛选共 ${rows.length} 项。`);
     const head = create('thead'), headerRow = create('tr');
     for (const title of ['来源', '状态', '累计成功 / 尝试与失败', '最近成功新鲜度']) {
       const cell = create('th', title); cell.setAttribute('scope', 'col'); headerRow.appendChild(cell);
     }
     head.appendChild(headerRow);
     const body = create('tbody');
-    report.sources.forEach((source, index) => {
-      const alias = `来源 ${index + 1}`;
-      currentAliases.set(source.sourceId, alias);
+    for (const source of pageView.rows) {
       const row = create('tr');
-      row.append(create('th', alias), create('td', statusText(source)), create('td', formatRate(source)), create('td', formatFreshness(source)));
-      row.children[0].setAttribute('scope', 'row');
+      const name = create('th', currentAliases.get(source.sourceId)); name.setAttribute('scope', 'row');
+      row.append(name, create('td', statusText(source)), create('td', formatRate(source)), create('td', formatFreshness(source)));
       body.appendChild(row);
-    });
+    }
     table.append(head, body);
-    currentOutput.appendChild(wrapTable(table, caption));
-    currentOutput.appendChild(create('p', `证据读取于 ${new Date(report.generatedAt).toISOString()}。预演接口会重新读取观察，若中间发生同步，预演基准可能比上表更新。`, 'panel-source-sla-scope'));
+    currentTableOutput.appendChild(wrapTable(table, caption));
+  }
+
+  function renderCurrent() {
+    currentOutput.replaceChildren();
+    if (!report) {
+      currentAliases = new Map();
+      currentControls.hidden = true;
+      currentCount.textContent = '证据未加载。';
+      currentTableOutput.replaceChildren(create('p', '点击“读取当前证据”后显示本次匿名汇总。'));
+      currentOutput.append(currentCount, currentTableOutput);
+      return;
+    }
+    currentAliases = new Map(report.sources.map((source, index) => [source.sourceId, `来源 ${index + 1}`]));
+    currentPage = 0;
+    currentSearch.value = '';
+    currentStatusFilter.value = 'all';
+    currentFindingFilter.value = 'all';
+    currentSort.value = 'alias';
+    currentPageSize.value = String(PAGE_SIZES[1]);
+    const summary = report.summary;
+    const header = create('div', undefined, 'panel-source-sla-summaries');
+    header.appendChild(summaryPanel('当前累计证据', summary));
+    currentOutput.append(header,
+      create('p', `管理员已读取 ${summary.sourceCount} 个来源，其中 ${summary.enabledSources} 个当前启用。观察为首次保留记录以来的累计值，不是固定时间窗。列表只使用本次响应内的匿名序号。成功新鲜度按读取时的服务端时钟计算。`, 'panel-source-sla-scope'),
+      create('p', `证据读取于 ${new Date(report.generatedAt).toISOString()}。预演接口会重新读取观察，若中间发生同步，预演基准可能比上表更新。`, 'panel-source-sla-scope'));
+    currentControls.hidden = !summary.sourceCount;
+    currentOutput.append(currentControls, currentCount, currentTableOutput);
+    renderCurrentRows();
   }
 
   function wrapTable(table, caption) {
@@ -261,32 +406,169 @@
     return host;
   }
 
-  function renderCandidate() {
-    previewOutput.replaceChildren();
-    if (!preview) {
-      previewOutput.appendChild(create('p', report
-        ? '调整任一门槛后，点击“手动预演”比较候选状态。输入变化不会发送请求。'
-        : '读取当前证据后可预演候选门槛。'));
+  function selectControl(labelText, name, values) {
+    const wrapper = create('label', undefined, 'panel-source-sla-field');
+    const input = create('select');
+    input.dataset.sourceSlaFilter = name;
+    input.setAttribute('aria-label', labelText);
+    wrapper.appendChild(create('span', labelText));
+    for (const [value, title] of values) {
+      const option = create('option', title);
+      option.value = value;
+      input.appendChild(option);
+    }
+    wrapper.appendChild(input);
+    return { wrapper, input };
+  }
+
+  function searchControl(labelText, name, placeholder) {
+    const wrapper = create('label', undefined, 'panel-source-sla-field');
+    const input = create('input');
+    input.type = 'search';
+    input.maxLength = 32;
+    input.autocomplete = 'off';
+    input.placeholder = placeholder;
+    input.dataset.sourceSlaFilter = name;
+    input.setAttribute('aria-label', labelText);
+    wrapper.append(create('span', labelText), input);
+    return { wrapper, input };
+  }
+
+  function actionButton(label, accessibleLabel, callback) {
+    const button = create('button', label, 'btn btn-ghost btn-sm');
+    button.type = 'button';
+    button.setAttribute('aria-label', accessibleLabel);
+    button.addEventListener('click', callback);
+    return button;
+  }
+
+  function createPager(label, callbackPrevious, callbackNext) {
+    const nav = create('nav', undefined, 'panel-source-sla-pager');
+    nav.setAttribute('aria-label', label);
+    const previous = actionButton('上一页', `${label}：上一页`, callbackPrevious);
+    const status = create('span', '第 1 / 1 页');
+    status.setAttribute('aria-live', 'polite');
+    status.setAttribute('role', 'status');
+    const next = actionButton('下一页', `${label}：下一页`, callbackNext);
+    nav.append(previous, status, next);
+    return { nav, previous, status, next };
+  }
+
+  function buildCurrentControls() {
+    currentControls = create('div', undefined, 'panel-source-sla-toolbar');
+    const search = searchControl('搜索匿名来源编号', 'current-search', '例如：来源 12');
+    currentSearch = search.input;
+    const status = selectControl('状态筛选', 'current-status', [
+      ['all', '全部状态'], ['within_sla', '门槛内'], ['breached', '超出门槛'], ['unknown', '未知'],
+    ]);
+    currentStatusFilter = status.input;
+    const finding = selectControl('发现筛选', 'current-finding', [
+      ['all', '全部发现'], ['SLA_SYNC_FAILURE_RATE_EXCEEDED', '失败比例过高'],
+      ['SLA_SYNC_SUCCESS_STALE', '成功时间过旧'], ['none', '无发现'],
+    ]);
+    currentFindingFilter = finding.input;
+    const sort = selectControl('来源排序', 'current-sort', [
+      ['alias', '匿名编号'], ['failure_rate', '失败率从高到低'],
+      ['attempts', '累计尝试从多到少'], ['freshness', '成功时间从旧到新'],
+    ]);
+    currentSort = sort.input;
+    const pageSize = selectControl('每页来源数', 'current-page-size', PAGE_SIZES.map(size => [String(size), `${size} 项`]));
+    currentPageSize = pageSize.input;
+    const toolbar = create('div', undefined, 'panel-source-sla-filter-grid');
+    toolbar.append(search.wrapper, status.wrapper, finding.wrapper, sort.wrapper, pageSize.wrapper);
+    const exports = create('div', undefined, 'panel-source-sla-actions');
+    currentExportCsv = actionButton('导出筛选结果 CSV', '导出全部匹配当前筛选的匿名来源证据为 CSV', () => exportReport('current', 'csv'));
+    currentExportJson = actionButton('导出筛选结果 JSON', '导出全部匹配当前筛选的匿名来源证据为 JSON', () => exportReport('current', 'json'));
+    exports.append(currentExportCsv, currentExportJson);
+    currentControls.append(toolbar, exports);
+    const pager = createPager('来源证据分页', () => {
+      currentPage = Math.max(0, currentPage - 1);
+      renderCurrentRows();
+    }, () => {
+      currentPage++;
+      renderCurrentRows();
+    });
+    currentPrevious = pager.previous;
+    currentPageStatus = pager.status;
+    currentNext = pager.next;
+    currentControls.appendChild(pager.nav);
+    const changed = () => {
+      currentPage = 0;
+      renderCurrentRows();
+    };
+    currentSearch.addEventListener('input', changed);
+    for (const input of [currentStatusFilter, currentFindingFilter, currentSort, currentPageSize]) {
+      input.addEventListener('change', changed);
+    }
+  }
+
+  function buildPreviewControls() {
+    previewControls = create('div', undefined, 'panel-source-sla-toolbar');
+    const search = searchControl('搜索匿名差异编号', 'preview-search', '例如：来源 12');
+    previewSearch = search.input;
+    const finding = selectControl('差异筛选', 'preview-finding', [
+      ['all', '全部变化'], ['status', '状态变化'], ['introduced', '新增发现'],
+      ['cleared', '解除发现'], ['policy', '相关门槛变化'],
+    ]);
+    previewFindingFilter = finding.input;
+    const sort = selectControl('差异排序', 'preview-sort', [
+      ['alias', '匿名编号'], ['status', '状态变化优先'], ['findings', '发现变化数从多到少'],
+    ]);
+    previewSort = sort.input;
+    const pageSize = selectControl('每页差异数', 'preview-page-size', PAGE_SIZES.map(size => [String(size), `${size} 项`]));
+    previewPageSize = pageSize.input;
+    const toolbar = create('div', undefined, 'panel-source-sla-filter-grid');
+    toolbar.append(search.wrapper, finding.wrapper, sort.wrapper, pageSize.wrapper);
+    const exports = create('div', undefined, 'panel-source-sla-actions');
+    previewExportCsv = actionButton('导出差异 CSV', '导出全部匹配当前筛选的匿名预演差异为 CSV', () => exportReport('preview', 'csv'));
+    previewExportJson = actionButton('导出差异 JSON', '导出全部匹配当前筛选的匿名预演差异为 JSON', () => exportReport('preview', 'json'));
+    exports.append(previewExportCsv, previewExportJson);
+    previewControls.append(toolbar, exports);
+    const pager = createPager('门槛差异分页', () => {
+      previewPage = Math.max(0, previewPage - 1);
+      renderPreviewRows();
+    }, () => {
+      previewPage++;
+      renderPreviewRows();
+    });
+    previewPrevious = pager.previous;
+    previewPageStatus = pager.status;
+    previewNext = pager.next;
+    previewControls.appendChild(pager.nav);
+    const changed = () => {
+      previewPage = 0;
+      renderPreviewRows();
+    };
+    previewSearch.addEventListener('input', changed);
+    for (const input of [previewFindingFilter, previewSort, previewPageSize]) input.addEventListener('change', changed);
+  }
+
+  function renderPreviewRows() {
+    if (!previewTableOutput || !previewCount) return;
+    previewTableOutput.replaceChildren();
+    const rows = previewRows();
+    const pageView = updatePagination(rows, previewPage, Number(previewPageSize?.value), previewPrevious,
+      previewNext, previewPageStatus, previewCount, '差异');
+    previewPage = pageView.page;
+    if (!rows.length) {
+      if (preview.changes.length === 0) previewCount.textContent = '候选门槛未改变任何来源。';
+      previewTableOutput.appendChild(create('p', preview.changes.length
+        ? '没有来源符合当前搜索和差异筛选条件。' : '候选门槛未改变任何来源状态或发现。', 'panel-source-sla-empty'));
+      previewExportCsv.disabled = true;
+      previewExportJson.disabled = true;
       return;
     }
-    const summaries = create('div', undefined, 'panel-source-sla-summaries');
-    summaries.append(summaryPanel('当前门槛', preview.baseline, preview.baseline.policy),
-      summaryPanel('候选门槛', preview.candidate, preview.candidate.policy));
-    previewOutput.appendChild(summaries);
-    previewOutput.appendChild(create('p', `仅列出状态、未知原因或发现变化的来源：${preview.changes.length} / ${report.summary.sourceCount}。未列出的来源在两套门槛下保持不变。`, 'panel-source-sla-scope'));
-    if (!preview.changes.length) {
-      previewOutput.appendChild(create('p', '候选门槛未改变任何来源状态或发现。'));
-      return;
-    }
+    previewExportCsv.disabled = !authorized();
+    previewExportJson.disabled = !authorized();
     const table = create('table');
-    const caption = create('caption', '当前与候选门槛的差异；未知证据不会被解释为通过。');
+    const caption = create('caption', `当前与候选门槛的差异；未知证据不会被解释为通过。筛选共 ${rows.length} 项。`);
     const head = create('thead'), headerRow = create('tr');
     for (const title of ['来源', '当前', '候选', '变化原因']) {
       const cell = create('th', title); cell.setAttribute('scope', 'col'); headerRow.appendChild(cell);
     }
     head.appendChild(headerRow);
     const body = create('tbody');
-    for (const change of preview.changes) {
+    for (const change of pageView.rows) {
       const row = create('tr');
       const name = create('th', currentAliases.get(change.sourceId)); name.setAttribute('scope', 'row');
       const reason = [];
@@ -300,7 +582,141 @@
       body.appendChild(row);
     }
     table.append(head, body);
-    previewOutput.appendChild(wrapTable(table, caption));
+    previewTableOutput.appendChild(wrapTable(table, caption));
+  }
+
+  function renderCandidate() {
+    previewOutput.replaceChildren();
+    if (!preview) {
+      previewControls.hidden = true;
+      previewExportCsv.disabled = true;
+      previewExportJson.disabled = true;
+      previewCount.textContent = '尚无预演差异。';
+      previewTableOutput.replaceChildren(create('p', report
+        ? '调整任一门槛后，点击“手动预演”比较候选状态。输入变化不会发送请求。'
+        : '读取当前证据后可预演候选门槛。'));
+      previewOutput.append(previewCount, previewTableOutput);
+      return;
+    }
+    previewPage = 0;
+    const summaries = create('div', undefined, 'panel-source-sla-summaries');
+    summaries.append(summaryPanel('当前门槛', preview.baseline, preview.baseline.policy),
+      summaryPanel('候选门槛', preview.candidate, preview.candidate.policy));
+    previewOutput.append(summaries,
+      create('p', `仅列出状态、未知原因或发现变化的来源：${preview.changes.length} / ${report.summary.sourceCount}。未列出的来源在两套门槛下保持不变。`, 'panel-source-sla-scope'));
+    previewControls.hidden = !preview.changes.length;
+    previewSearch.value = '';
+    previewFindingFilter.value = 'all';
+    previewSort.value = 'alias';
+    previewPageSize.value = String(PAGE_SIZES[1]);
+    previewOutput.append(previewControls, previewCount, previewTableOutput);
+    renderPreviewRows();
+  }
+
+  function csvCell(value) {
+    let text = value == null ? '' : String(value);
+    text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ');
+    if (/^[\s]*[=+\-@]/.test(text)) text = `'${text}`;
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+
+  function filteredCurrentExportRows() {
+    return currentRows().map(source => ({
+      source: currentAliases.get(source.sourceId),
+      status: source.status,
+      unknownReason: source.unknownReason,
+      attempts: source.attempts,
+      successes: source.successes,
+      failures: source.failures,
+      successAgeMs: source.successAgeMs,
+      staleInMs: source.staleInMs,
+      findings: source.findings.slice(),
+    }));
+  }
+
+  function filteredPreviewExportRows() {
+    return previewRows().map(change => ({
+      source: currentAliases.get(change.sourceId),
+      before: { status: change.before.status, unknownReason: change.before.unknownReason },
+      after: { status: change.after.status, unknownReason: change.after.unknownReason },
+      introducedFindings: change.introducedFindings.slice(),
+      clearedFindings: change.clearedFindings.slice(),
+      relevantPolicyDimensions: change.relevantPolicyDimensions.slice(),
+    }));
+  }
+
+  function exportModel(kind) {
+    if (!report || !authorized() || epochAtMount !== epoch()) return null;
+    if (kind === 'current') {
+      const records = filteredCurrentExportRows();
+      return { schema: 'subhub.source-sync-evidence.v1', kind, evidenceAt: new Date(report.generatedAt).toISOString(),
+        policy: report.policy, summary: report.summary, filters: {
+          status: currentStatusFilter.value, finding: currentFindingFilter.value, query: currentSearch.value.trim(),
+          sort: currentSort.value,
+        }, matchingSourceCount: records.length, records };
+    }
+    if (kind === 'preview' && preview) {
+      const records = filteredPreviewExportRows();
+      return { schema: 'subhub.source-sync-preview-diff.v1', kind, referenceEvidenceAt: new Date(report.generatedAt).toISOString(),
+        baseline: preview.baseline, candidate: preview.candidate, filters: {
+          finding: previewFindingFilter.value, query: previewSearch.value.trim(), sort: previewSort.value,
+        }, matchingChangeCount: records.length, records };
+    }
+    return null;
+  }
+
+  function csvForModel(model) {
+    const rows = model.records;
+    let headers, values;
+    if (model.kind === 'current') {
+      headers = ['evidence_at', 'source', 'status', 'unknown_reason', 'attempts', 'successes', 'failures',
+        'success_age_ms', 'stale_in_ms', 'findings'];
+      values = rows.map(row => [model.evidenceAt, row.source, row.status, row.unknownReason, row.attempts,
+        row.successes, row.failures, row.successAgeMs, row.staleInMs, row.findings.join('|')]);
+    } else {
+      headers = ['reference_evidence_at', 'source', 'before_status', 'before_unknown_reason', 'after_status',
+        'after_unknown_reason', 'introduced_findings', 'cleared_findings', 'policy_dimensions'];
+      values = rows.map(row => [model.referenceEvidenceAt, row.source, row.before.status, row.before.unknownReason,
+        row.after.status, row.after.unknownReason, row.introducedFindings.join('|'), row.clearedFindings.join('|'),
+        row.relevantPolicyDimensions.join('|')]);
+    }
+    return `\ufeff${[headers, ...values].map(row => row.map(csvCell).join(',')).join('\r\n')}`;
+  }
+
+  function exportReport(kind, format) {
+    const model = exportModel(kind);
+    if (!model || !root || !['csv', 'json'].includes(format) || model.records.length === 0) {
+      announce('当前没有可导出的匹配记录；筛选条件或登录状态可能已变化。');
+      return false;
+    }
+    let objectUrl = null;
+    let link = null;
+    try {
+      const content = format === 'json' ? JSON.stringify(model, null, 2) : csvForModel(model);
+      const mime = format === 'json' ? 'application/json;charset=utf-8' : 'text/csv;charset=utf-8';
+      const filename = `subhub-sync-${kind}-${new Date(report.generatedAt).toISOString().slice(0, 10)}.${format}`;
+      const blob = new Blob([content], { type: mime });
+      objectUrl = URL.createObjectURL(blob);
+      link = create('a');
+      link.href = objectUrl;
+      link.download = filename;
+      link.hidden = true;
+      root.appendChild(link);
+      link.click();
+      link.remove();
+      const revoke = () => URL.revokeObjectURL(objectUrl);
+      if (typeof globalThis.setTimeout === 'function') globalThis.setTimeout(revoke, 0);
+      else revoke();
+      announce(`${kind === 'current' ? '匿名证据' : '匿名差异'} ${format.toUpperCase()} 已下载；文件不包含原始来源标识。`);
+      return true;
+    } catch {
+      link?.remove?.();
+      if (objectUrl) {
+        try { URL.revokeObjectURL(objectUrl); } catch {}
+      }
+      announce('导出失败；浏览器未能创建下载文件，原始数据未发送。');
+      return false;
+    }
   }
 
   function candidatePolicy() {
@@ -329,10 +745,24 @@
     preview = null;
     report = null;
     currentAliases = new Map();
+    currentPage = 0;
+    previewPage = 0;
+    currentSearch.value = '';
+    currentStatusFilter.value = 'all';
+    currentFindingFilter.value = 'all';
+    currentSort.value = 'alias';
+    currentPageSize.value = String(PAGE_SIZES[1]);
+    previewSearch.value = '';
+    previewFindingFilter.value = 'all';
+    previewSort.value = 'alias';
+    previewPageSize.value = String(PAGE_SIZES[1]);
     refreshButton.disabled = true;
     previewButton.disabled = true;
     setPolicyInputsDisabled(true);
     refreshButton.setAttribute('aria-busy', 'true');
+    currentControls.hidden = true;
+    currentExportCsv.disabled = true;
+    currentExportJson.disabled = true;
     currentOutput.replaceChildren(create('p', '正在读取累计来源同步证据…'));
     renderCandidate();
     announce('正在读取当前来源证据。');
@@ -352,6 +782,10 @@
     } catch {
       if (active(token, owner)) {
         report = null;
+        currentAliases = new Map();
+        currentControls.hidden = true;
+        currentExportCsv.disabled = true;
+        currentExportJson.disabled = true;
         currentOutput.replaceChildren(create('p', '当前证据暂不可用；响应不完整或请求失败。可手动重试，不展示原始错误。'));
         renderCandidate();
         announce('读取失败；旧数据已清除，可手动重试。');
@@ -387,6 +821,7 @@
     const owner = epoch();
     pending = true;
     preview = null;
+    previewPage = 0;
     previewButton.disabled = true;
     refreshButton.disabled = true;
     setPolicyInputsDisabled(true);
@@ -471,8 +906,20 @@
     const limitation = create('p', '更改输入不会发请求。仅点击“手动预演”才会调用限流预览接口；预演不写入配置、不触发订阅同步。', 'panel-source-sla-note');
     currentOutput = create('div', undefined, 'panel-source-sla-current');
     previewOutput = create('div', undefined, 'panel-source-sla-preview');
-    currentOutput.appendChild(create('p', '点击“读取当前证据”后显示本次匿名汇总。'));
-    previewOutput.appendChild(create('p', '读取当前证据后可预演候选门槛。'));
+    currentCount = create('p', '证据未加载。', 'panel-source-sla-count');
+    currentCount.setAttribute('role', 'status'); currentCount.setAttribute('aria-live', 'polite');
+    currentTableOutput = create('div', undefined, 'panel-source-sla-results');
+    previewCount = create('p', '尚无预演差异。', 'panel-source-sla-count');
+    previewCount.setAttribute('role', 'status'); previewCount.setAttribute('aria-live', 'polite');
+    previewTableOutput = create('div', undefined, 'panel-source-sla-results');
+    buildCurrentControls();
+    buildPreviewControls();
+    currentControls.hidden = true;
+    previewControls.hidden = true;
+    currentExportCsv.disabled = true; currentExportJson.disabled = true;
+    previewExportCsv.disabled = true; previewExportJson.disabled = true;
+    currentOutput.append(currentCount, currentTableOutput);
+    previewOutput.append(previewCount, previewTableOutput);
     root.append(actions, feedback, form, limitation, create('h3', '当前来源证据'), currentOutput,
       create('h3', '门槛差异预览'), previewOutput);
     parent.appendChild(root);
@@ -489,8 +936,29 @@
     if (minimumAttempts) minimumAttempts.value = '';
     if (maximumFailureRate) maximumFailureRate.value = '';
     setPolicyInputsDisabled(!authorized());
-    if (currentOutput) currentOutput.replaceChildren(create('p', '点击“读取当前证据”后显示本次匿名汇总。'));
-    if (previewOutput) previewOutput.replaceChildren(create('p', '读取当前证据后可预演候选门槛。'));
+    currentPage = 0;
+    previewPage = 0;
+    if (currentSearch) currentSearch.value = '';
+    if (currentStatusFilter) currentStatusFilter.value = 'all';
+    if (currentFindingFilter) currentFindingFilter.value = 'all';
+    if (currentSort) currentSort.value = 'alias';
+    if (currentPageSize) currentPageSize.value = String(PAGE_SIZES[1]);
+    if (previewSearch) previewSearch.value = '';
+    if (previewFindingFilter) previewFindingFilter.value = 'all';
+    if (previewSort) previewSort.value = 'alias';
+    if (previewPageSize) previewPageSize.value = String(PAGE_SIZES[1]);
+    if (currentControls) currentControls.hidden = true;
+    if (previewControls) previewControls.hidden = true;
+    if (currentExportCsv) currentExportCsv.disabled = true;
+    if (currentExportJson) currentExportJson.disabled = true;
+    if (previewExportCsv) previewExportCsv.disabled = true;
+    if (previewExportJson) previewExportJson.disabled = true;
+    if (currentCount) currentCount.textContent = '证据未加载。';
+    if (previewCount) previewCount.textContent = '尚无预演差异。';
+    if (currentOutput) currentOutput.replaceChildren(currentCount, currentTableOutput);
+    if (currentTableOutput) currentTableOutput.replaceChildren(create('p', '点击“读取当前证据”后显示本次匿名汇总。'));
+    if (previewOutput) previewOutput.replaceChildren(previewCount, previewTableOutput);
+    if (previewTableOutput) previewTableOutput.replaceChildren(create('p', '读取当前证据后可预演候选门槛。'));
     if (feedback) feedback.textContent = '';
     if (refreshButton) { refreshButton.disabled = !authorized(); refreshButton.setAttribute('aria-busy', 'false'); }
     if (previewButton) { previewButton.disabled = true; previewButton.setAttribute('aria-busy', 'false'); }

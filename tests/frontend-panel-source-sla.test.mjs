@@ -29,8 +29,16 @@ class Element {
   setAttribute(key, value) { this.attributes[key] = String(value); }
   getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(name, callback) { this.events[name] = callback; }
+  click() { this.clicked = true; return this.events.click?.({ target: this }); }
   focus() { this.focused = true; }
-  remove() { this.removed = true; }
+  remove() {
+    this.removed = true;
+    if (this.parentNode) {
+      const index = this.parentNode.children.indexOf(this);
+      if (index >= 0) this.parentNode.children.splice(index, 1);
+      this.parentNode = null;
+    }
+  }
   insertBefore(item, before) {
     item.parentNode = this;
     const index = this.children.indexOf(before);
@@ -47,10 +55,22 @@ function deferred() {
 function fixture({ admin = true } = {}) {
   const parent = new Element('main');
   const calls = [];
+  const downloads = [];
+  const downloadUrls = new Map();
+  let nextUrl = 1;
   let allowed = admin;
   let owner = 4;
   const document = { createElement: tag => new Element(tag) };
-  const context = { globalThis: null, document, Date };
+  const URL = {
+    createObjectURL(blob) {
+      const url = `blob:source-sla-${nextUrl++}`;
+      downloads.push({ blob, url });
+      downloadUrls.set(url, blob);
+      return url;
+    },
+    revokeObjectURL(url) { downloadUrls.delete(url); },
+  };
+  const context = { globalThis: null, document, Date, Blob, URL, setTimeout(callback) { callback(); } };
   context.globalThis = context;
   runInNewContext(script, context);
   const panel = context.SubHubPanelSourceSla;
@@ -67,7 +87,10 @@ function fixture({ admin = true } = {}) {
   const all = () => [root, ...root.children.flatMap(walkChildren)];
   return {
     panel, parent, get root() { return root; }, calls, all,
+    downloads, downloadUrls,
     control(name) { return all().find(item => item.dataset.sourceSlaInput === name); },
+    filter(name) { return all().find(item => item.dataset.sourceSlaFilter === name); },
+    action(name) { return all().find(item => item.dataset.sourceSlaAction === name); },
     button(label) { return all().find(item => item.tagName === 'button' && item.textContent === label); },
     setAuth(value) { allowed = value; owner++; },
     setOwner(value) { owner = value; },
@@ -77,6 +100,15 @@ function fixture({ admin = true } = {}) {
 
 function walkChildren(node) { return [node, ...(node.children || []).flatMap(walkChildren)]; }
 const walk = node => [node.textContent, ...(node.children || []).map(walk)].join(' ');
+function tableRows(view, captionText) {
+  const caption = view.all().find(item => item.tagName === 'caption' && item.textContent.includes(captionText));
+  const body = caption?.parentNode?.children.find(item => item.tagName === 'tbody');
+  return body?.children.map(row => row.children[0]?.textContent) || [];
+}
+function pagerButton(view, label, action) {
+  const nav = view.all().find(item => item.tagName === 'nav' && item.getAttribute('aria-label') === label);
+  return nav?.children.find(item => item.textContent === action);
+}
 
 const policy = { version: 1, staleAfterMs: 7 * 86400000, minimumAttempts: 5, maximumFailureRate: 0.5 };
 const rawReport = {
@@ -105,6 +137,67 @@ function rawPreview(candidatePolicy = { ...policy, maximumFailureRate: 0.25 }) {
     changes: [{ sourceId: 'opaque-c', before: { status: 'unknown', unknownReason: 'disabled', findingCodes: [] },
       after: { status: 'breached', unknownReason: null, findingCodes: ['SLA_SYNC_SUCCESS_STALE'] },
       introducedFindings: ['SLA_SYNC_SUCCESS_STALE'], clearedFindings: [], relevantPolicyDimensions: ['staleAfterMs'] }],
+  };
+}
+
+function reportWithSources(count) {
+  const sources = Array.from({ length: count }, (_, index) => {
+    const ordinal = index + 1;
+    const attempts = ordinal;
+    const successes = Math.max(0, attempts - ordinal % 4);
+    const status = ordinal % 3 === 0 ? 'unknown' : ordinal % 2 === 0 ? 'breached' : 'within_sla';
+    const finding = ordinal % 2 === 0 ? 'SLA_SYNC_FAILURE_RATE_EXCEEDED'
+      : ordinal % 5 === 0 ? 'SLA_SYNC_SUCCESS_STALE' : null;
+    return {
+      sourceId: `source-${String(ordinal).padStart(3, '0')}`,
+      enabled: status !== 'unknown',
+      status,
+      unknownReason: status === 'unknown' ? 'insufficient_attempts' : null,
+      attempts,
+      successes,
+      successAgeMs: ordinal * 60_000,
+      staleInMs: Math.max(0, policy.staleAfterMs - ordinal * 60_000),
+      findings: finding ? [{ code: finding, severity: status === 'breached' ? 'breach' : 'warning' }] : [],
+    };
+  });
+  const counts = sources.reduce((summary, source) => {
+    summary[source.status]++;
+    if (source.enabled) summary.enabledSources++;
+    return summary;
+  }, { within_sla: 0, breached: 0, unknown: 0, enabledSources: 0 });
+  return {
+    version: 1,
+    generatedAt: Date.parse('2026-12-18T00:00:00.000Z'),
+    policy,
+    sources,
+    summary: {
+      sourceCount: count,
+      enabledSources: counts.enabledSources,
+      withinSla: counts.within_sla,
+      breached: counts.breached,
+      unknown: counts.unknown,
+    },
+  };
+}
+
+function previewForSources(report, count = report.sources.length) {
+  const baseline = { policy, withinSla: report.summary.withinSla, breached: report.summary.breached, unknown: report.summary.unknown };
+  const candidate = { ...baseline, policy: { ...policy, maximumFailureRate: 0.25 } };
+  return {
+    version: 1,
+    dryRun: true,
+    sourceCount: report.summary.sourceCount,
+    baseline,
+    candidate,
+    changes: report.sources.slice(0, count).map((source, index) => ({
+      sourceId: source.sourceId,
+      before: { status: source.status, unknownReason: source.unknownReason, findingCodes: source.findings.map(finding => finding.code) },
+      after: { status: source.status === 'unknown' ? 'breached' : 'within_sla', unknownReason: null,
+        findingCodes: source.status === 'unknown' ? ['SLA_SYNC_SUCCESS_STALE'] : [] },
+      introducedFindings: source.status === 'unknown' ? ['SLA_SYNC_SUCCESS_STALE'] : [],
+      clearedFindings: source.findings.map(finding => finding.code),
+      relevantPolicyDimensions: [index % 2 ? 'minimumAttempts' : 'maximumFailureRate'],
+    })),
   };
 }
 
@@ -231,4 +324,174 @@ test('logout invalidates late source and preview replies and clears private data
   view.calls.at(-1).resolve(rawPreview());
   assert.equal(await previewing, false);
   assert.doesNotMatch(walk(view.root), /候选门槛：|来源 3/);
+});
+
+test('source evidence supports stable anonymous filtering, sorting, paging and safe filtered exports', async () => {
+  const view = fixture();
+  const largeReport = reportWithSources(32);
+  const loading = view.button('读取当前证据').click();
+  view.calls[0].resolve(largeReport);
+  assert.equal(await loading, true);
+  let rowNames = tableRows(view, '当前各来源状态');
+  assert.equal(rowNames.length, 25);
+  assert.ok(rowNames.includes('来源 1'));
+  assert.ok(rowNames.includes('来源 25'));
+  assert.ok(!rowNames.includes('来源 26'));
+  assert.match(view.all().map(item => item.textContent).join(' '), /显示 1–25 \/ 32 个来源/);
+
+  assert.equal(view.button('下一页').click(), undefined);
+  rowNames = tableRows(view, '当前各来源状态');
+  assert.equal(rowNames.length, 7);
+  assert.ok(rowNames.includes('来源 26'));
+  assert.ok(rowNames.includes('来源 32'));
+  assert.match(view.all().map(item => item.textContent).join(' '), /显示 26–32 \/ 32 个来源/);
+
+  const sort = view.filter('current-sort');
+  sort.value = 'failure_rate';
+  sort.events.change();
+  rowNames = tableRows(view, '当前各来源状态');
+  assert.equal(rowNames[0], '来源 1');
+  assert.equal(rowNames[1], '来源 2');
+  assert.match(view.all().map(item => item.textContent).join(' '), /显示 1–25 \/ 32 个来源/);
+  assert.equal(view.button('导出筛选结果 JSON').click(), true);
+  const allEvidence = JSON.parse(await view.downloads.at(-1).blob.text());
+  assert.equal(allEvidence.matchingSourceCount, 32, 'export includes every filtered match, not only the visible page');
+  assert.equal(allEvidence.records.at(-1).source, '来源 32');
+
+  view.filter('current-status').value = 'breached';
+  view.filter('current-status').events.change();
+  view.filter('current-finding').value = 'SLA_SYNC_FAILURE_RATE_EXCEEDED';
+  view.filter('current-finding').events.change();
+  assert.equal(view.button('下一页').disabled, true);
+  assert.equal(view.button('下一页').getAttribute('aria-label'), '来源证据分页：下一页');
+  view.filter('current-search').value = '来源 999';
+  view.filter('current-search').events.input();
+  assert.equal(tableRows(view, '当前各来源状态').length, 0);
+  assert.match(view.all().map(item => item.textContent).join(' '), /没有来源符合当前搜索和筛选条件/);
+  assert.equal(view.button('导出筛选结果 CSV').disabled, true);
+  view.filter('current-search').value = '来源 10';
+  view.filter('current-search').events.input();
+  rowNames = tableRows(view, '当前各来源状态');
+  assert.deepEqual(rowNames, ['来源 10']);
+
+  assert.equal(view.button('导出筛选结果 JSON').click(), true);
+  const json = await view.downloads.at(-1).blob.text();
+  const model = JSON.parse(json);
+  assert.equal(model.schema, 'subhub.source-sync-evidence.v1');
+  assert.equal(model.matchingSourceCount, 1);
+  assert.equal(model.filters.status, 'breached');
+  assert.deepEqual(model.records.map(record => record.source), ['来源 10']);
+  assert.doesNotMatch(json, /source-010|opaque-a|opaque-b/);
+
+  assert.equal(view.button('导出筛选结果 CSV').click(), true);
+  const csvBlob = view.downloads.at(-1).blob;
+  assert.deepEqual([...new Uint8Array(await csvBlob.arrayBuffer()).slice(0, 3)], [0xef, 0xbb, 0xbf]);
+  const csv = await csvBlob.text();
+  assert.match(csv, /^"evidence_at","source","status"/);
+  assert.match(csv, /"来源 10","breached"/);
+  assert.doesNotMatch(csv, /source-010|opaque-a|opaque-b/);
+  assert.equal(view.calls.length, 1, 'filters, paging and exports never issue another API request');
+});
+
+test('preview differences can be triaged, paged and exported without source identifiers', async () => {
+  const view = fixture();
+  const largeReport = reportWithSources(32);
+  const reading = view.button('读取当前证据').click();
+  view.calls[0].resolve(largeReport);
+  assert.equal(await reading, true);
+
+  const previewing = view.button('手动预演').click();
+  assert.equal(view.calls[1].path, '/api/subs/sla/preview');
+  view.calls[1].resolve(previewForSources(largeReport));
+  assert.equal(await previewing, true);
+  let rowNames = tableRows(view, '当前与候选门槛的差异');
+  assert.equal(rowNames.length, 25);
+  assert.ok(rowNames.includes('来源 1'));
+  assert.ok(rowNames.includes('来源 25'));
+  assert.ok(!rowNames.includes('来源 26'));
+  assert.equal(view.button('导出差异 JSON').click(), true);
+  const allDiffs = JSON.parse(await view.downloads.at(-1).blob.text());
+  assert.equal(allDiffs.matchingChangeCount, 32, 'preview export includes filtered matches across every page');
+  assert.equal(allDiffs.records.at(-1).source, '来源 32');
+  view.filter('preview-page-size').value = '10';
+  view.filter('preview-page-size').events.change();
+  rowNames = tableRows(view, '当前与候选门槛的差异');
+  assert.equal(rowNames.length, 10);
+  assert.match(view.all().map(item => item.textContent).join(' '), /第 1 \/ 4 页/);
+  pagerButton(view, '门槛差异分页', '下一页').click();
+  rowNames = tableRows(view, '当前与候选门槛的差异');
+  assert.equal(rowNames.length, 10);
+  assert.equal(rowNames[0], '来源 11');
+  assert.equal(rowNames.at(-1), '来源 20');
+
+  view.filter('preview-finding').value = 'introduced';
+  view.filter('preview-finding').events.change();
+  rowNames = tableRows(view, '当前与候选门槛的差异');
+  assert.equal(rowNames.length, 10);
+  assert.ok(rowNames.includes('来源 3'));
+  assert.ok(!rowNames.includes('来源 1'));
+  assert.match(view.all().map(item => item.textContent).join(' '), /显示 1–10 \/ 10 个差异/);
+
+  view.filter('preview-search').value = '来源 99';
+  view.filter('preview-search').events.input();
+  assert.equal(tableRows(view, '当前与候选门槛的差异').length, 0);
+  assert.equal(view.button('导出差异 JSON').disabled, true);
+  view.filter('preview-search').value = '来源 6';
+  view.filter('preview-search').events.input();
+  rowNames = tableRows(view, '当前与候选门槛的差异');
+  assert.deepEqual(rowNames, ['来源 6']);
+  assert.equal(view.button('导出差异 JSON').click(), true);
+  const json = await view.downloads.at(-1).blob.text();
+  const model = JSON.parse(json);
+  assert.equal(model.schema, 'subhub.source-sync-preview-diff.v1');
+  assert.equal(model.matchingChangeCount, 1);
+  assert.deepEqual(model.records.map(record => record.source), ['来源 6']);
+  assert.doesNotMatch(json, /source-006/);
+
+  assert.equal(view.button('导出差异 CSV').click(), true);
+  const csvBlob = view.downloads.at(-1).blob;
+  assert.deepEqual([...new Uint8Array(await csvBlob.arrayBuffer()).slice(0, 3)], [0xef, 0xbb, 0xbf]);
+  const csv = await csvBlob.text();
+  assert.match(csv, /^"reference_evidence_at","source","before_status"/);
+  assert.match(csv, /"来源 6"/);
+  assert.doesNotMatch(csv, /source-006/);
+  assert.equal(view.calls.length, 2, 'preview filters and exports remain local');
+});
+
+test('refresh and authorization changes reset triage state and disable private exports', async () => {
+  const view = fixture();
+  const first = view.button('读取当前证据').click();
+  view.calls[0].resolve(reportWithSources(32));
+  assert.equal(await first, true);
+  view.filter('current-search').value = '来源 32';
+  view.filter('current-search').events.input();
+  assert.equal(tableRows(view, '当前各来源状态').length, 1);
+  const exportJson = view.button('导出筛选结果 JSON');
+
+  const refresh = view.button('读取当前证据').click();
+  assert.equal(exportJson.disabled, true);
+  view.calls[1].resolve(rawReport);
+  assert.equal(await refresh, true);
+  assert.equal(view.filter('current-search').value, '');
+  assert.equal(view.filter('current-status').value, 'all');
+  assert.equal(tableRows(view, '当前各来源状态').length, 3);
+
+  view.setAuth(false);
+  view.panel.clear();
+  const count = view.downloads.length;
+  assert.equal(exportJson.disabled, true);
+  assert.equal(exportJson.click(), false);
+  assert.equal(view.downloads.length, count);
+  assert.doesNotMatch(walk(view.root), /source-001|来源 1/);
+});
+
+test('empty evidence reports show a distinct no-data state and no downloadable rows', async () => {
+  const view = fixture();
+  const loading = view.button('读取当前证据').click();
+  view.calls[0].resolve(reportWithSources(0));
+  assert.equal(await loading, true);
+  assert.match(walk(view.root), /当前没有可评估的订阅来源/);
+  assert.equal(view.button('导出筛选结果 CSV').disabled, true);
+  assert.equal(view.button('导出筛选结果 JSON').disabled, true);
+  assert.equal(view.all().some(item => item.tagName === 'button' && item.textContent === '下一页' && !item.disabled), false);
 });
