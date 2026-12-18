@@ -6,3 +6,21 @@
 .panel-settings-backup pre { max-height: 22rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .panel-settings-backup :is(button, textarea, pre):focus-visible { outline: 3px solid var(--accent, #729bff); outline-offset: 3px; }
 @media (max-width: 480px) { .panel-settings-backup { padding: .75rem; } .panel-settings-backup-actions button { flex: 1 1 100%; } }
+.panel-settings-backup-checkpoints { min-width: 0; margin-block: 1rem; padding: .75rem; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+.panel-settings-backup-checkpoints > p { color: var(--text-dim); overflow-wrap: anywhere; }
+.panel-settings-backup-checkpoints label { min-width: 0; margin-block: .5rem; }
+.panel-settings-backup-checkpoints select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; font: inherit; }
+.panel-settings-backup-checkpoint-list,.panel-settings-backup-diff { display: grid; gap: .5rem; min-width: 0; padding-inline-start: 1.25rem; }
+.panel-settings-backup-checkpoint { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: .25rem .75rem; align-items: center; min-width: 0; padding: .6rem; border: 1px solid var(--border); border-radius: 8px; }
+.panel-settings-backup-checkpoint :is(strong,time,span) { min-width: 0; overflow-wrap: anywhere; }
+.panel-settings-backup-checkpoint time { color: var(--text-dim); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.panel-settings-backup-checkpoint button { grid-column: 2; grid-row: 1/4; min-width: 0; min-height: 44px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.panel-settings-backup-restore-choices { display: flex; flex-wrap: wrap; gap: .5rem 1rem; min-width: 0; margin: .75rem 0; padding: .65rem; border: 1px solid var(--border); border-radius: 8px; }
+.panel-settings-backup-restore-choices label { display: flex; align-items: center; gap: .5rem; min-height: 44px; margin: 0; }
+.panel-settings-backup-restore-choices input { width: 1.2rem; height: 1.2rem; accent-color: var(--accent,#5578d6); }
+.panel-settings-backup-checkpoint-summary { min-height: 1.5em; font-variant-numeric: tabular-nums; }
+.panel-settings-backup-diff { list-style: none; padding: 0; }
+.panel-settings-backup-diff > li { min-width: 0; padding: .55rem; border-inline-start: 3px solid var(--accent,#5578d6); overflow-wrap: anywhere; }
+.panel-settings-backup-diff ul { margin-block: .35rem; padding-inline-start: 1.25rem; font-variant-numeric: tabular-nums; }
+.panel-settings-backup-checkpoints :focus-visible { outline: 3px solid var(--accent,#729bff); outline-offset: 3px; }
+@media (max-width: 480px) { .panel-settings-backup-checkpoints { padding: .55rem; } .panel-settings-backup-checkpoint { grid-template-columns: minmax(0,1fr); } .panel-settings-backup-checkpoint button { grid-column: 1; grid-row: auto; justify-self: start; } .panel-settings-backup-restore-choices { display: grid; grid-template-columns: minmax(0,1fr); } }
