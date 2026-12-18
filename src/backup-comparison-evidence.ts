@@ -148,12 +148,37 @@ export interface BackupComparisonEvidenceAttestation {
     marker: { schema: 'subhub.backup-comparison-evidence-chain-marker.v1'; version: 1 };
   };
   snapshotSha256: string;
+  signature?: BackupComparisonEvidenceAttestationSignature;
+}
+
+export interface BackupComparisonEvidenceAttestationSignature {
+  schema: 'subhub.backup-comparison-evidence-attestation-signature.v1';
+  version: 1;
+  algorithm: 'ECDSA-P256-SHA256';
+  keyId: string;
+  keyFingerprint: string;
+  snapshotSha256: string;
+  chainHead: string;
+  revision: number;
+  signature: string;
+}
+
+export interface BackupComparisonEvidenceSigningKeyManifest {
+  schema: 'subhub.backup-comparison-evidence-signing-keys.v1';
+  version: 1;
+  generatedAt: number;
+  algorithm: 'ECDSA-P256-SHA256';
+  keys: Array<{ id: string; publicKeySpki: string; fingerprint: string; disposition: 'current' | 'grace' }>;
 }
 
 export interface BackupComparisonEvidenceAttestationVerification extends Omit<BackupComparisonEvidenceIntegrityReport, 'schema'> {
   schema: 'subhub.backup-comparison-evidence-attestation-verification.v1';
   snapshotAt: number | null;
   snapshotSha256: string | null;
+  authenticity: 'verified' | 'unsigned_legacy' | 'unknown_key' | 'invalid';
+  signerKeyId: string | null;
+  signerKeyDisposition: 'current' | 'grace' | 'unknown' | null;
+  signerKeyFingerprint: string | null;
 }
 
 export interface BackupComparisonEvidenceQuery {
@@ -592,15 +617,33 @@ export async function exportBackupComparisonEvidenceAttestation(input: unknown,
 }
 
 function attestationVerificationReport(nowMs: number, report: BackupComparisonEvidenceIntegrityReport,
-  snapshotAt: number | null, snapshotSha256: string | null): BackupComparisonEvidenceAttestationVerification {
-  return { ...report, schema: attestationVerificationSchema, verifiedAt: nowMs, snapshotAt, snapshotSha256 };
+  snapshotAt: number | null, snapshotSha256: string | null, signature?: unknown): BackupComparisonEvidenceAttestationVerification {
+  const signed = signature !== undefined;
+  const signatureRecord = isRecord(signature) ? signature : null;
+  const signatureShapeValid = signatureRecord !== null && exactKeys(signatureRecord, ['schema', 'version', 'algorithm',
+    'keyId', 'keyFingerprint', 'snapshotSha256', 'chainHead', 'revision', 'signature']) &&
+    signatureRecord.schema === 'subhub.backup-comparison-evidence-attestation-signature.v1' &&
+    signatureRecord.version === 1 && signatureRecord.algorithm === 'ECDSA-P256-SHA256' &&
+    typeof signatureRecord.keyId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(signatureRecord.keyId) &&
+    typeof signatureRecord.keyFingerprint === 'string' && sha256Pattern.test(signatureRecord.keyFingerprint) &&
+    typeof signatureRecord.snapshotSha256 === 'string' && sha256Pattern.test(signatureRecord.snapshotSha256) &&
+    typeof signatureRecord.chainHead === 'string' && sha256Pattern.test(signatureRecord.chainHead) &&
+    isSafeInteger(signatureRecord.revision) && typeof signatureRecord.signature === 'string' &&
+    /^[A-Za-z0-9_-]{86}$/u.test(signatureRecord.signature);
+  const authenticity = report.integrity === 'invalid' || signed && !signatureShapeValid ? 'invalid' as const :
+    signed ? 'unknown_key' as const : 'unsigned_legacy' as const;
+  return { ...report, schema: attestationVerificationSchema, verifiedAt: nowMs, snapshotAt, snapshotSha256,
+    authenticity, signerKeyId: signatureShapeValid ? signatureRecord.keyId as string : null,
+    signerKeyDisposition: signatureShapeValid ? 'unknown' : null,
+    signerKeyFingerprint: signatureShapeValid ? signatureRecord.keyFingerprint as string : null };
 }
 
-export async function verifyBackupComparisonEvidenceAttestation(input: unknown,
+async function verifyBackupComparisonEvidenceAttestationIntegrity(input: unknown,
   nowMs = Date.now()): Promise<BackupComparisonEvidenceAttestationVerification> {
   if (!isTimestamp(nowMs)) throw new PublicError('备份比较证据验证时刻无效');
   if (!isRecord(input) || encodedSize(input) > BACKUP_COMPARISON_EVIDENCE_LIMITS.outputBytes ||
-      !exactKeys(input, ['schema', 'version', 'snapshotAt', 'evidence', 'seal', 'snapshotSha256']) ||
+      !(exactKeys(input, ['schema', 'version', 'snapshotAt', 'evidence', 'seal', 'snapshotSha256']) ||
+        exactKeys(input, ['schema', 'version', 'snapshotAt', 'evidence', 'seal', 'snapshotSha256', 'signature'])) ||
       input.schema !== attestationSchema || input.version !== 1 || !isTimestamp(input.snapshotAt) ||
       !isRecord(input.seal) || !exactKeys(input.seal, ['chain', 'head', 'marker']) ||
       typeof input.snapshotSha256 !== 'string' || !sha256Pattern.test(input.snapshotSha256)) {
@@ -613,11 +656,11 @@ export async function verifyBackupComparisonEvidenceAttestation(input: unknown,
   const snapshotDigest = await sha256(canonicalJson(base));
   if (snapshotDigest !== snapshotSha256) {
     return attestationVerificationReport(nowMs, invalidEvidenceChainReport(nowMs, null, 'snapshot_digest_mismatch'),
-      snapshotAt, snapshotSha256);
+      snapshotAt, snapshotSha256, input.signature);
   }
   const read = readBackupComparisonEvidence(input.evidence, snapshotAt);
   if (read.degraded) return attestationVerificationReport(nowMs,
-    invalidEvidenceChainReport(nowMs, null, 'state_corrupt'), snapshotAt, snapshotSha256);
+    invalidEvidenceChainReport(nowMs, null, 'state_corrupt'), snapshotAt, snapshotSha256, input.signature);
   try {
     const isLegacyState = read.state.chainVersion !== 1;
     const resolved = await resolveEvidenceChain(input.evidence, isLegacyState ? undefined :
@@ -629,16 +672,21 @@ export async function verifyBackupComparisonEvidenceAttestation(input: unknown,
         canonicalJson(input.seal.marker) !== canonicalJson(resolved.marker))) {
       throw new BackupComparisonEvidenceChainError('attestation_seal_mismatch');
     }
-    return attestationVerificationReport(nowMs, resolved.report, snapshotAt, snapshotSha256);
+    return attestationVerificationReport(nowMs, resolved.report, snapshotAt, snapshotSha256, input.signature);
   } catch (error) {
     if (error instanceof BackupComparisonEvidenceChainError) {
       return attestationVerificationReport(nowMs, reportBase(nowMs, read.state, 'invalid', [error.reason], {
         expectedHead: error.expectedHead, computedHead: error.computedHead, firstInvalidSequence: error.sequence,
-      }), snapshotAt, snapshotSha256);
+      }), snapshotAt, snapshotSha256, input.signature);
     }
     return attestationVerificationReport(nowMs, invalidEvidenceChainReport(nowMs, read.state, 'chain_mismatch'),
-      snapshotAt, snapshotSha256);
+      snapshotAt, snapshotSha256, input.signature);
   }
+}
+
+export async function verifyBackupComparisonEvidenceAttestation(input: unknown,
+  nowMs = Date.now()): Promise<BackupComparisonEvidenceAttestationVerification> {
+  return verifyBackupComparisonEvidenceAttestationIntegrity(input, nowMs);
 }
 
 function diffFromReport(value: unknown): BackupComparisonEvidenceDiff {

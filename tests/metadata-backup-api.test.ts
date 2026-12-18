@@ -52,7 +52,7 @@ class MemoryD1 {
   }
 }
 
-function fixture(context: TestContext) {
+function fixture(context: TestContext, overrides: Partial<Env> = {}) {
   const db = new MemoryD1();
   context.after(() => db.sqlite.close());
   const secret = 'synthetic-metadata-backup-secret-at-least-32-characters';
@@ -104,7 +104,7 @@ function fixture(context: TestContext) {
     },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;
-  const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
+  const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false', ...overrides } as unknown as Env;
   const payload = Buffer.from(JSON.stringify({ id: 'admin', version: 'v1', exp: Date.now() + 600_000 })).toString('base64url');
   const cookie = '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex');
   let coordinator = new SubHubCoordinator(state, env);
@@ -475,4 +475,56 @@ test('unknown metadata versions and invalid opt-in parameters fail before busine
   }
   assert.deepEqual(view.stored.get('source-labels'), view.labels);
   assert.equal(view.db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 1);
+});
+
+test('evidence attestation download signs with Worker secret and online verification reports rotation state', async context => {
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const keyConfig = JSON.stringify({ version: 1, current: { id: 'evidence-api-2026',
+    privateKeyPkcs8: Buffer.from(await crypto.subtle.exportKey('pkcs8', pair.privateKey)).toString('base64'),
+    publicKeySpki: Buffer.from(await crypto.subtle.exportKey('spki', pair.publicKey)).toString('base64') }, grace: [] });
+  const view = fixture(context, { BACKUP_COMPARISON_EVIDENCE_SIGNING_KEYS: keyConfig });
+  const download = await view.call('/api/backups/compare/evidence/attestation');
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get('X-Subhub-Backup-Comparison-Attestation-Authenticity'), 'signed');
+  const attestation = await download.json() as any;
+  assert.equal(attestation.signature.keyId, 'evidence-api-2026');
+  assert.doesNotMatch(JSON.stringify(attestation), /privateKeyPkcs8/u);
+
+  const keyResponse = await view.call('/api/backups/compare/evidence/attestation/keys');
+  assert.equal(keyResponse.status, 200);
+  const keyBody = await keyResponse.json() as any;
+  assert.equal(keyBody.configured, true);
+  assert.equal(keyBody.manifest.keys[0].disposition, 'current');
+  assert.doesNotMatch(JSON.stringify(keyBody), /privateKeyPkcs8/u);
+  const verified = await view.call('/api/backups/compare/evidence/attestation/verify', { attestation });
+  assert.equal(verified.status, 200);
+  const verification = await verified.json() as any;
+  assert.equal(verification.integrity, 'verified');
+  assert.equal(verification.authenticity, 'verified');
+  assert.equal(verification.signerKeyDisposition, 'current');
+
+  const corrupted = structuredClone(attestation);
+  corrupted.signature.signature = (corrupted.signature.signature[0] === 'A' ? 'B' : 'A') + corrupted.signature.signature.slice(1);
+  const invalid = await view.call('/api/backups/compare/evidence/attestation/verify', { attestation: corrupted });
+  assert.equal((await invalid.json() as any).authenticity, 'invalid');
+});
+
+test('attestation remains backward compatible when signing is disabled and bad key config fails closed', async context => {
+  const unsignedView = fixture(context);
+  const unsignedDownload = await unsignedView.call('/api/backups/compare/evidence/attestation');
+  assert.equal(unsignedDownload.status, 200);
+  assert.equal(unsignedDownload.headers.get('X-Subhub-Backup-Comparison-Attestation-Authenticity'), 'unsigned_legacy');
+  const unsigned = await unsignedDownload.json() as any;
+  assert.equal(Object.hasOwn(unsigned, 'signature'), false);
+  const unsignedVerification = await unsignedView.call('/api/backups/compare/evidence/attestation/verify', { attestation: unsigned });
+  assert.equal((await unsignedVerification.json() as any).authenticity, 'unsigned_legacy');
+  assert.deepEqual(await (await unsignedView.call('/api/backups/compare/evidence/attestation/keys')).json(),
+    { configured: false, manifest: null, ok: true });
+
+  const invalidConfigView = fixture(context, { BACKUP_COMPARISON_EVIDENCE_SIGNING_KEYS: '{"version":1}' });
+  const failedDownload = await invalidConfigView.call('/api/backups/compare/evidence/attestation');
+  assert.equal(failedDownload.status, 503);
+  assert.equal(JSON.stringify(await failedDownload.json()).includes('privateKey'), false);
+  const failedManifest = await invalidConfigView.call('/api/backups/compare/evidence/attestation/keys');
+  assert.equal(failedManifest.status, 503);
 });

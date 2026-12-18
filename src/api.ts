@@ -19,7 +19,9 @@ import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore,
   readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { compareBackups, exportBackupComparison, parseBackupComparisonFormat, parseBackupComparisonRequest } from './backup-comparison';
-import { parseBackupComparisonEvidenceQuery, verifyBackupComparisonEvidenceAttestation } from './backup-comparison-evidence';
+import { BACKUP_COMPARISON_EVIDENCE_LIMITS, parseBackupComparisonEvidenceQuery } from './backup-comparison-evidence';
+import { backupComparisonEvidenceSigningKeyManifest, signBackupComparisonEvidenceAttestation,
+  verifyBackupComparisonEvidenceAttestationWithManifest, verifyBackupComparisonEvidenceAttestationWithoutManifest } from './backup-comparison-evidence-signature';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
@@ -3327,16 +3329,36 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.downloadBackupComparisonEvidenceAttestation) return fail('备份比较证据验证包需要云端协调器', 503);
     try {
       const attachment = await ctx.env.CLOUD.downloadBackupComparisonEvidenceAttestation();
-      const response = textResponse(ctx, attachment.text, 'application/json; charset=utf-8',
+      const attestation = ctx.env.BACKUP_COMPARISON_EVIDENCE_SIGNING_KEYS
+        ? await signBackupComparisonEvidenceAttestation(attachment.attestation, ctx.env.BACKUP_COMPARISON_EVIDENCE_SIGNING_KEYS)
+        : attachment.attestation;
+      const text = attestation.signature ? JSON.stringify(attestation) + '\n' : attachment.text;
+      const bytes = textEncoder.encode(text).byteLength;
+      if (bytes > BACKUP_COMPARISON_EVIDENCE_LIMITS.outputBytes) return fail('备份比较证据验证包超出大小限制', 503);
+      const response = textResponse(ctx, text, 'application/json; charset=utf-8',
         'subhub-backup-comparison-evidence-attestation.json', true);
-      response.headers.set('X-Subhub-Backup-Comparison-Attestation-SHA256', attachment.sha256);
-      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Bytes', String(attachment.bytes));
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-SHA256', await sha256(text));
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Bytes', String(bytes));
       response.headers.set('X-Subhub-Backup-Comparison-Attestation-Sequence', String(attachment.sequence));
       response.headers.set('X-Subhub-Backup-Comparison-Attestation-Head', attachment.head);
       response.headers.set('X-Subhub-Backup-Comparison-Attestation-Integrity', attachment.integrity);
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Authenticity', attestation.signature ? 'signed' : 'unsigned_legacy');
       return response;
     } catch (error) {
-      if (error instanceof PublicError && /状态损坏|容量超限|大小限制/u.test(error.message)) return fail(error.message, 503);
+      if (error instanceof PublicError) return fail(/状态损坏|容量超限|大小限制/u.test(error.message)
+        ? error.message : '备份比较证据签名配置无效或签名失败', 503);
+      throw error;
+    }
+  },
+  'GET /api/backups/compare/evidence/attestation/keys': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份比较证据签名密钥查询不接受参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.BACKUP_COMPARISON_EVIDENCE_SIGNING_KEYS) return ok({ configured: false, manifest: null });
+    try {
+      return ok({ configured: true, manifest: await backupComparisonEvidenceSigningKeyManifest(
+        ctx.env.BACKUP_COMPARISON_EVIDENCE_SIGNING_KEYS) });
+    } catch (error) {
+      if (error instanceof PublicError) return fail('备份比较证据签名配置无效', 503);
       throw error;
     }
   },
@@ -3346,7 +3368,16 @@ const routes: Record<string, Handler> = {
     if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'attestation')) {
       throw new PublicError('备份比较证据验证包校验参数无效');
     }
-    return ok({ ...await verifyBackupComparisonEvidenceAttestation(ctx.data.attestation) });
+    if (!ctx.env.BACKUP_COMPARISON_EVIDENCE_SIGNING_KEYS) {
+      return ok({ ...await verifyBackupComparisonEvidenceAttestationWithoutManifest(ctx.data.attestation) });
+    }
+    try {
+      const manifest = await backupComparisonEvidenceSigningKeyManifest(ctx.env.BACKUP_COMPARISON_EVIDENCE_SIGNING_KEYS);
+      return ok({ ...await verifyBackupComparisonEvidenceAttestationWithManifest(ctx.data.attestation, manifest) });
+    } catch (error) {
+      if (error instanceof PublicError) return fail('备份比较证据签名配置无效', 503);
+      throw error;
+    }
   },
   'POST /api/backups/refresh': async ctx => {
     if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');
