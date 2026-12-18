@@ -1,6 +1,7 @@
-import { EXPORT_RETENTION_PROFILE_LIMITS, isExportHistoryRetentionPolicy, normalizeExportHistoryRetentionPolicy,
+import { EXPORT_RETENTION_PROFILE_LIMITS, isExportHistoryRetentionPolicy, isExportRetentionSpikeThreshold,
+  normalizeExportHistoryRetentionPolicy, normalizeExportRetentionSpikeThreshold,
   readExportRetentionProfiles, type ExportHistoryRetentionPolicy, type ExportRetentionProfile,
-  type ExportRetentionProfileState } from './export-retention-profiles';
+  type ExportRetentionProfileState, type ExportRetentionSpikeThreshold } from './export-retention-profiles';
 import { PublicError, sha256, textEncoder } from './util';
 
 export const EXPORT_RETENTION_PROFILE_BUNDLE_LIMITS = Object.freeze({
@@ -17,6 +18,7 @@ export interface ExportRetentionProfileBundleEntry {
   policy: ExportHistoryRetentionPolicy;
   createdAt: number;
   updatedAt: number;
+  spikeThreshold?: ExportRetentionSpikeThreshold;
 }
 
 export interface ExportRetentionProfileBundle {
@@ -24,6 +26,17 @@ export interface ExportRetentionProfileBundle {
   version: 1;
   scope: typeof EXPORT_RETENTION_PROFILE_BUNDLE_SCOPE;
   profiles: ExportRetentionProfileBundleEntry[];
+}
+
+export interface ExportRetentionProfileBundleIntegrityReport {
+  schema: string | null;
+  version: number | null;
+  scope: string | null;
+  integrity: 'verified' | 'invalid';
+  sha256: string | null;
+  bytes: number | null;
+  profileCount: number | null;
+  issues: string[];
 }
 
 export type ExportRetentionProfileConflictStrategy = 'reject' | 'skip' | 'overwrite' | 'rename';
@@ -103,15 +116,71 @@ function encodedSize(value: unknown) {
   }
 }
 
+function integrityIssue(error: unknown): string {
+  if (error instanceof PublicError) {
+    if (error.message.includes('JSON')) return 'invalid_json';
+    if (error.message.includes('大小')) return 'invalid_size';
+    if (error.message.includes('结构') || error.message.includes('版本')) return 'invalid_structure';
+    if (error.message.includes('重复')) return 'duplicate_profile';
+    if (error.message.includes('记录')) return 'invalid_profile';
+    if (error.message.includes('超限')) return 'limit_exceeded';
+  }
+  return 'invalid_bundle';
+}
+
+/**
+ * Inspects an untrusted bundle without exposing its contents.  The digest and
+ * byte count are computed before parsing so operators can identify a bad
+ * attachment while the parser remains fail-closed.
+ */
+export async function inspectExportRetentionProfileBundle(input: unknown, nowMs = Date.now()): Promise<ExportRetentionProfileBundleIntegrityReport> {
+  const isText = typeof input === 'string';
+  const bytes = isText ? textEncoder.encode(input).byteLength : null;
+  const digest = isText ? await sha256(input) : null;
+  let schema: string | null = null;
+  let version: number | null = null;
+  let scope: string | null = null;
+  let profileCount: number | null = null;
+  const issues: string[] = [];
+  if (!isText) {
+    issues.push('input_not_string');
+  } else {
+    try {
+      const parsed: unknown = JSON.parse(input);
+      if (isRecord(parsed)) {
+        schema = typeof parsed.schema === 'string' ? parsed.schema : null;
+        version = Number.isSafeInteger(parsed.version) ? Number(parsed.version) : null;
+        scope = typeof parsed.scope === 'string' ? parsed.scope : null;
+        profileCount = Array.isArray(parsed.profiles) ? parsed.profiles.length : null;
+      }
+    } catch {
+      issues.push('invalid_json');
+    }
+    try {
+      parseExportRetentionProfileBundle(input, nowMs);
+    } catch (error) {
+      const issue = integrityIssue(error);
+      if (!issues.includes(issue)) issues.push(issue);
+    }
+  }
+  if (issues.length > 8) issues.splice(8);
+  return { schema, version, scope, integrity: issues.length === 0 ? 'verified' : 'invalid',
+    sha256: digest, bytes, profileCount, issues };
+}
+
 function validateBundleProfile(input: unknown, nowMs: number): ExportRetentionProfileBundleEntry {
-  if (!isRecord(input) || !exactKeys(input, ['id', 'name', 'policy', 'createdAt', 'updatedAt']) ||
+  if (!isRecord(input) || !(exactKeys(input, ['id', 'name', 'policy', 'createdAt', 'updatedAt']) ||
+      exactKeys(input, ['id', 'name', 'policy', 'createdAt', 'updatedAt', 'spikeThreshold'])) ||
       typeof input.id !== 'string' || !profileIdPattern.test(input.id) || !Number.isSafeInteger(Number.parseInt(input.id.slice(10), 36)) ||
       normalizedName(input.name) === null || !isExportHistoryRetentionPolicy(input.policy) ||
+      Object.hasOwn(input, 'spikeThreshold') && !isExportRetentionSpikeThreshold(input.spikeThreshold) ||
       !validTimestamp(input.createdAt, nowMs) || !validTimestamp(input.updatedAt, nowMs) || input.updatedAt < input.createdAt) {
     throw new PublicError('导出历史保留档案包记录无效');
   }
   return { id: input.id, name: normalizedName(input.name)!, policy: normalizeExportHistoryRetentionPolicy(input.policy),
-    createdAt: input.createdAt, updatedAt: input.updatedAt };
+    createdAt: input.createdAt, updatedAt: input.updatedAt,
+    ...(Object.hasOwn(input, 'spikeThreshold') ? { spikeThreshold: normalizeExportRetentionSpikeThreshold(
+      input.spikeThreshold as ExportRetentionSpikeThreshold) } : {}) };
 }
 
 function canonicalBundle(input: unknown, nowMs: number): ExportRetentionProfileBundle {
@@ -151,7 +220,8 @@ function parseCommand(input: unknown, action: 'preview' | 'apply'): PreviewComma
 
 function profileEntry(profile: ExportRetentionProfile): ExportRetentionProfileBundleEntry {
   return { id: profile.id, name: profile.name, policy: normalizeExportHistoryRetentionPolicy(profile.policy),
-    createdAt: profile.createdAt, updatedAt: profile.updatedAt };
+    createdAt: profile.createdAt, updatedAt: profile.updatedAt,
+    ...(profile.spikeThreshold ? { spikeThreshold: normalizeExportRetentionSpikeThreshold(profile.spikeThreshold) } : {}) };
 }
 
 function parseCurrentState(input: unknown, nowMs: number) {
@@ -228,7 +298,8 @@ async function buildPlan(current: ExportRetentionProfileState, bundle: ExportRet
       }
       nextId = identity.nextId;
       const profile: ExportRetentionProfile = { id: identity.id, name: imported.name, revision: 1,
-        createdAt: imported.createdAt, updatedAt: imported.updatedAt, policy: normalizeExportHistoryRetentionPolicy(imported.policy) };
+        createdAt: imported.createdAt, updatedAt: imported.updatedAt, policy: normalizeExportHistoryRetentionPolicy(imported.policy),
+        ...(imported.spikeThreshold ? { spikeThreshold: normalizeExportRetentionSpikeThreshold(imported.spikeThreshold) } : {}) };
       profiles.push(profile);
       addedIds.push(imported.id);
       plannedImports.push({ sourceId: imported.id, sourceName: imported.name, action: 'added', targetId: profile.id,
@@ -254,7 +325,9 @@ async function buildPlan(current: ExportRetentionProfileState, bundle: ExportRet
         continue;
       }
       const updated: ExportRetentionProfile = { id: target.id, name: imported.name, revision: target.revision + 1,
-        createdAt: target.createdAt, updatedAt: asOf, policy: normalizeExportHistoryRetentionPolicy(imported.policy) };
+        createdAt: target.createdAt, updatedAt: asOf, policy: normalizeExportHistoryRetentionPolicy(imported.policy),
+        ...(imported.spikeThreshold ? { spikeThreshold: normalizeExportRetentionSpikeThreshold(imported.spikeThreshold) } :
+          target.spikeThreshold ? { spikeThreshold: normalizeExportRetentionSpikeThreshold(target.spikeThreshold) } : {}) };
       const targetIndex = profiles.findIndex(profile => profile.id === target.id);
       profiles[targetIndex] = updated;
       updatedIds.push(imported.id);
@@ -274,7 +347,8 @@ async function buildPlan(current: ExportRetentionProfileState, bundle: ExportRet
     }
     nextId = fresh.nextId;
     const renamed: ExportRetentionProfile = { id: fresh.id, name: renamedName, revision: 1,
-      createdAt: imported.createdAt, updatedAt: imported.updatedAt, policy: normalizeExportHistoryRetentionPolicy(imported.policy) };
+      createdAt: imported.createdAt, updatedAt: imported.updatedAt, policy: normalizeExportHistoryRetentionPolicy(imported.policy),
+      ...(imported.spikeThreshold ? { spikeThreshold: normalizeExportRetentionSpikeThreshold(imported.spikeThreshold) } : {}) };
     profiles.push(renamed);
     renamedIds.push(imported.id);
     plannedImports.push({ sourceId: imported.id, sourceName: imported.name, action: 'renamed', targetId: renamed.id,

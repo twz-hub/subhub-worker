@@ -1,5 +1,5 @@
 import type { AlertChannelCode } from './alert-channels-v2';
-import type { ExportRetentionEvaluationDay } from './export-retention-profiles';
+import { decideExportRetentionSpike, type ExportRetentionEvaluationDay } from './export-retention-profiles';
 import { PublicError, textEncoder } from './util';
 
 export const EXPORT_RETENTION_ALERT_CODES = Object.freeze({
@@ -133,12 +133,11 @@ export function advanceExportRetentionEvaluationAlerts(input: unknown, report: E
   const nextIncidents: ExportRetentionAnomalyIncident[] = [];
   for (const profile of report.profiles) {
     const trendDelta = profile.trend?.removeCountDelta ?? null;
-    const previousRemoveCount = trendDelta === null ? null : profile.removeCount - trendDelta;
-    const spike = trendDelta !== null && previousRemoveCount !== null && profile.removeCount >= 5 &&
-      trendDelta >= Math.max(5, Math.ceil(Math.max(0, previousRemoveCount) * 0.5));
-    if (spike) nextIncidents.push({ code: EXPORT_RETENTION_ALERT_CODES.anomaly, profileId: profile.profileId,
+    if (decideExportRetentionSpike(profile.removeCount, trendDelta, profile.spikeThreshold).spike) {
+      nextIncidents.push({ code: EXPORT_RETENTION_ALERT_CODES.anomaly, profileId: profile.profileId,
       issue: 'remove_spike', currentCount: profile.currentCount, removeCount: profile.removeCount,
       retainedCount: profile.retainedCount, trendDelta });
+    }
     if (profile.historySequence === 0) nextIncidents.push({ code: EXPORT_RETENTION_ALERT_CODES.anomaly, profileId: profile.profileId,
       issue: 'empty_history', currentCount: profile.currentCount, removeCount: profile.removeCount,
       retainedCount: profile.retainedCount, trendDelta });

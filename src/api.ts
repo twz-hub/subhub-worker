@@ -101,7 +101,11 @@ import { parseExportValidationStatisticsQuery } from './export-validation-statis
 import { parseImportStatisticsQuery, type ImportKind } from './import-statistics';
 import { parseExportExecutionHistoryQuery } from './export-execution-history';
 import { parseExportHistoryPruneCommand } from './export-history-management';
-import { parseExportRetentionProfileCommand, parseExportRetentionProfileQuery } from './export-retention-profiles';
+import { parseExportRetentionProfileCommand, parseExportRetentionProfileQuery,
+  parseExportRetentionEvaluationTrendQuery } from './export-retention-profiles';
+import { parseExportRetentionProfileHistoryQuery, parseExportRetentionProfileRollbackCommand } from './export-retention-profile-history';
+import { parseExportRetentionAuditExportQuery, parseExportRetentionAuditQuery } from './export-retention-audit';
+import { parseExportRetentionIntegrityReportExportQuery, parseExportRetentionIntegrityReportQuery } from './export-retention-integrity-report';
 import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
 import { ALERT_CHANNEL_CODES, readConfiguredAlertChannelPolicy, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
@@ -1031,6 +1035,36 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'GET /api/export/plans/history/retention-profiles/history': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseExportRetentionProfileHistoryQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportRetentionProfileHistory) return fail('导出历史保留档案版本历史需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.exportRetentionProfileHistory(query));
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本不存在')) return fail(error.message, 404);
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-profiles/rollback': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史保留档案回滚不接受查询参数');
+    const command = parseExportRetentionProfileRollbackCommand(ctx.data);
+    if (!ctx.env.CLOUD?.rollbackExportRetentionProfileVersion) return fail('导出历史保留档案回滚需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.rollbackExportRetentionProfileVersion(command));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('名称已存在')) return fail(error.message, 409);
+      if (error.message.includes('存储损坏') || error.message.includes('容量超限') || error.message.includes('已达上限')) {
+        return fail(error.message, 503);
+      }
+      throw error;
+    }
+  },
   'GET /api/export/plans/history/retention-profiles/export': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('导出历史保留档案导出不接受查询参数');
@@ -1045,6 +1079,18 @@ const routes: Record<string, Handler> = {
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
       throw error;
     }
+  },
+  'POST /api/export/plans/history/retention-profiles/integrity': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || Object.keys(ctx.data).length !== 1 || typeof ctx.data.bundle !== 'string') {
+      throw new PublicError('导出历史保留档案完整性校验参数无效');
+    }
+    if (!ctx.env.CLOUD?.inspectExportRetentionProfileBundle) return fail('导出历史保留档案完整性校验需要云端协调器', 503);
+    const report = await ctx.env.CLOUD.inspectExportRetentionProfileBundle(ctx.data.bundle);
+    const response = ok({ report });
+    if (report.sha256 !== null) response.headers.set('X-Subhub-Retention-Profile-Bundle-SHA256', report.sha256);
+    if (report.bytes !== null) response.headers.set('X-Subhub-Retention-Profile-Bundle-Bytes', String(report.bytes));
+    return response;
   },
   'POST /api/export/plans/history/retention-profiles': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1076,6 +1122,226 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'POST /api/export/plans/history/retention-alerts/batch': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史评估告警批量处置不接受查询参数');
+    if (!ctx.env.CLOUD?.manageExportRetentionAlertAction) return fail('导出历史评估告警批量处置需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageExportRetentionAlertAction(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突') || error.message.includes('预览已变更')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('状态损坏') || error.message.includes('记录损坏') || error.message.includes('渠道状态')) {
+        return fail(error.message, 503);
+      }
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-alerts/rollback-preview': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || ctx.data.action !== 'rollback-preview') throw new PublicError('导出历史评估告警回滚预览参数无效');
+    if (!ctx.env.CLOUD?.manageExportRetentionAlertAction) return fail('导出历史评估告警回滚预览需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageExportRetentionAlertAction(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('状态损坏') || error.message.includes('记录损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/export/plans/history/retention-alert-strategies': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史评估告警策略查询不接受查询参数');
+    if (!ctx.env.CLOUD?.exportRetentionAlertStrategies) return fail('导出历史评估告警策略需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.exportRetentionAlertStrategies());
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-alert-strategies': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出历史评估告警策略更新不接受查询参数');
+    if (!ctx.env.CLOUD?.manageExportRetentionAlertStrategies) return fail('导出历史评估告警策略需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageExportRetentionAlertStrategies(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突') || error.message.includes('名称重复')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('存储损坏') || error.message.includes('容量超限') || error.message.includes('数量超限')) {
+        return fail(error.message, 503);
+      }
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-alert-strategies/preview': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || !ctx.data || typeof ctx.data !== 'object' || Array.isArray(ctx.data) ||
+        Object.keys(ctx.data).sort().join(',') !== 'action,confirmed,expectedActionRevision,expectedStateRevision,strategyId' ||
+        ctx.data.action !== 'preview' || ctx.data.confirmed !== true || typeof ctx.data.strategyId !== 'string' ||
+        !Number.isSafeInteger(ctx.data.expectedStateRevision) || ctx.data.expectedStateRevision < 0 ||
+        !Number.isSafeInteger(ctx.data.expectedActionRevision) || ctx.data.expectedActionRevision < 0) {
+      throw new PublicError('导出历史评估告警策略预览参数无效');
+    }
+    if (!ctx.env.CLOUD?.previewExportRetentionAlertStrategy) return fail('导出历史评估告警策略预览需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.previewExportRetentionAlertStrategy(ctx.data.strategyId,
+        ctx.data.expectedStateRevision, ctx.data.expectedActionRevision));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('状态损坏') || error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-alert-strategies/apply': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || !ctx.data || typeof ctx.data !== 'object' || Array.isArray(ctx.data) ||
+        ctx.data.action !== 'apply' || ctx.data.confirmed !== true) {
+      throw new PublicError('导出历史评估告警策略应用参数无效');
+    }
+    if (!ctx.env.CLOUD?.manageExportRetentionAlertStrategyAction) return fail('导出历史评估告警策略应用需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.manageExportRetentionAlertStrategyAction(ctx.data) as Record<string, unknown>);
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突') || error.message.includes('预览已变更')) return fail(error.message, 409);
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('状态损坏') || error.message.includes('记录损坏') || error.message.includes('渠道状态')) {
+        return fail(error.message, 503);
+      }
+      throw error;
+    }
+  },
+  'GET /api/export/plans/history/retention-alert-audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseExportRetentionAuditQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportRetentionAlertAudit) return fail('导出历史评估告警审计需要云端协调器', 503);
+    try {
+      return ok({ ...await ctx.env.CLOUD.exportRetentionAlertAudit(query) });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/export/plans/history/retention-alert-audit/download': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const { format, query } = parseExportRetentionAuditExportQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.downloadExportRetentionAlertAudit) return fail('导出历史评估告警审计导出需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.downloadExportRetentionAlertAudit(query, format);
+      const response = await auditAttachment(ctx, result.text, result.contentType, result.filename);
+      response.headers.set('X-Subhub-Retention-Alert-Audit-SHA256', result.sha256);
+      response.headers.set('X-Subhub-Retention-Alert-Audit-Bytes', String(result.bytes));
+      response.headers.set('X-Subhub-Retention-Alert-Audit-Sequence', String(result.sequence));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/export/plans/history/retention-integrity/scheduler': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('保留包完整性巡检调度查询不接受查询参数');
+    if (!ctx.env.CLOUD?.exportRetentionIntegrityScheduler) return fail('保留包完整性巡检调度需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.exportRetentionIntegrityScheduler());
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-integrity/scheduler': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('保留包完整性巡检调度更新不接受查询参数');
+    if (!ctx.env.CLOUD?.configureExportRetentionIntegrityScheduler) return fail('保留包完整性巡检调度需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.configureExportRetentionIntegrityScheduler(ctx.data));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error.message.includes('状态损坏') || error.message.includes('容量超限')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-integrity/run': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || Object.keys(ctx.data).length) throw new PublicError('保留包完整性巡检运行不接受参数');
+    if (!ctx.env.CLOUD?.runExportRetentionIntegrityInspection) return fail('保留包完整性巡检需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.runExportRetentionIntegrityInspection() as Record<string, unknown>);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/export/plans/history/retention-integrity/recover': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('保留包完整性巡检租约回收不接受查询参数');
+    const action = !!ctx.data && typeof ctx.data === 'object' && !Array.isArray(ctx.data) ?
+      (ctx.data as { action?: unknown }).action : undefined;
+    if (action === 'preview') {
+      if (!ctx.env.CLOUD?.previewExportRetentionIntegrityLeaseRecovery) return fail('保留包完整性巡检租约回收需要云端协调器', 503);
+      try {
+        return ok(await ctx.env.CLOUD.previewExportRetentionIntegrityLeaseRecovery(ctx.data) as unknown as Record<string, unknown>);
+      } catch (error) {
+        if (!(error instanceof PublicError)) throw error;
+        if (error.message.includes('版本冲突') || error.message.includes('没有可回收')) {
+          return fail(error.message, 409);
+        }
+        if (error.message.includes('状态损坏') || error.message.includes('版本已达上限')) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    if (action === 'apply') {
+      if (!ctx.env.CLOUD?.applyExportRetentionIntegrityLeaseRecovery) return fail('保留包完整性巡检租约回收需要云端协调器', 503);
+      try {
+        return ok(await ctx.env.CLOUD.applyExportRetentionIntegrityLeaseRecovery(ctx.data) as unknown as Record<string, unknown>);
+      } catch (error) {
+        if (!(error instanceof PublicError)) throw error;
+        if (error.message.includes('版本冲突') || error.message.includes('租约已变更') || error.message.includes('预览已变更') ||
+            error.message.includes('没有可回收') || error.message.includes('时间无效')) {
+          return fail(error.message, 409);
+        }
+        if (error.message.includes('状态损坏') || error.message.includes('版本已达上限')) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    throw new PublicError('保留包完整性巡检租约回收命令无效');
+  },
+  'GET /api/export/plans/history/retention-integrity/history': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseExportRetentionIntegrityReportQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportRetentionIntegrityReport) return fail('保留包完整性巡检报告需要云端协调器', 503);
+    try {
+      return ok(await ctx.env.CLOUD.exportRetentionIntegrityReport(query) as unknown as Record<string, unknown>);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/export/plans/history/retention-integrity/history/download': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const { format, query } = parseExportRetentionIntegrityReportExportQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.downloadExportRetentionIntegrityReport) return fail('保留包完整性巡检报告导出需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.downloadExportRetentionIntegrityReport(query, format);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Retention-Integrity-SHA256', result.sha256);
+      response.headers.set('X-Subhub-Retention-Integrity-Bytes', String(result.bytes));
+      response.headers.set('X-Subhub-Retention-Integrity-Sequence', String(result.sequence));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'GET /api/export/plans/history/retention-evaluations': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseExportRetentionProfileQuery(ctx.url.searchParams);
@@ -1086,6 +1352,22 @@ const routes: Record<string, Handler> = {
       const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
       response.headers.set('X-Subhub-Retention-Evaluation-SHA256', await sha256(result.text));
       response.headers.set('X-Subhub-Retention-Evaluation-Bytes', String(textEncoder.encode(result.text).byteLength));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/export/plans/history/retention-evaluations/trends': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseExportRetentionEvaluationTrendQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportRetentionEvaluationTrends) return fail('导出历史评估趋势需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.exportRetentionEvaluationTrends(query);
+      if (!ctx.url.searchParams.has('format')) return ok(JSON.parse(result.text));
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Retention-Trend-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Retention-Trend-Bytes', String(textEncoder.encode(result.text).byteLength));
       return response;
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
@@ -3084,6 +3366,15 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
   'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute', 'POST /api/export/plans/history/prune',
   'POST /api/export/plans/history/retention-profiles', 'POST /api/export/plans/history/retention-evaluations/run',
+  'POST /api/export/plans/history/retention-profiles/rollback',
+  'POST /api/export/plans/history/retention-profiles/integrity',
+  'POST /api/export/plans/history/retention-alerts/batch', 'POST /api/export/plans/history/retention-alerts/rollback-preview',
+  'POST /api/export/plans/history/retention-alert-strategies',
+  'POST /api/export/plans/history/retention-alert-strategies/preview',
+  'POST /api/export/plans/history/retention-alert-strategies/apply',
+  'POST /api/export/plans/history/retention-integrity/scheduler',
+  'POST /api/export/plans/history/retention-integrity/run',
+  'POST /api/export/plans/history/retention-integrity/recover',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',

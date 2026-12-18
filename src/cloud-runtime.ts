@@ -49,9 +49,19 @@ import type { appendExportValidationStatistic, exportValidationStatistics } from
 import type { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
 import type { manageExportExecutionHistory } from './export-history-management';
 import type { evaluateExportRetentionProfiles, exportRetentionEvaluationReport, readExportRetentionProfiles,
-  updateExportRetentionProfiles } from './export-retention-profiles';
+  exportRetentionEvaluationTrends, updateExportRetentionProfiles } from './export-retention-profiles';
+import type { queryExportRetentionProfileHistory, rollbackExportRetentionProfileVersion } from './export-retention-profile-history';
 import type { applyExportRetentionProfileImport, exportRetentionProfileBundle,
-  previewExportRetentionProfileImport } from './export-retention-profile-bundles';
+  inspectExportRetentionProfileBundle, previewExportRetentionProfileImport } from './export-retention-profile-bundles';
+import type { applyExportRetentionAlertAction, previewExportRetentionAlertAction } from './export-retention-alert-actions';
+import type { ExportRetentionAuditFormat, ExportRetentionAuditQuery, exportExportRetentionAudit,
+  queryExportRetentionAudit } from './export-retention-audit';
+import type { previewExportRetentionAlertStrategy, readExportRetentionAlertStrategies,
+  updateExportRetentionAlertStrategies } from './export-retention-alert-strategies';
+import type { applyExportRetentionIntegrityLeaseRecovery, previewExportRetentionIntegrityLeaseRecovery,
+  readExportRetentionIntegrityScheduler, updateExportRetentionIntegrityScheduler } from './export-retention-integrity-scheduler';
+import type { ExportRetentionIntegrityReportQuery, exportExportRetentionIntegrityReport,
+  queryExportRetentionIntegrityReport } from './export-retention-integrity-report';
 import type { exportRuleAuditDownload, exportRuleAuditQuery, exportRuleAuditView } from './export-rule-audit';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
@@ -359,12 +369,39 @@ export interface CloudRuntime {
   recordExportExecutionHistory?(event: Parameters<typeof appendExportExecutionHistory>[1]): Promise<boolean>;
   manageExportExecutionHistory?(command: unknown): Promise<Awaited<ReturnType<typeof manageExportExecutionHistory>>['result']>;
   exportRetentionProfiles?(): Promise<ReturnType<typeof readExportRetentionProfiles>>;
+  exportRetentionProfileHistory?(query: Parameters<typeof queryExportRetentionProfileHistory>[2]):
+    Promise<ReturnType<typeof queryExportRetentionProfileHistory>>;
+  rollbackExportRetentionProfileVersion?(command: unknown): Promise<ReturnType<typeof rollbackExportRetentionProfileVersion>['result']>;
   manageExportRetentionProfiles?(command: unknown): Promise<ReturnType<typeof updateExportRetentionProfiles>['result']>;
   downloadExportRetentionProfileBundle?(): Promise<ReturnType<typeof exportRetentionProfileBundle>>;
+  inspectExportRetentionProfileBundle?(input: unknown): Promise<Awaited<ReturnType<typeof inspectExportRetentionProfileBundle>>>;
   manageExportRetentionProfileImport?(command: unknown): Promise<Awaited<ReturnType<typeof previewExportRetentionProfileImport>> |
     Awaited<ReturnType<typeof applyExportRetentionProfileImport>>['result']>;
+  manageExportRetentionAlertAction?(command: unknown): Promise<Awaited<ReturnType<typeof previewExportRetentionAlertAction>> |
+    Awaited<ReturnType<typeof applyExportRetentionAlertAction>>['result']>;
+  exportRetentionAlertStrategies?(): Promise<ReturnType<typeof readExportRetentionAlertStrategies>>;
+  manageExportRetentionAlertStrategies?(command: unknown): Promise<ReturnType<typeof updateExportRetentionAlertStrategies>['result']>;
+  exportRetentionAlertAudit?(query: ExportRetentionAuditQuery): Promise<ReturnType<typeof queryExportRetentionAudit>>;
+  downloadExportRetentionAlertAudit?(query: ExportRetentionAuditQuery, format: ExportRetentionAuditFormat):
+    Promise<Awaited<ReturnType<typeof exportExportRetentionAudit>>>;
+  previewExportRetentionAlertStrategy?(strategyId: string, expectedStateRevision: number, expectedActionRevision: number):
+    Promise<Awaited<ReturnType<typeof previewExportRetentionAlertStrategy>>>;
+  manageExportRetentionAlertStrategyAction?(command: unknown): Promise<unknown>;
+  exportRetentionIntegrityScheduler?(): Promise<ReturnType<typeof readExportRetentionIntegrityScheduler>>;
+  exportRetentionIntegrityReport?(query: ExportRetentionIntegrityReportQuery):
+    Promise<ReturnType<typeof queryExportRetentionIntegrityReport>>;
+  downloadExportRetentionIntegrityReport?(query: ExportRetentionIntegrityReportQuery, format: 'json' | 'ndjson' | 'csv'):
+    Promise<Awaited<ReturnType<typeof exportExportRetentionIntegrityReport>>>;
+  previewExportRetentionIntegrityLeaseRecovery?(command: unknown):
+    Promise<Awaited<ReturnType<typeof previewExportRetentionIntegrityLeaseRecovery>>>;
+  applyExportRetentionIntegrityLeaseRecovery?(command: unknown):
+    Promise<Awaited<ReturnType<typeof applyExportRetentionIntegrityLeaseRecovery>>['result']>;
+  configureExportRetentionIntegrityScheduler?(command: unknown): Promise<ReturnType<typeof updateExportRetentionIntegrityScheduler>['result']>;
+  runExportRetentionIntegrityInspection?(): Promise<unknown>;
   exportRetentionEvaluations?(query: Parameters<typeof exportRetentionEvaluationReport>[1]):
     Promise<ReturnType<typeof exportRetentionEvaluationReport>>;
+  exportRetentionEvaluationTrends?(query: Parameters<typeof exportRetentionEvaluationTrends>[1]):
+    Promise<ReturnType<typeof exportRetentionEvaluationTrends>>;
   evaluateExportRetentionProfiles?(): Promise<ReturnType<typeof evaluateExportRetentionProfiles>['result']>;
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
