@@ -17,6 +17,7 @@ class Element {
   setAttribute(key, value) { this.attributes[key] = String(value); }
   getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(name, callback) { this.events[name] = callback; }
+  click() { this.clicked = true; this.events.click?.(); }
   querySelector(selector) {
     const value = selector.match(/data-layout-move="([^"]+)"/)?.[1];
     const all = this.children.flatMap(child => [child, ...child.children.flatMap(grandchild => [grandchild, ...grandchild.children])]);
@@ -28,14 +29,16 @@ class Element {
   getBoundingClientRect() { return { top: 0, height: 100 }; }
   remove() {}
 }
-function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard = null, fixedNow = null) {
+function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard = null, fixedNow = null, browser = {}) {
   const values = new Map(initialStorage);
   let blockedStorageKey = '';
   const clock = fixedNow === null ? {} : { Date: class extends Date { static now() { return fixedNow; } } };
   const document = { activeElement: null };
   const context = { globalThis: null, SubHubI18n: { getLang }, ...clock, ...(clipboard ? { navigator: { clipboard } } : {}),
     localStorage: { getItem: key => values.get(key) ?? null, setItem(key, value) { if (blockedStorageKey === key) throw new Error('blocked'); values.set(key, String(value)); }, removeItem: key => values.delete(key) },
-    document: { ...document, createElement: tag => new Element(tag), createElementNS: () => new Element('svg') } };
+    document: { ...document, createElement: tag => {
+      const element = new Element(tag); browser.onElement?.(element); return element;
+    }, createElementNS: () => new Element('svg') }, ...browser };
   context.globalThis = context;
   activeDocument = context.document;
   runInNewContext(qualitySource, context);
@@ -43,7 +46,8 @@ function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard 
   return { ...context.SubHubPanelDashboardV2, storage: values, document: context.document,
     blockStorageKey: key => { blockedStorageKey = key; } };
 }
-const now = Date.parse('2026-12-12T12:00:00Z');
+const now = Date.UTC(2026, 11, 12, 12);
+const utcDay = offset => new Date(now + offset * 86400000).toISOString().slice(0, 10);
 const walk = element => [element.textContent, ...element.children.map(walk)].join(' ');
 const allElements = element => [element, ...(element.children || []).flatMap(allElements)];
 const layoutProfileControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardLayoutProfile === action);
@@ -217,19 +221,19 @@ test('dashboard reloads local scope on return and as pending node and source lis
 test('seven-day dashboard evidence excludes skipped, invalid, future and out-of-window history', () => {
   const api = fixture();
   const data = api.analyze([{ history: [
-    { t: '2026-12-06T00:00:00Z', ok: 1 },
-    { t: '2026-12-12T11:00:00Z', ok: 0 },
-    { t: '2026-12-12T11:30:00Z', ok: 1 },
-    { t: '2026-12-12T13:00:00Z', ok: 0 },
-    { t: '2026-12-05T23:59:59Z', ok: 0 },
-    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'dns' },
-    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'udp_unsupported' },
-    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'platform_restricted' },
+    { t: `${utcDay(-6)}T00:00:00Z`, ok: 1 },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0 },
+    { t: `${utcDay(0)}T11:30:00Z`, ok: 1 },
+    { t: `${utcDay(0)}T13:00:00Z`, ok: 0 },
+    { t: `${utcDay(-7)}T23:59:59Z`, ok: 0 },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0, reason: 'dns' },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0, reason: 'udp_unsupported' },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0, reason: 'platform_restricted' },
     { t: 'bad', ok: 0 },
-    { t: '2026-12-12T11:00:00Z', ok: false },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: false },
   ] }], [], now);
   assert.equal(data.recentTrend.length, 7);
-  assert.equal(data.recentTrend[0].day, '2026-12-06');
+  assert.equal(data.recentTrend[0].day, utcDay(-6));
   assert.equal(data.recentTrend[0].samples, 1);
   assert.equal(data.recentTrend[6].samples, 2);
   assert.equal(data.recentTrend[6].failures, 1);
@@ -247,16 +251,16 @@ test('rare failures remain visible on cards, daily evidence and the distribution
   const api = fixture();
   api.bind({ authorized: () => true });
   const root = api.mount(new Element());
-  const checked = '2026-12-11T23:00:00Z';
+  const checked = `${utcDay(-1)}T23:00:00Z`;
   const healthy = { source: 'manual', status: 'alive', last_check: checked, latency_ms: 20, history: [{ t: checked, ok: 1 }] };
   const failed = { source: 'text', status: 'dead', last_check: checked, history: [{ t: checked, ok: 0 }] };
   api.render(api.analyze([...Array(2000).fill(healthy), failed], [], now));
   const output = walk(root);
   assert.match(output, /可用率 >99\.9% 2000 存活/);
   assert.match(output, /7 日测活失败率 <0\.1% 1 \/ 2001/);
-  assert.match(output, /最近完整 UTC 日 2026-12-11：1 \/ 2001 次失败 · <0\.1%/);
-  assert.match(output, /样本日失败比例最高：2026-12-11 · 1 \/ 2001 · <0\.1%/);
-  assert.match(output, /2026-12-11 1 \/ 2001 · <0\.1%/);
+  assert.match(output, new RegExp(`最近完整 UTC 日 ${utcDay(-1)}：1 / 2001 次失败 · <0\\.1%`));
+  assert.match(output, new RegExp(`样本日失败比例最高：${utcDay(-1)} · 1 / 2001 · <0\\.1%`));
+  assert.match(output, new RegExp(`${utcDay(-1)} 1 / 2001 · <0\\.1%`));
   assert.match(output, /较差: 1 \/ 2001 · <0\.1%/);
   assert.match(output, /手动添加: 2000 \/ 2001 · >99\.9%/);
   const failureCard = () => root.children[4].children[0].children[1].children.find(card => card.children[0].textContent === '7 日测活失败率');
@@ -1324,36 +1328,38 @@ test('dashboard marks a missing seven-day probe window unknown rather than zero 
 test('dashboard separates the latest complete UTC day from today partial evidence', () => {
   const api = fixture();
   const data = api.analyze([{ history: [
-    { t: '2026-12-11T01:00:00Z', ok: 0 },
-    { t: '2026-12-11T02:00:00Z', ok: 1 },
-    { t: '2026-12-12T11:00:00Z', ok: 0 },
+    { t: `${utcDay(-1)}T01:00:00Z`, ok: 0 },
+    { t: `${utcDay(-1)}T02:00:00Z`, ok: 1 },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0 },
   ] }], [], now);
   assert.deepEqual(JSON.parse(JSON.stringify(data.latestCompleteEvidence)), {
-    day: '2026-12-11', samples: 2, failures: 1, failureRate: 50,
+    day: utcDay(-1), samples: 2, failures: 1, failureRate: 50,
   });
 
   const parent = new Element();
   api.bind({ authorized: () => true, getNodes: () => [{ history: [] }], getSubs: () => [] });
   api.mount(parent);
   api.render(api.analyze([{ history: [] }], [], now));
-  assert.match(walk(parent), /最近完整 UTC 日 2026-12-11：无有效样本/);
+  assert.ok(walk(parent).includes(`最近完整 UTC 日 ${utcDay(-1)}：无有效样本`));
 });
 
 test('dashboard summarizes the highest sampled-day failure share with its sample limit', () => {
-  const api = fixture(() => 'zh-CN', new Map(), null, Date.parse('2026-12-12T12:00:00Z')); const parent = new Element();
+  const clock = Date.UTC(2026, 11, 12, 12);
+  const dayAt = offset => new Date(clock + offset * 86400000).toISOString().slice(0, 10);
+  const api = fixture(() => 'zh-CN', new Map(), null, clock); const parent = new Element();
   const nodes = [{ history: [
-    { t: '2026-12-10T01:00:00Z', ok: 0 }, { t: '2026-12-10T02:00:00Z', ok: 1 },
-    { t: '2026-12-11T01:00:00Z', ok: 0 }, { t: '2026-12-12T01:00:00Z', ok: 1 },
+    { t: `${dayAt(-2)}T01:00:00Z`, ok: 0 }, { t: `${dayAt(-2)}T02:00:00Z`, ok: 1 },
+    { t: `${dayAt(-1)}T01:00:00Z`, ok: 0 }, { t: `${dayAt(0)}T01:00:00Z`, ok: 1 },
   ] }];
   api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
   api.mount(parent);
-  assert.match(walk(parent), /样本日失败比例最高：2026-12-11 · 1 \/ 1 · 100%/);
+  assert.ok(walk(parent).includes(`样本日失败比例最高：${dayAt(-1)} · 1 / 1 · 100%`));
   assert.match(walk(parent), /样本有限，不代表 SLA/);
 });
 
 test('dashboard peak trend summary stays honest for all-success and unsampled windows', () => {
-  const api = fixture();
-  const root = new Element(); let nodes = [{ history: [{ t: '2026-12-12T01:00:00Z', ok: 1 }] }];
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  const root = new Element(); let nodes = [{ history: [{ t: `${utcDay(-1)}T01:00:00Z`, ok: 1 }] }];
   api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
   api.mount(root);
   assert.match(walk(root), /有样本日期均未记录失败/);
@@ -1362,9 +1368,9 @@ test('dashboard peak trend summary stays honest for all-success and unsampled wi
 });
 
 test('dashboard trend exposes a metric switch and per-day expandable evidence', () => {
-  const api = fixture(); const parent = new Element();
+  const api = fixture(() => 'zh-CN', new Map(), null, now); const parent = new Element();
   api.bind({ authorized: () => true, getNodes: () => [{ history: [
-    { t: '2026-12-11T01:00:00Z', ok: 0 }, { t: '2026-12-11T02:00:00Z', ok: 1 },
+    { t: `${utcDay(-1)}T01:00:00Z`, ok: 0 }, { t: `${utcDay(-1)}T02:00:00Z`, ok: 1 },
   ] }], getSubs: () => [] });
   const root = api.mount(parent);
   const output = walk(root);
@@ -1378,6 +1384,133 @@ test('dashboard trend exposes a metric switch and per-day expandable evidence', 
   const all = node => [node, ...(node.children || []).flatMap(all)];
   const details = all(trend).find(item => item.className === 'panel-dashboard-v2-trend-detail');
   assert.ok(details);
+});
+
+test('dashboard groups daily sample density per node without retaining identities', () => {
+  const api = fixture();
+  const selectedDay = utcDay(-2);
+  const history = (count, failedAt = -1) => Array.from({ length: count }, (_, index) => ({
+    t: `${selectedDay}T${String(index + 1).padStart(2, '0')}:00:00Z`, ok: index === failedAt ? 0 : 1,
+  }));
+  const data = api.analyze([
+    { id: 'PRIVATE_SPARSE', history: history(1) },
+    { id: 'PRIVATE_STEADY', history: history(3, 0) },
+    { id: 'PRIVATE_DENSE', history: history(6, 5) },
+  ], [], now);
+  const day = data.recentTrend.find(item => item.day === selectedDay);
+  assert.deepEqual(JSON.parse(JSON.stringify(day)), {
+    day: selectedDay, samples: 10, failures: 2, measuredNodes: 3, sparseNodes: 1, steadyNodes: 1, denseNodes: 1,
+    maxSamplesPerNode: 6, medianSamplesPerNode: 3, meanSamplesPerNode: 3.3,
+  });
+  assert.doesNotMatch(JSON.stringify(day), /PRIVATE/);
+});
+
+test('dashboard complete-day comparison handles coverage, missing evidence and accessible controls', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now); const parent = new Element();
+  const baseDay = utcDay(-3), targetDay = utcDay(-2);
+  const nodes = [
+    { id: 'PRIVATE_ONE', history: [
+      { t: `${baseDay}T01:00:00Z`, ok: 0 },
+      { t: `${targetDay}T01:00:00Z`, ok: 0 }, { t: `${targetDay}T02:00:00Z`, ok: 1 }, { t: `${targetDay}T03:00:00Z`, ok: 1 },
+    ] },
+    { id: 'PRIVATE_TWO', history: [{ t: `${targetDay}T01:00:00Z`, ok: 1 }] },
+  ];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  const root = api.mount(parent);
+  const all = node => [node, ...(node.children || []).flatMap(all)];
+  const controls = all(root).filter(item => item.dataset?.dashboardEvidenceCompare);
+  const baseline = controls.find(item => item.dataset.dashboardEvidenceCompare === 'baseline');
+  const target = controls.find(item => item.dataset.dashboardEvidenceCompare === 'target');
+  assert.ok(baseline && target);
+  assert.equal(baseline.getAttribute('aria-label'), '基准日');
+  assert.equal(target.getAttribute('aria-label'), '目标日');
+  baseline.value = baseDay; target.value = targetDay;
+  target.events.change();
+  let output = walk(root);
+  assert.match(output, /失败比例变化：-75\.0 个百分点/);
+  assert.match(output, /1 \/ 2 个节点有样本/);
+  assert.match(output, /1–2 次: 1 · 3–5 次: 1 · 6 次以上: 0/);
+  assert.doesNotMatch(output, /PRIVATE/);
+  const status = all(root).find(item => item.className === 'panel-dashboard-v2-evidence-comparison-status');
+  assert.equal(status.getAttribute('aria-live'), 'polite');
+  assert.equal(status.getAttribute('role'), 'status');
+
+  baseline.value = utcDay(-4); target.value = targetDay;
+  baseline.events.change();
+  assert.match(status.textContent, /没有有效样本；缺测不按 0 计算/);
+  assert.doesNotMatch(status.textContent, /百分点/);
+
+  const metric = all(root).find(item => item.getAttribute('aria-label') === '选择趋势图指标');
+  metric.value = 'nodes'; metric.events.change();
+  const trend = all(root).find(item => item.className === 'panel-dashboard-v2-trend');
+  const targetRow = trend.children.find(item => item.getAttribute('aria-label')?.startsWith(targetDay));
+  assert.match(targetRow.getAttribute('aria-label'), /2 \/ 2 个节点/);
+  const toggle = targetRow.children.find(item => item.tagName === 'button');
+  const detail = targetRow.children.find(item => item.className === 'panel-dashboard-v2-trend-detail');
+  assert.equal(toggle.getAttribute('aria-controls'), detail.id);
+  toggle.events.click();
+  assert.equal(detail.hidden, false);
+  assert.match(walk(detail), /样本密度用于描述覆盖/);
+});
+
+test('dashboard exports bounded aggregate day comparisons and refuses an unauthorized download', () => {
+  const downloads = [], links = [];
+  const browser = {
+    Blob: class { constructor(parts, options) { this.parts = parts; this.options = options; } },
+    URL: {
+      createObjectURL(blob) { downloads.push(blob); return `blob:test-${downloads.length}`; },
+      revokeObjectURL() {},
+    },
+    setTimeout(callback) { callback(); },
+    onElement(element) { if (element.tagName === 'a') links.push(element); },
+  };
+  const api = fixture(() => 'zh-CN', new Map(), null, now, browser); const parent = new Element();
+  const baselineDay = utcDay(-3), targetDay = utcDay(-2);
+  let epoch = 4;
+  api.bind({ authorized: () => true, epoch: () => epoch, getNodes: () => [{ id: 'PRIVATE_EXPORT_NODE', history: [
+    { t: `${baselineDay}T01:00:00Z`, ok: 0 }, { t: `${targetDay}T01:00:00Z`, ok: 1 },
+  ] }], getSubs: () => [] });
+  const root = api.mount(parent);
+  const all = node => [node, ...(node.children || []).flatMap(all)];
+  const selects = all(root).filter(item => item.dataset?.dashboardEvidenceCompare);
+  const baseline = selects.find(item => item.dataset.dashboardEvidenceCompare === 'baseline');
+  const target = selects.find(item => item.dataset.dashboardEvidenceCompare === 'target');
+  baseline.value = baselineDay; target.value = targetDay; target.events.change();
+  const jsonButton = all(root).find(item => item.dataset?.dashboardEvidenceExport === 'json');
+  const csvButton = all(root).find(item => item.dataset?.dashboardEvidenceExport === 'csv');
+  assert.equal(jsonButton.disabled, false);
+  assert.equal(jsonButton.events.click(), true);
+  assert.equal(downloads[0].options.type, 'application/json;charset=utf-8');
+  const report = JSON.parse(downloads[0].parts.join(''));
+  assert.equal(report.schema, 'subhub.dashboard-evidence-comparison.v1');
+  assert.equal(report.comparison.baseline.failure_rate_percent, 100);
+  assert.equal(report.comparison.target.failure_rate_percent, 0);
+  assert.equal(report.comparison.target.sample_status, 'sampled');
+  assert.deepEqual(JSON.parse(JSON.stringify(report.comparison.delta_target_minus_baseline)), {
+    samples: 0, failures: -1, failure_rate_percentage_points: -100, measured_nodes: 0, node_coverage_percentage_points: 0,
+    nodes_with_1_to_2_samples: 0, nodes_with_3_to_5_samples: 0, nodes_with_6_or_more_samples: 0, maximum_samples_per_node: 0,
+    mean_samples_per_measured_node: 0, median_samples_per_measured_node: 0,
+  });
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE/);
+  assert.equal(links[0].clicked, true);
+  assert.match(links[0].download, new RegExp(`${baselineDay}-${targetDay}\\.json$`));
+
+  csvButton.events.click();
+  const csv = downloads[1].parts.join('');
+  assert.equal(downloads[1].options.type, 'text/csv;charset=utf-8');
+  assert.ok(csv.includes('"metric","baseline","target","target_minus_baseline"'));
+  assert.ok(csv.includes(`"day_utc","${baselineDay}","${targetDay}",""`));
+  assert.ok(csv.includes('"node_coverage_percent","100","100","0"'));
+  assert.ok(csv.includes('"failure_rate_percent","100","0","-100"'), csv);
+  assert.doesNotMatch(csv, /PRIVATE/);
+  assert.equal(links[1].clicked, true);
+
+  const status = all(root).find(item => item.className === 'panel-dashboard-v2-evidence-comparison-status');
+  epoch++;
+  api.bind({ authorized: () => true, epoch: () => epoch });
+  jsonButton.events.click();
+  assert.match(status.textContent, /登录状态已变化；未生成报告/);
+  assert.equal(downloads.length, 2);
 });
 
 test('dashboard reports truncation and bounds history work to the same last 14 entries as quality', () => {
