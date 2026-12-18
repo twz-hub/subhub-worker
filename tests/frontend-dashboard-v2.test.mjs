@@ -34,7 +34,10 @@ function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard 
   let blockedStorageKey = '';
   const clock = fixedNow === null ? {} : { Date: class extends Date { static now() { return fixedNow; } } };
   const document = { activeElement: null };
-  const context = { globalThis: null, SubHubI18n: { getLang }, ...clock, ...(clipboard ? { navigator: { clipboard } } : {}),
+  const context = { globalThis: null, SubHubI18n: { getLang }, ...clock, navigator: {
+    locks: { request(_name, _options, callback) { try { return Promise.resolve(callback()); } catch (error) { return Promise.reject(error); } } },
+    ...(clipboard ? { clipboard } : {}),
+  },
     localStorage: { getItem: key => values.get(key) ?? null, setItem(key, value) { if (blockedStorageKey === key) throw new Error('blocked'); values.set(key, String(value)); }, removeItem: key => values.delete(key) },
     document: { ...document, createElement: tag => {
       const element = new Element(tag); browser.onElement?.(element); return element;
@@ -54,6 +57,7 @@ const layoutProfileControl = (root, action) => allElements(root).find(item => it
 const layoutProfileBatchControl = (root, name) => allElements(root).find(item =>
   item.dataset?.dashboardLayoutProfile === 'batch-item' && item.dataset.dashboardLayoutProfileName === name);
 const layoutHistoryControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardLayoutProfile === `history-${action}`);
+const aggregateSnapshotControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardAggregateSnapshot === action);
 
 test('empty dashboard is bounded and explicitly unknown', () => {
   const api = fixture();
@@ -1693,4 +1697,162 @@ test('average score card shows rated nodes over the summarized-node denominator 
   assert.match(walk(parent), /平均评分 \d+ \/ 100 1 \/ 2 个当前汇总节点有评分/);
   language = 'en'; api.update();
   assert.match(walk(parent), /Average score \d+ \/ 100 1 \/ 2 currently summarized nodes rated/);
+});
+
+test('dashboard aggregate snapshots are explicit, allowlisted, account-scoped and compare unknown values safely', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  const state = {
+    user: 'alice', nodes: [{ id: 'PRIVATE_NODE', host: 'private.example', status: 'alive', history: [{ t: `${utcDay(-1)}T10:00:00Z`, ok: 1 }] }],
+    sources: [{ name: 'PRIVATE_SOURCE', url: 'https://secret.invalid/credential', last_sync: new Date(now).toISOString() }],
+  };
+  api.bind({ authorized: () => true, getUser: () => state.user, getNodes: () => state.nodes, getSubs: () => state.sources });
+  const root = api.mount(new Element());
+  const save = aggregateSnapshotControl(root, 'save');
+  const key = user => `subhub_dashboard_aggregate_snapshots_v1:${user}`;
+  assert.equal(save.disabled, false);
+  assert.equal(api.storage.has(key('alice')), false, 'mount and render never capture automatically');
+  save.events.click();
+  let raw = api.storage.get(key('alice'));
+  let archive = JSON.parse(raw);
+  assert.equal(archive.schema, 'subhub.dashboard-aggregate-snapshots.v1');
+  assert.equal(archive.snapshots.length, 1);
+  assert.deepEqual(Object.keys(archive.snapshots[0]).sort(), ['capturedAt', 'id', 'metrics', 'scope']);
+  assert.equal(archive.snapshots[0].scope, 'all-loaded-unfiltered');
+  assert.equal(archive.snapshots[0].metrics.evidence.latestComplete.day, utcDay(-1));
+  assert.doesNotMatch(raw, /alice|PRIVATE_NODE|private\.example|PRIVATE_SOURCE|secret\.invalid|credential/);
+
+  state.nodes = [{ id: 'SECOND_PRIVATE_NODE', status: 'dead' }];
+  state.sources = [{ name: 'SECOND_PRIVATE_SOURCE' }];
+  save.events.click();
+  archive = JSON.parse(api.storage.get(key('alice')));
+  assert.equal(archive.snapshots.length, 2);
+  assert.equal(archive.snapshots[1].metrics.evidence.failureRate, null);
+  assert.equal(archive.snapshots[1].metrics.evidence.latestComplete.failureRate, null);
+  const aliceRaw = api.storage.get(key('alice'));
+  const baseline = aggregateSnapshotControl(root, 'baseline');
+  const target = aggregateSnapshotControl(root, 'target');
+  assert.notEqual(baseline.value, target.value);
+  assert.equal(aggregateSnapshotControl(root, 'compare').disabled, false);
+  aggregateSnapshotControl(root, 'compare').events.click();
+  const comparison = aggregateSnapshotControl(root, 'comparison');
+  assert.match(walk(comparison), /两个本机汇总快照的目标减基准差异/);
+  assert.match(walk(comparison), /缺少数据，不可比较/);
+  assert.match(walk(comparison), /未知/);
+  assert.doesNotMatch(walk(comparison), /PRIVATE_NODE|PRIVATE_SOURCE|secret\.invalid/);
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /这不是|只描述两次观察/);
+  const changedBaseline = aggregateSnapshotControl(root, 'baseline');
+  changedBaseline.value = target.value;
+  changedBaseline.events.change();
+  assert.doesNotMatch(walk(comparison), /目标减基准差异/);
+  assert.equal(aggregateSnapshotControl(root, 'compare').disabled, true, 'the same saved observation cannot be compared with itself');
+
+  state.user = 'bob'; api.update();
+  assert.equal(aggregateSnapshotControl(root, 'list').children.length, 1, 'Bob cannot see Alice’s archived snapshots');
+  aggregateSnapshotControl(root, 'save').events.click();
+  assert.equal(JSON.parse(api.storage.get(key('bob'))).snapshots.length, 1);
+  assert.equal(api.storage.get(key('alice')), aliceRaw, 'Bob’s save leaves Alice’s archive unchanged');
+  state.user = 'alice'; api.bind({ authorized: () => false, getUser: () => state.user }); api.update();
+  save.events.click();
+  assert.equal(api.storage.get(key('alice')), aliceRaw, 'a stale control event after revocation cannot write');
+});
+
+test('dashboard aggregate snapshot saving rejects filtered, unloaded, truncated, corrupt and oversized scopes', () => {
+  const key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const createDashboard = (overrides = {}, storage = new Map()) => {
+    const api = fixture(() => 'zh-CN', storage, null, now);
+    api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}], ...overrides });
+    const root = api.mount(new Element());
+    return { api, root, save: aggregateSnapshotControl(root, 'save') };
+  };
+  const filtered = createDashboard({ filtered: () => true });
+  assert.equal(filtered.save.disabled, true);
+  filtered.save.events.click();
+  assert.equal(filtered.api.storage.has(key), false);
+  assert.match(aggregateSnapshotControl(filtered.root, 'status').textContent, /筛选/);
+
+  const unloaded = createDashboard({ getNodes: () => null });
+  assert.equal(unloaded.save.disabled, true);
+  unloaded.save.events.click();
+  assert.equal(unloaded.api.storage.has(key), false);
+
+  const truncated = createDashboard({ getNodes: () => Array.from({ length: 5001 }, () => ({ status: 'unknown' })) });
+  assert.equal(truncated.save.disabled, true);
+  truncated.save.events.click();
+  assert.equal(truncated.api.storage.has(key), false);
+
+  for (const invalid of ['{broken', 'x'.repeat(16385)]) {
+    const storage = new Map([[key, invalid]]);
+    const protectedArchive = createDashboard({}, storage);
+    assert.equal(protectedArchive.save.disabled, true);
+    assert.equal(aggregateSnapshotControl(protectedArchive.root, 'compare').disabled, true);
+    protectedArchive.save.events.click();
+    assert.equal(protectedArchive.api.storage.get(key), invalid, 'invalid or over-limit archive bytes remain untouched');
+    assert.match(aggregateSnapshotControl(protectedArchive.root, 'status').textContent, /损坏|超限|受保护/);
+  }
+
+  const validApi = fixture(() => 'zh-CN', new Map(), null, now);
+  validApi.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const validRoot = validApi.mount(new Element());
+  for (let index = 0; index < 6; index++) aggregateSnapshotControl(validRoot, 'save').events.click();
+  const oversizedCountArchive = JSON.parse(validApi.storage.get(key));
+  const seventh = structuredClone(oversizedCountArchive.snapshots.at(-1));
+  seventh.id = `${seventh.capturedAt}#99`;
+  oversizedCountArchive.snapshots.push(seventh);
+  const sevenItemRaw = JSON.stringify(oversizedCountArchive);
+  const tooMany = createDashboard({}, new Map([[key, sevenItemRaw]]));
+  assert.equal(tooMany.save.disabled, true);
+  tooMany.save.events.click();
+  assert.equal(tooMany.api.storage.get(key), sevenItemRaw, 'an over-count archive is never truncated or overwritten');
+});
+
+test('dashboard aggregate snapshot archive keeps only six observations and clear requires confirmation', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'unknown' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), save = aggregateSnapshotControl(root, 'save');
+  for (let index = 0; index < 7; index++) save.events.click();
+  const key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const archive = JSON.parse(api.storage.get(key));
+  assert.equal(archive.snapshots.length, 6);
+  assert.equal(archive.snapshots[0].id, `${new Date(now).toISOString()}#2`);
+  assert.equal(archive.snapshots.at(-1).id, `${new Date(now).toISOString()}#7`);
+  const clear = aggregateSnapshotControl(root, 'clear');
+  const before = api.storage.get(key);
+  clear.events.click();
+  assert.equal(api.storage.get(key), before, 'first clear activation is preview only');
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /将清除本账号的 6 个/);
+  clear.events.click();
+  assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, 0);
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /已清除本账号/);
+});
+
+test('dashboard aggregate snapshot actions reload an externally changed archive instead of overwriting it', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), save = aggregateSnapshotControl(root, 'save');
+  save.events.click();
+  const key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const externalRaw = ` ${api.storage.get(key)}`;
+  api.storage.set(key, externalRaw);
+  save.events.click();
+  assert.equal(api.storage.get(key), externalRaw, 'the stale save does not replace data from another tab');
+  assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, 1);
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /另一标签页更新|another tab updated/i);
+});
+
+test('dashboard aggregate snapshot writes fail closed without cross-tab locks or storage confirmation', () => {
+  const noLock = fixture(() => 'zh-CN', new Map(), null, now, { navigator: {} });
+  noLock.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const noLockRoot = noLock.mount(new Element());
+  assert.equal(aggregateSnapshotControl(noLockRoot, 'save').disabled, true);
+  aggregateSnapshotControl(noLockRoot, 'save').events.click();
+  assert.equal(noLock.storage.has('subhub_dashboard_aggregate_snapshots_v1:alice'), false);
+
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  api.blockStorageKey(key);
+  aggregateSnapshotControl(root, 'save').events.click();
+  assert.equal(api.storage.has(key), false);
+  assert.equal(aggregateSnapshotControl(root, 'save').disabled, true);
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /保护|安全保存/);
 });

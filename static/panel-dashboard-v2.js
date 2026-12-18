@@ -12,11 +12,15 @@
   let profileUndo, profileRedo, profileVersionList, profileVersionCompareList, profileVersionPreviewButton, profileVersionCompareButton, profileVersionRestoreButton;
   let profileHistoryPanel, profileHistoryList, profileHistoryStatus, profileHistoryPointButtons = new Map();
   let profilePreview, profilePreviewSummary, profilePreviewList;
+  let aggregateSnapshotPanel, aggregateSnapshotStatus, aggregateSnapshotSave, aggregateSnapshotClear;
+  let aggregateSnapshotBaseline, aggregateSnapshotTarget, aggregateSnapshotCompare, aggregateSnapshotList, aggregateSnapshotOutput;
   let profilePreviewTitle;
   let profileOwner = null, profileSnapshot, profileEntries = [], selectedProfileName = '', pendingProfileDelete = '', pendingProfileBatchDelete = '', profileWriteBlocked = false;
   let selectedBatchProfiles = new Set(), profileBatchInputs = new Map();
   let profileHistorySnapshot, profileHistory = { undo: [], redo: [] }, profileHistoryBlocked = false, stagedProfileImport = null;
   let selectedProfileVersionPreview = false, selectedProfileVersionComparison = false, profileFileReadToken = 0, keyboardReorder = null;
+  let aggregateSnapshotOwner = null, aggregateSnapshotRaw, aggregateSnapshots = [], aggregateSnapshotWriteBlocked = false;
+  let aggregateSnapshotMessage = '', aggregateSnapshotClearPending = '', aggregateSnapshotBaselineId = '', aggregateSnapshotTargetId = '';
   const layoutKey = 'subhub_dashboard_layout_v1';
   const layoutProfileKey = 'subhub_dashboard_layout_profiles_v1:';
   const layoutProfileSchema = 'subhub.dashboard-layout-profiles.v3';
@@ -27,6 +31,8 @@
   const layoutHistoryKey = 'subhub_dashboard_layout_history_v1:';
   const layoutHistorySchema = 'subhub.dashboard-layout-history.v2';
   const previousLayoutHistorySchema = 'subhub.dashboard-layout-history.v1';
+  const aggregateSnapshotKey = 'subhub_dashboard_aggregate_snapshots_v1:';
+  const aggregateSnapshotSchema = 'subhub.dashboard-aggregate-snapshots.v1';
   const layoutProfileLimit = 8;
   const layoutProfileNameLimit = 32;
   const layoutProfileTagLimit = 6;
@@ -35,6 +41,8 @@
   const layoutProfileStorageByteLimit = 16384;
   const layoutProfileVersionLimit = 5;
   const layoutHistoryLimit = 5;
+  const aggregateSnapshotLimit = 6;
+  const aggregateSnapshotStorageByteLimit = 16384;
   const defaultWidgetOrder = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
   const widgetLabels = {
     'scope-nodes': ['节点范围', 'Node scope'], 'scope-sources': ['来源范围', 'Source scope'], empty: ['空状态', 'Empty state'],
@@ -2154,6 +2162,7 @@
 
   function render(data, filtered = false) {
     if (!content) return;
+    renderAggregateSnapshotPanel(data, filtered);
     if (keyboardReorder) cancelKeyboardReorder();
     const activeElement = document.activeElement;
     const activeWidget = [...content.children].find(widget => widget.contains?.(activeElement));
@@ -2246,6 +2255,524 @@
     return copied;
   }
 
+  function aggregateSnapshotOwnerKey(owner) { return owner ? aggregateSnapshotKey + owner : null; }
+  function hasExactKeys(value, keys) {
+    return record(value) && Object.keys(value).sort().join(',') === keys.slice().sort().join(',');
+  }
+  function validAggregateSnapshotRate(value, numerator, denominator) {
+    if (denominator === 0) return value === null;
+    return finite(value) && value >= 0 && value <= 100 && value === Math.round(numerator / denominator * 1000) / 10;
+  }
+  function validAggregateSnapshot(snapshot) {
+    if (!hasExactKeys(snapshot, ['id', 'capturedAt', 'scope', 'metrics']) || typeof snapshot.id !== 'string' ||
+        typeof snapshot.capturedAt !== 'string' || snapshot.scope !== 'all-loaded-unfiltered') return false;
+    const capturedTime = Date.parse(snapshot.capturedAt);
+    if (!Number.isFinite(capturedTime) || new Date(capturedTime).toISOString() !== snapshot.capturedAt ||
+        !snapshot.id.startsWith(snapshot.capturedAt + '#')) return false;
+    const sequence = snapshot.id.slice(snapshot.capturedAt.length + 1);
+    if (!/^[1-9]\d{0,5}$/.test(sequence)) return false;
+    const metrics = snapshot.metrics;
+    const metricKeys = ['nodes', 'alive', 'dead', 'unknown', 'availability', 'stale', 'scored', 'averageScore', 'distribution',
+      'evidence', 'sources', 'sourceFresh', 'sourceStale', 'quotaKnown', 'quotaExhausted', 'remaining'];
+    if (!hasExactKeys(metrics, metricKeys)) return false;
+    if (![metrics.nodes, metrics.alive, metrics.dead, metrics.unknown, metrics.stale, metrics.scored].every(integer) || metrics.nodes > 5000 ||
+        metrics.alive + metrics.dead + metrics.unknown !== metrics.nodes || metrics.stale > metrics.nodes || metrics.scored > metrics.nodes ||
+        (metrics.availability !== null && (!finite(metrics.availability) || metrics.availability < 0 || metrics.availability > 100)) ||
+        metrics.availability !== (metrics.alive + metrics.dead ? Math.round(metrics.alive / (metrics.alive + metrics.dead) * 1000) / 10 : null) ||
+        (metrics.averageScore !== null && (!integer(metrics.averageScore) || metrics.averageScore > 100)) ||
+        ((metrics.scored === 0) !== (metrics.averageScore === null))) return false;
+    if (!hasExactKeys(metrics.distribution, grades) || grades.some(grade => !integer(metrics.distribution[grade])) ||
+        grades.reduce((sum, grade) => sum + metrics.distribution[grade], 0) !== metrics.nodes ||
+        metrics.scored !== metrics.nodes - metrics.distribution.unknown) return false;
+    const evidence = metrics.evidence;
+    const evidenceKeys = ['days', 'completeDays', 'sampledDays', 'samples', 'failures', 'failureRate', 'latestComplete'];
+    if (!hasExactKeys(evidence, evidenceKeys) || evidence.days !== 7 || !integer(evidence.completeDays) || evidence.completeDays > 6 ||
+        !integer(evidence.sampledDays) || evidence.sampledDays > 7 || evidence.sampledDays < evidence.completeDays ||
+        evidence.sampledDays > evidence.completeDays + 1 || !integer(evidence.samples) || evidence.samples > 70000 ||
+        !integer(evidence.failures) || evidence.failures > evidence.samples ||
+        (evidence.samples === 0 && (evidence.sampledDays !== 0 || evidence.completeDays !== 0)) ||
+        !validAggregateSnapshotRate(evidence.failureRate, evidence.failures, evidence.samples)) return false;
+    const latest = evidence.latestComplete;
+    if (!hasExactKeys(latest, ['day', 'samples', 'failures', 'failureRate']) || typeof latest.day !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(latest.day) || !Number.isFinite(Date.parse(latest.day + 'T00:00:00.000Z')) ||
+        new Date(Date.parse(latest.day + 'T00:00:00.000Z')).toISOString().slice(0, 10) !== latest.day ||
+        latest.day !== new Date(capturedTime - DAY).toISOString().slice(0, 10) ||
+        !integer(latest.samples) || latest.samples > evidence.samples || !integer(latest.failures) || latest.failures > latest.samples ||
+        latest.failures > evidence.failures || (latest.samples > 0 && evidence.completeDays === 0) ||
+        !validAggregateSnapshotRate(latest.failureRate, latest.failures, latest.samples)) return false;
+    if (![metrics.sources, metrics.sourceFresh, metrics.sourceStale, metrics.quotaKnown, metrics.quotaExhausted].every(integer) ||
+        metrics.sources > 100 || metrics.sourceFresh + metrics.sourceStale !== metrics.sources || metrics.quotaKnown > metrics.sources ||
+        metrics.quotaExhausted > metrics.quotaKnown || (metrics.remaining !== null && !integer(metrics.remaining)) ||
+        (metrics.quotaKnown === 0 && metrics.remaining !== null)) return false;
+    return true;
+  }
+  function parseAggregateSnapshotArchive(raw) {
+    if (raw === null) return [];
+    if (typeof raw !== 'string' || utf8ByteLength(raw) > aggregateSnapshotStorageByteLimit) return null;
+    try {
+      const archive = JSON.parse(raw);
+      if (!hasExactKeys(archive, ['schema', 'version', 'snapshots']) || archive.schema !== aggregateSnapshotSchema ||
+          archive.version !== 1 || !Array.isArray(archive.snapshots) || archive.snapshots.length > aggregateSnapshotLimit ||
+          !archive.snapshots.every(validAggregateSnapshot) || new Set(archive.snapshots.map(item => item.id)).size !== archive.snapshots.length) return null;
+      return archive.snapshots.map(item => ({
+        id: item.id,
+        capturedAt: item.capturedAt,
+        scope: item.scope,
+        metrics: {
+          nodes: item.metrics.nodes, alive: item.metrics.alive, dead: item.metrics.dead, unknown: item.metrics.unknown,
+          availability: item.metrics.availability, stale: item.metrics.stale, scored: item.metrics.scored,
+          averageScore: item.metrics.averageScore, distribution: { ...item.metrics.distribution },
+          evidence: {
+            days: item.metrics.evidence.days, completeDays: item.metrics.evidence.completeDays,
+            sampledDays: item.metrics.evidence.sampledDays, samples: item.metrics.evidence.samples,
+            failures: item.metrics.evidence.failures, failureRate: item.metrics.evidence.failureRate,
+            latestComplete: { ...item.metrics.evidence.latestComplete },
+          },
+          sources: item.metrics.sources, sourceFresh: item.metrics.sourceFresh, sourceStale: item.metrics.sourceStale,
+          quotaKnown: item.metrics.quotaKnown, quotaExhausted: item.metrics.quotaExhausted, remaining: item.metrics.remaining,
+        },
+      }));
+    } catch { return null; }
+  }
+  function syncAggregateSnapshotOwner() {
+    const owner = currentProfileOwner();
+    if (owner !== aggregateSnapshotOwner) {
+      aggregateSnapshotOwner = owner;
+      aggregateSnapshotRaw = undefined;
+      aggregateSnapshots = [];
+      aggregateSnapshotWriteBlocked = false;
+      aggregateSnapshotMessage = '';
+      aggregateSnapshotClearPending = '';
+      aggregateSnapshotBaselineId = '';
+      aggregateSnapshotTargetId = '';
+      aggregateSnapshotComparisonRequested = false;
+    }
+    if (!owner) {
+      aggregateSnapshotRaw = undefined;
+      aggregateSnapshots = [];
+      aggregateSnapshotWriteBlocked = false;
+      return false;
+    }
+    return readAggregateSnapshotStorage(owner);
+  }
+  function readAggregateSnapshotStorage(owner = aggregateSnapshotOwner) {
+    if (!owner || owner !== currentProfileOwner()) return false;
+    let raw;
+    try { raw = localStorage.getItem(aggregateSnapshotOwnerKey(owner)); }
+    catch {
+      aggregateSnapshotRaw = undefined;
+      aggregateSnapshots = [];
+      aggregateSnapshotWriteBlocked = true;
+      aggregateSnapshotClearPending = '';
+      aggregateSnapshotMessage = text('本机快照存档不可读取；为保护数据已禁用写入。', 'Local snapshot storage is unreadable; writes are disabled to protect data.');
+      return false;
+    }
+    const previouslyRead = aggregateSnapshotRaw !== undefined;
+    const changed = previouslyRead && raw !== aggregateSnapshotRaw;
+    const parsed = parseAggregateSnapshotArchive(raw);
+    aggregateSnapshotRaw = raw;
+    if (changed) {
+      aggregateSnapshotClearPending = '';
+      aggregateSnapshotComparisonRequested = false;
+    }
+    if (parsed === null) {
+      aggregateSnapshots = [];
+      aggregateSnapshotWriteBlocked = true;
+      aggregateSnapshotMessage = text('本机快照存档损坏或超限；为保护原数据已禁用覆盖。', 'Local snapshot archive is invalid or oversized; overwriting is disabled to protect the original.');
+      return false;
+    }
+    aggregateSnapshots = parsed;
+    if (changed) aggregateSnapshotWriteBlocked = false;
+    if (changed) aggregateSnapshotMessage = text('另一标签页更新了快照存档；已重新读取，本次操作未覆盖它。', 'Another tab updated the snapshot archive; it was reloaded and this operation did not overwrite it.');
+    return true;
+  }
+  function aggregateSnapshotStorageUnchanged(owner) {
+    if (!owner || owner !== aggregateSnapshotOwner || owner !== currentProfileOwner() || aggregateSnapshotWriteBlocked || aggregateSnapshotRaw === undefined) return false;
+    let raw;
+    try { raw = localStorage.getItem(aggregateSnapshotOwnerKey(owner)); }
+    catch { readAggregateSnapshotStorage(owner); return false; }
+    if (raw === aggregateSnapshotRaw) return true;
+    readAggregateSnapshotStorage(owner);
+    return false;
+  }
+  function createAggregateSnapshot(data) {
+    const evidence = data?.recentEvidence, latest = data?.latestCompleteEvidence;
+    if (!data || !record(evidence) || !record(latest) || typeof data.generatedAt !== 'string') return null;
+    const captured = Date.parse(data.generatedAt);
+    if (!Number.isFinite(captured) || new Date(captured).toISOString() !== data.generatedAt) return null;
+    const metrics = {
+      nodes: data.total, alive: data.alive, dead: data.dead, unknown: data.unknown, availability: data.availability,
+      stale: data.stale, scored: data.scored, averageScore: data.averageScore,
+      distribution: Object.fromEntries(grades.map(grade => [grade, data.distribution?.[grade]])),
+      evidence: {
+        days: evidence.days, completeDays: evidence.completeDays, sampledDays: evidence.sampledDays,
+        samples: evidence.samples, failures: evidence.failures, failureRate: evidence.failureRate,
+        latestComplete: { day: latest.day, samples: latest.samples, failures: latest.failures, failureRate: latest.failureRate },
+      },
+      sources: data.sources, sourceFresh: data.sourceFresh, sourceStale: data.sourceStale,
+      quotaKnown: data.quotaKnown, quotaExhausted: data.quotaExhausted, remaining: data.remaining,
+    };
+    const sameTimestamp = aggregateSnapshots.filter(item => item.capturedAt === data.generatedAt);
+    let sequence = sameTimestamp.reduce((maximum, item) => Math.max(maximum, Number(item.id.slice(item.capturedAt.length + 1)) || 0), 0) + 1;
+    while (aggregateSnapshots.some(item => item.id === `${data.generatedAt}#${sequence}`)) sequence++;
+    const snapshot = { id: `${data.generatedAt}#${sequence}`, capturedAt: data.generatedAt, scope: 'all-loaded-unfiltered', metrics };
+    return validAggregateSnapshot(snapshot) ? snapshot : null;
+  }
+  function canCaptureAggregateSnapshot(data, filtered, owner) {
+    return Boolean(owner && owner === aggregateSnapshotOwner && owner === currentProfileOwner() &&
+      dependencies.authorized?.() === true && !aggregateSnapshotWriteBlocked && data?.nodesLoaded && data?.sourcesLoaded &&
+      !data.nodesTruncated && !data.sourcesTruncated && !filtered && !dependencies.filtered?.() && (data.total + data.sources > 0));
+  }
+  function aggregateSnapshotLockAvailable() { return typeof globalThis.navigator?.locks?.request === 'function'; }
+  function persistAggregateSnapshotArchive(owner, next) {
+    if (!aggregateSnapshotStorageUnchanged(owner) || owner !== currentProfileOwner()) return false;
+    const serialized = JSON.stringify({ schema: aggregateSnapshotSchema, version: 1, snapshots: next });
+    if (utf8ByteLength(serialized) > aggregateSnapshotStorageByteLimit) {
+      aggregateSnapshotMessage = text('快照存档超过本机容量限制；未保存任何变更。', 'Snapshot archive exceeds its local size limit; nothing was saved.');
+      return false;
+    }
+    try {
+      if (owner !== currentProfileOwner()) return false;
+      localStorage.setItem(aggregateSnapshotOwnerKey(owner), serialized);
+      if (localStorage.getItem(aggregateSnapshotOwnerKey(owner)) !== serialized) throw new Error('snapshot archive changed during save');
+      aggregateSnapshotRaw = serialized;
+      aggregateSnapshots = next;
+      aggregateSnapshotWriteBlocked = false;
+      return true;
+    } catch {
+      aggregateSnapshotMessage = text('无法安全保存本机快照；存档未确认，已停止写入。', 'Could not safely save local snapshots; the archive is unconfirmed and writes have stopped.');
+      readAggregateSnapshotStorage(owner);
+      aggregateSnapshotWriteBlocked = true;
+      return false;
+    }
+  }
+  async function withAggregateSnapshotLock(owner, action) {
+    const lockManager = globalThis.navigator?.locks;
+    if (!lockManager?.request || owner !== currentProfileOwner() || owner !== aggregateSnapshotOwner) {
+      aggregateSnapshotMessage = text('浏览器无法提供安全的账号快照锁；没有写入本机存档。', 'A safe account snapshot lock is unavailable; the local archive was not written.');
+      refreshAggregateSnapshotPanel();
+      return false;
+    }
+    try {
+      return await lockManager.request(`subhub-dashboard-aggregate-snapshots:${owner}`, { mode: 'exclusive' }, async () => {
+        if (owner !== currentProfileOwner() || owner !== aggregateSnapshotOwner || !aggregateSnapshotStorageUnchanged(owner)) {
+          aggregateSnapshotMessage ||= text('账号状态或存档已变化；请刷新后重试。', 'Account state or storage changed; refresh before trying again.');
+          refreshAggregateSnapshotPanel();
+          return false;
+        }
+        return action();
+      });
+    } catch {
+      aggregateSnapshotMessage = text('无法取得安全的本机快照锁；没有写入存档。', 'Could not acquire the safe local snapshot lock; the archive was not written.');
+      refreshAggregateSnapshotPanel();
+      return false;
+    }
+  }
+  function refreshAggregateSnapshotPanel(focusAction = '') {
+    refresh();
+    if (focusAction === 'save') aggregateSnapshotSave?.focus?.({ preventScroll: true });
+    if (focusAction === 'clear') aggregateSnapshotClear?.focus?.({ preventScroll: true });
+  }
+  function saveAggregateDashboardSnapshot() {
+    const owner = currentProfileOwner();
+    if (!owner || owner !== aggregateSnapshotOwner) {
+      aggregateSnapshotMessage = text('账号状态已变化；请刷新后重试。', 'Account state changed; refresh before trying again.');
+      refreshAggregateSnapshotPanel('save');
+      return false;
+    }
+    return withAggregateSnapshotLock(owner, () => saveAggregateDashboardSnapshotLocked(owner));
+  }
+  function saveAggregateDashboardSnapshotLocked(owner) {
+    let data;
+    try { data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.()); }
+    catch {
+      aggregateSnapshotMessage = text('无法读取当前面板数据；没有保存快照。', 'Current dashboard data is unavailable; no snapshot was saved.');
+      refreshAggregateSnapshotPanel('save');
+      return false;
+    }
+    const filtered = Boolean(dependencies.filtered?.());
+    if (!canCaptureAggregateSnapshot(data, filtered, owner)) {
+      aggregateSnapshotMessage = filtered
+        ? text('当前节点筛选已改变统计范围；清除筛选并完整加载后才能保存。', 'A node filter changes the aggregation scope; clear filters and load complete data before saving.')
+        : text('需登录并完整加载未筛选的节点与来源；超出上限或空数据不可存档。', 'Sign in and load unfiltered, complete nodes and sources; truncated or empty data cannot be archived.');
+      refreshAggregateSnapshotPanel('save');
+      return false;
+    }
+    const snapshot = createAggregateSnapshot(data);
+    if (!snapshot) {
+      aggregateSnapshotMessage = text('汇总字段不完整或超出安全范围；没有保存快照。', 'Aggregate fields are incomplete or outside safe bounds; no snapshot was saved.');
+      refreshAggregateSnapshotPanel('save');
+      return false;
+    }
+    const next = [...aggregateSnapshots, snapshot].slice(-aggregateSnapshotLimit);
+    if (!persistAggregateSnapshotArchive(owner, next)) {
+      refreshAggregateSnapshotPanel('save');
+      return false;
+    }
+    aggregateSnapshotClearPending = '';
+    aggregateSnapshotBaselineId = next.at(-2)?.id || '';
+    aggregateSnapshotTargetId = snapshot.id;
+    aggregateSnapshotComparisonRequested = false;
+    aggregateSnapshotMessage = text(
+      `已保存第 ${next.length} / ${aggregateSnapshotLimit} 个本机汇总快照；只含白名单计数，不含节点或来源标识。`,
+      `Saved local aggregate snapshot ${next.length} of ${aggregateSnapshotLimit}; allowlisted counts only, with no node or source identifiers.`);
+    refreshAggregateSnapshotPanel('save');
+    return true;
+  }
+  function aggregateSnapshotSelectionSignature() {
+    return JSON.stringify({ raw: aggregateSnapshotRaw, ids: aggregateSnapshots.map(item => item.id) });
+  }
+  function clearAggregateDashboardSnapshots() {
+    const owner = currentProfileOwner();
+    if (!owner || owner !== aggregateSnapshotOwner) {
+      aggregateSnapshotMessage = text('账号状态已变化；没有清除快照。', 'Account state changed; no snapshots were cleared.');
+      refreshAggregateSnapshotPanel('clear');
+      return false;
+    }
+    return withAggregateSnapshotLock(owner, () => clearAggregateDashboardSnapshotsLocked(owner));
+  }
+  function clearAggregateDashboardSnapshotsLocked(owner) {
+    if (!aggregateSnapshots.length) {
+      aggregateSnapshotMessage = text('没有可清除的快照。', 'There are no snapshots to clear.');
+      refreshAggregateSnapshotPanel('clear');
+      return false;
+    }
+    const signature = aggregateSnapshotSelectionSignature();
+    if (aggregateSnapshotClearPending !== signature) {
+      aggregateSnapshotClearPending = signature;
+      aggregateSnapshotMessage = text(`将清除本账号的 ${aggregateSnapshots.length} 个汇总快照；再次确认前不会更改存档。`,
+        `${aggregateSnapshots.length} aggregate snapshots for this account will be cleared; storage stays unchanged until confirmed again.`);
+      renderAggregateSnapshotPanel(aggregateSnapshotCurrentData, aggregateSnapshotCurrentFiltered);
+      aggregateSnapshotClear?.focus?.({ preventScroll: true });
+      return false;
+    }
+    if (signature !== aggregateSnapshotSelectionSignature() || !persistAggregateSnapshotArchive(owner, [])) {
+      aggregateSnapshotClearPending = '';
+      aggregateSnapshotMessage ||= text('存档已变化；未清除任何快照。', 'Storage changed; no snapshots were cleared.');
+      refreshAggregateSnapshotPanel('clear');
+      return false;
+    }
+    aggregateSnapshotClearPending = '';
+    aggregateSnapshotBaselineId = aggregateSnapshotTargetId = '';
+    aggregateSnapshotComparisonRequested = false;
+    aggregateSnapshotMessage = text('已清除本账号的汇总快照。', 'Aggregate snapshots for this account were cleared.');
+    refreshAggregateSnapshotPanel('clear');
+    return true;
+  }
+  function formatAggregateSnapshotValue(value, kind) {
+    if (value === null || value === undefined) return text('未知', 'Unknown');
+    if (kind === 'percent') return Number(value).toFixed(1) + '%';
+    if (kind === 'bytes') return formatBytes(value);
+    return String(value);
+  }
+  function aggregateSnapshotComparisonRows(baseline, target) {
+    const left = baseline.metrics, right = target.metrics;
+    const rows = [
+      [text('节点数', 'Nodes'), left.nodes, right.nodes, 'count'],
+      [text('存活节点', 'Alive nodes'), left.alive, right.alive, 'count'],
+      [text('失效节点', 'Unavailable nodes'), left.dead, right.dead, 'count'],
+      [text('待检测节点', 'Unprobed nodes'), left.unknown, right.unknown, 'count'],
+      [text('可用率', 'Availability'), left.availability, right.availability, 'percent'],
+      [text('测活陈旧或未知', 'Stale or unknown checks'), left.stale, right.stale, 'count'],
+      [text('有评分节点', 'Rated nodes'), left.scored, right.scored, 'count'],
+      [text('平均质量评分', 'Average quality score'), left.averageScore, right.averageScore, 'score'],
+      ...grades.map(grade => [label(gradeLabels[grade]), left.distribution[grade], right.distribution[grade], 'count']),
+      [text('7 日有效测活样本', 'Valid 7-day probe samples'), left.evidence.samples, right.evidence.samples, 'count'],
+      [text('7 日失败样本', '7-day failed samples'), left.evidence.failures, right.evidence.failures, 'count'],
+      [text('7 日失败比例', '7-day failure share'), left.evidence.failureRate, right.evidence.failureRate, 'percent'],
+      [text('最近完整 UTC 日样本', 'Latest complete UTC day samples'), left.evidence.latestComplete.samples, right.evidence.latestComplete.samples, 'count'],
+      [text('最近完整 UTC 日失败比例', 'Latest complete UTC day failure share'), left.evidence.latestComplete.failureRate, right.evidence.latestComplete.failureRate, 'percent'],
+      [text('来源数', 'Sources'), left.sources, right.sources, 'count'],
+      [text('7 日内同步来源', 'Sources synced within 7 days'), left.sourceFresh, right.sourceFresh, 'count'],
+      [text('陈旧或未知同步来源', 'Stale or unknown source sync'), left.sourceStale, right.sourceStale, 'count'],
+      [text('配额字段完整来源', 'Sources with complete quota fields'), left.quotaKnown, right.quotaKnown, 'count'],
+      [text('快照显示已耗尽来源', 'Snapshots showing exhausted quota'), left.quotaExhausted, right.quotaExhausted, 'count'],
+      [text('剩余供应商配额', 'Remaining supplier quota'), left.remaining, right.remaining, 'bytes'],
+    ];
+    return rows.map(([title, before, after, kind]) => {
+      let delta;
+      if (before === null || after === null) delta = text('缺少数据，不可比较', 'Missing data; not comparable');
+      else if (kind === 'percent') {
+        const change = Math.round((after - before) * 10) / 10;
+        delta = (change > 0 ? '+' : '') + change.toFixed(1) + text(' 个百分点', ' pp');
+      } else {
+        const change = after - before;
+        delta = Number.isSafeInteger(change)
+          ? (change > 0 ? '+' : '') + (kind === 'bytes' ? formatBytes(Math.abs(change)) : String(change))
+          : text('超出安全计算范围', 'Outside safe calculation range');
+      }
+      return { title, before, after, kind, delta };
+    });
+  }
+  function selectedAggregateSnapshotPair() {
+    const baseline = aggregateSnapshots.find(item => item.id === aggregateSnapshotBaselineId);
+    const target = aggregateSnapshots.find(item => item.id === aggregateSnapshotTargetId);
+    return baseline && target && baseline.id !== target.id ? { baseline, target } : null;
+  }
+  function updateAggregateSnapshotCompareButton() {
+    if (aggregateSnapshotCompare) aggregateSnapshotCompare.disabled = !selectedAggregateSnapshotPair() ||
+      aggregateSnapshotWriteBlocked || currentProfileOwner() !== aggregateSnapshotOwner;
+  }
+  function renderAggregateSnapshotComparison() {
+    aggregateSnapshotOutput.replaceChildren();
+    const pair = selectedAggregateSnapshotPair();
+    if (!pair || !aggregateSnapshotComparisonRequested || currentProfileOwner() !== aggregateSnapshotOwner || aggregateSnapshotWriteBlocked) {
+      aggregateSnapshotOutput.appendChild(create('p', text('选择两个不同的本机快照后查看差异。', 'Choose two different local snapshots to view a comparison.')));
+      return false;
+    }
+    const table = create('table', undefined, 'panel-dashboard-v2-aggregate-snapshot-table');
+    table.appendChild(create('caption', text('两个本机汇总快照的目标减基准差异；这不是趋势、SLA 或故障归因。',
+      'Target-minus-baseline differences between two local aggregate snapshots; not a trend, SLA, or fault attribution.')));
+    const head = create('thead'), header = create('tr');
+    for (const title of [text('汇总指标', 'Aggregate metric'), pair.baseline.capturedAt, pair.target.capturedAt, text('目标 − 基准', 'Target − baseline')]) {
+      const cell = create('th', title); cell.setAttribute('scope', 'col'); header.appendChild(cell);
+    }
+    head.appendChild(header); table.appendChild(head);
+    const body = create('tbody');
+    for (const item of aggregateSnapshotComparisonRows(pair.baseline, pair.target)) {
+      const row = create('tr'), title = create('th', item.title);
+      title.setAttribute('scope', 'row');
+      row.append(title, create('td', formatAggregateSnapshotValue(item.before, item.kind)),
+        create('td', formatAggregateSnapshotValue(item.after, item.kind)), create('td', item.delta));
+      body.appendChild(row);
+    }
+    table.appendChild(body); aggregateSnapshotOutput.appendChild(table);
+    return true;
+  }
+  function compareAggregateDashboardSnapshots() {
+    const owner = currentProfileOwner();
+    if (!owner || owner !== aggregateSnapshotOwner || !aggregateSnapshotStorageUnchanged(owner)) {
+      aggregateSnapshotComparisonRequested = false;
+      aggregateSnapshotMessage ||= text('账号状态或存档已变化；请刷新后重新选择快照。', 'Account state or storage changed; refresh and reselect snapshots.');
+      refreshAggregateSnapshotPanel('');
+      return false;
+    }
+    if (!selectedAggregateSnapshotPair()) return false;
+    aggregateSnapshotComparisonRequested = true;
+    aggregateSnapshotMessage = text('已比较所选本机汇总；数字只描述两次观察之间的差异。',
+      'Compared the selected local aggregates; values describe only differences between two observations.');
+    renderAggregateSnapshotPanel(aggregateSnapshotCurrentData, aggregateSnapshotCurrentFiltered);
+    aggregateSnapshotCompare?.focus?.({ preventScroll: true });
+    return true;
+  }
+  let aggregateSnapshotCurrentData = null, aggregateSnapshotCurrentFiltered = false, aggregateSnapshotComparisonRequested = false;
+  function buildAggregateSnapshotPanel() {
+    const panel = create('section', undefined, 'panel-dashboard-v2-aggregate-snapshots');
+    panel.setAttribute('aria-labelledby', 'panel-dashboard-v2-aggregate-snapshots-title');
+    const title = create('h3', text('本机汇总快照', 'Local aggregate snapshots'));
+    title.id = 'panel-dashboard-v2-aggregate-snapshots-title';
+    panel.append(title, create('p', text(
+      `仅在明确保存时记录完整、未筛选的聚合计数；按账号保留最近 ${aggregateSnapshotLimit} 次。存档不含节点、来源、地址、订阅内容或用户标识；两次快照差异不是自动趋势、SLA 或归因。缺失指标保持未知。`,
+      `Only explicitly save complete, unfiltered aggregate counts; keep the latest ${aggregateSnapshotLimit} per account. Archives omit nodes, sources, addresses, subscription content, and user identifiers. Differences are not an automatic trend, SLA, or attribution. Missing metrics stay unknown.`)));
+    const actions = create('div', undefined, 'panel-dashboard-v2-aggregate-snapshot-actions');
+    aggregateSnapshotSave = create('button', text('保存当前汇总', 'Save current aggregate'), 'btn btn-ghost btn-sm');
+    aggregateSnapshotSave.type = 'button'; aggregateSnapshotSave.dataset.dashboardAggregateSnapshot = 'save';
+    aggregateSnapshotSave.addEventListener('click', saveAggregateDashboardSnapshot);
+    const baselineLabel = create('label', text('基准快照', 'Baseline snapshot'));
+    aggregateSnapshotBaseline = create('select'); aggregateSnapshotBaseline.dataset.dashboardAggregateSnapshot = 'baseline';
+    aggregateSnapshotBaseline.setAttribute('aria-label', text('选择基准汇总快照', 'Choose baseline aggregate snapshot'));
+    aggregateSnapshotBaseline.addEventListener('change', () => {
+      aggregateSnapshotBaselineId = aggregateSnapshotBaseline.value;
+      aggregateSnapshotComparisonRequested = false;
+      aggregateSnapshotMessage = text('基准快照已更改；请重新运行比较。', 'Baseline changed; run the comparison again.');
+      aggregateSnapshotStatus.textContent = aggregateSnapshotMessage;
+      updateAggregateSnapshotCompareButton(); renderAggregateSnapshotComparison();
+    });
+    baselineLabel.appendChild(aggregateSnapshotBaseline);
+    const targetLabel = create('label', text('目标快照', 'Target snapshot'));
+    aggregateSnapshotTarget = create('select'); aggregateSnapshotTarget.dataset.dashboardAggregateSnapshot = 'target';
+    aggregateSnapshotTarget.setAttribute('aria-label', text('选择目标汇总快照', 'Choose target aggregate snapshot'));
+    aggregateSnapshotTarget.addEventListener('change', () => {
+      aggregateSnapshotTargetId = aggregateSnapshotTarget.value;
+      aggregateSnapshotComparisonRequested = false;
+      aggregateSnapshotMessage = text('目标快照已更改；请重新运行比较。', 'Target changed; run the comparison again.');
+      aggregateSnapshotStatus.textContent = aggregateSnapshotMessage;
+      updateAggregateSnapshotCompareButton(); renderAggregateSnapshotComparison();
+    });
+    targetLabel.appendChild(aggregateSnapshotTarget);
+    aggregateSnapshotCompare = create('button', text('比较两个快照', 'Compare snapshots'), 'btn btn-ghost btn-sm');
+    aggregateSnapshotCompare.type = 'button'; aggregateSnapshotCompare.dataset.dashboardAggregateSnapshot = 'compare';
+    aggregateSnapshotCompare.addEventListener('click', compareAggregateDashboardSnapshots);
+    aggregateSnapshotClear = create('button', text('清除本机历史', 'Clear local history'), 'btn btn-ghost btn-sm');
+    aggregateSnapshotClear.type = 'button'; aggregateSnapshotClear.dataset.dashboardAggregateSnapshot = 'clear';
+    aggregateSnapshotClear.addEventListener('click', clearAggregateDashboardSnapshots);
+    actions.append(aggregateSnapshotSave, baselineLabel, targetLabel, aggregateSnapshotCompare, aggregateSnapshotClear);
+    panel.appendChild(actions);
+    aggregateSnapshotStatus = create('p', undefined, 'panel-dashboard-v2-aggregate-snapshot-status');
+    aggregateSnapshotStatus.dataset.dashboardAggregateSnapshot = 'status';
+    aggregateSnapshotStatus.setAttribute('role', 'status'); aggregateSnapshotStatus.setAttribute('aria-live', 'polite'); aggregateSnapshotStatus.setAttribute('aria-atomic', 'true');
+    panel.appendChild(aggregateSnapshotStatus);
+    aggregateSnapshotList = create('ol', undefined, 'panel-dashboard-v2-aggregate-snapshot-list');
+    aggregateSnapshotList.dataset.dashboardAggregateSnapshot = 'list';
+    aggregateSnapshotList.setAttribute('aria-label', text('本账号按时间排列的汇总快照', 'Aggregate snapshots for this account, in time order'));
+    panel.appendChild(aggregateSnapshotList);
+    aggregateSnapshotOutput = create('div', undefined, 'panel-dashboard-v2-aggregate-snapshot-comparison');
+    aggregateSnapshotOutput.dataset.dashboardAggregateSnapshot = 'comparison';
+    aggregateSnapshotOutput.setAttribute('role', 'region');
+    aggregateSnapshotOutput.setAttribute('aria-label', text('汇总快照比较结果', 'Aggregate snapshot comparison results'));
+    panel.appendChild(aggregateSnapshotOutput);
+    return panel;
+  }
+  function renderAggregateSnapshotPanel(data, filtered = false) {
+    if (!aggregateSnapshotPanel) return;
+    aggregateSnapshotCurrentData = data || null;
+    aggregateSnapshotCurrentFiltered = Boolean(filtered);
+    syncAggregateSnapshotOwner();
+    const owner = aggregateSnapshotOwner;
+    const blocked = !owner || aggregateSnapshotWriteBlocked || owner !== currentProfileOwner();
+    const writesBlocked = blocked || !aggregateSnapshotLockAvailable();
+    aggregateSnapshotSave.textContent = text('保存当前汇总', 'Save current aggregate');
+    aggregateSnapshotClear.textContent = aggregateSnapshotClearPending
+      ? text('再次确认清除', 'Confirm clear history') : text('清除本机历史', 'Clear local history');
+    aggregateSnapshotSave.disabled = writesBlocked || !canCaptureAggregateSnapshot(data, filtered, owner);
+    aggregateSnapshotClear.disabled = writesBlocked || !aggregateSnapshots.length;
+    aggregateSnapshotList.replaceChildren();
+    if (!owner) aggregateSnapshotList.appendChild(create('li', text('登录并授权后显示此账号的本机快照。', 'Sign in and authorize to view this account’s local snapshots.')));
+    else if (aggregateSnapshotWriteBlocked) aggregateSnapshotList.appendChild(create('li', text('存档不可读取或已损坏；原内容保持不变。', 'The archive is unreadable or invalid; original content remains unchanged.')));
+    else if (!aggregateSnapshots.length) aggregateSnapshotList.appendChild(create('li', text('尚无已保存的汇总快照。', 'No aggregate snapshots have been saved.')));
+    for (const snapshot of aggregateSnapshots.slice().reverse()) {
+      const item = create('li', undefined, 'panel-dashboard-v2-aggregate-snapshot-item');
+      item.appendChild(create('strong', snapshot.capturedAt));
+      item.appendChild(create('span', text(`${snapshot.metrics.nodes} 个节点 · ${snapshot.metrics.sources} 个来源`,
+        `${snapshot.metrics.nodes} nodes · ${snapshot.metrics.sources} sources`)));
+      item.appendChild(create('span', snapshot.metrics.evidence.failureRate === null
+        ? text('7 日测活无样本', 'No 7-day probe samples')
+        : text(`7 日失败比例 ${snapshot.metrics.evidence.failureRate.toFixed(1)}%`, `7-day failure share ${snapshot.metrics.evidence.failureRate.toFixed(1)}%`)));
+      aggregateSnapshotList.appendChild(item);
+    }
+    const options = aggregateSnapshots.slice().reverse();
+    const usableIds = new Set(options.map(item => item.id));
+    if (!usableIds.has(aggregateSnapshotBaselineId)) aggregateSnapshotBaselineId = options.length > 1 ? options[1].id : '';
+    if (!usableIds.has(aggregateSnapshotTargetId)) aggregateSnapshotTargetId = options[0]?.id || '';
+    const fillSelect = (select, selectedId, placeholder) => {
+      select.replaceChildren();
+      const option = create('option', placeholder); option.value = ''; select.appendChild(option);
+      for (const snapshot of options) {
+        const item = create('option', `${snapshot.capturedAt} · ${snapshot.metrics.nodes} ${text('节点', 'nodes')}`);
+        item.value = snapshot.id; select.appendChild(item);
+      }
+      select.value = selectedId;
+      select.disabled = blocked || options.length < 2;
+    };
+    fillSelect(aggregateSnapshotBaseline, aggregateSnapshotBaselineId, text('选择基准', 'Choose baseline'));
+    fillSelect(aggregateSnapshotTarget, aggregateSnapshotTargetId, text('选择目标', 'Choose target'));
+    updateAggregateSnapshotCompareButton();
+    aggregateSnapshotStatus.textContent = aggregateSnapshotMessage || (!owner
+      ? text('快照仅在已授权账号下可见。', 'Snapshots are visible only for an authorized account.')
+        : !aggregateSnapshotLockAvailable()
+          ? text('浏览器不支持安全的跨标签写锁；本机存档保持只读。', 'This browser lacks safe cross-tab write locks; the local archive remains read-only.')
+        : aggregateSnapshotWriteBlocked
+        ? text('存档受保护：写入与比较已禁用。', 'Archive protection is active: writes and comparisons are disabled.')
+        : !data?.nodesLoaded || !data?.sourcesLoaded
+          ? text('完整加载节点与来源后，可显式保存汇总快照。', 'Load both nodes and sources before explicitly saving an aggregate snapshot.')
+          : aggregateSnapshotCurrentFiltered || dependencies.filtered?.()
+            ? text('存在节点筛选；当前数据不会存入不兼容的快照。', 'A node filter is active; the current data will not be saved as an incompatible snapshot.')
+            : text(`最多保留 ${aggregateSnapshotLimit} 次未筛选本机观察；无样本和未知值不会伪装为 0。`,
+              `Keep at most ${aggregateSnapshotLimit} unfiltered local observations; missing samples and unknown values are never presented as zero.`));
+    renderAggregateSnapshotComparison();
+    aggregateSnapshotPanel.hidden = !owner || dependencies.authorized?.() !== true;
+  }
+
   function restoreWidgetFocus(widgetId, action) {
     if (!widgetId || !action) return;
     const widget = [...(content?.children || [])].find(item => item.dataset.dashboardWidget === widgetId);
@@ -2265,6 +2792,16 @@
     profileOwner = null;
     profileSnapshot = undefined;
     profileEntries = [];
+    aggregateSnapshotOwner = null;
+    aggregateSnapshotRaw = undefined;
+    aggregateSnapshots = [];
+    aggregateSnapshotWriteBlocked = false;
+    aggregateSnapshotMessage = '';
+    aggregateSnapshotClearPending = '';
+    aggregateSnapshotBaselineId = '';
+    aggregateSnapshotTargetId = '';
+    aggregateSnapshotComparisonRequested = false;
+    if (aggregateSnapshotPanel) aggregateSnapshotPanel.hidden = true;
     profileHistory = { undo: [], redo: [] };
     profileHistorySnapshot = undefined;
     profileHistoryBlocked = false;
@@ -2627,6 +3164,8 @@
     profileStatus.setAttribute('aria-live', 'polite');
     profilePanel.append(profileSummary, profileHelp, profileControls, profileHistoryPanel, profileBatchPanel, versionPanel, profileTransfer, profilePreview, profileStatus);
     root.appendChild(profilePanel);
+    aggregateSnapshotPanel = buildAggregateSnapshotPanel();
+    root.appendChild(aggregateSnapshotPanel);
     refresh(); parent.appendChild(root); return root;
   }
   function bind(value) { clear(); dependencies = value || {}; }
