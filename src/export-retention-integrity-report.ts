@@ -106,7 +106,7 @@ export function parseExportRetentionIntegrityReportQuery(params: URLSearchParams
   const status = statusValue === null ? null : statuses.has(statusValue as ExportRetentionIntegrityReportStatus)
     ? statusValue as ExportRetentionIntegrityReportStatus : undefined;
   const limitValue = params.get('limit') ?? String(EXPORT_RETENTION_INTEGRITY_REPORT_LIMITS.page);
-  const limit = /^(?:[1-9]|[12]\d|3[12])$/u.test(limitValue) ? Number(limitValue) : undefined;
+  const limit = /^(?:[1-9]|[12]\d|3[0-2])$/u.test(limitValue) ? Number(limitValue) : undefined;
   if (invalid || beforeId === undefined || fromAt === undefined || throughAt === undefined || status === undefined ||
       limit === undefined || fromAt !== null && throughAt !== null && fromAt > throughAt) {
     throw new PublicError('保留包完整性巡检报告查询无效');

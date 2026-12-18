@@ -3,7 +3,8 @@ import test from 'node:test';
 import { advanceExportRetentionEvaluationAlerts, EXPORT_RETENTION_ALERT_CODES } from '../src/export-retention-alerts';
 import { previewExportRetentionAlertStrategy, readExportRetentionAlertStrategies,
   strategySelections, updateExportRetentionAlertStrategies, type ExportRetentionAlertStrategyMatch } from '../src/export-retention-alert-strategies';
-import { claimExportRetentionIntegrityInspection, nextExportRetentionIntegrityInspectionAt,
+import { applyExportRetentionIntegrityLeaseRecovery, claimExportRetentionIntegrityInspection,
+  nextExportRetentionIntegrityInspectionAt, previewExportRetentionIntegrityLeaseRecovery,
   readExportRetentionIntegrityScheduler, updateExportRetentionIntegrityScheduler,
   EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS } from '../src/export-retention-integrity-scheduler';
 
@@ -117,12 +118,93 @@ test('integrity scheduler records valid and invalid inspections, expires leases 
   assert.equal(readExportRetentionIntegrityScheduler({ schema: 'bad' }, now).degraded, true);
 });
 
+test('completion after the lease deadline is rejected without consuming the active inspection', () => {
+  const state = { schema: 'subhub.export-retention-integrity-scheduler.v1', version: 1, revision: 0, enabled: true,
+    intervalMs: EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS.minIntervalMs, nextAt: now - 1, nextId: 1,
+    failureStreak: 0, active: null, last: null, history: [] } as const;
+  const claimed = claimExportRetentionIntegrityInspection(state, now);
+  assert.throws(() => updateExportRetentionIntegrityScheduler(claimed.state, { action: 'complete',
+    expectedRevision: claimed.state.revision, inspectionId: claimed.lease!.id,
+    result: { at: claimed.lease!.leaseUntil, status: 'verified', digest: 'a'.repeat(64), bytes: 1,
+      profileCount: 0, issueCount: 0 } }, claimed.lease!.leaseUntil + 1), /租约已过期/);
+  assert.equal(claimed.state.active?.id, claimed.lease?.id);
+});
+
 test('manual integrity inspection can claim once while the recurring schedule is disabled', () => {
   const disabled = readExportRetentionIntegrityScheduler(undefined, now).state;
   assert.equal(claimExportRetentionIntegrityInspection(disabled, now).claimed, false);
   const manual = claimExportRetentionIntegrityInspection(disabled, now, true);
   assert.equal(manual.claimed, true);
   assert.ok(manual.lease);
+});
+
+test('expired leases are recorded as failed before a disabled manual run can claim again', () => {
+  const disabled = readExportRetentionIntegrityScheduler(undefined, now).state;
+  const claimed = claimExportRetentionIntegrityInspection(disabled, now, true);
+  const expired = { ...claimed.state, active: { ...claimed.lease!, startedAt: now - 100, leaseUntil: now - 1 } };
+  const recoveredAndClaimed = claimExportRetentionIntegrityInspection(expired, now, true);
+  assert.equal(recoveredAndClaimed.claimed, true);
+  assert.equal(recoveredAndClaimed.lease?.id, 2);
+  assert.equal(recoveredAndClaimed.state.history.length, 1);
+  assert.deepEqual(recoveredAndClaimed.state.history[0], {
+    id: 1, at: now, status: 'failed', digest: null, bytes: null, profileCount: null, issueCount: 1,
+  });
+  assert.equal(recoveredAndClaimed.state.failureStreak, 1);
+  assert.equal(recoveredAndClaimed.state.active?.id, 2);
+});
+
+test('expired scheduled leases back off without immediately claiming a second lease', () => {
+  const configured = updateExportRetentionIntegrityScheduler(undefined, { action: 'configure', expectedRevision: 0,
+    enabled: true, intervalMs: EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS.minIntervalMs }, now);
+  const claimed = claimExportRetentionIntegrityInspection({ ...configured.state, nextAt: now - 1 }, now);
+  const expired = { ...claimed.state, active: { ...claimed.lease!, startedAt: now - 100, leaseUntil: now - 1 } };
+  const recovered = claimExportRetentionIntegrityInspection(expired, now, false);
+  assert.equal(recovered.claimed, false);
+  assert.equal(recovered.state.active, null);
+  assert.equal(recovered.state.history[0]?.status, 'failed');
+  assert.equal(recovered.state.nextAt, now + EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS.minIntervalMs);
+});
+
+test('expired lease recovery preview and apply are fingerprinted and revision guarded', async () => {
+  const configured = updateExportRetentionIntegrityScheduler(undefined, { action: 'configure', expectedRevision: 0,
+    enabled: false, intervalMs: EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS.minIntervalMs }, now);
+  const claimed = claimExportRetentionIntegrityInspection(configured.state, now, true);
+  const expired = { ...claimed.state, active: { ...claimed.lease!, startedAt: now - 100, leaseUntil: now - 1 } };
+  const preview = await previewExportRetentionIntegrityLeaseRecovery(expired,
+    { action: 'preview', expectedRevision: expired.revision }, now);
+  assert.equal(preview.inspectionId, claimed.lease?.id);
+  assert.equal(preview.result.status, 'failed');
+  assert.equal(preview.nextAt, null);
+  assert.equal(preview.historyLengthAfter, 1);
+  const applied = await applyExportRetentionIntegrityLeaseRecovery(expired, {
+    action: 'apply', expectedRevision: preview.expectedRevision, asOf: preview.asOf,
+    inspectionId: preview.inspectionId, fingerprint: preview.fingerprint, confirmed: true,
+  }, now + 10);
+  assert.equal(applied.result.action, 'apply');
+  assert.equal(applied.state.active, null);
+  assert.equal(applied.state.history[0]?.id, claimed.lease?.id);
+  await assert.rejects(() => applyExportRetentionIntegrityLeaseRecovery(expired, {
+    action: 'apply', expectedRevision: preview.expectedRevision, asOf: preview.asOf,
+    inspectionId: preview.inspectionId, fingerprint: '0'.repeat(64), confirmed: true,
+  }, now + 10), /预览已变更/);
+});
+
+test('scheduler state rejects future, oversized and overlapping leases and empty failed counters', () => {
+  const base = readExportRetentionIntegrityScheduler(undefined, now).state;
+  const future = { ...base, nextId: 2, active: { id: 1, startedAt: now + 1, leaseUntil: now + 2 } };
+  assert.equal(readExportRetentionIntegrityScheduler(future, now).degraded, true);
+  const oversized = { ...base, nextId: 2, active: { id: 1, startedAt: now - 20 * 60_000, leaseUntil: now + 1 } };
+  assert.equal(readExportRetentionIntegrityScheduler(oversized, now).degraded, true);
+  const overlap = { ...base, nextId: 2, active: { id: 1, startedAt: now - 100, leaseUntil: now + 100 },
+    history: [{ id: 1, at: now - 200, status: 'verified', digest: 'a'.repeat(64), bytes: 1, profileCount: 0, issueCount: 0 }],
+    last: { at: now - 200, status: 'verified', digest: 'a'.repeat(64), bytes: 1, profileCount: 0, issueCount: 0 } };
+  assert.equal(readExportRetentionIntegrityScheduler(overlap, now).degraded, true);
+  const emptyFailure = { ...base, failureStreak: 1 };
+  assert.equal(readExportRetentionIntegrityScheduler(emptyFailure, now).degraded, true);
+  const reorderedLast = { ...readExportRetentionIntegrityScheduler(undefined, now).state, nextId: 2,
+    history: [{ id: 1, at: now - 100, status: 'verified', digest: 'a'.repeat(64), bytes: 1, profileCount: 0, issueCount: 0 }],
+    last: { issueCount: 0, profileCount: 0, bytes: 1, digest: 'a'.repeat(64), status: 'verified', at: now - 100 } };
+  assert.equal(readExportRetentionIntegrityScheduler(reorderedLast, now).degraded, false);
 });
 
 test('strategy and scheduler revisions never overflow their stored safe-integer versions', () => {

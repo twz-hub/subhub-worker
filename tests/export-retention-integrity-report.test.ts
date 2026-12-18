@@ -80,11 +80,34 @@ test('partial is true when bounded history has an evicted prefix or an in-flight
   assert.equal(inFlightView.partial, true);
 });
 
+test('partial remains true for middle gaps and empty histories with consumed sequence ids', () => {
+  const middleGap = stateWithHistory();
+  middleGap.history = [middleGap.history[0], middleGap.history[2]];
+  const { id: _latestId, ...latest } = middleGap.history[1];
+  middleGap.last = latest;
+  const gapView = queryExportRetentionIntegrityReport(middleGap, query({ limit: 30 }), now);
+  assert.equal(gapView.partial, true);
+  assert.deepEqual(gapView.rows.map(row => row.id), [3, 1]);
+  const filteredGap = queryExportRetentionIntegrityReport(middleGap, query({ status: 'verified', limit: 30 }), now);
+  assert.equal(filteredGap.partial, true);
+  assert.deepEqual(filteredGap.rows.map(row => row.id), [1]);
+  const consumed = stateWithHistory();
+  consumed.history = [];
+  consumed.last = null;
+  consumed.nextId = 5;
+  consumed.failureStreak = 0;
+  const consumedView = queryExportRetentionIntegrityReport(consumed, query({ limit: 30 }), now);
+  assert.equal(consumedView.partial, true);
+  assert.equal(consumedView.sequence, 4);
+  assert.equal(consumedView.total, 0);
+});
+
 test('query parsers reject unknown, duplicate, malformed and export-pagination parameters', () => {
   const parsed = parseExportRetentionIntegrityReportQuery(new URLSearchParams({
     status: 'invalid', from: '2026-12-18T05:59:58.000Z', through: '2026-12-18T06:00:00.000Z', limit: '2',
   }));
   assert.deepEqual(parsed, { beforeId: null, fromAt: now - 2_000, throughAt: now, status: 'invalid', limit: 2 });
+  assert.equal(parseExportRetentionIntegrityReportQuery(new URLSearchParams('limit=30')).limit, 30);
   assert.throws(() => parseExportRetentionIntegrityReportQuery(new URLSearchParams('status=invalid&status=failed')),
     /查询无效/);
   assert.throws(() => parseExportRetentionIntegrityReportQuery(new URLSearchParams('unknown=x')), /查询无效/);

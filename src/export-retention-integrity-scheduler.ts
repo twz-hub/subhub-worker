@@ -1,4 +1,4 @@
-import { PublicError, textEncoder } from './util';
+import { PublicError, sha256, textEncoder } from './util';
 
 const schema = 'subhub.export-retention-integrity-scheduler.v1' as const;
 const maxTimestamp = 8_640_000_000_000_000;
@@ -49,6 +49,43 @@ export interface ExportRetentionIntegritySchedulerState {
   history: ExportRetentionIntegrityInspectionHistory[];
 }
 
+export interface ExportRetentionIntegrityLeaseRecoveryPlan {
+  schema: 'subhub.export-retention-integrity-recovery-plan.v1';
+  version: 1;
+  expectedRevision: number;
+  inspectionId: number;
+  startedAt: number;
+  leaseUntil: number;
+  asOf: number;
+  enabled: boolean;
+  failureStreakBefore: number;
+  failureStreakAfter: number;
+  nextAt: number | null;
+  historyLengthBefore: number;
+  historyLengthAfter: number;
+  evictedHistory: boolean;
+  result: {
+    at: number;
+    status: 'failed';
+    issueCount: 1;
+  };
+  fingerprint: string;
+}
+
+type ExportRetentionIntegrityLeaseRecoveryPreviewCommand = {
+  action: 'preview';
+  expectedRevision: number;
+};
+
+type ExportRetentionIntegrityLeaseRecoveryApplyCommand = {
+  action: 'apply';
+  expectedRevision: number;
+  asOf: number;
+  inspectionId: number;
+  fingerprint: string;
+  confirmed: true;
+};
+
 export type ExportRetentionIntegritySchedulerCommand =
   | { action: 'configure'; expectedRevision: number; enabled: boolean; intervalMs: number }
   | { action: 'reset'; expectedRevision: number; confirmed: true }
@@ -82,7 +119,8 @@ function validResult(value: unknown, allowNever = false): value is ExportRetenti
 
 function validLease(value: unknown, nowMs: number): value is ExportRetentionIntegrityInspectionLease {
   return isRecord(value) && exactKeys(value, ['id', 'startedAt', 'leaseUntil']) && integer(value.id, 1) &&
-    timestamp(value.startedAt) && timestamp(value.leaseUntil) && value.leaseUntil >= value.startedAt &&
+    timestamp(value.startedAt) && value.startedAt <= nowMs && timestamp(value.leaseUntil) &&
+    value.leaseUntil >= value.startedAt && value.leaseUntil - value.startedAt <= EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS.leaseMs &&
     value.leaseUntil <= Math.min(maxTimestamp, nowMs + EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS.leaseMs);
 }
 
@@ -117,13 +155,113 @@ export function readExportRetentionIntegrityScheduler(input: unknown, nowMs = Da
   const latestHistory = history.at(-1) as ExportRetentionIntegrityInspectionHistory | undefined;
   const latestResult = latestHistory ? { at: latestHistory.at, status: latestHistory.status, digest: latestHistory.digest,
     bytes: latestHistory.bytes, profileCount: latestHistory.profileCount, issueCount: latestHistory.issueCount } : null;
-  if (input.nextId <= previousId || input.active && input.active.id !== input.nextId - 1 ||
+  if (input.nextId <= previousId || input.active && (input.active.id !== input.nextId - 1 || previousId >= input.active.id) ||
       last && last.at > nowMs || input.enabled && input.nextAt === null && input.active === null ||
-      input.history.length === 0 && last !== null || input.history.length > 0 && last === null ||
-      latestResult && JSON.stringify(last) !== JSON.stringify(latestResult) ||
+      input.history.length === 0 && (last !== null || input.failureStreak !== 0) || input.history.length > 0 && last === null ||
+      latestResult && !sameResult(last, latestResult) ||
       last?.status === 'failed' && input.failureStreak === 0 ||
       last && last.status !== 'failed' && input.failureStreak !== 0) return fail();
   return { state: structuredClone(input) as unknown as ExportRetentionIntegritySchedulerState, degraded: false };
+}
+
+function sameResult(left: unknown, right: ExportRetentionIntegrityInspectionResult | null): boolean {
+  if (!isRecord(left) || right === null) return left === right;
+  return left.at === right.at && left.status === right.status && left.digest === right.digest &&
+    left.bytes === right.bytes && left.profileCount === right.profileCount && left.issueCount === right.issueCount;
+}
+
+function failedRecoveryState(current: ExportRetentionIntegritySchedulerState, asOf: number) {
+  if (!timestamp(asOf) || !current.active || current.active.leaseUntil > asOf) {
+    throw new PublicError('没有可回收的过期保留包完整性巡检租约');
+  }
+  if (current.history.at(-1)?.at !== undefined && current.history.at(-1)!.at > asOf) {
+    throw new PublicError('保留包完整性巡检租约回收时间无效');
+  }
+  if (current.revision >= Number.MAX_SAFE_INTEGER) {
+    throw new PublicError('保留包完整性巡检调度版本已达上限');
+  }
+  const result: ExportRetentionIntegrityInspectionResult = {
+    at: asOf, status: 'failed', digest: null, bytes: null, profileCount: null, issueCount: 1,
+  };
+  const failureStreak = Math.min(32, current.failureStreak + 1);
+  const delay = Math.min(EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS.maxBackoffMs,
+    current.intervalMs * 2 ** Math.min(6, Math.max(0, failureStreak - 1)));
+  const history = [...current.history, { id: current.active.id, ...result }].slice(-EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS.history);
+  const state = saveChecked({ ...current, revision: current.revision + 1, active: null, failureStreak,
+    last: result, nextAt: current.enabled ? Math.min(maxTimestamp, asOf + delay) : null, history });
+  return { state, result, evictedHistory: history.length === current.history.length &&
+    current.history.length >= EXPORT_RETENTION_INTEGRITY_SCHEDULER_LIMITS.history };
+}
+
+function recoveryPlanPayload(current: ExportRetentionIntegritySchedulerState,
+  recovered: ReturnType<typeof failedRecoveryState>, asOf: number) {
+  const active = current.active!;
+  return {
+    schema: 'subhub.export-retention-integrity-recovery-plan.v1' as const,
+    version: 1 as const,
+    expectedRevision: current.revision,
+    inspectionId: active.id,
+    startedAt: active.startedAt,
+    leaseUntil: active.leaseUntil,
+    asOf,
+    enabled: current.enabled,
+    failureStreakBefore: current.failureStreak,
+    failureStreakAfter: recovered.state.failureStreak,
+    nextAt: recovered.state.nextAt,
+    historyLengthBefore: current.history.length,
+    historyLengthAfter: recovered.state.history.length,
+    evictedHistory: recovered.evictedHistory,
+    result: { at: recovered.result.at, status: 'failed' as const, issueCount: 1 as const },
+  };
+}
+
+function parseRecoveryCommand(input: unknown): ExportRetentionIntegrityLeaseRecoveryPreviewCommand |
+  ExportRetentionIntegrityLeaseRecoveryApplyCommand {
+  if (!isRecord(input) || typeof input.action !== 'string' || !integer(input.expectedRevision)) {
+    throw new PublicError('保留包完整性巡检租约回收命令无效');
+  }
+  if (input.action === 'preview' && exactKeys(input, ['action', 'expectedRevision'])) {
+    return { action: 'preview', expectedRevision: input.expectedRevision };
+  }
+  if (input.action === 'apply' && exactKeys(input, ['action', 'expectedRevision', 'asOf', 'inspectionId', 'fingerprint', 'confirmed']) &&
+      timestamp(input.asOf) && integer(input.inspectionId, 1) && typeof input.fingerprint === 'string' &&
+      /^[a-f0-9]{64}$/u.test(input.fingerprint) && input.confirmed === true) {
+    return { action: 'apply', expectedRevision: input.expectedRevision, asOf: input.asOf,
+      inspectionId: input.inspectionId, fingerprint: input.fingerprint, confirmed: true };
+  }
+  throw new PublicError('保留包完整性巡检租约回收命令无效');
+}
+
+/** Build a deterministic preview for an expired inspection lease without mutating storage. */
+export async function previewExportRetentionIntegrityLeaseRecovery(input: unknown, commandInput: unknown,
+  nowMs = Date.now()): Promise<ExportRetentionIntegrityLeaseRecoveryPlan> {
+  const command = parseRecoveryCommand(commandInput);
+  if (command.action !== 'preview') throw new PublicError('保留包完整性巡检租约回收预览命令无效');
+  const read = readExportRetentionIntegrityScheduler(input, nowMs);
+  if (read.degraded) throw new PublicError('保留包完整性巡检调度状态损坏，拒绝回收');
+  if (command.expectedRevision !== read.state.revision) throw new PublicError('保留包完整性巡检调度版本冲突，请重新读取');
+  const recovered = failedRecoveryState(read.state, nowMs);
+  const payload = recoveryPlanPayload(read.state, recovered, nowMs);
+  return { ...payload, fingerprint: await sha256(JSON.stringify(payload)) };
+}
+
+/** Apply a matching lease-recovery preview in one revision-guarded state transition. */
+export async function applyExportRetentionIntegrityLeaseRecovery(input: unknown, commandInput: unknown,
+  nowMs = Date.now()) {
+  const command = parseRecoveryCommand(commandInput);
+  if (command.action !== 'apply') throw new PublicError('保留包完整性巡检租约回收应用命令无效');
+  if (command.asOf > nowMs) throw new PublicError('保留包完整性巡检租约回收时间无效');
+  const read = readExportRetentionIntegrityScheduler(input, nowMs);
+  if (read.degraded) throw new PublicError('保留包完整性巡检调度状态损坏，拒绝回收');
+  if (command.expectedRevision !== read.state.revision) throw new PublicError('保留包完整性巡检调度版本冲突，请重新读取');
+  if (!read.state.active || read.state.active.id !== command.inspectionId) throw new PublicError('保留包完整性巡检租约已变更');
+  const recovered = failedRecoveryState(read.state, command.asOf);
+  const payload = recoveryPlanPayload(read.state, recovered, command.asOf);
+  const fingerprint = await sha256(JSON.stringify(payload));
+  if (fingerprint !== command.fingerprint) throw new PublicError('保留包完整性巡检租约回收预览已变更，请重新预览');
+  return { state: recovered.state, result: { action: 'apply' as const,
+    inspectionId: command.inspectionId, fingerprint, status: 'failed' as const,
+    nextAt: recovered.state.nextAt, failureStreak: recovered.state.failureStreak } };
 }
 
 function parseCommand(input: unknown): ExportRetentionIntegritySchedulerCommand {
@@ -161,7 +299,10 @@ export function nextExportRetentionIntegrityInspectionAt(input: unknown, nowMs =
 export function claimExportRetentionIntegrityInspection(input: unknown, nowMs = Date.now(), force = false) {
   const read = readExportRetentionIntegrityScheduler(input, nowMs);
   if (read.degraded) throw new PublicError('保留包完整性巡检调度状态损坏，拒绝写入');
-  const current = read.state;
+  let current = read.state;
+  if (current.active && current.active.leaseUntil <= nowMs) {
+    current = failedRecoveryState(current, nowMs).state;
+  }
   if ((!current.enabled && !force) || !force && (current.nextAt === null || current.nextAt > nowMs)) {
     return { state: current, claimed: false, lease: null };
   }
@@ -194,7 +335,11 @@ export function updateExportRetentionIntegrityScheduler(input: unknown, commandI
     return { state, changed: true, result: { action: 'reset' as const } };
   }
   if (!current.active || current.active.id !== command.inspectionId) throw new PublicError('保留包完整性巡检租约已失效');
-  if (command.result.at < current.active.startedAt || command.result.at > nowMs) throw new PublicError('保留包完整性巡检时间无效');
+  if (nowMs > current.active.leaseUntil) throw new PublicError('保留包完整性巡检租约已过期，请先回收');
+  if (command.result.at < current.active.startedAt || command.result.at > nowMs ||
+      current.history.at(-1)?.at !== undefined && current.history.at(-1)!.at > command.result.at) {
+    throw new PublicError('保留包完整性巡检时间无效');
+  }
   const failed = command.result.status === 'failed';
   const failureStreak = failed ? Math.min(32, current.failureStreak + 1) : 0;
   const multiplier = failed ? 2 ** Math.min(6, Math.max(0, failureStreak - 1)) : 1;

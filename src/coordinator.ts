@@ -61,7 +61,8 @@ import { advanceExportRetentionEvaluationAlerts, readExportRetentionAlertState, 
 import { exportExportRetentionAudit, queryExportRetentionAudit } from './export-retention-audit';
 import { previewExportRetentionAlertStrategy, readExportRetentionAlertStrategies, strategySelections,
   updateExportRetentionAlertStrategies, type ExportRetentionAlertStrategyState } from './export-retention-alert-strategies';
-import { claimExportRetentionIntegrityInspection, nextExportRetentionIntegrityInspectionAt,
+import { applyExportRetentionIntegrityLeaseRecovery, claimExportRetentionIntegrityInspection,
+  nextExportRetentionIntegrityInspectionAt, previewExportRetentionIntegrityLeaseRecovery,
   readExportRetentionIntegrityScheduler, updateExportRetentionIntegrityScheduler,
   type ExportRetentionIntegritySchedulerState } from './export-retention-integrity-scheduler';
 import { exportExportRetentionIntegrityReport, queryExportRetentionIntegrityReport } from './export-retention-integrity-report';
@@ -968,6 +969,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
         downloadExportRetentionIntegrityReport: async (query, format) => {
           const stored = await ctx.storage.get<unknown>([EXPORT_RETENTION_INTEGRITY_SCHEDULER]);
           return exportExportRetentionIntegrityReport(stored.get(EXPORT_RETENTION_INTEGRITY_SCHEDULER), query, format);
+        },
+        previewExportRetentionIntegrityLeaseRecovery: async command => {
+          const current = await ctx.storage.get<unknown>(EXPORT_RETENTION_INTEGRITY_SCHEDULER);
+          return previewExportRetentionIntegrityLeaseRecovery(current, command);
+        },
+        applyExportRetentionIntegrityLeaseRecovery: async command => {
+          const change = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(EXPORT_RETENTION_INTEGRITY_SCHEDULER);
+            const update = await applyExportRetentionIntegrityLeaseRecovery(current, command);
+            await transaction.put({ [EXPORT_RETENTION_INTEGRITY_SCHEDULER]: update.state });
+            return update;
+          });
+          this.exportRetentionIntegrityScheduler = change.state;
+          this.exportRetentionIntegritySchedulerDegraded = false;
+          await this.ensureAlarm(Date.now() + 1000, true);
+          return change.result;
         },
         configureExportRetentionIntegrityScheduler: async command => {
           const change = await ctx.storage.transaction(async transaction => {
@@ -2374,8 +2391,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private async runExportRetentionIntegrityInspection(nowMs: number, force = false) {
     const claimed = await this.ctx.storage.transaction(async transaction => {
       const stored = await transaction.get([EXPORT_RETENTION_INTEGRITY_SCHEDULER, EXPORT_RETENTION_PROFILES]);
-      const update = claimExportRetentionIntegrityInspection(stored.get(EXPORT_RETENTION_INTEGRITY_SCHEDULER), nowMs, force);
-      if (update.claimed) await transaction.put({ [EXPORT_RETENTION_INTEGRITY_SCHEDULER]: update.state });
+      const storedScheduler = stored.get(EXPORT_RETENTION_INTEGRITY_SCHEDULER);
+      const update = claimExportRetentionIntegrityInspection(storedScheduler, nowMs, force);
+      if (update.claimed || storedScheduler !== undefined && JSON.stringify(update.state) !== JSON.stringify(storedScheduler)) {
+        await transaction.put({ [EXPORT_RETENTION_INTEGRITY_SCHEDULER]: update.state });
+      }
       return { update, profiles: stored.get(EXPORT_RETENTION_PROFILES) };
     });
     if (!claimed.update.claimed || !claimed.update.lease) {

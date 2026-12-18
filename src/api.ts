@@ -1281,6 +1281,40 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'POST /api/export/plans/history/retention-integrity/recover': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('保留包完整性巡检租约回收不接受查询参数');
+    const action = !!ctx.data && typeof ctx.data === 'object' && !Array.isArray(ctx.data) ?
+      (ctx.data as { action?: unknown }).action : undefined;
+    if (action === 'preview') {
+      if (!ctx.env.CLOUD?.previewExportRetentionIntegrityLeaseRecovery) return fail('保留包完整性巡检租约回收需要云端协调器', 503);
+      try {
+        return ok(await ctx.env.CLOUD.previewExportRetentionIntegrityLeaseRecovery(ctx.data) as unknown as Record<string, unknown>);
+      } catch (error) {
+        if (!(error instanceof PublicError)) throw error;
+        if (error.message.includes('版本冲突') || error.message.includes('没有可回收')) {
+          return fail(error.message, 409);
+        }
+        if (error.message.includes('状态损坏') || error.message.includes('版本已达上限')) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    if (action === 'apply') {
+      if (!ctx.env.CLOUD?.applyExportRetentionIntegrityLeaseRecovery) return fail('保留包完整性巡检租约回收需要云端协调器', 503);
+      try {
+        return ok(await ctx.env.CLOUD.applyExportRetentionIntegrityLeaseRecovery(ctx.data) as unknown as Record<string, unknown>);
+      } catch (error) {
+        if (!(error instanceof PublicError)) throw error;
+        if (error.message.includes('版本冲突') || error.message.includes('租约已变更') || error.message.includes('预览已变更') ||
+            error.message.includes('没有可回收') || error.message.includes('时间无效')) {
+          return fail(error.message, 409);
+        }
+        if (error.message.includes('状态损坏') || error.message.includes('版本已达上限')) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    throw new PublicError('保留包完整性巡检租约回收命令无效');
+  },
   'GET /api/export/plans/history/retention-integrity/history': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const query = parseExportRetentionIntegrityReportQuery(ctx.url.searchParams);
@@ -3340,6 +3374,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/export/plans/history/retention-alert-strategies/apply',
   'POST /api/export/plans/history/retention-integrity/scheduler',
   'POST /api/export/plans/history/retention-integrity/run',
+  'POST /api/export/plans/history/retention-integrity/recover',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',

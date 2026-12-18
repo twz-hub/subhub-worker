@@ -697,6 +697,92 @@ test('retention integrity history report enforces admin access and exports a bou
   assert.match(await historyDownload.text(), /"type":"manifest"/);
 });
 
+test('retention integrity recovery previews and atomically reclaims an interrupted disabled lease', async context => {
+  const view = fixture(context);
+  const profilePath = '/api/export/plans/history/retention-profiles';
+  const schedulerPath = '/api/export/plans/history/retention-integrity/scheduler';
+  const recoveryPath = '/api/export/plans/history/retention-integrity/recover';
+  assert.equal((await view.call(recoveryPath, { account: 'reader', body: { action: 'preview', expectedRevision: 0 } })).status, 403);
+  assert.equal((await view.call(profilePath, { account: 'admin', body: { action: 'create', expectedStateRevision: 0,
+    name: 'Recovery target', policy: { maxEntries: 5 } } })).status, 200);
+  const configured = await view.call(schedulerPath, { account: 'admin', body: { action: 'configure', expectedRevision: 0,
+    enabled: false, intervalMs: 15 * 60_000 } });
+  assert.equal(configured.status, 200, await configured.clone().text());
+  const now = Date.now();
+  const current = structuredClone(view.stored.get('export-retention-integrity-scheduler')) as any;
+  current.revision += 1;
+  current.nextId = 2;
+  current.active = { id: 1, startedAt: now - 2_000, leaseUntil: now - 1 };
+  current.last = null;
+  current.history = [];
+  current.nextAt = null;
+  view.stored.set('export-retention-integrity-scheduler', current);
+  const previewResponse = await view.call(recoveryPath, { account: 'admin', body: { action: 'preview', expectedRevision: current.revision } });
+  assert.equal(previewResponse.status, 200, await previewResponse.clone().text());
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.inspectionId, 1);
+  assert.equal(preview.result.status, 'failed');
+  assert.equal(preview.historyLengthAfter, 1);
+  const stale = await view.call(recoveryPath, { account: 'admin', body: { action: 'apply', expectedRevision: current.revision,
+    asOf: preview.asOf, inspectionId: 1, fingerprint: '0'.repeat(64), confirmed: true } });
+  assert.equal(stale.status, 409);
+  assert.equal((view.stored.get('export-retention-integrity-scheduler') as any).active.id, 1);
+  const applied = await view.call(recoveryPath, { account: 'admin', body: { action: 'apply', expectedRevision: preview.expectedRevision,
+    asOf: preview.asOf, inspectionId: preview.inspectionId, fingerprint: preview.fingerprint, confirmed: true } });
+  assert.equal(applied.status, 200, await applied.clone().text());
+  const recovered = view.stored.get('export-retention-integrity-scheduler') as any;
+  assert.equal(recovered.active, null);
+  assert.equal(recovered.history[0].status, 'failed');
+  assert.equal(recovered.failureStreak, 1);
+  const repeated = await view.call(recoveryPath, { account: 'admin', body: { action: 'preview', expectedRevision: recovered.revision } });
+  assert.equal(repeated.status, 409);
+});
+
+test('retention integrity corruption fails closed across reports, recovery and scheduler writes', async context => {
+  const view = fixture(context);
+  const schedulerKey = 'export-retention-integrity-scheduler';
+  const corrupt = { schema: 'corrupt', version: 99 };
+  view.stored.set(schedulerKey, corrupt);
+  const history = await view.call('/api/export/plans/history/retention-integrity/history', { account: 'admin' });
+  assert.equal(history.status, 503);
+  for (const format of ['json', 'ndjson', 'csv']) {
+    const download = await view.call(`/api/export/plans/history/retention-integrity/history/download?format=${format}`, { account: 'admin' });
+    assert.equal(download.status, 503);
+  }
+  const recovery = await view.call('/api/export/plans/history/retention-integrity/recover', { account: 'admin',
+    body: { action: 'preview', expectedRevision: 0 } });
+  assert.equal(recovery.status, 503);
+  const configure = await view.call('/api/export/plans/history/retention-integrity/scheduler', { account: 'admin',
+    body: { action: 'configure', expectedRevision: 0, enabled: true, intervalMs: 15 * 60_000 } });
+  assert.equal(configure.status, 503);
+  assert.deepEqual(view.stored.get(schedulerKey), corrupt);
+});
+
+test('alarm persists an expired integrity lease failure before scheduling its backoff', async context => {
+  const view = fixture(context);
+  const schedulerPath = '/api/export/plans/history/retention-integrity/scheduler';
+  const configured = await view.call(schedulerPath, { account: 'admin', body: { action: 'configure', expectedRevision: 0,
+    enabled: true, intervalMs: 15 * 60_000 } });
+  assert.equal(configured.status, 200, await configured.clone().text());
+  const now = Date.now();
+  const state = structuredClone(view.stored.get('export-retention-integrity-scheduler')) as any;
+  state.revision += 1;
+  state.nextId = 2;
+  state.nextAt = now - 1;
+  state.active = { id: 1, startedAt: now - 2_000, leaseUntil: now - 1 };
+  state.last = null;
+  state.history = [];
+  view.stored.set('export-retention-integrity-scheduler', state);
+  view.restart();
+  await view.alarm();
+  const recovered = view.stored.get('export-retention-integrity-scheduler') as any;
+  assert.equal(recovered.active, null);
+  assert.equal(recovered.history[0].id, 1);
+  assert.equal(recovered.history[0].status, 'failed');
+  assert.ok(recovered.nextAt >= now + 15 * 60_000 - 1_000);
+  assert.ok(recovered.nextAt <= Date.now() + 15 * 60_000);
+});
+
 test('retention evaluation routes fixed anomaly and recovery alerts through durable channel deduplication', async context => {
   const view = fixture(context);
   view.env.ALERT_CHANNEL_POLICY_JSON = JSON.stringify({ version: 1, enabled: true, channels: [{ id: 'retention-log', kind: 'log',

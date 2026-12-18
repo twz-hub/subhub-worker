@@ -58,7 +58,8 @@ import type { ExportRetentionAuditFormat, ExportRetentionAuditQuery, exportExpor
   queryExportRetentionAudit } from './export-retention-audit';
 import type { previewExportRetentionAlertStrategy, readExportRetentionAlertStrategies,
   updateExportRetentionAlertStrategies } from './export-retention-alert-strategies';
-import type { readExportRetentionIntegrityScheduler, updateExportRetentionIntegrityScheduler } from './export-retention-integrity-scheduler';
+import type { applyExportRetentionIntegrityLeaseRecovery, previewExportRetentionIntegrityLeaseRecovery,
+  readExportRetentionIntegrityScheduler, updateExportRetentionIntegrityScheduler } from './export-retention-integrity-scheduler';
 import type { ExportRetentionIntegrityReportQuery, exportExportRetentionIntegrityReport,
   queryExportRetentionIntegrityReport } from './export-retention-integrity-report';
 import type { exportRuleAuditDownload, exportRuleAuditQuery, exportRuleAuditView } from './export-rule-audit';
@@ -391,6 +392,10 @@ export interface CloudRuntime {
     Promise<ReturnType<typeof queryExportRetentionIntegrityReport>>;
   downloadExportRetentionIntegrityReport?(query: ExportRetentionIntegrityReportQuery, format: 'json' | 'ndjson' | 'csv'):
     Promise<Awaited<ReturnType<typeof exportExportRetentionIntegrityReport>>>;
+  previewExportRetentionIntegrityLeaseRecovery?(command: unknown):
+    Promise<Awaited<ReturnType<typeof previewExportRetentionIntegrityLeaseRecovery>>>;
+  applyExportRetentionIntegrityLeaseRecovery?(command: unknown):
+    Promise<Awaited<ReturnType<typeof applyExportRetentionIntegrityLeaseRecovery>>['result']>;
   configureExportRetentionIntegrityScheduler?(command: unknown): Promise<ReturnType<typeof updateExportRetentionIntegrityScheduler>['result']>;
   runExportRetentionIntegrityInspection?(): Promise<unknown>;
   exportRetentionEvaluations?(query: Parameters<typeof exportRetentionEvaluationReport>[1]):
