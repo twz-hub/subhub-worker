@@ -481,7 +481,7 @@ export interface CloudRuntime {
   checkDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
   deviceSessions?(userId: string, version: string, currentSid?: string): Promise<DeviceSessionView[]>;
   revokeDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
-  restoreMetadataBackup?(metadata: MetadataBackup): void;
+  restoreMetadataBackup?(metadata: MetadataBackup, expectedCurrent?: MetadataBackup): void;
   scoreSnapshots?(ids: string[]): ReturnType<typeof scoreSnapshotReport>;
   exportScoreSnapshotComparison?(query: ScoreSnapshotComparisonExportQuery): Promise<Awaited<ReturnType<typeof exportScoreSnapshotComparison>>>;
   previewScoreSnapshotRetention?(policy: unknown): ReturnType<typeof previewScoreSnapshotRetention>;

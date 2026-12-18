@@ -1468,21 +1468,23 @@ export class SubHubCoordinator extends DurableObject<Env> {
         deviceSessions: async (userId, version, sid) => listSessions(this.deviceSessionState, userId, version, sid),
         revokeDeviceSession: async (userId, version, sid) => revokeSession(this.deviceSessionState, userId, version, sid),
         exportMetadataBackup: () => validateMetadataBackup({ version: 1, sourceLabels: normalizeSourceLabels(this.sourceLabelState), regionalProbes: normalizeRegionalProbes(this.regionalState) }),
-        restoreMetadataBackup: async metadata => {
+        restoreMetadataBackup: async (metadata, expectedCurrent) => {
           const validated = validateMetadataBackup(metadata);
-          const previousLabels = this.sourceLabelState;
-          const previousRegional = this.regionalState;
+          const expected = expectedCurrent === undefined ? undefined : validateMetadataBackup(expectedCurrent);
+          await this.ctx.storage.transaction(async transaction => {
+            if (expected) {
+              const stored = await transaction.get<unknown>(['source-labels', 'regional-probes']);
+              const current = validateMetadataBackup({ version: 1,
+                sourceLabels: normalizeSourceLabels(stored.get('source-labels')),
+                regionalProbes: normalizeRegionalProbes(stored.get('regional-probes')) });
+              if (JSON.stringify(current) !== JSON.stringify(expected)) throw new PublicError('备份元数据目标已变化');
+            }
+            await transaction.put({ 'source-labels': validated.sourceLabels, 'regional-probes': validated.regionalProbes });
+          });
           this.sourceLabelState = validated.sourceLabels;
           this.regionalState = validated.regionalProbes;
-          try {
-            await this.ctx.storage.put({ 'source-labels': this.sourceLabelState, 'regional-probes': this.regionalState });
-            this.savedSourceLabels = JSON.stringify(this.sourceLabelState);
-            this.savedRegionalProbes = JSON.stringify(this.regionalState);
-          } catch (error) {
-            this.sourceLabelState = previousLabels;
-            this.regionalState = previousRegional;
-            throw error;
-          }
+          this.savedSourceLabels = JSON.stringify(this.sourceLabelState);
+          this.savedRegionalProbes = JSON.stringify(this.regionalState);
         },
         scoreSnapshots: ids => scoreSnapshotReport(this.scoreSnapshots, ids),
         exportScoreSnapshotComparison: query => exportScoreSnapshotComparison(this.scoreSnapshots, query),

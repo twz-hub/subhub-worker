@@ -44,6 +44,8 @@ export function buildOpenApi(markdown) {
         '400': { description: 'Invalid request where applicable.' },
         '401': { description: 'Authentication required where applicable.' },
         '403': { description: 'Insufficient role or request rejected where applicable.' },
+        ...(route.method === 'post' && route.path === '/api/backups/restore'
+          ? { '409': { description: 'Stored backup target changed since preview; no restore writes were applied.' } } : {}),
         '429': { description: 'Rate limited where applicable; may include Retry-After.' },
         '500': { description: 'Service error; public response does not expose internal error codes consistently.' },
       },

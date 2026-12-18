@@ -71,15 +71,36 @@ function fixture(context: TestContext) {
     ['signed-links', { version: 1, active: { ['ab'.repeat(16)]: Date.now() + 60_000 } }],
     ['private-operational-state', { session: 'DO_PRIVATE_SENTINEL', nonce: 'DO_PRIVATE_SENTINEL' }]]);
   let failNextStoragePut = false;
+  let mutateTargetBeforeStorageFailure = false;
+  let mutateMetadataBeforeNextTransaction = false;
   let alarm: number | null = null;
+  const writeStorage = async (values: Record<string, unknown>) => {
+    if (failNextStoragePut && (Object.hasOwn(values, 'source-labels') || Object.hasOwn(values, 'regional-probes'))) {
+      failNextStoragePut = false;
+      if (mutateTargetBeforeStorageFailure) {
+        mutateTargetBeforeStorageFailure = false;
+        db.sqlite.prepare("UPDATE nodes SET name='Concurrent change' WHERE id='node-a'").run();
+      }
+      throw new Error('synthetic DO storage failure');
+    }
+    for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value));
+  };
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
-    put: async (values: Record<string, unknown>) => {
-      if (failNextStoragePut && (Object.hasOwn(values, 'source-labels') || Object.hasOwn(values, 'regional-probes'))) {
-        failNextStoragePut = false;
-        throw new Error('synthetic DO storage failure');
+    put: writeStorage,
+    transaction: async (work: (transaction: { get: (keys: string | string[]) => Promise<unknown>; put: typeof writeStorage }) => Promise<unknown>) => {
+      if (mutateMetadataBeforeNextTransaction) {
+        mutateMetadataBeforeNextTransaction = false;
+        stored.set('source-labels', { version: 1, entries: { 'source-a': { group: 'Concurrent', tags: ['new'], updatedAt: Date.now() } } });
       }
-      for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value));
+      const writes: Record<string, unknown> = {};
+      const result = await work({
+        get: async keys => typeof keys === 'string' ? structuredClone(stored.get(keys)) :
+          new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
+        put: async values => { Object.assign(writes, structuredClone(values)); },
+      });
+      if (Object.keys(writes).length) await writeStorage(writes);
+      return result;
     },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;
@@ -87,7 +108,11 @@ function fixture(context: TestContext) {
   const payload = Buffer.from(JSON.stringify({ id: 'admin', version: 'v1', exp: Date.now() + 600_000 })).toString('base64url');
   const cookie = '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex');
   let coordinator = new SubHubCoordinator(state, env);
-  return { db, stored, labels, regional, failNextStoragePut() { failNextStoragePut = true; },
+  return { db, stored, labels, regional, failNextStoragePut(mutateTarget = false) {
+    failNextStoragePut = true;
+    mutateTargetBeforeStorageFailure = mutateTarget;
+  },
+    mutateMetadataBeforeNextTransaction() { mutateMetadataBeforeNextTransaction = true; },
     restart() { coordinator = new SubHubCoordinator(state, env); },
     async call(path: string, body?: unknown) {
       return coordinator.fetch(new Request('https://panel.example.invalid' + path, {
@@ -197,6 +222,39 @@ test('opt-in restore compensates D1 business changes when DO metadata persistenc
     businessRestored: false, metadataApplied: false, rollbackComplete: true });
   assert.deepEqual(view.db.sqlite.prepare('SELECT name FROM nodes WHERE id=?').get('node-a'), originalNode);
   assert.deepEqual(view.stored.get('source-labels'), view.labels);
+  assert.deepEqual(view.stored.get('regional-probes'), view.regional);
+});
+
+test('metadata failure compensation preserves a target changed after the restore commit', async context => {
+  const view = fixture(context);
+  const backup = await (await view.call('/api/backup?metadata=1')).json() as any;
+  backup.nodes[0].name = 'Replacement';
+  backup.metadata.sourceLabels.entries['source-a'].group = 'Replacement';
+  view.failNextStoragePut(true);
+
+  const response = await view.call('/api/restore?metadata=1', backup);
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { ok: false,
+    error: '元数据未能持久化，业务回滚也未完成；请立即检查状态',
+    businessRestored: true, metadataApplied: false, rollbackComplete: false });
+  assert.equal(view.db.sqlite.prepare('SELECT name FROM nodes WHERE id=?').get('node-a')!.name, 'Concurrent change');
+  assert.deepEqual(view.stored.get('source-labels'), view.labels);
+  assert.deepEqual(view.stored.get('regional-probes'), view.regional);
+});
+
+test('metadata restore compares its DO target revision before applying and compensates D1 on drift', async context => {
+  const view = fixture(context);
+  const backup = await (await view.call('/api/backup?metadata=1')).json() as any;
+  backup.nodes[0].name = 'Replacement';
+  backup.metadata.sourceLabels.entries['source-a'].group = 'Replacement';
+  view.mutateMetadataBeforeNextTransaction();
+
+  const response = await view.call('/api/restore?metadata=1', backup);
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { ok: false,
+    error: '元数据未能持久化，业务数据已回滚', businessRestored: false, metadataApplied: false, rollbackComplete: true });
+  assert.equal(view.db.sqlite.prepare('SELECT name FROM nodes WHERE id=?').get('node-a')!.name, 'Node');
+  assert.equal((view.stored.get('source-labels') as any).entries['source-a'].group, 'Concurrent');
   assert.deepEqual(view.stored.get('regional-probes'), view.regional);
 });
 

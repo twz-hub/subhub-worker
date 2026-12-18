@@ -2369,7 +2369,7 @@
     "/api/backups/restore": {
       "post": {
         "operationId": "postApiBackupsRestore",
-        "summary": "按预览快照哈希确认并恢复已存备份",
+        "summary": "按备份与目标快照双哈希确认并恢复已存备份",
         "security": [
           {
             "PanelSession": []
@@ -2387,6 +2387,9 @@
           },
           "403": {
             "description": "Insufficient role or request rejected where applicable."
+          },
+          "409": {
+            "description": "Stored backup target changed since preview; no restore writes were applied."
           },
           "429": {
             "description": "Rate limited where applicable; may include Retry-After."
