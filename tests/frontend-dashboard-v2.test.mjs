@@ -28,11 +28,12 @@ class Element {
   getBoundingClientRect() { return { top: 0, height: 100 }; }
   remove() {}
 }
-function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard = null) {
+function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard = null, fixedNow = null) {
   const values = new Map(initialStorage);
   let blockedStorageKey = '';
+  const clock = fixedNow === null ? {} : { Date: class extends Date { static now() { return fixedNow; } } };
   const document = { activeElement: null };
-  const context = { globalThis: null, SubHubI18n: { getLang }, ...(clipboard ? { navigator: { clipboard } } : {}),
+  const context = { globalThis: null, SubHubI18n: { getLang }, ...clock, ...(clipboard ? { navigator: { clipboard } } : {}),
     localStorage: { getItem: key => values.get(key) ?? null, setItem(key, value) { if (blockedStorageKey === key) throw new Error('blocked'); values.set(key, String(value)); }, removeItem: key => values.delete(key) },
     document: { ...document, createElement: tag => new Element(tag), createElementNS: () => new Element('svg') } };
   context.globalThis = context;
@@ -1339,7 +1340,7 @@ test('dashboard separates the latest complete UTC day from today partial evidenc
 });
 
 test('dashboard summarizes the highest sampled-day failure share with its sample limit', () => {
-  const api = fixture(); const parent = new Element();
+  const api = fixture(() => 'zh-CN', new Map(), null, Date.parse('2026-12-12T12:00:00Z')); const parent = new Element();
   const nodes = [{ history: [
     { t: '2026-12-10T01:00:00Z', ok: 0 }, { t: '2026-12-10T02:00:00Z', ok: 1 },
     { t: '2026-12-11T01:00:00Z', ok: 0 }, { t: '2026-12-12T01:00:00Z', ok: 1 },

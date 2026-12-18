@@ -3697,7 +3697,7 @@ globalThis.SubHubPanelDeferredAssets?.register('healthCalendar', parent => {
   globalThis.SubHubPanelHealthCalendar?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('subscriptionTraffic', parent => {
-  globalThis.SubHubPanelSubscriptionTraffic?.bind({ getSubs: () => state.subs, authorized: isAdmin, epoch: () => authEpoch });
+  globalThis.SubHubPanelSubscriptionTraffic?.bind({ authorized: isAdmin, epoch: () => authEpoch, getUser: () => state.me.id, getSubs: () => state.subs });
   globalThis.SubHubPanelSubscriptionTraffic?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('settingsBackup', parent => {

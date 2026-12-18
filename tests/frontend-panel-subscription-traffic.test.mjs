@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { TextEncoder } from 'node:util';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-subscription-traffic.js', import.meta.url), 'utf8');
@@ -17,21 +19,36 @@ class Element {
   replaceChildren(...values) { this.children = values; this.content = ''; }
   setAttribute(key, value) { this.attributes[key] = value; }
   addEventListener(key, value) { this.events[key] = value; }
+  focus() { this.focused = true; }
   remove() {}
 }
-function fixture(subs = []) {
+function fixture(subs = [], options = {}) {
+  const storage = options.storage || new Map();
+  const localStorage = {
+    get length() { return storage.size; },
+    key(index) { return [...storage.keys()][index] ?? null; },
+    getItem(key) { return storage.has(key) ? storage.get(key) : null; },
+    setItem(key, value) { storage.set(key, String(value)); },
+    removeItem(key) { storage.delete(key); },
+  };
   const window = {}, context = {
     window,
     document: { createElement: tag => new Element(tag) },
+    localStorage,
+    crypto: webcrypto,
+    TextEncoder,
+    confirm: () => options.confirmed !== false,
     fetch() { assert.fail('traffic panel must not fetch'); },
-    localStorage: { getItem() { assert.fail('traffic panel must not read storage'); }, setItem() { assert.fail('traffic panel must not write storage'); } },
   };
   runInNewContext(script, context);
-  let authorized = true, epoch = 1;
+  let authorized = true, epoch = 1, accountId = options.accountId || 'admin-account';
   const api = window.SubHubPanelSubscriptionTraffic;
-  api.bind({ authorized: () => authorized, epoch: () => epoch, getSubs: () => subs });
+  api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => accountId, getSubs: () => subs,
+    confirm: message => { assert.match(message, /清除|Clear/); return options.confirmed !== false; } });
   const parent = new Element('main'), root = api.mount(parent);
-  return { api, root, parent, setSubs(value) { subs = value; }, logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; }, context };
+  return { api, root, parent, storage, setSubs(value) { subs = value; },
+    setAccount(value) { accountId = value; epoch++; api.update(); },
+    logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; api.update(); }, context };
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
 const DAY = 86400000;
@@ -99,4 +116,166 @@ test('rendering is anonymized, text-equivalent, and clears on logout', () => {
   view.logout();
   assert.equal(view.root.hidden, true);
   assert.equal(view.root.children[1].children.length, 0);
+});
+
+test('explicit observations persist hashed local-only identities within account and remain bounded', async () => {
+  const source = { id: 'PRIVATE_SOURCE_ID', name: 'PRIVATE_SOURCE_NAME', url: 'https://secret.invalid/token',
+    traffic: { total: 1000, upload: 200, download: 300 }, traffic_updated: current };
+  const storage = new Map();
+  const first = fixture([source], { accountId: 'PRIVATE_ACCOUNT', storage });
+  const saved = await first.api.capture(clock);
+  assert.equal(saved.state, 'saved');
+  assert.equal(saved.saved, true);
+  assert.equal(saved.sourceCount, 1);
+  assert.equal(first.storage.size, 2);
+  const [storageKey, storedValue] = [...first.storage.entries()].find(([key]) => key.startsWith('subhub:subscription-traffic-history:v1:'));
+  assert.match(storageKey, /^subhub:subscription-traffic-history:v1:[a-f0-9]{64}$/);
+  assert.doesNotMatch(storageKey + storedValue, /PRIVATE_ACCOUNT|PRIVATE_SOURCE_ID|PRIVATE_SOURCE_NAME|secret\.invalid/);
+  const history = JSON.parse(storedValue);
+  assert.equal(history.version, 1);
+  assert.equal(history.snapshots.length, 1);
+  assert.equal(history.snapshots[0].sources.length, 1);
+  assert.match(history.snapshots[0].sources[0].key, /^[a-f0-9]{64}$/);
+  assert.equal((await first.api.capture(clock + 1)).state, 'duplicate');
+
+  const second = fixture([source], { accountId: 'OTHER_ACCOUNT', storage });
+  assert.equal((await second.api.capture(clock)).state, 'saved');
+  assert.equal(second.storage.size, 3);
+  const firstKey = await first.api.storageKey('PRIVATE_ACCOUNT');
+  const secondKey = await second.api.storageKey('OTHER_ACCOUNT');
+  assert.notEqual(firstKey, secondKey);
+  assert.equal(first.storage.get(firstKey), storedValue);
+  assert.equal((await second.api.clearHistory()).cleared, true);
+  assert.equal(first.storage.get(firstKey), storedValue);
+});
+
+test('comparison rejects plan changes, resets, repeated provider times, and timestamp regressions', () => {
+  const api = fixture().api;
+  const previous = { total: 1000, used: 500, providerAt: clock - DAY };
+  assert.equal(api.compareObservations(previous, { total: 1000, used: 650, providerAt: clock }).state, 'increased');
+  assert.equal(api.compareObservations(previous, { total: 1000, used: 650, providerAt: clock }).delta, 150);
+  assert.equal(api.compareObservations(previous, { total: 2000, used: 650, providerAt: clock }).state, 'quota-changed');
+  assert.equal(api.compareObservations(previous, { total: 1000, used: 300, providerAt: clock }).state, 'counter-reset');
+  assert.equal(api.compareObservations(previous, { total: 1000, used: 650, providerAt: previous.providerAt }).state, 'same-provider-snapshot');
+  assert.equal(api.compareObservations(previous, { total: 1000, used: 650, providerAt: previous.providerAt - 1 }).state, 'time-regressed');
+  assert.equal(api.compareObservations(previous, { total: 1000, used: 500, providerAt: clock }).state, 'unchanged');
+});
+
+test('captures only complete identified observations with valid provider times', async () => {
+  const view = fixture([
+    { id: 'valid-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current },
+    { id: 'missing-time', traffic: { total: 100, upload: 1, download: 2 } },
+    { name: 'no-stable-id', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current },
+    { id: 'future-time', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: new Date(clock + 10 * DAY).toISOString() },
+    { id: 'bad-counters', traffic: { total: 100, upload: 1, download: Number.MAX_SAFE_INTEGER }, traffic_updated: current },
+  ]);
+  const saved = await view.api.capture(clock);
+  assert.equal(saved.state, 'saved');
+  assert.equal(saved.sourceCount, 1);
+  const key = await view.api.storageKey();
+  const history = JSON.parse(view.storage.get(key));
+  assert.equal(history.snapshots[0].sources.length, 1);
+
+  const invalid = fixture([{ traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current }]);
+  const result = await invalid.api.capture(clock);
+  assert.equal(result.state, 'no-valid-samples');
+  assert.equal(invalid.storage.size, 0);
+});
+
+test('invalid history is preserved until explicit account-scoped clearing', async () => {
+  const storage = new Map();
+  const view = fixture([], { accountId: 'PRIVATE_ACCOUNT', storage });
+  const key = await view.api.storageKey();
+  storage.set(key, '{broken json');
+  assert.equal((await view.api.capture(clock)).state, 'corrupt');
+  assert.equal(storage.get(key), '{broken json');
+  storage.set(key, 'x'.repeat(192 * 1024 + 1));
+  assert.equal((await view.api.capture(clock)).state, 'corrupt');
+  assert.equal(storage.get(key).length, 192 * 1024 + 1);
+  storage.set(key, '{broken json');
+  const cleared = await view.api.clearHistory();
+  assert.equal(cleared.cleared, true);
+  assert.equal(storage.has(key), false);
+});
+
+test('account history slots cap at eight and a cleared slot can be reused', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  for (let index = 0; index < 8; index++) {
+    const account = fixture([source], { accountId: 'account-' + index, storage });
+    assert.equal((await account.api.capture(clock)).state, 'saved');
+  }
+  const ninth = fixture([source], { accountId: 'account-8', storage });
+  assert.equal((await ninth.api.capture(clock)).state, 'account-limit');
+  const first = fixture([source], { accountId: 'account-0', storage });
+  assert.equal((await first.api.clearHistory()).cleared, true);
+  assert.equal((await ninth.api.capture(clock)).state, 'saved');
+});
+
+test('damaged or missing account index is rebuilt from validated account histories', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const view = fixture([source], { accountId: 'recoverable-account', storage });
+  assert.equal((await view.api.capture(clock)).state, 'saved');
+  storage.set('subhub:subscription-traffic-history:index:v1', '{invalid');
+  view.setSubs([{ ...source, traffic: { total: 100, upload: 2, download: 3 }, traffic_updated: new Date(clock).toISOString() }]);
+  assert.equal((await view.api.capture(clock + DAY)).state, 'saved');
+  const index = JSON.parse(storage.get('subhub:subscription-traffic-history:index:v1'));
+  assert.equal(index.version, 1);
+  assert.equal(index.accounts.length, 1);
+});
+
+test('history validator enforces schema, time order, count, and storage-size bounds', () => {
+  const api = fixture().api;
+  const valid = { version: 1, snapshots: [{ capturedAt: clock, sources: [{ key: 'a'.repeat(64), total: 100, used: 50, providerAt: clock - 1 }] }] };
+  assert.ok(api.validateHistory(valid));
+  assert.equal(api.validateHistory({ ...valid, extra: true }), null);
+  assert.equal(api.validateHistory({ version: 1, snapshots: [valid.snapshots[0], valid.snapshots[0]] }), null);
+  assert.equal(api.validateHistory({ version: 1, snapshots: Array.from({ length: 13 }, (_, index) => ({ capturedAt: clock + index, sources: [] })) }), null);
+  assert.equal(api.validateHistory({ version: 1, snapshots: [{ capturedAt: clock, sources: [{ ...valid.snapshots[0].sources[0], providerAt: clock + 1 }] }] }), null);
+});
+
+test('accessible controls record and render only a qualified provider-counter delta', async () => {
+  const source = { id: 'source-private', name: 'hidden name', traffic: { total: 1000, upload: 100, download: 100 }, traffic_updated: current };
+  const view = fixture([source]);
+  const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+  const waitFor = async predicate => {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    assert.fail('timed out waiting for local-history UI');
+  };
+  await waitFor(() => findCapture() && !findCapture().disabled);
+  const firstCapture = findCapture();
+  assert.equal(firstCapture.type, 'button');
+  const historyStatus = descendants(view.root).find(node => node.id === 'panel-subscription-traffic-history-status');
+  assert.equal(historyStatus.attributes['aria-live'], 'polite');
+  await firstCapture.events.click();
+  assert.equal(view.storage.size, 2);
+  const focusedCapture = findCapture();
+  await waitFor(() => focusedCapture?.focused === true);
+
+  view.setSubs([{ ...source, traffic: { total: 1000, upload: 180, download: 170 }, traffic_updated: new Date(clock).toISOString() }]);
+  view.api.update();
+  await waitFor(() => findCapture() && !findCapture().disabled);
+  await findCapture().events.click();
+  await waitFor(() => view.root.textContent.includes('记录间增加 150 B'));
+  assert.doesNotMatch(view.root.textContent, /source-private|hidden name/);
+  assert.match(view.root.textContent, /不是速率/);
+});
+
+test('recorded observations survive panel remount while remaining account-specific', async () => {
+  const storage = new Map();
+  const source = { id: 'persisted-source', traffic: { total: 500, upload: 40, download: 60 }, traffic_updated: current };
+  const original = fixture([source], { accountId: 'account-with-history', storage });
+  assert.equal((await original.api.capture(clock)).state, 'saved');
+  const remounted = fixture([source], { accountId: 'account-with-history', storage });
+  const otherAccount = fixture([source], { accountId: 'account-without-history', storage });
+  for (let attempt = 0; attempt < 50 && !remounted.root.textContent.includes('只有一次记录'); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  assert.match(remounted.root.textContent, /本机保存 1 次快照/);
+  assert.match(remounted.root.textContent, /只有一次记录/);
+  assert.doesNotMatch(otherAccount.root.textContent, /本机保存 1 次快照/);
 });
