@@ -18,6 +18,7 @@ import { exportAuditExportIntegrityReport, buildAuditExportIntegrityReport,
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore,
   readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
+import { compareBackups, exportBackupComparison, parseBackupComparisonFormat, parseBackupComparisonRequest } from './backup-comparison';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
@@ -3216,6 +3217,24 @@ const routes: Record<string, Handler> = {
   'GET /api/backups': async ctx => {
     const { points } = await inspectRecoveryPoints(ctx.env);
     return ok({ backups: points, recoveryPoints: points });
+  },
+  'POST /api/backups/compare': async ctx => {
+    const request = parseBackupComparisonRequest(ctx.data);
+    const format = parseBackupComparisonFormat(ctx.url.searchParams);
+    let report: Awaited<ReturnType<typeof compareBackups>>;
+    try {
+      report = await compareBackups(ctx.env, request.left, request.right);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('完整性校验')) return fail(error.message, 503);
+      throw error;
+    }
+    if (!report) return fail('备份不存在', 404);
+    if (!format) return ok(report);
+    const attachment = exportBackupComparison(report, format);
+    const response = textResponse(ctx, attachment.text, attachment.contentType, attachment.filename, true);
+    response.headers.set('X-Subhub-Backup-Comparison-SHA256', await sha256(attachment.text));
+    response.headers.set('X-Subhub-Backup-Comparison-Bytes', String(textEncoder.encode(attachment.text).byteLength));
+    return response;
   },
   'POST /api/backups/refresh': async ctx => {
     if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');

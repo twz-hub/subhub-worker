@@ -10,6 +10,25 @@ All file-producing operations now write a private 0600 temporary file beside the
 
 ## Existing backup scope
 
+The authenticated `POST /api/backups/compare` endpoint provides a read-only
+consistency report for two retained recovery points. The request contains two
+different bounded backup names, `left` and `right`; both points are loaded
+through the same ordered chunk, UTF-8 size, content SHA-256 and JSON parser
+checks used by restore. Restore-compatible normalization is also run before a
+comparison is produced, so malformed node, token, subscription or settings
+sections fail closed instead of producing a misleading diff.
+
+The report includes only each point's name, creation time, bounded byte size,
+integrity mode and content digest. Node, subscription and token collections are
+matched by a stable identity (node fingerprints when available, otherwise a
+bounded record identity); settings and metadata are compared by aggregate map
+entries. Every section reports left/right counts, added, removed, changed,
+unchanged and duplicate counts. No node ID, endpoint, subscription URL, token,
+setting value, metadata value or backup body is returned. The JSON response is
+preview-only (`dryRun:true`, `mutationsPerformed:false`) and performs no D1 or
+Durable Object writes. `format=json|ndjson|csv` projects the exact same report
+for offline review and supplies SHA-256 and UTF-8 byte headers on downloads.
+
 SubHub already keeps the latest seven daily automatic business backups in the
 same D1 database. A database or account loss can therefore affect both live data
 and these backups. Export a business backup from the authenticated settings page

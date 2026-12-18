@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,7 +24,7 @@ class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');
   readonly queries: string[] = [];
   constructor() {
-    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity']) {
+    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity']) {
       this.sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
     }
   }
@@ -139,6 +139,39 @@ test('real coordinator backups require opt-in and export only whitelisted DO met
   assert.ok(Object.keys((view.stored.get('signed-links') as { active: object }).active).length);
   assert.ok(view.stored.has('audit-log'));
   assert.equal(view.stored.has('private-operational-state'), true);
+});
+
+test('backup comparison API is admin-only, preview-only and supports integrity-checked downloads', async context => {
+  const view = fixture(context);
+  const backupResponse = await view.call('/api/backup');
+  const body = await backupResponse.text();
+  const digest = createHash('sha256').update(body).digest('hex');
+  for (const [name, created] of [['subhub-left.json', '2026-12-17'], ['subhub-right.json', '2026-12-18']] as const) {
+    view.db.sqlite.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)')
+      .run(name, Buffer.byteLength(body), created, digest);
+    view.db.sqlite.prepare('INSERT INTO backup_chunks(name,part,body,sha256) VALUES(?,?,?,?)')
+      .run(name, 0, body, digest);
+  }
+  const json = await view.call('/api/backups/compare', { left: 'subhub-left.json', right: 'subhub-right.json' });
+  assert.equal(json.status, 200);
+  const report = await json.json() as any;
+  assert.equal(report.ok, true);
+  assert.equal(report.dryRun, true);
+  assert.equal(report.mutationsPerformed, false);
+  assert.equal(report.identicalContent, true);
+  assert.equal(JSON.stringify(report).includes('password'), false);
+  const csv = await view.call('/api/backups/compare?format=csv', { left: 'subhub-left.json', right: 'subhub-right.json' });
+  assert.equal(csv.status, 200);
+  assert.equal(csv.headers.get('Content-Disposition'), 'attachment; filename="subhub-backup-comparison.csv"');
+  assert.match(csv.headers.get('X-Subhub-Backup-Comparison-SHA256') || '', /^[a-f0-9]{64}$/);
+  assert.match(csv.headers.get('X-Subhub-Backup-Comparison-Bytes') || '', /^\d+$/);
+  assert.match(await csv.text(), /^section,left_count,right_count/m);
+  const ordinary = await view.call('/api/backups/compare', { left: 'subhub-left.json', right: 'subhub-right.json' });
+  assert.equal(ordinary.status, 200);
+  assert.equal(digest.length, 64);
+  view.db.sqlite.prepare('UPDATE backup_chunks SET body=? WHERE name=?').run('{}', 'subhub-left.json');
+  const damaged = await view.call('/api/backups/compare', { left: 'subhub-left.json', right: 'subhub-right.json' });
+  assert.equal(damaged.status, 503);
 });
 
 test('restore without opt-in validates but ignores metadata and legacy backup preserves DO state', async context => {

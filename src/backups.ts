@@ -86,7 +86,7 @@ export function normalizeSettings(data: Record<string, any>) {
 const BACKUP_CHUNK_SIZE = 100_000;
 const MAX_BACKUP_CHUNKS = Math.ceil(BACKUP_MAX_BODY / BACKUP_CHUNK_SIZE);
 
-async function loadVerifiedBackup(env: Env, name: string) {
+export async function loadVerifiedBackup(env: Env, name: string) {
   const metadata = await env.DB.prepare('SELECT size,sha256 FROM backups WHERE name=?').bind(name).first<{ size: number; sha256: string | null }>();
   if (!metadata) return null;
   const invalid = (integrityCode = 'BACKUP_INVALID', part?: number) => Object.assign(
@@ -122,7 +122,7 @@ async function loadVerifiedBackup(env: Env, name: string) {
   }
   const integrity = metadata.sha256 === null ? 'legacy-size' as const : 'sha256' as const;
   try { return { body, payload: parseBackup(body), integrity, chunkIntegrity: hasChunkDigests ? 'sha256' as const : 'legacy' as const,
-    contentSha256: await sha256(body) }; }
+    contentSha256: await sha256(body), size: metadata.size }; }
   catch { throw invalid(); }
 }
 
