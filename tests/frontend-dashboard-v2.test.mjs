@@ -58,6 +58,8 @@ const layoutProfileBatchControl = (root, name) => allElements(root).find(item =>
   item.dataset?.dashboardLayoutProfile === 'batch-item' && item.dataset.dashboardLayoutProfileName === name);
 const layoutHistoryControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardLayoutProfile === `history-${action}`);
 const aggregateSnapshotControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardAggregateSnapshot === action);
+const aggregateSnapshotPointControl = (root, id, side) => allElements(root).find(item =>
+  item.dataset?.dashboardAggregateSnapshotPoint === side && item.dataset.dashboardAggregateSnapshotId === id);
 
 test('empty dashboard is bounded and explicitly unknown', () => {
   const api = fixture();
@@ -120,8 +122,8 @@ test('quota coverage separates exhausted snapshots from missing fields, even wit
   assert.match(walk(root), /3 \/ 5 complete source snapshots/);
   assert.match(walk(root), /Sources with exhausted quota in the snapshot: 2/);
   api.render(api.analyze(null, sources.slice(3), now));
-  assert.match(walk(root), /Unknown 0 \/ 2 complete source snapshots/);
-  assert.doesNotMatch(walk(root), /exhausted quota|safe numeric range/);
+  assert.match(walk(root.children[4]), /Unknown 0 \/ 2 complete source snapshots/);
+  assert.doesNotMatch(walk(root.children[4]), /exhausted quota|safe numeric range/);
 });
 
 test('remaining quota overflow never presents a partial sum as a total', () => {
@@ -1855,4 +1857,136 @@ test('dashboard aggregate snapshot writes fail closed without cross-tab locks or
   assert.equal(api.storage.has(key), false);
   assert.equal(aggregateSnapshotControl(root, 'save').disabled, true);
   assert.match(aggregateSnapshotControl(root, 'status').textContent, /保护|安全保存/);
+});
+
+test('dashboard aggregate snapshot trend selects allowlisted metrics and keeps unknown observations visible', () => {
+  let language = 'zh-CN';
+  const api = fixture(() => language, new Map(), null, now);
+  const state = {
+    nodes: [{ status: 'alive' }],
+    sources: [{ traffic: { total: 100, upload: 0, download: 0 } }],
+  };
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => state.nodes, getSubs: () => state.sources });
+  const root = api.mount(new Element());
+  const save = aggregateSnapshotControl(root, 'save');
+  save.events.click();
+  state.nodes = [{ status: 'dead' }, { status: 'unknown' }];
+  state.sources = [{ traffic: { total: 100, upload: 100, download: 0 } }];
+  save.events.click();
+
+  const metric = aggregateSnapshotControl(root, 'trend-metric');
+  assert.equal(metric.children.length, 14, 'trend choices come from the fixed allowlist');
+  metric.value = 'remaining';
+  metric.events.change();
+  const chart = aggregateSnapshotControl(root, 'trend-chart');
+  const svg = chart.children[0];
+  assert.equal(svg.getAttribute('role'), 'img');
+  assert.match(svg.getAttribute('aria-label'), /手动保存的观察点/);
+  assert.match(walk(svg), /100 B/);
+  const list = aggregateSnapshotControl(root, 'trend-list');
+  assert.equal(list.children.length, 2);
+  assert.match(walk(list), /100 B/);
+  assert.match(walk(list), /0 B/);
+  assert.match(walk(list), /-100 B 较上次/);
+  assert.match(walk(list), /2026-12-12/);
+  metric.value = 'evidence.failureRate';
+  metric.events.change();
+  assert.match(walk(aggregateSnapshotControl(root, 'trend-chart')), /未知/);
+  assert.equal(walk(aggregateSnapshotControl(root, 'trend-list')).match(/未知/g)?.length, 2,
+    'unsampled probe values remain unknown instead of being rendered as zero');
+  assert.match(walk(chart), /未知/);
+  language = 'en';
+  api.update();
+  assert.equal(metric.value, 'evidence.failureRate', 'changing language preserves the chosen metric');
+  assert.equal(metric.children.find(option => option.value === 'evidence.failureRate').textContent, '7-day failure share');
+  assert.match(aggregateSnapshotControl(root, 'trend-chart').children[0].getAttribute('aria-label'), /manually saved observations/);
+  language = 'zh-CN';
+  api.update();
+
+  const archive = JSON.parse(api.storage.get('subhub_dashboard_aggregate_snapshots_v1:alice'));
+  const [baselineId, targetId] = archive.snapshots.map(snapshot => snapshot.id);
+  const baselineButton = aggregateSnapshotPointControl(root, baselineId, 'baseline');
+  baselineButton.events.click();
+  assert.equal(aggregateSnapshotControl(root, 'baseline').value, baselineId);
+  assert.equal(activeDocument.activeElement, aggregateSnapshotPointControl(root, baselineId, 'baseline'), 'trend point selection returns focus to its control');
+  const targetButton = aggregateSnapshotPointControl(root, targetId, 'target');
+  targetButton.events.click();
+  assert.equal(aggregateSnapshotPointControl(root, targetId, 'target').getAttribute('aria-pressed'), 'true');
+  const compare = aggregateSnapshotControl(root, 'compare');
+  assert.equal(compare.disabled, false);
+  compare.events.click();
+  assert.match(walk(aggregateSnapshotControl(root, 'comparison')), /-100 B/);
+  assert.doesNotMatch(walk(aggregateSnapshotControl(root, 'comparison')), /\+100 B/);
+});
+
+test('dashboard aggregate snapshot JSON and CSV reports are allowlisted, escaped and authorization checked', () => {
+  const blobs = [], downloads = [], revoked = [];
+  class BlobMock {
+    constructor(parts, options) { this.parts = parts; this.type = options.type; blobs.push(this); }
+  }
+  const api = fixture(() => 'zh-CN', new Map(), null, now, {
+    Blob: BlobMock,
+    URL: {
+      createObjectURL: blob => `blob:aggregate-${blobs.indexOf(blob)}`,
+      revokeObjectURL: url => revoked.push(url),
+    },
+    setTimeout: callback => callback(),
+    onElement(element) {
+      if (element.tagName === 'a') element.click = () => downloads.push({ href: element.href, download: element.download });
+    },
+  });
+  let authorized = true;
+  const state = {
+    user: 'alice',
+    nodes: [{ id: 'PRIVATE_NODE', host: 'secret.example', status: 'alive' }],
+    sources: [{ name: 'PRIVATE_SOURCE', url: 'https://secret.invalid/token', traffic: { total: 100, upload: 0, download: 0 } }],
+  };
+  api.bind({ authorized: () => authorized, getUser: () => state.user, getNodes: () => state.nodes, getSubs: () => state.sources });
+  const root = api.mount(new Element());
+  const save = aggregateSnapshotControl(root, 'save');
+  save.events.click();
+  state.nodes = [{ id: 'SECOND_PRIVATE_NODE', status: 'dead' }];
+  state.sources = [{ name: 'SECOND_PRIVATE_SOURCE', traffic: { total: 100, upload: 100, download: 0 } }];
+  save.events.click();
+
+  const compare = aggregateSnapshotControl(root, 'compare');
+  compare.events.click();
+  const exportJson = aggregateSnapshotControl(root, 'export-json');
+  const exportCsv = aggregateSnapshotControl(root, 'export-csv');
+  assert.equal(exportJson.disabled, false);
+  assert.equal(exportCsv.disabled, false);
+  exportJson.events.click();
+  assert.equal(blobs.length, 1);
+  assert.equal(blobs[0].type, 'application/json;charset=utf-8');
+  const report = JSON.parse(blobs[0].parts.join(''));
+  assert.equal(report.schema, 'subhub.dashboard-aggregate-comparison.v1');
+  assert.equal(report.metrics.find(item => item.metric === 'remaining_quota_bytes').delta_target_minus_baseline, -100);
+  assert.equal(report.metrics.find(item => item.metric === 'availability_percent').unit, 'percentage_points');
+  assert.doesNotMatch(JSON.stringify(report), /alice|PRIVATE_NODE|secret\.example|PRIVATE_SOURCE|secret\.invalid|token/);
+  assert.equal(downloads[0].download, 'subhub-dashboard-aggregate-2026-12-12-2026-12-12.json');
+
+  exportCsv.events.click();
+  assert.equal(blobs.length, 2);
+  assert.equal(blobs[1].type, 'text/csv;charset=utf-8');
+  const csv = blobs[1].parts.join('');
+  assert.match(csv, /remaining_quota_bytes/);
+  assert.match(csv, /"-100"/);
+  assert.match(csv, /percentage_points/);
+  assert.match(csv, /subhub\.dashboard-aggregate-comparison\.v1/);
+  assert.match(walk(aggregateSnapshotControl(root, 'comparison')), /-100 B/);
+  assert.doesNotMatch(csv, /PRIVATE_NODE|secret\.example|PRIVATE_SOURCE|secret\.invalid|token/);
+  assert.deepEqual(revoked, ['blob:aggregate-0', 'blob:aggregate-1']);
+
+  const key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const externalRaw = `${api.storage.get(key)} `;
+  api.storage.set(key, externalRaw);
+  exportCsv.events.click();
+  assert.equal(blobs.length, 2, 'a stale comparison cannot export after another tab changes the archive');
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /另一标签页更新|another tab updated/i);
+
+  authorized = false;
+  api.update();
+  exportJson.events.click();
+  assert.equal(blobs.length, 2, 'a stale export control cannot create a download after authorization is revoked');
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /授权|Authorization/);
 });

@@ -13,7 +13,9 @@
   let profileHistoryPanel, profileHistoryList, profileHistoryStatus, profileHistoryPointButtons = new Map();
   let profilePreview, profilePreviewSummary, profilePreviewList;
   let aggregateSnapshotPanel, aggregateSnapshotStatus, aggregateSnapshotSave, aggregateSnapshotClear;
-  let aggregateSnapshotBaseline, aggregateSnapshotTarget, aggregateSnapshotCompare, aggregateSnapshotList, aggregateSnapshotOutput;
+  let aggregateSnapshotBaseline, aggregateSnapshotTarget, aggregateSnapshotCompare, aggregateSnapshotExportJson, aggregateSnapshotExportCsv;
+  let aggregateSnapshotList, aggregateSnapshotTrendPanel, aggregateSnapshotTrendMetric, aggregateSnapshotTrendChart, aggregateSnapshotTrendList;
+  let aggregateSnapshotOutput;
   let profilePreviewTitle;
   let profileOwner = null, profileSnapshot, profileEntries = [], selectedProfileName = '', pendingProfileDelete = '', pendingProfileBatchDelete = '', profileWriteBlocked = false;
   let selectedBatchProfiles = new Set(), profileBatchInputs = new Map();
@@ -21,6 +23,8 @@
   let selectedProfileVersionPreview = false, selectedProfileVersionComparison = false, profileFileReadToken = 0, keyboardReorder = null;
   let aggregateSnapshotOwner = null, aggregateSnapshotRaw, aggregateSnapshots = [], aggregateSnapshotWriteBlocked = false;
   let aggregateSnapshotMessage = '', aggregateSnapshotClearPending = '', aggregateSnapshotBaselineId = '', aggregateSnapshotTargetId = '';
+  let aggregateSnapshotTrendPointButtons = new Map();
+  let aggregateSnapshotTrendMetricId = 'nodes';
   const layoutKey = 'subhub_dashboard_layout_v1';
   const layoutProfileKey = 'subhub_dashboard_layout_profiles_v1:';
   const layoutProfileSchema = 'subhub.dashboard-layout-profiles.v3';
@@ -33,6 +37,7 @@
   const previousLayoutHistorySchema = 'subhub.dashboard-layout-history.v1';
   const aggregateSnapshotKey = 'subhub_dashboard_aggregate_snapshots_v1:';
   const aggregateSnapshotSchema = 'subhub.dashboard-aggregate-snapshots.v1';
+  const aggregateSnapshotComparisonSchema = 'subhub.dashboard-aggregate-comparison.v1';
   const layoutProfileLimit = 8;
   const layoutProfileNameLimit = 32;
   const layoutProfileTagLimit = 6;
@@ -2346,6 +2351,8 @@
       aggregateSnapshotBaselineId = '';
       aggregateSnapshotTargetId = '';
       aggregateSnapshotComparisonRequested = false;
+      aggregateSnapshotTrendMetricId = 'nodes';
+      aggregateSnapshotTrendPointButtons = new Map();
     }
     if (!owner) {
       aggregateSnapshotRaw = undefined;
@@ -2568,40 +2575,43 @@
   function aggregateSnapshotComparisonRows(baseline, target) {
     const left = baseline.metrics, right = target.metrics;
     const rows = [
-      [text('节点数', 'Nodes'), left.nodes, right.nodes, 'count'],
-      [text('存活节点', 'Alive nodes'), left.alive, right.alive, 'count'],
-      [text('失效节点', 'Unavailable nodes'), left.dead, right.dead, 'count'],
-      [text('待检测节点', 'Unprobed nodes'), left.unknown, right.unknown, 'count'],
-      [text('可用率', 'Availability'), left.availability, right.availability, 'percent'],
-      [text('测活陈旧或未知', 'Stale or unknown checks'), left.stale, right.stale, 'count'],
-      [text('有评分节点', 'Rated nodes'), left.scored, right.scored, 'count'],
-      [text('平均质量评分', 'Average quality score'), left.averageScore, right.averageScore, 'score'],
-      ...grades.map(grade => [label(gradeLabels[grade]), left.distribution[grade], right.distribution[grade], 'count']),
-      [text('7 日有效测活样本', 'Valid 7-day probe samples'), left.evidence.samples, right.evidence.samples, 'count'],
-      [text('7 日失败样本', '7-day failed samples'), left.evidence.failures, right.evidence.failures, 'count'],
-      [text('7 日失败比例', '7-day failure share'), left.evidence.failureRate, right.evidence.failureRate, 'percent'],
-      [text('最近完整 UTC 日样本', 'Latest complete UTC day samples'), left.evidence.latestComplete.samples, right.evidence.latestComplete.samples, 'count'],
-      [text('最近完整 UTC 日失败比例', 'Latest complete UTC day failure share'), left.evidence.latestComplete.failureRate, right.evidence.latestComplete.failureRate, 'percent'],
-      [text('来源数', 'Sources'), left.sources, right.sources, 'count'],
-      [text('7 日内同步来源', 'Sources synced within 7 days'), left.sourceFresh, right.sourceFresh, 'count'],
-      [text('陈旧或未知同步来源', 'Stale or unknown source sync'), left.sourceStale, right.sourceStale, 'count'],
-      [text('配额字段完整来源', 'Sources with complete quota fields'), left.quotaKnown, right.quotaKnown, 'count'],
-      [text('快照显示已耗尽来源', 'Snapshots showing exhausted quota'), left.quotaExhausted, right.quotaExhausted, 'count'],
-      [text('剩余供应商配额', 'Remaining supplier quota'), left.remaining, right.remaining, 'bytes'],
+      ['nodes', text('节点数', 'Nodes'), left.nodes, right.nodes, 'count'],
+      ['alive', text('存活节点', 'Alive nodes'), left.alive, right.alive, 'count'],
+      ['dead', text('失效节点', 'Unavailable nodes'), left.dead, right.dead, 'count'],
+      ['unknown', text('待检测节点', 'Unprobed nodes'), left.unknown, right.unknown, 'count'],
+      ['availability_percent', text('可用率', 'Availability'), left.availability, right.availability, 'percent'],
+      ['stale', text('测活陈旧或未知', 'Stale or unknown checks'), left.stale, right.stale, 'count'],
+      ['scored', text('有评分节点', 'Rated nodes'), left.scored, right.scored, 'count'],
+      ['average_score', text('平均质量评分', 'Average quality score'), left.averageScore, right.averageScore, 'score'],
+      ...grades.map(grade => [`distribution_${grade}`, label(gradeLabels[grade]), left.distribution[grade], right.distribution[grade], 'count']),
+      ['evidence_samples_7d', text('7 日有效测活样本', 'Valid 7-day probe samples'), left.evidence.samples, right.evidence.samples, 'count'],
+      ['evidence_failures_7d', text('7 日失败样本', '7-day failed samples'), left.evidence.failures, right.evidence.failures, 'count'],
+      ['evidence_failure_rate_percent_7d', text('7 日失败比例', '7-day failure share'), left.evidence.failureRate, right.evidence.failureRate, 'percent'],
+      ['latest_complete_samples', text('最近完整 UTC 日样本', 'Latest complete UTC day samples'), left.evidence.latestComplete.samples, right.evidence.latestComplete.samples, 'count'],
+      ['latest_complete_failure_rate_percent', text('最近完整 UTC 日失败比例', 'Latest complete UTC day failure share'), left.evidence.latestComplete.failureRate, right.evidence.latestComplete.failureRate, 'percent'],
+      ['sources', text('来源数', 'Sources'), left.sources, right.sources, 'count'],
+      ['source_fresh_7d', text('7 日内同步来源', 'Sources synced within 7 days'), left.sourceFresh, right.sourceFresh, 'count'],
+      ['source_stale_or_unknown', text('陈旧或未知同步来源', 'Stale or unknown source sync'), left.sourceStale, right.sourceStale, 'count'],
+      ['quota_known', text('配额字段完整来源', 'Sources with complete quota fields'), left.quotaKnown, right.quotaKnown, 'count'],
+      ['quota_exhausted', text('快照显示已耗尽来源', 'Snapshots showing exhausted quota'), left.quotaExhausted, right.quotaExhausted, 'count'],
+      ['remaining_quota_bytes', text('剩余供应商配额', 'Remaining supplier quota'), left.remaining, right.remaining, 'bytes'],
     ];
-    return rows.map(([title, before, after, kind]) => {
-      let delta;
+    return rows.map(([id, title, before, after, kind]) => {
+      let delta, deltaValue = null;
       if (before === null || after === null) delta = text('缺少数据，不可比较', 'Missing data; not comparable');
       else if (kind === 'percent') {
         const change = Math.round((after - before) * 10) / 10;
+        deltaValue = change;
         delta = (change > 0 ? '+' : '') + change.toFixed(1) + text(' 个百分点', ' pp');
       } else {
         const change = after - before;
-        delta = Number.isSafeInteger(change)
-          ? (change > 0 ? '+' : '') + (kind === 'bytes' ? formatBytes(Math.abs(change)) : String(change))
-          : text('超出安全计算范围', 'Outside safe calculation range');
+        if (Number.isSafeInteger(change)) {
+          deltaValue = change;
+          const sign = change > 0 ? '+' : change < 0 ? '-' : '';
+          delta = sign + (kind === 'bytes' ? formatBytes(Math.abs(change)) : String(Math.abs(change)));
+        } else delta = text('超出安全计算范围', 'Outside safe calculation range');
       }
-      return { title, before, after, kind, delta };
+      return { id, title, before, after, kind, delta, deltaValue };
     });
   }
   function selectedAggregateSnapshotPair() {
@@ -2609,9 +2619,158 @@
     const target = aggregateSnapshots.find(item => item.id === aggregateSnapshotTargetId);
     return baseline && target && baseline.id !== target.id ? { baseline, target } : null;
   }
+  function aggregateSnapshotMetricDefinitions() {
+    return [
+      { id: 'nodes', title: text('节点数', 'Nodes'), unit: 'count', value: item => item.nodes },
+      { id: 'alive', title: text('存活节点', 'Alive nodes'), unit: 'count', value: item => item.alive },
+      { id: 'dead', title: text('失效节点', 'Unavailable nodes'), unit: 'count', value: item => item.dead },
+      { id: 'unknown', title: text('待检测节点', 'Unprobed nodes'), unit: 'count', value: item => item.unknown },
+      { id: 'availability', title: text('可用率', 'Availability'), unit: 'percent', value: item => item.availability },
+      { id: 'stale', title: text('陈旧或未知测活', 'Stale or unknown checks'), unit: 'count', value: item => item.stale },
+      { id: 'averageScore', title: text('平均质量评分', 'Average quality score'), unit: 'score', value: item => item.averageScore },
+      { id: 'evidence.samples', title: text('七日测活样本', '7-day probe samples'), unit: 'count', value: item => item.evidence.samples },
+      { id: 'evidence.failureRate', title: text('七日失败比例', '7-day failure share'), unit: 'percent', value: item => item.evidence.failureRate },
+      { id: 'sources', title: text('来源数', 'Sources'), unit: 'count', value: item => item.sources },
+      { id: 'sourceFresh', title: text('七日内同步来源', 'Sources synced within 7 days'), unit: 'count', value: item => item.sourceFresh },
+      { id: 'sourceStale', title: text('陈旧或未知同步来源', 'Stale or unknown source sync'), unit: 'count', value: item => item.sourceStale },
+      { id: 'quotaExhausted', title: text('快照中已耗尽配额来源', 'Snapshots showing exhausted quota'), unit: 'count', value: item => item.quotaExhausted },
+      { id: 'remaining', title: text('剩余配额', 'Remaining quota'), unit: 'bytes', value: item => item.remaining },
+    ];
+  }
+  function aggregateSnapshotMetricValue(snapshot, definition) { return definition.value(snapshot.metrics); }
+  function formatAggregateSnapshotMetric(value, unit) {
+    if (value === null || value === undefined) return text('未知', 'Unknown');
+    if (unit === 'percent') return Number(value).toFixed(1) + '%';
+    if (unit === 'bytes') return formatBytes(value);
+    return String(value);
+  }
+  function formatAggregateSnapshotDelta(value, previous, unit, first) {
+    if (first) return text('首次观察', 'First observation');
+    if (!finite(value) || !finite(previous)) return text('缺少数据，不可比较', 'Missing data; not comparable');
+    const difference = unit === 'percent' ? Math.round((value - previous) * 10) / 10 : value - previous;
+    if (!Number.isSafeInteger(difference) && unit !== 'percent') return text('超出安全计算范围', 'Outside safe calculation range');
+    const sign = difference > 0 ? '+' : difference < 0 ? '-' : '';
+    const amount = unit === 'percent' ? Math.abs(difference).toFixed(1) + text(' 个百分点', ' pp')
+      : unit === 'bytes' ? formatBytes(Math.abs(difference)) : String(Math.abs(difference));
+    return sign + amount + text(' 较上次', ' since previous');
+  }
+  function updateAggregateSnapshotTrendMetric() {
+    const definitions = aggregateSnapshotMetricDefinitions();
+    if (!definitions.some(item => item.id === aggregateSnapshotTrendMetricId)) aggregateSnapshotTrendMetricId = 'nodes';
+    aggregateSnapshotTrendMetric.replaceChildren();
+    for (const definition of definitions) {
+      const option = create('option', definition.title);
+      option.value = definition.id;
+      aggregateSnapshotTrendMetric.appendChild(option);
+    }
+    aggregateSnapshotTrendMetric.value = aggregateSnapshotTrendMetricId;
+  }
+  function renderAggregateSnapshotTrend() {
+    if (!aggregateSnapshotTrendChart || !aggregateSnapshotTrendList) return;
+    const definition = aggregateSnapshotMetricDefinitions().find(item => item.id === aggregateSnapshotTrendMetricId) || aggregateSnapshotMetricDefinitions()[0];
+    const snapshots = aggregateSnapshots.slice(-aggregateSnapshotLimit);
+    aggregateSnapshotTrendChart.replaceChildren();
+    aggregateSnapshotTrendList.replaceChildren();
+    aggregateSnapshotTrendPointButtons = new Map();
+    if (!snapshots.length) {
+      aggregateSnapshotTrendChart.appendChild(create('p', text('保存至少一次快照后即可查看趋势。', 'Save at least one snapshot to view a trend.')));
+      aggregateSnapshotTrendList.appendChild(create('li', text('尚无人工观察点。', 'No saved observations yet.')));
+      return;
+    }
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 640 190');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', text(`${definition.title}；${snapshots.length} 个手动保存的观察点；完整数值见相邻列表。`,
+      `${definition.title}; ${snapshots.length} manually saved observations; full values are in the adjacent list.`));
+    svg.setAttribute('focusable', 'false');
+    const values = snapshots.map(snapshot => aggregateSnapshotMetricValue(snapshot, definition));
+    const available = values.filter(finite);
+    const maximum = Math.max(1, ...available);
+    const baseline = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    baseline.setAttribute('x1', '16'); baseline.setAttribute('x2', '624'); baseline.setAttribute('y1', '145'); baseline.setAttribute('y2', '145');
+    baseline.setAttribute('class', 'panel-dashboard-v2-aggregate-snapshot-baseline');
+    svg.appendChild(baseline);
+    snapshots.forEach((snapshot, index) => {
+      const center = 54 + index * 106;
+      const value = values[index];
+      if (finite(value)) {
+        const height = value > 0 ? Math.max(2, value / maximum * 106) : 0;
+        const bar = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        bar.setAttribute('x', String(center - 24)); bar.setAttribute('y', String(145 - height));
+        bar.setAttribute('width', '48'); bar.setAttribute('height', String(height));
+        bar.setAttribute('class', 'panel-dashboard-v2-aggregate-snapshot-bar');
+        const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+        title.textContent = `${snapshot.capturedAt}: ${formatAggregateSnapshotMetric(value, definition.unit)}`;
+        bar.appendChild(title); svg.appendChild(bar);
+        const valueLabel = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        valueLabel.setAttribute('x', String(center)); valueLabel.setAttribute('y', String(Math.max(14, 138 - height)));
+        valueLabel.setAttribute('text-anchor', 'middle'); valueLabel.textContent = formatAggregateSnapshotMetric(value, definition.unit);
+        svg.appendChild(valueLabel);
+      } else {
+        const missing = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        missing.setAttribute('x', String(center)); missing.setAttribute('y', '128'); missing.setAttribute('text-anchor', 'middle');
+        missing.setAttribute('class', 'panel-dashboard-v2-aggregate-snapshot-unknown'); missing.textContent = '—';
+        const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+        title.textContent = `${snapshot.capturedAt}: ${text('未知', 'Unknown')}`;
+        missing.appendChild(title); svg.appendChild(missing);
+      }
+      const day = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      day.setAttribute('x', String(center)); day.setAttribute('y', '166'); day.setAttribute('text-anchor', 'middle');
+      day.textContent = snapshot.capturedAt.slice(0, 10); svg.appendChild(day);
+      const item = create('li');
+      const time = create('time', snapshot.capturedAt);
+      time.dateTime = snapshot.capturedAt;
+      const previousValue = index > 0 ? values[index - 1] : null;
+      const delta = create('span', formatAggregateSnapshotDelta(value, previousValue, definition.unit, index === 0));
+      delta.className = 'panel-dashboard-v2-aggregate-snapshot-delta';
+      const actions = create('div', undefined, 'panel-dashboard-v2-aggregate-snapshot-point-actions');
+      actions.setAttribute('role', 'group');
+      actions.setAttribute('aria-label', text(`${snapshot.capturedAt} 比较位置`, `Comparison position for ${snapshot.capturedAt}`));
+      for (const side of ['baseline', 'target']) {
+        const selected = (side === 'baseline' ? aggregateSnapshotBaselineId : aggregateSnapshotTargetId) === snapshot.id;
+        const sideLabel = side === 'baseline' ? text('基准', 'baseline') : text('目标', 'target');
+        const button = create('button', selected
+          ? text(`当前${sideLabel}`, `Current ${sideLabel}`)
+          : side === 'baseline' ? text('设为基准', 'Use as baseline') : text('设为目标', 'Use as target'),
+        'btn btn-ghost btn-sm' + (selected ? ' is-selected' : ''));
+        button.type = 'button';
+        button.setAttribute('aria-pressed', String(selected));
+        button.setAttribute('aria-label', text(`${snapshot.capturedAt}：${selected ? '当前' : '设为'}${sideLabel}`,
+          `${snapshot.capturedAt}: ${selected ? 'current' : 'set as'} ${sideLabel}`));
+        button.dataset.dashboardAggregateSnapshotPoint = side;
+        button.dataset.dashboardAggregateSnapshotId = snapshot.id;
+        button.addEventListener('click', () => selectAggregateSnapshotTrendPoint(snapshot.id, side));
+        aggregateSnapshotTrendPointButtons.set(`${snapshot.id}:${side}`, button);
+        actions.appendChild(button);
+      }
+      item.append(time, create('span', formatAggregateSnapshotMetric(value, definition.unit)), delta, actions);
+      aggregateSnapshotTrendList.appendChild(item);
+    });
+    aggregateSnapshotTrendChart.appendChild(svg);
+  }
+  function selectAggregateSnapshotTrendPoint(id, side) {
+    const owner = currentProfileOwner();
+    if (!['baseline', 'target'].includes(side) || !aggregateSnapshots.some(item => item.id === id) ||
+        !owner || owner !== aggregateSnapshotOwner || dependencies.authorized?.() !== true || !aggregateSnapshotStorageUnchanged(owner)) {
+      aggregateSnapshotMessage = text('账号授权或快照已变化；请刷新后重新选择。', 'Account authorization or snapshots changed; refresh and reselect.');
+      renderAggregateSnapshotPanel(aggregateSnapshotCurrentData, aggregateSnapshotCurrentFiltered);
+      return false;
+    }
+    if (side === 'baseline') aggregateSnapshotBaselineId = id;
+    else aggregateSnapshotTargetId = id;
+    aggregateSnapshotComparisonRequested = false;
+    aggregateSnapshotMessage = text(`${side === 'baseline' ? '基准' : '目标'}已从趋势列表选择；请运行比较。`,
+      `${side === 'baseline' ? 'Baseline' : 'Target'} selected from the trend list; run the comparison.`);
+    renderAggregateSnapshotPanel(aggregateSnapshotCurrentData, aggregateSnapshotCurrentFiltered);
+    aggregateSnapshotTrendPointButtons.get(`${id}:${side}`)?.focus?.({ preventScroll: true });
+    return true;
+  }
   function updateAggregateSnapshotCompareButton() {
-    if (aggregateSnapshotCompare) aggregateSnapshotCompare.disabled = !selectedAggregateSnapshotPair() ||
-      aggregateSnapshotWriteBlocked || currentProfileOwner() !== aggregateSnapshotOwner;
+    const disabled = !selectedAggregateSnapshotPair() || aggregateSnapshotWriteBlocked || currentProfileOwner() !== aggregateSnapshotOwner ||
+      dependencies.authorized?.() !== true;
+    if (aggregateSnapshotCompare) aggregateSnapshotCompare.disabled = disabled;
+    if (aggregateSnapshotExportJson) aggregateSnapshotExportJson.disabled = disabled;
+    if (aggregateSnapshotExportCsv) aggregateSnapshotExportCsv.disabled = disabled;
   }
   function renderAggregateSnapshotComparison() {
     aggregateSnapshotOutput.replaceChildren();
@@ -2638,6 +2797,86 @@
     }
     table.appendChild(body); aggregateSnapshotOutput.appendChild(table);
     return true;
+  }
+  function aggregateSnapshotComparisonReport(pair) {
+    const rows = aggregateSnapshotComparisonRows(pair.baseline, pair.target);
+    return {
+      schema: aggregateSnapshotComparisonSchema,
+      version: 1,
+      exported_at_utc: new Date().toISOString(),
+      scope: 'manual-local-aggregate-observations-only; not continuous monitoring, an SLA, or attribution',
+      baseline_captured_at_utc: pair.baseline.capturedAt,
+      target_captured_at_utc: pair.target.capturedAt,
+      metrics: rows.map(item => ({
+        metric: item.id,
+        label: item.title,
+        unit: item.kind === 'percent' ? 'percentage_points' : item.kind,
+        baseline_value: item.before,
+        target_value: item.after,
+        delta_target_minus_baseline: item.deltaValue,
+      })),
+    };
+  }
+  function aggregateSnapshotCsvCell(value) {
+    const raw = String(value ?? '').replace(/[\r\n\u0000-\u001f\u007f]/g, ' ');
+    const safe = typeof value === 'string' ? raw.replace(/^[=+\-@]/, "'$&") : raw;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  }
+  function aggregateSnapshotReportContent(report, format) {
+    if (format === 'json') return JSON.stringify(report, null, 2);
+    const columns = ['schema', 'version', 'exported_at_utc', 'baseline_captured_at_utc', 'target_captured_at_utc',
+      'scope', 'metric', 'label', 'unit', 'baseline_value', 'target_value', 'delta_target_minus_baseline'];
+    return [columns, ...report.metrics.map(item => [report.schema, report.version, report.exported_at_utc,
+      report.baseline_captured_at_utc, report.target_captured_at_utc, report.scope, item.metric, item.label, item.unit,
+      item.baseline_value, item.target_value, item.delta_target_minus_baseline])]
+      .map(row => row.map(aggregateSnapshotCsvCell).join(',')).join('\r\n') + '\r\n';
+  }
+  function exportAggregateSnapshotComparison(format) {
+    const owner = currentProfileOwner();
+    const pair = selectedAggregateSnapshotPair();
+    if (!owner || owner !== aggregateSnapshotOwner || dependencies.authorized?.() !== true || !pair ||
+        !validAggregateSnapshot(pair.baseline) || !validAggregateSnapshot(pair.target)) {
+      aggregateSnapshotMessage = text('授权或快照选择已失效；未生成比较文件。', 'Authorization or snapshot selection expired; no comparison file was created.');
+      aggregateSnapshotStatus.textContent = aggregateSnapshotMessage;
+      (format === 'json' ? aggregateSnapshotExportJson : aggregateSnapshotExportCsv)?.focus?.({ preventScroll: true });
+      return false;
+    }
+    if (!aggregateSnapshotStorageUnchanged(owner) || owner !== currentProfileOwner() || dependencies.authorized?.() !== true ||
+        !selectedAggregateSnapshotPair()) {
+      aggregateSnapshotComparisonRequested = false;
+      aggregateSnapshotMessage ||= text('账号授权或本机存档已变化；请重新选择快照。', 'Account authorization or local archive changed; reselect the snapshots.');
+      renderAggregateSnapshotPanel(aggregateSnapshotCurrentData, aggregateSnapshotCurrentFiltered);
+      (format === 'json' ? aggregateSnapshotExportJson : aggregateSnapshotExportCsv)?.focus?.({ preventScroll: true });
+      return false;
+    }
+    const currentPair = selectedAggregateSnapshotPair();
+    const report = aggregateSnapshotComparisonReport(currentPair);
+    const content = aggregateSnapshotReportContent(report, format);
+    let url = '';
+    let link = null;
+    try {
+      if (typeof globalThis.Blob !== 'function' || typeof globalThis.URL?.createObjectURL !== 'function') throw new Error('download unavailable');
+      url = globalThis.URL.createObjectURL(new globalThis.Blob([content], {
+        type: format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8',
+      }));
+      if (!url) throw new Error('download unavailable');
+      link = create('a');
+      link.href = url;
+      link.download = `subhub-dashboard-aggregate-${currentPair.baseline.capturedAt.slice(0, 10)}-${currentPair.target.capturedAt.slice(0, 10)}.${format}`;
+      link.click?.();
+      aggregateSnapshotMessage = text(`已发起 ${format.toUpperCase()} 下载；文件仅含白名单聚合值，不含账号或实体标识。`,
+        `${format.toUpperCase()} download started; the allowlisted aggregate report contains no account or entity identifiers.`);
+      aggregateSnapshotStatus.textContent = aggregateSnapshotMessage;
+      (format === 'json' ? aggregateSnapshotExportJson : aggregateSnapshotExportCsv)?.focus?.({ preventScroll: true });
+      return true;
+    } catch {
+      aggregateSnapshotMessage = text('浏览器下载不可用；没有生成比较文件。', 'Browser download is unavailable; no comparison file was created.');
+      aggregateSnapshotStatus.textContent = aggregateSnapshotMessage;
+      return false;
+    } finally {
+      link?.remove?.();
+      if (url && typeof globalThis.URL?.revokeObjectURL === 'function') globalThis.setTimeout?.(() => globalThis.URL.revokeObjectURL(url), 0);
+    }
   }
   function compareAggregateDashboardSnapshots() {
     const owner = currentProfileOwner();
@@ -2693,11 +2932,40 @@
     aggregateSnapshotCompare = create('button', text('比较两个快照', 'Compare snapshots'), 'btn btn-ghost btn-sm');
     aggregateSnapshotCompare.type = 'button'; aggregateSnapshotCompare.dataset.dashboardAggregateSnapshot = 'compare';
     aggregateSnapshotCompare.addEventListener('click', compareAggregateDashboardSnapshots);
+    aggregateSnapshotExportJson = create('button', text('导出 JSON', 'Export JSON'), 'btn btn-ghost btn-sm');
+    aggregateSnapshotExportJson.type = 'button'; aggregateSnapshotExportJson.dataset.dashboardAggregateSnapshot = 'export-json';
+    aggregateSnapshotExportJson.addEventListener('click', () => exportAggregateSnapshotComparison('json'));
+    aggregateSnapshotExportCsv = create('button', text('导出 CSV', 'Export CSV'), 'btn btn-ghost btn-sm');
+    aggregateSnapshotExportCsv.type = 'button'; aggregateSnapshotExportCsv.dataset.dashboardAggregateSnapshot = 'export-csv';
+    aggregateSnapshotExportCsv.addEventListener('click', () => exportAggregateSnapshotComparison('csv'));
     aggregateSnapshotClear = create('button', text('清除本机历史', 'Clear local history'), 'btn btn-ghost btn-sm');
     aggregateSnapshotClear.type = 'button'; aggregateSnapshotClear.dataset.dashboardAggregateSnapshot = 'clear';
     aggregateSnapshotClear.addEventListener('click', clearAggregateDashboardSnapshots);
-    actions.append(aggregateSnapshotSave, baselineLabel, targetLabel, aggregateSnapshotCompare, aggregateSnapshotClear);
+    actions.append(aggregateSnapshotSave, baselineLabel, targetLabel, aggregateSnapshotCompare,
+      aggregateSnapshotExportJson, aggregateSnapshotExportCsv, aggregateSnapshotClear);
     panel.appendChild(actions);
+    aggregateSnapshotTrendPanel = create('section', undefined, 'panel-dashboard-v2-aggregate-snapshot-trend');
+    aggregateSnapshotTrendPanel.setAttribute('aria-labelledby', 'panel-dashboard-v2-aggregate-snapshot-trend-title');
+    const trendTitle = create('h4', text('手动快照趋势', 'Saved snapshot trend'));
+    trendTitle.id = 'panel-dashboard-v2-aggregate-snapshot-trend-title';
+    aggregateSnapshotTrendMetric = create('select');
+    aggregateSnapshotTrendMetric.dataset.dashboardAggregateSnapshot = 'trend-metric';
+    aggregateSnapshotTrendMetric.setAttribute('aria-label', text('选择快照趋势指标', 'Choose snapshot trend metric'));
+    aggregateSnapshotTrendMetric.addEventListener('change', () => {
+      aggregateSnapshotTrendMetricId = aggregateSnapshotTrendMetric.value;
+      renderAggregateSnapshotTrend();
+    });
+    const trendNote = create('p', text('按保存顺序展示最多六个独立观察点；点之间不插值，也不代表连续监控。',
+      'Shows up to six separate observations in save order; points are not interpolated and do not represent continuous monitoring.'));
+    aggregateSnapshotTrendPanel.append(trendTitle, trendNote, aggregateSnapshotTrendMetric);
+    aggregateSnapshotTrendChart = create('div', undefined, 'panel-dashboard-v2-aggregate-snapshot-trend-chart');
+    aggregateSnapshotTrendChart.dataset.dashboardAggregateSnapshot = 'trend-chart';
+    aggregateSnapshotTrendPanel.appendChild(aggregateSnapshotTrendChart);
+    aggregateSnapshotTrendList = create('ol', undefined, 'panel-dashboard-v2-aggregate-snapshot-trend-list');
+    aggregateSnapshotTrendList.dataset.dashboardAggregateSnapshot = 'trend-list';
+    aggregateSnapshotTrendList.setAttribute('aria-label', text('逐个快照的趋势数据', 'Trend values for each saved snapshot'));
+    aggregateSnapshotTrendPanel.appendChild(aggregateSnapshotTrendList);
+    panel.appendChild(aggregateSnapshotTrendPanel);
     aggregateSnapshotStatus = create('p', undefined, 'panel-dashboard-v2-aggregate-snapshot-status');
     aggregateSnapshotStatus.dataset.dashboardAggregateSnapshot = 'status';
     aggregateSnapshotStatus.setAttribute('role', 'status'); aggregateSnapshotStatus.setAttribute('aria-live', 'polite'); aggregateSnapshotStatus.setAttribute('aria-atomic', 'true');
@@ -2711,6 +2979,7 @@
     aggregateSnapshotOutput.setAttribute('role', 'region');
     aggregateSnapshotOutput.setAttribute('aria-label', text('汇总快照比较结果', 'Aggregate snapshot comparison results'));
     panel.appendChild(aggregateSnapshotOutput);
+    updateAggregateSnapshotTrendMetric();
     return panel;
   }
   function renderAggregateSnapshotPanel(data, filtered = false) {
@@ -2757,6 +3026,8 @@
     fillSelect(aggregateSnapshotBaseline, aggregateSnapshotBaselineId, text('选择基准', 'Choose baseline'));
     fillSelect(aggregateSnapshotTarget, aggregateSnapshotTargetId, text('选择目标', 'Choose target'));
     updateAggregateSnapshotCompareButton();
+    updateAggregateSnapshotTrendMetric();
+    renderAggregateSnapshotTrend();
     aggregateSnapshotStatus.textContent = aggregateSnapshotMessage || (!owner
       ? text('快照仅在已授权账号下可见。', 'Snapshots are visible only for an authorized account.')
         : !aggregateSnapshotLockAvailable()
@@ -2801,6 +3072,8 @@
     aggregateSnapshotBaselineId = '';
     aggregateSnapshotTargetId = '';
     aggregateSnapshotComparisonRequested = false;
+    aggregateSnapshotTrendMetricId = 'nodes';
+    aggregateSnapshotTrendPointButtons = new Map();
     if (aggregateSnapshotPanel) aggregateSnapshotPanel.hidden = true;
     profileHistory = { undo: [], redo: [] };
     profileHistorySnapshot = undefined;
