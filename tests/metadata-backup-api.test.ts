@@ -207,7 +207,8 @@ test('backup comparison evidence revalidates preview sources and persists only b
   view.db.sqlite.prepare('UPDATE backups SET size=?,sha256=? WHERE name=?')
     .run(Buffer.byteLength(changedBody), changedDigest, source.right);
   const stale = await view.call('/api/backups/compare/evidence/apply', { ...source, action: 'apply', confirmed: true,
-    expectedRevision: plan.expectedRevision, fingerprint: plan.fingerprint, entry: plan.entry });
+    expectedRevision: plan.expectedRevision, expectedChainRevision: plan.expectedChainRevision,
+    expectedChainHead: plan.expectedChainHead, fingerprint: plan.fingerprint, entry: plan.entry });
   assert.equal(stale.status, 409);
   assert.equal(view.stored.has('backup-comparison-evidence'), false);
 
@@ -220,6 +221,7 @@ test('backup comparison evidence revalidates preview sources and persists only b
   const emptyPlan = (await emptyPreview.json() as any).plan;
   const anomalous = await view.call('/api/backups/compare/evidence/apply', { left: source.left, right: 'subhub-third.json',
     action: 'apply', confirmed: true, expectedRevision: emptyPlan.expectedRevision,
+    expectedChainRevision: emptyPlan.expectedChainRevision, expectedChainHead: emptyPlan.expectedChainHead,
     fingerprint: emptyPlan.fingerprint, entry: emptyPlan.entry });
   assert.equal(anomalous.status, 200);
   const anomalyResponse = await anomalous.json() as any;
@@ -229,32 +231,81 @@ test('backup comparison evidence revalidates preview sources and persists only b
   const recoveryPreview = await view.call('/api/backups/compare/evidence/preview', source);
   const recoveryPlan = (await recoveryPreview.json() as any).plan;
   const recovered = await view.call('/api/backups/compare/evidence/apply', { ...source, action: 'apply', confirmed: true,
-    expectedRevision: recoveryPlan.expectedRevision, fingerprint: recoveryPlan.fingerprint, entry: recoveryPlan.entry });
+    expectedRevision: recoveryPlan.expectedRevision, expectedChainRevision: recoveryPlan.expectedChainRevision,
+    expectedChainHead: recoveryPlan.expectedChainHead, fingerprint: recoveryPlan.fingerprint, entry: recoveryPlan.entry });
   assert.equal(recovered.status, 200);
   const recoveryResponse = await recovered.json() as any;
   assert.ok(recoveryResponse.channelRouting.routes.some((route: any) => route.code === 'BACKUP_COMPARISON_RECOVERED'));
 
   const obsoleteEntry = { ...plan.entry, at: 0 };
   const obsoleteFingerprint = createHash('sha256').update(JSON.stringify({ schema: plan.schema, version: plan.version,
-    operation: plan.operation, expectedRevision: plan.expectedRevision, entry: obsoleteEntry })).digest('hex');
+    operation: plan.operation, expectedRevision: plan.expectedRevision, expectedChainRevision: plan.expectedChainRevision,
+    expectedChainHead: plan.expectedChainHead, entry: obsoleteEntry })).digest('hex');
   const staleRevision = await view.call('/api/backups/compare/evidence/apply', { ...source, action: 'apply', confirmed: true,
-    expectedRevision: plan.expectedRevision, fingerprint: obsoleteFingerprint, entry: obsoleteEntry });
+    expectedRevision: plan.expectedRevision, expectedChainRevision: plan.expectedChainRevision,
+    expectedChainHead: plan.expectedChainHead, fingerprint: obsoleteFingerprint, entry: obsoleteEntry });
   assert.equal(staleRevision.status, 409);
 
   const persisted = view.stored.get('backup-comparison-evidence') as any;
   assert.equal(persisted.revision, 2);
+  assert.equal(persisted.chainVersion, 1);
   assert.equal(persisted.entries.length, 2);
   assert.doesNotMatch(JSON.stringify(persisted), /subhub-left|subhub-right|auto_backup|password|example\.invalid/);
 
+  const verified = await (await view.call('/api/backups/compare/evidence/verify')).json() as any;
+  assert.equal(verified.integrity, 'verified');
+  assert.equal(verified.revision, 2);
+  assert.equal(verified.verifiedEntries, 2);
   const history = await view.call('/api/backups/compare/evidence?limit=10');
   assert.equal(history.status, 200);
-  assert.equal((await history.json() as any).rows.length, 2);
+  const historyBody = await history.json() as any;
+  assert.equal(historyBody.integrity, 'verified');
+  assert.equal(historyBody.partial, false);
+  assert.equal(historyBody.rows.length, 2);
   const download = await view.call('/api/backups/compare/evidence?format=csv');
   assert.equal(download.status, 200);
   assert.equal(download.headers.get('X-Subhub-Backup-Comparison-Evidence-Sequence'), '2');
   assert.match(download.headers.get('X-Subhub-Backup-Comparison-Evidence-SHA256') || '', /^[a-f0-9]{64}$/);
-  assert.match(await download.text(), /^record_type,schema,version,sequence/m);
+  const downloadBody = await download.text();
+  assert.match(downloadBody, /^record_type,schema,version,sequence/m);
+  assert.match(downloadBody, /,verified,/);
 
+  const sealKeys = ['backup-comparison-evidence-chain', 'backup-comparison-evidence-head',
+    'backup-comparison-evidence-chain-marker'];
+  const savedSeal = new Map(sealKeys.map(key => [key, structuredClone(view.stored.get(key))]));
+  const legacyState = structuredClone(persisted);
+  delete legacyState.chainVersion;
+  view.stored.set('backup-comparison-evidence', legacyState);
+  for (const key of sealKeys) view.stored.delete(key);
+  const legacyHistory = await view.call('/api/backups/compare/evidence');
+  assert.equal(legacyHistory.status, 200);
+  const legacyBody = await legacyHistory.json() as any;
+  assert.equal(legacyBody.integrity, 'partial');
+  assert.deepEqual(legacyBody.integrityReasons, ['legacy_unsealed']);
+  assert.equal(legacyBody.partial, true);
+  const legacyDownload = await view.call('/api/backups/compare/evidence?format=ndjson');
+  assert.equal(legacyDownload.status, 200);
+  assert.equal(JSON.parse((await legacyDownload.text()).split('\n')[0]!).integrity, 'partial');
+  view.stored.set('backup-comparison-evidence', persisted);
+  for (const [key, value] of savedSeal) view.stored.set(key, value);
+
+  for (const key of sealKeys) view.stored.delete(key);
+  assert.equal((await view.call('/api/backups/compare/evidence')).status, 503);
+  assert.equal((await view.call('/api/backups/compare/evidence?format=ndjson')).status, 503);
+  for (const [key, value] of savedSeal) view.stored.set(key, value);
+
+  const evidence = structuredClone(view.stored.get('backup-comparison-evidence')) as any;
+  evidence.entries[0].at++;
+  view.stored.set('backup-comparison-evidence', evidence);
+  const invalid = await (await view.call('/api/backups/compare/evidence/verify')).json() as any;
+  assert.equal(invalid.integrity, 'invalid');
+  assert.equal(invalid.firstInvalidSequence, 1);
+  assert.deepEqual(invalid.reasons, ['entry_digest_mismatch']);
+  assert.equal((await view.call('/api/backups/compare/evidence/preview', source)).status, 503);
+  assert.equal((await view.call('/api/backups/compare/evidence')).status, 503);
+  assert.equal((await view.call('/api/backups/compare/evidence?format=csv')).status, 503);
+
+  view.stored.set('backup-comparison-evidence', persisted);
   view.restart();
   const afterRestart = await view.call('/api/backups/compare/evidence');
   assert.equal((await afterRestart.json() as any).sequence, 2);

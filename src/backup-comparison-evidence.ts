@@ -68,13 +68,16 @@ export interface BackupComparisonEvidenceState {
   version: 1;
   revision: number;
   entries: BackupComparisonEvidenceEntry[];
+  chainVersion?: 1;
 }
 
 export interface BackupComparisonEvidencePlan {
   schema: BackupComparisonEvidenceState['schema'];
-  version: 1;
-  operation: 'backup_comparison_evidence_append_v1';
+  version: 2;
+  operation: 'backup_comparison_evidence_append_v2';
   expectedRevision: number;
+  expectedChainRevision: number;
+  expectedChainHead: string;
   entry: BackupComparisonEvidenceEntry;
   fingerprint: string;
 }
@@ -83,8 +86,55 @@ export interface BackupComparisonEvidenceApplyCommand {
   action: 'apply';
   confirmed: true;
   expectedRevision: number;
+  expectedChainRevision: number;
+  expectedChainHead: string;
   fingerprint: string;
   entry: BackupComparisonEvidenceEntry;
+}
+
+export interface BackupComparisonEvidenceChainRecord {
+  sequence: number;
+  previousDigest: string;
+  digest: string;
+}
+
+export interface BackupComparisonEvidenceChainState {
+  schema: 'subhub.backup-comparison-evidence-chain.v1';
+  version: 1;
+  revision: number;
+  anchorSequence: number;
+  anchorDigest: string;
+  legacyThrough: number;
+  records: BackupComparisonEvidenceChainRecord[];
+}
+
+export interface BackupComparisonEvidenceChainHead {
+  schema: 'subhub.backup-comparison-evidence-head.v1';
+  version: 1;
+  revision: number;
+  anchorSequence: number;
+  anchorDigest: string;
+  legacyThrough: number;
+  digest: string;
+}
+
+export interface BackupComparisonEvidenceIntegrityReport {
+  schema: 'subhub.backup-comparison-evidence-integrity-report.v1';
+  version: 1;
+  verifiedAt: number;
+  integrity: 'verified' | 'partial' | 'invalid';
+  revision: number | null;
+  retainedFrom: number | null;
+  retainedThrough: number | null;
+  retainedEntries: number;
+  verifiedEntries: number;
+  legacyThrough: number;
+  partial: boolean;
+  reasons: string[];
+  firstInvalidSequence: number | null;
+  expectedHead: string | null;
+  computedHead: string | null;
+  proof: BackupComparisonEvidenceChainRecord[];
 }
 
 export interface BackupComparisonEvidenceQuery {
@@ -99,6 +149,8 @@ export interface BackupComparisonEvidenceView {
   generatedAt: number;
   sequence: number;
   partial: boolean;
+  integrity: 'verified' | 'partial' | 'unverified';
+  integrityReasons: string[];
   total: number;
   rows: BackupComparisonEvidenceEntry[];
   nextBefore: number | null;
@@ -117,8 +169,16 @@ export const BACKUP_COMPARISON_EVIDENCE_LIMITS = Object.freeze({
 });
 
 const schema = 'subhub.backup-comparison-evidence.v1' as const;
+const chainSchema = 'subhub.backup-comparison-evidence-chain.v1' as const;
+const headSchema = 'subhub.backup-comparison-evidence-head.v1' as const;
+const markerSchema = 'subhub.backup-comparison-evidence-chain-marker.v1' as const;
+const integritySchema = 'subhub.backup-comparison-evidence-integrity-report.v1' as const;
 const maxTimestamp = 8_640_000_000_000_000;
 const sha256Pattern = /^[a-f0-9]{64}$/u;
+const genesisDigest = '0'.repeat(64);
+const chainDomain = 'subhub-backup-comparison-evidence-chain-v1';
+const chainRecordLimit = BACKUP_COMPARISON_EVIDENCE_LIMITS.entries;
+const chainBytesLimit = 32 * 1024;
 const anomalySet = new Set<BackupComparisonEvidenceAnomaly>([
   'change_spike', 'size_drift', 'integrity_legacy', 'empty_history',
 ]);
@@ -240,7 +300,9 @@ export function readBackupComparisonEvidence(input: unknown, nowMs = Date.now())
   const fail = () => ({ state: emptyState(), degraded: true });
   if (!isTimestamp(nowMs)) return fail();
   if (input === undefined) return { state: emptyState(), degraded: false };
-  if (!isRecord(input) || !exactKeys(input, ['schema', 'version', 'revision', 'entries']) || input.schema !== schema ||
+  if (!isRecord(input) || !(exactKeys(input, ['schema', 'version', 'revision', 'entries']) ||
+      exactKeys(input, ['schema', 'version', 'revision', 'entries', 'chainVersion']) && input.chainVersion === 1 &&
+        isSafeInteger(input.revision, 1)) || input.schema !== schema ||
       input.version !== 1 || !isSafeInteger(input.revision) || !Array.isArray(input.entries) ||
       input.entries.length > BACKUP_COMPARISON_EVIDENCE_LIMITS.entries || encodedSize(input) > BACKUP_COMPARISON_EVIDENCE_LIMITS.bytes) return fail();
   let previous: BackupComparisonEvidenceEntry | null = null;
@@ -253,6 +315,230 @@ export function readBackupComparisonEvidence(input: unknown, nowMs = Date.now())
   const sequence = previous?.sequence ?? 0;
   if (sequence !== input.revision || input.revision === 0 && input.entries.length > 0) return fail();
   return { state: structuredClone(input) as unknown as BackupComparisonEvidenceState, degraded: false };
+}
+
+export interface BackupComparisonEvidenceSealInput {
+  chain: unknown;
+  head: unknown;
+  marker: unknown;
+}
+
+interface BackupComparisonEvidenceChainMarker {
+  schema: typeof markerSchema;
+  version: 1;
+}
+
+interface ResolvedEvidenceChain {
+  report: BackupComparisonEvidenceIntegrityReport;
+  chain: BackupComparisonEvidenceChainState;
+  head: BackupComparisonEvidenceChainHead;
+  marker: BackupComparisonEvidenceChainMarker;
+}
+
+class BackupComparisonEvidenceChainError extends PublicError {
+  constructor(readonly reason: string, readonly sequence: number | null = null, readonly expectedHead: string | null = null,
+    readonly computedHead: string | null = null) {
+    super('备份比较证据链状态损坏，拒绝覆盖');
+  }
+}
+
+function canonicalEvidenceEntry(entry: BackupComparisonEvidenceEntry): string {
+  const side = (value: BackupComparisonEvidenceSide) => ({ bytes: value.bytes, contentSha256: value.contentSha256,
+    integrity: value.integrity, chunkIntegrity: value.chunkIntegrity });
+  const diff = (value: BackupComparisonEvidenceDiff) => ({ leftCount: value.leftCount, rightCount: value.rightCount,
+    added: value.added, removed: value.removed, changed: value.changed, unchanged: value.unchanged,
+    duplicates: value.duplicates });
+  const sectionNames = ['nodes', 'subscriptions', 'tokens', 'settings', 'metadata'] as const;
+  const deltaNames = ['added', 'removed', 'changed', 'unchanged', 'duplicates'] as const;
+  return JSON.stringify({ sequence: entry.sequence, at: entry.at, summary: {
+    left: side(entry.summary.left), right: side(entry.summary.right), identicalContent: entry.summary.identicalContent,
+    sections: Object.fromEntries(sectionNames.map(name => [name, diff(entry.summary.sections[name])])),
+    totals: Object.fromEntries(deltaNames.map(name => [name, entry.summary.totals[name]])),
+    integrityFailures: entry.summary.integrityFailures,
+  }, trend: { priorSequence: entry.trend.priorSequence, addedDelta: entry.trend.addedDelta,
+    removedDelta: entry.trend.removedDelta, changedDelta: entry.trend.changedDelta, bytesDelta: entry.trend.bytesDelta,
+    changeRatio: entry.trend.changeRatio }, anomalies: [...entry.anomalies] });
+}
+
+function emptyEvidenceChain(): BackupComparisonEvidenceChainState {
+  return { schema: chainSchema, version: 1, revision: 0, anchorSequence: 0, anchorDigest: genesisDigest,
+    legacyThrough: 0, records: [] };
+}
+
+function evidenceChainHead(chain: BackupComparisonEvidenceChainState): BackupComparisonEvidenceChainHead {
+  return { schema: headSchema, version: 1, revision: chain.revision, anchorSequence: chain.anchorSequence,
+    anchorDigest: chain.anchorDigest, legacyThrough: chain.legacyThrough,
+    digest: chain.records.at(-1)?.digest ?? chain.anchorDigest };
+}
+
+function validChainRecord(value: unknown): value is BackupComparisonEvidenceChainRecord {
+  return isRecord(value) && exactKeys(value, ['sequence', 'previousDigest', 'digest']) &&
+    isSafeInteger(value.sequence, 1) && typeof value.previousDigest === 'string' && sha256Pattern.test(value.previousDigest) &&
+    typeof value.digest === 'string' && sha256Pattern.test(value.digest);
+}
+
+function validEvidenceChain(value: unknown): value is BackupComparisonEvidenceChainState {
+  return isRecord(value) && exactKeys(value, ['schema', 'version', 'revision', 'anchorSequence', 'anchorDigest', 'legacyThrough', 'records']) &&
+    value.schema === chainSchema && value.version === 1 && isSafeInteger(value.revision) &&
+    isSafeInteger(value.anchorSequence, 0, value.revision) && typeof value.anchorDigest === 'string' && sha256Pattern.test(value.anchorDigest) &&
+    isSafeInteger(value.legacyThrough, 0, value.anchorSequence) && Array.isArray(value.records) &&
+    value.records.length <= chainRecordLimit && value.records.every(validChainRecord) &&
+    value.records.length === value.revision - value.anchorSequence && encodedSize(value) <= chainBytesLimit;
+}
+
+function validEvidenceChainHead(value: unknown): value is BackupComparisonEvidenceChainHead {
+  return isRecord(value) && exactKeys(value, ['schema', 'version', 'revision', 'anchorSequence', 'anchorDigest', 'legacyThrough', 'digest']) &&
+    value.schema === headSchema && value.version === 1 && isSafeInteger(value.revision) &&
+    isSafeInteger(value.anchorSequence, 0, value.revision) && typeof value.anchorDigest === 'string' && sha256Pattern.test(value.anchorDigest) &&
+    isSafeInteger(value.legacyThrough, 0, value.anchorSequence) && typeof value.digest === 'string' && sha256Pattern.test(value.digest) &&
+    encodedSize(value) <= 2048;
+}
+
+function validEvidenceChainMarker(value: unknown): value is BackupComparisonEvidenceChainMarker {
+  return isRecord(value) && exactKeys(value, ['schema', 'version']) && value.schema === markerSchema && value.version === 1;
+}
+
+function reportBase(nowMs: number, state: BackupComparisonEvidenceState | null, integrity: 'verified' | 'partial' | 'invalid',
+  reasons: string[], fields: Partial<BackupComparisonEvidenceIntegrityReport> = {}): BackupComparisonEvidenceIntegrityReport {
+  const entries = state?.entries ?? [];
+  return { schema: integritySchema, version: 1, verifiedAt: nowMs, integrity, revision: state?.revision ?? null,
+    retainedFrom: entries[0]?.sequence ?? null, retainedThrough: entries.at(-1)?.sequence ?? null,
+    retainedEntries: entries.length, verifiedEntries: 0, legacyThrough: 0, partial: integrity === 'partial',
+    reasons: [...new Set(reasons)].slice(0, 8), firstInvalidSequence: null, expectedHead: null, computedHead: null, proof: [], ...fields };
+}
+
+function invalidEvidenceChainReport(nowMs: number, state: BackupComparisonEvidenceState | null, reason: string,
+  expectedHead: string | null = null, firstInvalidSequence: number | null = null) {
+  return reportBase(nowMs, state, 'invalid', [reason], { expectedHead, firstInvalidSequence });
+}
+
+async function resolveEvidenceChain(input: unknown, seal: BackupComparisonEvidenceSealInput | undefined,
+  nowMs: number): Promise<ResolvedEvidenceChain> {
+  const read = readBackupComparisonEvidence(input, nowMs);
+  if (read.degraded) throw new PublicError('备份比较证据状态损坏，拒绝覆盖');
+  const state = read.state;
+  const storedChain = seal?.chain;
+  const storedHead = seal?.head;
+  const storedMarker = seal?.marker;
+  const absent = storedChain === undefined && storedHead === undefined && storedMarker === undefined;
+  let chain: BackupComparisonEvidenceChainState;
+  if (absent) {
+    if (state.chainVersion === 1) throw new BackupComparisonEvidenceChainError('chain_missing');
+    if (state.revision === 0) chain = emptyEvidenceChain();
+    else {
+      const legacyDigest = await sha256(`${chainDomain}:legacy-anchor\n${state.revision}\n${JSON.stringify(state)}`);
+      chain = { schema: chainSchema, version: 1, revision: state.revision, anchorSequence: state.revision,
+        anchorDigest: legacyDigest, legacyThrough: state.revision, records: [] };
+    }
+  } else {
+    if (state.chainVersion !== 1) throw new BackupComparisonEvidenceChainError('state_chain_marker_missing');
+    if (storedChain === undefined || storedHead === undefined || storedMarker === undefined) {
+      throw new BackupComparisonEvidenceChainError(storedChain === undefined ? 'chain_missing' :
+        storedHead === undefined ? 'head_missing' : 'marker_missing', null,
+        validEvidenceChainHead(storedHead) ? storedHead.digest : null);
+    }
+    if (!validEvidenceChain(storedChain) || !validEvidenceChainHead(storedHead) || !validEvidenceChainMarker(storedMarker)) {
+      throw new BackupComparisonEvidenceChainError(!validEvidenceChain(storedChain) ? 'chain_corrupt' :
+        !validEvidenceChainHead(storedHead) ? 'head_corrupt' : 'marker_corrupt', null,
+        validEvidenceChainHead(storedHead) ? storedHead.digest : null);
+    }
+    chain = structuredClone(storedChain);
+    const head = evidenceChainHead(chain);
+    if (chain.revision !== state.revision) {
+      throw new BackupComparisonEvidenceChainError('revision_mismatch', null, storedHead.digest, head.digest);
+    }
+    if (head.revision !== storedHead.revision || head.anchorSequence !== storedHead.anchorSequence ||
+        head.anchorDigest !== storedHead.anchorDigest || head.legacyThrough !== storedHead.legacyThrough ||
+        head.digest !== storedHead.digest) {
+      throw new BackupComparisonEvidenceChainError('head_mismatch', null, storedHead.digest, head.digest);
+    }
+    let priorDigest = chain.anchorDigest;
+    const records: BackupComparisonEvidenceChainRecord[] = [];
+    for (const record of chain.records) {
+      const entry = state.entries.find(item => item.sequence === record.sequence);
+      if (record.sequence !== (records.at(-1)?.sequence ?? chain.anchorSequence) + 1) {
+        throw new BackupComparisonEvidenceChainError('chain_gap', record.sequence, storedHead.digest, priorDigest);
+      }
+      if (!entry) {
+        throw new BackupComparisonEvidenceChainError('chain_entry_missing', record.sequence, storedHead.digest, priorDigest);
+      }
+      if (record.previousDigest !== priorDigest) {
+        throw new BackupComparisonEvidenceChainError('previous_digest_mismatch', record.sequence, storedHead.digest, priorDigest);
+      }
+      const expectedDigest = await sha256(`${chainDomain}\n${priorDigest}\n${canonicalEvidenceEntry(entry)}`);
+      if (expectedDigest !== record.digest) {
+        throw new BackupComparisonEvidenceChainError('entry_digest_mismatch', record.sequence, storedHead.digest, expectedDigest);
+      }
+      records.push(record);
+      priorDigest = record.digest;
+    }
+    if (priorDigest !== head.digest || state.entries.some(entry => entry.sequence > chain.anchorSequence &&
+        !records.some(record => record.sequence === entry.sequence))) {
+      const missing = state.entries.find(entry => entry.sequence > chain.anchorSequence &&
+        !records.some(record => record.sequence === entry.sequence));
+      throw new BackupComparisonEvidenceChainError(missing ? 'chain_record_missing' : 'chain_head_mismatch',
+        missing?.sequence ?? null, storedHead.digest, priorDigest);
+    }
+  }
+  const head = evidenceChainHead(chain);
+  const partialReasons: string[] = [];
+  if (chain.legacyThrough > 0) partialReasons.push('legacy_unsealed');
+  if (sourcePartial(state.entries, state.revision)) partialReasons.push('history_pruned');
+  const marker: BackupComparisonEvidenceChainMarker = { schema: markerSchema, version: 1 };
+  return { report: reportBase(nowMs, state, partialReasons.length ? 'partial' : 'verified', partialReasons, {
+    verifiedEntries: chain.records.length, legacyThrough: chain.legacyThrough, partial: partialReasons.length > 0,
+    expectedHead: head.digest, computedHead: head.digest, proof: structuredClone(chain.records),
+  }), chain, head, marker };
+}
+
+export async function verifyBackupComparisonEvidenceChain(input: unknown, seal: BackupComparisonEvidenceSealInput | undefined,
+  nowMs = Date.now()): Promise<BackupComparisonEvidenceIntegrityReport> {
+  if (!isTimestamp(nowMs)) throw new PublicError('备份比较证据校验时刻无效');
+  const read = readBackupComparisonEvidence(input, nowMs);
+  if (read.degraded) return invalidEvidenceChainReport(nowMs, null, 'state_corrupt');
+  const present = [seal?.chain, seal?.head, seal?.marker].filter(value => value !== undefined).length;
+  if (present === 0 && read.state.revision > 0 && read.state.chainVersion !== 1) {
+    return reportBase(nowMs, read.state, 'partial', ['legacy_unsealed'], { partial: true,
+      legacyThrough: read.state.revision });
+  }
+  if (present > 0 && present < 3) return invalidEvidenceChainReport(nowMs, read.state,
+    seal?.chain === undefined ? 'chain_missing' : seal?.head === undefined ? 'head_missing' : 'marker_missing',
+    validEvidenceChainHead(seal?.head) ? seal.head.digest : null);
+  try {
+    const resolved = await resolveEvidenceChain(input, seal, nowMs);
+    return resolved.report;
+  } catch (error) {
+    const state = read.state;
+    if (error instanceof BackupComparisonEvidenceChainError) {
+      return reportBase(nowMs, state, 'invalid', [error.reason], { expectedHead: error.expectedHead,
+        computedHead: error.computedHead, firstInvalidSequence: error.sequence });
+    }
+    return invalidEvidenceChainReport(nowMs, state, 'chain_mismatch');
+  }
+}
+
+async function appendEvidenceChain(resolved: ResolvedEvidenceChain, state: BackupComparisonEvidenceState,
+  entry: BackupComparisonEvidenceEntry) {
+  const previousDigest = resolved.chain.records.at(-1)?.digest ?? resolved.chain.anchorDigest;
+  const digest = await sha256(`${chainDomain}\n${previousDigest}\n${canonicalEvidenceEntry(entry)}`);
+  let records = [...resolved.chain.records, { sequence: entry.sequence, previousDigest, digest }];
+  let anchorSequence = resolved.chain.anchorSequence;
+  let anchorDigest = resolved.chain.anchorDigest;
+  const retainedFrom = state.entries[0]?.sequence ?? state.revision + 1;
+  while (records.length && records[0]!.sequence < retainedFrom) {
+    const removed = records.shift()!;
+    anchorSequence = removed.sequence;
+    anchorDigest = removed.digest;
+  }
+  const chain: BackupComparisonEvidenceChainState = { schema: chainSchema, version: 1, revision: state.revision,
+    anchorSequence, anchorDigest, legacyThrough: resolved.chain.legacyThrough, records };
+  if (!validEvidenceChain(chain)) throw new PublicError('备份比较证据链容量超限，拒绝写入');
+  return { chain, head: evidenceChainHead(chain), marker: resolved.marker };
+}
+
+export async function verifyBackupComparisonEvidenceIntegrity(input: unknown, seal: BackupComparisonEvidenceSealInput | undefined,
+  nowMs = Date.now()): Promise<BackupComparisonEvidenceIntegrityReport> {
+  return verifyBackupComparisonEvidenceChain(input, seal, nowMs);
 }
 
 function diffFromReport(value: unknown): BackupComparisonEvidenceDiff {
@@ -352,7 +638,7 @@ export function evaluateBackupComparisonEvidence(summary: BackupComparisonEviden
 function appendState(state: BackupComparisonEvidenceState, entry: BackupComparisonEvidenceEntry): BackupComparisonEvidenceState {
   const entries = [...state.entries, structuredClone(entry)];
   while (entries.length > BACKUP_COMPARISON_EVIDENCE_LIMITS.entries) entries.shift();
-  let next: BackupComparisonEvidenceState = { schema, version: 1, revision: entry.sequence, entries };
+  let next: BackupComparisonEvidenceState = { schema, version: 1, revision: entry.sequence, entries, chainVersion: 1 };
   while (encodedSize(next) > BACKUP_COMPARISON_EVIDENCE_LIMITS.bytes && next.entries.length > 1) {
     next = { ...next, entries: next.entries.slice(1) };
   }
@@ -360,48 +646,63 @@ function appendState(state: BackupComparisonEvidenceState, entry: BackupComparis
   return next;
 }
 
-export async function previewBackupComparisonEvidence(input: unknown, report: unknown, nowMs = Date.now()) {
+export async function previewBackupComparisonEvidence(input: unknown, report: unknown, nowMs = Date.now(),
+  sealInput?: BackupComparisonEvidenceSealInput) {
   if (!isTimestamp(nowMs)) throw new PublicError('备份比较证据时刻无效');
   const read = readBackupComparisonEvidence(input, nowMs);
   if (read.degraded) throw new PublicError('备份比较证据状态损坏，拒绝覆盖');
+  const resolved = await resolveEvidenceChain(input, sealInput, nowMs);
   const summary = summarizeBackupComparisonReport(report);
   const prior = read.state.entries.at(-1) ?? null;
   const evaluated = evaluateBackupComparisonEvidence(summary, prior);
   if (read.state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('备份比较证据序号已达上限');
   const entry: BackupComparisonEvidenceEntry = { sequence: read.state.revision + 1, at: nowMs, summary,
     trend: evaluated.trend, anomalies: evaluated.anomalies };
-  const planBase = { schema, version: 1 as const, operation: 'backup_comparison_evidence_append_v1' as const,
-    expectedRevision: read.state.revision, entry };
+  const planBase = { schema, version: 2 as const, operation: 'backup_comparison_evidence_append_v2' as const,
+    expectedRevision: read.state.revision, expectedChainRevision: resolved.chain.revision,
+    expectedChainHead: resolved.head.digest, entry };
   const fingerprint = await sha256(JSON.stringify(planBase));
   const plan: BackupComparisonEvidencePlan = { ...planBase, fingerprint };
-  return { plan, state: appendState(read.state, entry), changed: true };
+  const state = appendState(read.state, entry);
+  const nextSeal = await appendEvidenceChain(resolved, state, entry);
+  return { plan, state, ...nextSeal, changed: true };
 }
 
 function validCommand(value: unknown): value is BackupComparisonEvidenceApplyCommand {
-  return isRecord(value) && exactKeys(value, ['action', 'confirmed', 'expectedRevision', 'fingerprint', 'entry']) &&
+  return isRecord(value) && exactKeys(value, ['action', 'confirmed', 'expectedRevision', 'expectedChainRevision',
+    'expectedChainHead', 'fingerprint', 'entry']) &&
     value.action === 'apply' && value.confirmed === true && isSafeInteger(value.expectedRevision) &&
+    isSafeInteger(value.expectedChainRevision) && typeof value.expectedChainHead === 'string' &&
+    sha256Pattern.test(value.expectedChainHead) &&
     typeof value.fingerprint === 'string' && sha256Pattern.test(value.fingerprint) &&
     validEntry(value.entry, maxTimestamp, value.expectedRevision + 1);
 }
 
-export async function applyBackupComparisonEvidence(input: unknown, commandInput: unknown, nowMs = Date.now()) {
+export async function applyBackupComparisonEvidence(input: unknown, commandInput: unknown, nowMs = Date.now(),
+  sealInput?: BackupComparisonEvidenceSealInput) {
   if (!isTimestamp(nowMs)) throw new PublicError('备份比较证据时刻无效');
   if (!validCommand(commandInput)) throw new PublicError('备份比较证据应用参数无效');
   const command = commandInput;
   const read = readBackupComparisonEvidence(input, nowMs);
   if (read.degraded) throw new PublicError('备份比较证据状态损坏，拒绝覆盖');
+  const resolved = await resolveEvidenceChain(input, sealInput, nowMs);
   if (read.state.revision !== command.expectedRevision || command.entry.sequence !== read.state.revision + 1) {
     throw new PublicError('备份比较证据版本冲突，请重新预览');
+  }
+  if (resolved.chain.revision !== command.expectedChainRevision || resolved.head.digest !== command.expectedChainHead) {
+    throw new PublicError('备份比较证据链版本冲突，请重新预览');
   }
   if (!validEntry(command.entry, nowMs, command.expectedRevision + 1, read.state.entries.at(-1) ?? null)) {
     throw new PublicError('备份比较证据应用参数无效');
   }
   if (command.entry.at > nowMs) throw new PublicError('备份比较证据时刻无效');
-  const planBase = { schema, version: 1 as const, operation: 'backup_comparison_evidence_append_v1' as const,
-    expectedRevision: command.expectedRevision, entry: command.entry };
+  const planBase = { schema, version: 2 as const, operation: 'backup_comparison_evidence_append_v2' as const,
+    expectedRevision: command.expectedRevision, expectedChainRevision: command.expectedChainRevision,
+    expectedChainHead: command.expectedChainHead, entry: command.entry };
   if (await sha256(JSON.stringify(planBase)) !== command.fingerprint) throw new PublicError('备份比较证据预览已变更，请重新预览');
   const state = appendState(read.state, command.entry);
-  return { state, changed: true, entry: structuredClone(command.entry) };
+  const nextSeal = await appendEvidenceChain(resolved, state, command.entry);
+  return { state, ...nextSeal, changed: true, entry: structuredClone(command.entry) };
 }
 
 export function parseBackupComparisonEvidenceQuery(params: URLSearchParams): BackupComparisonEvidenceQuery {
@@ -447,8 +748,20 @@ export function queryBackupComparisonEvidence(input: unknown, query: BackupCompa
   }
   const oldest = rows.at(-1)?.sequence;
   return { schema, version: 1, generatedAt: nowMs, sequence: read.state.revision,
-    partial: sourcePartial(read.state.entries, read.state.revision), total: selected.length, rows: structuredClone(rows),
+    partial: sourcePartial(read.state.entries, read.state.revision), integrity: 'unverified', integrityReasons: ['chain_not_verified'],
+    total: selected.length, rows: structuredClone(rows),
     nextBefore: oldest !== undefined && selected.some(entry => entry.sequence < oldest) ? oldest : null, comparison };
+}
+
+export async function queryVerifiedBackupComparisonEvidence(input: unknown, seal: BackupComparisonEvidenceSealInput | undefined,
+  query: BackupComparisonEvidenceQuery, nowMs = Date.now()): Promise<BackupComparisonEvidenceView> {
+  const integrity = await verifyBackupComparisonEvidenceChain(input, seal, nowMs);
+  if (integrity.integrity === 'invalid') throw new PublicError('备份比较证据链状态损坏，拒绝读取');
+  const view = queryBackupComparisonEvidence(input, query, nowMs);
+  view.integrity = integrity.integrity;
+  view.integrityReasons = [...integrity.reasons];
+  view.partial ||= integrity.partial;
+  return view;
 }
 
 function csvCell(value: unknown): string {
@@ -464,9 +777,9 @@ function outputSize(text: string): number {
 }
 
 export async function exportBackupComparisonEvidence(input: unknown, query: BackupComparisonEvidenceQuery,
-  format: BackupComparisonEvidenceFormat, nowMs = Date.now()) {
+  format: BackupComparisonEvidenceFormat, nowMs = Date.now(), seal?: BackupComparisonEvidenceSealInput) {
   if (!formatSet.has(format)) throw new PublicError('备份比较证据导出格式无效');
-  const view = queryBackupComparisonEvidence(input, query, nowMs);
+  const view = await queryVerifiedBackupComparisonEvidence(input, seal, query, nowMs);
   let text: string;
   let contentType: string;
   if (format === 'json') {
@@ -474,22 +787,25 @@ export async function exportBackupComparisonEvidence(input: unknown, query: Back
     contentType = 'application/json; charset=utf-8';
   } else if (format === 'ndjson') {
     text = [JSON.stringify({ type: 'manifest', schema: view.schema, version: view.version, generatedAt: view.generatedAt,
-      sequence: view.sequence, partial: view.partial, total: view.total, nextBefore: view.nextBefore }),
+      sequence: view.sequence, partial: view.partial, integrity: view.integrity, integrityReasons: view.integrityReasons,
+      total: view.total, nextBefore: view.nextBefore }),
       ...view.rows.map(row => JSON.stringify({ type: 'evidence', ...row })),
       ...(view.comparison ? [JSON.stringify({ type: 'comparison', ...view.comparison })] : [])].join('\n') + '\n';
     contentType = 'application/x-ndjson; charset=utf-8';
   } else {
-    const columns = ['record_type', 'schema', 'version', 'sequence', 'generated_at', 'partial', 'total', 'entry_sequence',
-      'at', 'left_bytes', 'right_bytes', 'added', 'removed', 'changed', 'unchanged', 'duplicates', 'anomalies', 'trend',
-      'comparison_sequence', 'comparison'];
+    const columns = ['record_type', 'schema', 'version', 'sequence', 'generated_at', 'partial', 'integrity', 'integrity_reasons',
+      'total', 'entry_sequence', 'at', 'left_bytes', 'right_bytes', 'added', 'removed', 'changed', 'unchanged',
+      'duplicates', 'anomalies', 'trend', 'comparison_sequence', 'comparison'];
     const rows: unknown[][] = [columns, ['manifest', view.schema, view.version, view.sequence, new Date(view.generatedAt).toISOString(),
-      view.partial, view.total, null, null, null, null, null, null, null, null, null, null, null, null, null],
+      view.partial, view.integrity, view.integrityReasons, view.total, null, null, null, null, null, null, null, null, null, null, null, null],
       ...view.rows.map(row => ['evidence', view.schema, view.version, view.sequence, new Date(view.generatedAt).toISOString(),
-        view.partial, view.total, row.sequence, new Date(row.at).toISOString(), row.summary.left.bytes, row.summary.right.bytes,
+        view.partial, view.integrity, view.integrityReasons, view.total, row.sequence, new Date(row.at).toISOString(),
+        row.summary.left.bytes, row.summary.right.bytes,
         row.summary.totals.added, row.summary.totals.removed, row.summary.totals.changed, row.summary.totals.unchanged,
         row.summary.totals.duplicates, row.anomalies.join('|'), row.trend, null, null]),
       ...(view.comparison ? [['comparison', view.schema, view.version, view.sequence, new Date(view.generatedAt).toISOString(),
-        view.partial, view.total, null, null, null, null, null, null, null, null, null, null, null, view.comparison.sequence,
+        view.partial, view.integrity, view.integrityReasons, view.total, null, null, null, null, null, null, null, null, null, null,
+        null, null, view.comparison.sequence,
         view.comparison]] : [])];
     text = rows.map(csvRow).join('');
     contentType = 'text/csv; charset=utf-8';

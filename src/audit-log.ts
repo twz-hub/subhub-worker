@@ -25,6 +25,7 @@ const actions = new Set([
   'ALARM /api/retention',
   'POST /api/backups/recovery-drill',
   'POST /api/backups/compare/evidence/apply', 'GET /api/backups/compare/evidence',
+  'GET /api/backups/compare/evidence/verify',
   'POST /api/ops/observability',
   'POST /api/health/scores/snapshot', 'POST /api/me/sessions/revoke',
   'POST /api/health/scores/snapshot-retention', 'POST /api/health/alert-subscriptions',

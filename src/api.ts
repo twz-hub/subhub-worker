@@ -3257,10 +3257,12 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/backups/compare/evidence/apply': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    const expectedKeys = ['action', 'confirmed', 'entry', 'expectedRevision', 'fingerprint', 'left', 'right'];
+    const expectedKeys = ['action', 'confirmed', 'entry', 'expectedChainHead', 'expectedChainRevision', 'expectedRevision', 'fingerprint', 'left', 'right'];
     if (ctx.url.search || Object.keys(ctx.data).sort().join(',') !== expectedKeys.join(',') ||
         ctx.data.action !== 'apply' || ctx.data.confirmed !== true || !Number.isSafeInteger(ctx.data.expectedRevision) ||
-        ctx.data.expectedRevision < 0 || typeof ctx.data.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ctx.data.fingerprint) ||
+        ctx.data.expectedRevision < 0 || !Number.isSafeInteger(ctx.data.expectedChainRevision) || ctx.data.expectedChainRevision < 0 ||
+        typeof ctx.data.expectedChainHead !== 'string' || !/^[a-f0-9]{64}$/.test(ctx.data.expectedChainHead) ||
+        typeof ctx.data.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ctx.data.fingerprint) ||
         !ctx.data.entry || typeof ctx.data.entry !== 'object' || Array.isArray(ctx.data.entry)) {
       throw new PublicError('备份比较证据应用参数无效');
     }
@@ -3276,6 +3278,7 @@ const routes: Record<string, Handler> = {
     try {
       const result = await ctx.env.CLOUD.applyBackupComparisonEvidence(report, { action: ctx.data.action,
         confirmed: ctx.data.confirmed, expectedRevision: ctx.data.expectedRevision,
+        expectedChainRevision: ctx.data.expectedChainRevision, expectedChainHead: ctx.data.expectedChainHead,
         fingerprint: ctx.data.fingerprint, entry: ctx.data.entry });
       return ok({ applied: true, ...result });
     } catch (error) {
@@ -3311,6 +3314,12 @@ const routes: Record<string, Handler> = {
       if (error instanceof PublicError && error.message.includes('序号不存在')) return fail(error.message, 404);
       throw error;
     }
+  },
+  'GET /api/backups/compare/evidence/verify': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份比较证据完整性查询不接受参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.backupComparisonEvidenceIntegrity) return fail('备份比较证据校验需要云端协调器', 503);
+    return ok({ ...await ctx.env.CLOUD.backupComparisonEvidenceIntegrity() });
   },
   'POST /api/backups/refresh': async ctx => {
     if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');

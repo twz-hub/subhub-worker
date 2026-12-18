@@ -36,7 +36,7 @@ import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabels
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
 import { applyBackupComparisonEvidence, exportBackupComparisonEvidence, previewBackupComparisonEvidence,
-  queryBackupComparisonEvidence, readBackupComparisonEvidence } from './backup-comparison-evidence';
+  queryVerifiedBackupComparisonEvidence, readBackupComparisonEvidence, verifyBackupComparisonEvidenceIntegrity } from './backup-comparison-evidence';
 import { auditExport } from './audit-export';
 import { canonicalApiRequest } from './api-version';
 import { normalizeSmartGroupsPolicy, type SmartGroupsPolicy } from './smart-groups';
@@ -202,6 +202,9 @@ const EXPORT_RETENTION_PROFILES = 'export-retention-profiles';
 const EXPORT_RETENTION_PROFILE_HISTORY = 'export-retention-profile-history';
 const EXPORT_RETENTION_EVALUATIONS = 'export-retention-evaluations';
 const BACKUP_COMPARISON_EVIDENCE = 'backup-comparison-evidence';
+const BACKUP_COMPARISON_EVIDENCE_CHAIN = 'backup-comparison-evidence-chain';
+const BACKUP_COMPARISON_EVIDENCE_HEAD = 'backup-comparison-evidence-head';
+const BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER = 'backup-comparison-evidence-chain-marker';
 const IMPORT_STATISTICS = 'import-statistics';
 
 function exportRuleAuditFailure(error: PublicError): ExportRuleAuditReason {
@@ -608,13 +611,20 @@ export class SubHubCoordinator extends DurableObject<Env> {
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
         previewBackupComparisonEvidence: async report => {
-          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE]);
-          return (await previewBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), report)).plan;
+          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE, BACKUP_COMPARISON_EVIDENCE_CHAIN,
+            BACKUP_COMPARISON_EVIDENCE_HEAD, BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER]);
+          return (await previewBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), report, Date.now(), {
+            chain: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN), head: stored.get(BACKUP_COMPARISON_EVIDENCE_HEAD),
+            marker: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER),
+          })).plan;
         },
         applyBackupComparisonEvidence: async (report, command) => {
           const result = await ctx.storage.transaction(async transaction => {
-            const stored = await transaction.get([BACKUP_COMPARISON_EVIDENCE, ALERT_CHANNEL_ROUTING_STATE]);
+            const stored = await transaction.get([BACKUP_COMPARISON_EVIDENCE, BACKUP_COMPARISON_EVIDENCE_CHAIN,
+              BACKUP_COMPARISON_EVIDENCE_HEAD, BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER, ALERT_CHANNEL_ROUTING_STATE]);
             const current = stored.get(BACKUP_COMPARISON_EVIDENCE);
+            const sealInput = { chain: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN),
+              head: stored.get(BACKUP_COMPARISON_EVIDENCE_HEAD), marker: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER) };
             const candidate = command && typeof command === 'object' && !Array.isArray(command)
               ? command as Record<string, unknown> : {};
             const entry = candidate.entry && typeof candidate.entry === 'object' && !Array.isArray(candidate.entry)
@@ -625,13 +635,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
               throw new PublicError('备份比较证据版本冲突，请重新预览');
             }
             if (Number.isSafeInteger(entry.at) && Number(entry.at) >= 0 && Number(entry.at) <= 8_640_000_000_000_000) {
-              const expected = await previewBackupComparisonEvidence(current, report, Number(entry.at));
+              const expected = await previewBackupComparisonEvidence(current, report, Number(entry.at), sealInput);
               if (expected.plan.fingerprint !== candidate.fingerprint ||
                   JSON.stringify(expected.plan.entry) !== JSON.stringify(entry)) {
                 throw new PublicError('备份比较证据预览已变更，请重新预览');
               }
             }
-            const update = await applyBackupComparisonEvidence(current, command);
+            const update = await applyBackupComparisonEvidence(current, command, Date.now(), sealInput);
             const routingState = readAlertChannelState(stored.get(ALERT_CHANNEL_ROUTING_STATE), Date.now());
             if (routingState.degraded) throw new PublicError('告警渠道状态存储损坏，拒绝覆盖');
             const previous = before.state.entries.at(-1) ?? null;
@@ -651,6 +661,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
               fingerprint: await sha256(`backup-comparison:${event.code}:${event.details?.evidenceAnomaly ?? 'unknown'}`) })));
             const routing = planAlertChannels(this.readRetentionAlertPolicy(), routedEvents, routingState.state, Date.now());
             await transaction.put({ [BACKUP_COMPARISON_EVIDENCE]: update.state,
+              [BACKUP_COMPARISON_EVIDENCE_CHAIN]: update.chain,
+              [BACKUP_COMPARISON_EVIDENCE_HEAD]: update.head,
+              [BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER]: update.marker,
               ...(JSON.stringify(routing.state) === JSON.stringify(routingState.state) ? {} :
                 { [ALERT_CHANNEL_ROUTING_STATE]: routing.state }) });
             return { entry: update.entry, channelRouting: { enabled: routing.enabled, notifications: routing.notifications,
@@ -659,12 +672,28 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return result;
         },
         backupComparisonEvidence: async query => {
-          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE]);
-          return queryBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), query);
+          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE, BACKUP_COMPARISON_EVIDENCE_CHAIN,
+            BACKUP_COMPARISON_EVIDENCE_HEAD, BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER]);
+          return queryVerifiedBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), {
+            chain: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN), head: stored.get(BACKUP_COMPARISON_EVIDENCE_HEAD),
+            marker: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER),
+          }, query);
         },
         downloadBackupComparisonEvidence: async (query, format) => {
-          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE]);
-          return exportBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), query, format);
+          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE, BACKUP_COMPARISON_EVIDENCE_CHAIN,
+            BACKUP_COMPARISON_EVIDENCE_HEAD, BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER]);
+          return exportBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), query, format, Date.now(), {
+            chain: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN), head: stored.get(BACKUP_COMPARISON_EVIDENCE_HEAD),
+            marker: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER),
+          });
+        },
+        backupComparisonEvidenceIntegrity: async () => {
+          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE, BACKUP_COMPARISON_EVIDENCE_CHAIN,
+            BACKUP_COMPARISON_EVIDENCE_HEAD, BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER]);
+          return verifyBackupComparisonEvidenceIntegrity(stored.get(BACKUP_COMPARISON_EVIDENCE), {
+            chain: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN), head: stored.get(BACKUP_COMPARISON_EVIDENCE_HEAD),
+            marker: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER),
+          });
         },
         createRecoveryDrill: (input, requestId) => createRecoveryDrill({
           get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,

@@ -41,6 +41,7 @@ const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '
   '/api/health/scores/snapshot-comparison', '/api/audit/retention-policy/audit/verify',
   '/api/restore', '/api/backup', '/api/backups/download', '/api/backups/refresh', '/api/backups/recovery-plan', '/api/ops/consistency-audit',
   '/api/backups/restore-preview', '/api/backups/restore', '/api/subs/sla/preview',
+  '/api/backups/compare/evidence/verify',
   '/api/ops/capacity-alerts',
   '/api/nodes/pool-fairness', '/api/alerts/dedup/preview', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
 
