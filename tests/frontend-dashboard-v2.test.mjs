@@ -17,6 +17,7 @@ class Element {
   setAttribute(key, value) { this.attributes[key] = String(value); }
   getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(name, callback) { this.events[name] = callback; }
+  click() { this.clicked = true; this.events.click?.(); }
   querySelector(selector) {
     const value = selector.match(/data-layout-move="([^"]+)"/)?.[1];
     const all = this.children.flatMap(child => [child, ...child.children.flatMap(grandchild => [grandchild, ...grandchild.children])]);
@@ -28,14 +29,19 @@ class Element {
   getBoundingClientRect() { return { top: 0, height: 100 }; }
   remove() {}
 }
-function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard = null, fixedNow = null) {
+function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard = null, fixedNow = null, browser = {}) {
   const values = new Map(initialStorage);
   let blockedStorageKey = '';
   const clock = fixedNow === null ? {} : { Date: class extends Date { static now() { return fixedNow; } } };
   const document = { activeElement: null };
-  const context = { globalThis: null, SubHubI18n: { getLang }, ...clock, ...(clipboard ? { navigator: { clipboard } } : {}),
+  const context = { globalThis: null, SubHubI18n: { getLang }, ...clock, navigator: {
+    locks: { request(_name, _options, callback) { try { return Promise.resolve(callback()); } catch (error) { return Promise.reject(error); } } },
+    ...(clipboard ? { clipboard } : {}),
+  },
     localStorage: { getItem: key => values.get(key) ?? null, setItem(key, value) { if (blockedStorageKey === key) throw new Error('blocked'); values.set(key, String(value)); }, removeItem: key => values.delete(key) },
-    document: { ...document, createElement: tag => new Element(tag), createElementNS: () => new Element('svg') } };
+    document: { ...document, createElement: tag => {
+      const element = new Element(tag); browser.onElement?.(element); return element;
+    }, createElementNS: () => new Element('svg') }, ...browser };
   context.globalThis = context;
   activeDocument = context.document;
   runInNewContext(qualitySource, context);
@@ -43,13 +49,20 @@ function fixture(getLang = () => 'zh-CN', initialStorage = new Map(), clipboard 
   return { ...context.SubHubPanelDashboardV2, storage: values, document: context.document,
     blockStorageKey: key => { blockedStorageKey = key; } };
 }
-const now = Date.parse('2026-12-12T12:00:00Z');
+const now = Date.UTC(2026, 11, 12, 12);
+const utcDay = offset => new Date(now + offset * 86400000).toISOString().slice(0, 10);
 const walk = element => [element.textContent, ...element.children.map(walk)].join(' ');
 const allElements = element => [element, ...(element.children || []).flatMap(allElements)];
 const layoutProfileControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardLayoutProfile === action);
 const layoutProfileBatchControl = (root, name) => allElements(root).find(item =>
   item.dataset?.dashboardLayoutProfile === 'batch-item' && item.dataset.dashboardLayoutProfileName === name);
 const layoutHistoryControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardLayoutProfile === `history-${action}`);
+const aggregateSnapshotControl = (root, action) => allElements(root).find(item => item.dataset?.dashboardAggregateSnapshot === action);
+const aggregateSnapshotPointControl = (root, id, side) => allElements(root).find(item =>
+  item.dataset?.dashboardAggregateSnapshotPoint === side && item.dataset.dashboardAggregateSnapshotId === id);
+const dashboardGroupControl = (root, name) => allElements(root).find(item => item.dataset?.dashboardGroupComparison === name);
+const dashboardGroupPanel = root => allElements(root).find(item => item.className === 'panel-dashboard-v2-group-comparison');
+const dashboardGroupMetricRow = (root, key) => allElements(root).find(item => item.dataset?.dashboardGroupComparisonMetric === key);
 
 test('empty dashboard is bounded and explicitly unknown', () => {
   const api = fixture();
@@ -89,6 +102,155 @@ test('dashboard aggregates availability, quality, origins and complete quota evi
   assert.equal(data.origins[0].count, 1); assert.equal(data.sourceFresh, 1); assert.equal(data.sourceStale, 1); assert.equal(data.quotaKnown, 1); assert.equal(data.remaining, 700);
 });
 
+test('dashboard group aggregates use current classifications and independent probe denominators', () => {
+  const api = fixture();
+  const checked = `${utcDay(0)}T11:00:00Z`;
+  const data = api.analyze([
+    { id: 'PRIVATE_NODE_A', host: 'private-a.invalid', source: 'manual', status: 'alive', last_check: checked, latency_ms: 45,
+      history: [{ t: `${utcDay(-1)}T08:00:00Z`, ok: 1 }, { t: `${utcDay(0)}T09:00:00Z`, ok: 0 }] },
+    { id: 'PRIVATE_NODE_B', source: 'text', status: 'dead', last_check: checked, latency_ms: 60,
+      history: [{ t: `${utcDay(0)}T10:00:00Z`, ok: 0 }] },
+    { id: 'PRIVATE_NODE_C', source: 'PRIVATE_ORIGIN', status: 'pending', history: [{ t: checked, ok: 0, reason: 'dns' }] },
+    { id: 'PRIVATE_NODE_D', source: 'demo', status: 'alive', last_check: checked, latency_ms: 80,
+      history: [{ t: `${utcDay(0)}T09:30:00Z`, ok: 1 }] },
+  ], [], now);
+  const groups = data.groupComparisons;
+  assert.equal(groups.source.manual.nodes, 1);
+  assert.equal(groups.source.manual.samples, 2);
+  assert.equal(groups.source.manual.failures, 1);
+  assert.equal(groups.source.sample.nodes, 1, 'demo and sample use one safe display category');
+  assert.equal(groups.source.other.nodes, 1);
+  assert.equal(groups.status.alive.nodes, 2);
+  assert.equal(groups.status.alive.samples, 3);
+  assert.equal(groups.status.alive.failures, 1);
+  assert.equal(groups.status.dead.availability, 0);
+  assert.equal(groups.status.dead.failureRate, 100);
+  assert.equal(groups.status.unknown.nodes, 1);
+  assert.equal(groups.status.unknown.failureRate, null, 'excluded DNS history is not turned into a zero failure rate');
+  assert.equal(groups.quality.unknown.nodes, 1);
+  assert.equal(Object.values(groups.quality).reduce((total, group) => total + group.nodes, 0), data.total);
+  assert.doesNotMatch(JSON.stringify(groups), /PRIVATE_NODE|private-a|PRIVATE_ORIGIN/);
+});
+
+test('dashboard group comparison is accessible, switchable and uses per-metric denominators', () => {
+  let language = 'zh-CN';
+  const api = fixture(() => language, new Map(), null, now);
+  const checked = `${utcDay(0)}T11:00:00Z`;
+  const nodes = [
+    { id: 'HIDDEN_ALIVE', name: 'Hidden host', source: 'manual', status: 'alive', last_check: checked, latency_ms: 40,
+      history: [{ t: `${utcDay(-1)}T10:00:00Z`, ok: 1 }] },
+    { id: 'HIDDEN_DEAD', url: 'https://secret.invalid/key', source: 'text', status: 'dead', last_check: checked, latency_ms: 70,
+      history: [{ t: `${utcDay(-1)}T10:00:00Z`, ok: 0 }] },
+    { id: 'HIDDEN_UNKNOWN', source: 'PRIVATE_RAW_ORIGIN', status: 'pending' },
+  ];
+  const data = api.analyze(nodes, [], now);
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => nodes, getSubs: () => [], filtered: () => true });
+  const root = api.mount(new Element());
+  api.render(data, true);
+  let panel = dashboardGroupPanel(root);
+  assert.ok(panel);
+  assert.equal(panel.getAttribute('aria-labelledby'), 'panel-dashboard-v2-group-comparison-title');
+  const tableHost = allElements(panel).find(item => item.className === 'panel-dashboard-v2-group-comparison-table-host');
+  assert.equal(tableHost.getAttribute('role'), 'region');
+  assert.equal(tableHost.getAttribute('tabindex'), '0');
+  assert.match(tableHost.getAttribute('aria-label'), /横向滚动|scroll horizontally/);
+  tableHost.focus();
+  api.update();
+  const refreshedPanel = dashboardGroupPanel(root);
+  const refreshedTableHost = allElements(refreshedPanel).find(item => item.className === 'panel-dashboard-v2-group-comparison-table-host');
+  assert.equal(api.document.activeElement, refreshedTableHost, 'refresh keeps keyboard focus on the rebuilt scroll region');
+  panel = refreshedPanel;
+  assert.match(walk(panel), /当前节点筛选范围/);
+  const dimension = dashboardGroupControl(panel, 'dimension');
+  assert.deepEqual(dimension.children.map(option => option.value), ['source', 'status', 'quality']);
+  assert.equal(dashboardGroupControl(panel, 'status').getAttribute('aria-live'), 'polite');
+  assert.equal(dashboardGroupControl(panel, 'swap').tagName, 'button');
+  assert.match(walk(panel), /质量评分|7 日有效 TCP 样本/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'availability')), /未知|%/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'failureRate')), /%|未知/);
+  assert.match(walk(panel), /小样本提示/);
+  assert.doesNotMatch(walk(panel), /HIDDEN_|secret\.invalid|PRIVATE_RAW_ORIGIN|Hidden host/);
+
+  dimension.value = 'status';
+  dimension.events.change();
+  const statusDimension = dashboardGroupControl(panel, 'dimension');
+  assert.equal(statusDimension.value, 'status');
+  assert.equal(api.document.activeElement, statusDimension, 'dimension focus survives rebuilding its dependent controls');
+  const left = dashboardGroupControl(panel, 'left');
+  left.value = 'unknown'; left.events.change();
+  assert.equal(api.document.activeElement, dashboardGroupControl(panel, 'left'));
+  const right = dashboardGroupControl(panel, 'right');
+  right.value = 'dead'; right.events.change();
+  assert.equal(api.document.activeElement, dashboardGroupControl(panel, 'right'));
+  assert.match(dashboardGroupControl(panel, 'status').textContent, /待检测.*1 个节点.*失效.*1 个节点/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'availability')), /未知（无有效样本）.*0 \/ 1 · 0\.0%/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'failureRate')), /未知（无有效样本）.*100\.0%/);
+
+  dashboardGroupControl(panel, 'swap').events.click();
+  assert.equal(api.document.activeElement, dashboardGroupControl(panel, 'swap'));
+  assert.match(walk(panel), /失效 与 待检测/);
+  api.update();
+  assert.equal(api.document.activeElement, dashboardGroupControl(dashboardGroupPanel(root), 'swap'),
+    'dashboard refresh preserves focus on the rebuilt comparison control');
+  language = 'en';
+  api.render(data, true);
+  assert.match(walk(dashboardGroupPanel(root)), /Current node group comparison.*Group by.*Group A.*Group B/);
+  assert.match(walk(dashboardGroupPanel(root)), /current node-filter scope/);
+  assert.equal(api.document.activeElement, dashboardGroupControl(dashboardGroupPanel(root), 'swap'));
+});
+
+test('dashboard group grade differences use percentage points and absent score averages stay unknown', () => {
+  const api = fixture();
+  const data = api.analyze([{ status: 'alive', source: 'manual' }, { status: 'dead', source: 'text' }], [], now);
+  const gradeGroup = (excellent, good) => ({
+    nodes: 10, alive: 10, dead: 0, unknown: 0, stale: 0, scored: 10, averageScore: 80,
+    scoreCoverage: 100, grades: { excellent, good, fair: 0, poor: 0, unknown: 10 - excellent - good },
+    availability: 100, sampledNodes: 0, sampleCoverage: 0, samples: 0, failures: 0, failureRate: null,
+  });
+  data.groupComparisons.quality.excellent = gradeGroup(6, 4);
+  data.groupComparisons.quality.good = gradeGroup(2, 8);
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  api.render(data);
+  const panel = dashboardGroupPanel(root);
+  const dimension = dashboardGroupControl(panel, 'dimension');
+  dimension.value = 'quality'; dimension.events.change();
+  const excellentRow = dashboardGroupMetricRow(panel, 'grade:excellent');
+  assert.match(walk(excellentRow), /6 \/ 10 · 60%.*2 \/ 10 · 20%.*−40 个百分点/);
+
+  data.groupComparisons = {};
+  api.render(data);
+  const emptyPanel = dashboardGroupPanel(root);
+  const emptyDimension = dashboardGroupControl(emptyPanel, 'dimension');
+  emptyDimension.value = 'quality'; emptyDimension.events.change();
+  const averageScoreRow = dashboardGroupMetricRow(emptyPanel, 'averageScore');
+  assert.match(walk(averageScoreRow), /未知（无评分节点）/);
+  assert.doesNotMatch(walk(averageScoreRow), /undefined\s*\/ 100/);
+});
+
+test('dashboard group comparison marks empty denominators unknown and reports truncation bounds', () => {
+  const api = fixture();
+  const data = api.analyze([{ source: 'manual', status: 'alive' }, { source: 'unknown-private', status: 'pending' }], [], now);
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  api.render(data);
+  const panel = dashboardGroupPanel(root);
+  const dimension = dashboardGroupControl(panel, 'dimension');
+  dimension.value = 'source'; dimension.events.change();
+  const left = dashboardGroupControl(panel, 'left'), right = dashboardGroupControl(panel, 'right');
+  left.value = 'url'; left.events.change();
+  dashboardGroupControl(panel, 'right').value = 'manual'; dashboardGroupControl(panel, 'right').events.change();
+  assert.match(walk(dashboardGroupMetricRow(panel, 'availability')), /未知（无有效样本）/);
+  assert.match(walk(dashboardGroupMetricRow(panel, 'failureRate')), /未知（无有效样本）/);
+  assert.match(walk(panel), /未知（无节点）/);
+
+  const many = Array.from({ length: 5001 }, (_, index) => ({ status: 'alive', source: index < 5000 ? 'manual' : 'private-outside-bound' }));
+  const bounded = api.analyze(many, [], now);
+  assert.equal(bounded.nodesTruncated, true);
+  assert.equal(bounded.groupComparisons.source.manual.nodes, 5000);
+  assert.equal(bounded.groupComparisons.source.other.nodes, 0);
+});
+
 test('quota coverage separates exhausted snapshots from missing fields, even without loaded nodes', () => {
   let language = 'zh-CN';
   const api = fixture(() => language);
@@ -112,8 +274,8 @@ test('quota coverage separates exhausted snapshots from missing fields, even wit
   assert.match(walk(root), /3 \/ 5 complete source snapshots/);
   assert.match(walk(root), /Sources with exhausted quota in the snapshot: 2/);
   api.render(api.analyze(null, sources.slice(3), now));
-  assert.match(walk(root), /Unknown 0 \/ 2 complete source snapshots/);
-  assert.doesNotMatch(walk(root), /exhausted quota|safe numeric range/);
+  assert.match(walk(root.children[4]), /Unknown 0 \/ 2 complete source snapshots/);
+  assert.doesNotMatch(walk(root.children[4]), /exhausted quota|safe numeric range/);
 });
 
 test('remaining quota overflow never presents a partial sum as a total', () => {
@@ -217,19 +379,19 @@ test('dashboard reloads local scope on return and as pending node and source lis
 test('seven-day dashboard evidence excludes skipped, invalid, future and out-of-window history', () => {
   const api = fixture();
   const data = api.analyze([{ history: [
-    { t: '2026-12-06T00:00:00Z', ok: 1 },
-    { t: '2026-12-12T11:00:00Z', ok: 0 },
-    { t: '2026-12-12T11:30:00Z', ok: 1 },
-    { t: '2026-12-12T13:00:00Z', ok: 0 },
-    { t: '2026-12-05T23:59:59Z', ok: 0 },
-    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'dns' },
-    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'udp_unsupported' },
-    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'platform_restricted' },
+    { t: `${utcDay(-6)}T00:00:00Z`, ok: 1 },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0 },
+    { t: `${utcDay(0)}T11:30:00Z`, ok: 1 },
+    { t: `${utcDay(0)}T13:00:00Z`, ok: 0 },
+    { t: `${utcDay(-7)}T23:59:59Z`, ok: 0 },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0, reason: 'dns' },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0, reason: 'udp_unsupported' },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0, reason: 'platform_restricted' },
     { t: 'bad', ok: 0 },
-    { t: '2026-12-12T11:00:00Z', ok: false },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: false },
   ] }], [], now);
   assert.equal(data.recentTrend.length, 7);
-  assert.equal(data.recentTrend[0].day, '2026-12-06');
+  assert.equal(data.recentTrend[0].day, utcDay(-6));
   assert.equal(data.recentTrend[0].samples, 1);
   assert.equal(data.recentTrend[6].samples, 2);
   assert.equal(data.recentTrend[6].failures, 1);
@@ -247,16 +409,16 @@ test('rare failures remain visible on cards, daily evidence and the distribution
   const api = fixture();
   api.bind({ authorized: () => true });
   const root = api.mount(new Element());
-  const checked = '2026-12-11T23:00:00Z';
+  const checked = `${utcDay(-1)}T23:00:00Z`;
   const healthy = { source: 'manual', status: 'alive', last_check: checked, latency_ms: 20, history: [{ t: checked, ok: 1 }] };
   const failed = { source: 'text', status: 'dead', last_check: checked, history: [{ t: checked, ok: 0 }] };
   api.render(api.analyze([...Array(2000).fill(healthy), failed], [], now));
   const output = walk(root);
   assert.match(output, /可用率 >99\.9% 2000 存活/);
   assert.match(output, /7 日测活失败率 <0\.1% 1 \/ 2001/);
-  assert.match(output, /最近完整 UTC 日 2026-12-11：1 \/ 2001 次失败 · <0\.1%/);
-  assert.match(output, /样本日失败比例最高：2026-12-11 · 1 \/ 2001 · <0\.1%/);
-  assert.match(output, /2026-12-11 1 \/ 2001 · <0\.1%/);
+  assert.match(output, new RegExp(`最近完整 UTC 日 ${utcDay(-1)}：1 / 2001 次失败 · <0\\.1%`));
+  assert.match(output, new RegExp(`样本日失败比例最高：${utcDay(-1)} · 1 / 2001 · <0\\.1%`));
+  assert.match(output, new RegExp(`${utcDay(-1)} 1 / 2001 · <0\\.1%`));
   assert.match(output, /较差: 1 \/ 2001 · <0\.1%/);
   assert.match(output, /手动添加: 2000 \/ 2001 · >99\.9%/);
   const failureCard = () => root.children[4].children[0].children[1].children.find(card => card.children[0].textContent === '7 日测活失败率');
@@ -1324,36 +1486,38 @@ test('dashboard marks a missing seven-day probe window unknown rather than zero 
 test('dashboard separates the latest complete UTC day from today partial evidence', () => {
   const api = fixture();
   const data = api.analyze([{ history: [
-    { t: '2026-12-11T01:00:00Z', ok: 0 },
-    { t: '2026-12-11T02:00:00Z', ok: 1 },
-    { t: '2026-12-12T11:00:00Z', ok: 0 },
+    { t: `${utcDay(-1)}T01:00:00Z`, ok: 0 },
+    { t: `${utcDay(-1)}T02:00:00Z`, ok: 1 },
+    { t: `${utcDay(0)}T11:00:00Z`, ok: 0 },
   ] }], [], now);
   assert.deepEqual(JSON.parse(JSON.stringify(data.latestCompleteEvidence)), {
-    day: '2026-12-11', samples: 2, failures: 1, failureRate: 50,
+    day: utcDay(-1), samples: 2, failures: 1, failureRate: 50,
   });
 
   const parent = new Element();
   api.bind({ authorized: () => true, getNodes: () => [{ history: [] }], getSubs: () => [] });
   api.mount(parent);
   api.render(api.analyze([{ history: [] }], [], now));
-  assert.match(walk(parent), /最近完整 UTC 日 2026-12-11：无有效样本/);
+  assert.ok(walk(parent).includes(`最近完整 UTC 日 ${utcDay(-1)}：无有效样本`));
 });
 
 test('dashboard summarizes the highest sampled-day failure share with its sample limit', () => {
-  const api = fixture(() => 'zh-CN', new Map(), null, Date.parse('2026-12-12T12:00:00Z')); const parent = new Element();
+  const clock = Date.UTC(2026, 11, 12, 12);
+  const dayAt = offset => new Date(clock + offset * 86400000).toISOString().slice(0, 10);
+  const api = fixture(() => 'zh-CN', new Map(), null, clock); const parent = new Element();
   const nodes = [{ history: [
-    { t: '2026-12-10T01:00:00Z', ok: 0 }, { t: '2026-12-10T02:00:00Z', ok: 1 },
-    { t: '2026-12-11T01:00:00Z', ok: 0 }, { t: '2026-12-12T01:00:00Z', ok: 1 },
+    { t: `${dayAt(-2)}T01:00:00Z`, ok: 0 }, { t: `${dayAt(-2)}T02:00:00Z`, ok: 1 },
+    { t: `${dayAt(-1)}T01:00:00Z`, ok: 0 }, { t: `${dayAt(0)}T01:00:00Z`, ok: 1 },
   ] }];
   api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
   api.mount(parent);
-  assert.match(walk(parent), /样本日失败比例最高：2026-12-11 · 1 \/ 1 · 100%/);
+  assert.ok(walk(parent).includes(`样本日失败比例最高：${dayAt(-1)} · 1 / 1 · 100%`));
   assert.match(walk(parent), /样本有限，不代表 SLA/);
 });
 
 test('dashboard peak trend summary stays honest for all-success and unsampled windows', () => {
-  const api = fixture();
-  const root = new Element(); let nodes = [{ history: [{ t: '2026-12-12T01:00:00Z', ok: 1 }] }];
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  const root = new Element(); let nodes = [{ history: [{ t: `${utcDay(-1)}T01:00:00Z`, ok: 1 }] }];
   api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
   api.mount(root);
   assert.match(walk(root), /有样本日期均未记录失败/);
@@ -1362,9 +1526,9 @@ test('dashboard peak trend summary stays honest for all-success and unsampled wi
 });
 
 test('dashboard trend exposes a metric switch and per-day expandable evidence', () => {
-  const api = fixture(); const parent = new Element();
+  const api = fixture(() => 'zh-CN', new Map(), null, now); const parent = new Element();
   api.bind({ authorized: () => true, getNodes: () => [{ history: [
-    { t: '2026-12-11T01:00:00Z', ok: 0 }, { t: '2026-12-11T02:00:00Z', ok: 1 },
+    { t: `${utcDay(-1)}T01:00:00Z`, ok: 0 }, { t: `${utcDay(-1)}T02:00:00Z`, ok: 1 },
   ] }], getSubs: () => [] });
   const root = api.mount(parent);
   const output = walk(root);
@@ -1378,6 +1542,261 @@ test('dashboard trend exposes a metric switch and per-day expandable evidence', 
   const all = node => [node, ...(node.children || []).flatMap(all)];
   const details = all(trend).find(item => item.className === 'panel-dashboard-v2-trend-detail');
   assert.ok(details);
+});
+
+test('dashboard groups daily sample density per node without retaining identities', () => {
+  const api = fixture();
+  const selectedDay = utcDay(-2);
+  const history = (count, failedAt = -1) => Array.from({ length: count }, (_, index) => ({
+    t: `${selectedDay}T${String(index + 1).padStart(2, '0')}:00:00Z`, ok: index === failedAt ? 0 : 1,
+  }));
+  const data = api.analyze([
+    { id: 'PRIVATE_SPARSE', history: history(1) },
+    { id: 'PRIVATE_STEADY', history: history(3, 0) },
+    { id: 'PRIVATE_DENSE', history: history(6, 5) },
+  ], [], now);
+  const day = data.recentTrend.find(item => item.day === selectedDay);
+  assert.deepEqual(JSON.parse(JSON.stringify(day)), {
+    day: selectedDay, samples: 10, failures: 2, measuredNodes: 3, sparseNodes: 1, steadyNodes: 1, denseNodes: 1,
+    maxSamplesPerNode: 6, medianSamplesPerNode: 3, meanSamplesPerNode: 3.3,
+  });
+  assert.doesNotMatch(JSON.stringify(day), /PRIVATE/);
+});
+
+test('dashboard evidence partitions current source categories with isolated daily denominators', () => {
+  const api = fixture();
+  const baselineDay = utcDay(-3), targetDay = utcDay(-2);
+  const data = api.analyze([
+    { id: 'PRIVATE_MANUAL', source: 'manual', history: [
+      { t: `${baselineDay}T01:00:00Z`, ok: 1 }, { t: `${baselineDay}T02:00:00Z`, ok: 0 },
+      { t: `${targetDay}T01:00:00Z`, ok: 1 },
+    ] },
+    { id: 'PRIVATE_TEXT', source: 'text', history: [
+      { t: `${baselineDay}T01:00:00Z`, ok: 1 }, { t: `${targetDay}T01:00:00Z`, ok: 0 },
+    ] },
+    { id: 'PRIVATE_UNKNOWN', source: 'untrusted-origin-secret', history: [
+      { t: `${targetDay}T01:00:00Z`, ok: 1 },
+    ] },
+  ], [], now);
+  const bySource = data.recentTrendBySource;
+  assert.equal(bySource.manual.find(day => day.day === baselineDay).samples, 2);
+  assert.equal(bySource.manual.find(day => day.day === baselineDay).measuredNodes, 1);
+  assert.equal(bySource.text.find(day => day.day === baselineDay).samples, 1);
+  assert.equal(bySource.text.find(day => day.day === baselineDay).failures, 0);
+  assert.equal(bySource.other.find(day => day.day === targetDay).samples, 1);
+  assert.equal(bySource.other.find(day => day.day === targetDay).measuredNodes, 1);
+  assert.equal(data.origins.find(item => item.key === 'other').count, 1);
+  assert.equal(data.recentTrend.find(day => day.day === targetDay).samples,
+    ['manual', 'text', 'other'].reduce((sum, source) => sum + bySource[source].find(day => day.day === targetDay).samples, 0));
+  assert.doesNotMatch(JSON.stringify(data), /PRIVATE_|untrusted-origin-secret/);
+});
+
+test('dashboard source matrix scopes trend, complete-day comparison and redacted exports together', () => {
+  const downloads = [];
+  const browser = {
+    Blob: class { constructor(parts, options) { this.parts = parts; this.options = options; } },
+    URL: { createObjectURL(blob) { downloads.push(blob); return `blob:source-${downloads.length}`; }, revokeObjectURL() {} },
+    setTimeout(callback) { callback(); },
+  };
+  const api = fixture(() => 'zh-CN', new Map(), null, now, browser);
+  const parent = new Element();
+  const baselineDay = utcDay(-3), targetDay = utcDay(-2);
+  const nodes = [
+    { id: 'PRIVATE_MANUAL', source: 'manual', history: [
+      { t: `${baselineDay}T01:00:00Z`, ok: 0 }, { t: `${targetDay}T01:00:00Z`, ok: 1 },
+    ] },
+    { id: 'PRIVATE_MANUAL_SECOND', source: 'manual', history: [{ t: `${targetDay}T01:00:00Z`, ok: 1 }] },
+    { id: 'PRIVATE_TEXT', source: 'text', history: [
+      { t: `${baselineDay}T01:00:00Z`, ok: 1 }, { t: `${targetDay}T01:00:00Z`, ok: 0 },
+      { t: `${targetDay}T02:00:00Z`, ok: 0 },
+    ] },
+  ];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  const root = api.mount(parent);
+  const all = allElements(root);
+  const sourceSelect = all.find(item => item.dataset?.dashboardEvidenceSourceSelect);
+  const baseline = all.find(item => item.dataset?.dashboardEvidenceCompare === 'baseline');
+  const target = all.find(item => item.dataset?.dashboardEvidenceCompare === 'target');
+  assert.ok(sourceSelect && baseline && target);
+  assert.equal(sourceSelect.getAttribute('aria-label'), '筛选测活来源类型');
+  assert.equal(sourceSelect.children[0].value, '');
+
+  sourceSelect.value = 'manual';
+  sourceSelect.events.change();
+  baseline.value = baselineDay;
+  target.value = targetDay;
+  target.events.change();
+  let output = walk(root);
+  assert.match(output, /手动添加：完整 UTC 日有样本/);
+  assert.match(output, /1 \/ 2 个节点有样本/);
+  const comparisonTitle = allElements(root).find(item => item.id === 'panel-dashboard-v2-evidence-comparison-title');
+  assert.match(comparisonTitle.textContent, /手动添加/);
+
+  const jsonButton = allElements(root).find(item => item.dataset?.dashboardEvidenceExport === 'json');
+  jsonButton.events.click();
+  const report = JSON.parse(downloads[0].parts.join(''));
+  assert.equal(report.schema, 'subhub.dashboard-evidence-comparison.v2');
+  assert.equal(report.source_type, 'manual');
+  assert.equal(report.comparison.baseline.source_type, 'manual');
+  assert.equal(report.comparison.baseline.loaded_node_count, 2);
+  assert.equal(report.comparison.baseline.failure_rate_percent, 100);
+  assert.equal(report.comparison.delta_target_minus_baseline.node_coverage_percentage_points, 50);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_|untrusted-origin-secret|node_id|account_id/);
+  allElements(root).find(item => item.dataset?.dashboardEvidenceExport === 'csv').events.click();
+  const csv = downloads[1].parts.join('');
+  assert.match(csv, /"source_type","manual","manual",""/);
+  assert.match(csv, /"loaded_node_count","2","2","0"/);
+  assert.doesNotMatch(csv, /PRIVATE_|untrusted-origin-secret/);
+
+  const textSource = allElements(root).find(item => item.dataset?.dashboardEvidenceSource === 'text');
+  textSource.events.click();
+  assert.equal(sourceSelect.value, 'text');
+  assert.match(walk(root), /粘贴导入：完整 UTC 日有样本/);
+  assert.match(comparisonTitle.textContent, /粘贴导入/);
+  assert.equal(textSource.getAttribute('aria-pressed'), 'true');
+  assert.equal(allElements(root).find(item => item.dataset?.dashboardEvidenceSource === '').getAttribute('aria-pressed'), 'false');
+  const trend = allElements(root).find(item => item.className === 'panel-dashboard-v2-trend');
+  assert.equal(trend.children.find(item => item.dataset.dashboardEvidenceDay === targetDay).children[1].textContent, '2 / 2 · 100%');
+  assert.doesNotMatch(walk(root), /PRIVATE_|untrusted-origin-secret/);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_|untrusted-origin-secret/);
+});
+
+test('source comparison exports keep missing-day coverage unknown, not zero', () => {
+  const downloads = [];
+  const browser = {
+    Blob: class { constructor(parts, options) { this.parts = parts; this.options = options; } },
+    URL: { createObjectURL(blob) { downloads.push(blob); return 'blob:missing-source'; }, revokeObjectURL() {} },
+    setTimeout(callback) { callback(); },
+  };
+  const api = fixture(() => 'zh-CN', new Map(), null, now, browser);
+  api.bind({ authorized: () => true, getNodes: () => [{ source: 'manual', id: 'PRIVATE_EMPTY' }], getSubs: () => [] });
+  const root = api.mount(new Element());
+  const controls = allElements(root);
+  const sourceSelect = controls.find(item => item.dataset?.dashboardEvidenceSourceSelect);
+  sourceSelect.value = 'manual';
+  sourceSelect.events.change();
+  const baseline = controls.find(item => item.dataset?.dashboardEvidenceCompare === 'baseline');
+  const target = controls.find(item => item.dataset?.dashboardEvidenceCompare === 'target');
+  baseline.value = utcDay(-3);
+  target.value = utcDay(-2);
+  target.events.change();
+  assert.match(walk(root), /缺测不按 0 计算/);
+  controls.find(item => item.dataset?.dashboardEvidenceExport === 'json').events.click();
+  const report = JSON.parse(downloads[0].parts.join(''));
+  assert.equal(report.comparison.baseline.sample_status, 'no_samples');
+  assert.equal(report.comparison.baseline.measured_nodes, null);
+  assert.equal(report.comparison.baseline.node_coverage_percent, null);
+  assert.equal(report.comparison.delta_target_minus_baseline, null);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_EMPTY/);
+});
+
+test('dashboard complete-day comparison handles coverage, missing evidence and accessible controls', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now); const parent = new Element();
+  const baseDay = utcDay(-3), targetDay = utcDay(-2);
+  const nodes = [
+    { id: 'PRIVATE_ONE', history: [
+      { t: `${baseDay}T01:00:00Z`, ok: 0 },
+      { t: `${targetDay}T01:00:00Z`, ok: 0 }, { t: `${targetDay}T02:00:00Z`, ok: 1 }, { t: `${targetDay}T03:00:00Z`, ok: 1 },
+    ] },
+    { id: 'PRIVATE_TWO', history: [{ t: `${targetDay}T01:00:00Z`, ok: 1 }] },
+  ];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  const root = api.mount(parent);
+  const all = node => [node, ...(node.children || []).flatMap(all)];
+  const controls = all(root).filter(item => item.dataset?.dashboardEvidenceCompare);
+  const baseline = controls.find(item => item.dataset.dashboardEvidenceCompare === 'baseline');
+  const target = controls.find(item => item.dataset.dashboardEvidenceCompare === 'target');
+  assert.ok(baseline && target);
+  assert.equal(baseline.getAttribute('aria-label'), '基准日');
+  assert.equal(target.getAttribute('aria-label'), '目标日');
+  baseline.value = baseDay; target.value = targetDay;
+  target.events.change();
+  let output = walk(root);
+  assert.match(output, /失败比例变化：-75\.0 个百分点/);
+  assert.match(output, /1 \/ 2 个节点有样本/);
+  assert.match(output, /1–2 次: 1 · 3–5 次: 1 · 6 次以上: 0/);
+  assert.doesNotMatch(output, /PRIVATE/);
+  const status = all(root).find(item => item.className === 'panel-dashboard-v2-evidence-comparison-status');
+  assert.equal(status.getAttribute('aria-live'), 'polite');
+  assert.equal(status.getAttribute('role'), 'status');
+
+  baseline.value = utcDay(-4); target.value = targetDay;
+  baseline.events.change();
+  assert.match(status.textContent, /没有有效样本；缺测不按 0 计算/);
+  assert.doesNotMatch(status.textContent, /百分点/);
+
+  const metric = all(root).find(item => item.getAttribute('aria-label') === '选择趋势图指标');
+  metric.value = 'nodes'; metric.events.change();
+  const trend = all(root).find(item => item.className === 'panel-dashboard-v2-trend');
+  const targetRow = trend.children.find(item => item.getAttribute('aria-label')?.startsWith(targetDay));
+  assert.match(targetRow.getAttribute('aria-label'), /2 \/ 2 个节点/);
+  const toggle = targetRow.children.find(item => item.tagName === 'button');
+  const detail = targetRow.children.find(item => item.className === 'panel-dashboard-v2-trend-detail');
+  assert.equal(toggle.getAttribute('aria-controls'), detail.id);
+  toggle.events.click();
+  assert.equal(detail.hidden, false);
+  assert.match(walk(detail), /样本密度用于描述覆盖/);
+});
+
+test('dashboard exports bounded aggregate day comparisons and refuses an unauthorized download', () => {
+  const downloads = [], links = [];
+  const browser = {
+    Blob: class { constructor(parts, options) { this.parts = parts; this.options = options; } },
+    URL: {
+      createObjectURL(blob) { downloads.push(blob); return `blob:test-${downloads.length}`; },
+      revokeObjectURL() {},
+    },
+    setTimeout(callback) { callback(); },
+    onElement(element) { if (element.tagName === 'a') links.push(element); },
+  };
+  const api = fixture(() => 'zh-CN', new Map(), null, now, browser); const parent = new Element();
+  const baselineDay = utcDay(-3), targetDay = utcDay(-2);
+  let epoch = 4;
+  api.bind({ authorized: () => true, epoch: () => epoch, getNodes: () => [{ id: 'PRIVATE_EXPORT_NODE', history: [
+    { t: `${baselineDay}T01:00:00Z`, ok: 0 }, { t: `${targetDay}T01:00:00Z`, ok: 1 },
+  ] }], getSubs: () => [] });
+  const root = api.mount(parent);
+  const all = node => [node, ...(node.children || []).flatMap(all)];
+  const selects = all(root).filter(item => item.dataset?.dashboardEvidenceCompare);
+  const baseline = selects.find(item => item.dataset.dashboardEvidenceCompare === 'baseline');
+  const target = selects.find(item => item.dataset.dashboardEvidenceCompare === 'target');
+  baseline.value = baselineDay; target.value = targetDay; target.events.change();
+  const jsonButton = all(root).find(item => item.dataset?.dashboardEvidenceExport === 'json');
+  const csvButton = all(root).find(item => item.dataset?.dashboardEvidenceExport === 'csv');
+  assert.equal(jsonButton.disabled, false);
+  assert.equal(jsonButton.events.click(), true);
+  assert.equal(downloads[0].options.type, 'application/json;charset=utf-8');
+  const report = JSON.parse(downloads[0].parts.join(''));
+  assert.equal(report.schema, 'subhub.dashboard-evidence-comparison.v2');
+  assert.equal(report.source_type, 'all');
+  assert.equal(report.comparison.baseline.failure_rate_percent, 100);
+  assert.equal(report.comparison.target.failure_rate_percent, 0);
+  assert.equal(report.comparison.target.sample_status, 'sampled');
+  assert.deepEqual(JSON.parse(JSON.stringify(report.comparison.delta_target_minus_baseline)), {
+    samples: 0, failures: -1, failure_rate_percentage_points: -100, measured_nodes: 0, node_coverage_percentage_points: 0,
+    nodes_with_1_to_2_samples: 0, nodes_with_3_to_5_samples: 0, nodes_with_6_or_more_samples: 0, maximum_samples_per_node: 0,
+    mean_samples_per_measured_node: 0, median_samples_per_measured_node: 0,
+  });
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE/);
+  assert.equal(links[0].clicked, true);
+  assert.match(links[0].download, new RegExp(`${baselineDay}-${targetDay}\\.json$`));
+
+  csvButton.events.click();
+  const csv = downloads[1].parts.join('');
+  assert.equal(downloads[1].options.type, 'text/csv;charset=utf-8');
+  assert.ok(csv.includes('"metric","baseline","target","target_minus_baseline"'));
+  assert.ok(csv.includes(`"day_utc","${baselineDay}","${targetDay}",""`));
+  assert.ok(csv.includes('"node_coverage_percent","100","100","0"'));
+  assert.ok(csv.includes('"failure_rate_percent","100","0","-100"'), csv);
+  assert.doesNotMatch(csv, /PRIVATE/);
+  assert.equal(links[1].clicked, true);
+
+  const status = all(root).find(item => item.className === 'panel-dashboard-v2-evidence-comparison-status');
+  epoch++;
+  api.bind({ authorized: () => true, epoch: () => epoch });
+  jsonButton.events.click();
+  assert.match(status.textContent, /登录状态已变化；未生成报告/);
+  assert.equal(downloads.length, 2);
 });
 
 test('dashboard reports truncation and bounds history work to the same last 14 entries as quality', () => {
@@ -1432,4 +1851,294 @@ test('average score card shows rated nodes over the summarized-node denominator 
   assert.match(walk(parent), /平均评分 \d+ \/ 100 1 \/ 2 个当前汇总节点有评分/);
   language = 'en'; api.update();
   assert.match(walk(parent), /Average score \d+ \/ 100 1 \/ 2 currently summarized nodes rated/);
+});
+
+test('dashboard aggregate snapshots are explicit, allowlisted, account-scoped and compare unknown values safely', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  const state = {
+    user: 'alice', nodes: [{ id: 'PRIVATE_NODE', host: 'private.example', status: 'alive', history: [{ t: `${utcDay(-1)}T10:00:00Z`, ok: 1 }] }],
+    sources: [{ name: 'PRIVATE_SOURCE', url: 'https://secret.invalid/credential', last_sync: new Date(now).toISOString() }],
+  };
+  api.bind({ authorized: () => true, getUser: () => state.user, getNodes: () => state.nodes, getSubs: () => state.sources });
+  const root = api.mount(new Element());
+  const save = aggregateSnapshotControl(root, 'save');
+  const key = user => `subhub_dashboard_aggregate_snapshots_v1:${user}`;
+  assert.equal(save.disabled, false);
+  assert.equal(api.storage.has(key('alice')), false, 'mount and render never capture automatically');
+  save.events.click();
+  let raw = api.storage.get(key('alice'));
+  let archive = JSON.parse(raw);
+  assert.equal(archive.schema, 'subhub.dashboard-aggregate-snapshots.v1');
+  assert.equal(archive.snapshots.length, 1);
+  assert.deepEqual(Object.keys(archive.snapshots[0]).sort(), ['capturedAt', 'id', 'metrics', 'scope']);
+  assert.equal(archive.snapshots[0].scope, 'all-loaded-unfiltered');
+  assert.equal(archive.snapshots[0].metrics.evidence.latestComplete.day, utcDay(-1));
+  assert.doesNotMatch(raw, /alice|PRIVATE_NODE|private\.example|PRIVATE_SOURCE|secret\.invalid|credential/);
+
+  state.nodes = [{ id: 'SECOND_PRIVATE_NODE', status: 'dead' }];
+  state.sources = [{ name: 'SECOND_PRIVATE_SOURCE' }];
+  save.events.click();
+  archive = JSON.parse(api.storage.get(key('alice')));
+  assert.equal(archive.snapshots.length, 2);
+  assert.equal(archive.snapshots[1].metrics.evidence.failureRate, null);
+  assert.equal(archive.snapshots[1].metrics.evidence.latestComplete.failureRate, null);
+  const aliceRaw = api.storage.get(key('alice'));
+  const baseline = aggregateSnapshotControl(root, 'baseline');
+  const target = aggregateSnapshotControl(root, 'target');
+  assert.notEqual(baseline.value, target.value);
+  assert.equal(aggregateSnapshotControl(root, 'compare').disabled, false);
+  aggregateSnapshotControl(root, 'compare').events.click();
+  const comparison = aggregateSnapshotControl(root, 'comparison');
+  assert.match(walk(comparison), /两个本机汇总快照的目标减基准差异/);
+  assert.match(walk(comparison), /缺少数据，不可比较/);
+  assert.match(walk(comparison), /未知/);
+  assert.doesNotMatch(walk(comparison), /PRIVATE_NODE|PRIVATE_SOURCE|secret\.invalid/);
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /这不是|只描述两次观察/);
+  const changedBaseline = aggregateSnapshotControl(root, 'baseline');
+  changedBaseline.value = target.value;
+  changedBaseline.events.change();
+  assert.doesNotMatch(walk(comparison), /目标减基准差异/);
+  assert.equal(aggregateSnapshotControl(root, 'compare').disabled, true, 'the same saved observation cannot be compared with itself');
+
+  state.user = 'bob'; api.update();
+  assert.equal(aggregateSnapshotControl(root, 'list').children.length, 1, 'Bob cannot see Alice’s archived snapshots');
+  aggregateSnapshotControl(root, 'save').events.click();
+  assert.equal(JSON.parse(api.storage.get(key('bob'))).snapshots.length, 1);
+  assert.equal(api.storage.get(key('alice')), aliceRaw, 'Bob’s save leaves Alice’s archive unchanged');
+  state.user = 'alice'; api.bind({ authorized: () => false, getUser: () => state.user }); api.update();
+  save.events.click();
+  assert.equal(api.storage.get(key('alice')), aliceRaw, 'a stale control event after revocation cannot write');
+});
+
+test('dashboard aggregate snapshot saving rejects filtered, unloaded, truncated, corrupt and oversized scopes', () => {
+  const key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const createDashboard = (overrides = {}, storage = new Map()) => {
+    const api = fixture(() => 'zh-CN', storage, null, now);
+    api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}], ...overrides });
+    const root = api.mount(new Element());
+    return { api, root, save: aggregateSnapshotControl(root, 'save') };
+  };
+  const filtered = createDashboard({ filtered: () => true });
+  assert.equal(filtered.save.disabled, true);
+  filtered.save.events.click();
+  assert.equal(filtered.api.storage.has(key), false);
+  assert.match(aggregateSnapshotControl(filtered.root, 'status').textContent, /筛选/);
+
+  const unloaded = createDashboard({ getNodes: () => null });
+  assert.equal(unloaded.save.disabled, true);
+  unloaded.save.events.click();
+  assert.equal(unloaded.api.storage.has(key), false);
+
+  const truncated = createDashboard({ getNodes: () => Array.from({ length: 5001 }, () => ({ status: 'unknown' })) });
+  assert.equal(truncated.save.disabled, true);
+  truncated.save.events.click();
+  assert.equal(truncated.api.storage.has(key), false);
+
+  for (const invalid of ['{broken', 'x'.repeat(16385)]) {
+    const storage = new Map([[key, invalid]]);
+    const protectedArchive = createDashboard({}, storage);
+    assert.equal(protectedArchive.save.disabled, true);
+    assert.equal(aggregateSnapshotControl(protectedArchive.root, 'compare').disabled, true);
+    protectedArchive.save.events.click();
+    assert.equal(protectedArchive.api.storage.get(key), invalid, 'invalid or over-limit archive bytes remain untouched');
+    assert.match(aggregateSnapshotControl(protectedArchive.root, 'status').textContent, /损坏|超限|受保护/);
+  }
+
+  const validApi = fixture(() => 'zh-CN', new Map(), null, now);
+  validApi.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const validRoot = validApi.mount(new Element());
+  for (let index = 0; index < 6; index++) aggregateSnapshotControl(validRoot, 'save').events.click();
+  const oversizedCountArchive = JSON.parse(validApi.storage.get(key));
+  const seventh = structuredClone(oversizedCountArchive.snapshots.at(-1));
+  seventh.id = `${seventh.capturedAt}#99`;
+  oversizedCountArchive.snapshots.push(seventh);
+  const sevenItemRaw = JSON.stringify(oversizedCountArchive);
+  const tooMany = createDashboard({}, new Map([[key, sevenItemRaw]]));
+  assert.equal(tooMany.save.disabled, true);
+  tooMany.save.events.click();
+  assert.equal(tooMany.api.storage.get(key), sevenItemRaw, 'an over-count archive is never truncated or overwritten');
+});
+
+test('dashboard aggregate snapshot archive keeps only six observations and clear requires confirmation', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'unknown' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), save = aggregateSnapshotControl(root, 'save');
+  for (let index = 0; index < 7; index++) save.events.click();
+  const key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const archive = JSON.parse(api.storage.get(key));
+  assert.equal(archive.snapshots.length, 6);
+  assert.equal(archive.snapshots[0].id, `${new Date(now).toISOString()}#2`);
+  assert.equal(archive.snapshots.at(-1).id, `${new Date(now).toISOString()}#7`);
+  const clear = aggregateSnapshotControl(root, 'clear');
+  const before = api.storage.get(key);
+  clear.events.click();
+  assert.equal(api.storage.get(key), before, 'first clear activation is preview only');
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /将清除本账号的 6 个/);
+  clear.events.click();
+  assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, 0);
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /已清除本账号/);
+});
+
+test('dashboard aggregate snapshot actions reload an externally changed archive instead of overwriting it', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), save = aggregateSnapshotControl(root, 'save');
+  save.events.click();
+  const key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const externalRaw = ` ${api.storage.get(key)}`;
+  api.storage.set(key, externalRaw);
+  save.events.click();
+  assert.equal(api.storage.get(key), externalRaw, 'the stale save does not replace data from another tab');
+  assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, 1);
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /另一标签页更新|another tab updated/i);
+});
+
+test('dashboard aggregate snapshot writes fail closed without cross-tab locks or storage confirmation', () => {
+  const noLock = fixture(() => 'zh-CN', new Map(), null, now, { navigator: {} });
+  noLock.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const noLockRoot = noLock.mount(new Element());
+  assert.equal(aggregateSnapshotControl(noLockRoot, 'save').disabled, true);
+  aggregateSnapshotControl(noLockRoot, 'save').events.click();
+  assert.equal(noLock.storage.has('subhub_dashboard_aggregate_snapshots_v1:alice'), false);
+
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  api.blockStorageKey(key);
+  aggregateSnapshotControl(root, 'save').events.click();
+  assert.equal(api.storage.has(key), false);
+  assert.equal(aggregateSnapshotControl(root, 'save').disabled, true);
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /保护|安全保存/);
+});
+
+test('dashboard aggregate snapshot trend selects allowlisted metrics and keeps unknown observations visible', () => {
+  let language = 'zh-CN';
+  const api = fixture(() => language, new Map(), null, now);
+  const state = {
+    nodes: [{ status: 'alive' }],
+    sources: [{ traffic: { total: 100, upload: 0, download: 0 } }],
+  };
+  api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => state.nodes, getSubs: () => state.sources });
+  const root = api.mount(new Element());
+  const save = aggregateSnapshotControl(root, 'save');
+  save.events.click();
+  state.nodes = [{ status: 'dead' }, { status: 'unknown' }];
+  state.sources = [{ traffic: { total: 100, upload: 100, download: 0 } }];
+  save.events.click();
+
+  const metric = aggregateSnapshotControl(root, 'trend-metric');
+  assert.equal(metric.children.length, 14, 'trend choices come from the fixed allowlist');
+  metric.value = 'remaining';
+  metric.events.change();
+  const chart = aggregateSnapshotControl(root, 'trend-chart');
+  const svg = chart.children[0];
+  assert.equal(svg.getAttribute('role'), 'img');
+  assert.match(svg.getAttribute('aria-label'), /手动保存的观察点/);
+  assert.match(walk(svg), /100 B/);
+  const list = aggregateSnapshotControl(root, 'trend-list');
+  assert.equal(list.children.length, 2);
+  assert.match(walk(list), /100 B/);
+  assert.match(walk(list), /0 B/);
+  assert.match(walk(list), /-100 B 较上次/);
+  assert.match(walk(list), /2026-12-12/);
+  metric.value = 'evidence.failureRate';
+  metric.events.change();
+  assert.match(walk(aggregateSnapshotControl(root, 'trend-chart')), /未知/);
+  assert.equal(walk(aggregateSnapshotControl(root, 'trend-list')).match(/未知/g)?.length, 2,
+    'unsampled probe values remain unknown instead of being rendered as zero');
+  assert.match(walk(chart), /未知/);
+  language = 'en';
+  api.update();
+  assert.equal(metric.value, 'evidence.failureRate', 'changing language preserves the chosen metric');
+  assert.equal(metric.children.find(option => option.value === 'evidence.failureRate').textContent, '7-day failure share');
+  assert.match(aggregateSnapshotControl(root, 'trend-chart').children[0].getAttribute('aria-label'), /manually saved observations/);
+  language = 'zh-CN';
+  api.update();
+
+  const archive = JSON.parse(api.storage.get('subhub_dashboard_aggregate_snapshots_v1:alice'));
+  const [baselineId, targetId] = archive.snapshots.map(snapshot => snapshot.id);
+  const baselineButton = aggregateSnapshotPointControl(root, baselineId, 'baseline');
+  baselineButton.events.click();
+  assert.equal(aggregateSnapshotControl(root, 'baseline').value, baselineId);
+  assert.equal(activeDocument.activeElement, aggregateSnapshotPointControl(root, baselineId, 'baseline'), 'trend point selection returns focus to its control');
+  const targetButton = aggregateSnapshotPointControl(root, targetId, 'target');
+  targetButton.events.click();
+  assert.equal(aggregateSnapshotPointControl(root, targetId, 'target').getAttribute('aria-pressed'), 'true');
+  const compare = aggregateSnapshotControl(root, 'compare');
+  assert.equal(compare.disabled, false);
+  compare.events.click();
+  assert.match(walk(aggregateSnapshotControl(root, 'comparison')), /-100 B/);
+  assert.doesNotMatch(walk(aggregateSnapshotControl(root, 'comparison')), /\+100 B/);
+});
+
+test('dashboard aggregate snapshot JSON and CSV reports are allowlisted, escaped and authorization checked', () => {
+  const blobs = [], downloads = [], revoked = [];
+  class BlobMock {
+    constructor(parts, options) { this.parts = parts; this.type = options.type; blobs.push(this); }
+  }
+  const api = fixture(() => 'zh-CN', new Map(), null, now, {
+    Blob: BlobMock,
+    URL: {
+      createObjectURL: blob => `blob:aggregate-${blobs.indexOf(blob)}`,
+      revokeObjectURL: url => revoked.push(url),
+    },
+    setTimeout: callback => callback(),
+    onElement(element) {
+      if (element.tagName === 'a') element.click = () => downloads.push({ href: element.href, download: element.download });
+    },
+  });
+  let authorized = true;
+  const state = {
+    user: 'alice',
+    nodes: [{ id: 'PRIVATE_NODE', host: 'secret.example', status: 'alive' }],
+    sources: [{ name: 'PRIVATE_SOURCE', url: 'https://secret.invalid/token', traffic: { total: 100, upload: 0, download: 0 } }],
+  };
+  api.bind({ authorized: () => authorized, getUser: () => state.user, getNodes: () => state.nodes, getSubs: () => state.sources });
+  const root = api.mount(new Element());
+  const save = aggregateSnapshotControl(root, 'save');
+  save.events.click();
+  state.nodes = [{ id: 'SECOND_PRIVATE_NODE', status: 'dead' }];
+  state.sources = [{ name: 'SECOND_PRIVATE_SOURCE', traffic: { total: 100, upload: 100, download: 0 } }];
+  save.events.click();
+
+  const compare = aggregateSnapshotControl(root, 'compare');
+  compare.events.click();
+  const exportJson = aggregateSnapshotControl(root, 'export-json');
+  const exportCsv = aggregateSnapshotControl(root, 'export-csv');
+  assert.equal(exportJson.disabled, false);
+  assert.equal(exportCsv.disabled, false);
+  exportJson.events.click();
+  assert.equal(blobs.length, 1);
+  assert.equal(blobs[0].type, 'application/json;charset=utf-8');
+  const report = JSON.parse(blobs[0].parts.join(''));
+  assert.equal(report.schema, 'subhub.dashboard-aggregate-comparison.v1');
+  assert.equal(report.metrics.find(item => item.metric === 'remaining_quota_bytes').delta_target_minus_baseline, -100);
+  assert.equal(report.metrics.find(item => item.metric === 'availability_percent').unit, 'percentage_points');
+  assert.doesNotMatch(JSON.stringify(report), /alice|PRIVATE_NODE|secret\.example|PRIVATE_SOURCE|secret\.invalid|token/);
+  assert.equal(downloads[0].download, 'subhub-dashboard-aggregate-2026-12-12-2026-12-12.json');
+
+  exportCsv.events.click();
+  assert.equal(blobs.length, 2);
+  assert.equal(blobs[1].type, 'text/csv;charset=utf-8');
+  const csv = blobs[1].parts.join('');
+  assert.match(csv, /remaining_quota_bytes/);
+  assert.match(csv, /"-100"/);
+  assert.match(csv, /percentage_points/);
+  assert.match(csv, /subhub\.dashboard-aggregate-comparison\.v1/);
+  assert.match(walk(aggregateSnapshotControl(root, 'comparison')), /-100 B/);
+  assert.doesNotMatch(csv, /PRIVATE_NODE|secret\.example|PRIVATE_SOURCE|secret\.invalid|token/);
+  assert.deepEqual(revoked, ['blob:aggregate-0', 'blob:aggregate-1']);
+
+  const key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const externalRaw = `${api.storage.get(key)} `;
+  api.storage.set(key, externalRaw);
+  exportCsv.events.click();
+  assert.equal(blobs.length, 2, 'a stale comparison cannot export after another tab changes the archive');
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /另一标签页更新|another tab updated/i);
+
+  authorized = false;
+  api.update();
+  exportJson.events.click();
+  assert.equal(blobs.length, 2, 'a stale export control cannot create a download after authorization is revoked');
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /授权|Authorization/);
 });
