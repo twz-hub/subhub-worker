@@ -130,13 +130,14 @@ test('state capacity preserves the most recently accepted events instead of lexi
   const first = routeAlertChannels(policy, makeEvents(0), undefined, 1_000);
   const second = routeAlertChannels(policy, makeEvents(100), first.state, 2_000);
   const third = routeAlertChannels(policy, makeEvents(200), second.state, 3_000);
-  const latest = routeAlertChannels(policy, makeEvents(300), third.state, 4_000);
+  const fourth = routeAlertChannels(policy, makeEvents(300), third.state, 4_000);
+  const latest = routeAlertChannels(policy, makeEvents(400), fourth.state, 5_000);
   assert.equal(latest.state.entries.length, ALERT_CHANNEL_LIMITS.stateEntries);
   assert.equal(latest.state.entries.filter(entry => first.state.entries.some(old => old.key === entry.key)).length,
-    ALERT_CHANNEL_LIMITS.stateEntries - 300);
-  const newestKey = routeAlertChannels(policy, [makeEvents(300).at(-1)!], undefined, 4_000).state.entries[0].key;
+    ALERT_CHANNEL_LIMITS.stateEntries - 400);
+  const newestKey = routeAlertChannels(policy, [makeEvents(400).at(-1)!], undefined, 5_000).state.entries[0].key;
   assert.equal(latest.state.entries.some(entry => entry.key === newestKey), true);
-  assert.deepEqual(readAlertChannelState(latest.state, 4_001).degraded, false);
+  assert.deepEqual(readAlertChannelState(latest.state, 5_001).degraded, false);
 });
 
 test('durable state covers every configured channel and fixed alert-code pair', () => {

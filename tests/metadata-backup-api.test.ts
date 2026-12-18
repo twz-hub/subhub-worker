@@ -108,7 +108,7 @@ function fixture(context: TestContext) {
   const payload = Buffer.from(JSON.stringify({ id: 'admin', version: 'v1', exp: Date.now() + 600_000 })).toString('base64url');
   const cookie = '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex');
   let coordinator = new SubHubCoordinator(state, env);
-  return { db, stored, labels, regional, failNextStoragePut(mutateTarget = false) {
+  return { db, env, stored, labels, regional, failNextStoragePut(mutateTarget = false) {
     failNextStoragePut = true;
     mutateTargetBeforeStorageFailure = mutateTarget;
   },
@@ -172,6 +172,96 @@ test('backup comparison API is admin-only, preview-only and supports integrity-c
   view.db.sqlite.prepare('UPDATE backup_chunks SET body=? WHERE name=?').run('{}', 'subhub-left.json');
   const damaged = await view.call('/api/backups/compare', { left: 'subhub-left.json', right: 'subhub-right.json' });
   assert.equal(damaged.status, 503);
+});
+
+test('backup comparison evidence revalidates preview sources and persists only bounded aggregates', async context => {
+  const view = fixture(context);
+  view.env.ALERT_CHANNEL_POLICY_JSON = JSON.stringify({ version: 1, enabled: true, channels: [{ id: 'compare', kind: 'log',
+    enabled: true, priority: 1, codes: ['BACKUP_COMPARISON_ANOMALY', 'BACKUP_COMPARISON_RECOVERED'],
+    dedupeSeconds: 60, suppressSeconds: 0, endpoint: null }] });
+  const backupResponse = await view.call('/api/backup');
+  const body = await backupResponse.text();
+  const digest = createHash('sha256').update(body).digest('hex');
+  for (const [name, created] of [['subhub-left.json', '2026-12-17'], ['subhub-right.json', '2026-12-18']] as const) {
+    view.db.sqlite.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)')
+      .run(name, Buffer.byteLength(body), created, digest);
+    view.db.sqlite.prepare('INSERT INTO backup_chunks(name,part,body,sha256) VALUES(?,?,?,?)')
+      .run(name, 0, body, digest);
+  }
+  const source = { left: 'subhub-left.json', right: 'subhub-right.json' };
+  const previewResponse = await view.call('/api/backups/compare/evidence/preview', source);
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json() as any;
+  const plan = preview.plan;
+  assert.equal(plan.expectedRevision, 0);
+  assert.equal(plan.entry.sequence, 1);
+  assert.ok(plan.entry.anomalies.includes('empty_history'));
+
+  const changedPayload = JSON.parse(body);
+  changedPayload.settings ??= {};
+  changedPayload.settings.auto_backup = !Boolean(changedPayload.settings.auto_backup);
+  const changedBody = JSON.stringify(changedPayload);
+  const changedDigest = createHash('sha256').update(changedBody).digest('hex');
+  view.db.sqlite.prepare('UPDATE backup_chunks SET body=?,sha256=? WHERE name=? AND part=0')
+    .run(changedBody, changedDigest, source.right);
+  view.db.sqlite.prepare('UPDATE backups SET size=?,sha256=? WHERE name=?')
+    .run(Buffer.byteLength(changedBody), changedDigest, source.right);
+  const stale = await view.call('/api/backups/compare/evidence/apply', { ...source, action: 'apply', confirmed: true,
+    expectedRevision: plan.expectedRevision, fingerprint: plan.fingerprint, entry: plan.entry });
+  assert.equal(stale.status, 409);
+  assert.equal(view.stored.has('backup-comparison-evidence'), false);
+
+  view.db.sqlite.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)')
+    .run('subhub-third.json', Buffer.byteLength(body), '2026-12-18', digest);
+  view.db.sqlite.prepare('INSERT INTO backup_chunks(name,part,body,sha256) VALUES(?,?,?,?)')
+    .run('subhub-third.json', 0, body, digest);
+  const emptyPreview = await view.call('/api/backups/compare/evidence/preview',
+    { left: source.left, right: 'subhub-third.json' });
+  const emptyPlan = (await emptyPreview.json() as any).plan;
+  const anomalous = await view.call('/api/backups/compare/evidence/apply', { left: source.left, right: 'subhub-third.json',
+    action: 'apply', confirmed: true, expectedRevision: emptyPlan.expectedRevision,
+    fingerprint: emptyPlan.fingerprint, entry: emptyPlan.entry });
+  assert.equal(anomalous.status, 200);
+  const anomalyResponse = await anomalous.json() as any;
+  assert.ok(anomalyResponse.entry.anomalies.includes('empty_history'));
+  assert.equal(anomalyResponse.channelRouting.routes[0].code, 'BACKUP_COMPARISON_ANOMALY');
+
+  const recoveryPreview = await view.call('/api/backups/compare/evidence/preview', source);
+  const recoveryPlan = (await recoveryPreview.json() as any).plan;
+  const recovered = await view.call('/api/backups/compare/evidence/apply', { ...source, action: 'apply', confirmed: true,
+    expectedRevision: recoveryPlan.expectedRevision, fingerprint: recoveryPlan.fingerprint, entry: recoveryPlan.entry });
+  assert.equal(recovered.status, 200);
+  const recoveryResponse = await recovered.json() as any;
+  assert.ok(recoveryResponse.channelRouting.routes.some((route: any) => route.code === 'BACKUP_COMPARISON_RECOVERED'));
+
+  const obsoleteEntry = { ...plan.entry, at: 0 };
+  const obsoleteFingerprint = createHash('sha256').update(JSON.stringify({ schema: plan.schema, version: plan.version,
+    operation: plan.operation, expectedRevision: plan.expectedRevision, entry: obsoleteEntry })).digest('hex');
+  const staleRevision = await view.call('/api/backups/compare/evidence/apply', { ...source, action: 'apply', confirmed: true,
+    expectedRevision: plan.expectedRevision, fingerprint: obsoleteFingerprint, entry: obsoleteEntry });
+  assert.equal(staleRevision.status, 409);
+
+  const persisted = view.stored.get('backup-comparison-evidence') as any;
+  assert.equal(persisted.revision, 2);
+  assert.equal(persisted.entries.length, 2);
+  assert.doesNotMatch(JSON.stringify(persisted), /subhub-left|subhub-right|auto_backup|password|example\.invalid/);
+
+  const history = await view.call('/api/backups/compare/evidence?limit=10');
+  assert.equal(history.status, 200);
+  assert.equal((await history.json() as any).rows.length, 2);
+  const download = await view.call('/api/backups/compare/evidence?format=csv');
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get('X-Subhub-Backup-Comparison-Evidence-Sequence'), '2');
+  assert.match(download.headers.get('X-Subhub-Backup-Comparison-Evidence-SHA256') || '', /^[a-f0-9]{64}$/);
+  assert.match(await download.text(), /^record_type,schema,version,sequence/m);
+
+  view.restart();
+  const afterRestart = await view.call('/api/backups/compare/evidence');
+  assert.equal((await afterRestart.json() as any).sequence, 2);
+  const corrupt = { schema: 'subhub.backup-comparison-evidence.v1', version: 1, revision: 5, entries: [] };
+  view.stored.set('backup-comparison-evidence', corrupt);
+  assert.equal((await view.call('/api/backups/compare/evidence')).status, 503);
+  assert.deepEqual(view.stored.get('backup-comparison-evidence'), corrupt);
 });
 
 test('restore without opt-in validates but ignores metadata and legacy backup preserves DO state', async context => {

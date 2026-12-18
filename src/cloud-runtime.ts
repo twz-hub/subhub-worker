@@ -8,6 +8,8 @@ import type { buildHealthTrends } from './health-trends';
 import type { RegionalProbe, regionalProbeReport } from './regional-probes';
 import type { sourceLabelsView } from './source-labels';
 import type { MetadataBackup } from './metadata-backup';
+import type { BackupComparisonEvidenceFormat, BackupComparisonEvidenceQuery, applyBackupComparisonEvidence,
+  exportBackupComparisonEvidence, previewBackupComparisonEvidence, queryBackupComparisonEvidence } from './backup-comparison-evidence';
 import type { applyScoreSnapshotRetention, captureScoreSnapshots, previewScoreSnapshotRetention, scoreSnapshotReport } from './score-explanations';
 import type { DeviceSession, DeviceSessionView } from './device-sessions';
 import type { StagedSync } from './staged-sync';
@@ -298,6 +300,14 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  previewBackupComparisonEvidence?(report: unknown): Promise<Awaited<ReturnType<typeof previewBackupComparisonEvidence>>['plan']>;
+  applyBackupComparisonEvidence?(report: unknown, command: unknown): Promise<{
+    entry: Awaited<ReturnType<typeof applyBackupComparisonEvidence>>['entry'];
+    channelRouting: { enabled: boolean; notifications: number; routes: Array<{ code: string; action: string; details?: unknown }> };
+  }>;
+  backupComparisonEvidence?(query: BackupComparisonEvidenceQuery): Promise<ReturnType<typeof queryBackupComparisonEvidence>>;
+  downloadBackupComparisonEvidence?(query: BackupComparisonEvidenceQuery, format: BackupComparisonEvidenceFormat):
+    Promise<Awaited<ReturnType<typeof exportBackupComparisonEvidence>>>;
   auditAlertPolicy?(): AuditAlertPolicy;
   setAuditAlertPolicy?(policy: AuditAlertPolicy): void;
   auditAlerts?(): ReturnType<typeof evaluateAuditAlerts>;

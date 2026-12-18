@@ -46,6 +46,10 @@ export function buildOpenApi(markdown) {
         '403': { description: 'Insufficient role or request rejected where applicable.' },
         ...(route.method === 'post' && route.path === '/api/backups/restore'
           ? { '409': { description: 'Stored backup target changed since preview; no restore writes were applied.' } } : {}),
+        ...(route.method === 'post' && route.path === '/api/backups/compare/evidence/apply'
+          ? { '409': { description: 'Evidence revision, fingerprint, or verified recovery point changed since preview; no evidence was appended.' } } : {}),
+        ...(route.path.startsWith('/api/backups/compare/evidence')
+          ? { '503': { description: 'Evidence state is corrupt or over its configured capacity; it is not overwritten.' } } : {}),
         '429': { description: 'Rate limited where applicable; may include Retry-After.' },
         '500': { description: 'Service error; public response does not expose internal error codes consistently.' },
       },

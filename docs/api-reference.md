@@ -22,6 +22,8 @@
 - `POST /api/backups/restore` 接受 `{ "name": "subhub-auto-20261214.json", "confirmed": true, "expectedSha256": "<contentSha256>", "expectedTargetSha256": "<targetSha256>" }`，在数据写锁内复核预览的备份正文和目标状态；任一变化都要求重新预览，目标变化返回 409 且不写入。两项哈希都须来自 `/api/backups/restore-preview`。原始上传 `POST /api/restore` 仍是即时、明确提交的覆盖操作；可选 `?metadata=1` 在同一数据写锁内执行 D1 恢复、DO 元数据目标比对与事务提交，并且只在恢复后 D1 指纹仍相同时执行单批次补偿，避免覆盖并发目标变化。
 - `POST /api/backups/refresh` 仅接受 `{ "confirmed": true }`，在写锁内生成或刷新当天滚动快照。每日自动调度频率不变；若当天数据变更需要立即推进恢复点，可由管理员显式调用。相同内容不会写库，校验损坏的既有快照会失败关闭。
 - `POST /api/backups/compare` 接受 `{ "left": "subhub-auto-20261214.json", "right": "subhub-auto-20261215.json" }`，只读校验两个服务端恢复点的正文、分块和 SHA-256，再按节点身份、订阅源、令牌、设置与可选元数据输出脱敏的增删改计数。不会返回节点标识、订阅 URL、令牌、设置值、元数据值或备份正文；两个名称必须不同且均来自有界服务端备份名。可选 `format=json|ndjson|csv` 下载同一比较报告，附 `X-Subhub-Backup-Comparison-SHA256` 与 `X-Subhub-Backup-Comparison-Bytes`；损坏、缺块、摘要不符或恢复结构无效均失败关闭，不产生写入。
+- 管理员可用 `POST /api/backups/compare/evidence/preview` 对相同的 `{left,right}` 备份名称创建只读证据计划，再通过 `POST /api/backups/compare/evidence/apply` 提交 `{left,right,action:"apply",confirmed:true,expectedRevision,fingerprint,entry}`。应用端会重新读取并验证两个恢复点，以当前 SHA-256 和重新计算的脱敏摘要重建计划；恢复点、摘要或历史 revision 变化均返回 409，不落库。持久账本采用版本化 v1 状态，最多保留 128 条/96 KiB；仅含源内容 SHA-256、字节数、完整性模式、分区聚合计数、趋势 delta 与固定异常码，不保存备份名、时间文本、节点/来源/令牌标识、设置值或正文。管理员 `GET /api/backups/compare/evidence?limit=50&before=<sequence>&compareSequence=<sequence>&format=json|ndjson|csv` 查询倒序分页历史、相邻趋势与指定序号比较；下载最多一页并附 `X-Subhub-Backup-Comparison-Evidence-SHA256`、`-Bytes` 与 `-Sequence`。阈值固定为变化总量至少 5 且相对上一条增长至少 1.5 倍，或两侧净字节差扩大至少 2 倍；首次零变化、旧完整性格式会分别标为 `empty_history`、`integrity_legacy`。每次应用在同一 DO 事务比较当前异常与上条证据，产生固定 `BACKUP_COMPARISON_ANOMALY`/`BACKUP_COMPARISON_RECOVERED` 码，复用渠道持久去重/抑制状态；响应仅报告路由计划，不启用外部投递。损坏或超限证据/渠道状态返回 503 且拒绝覆盖，历史淘汰通过 `partial` 明示。
+- 查询参数 `compareSequence` 的逐条 current/prior 对照同时包含在 JSON `comparison`、NDJSON `type=comparison` 记录和 CSV `comparison` JSON 单元中；CSV 每条证据行还保留完整 `trend` 对象，避免导出丢失 delta 与 ratio。
 - `POST /api/backups/recovery-plan` 保留纯预览。`POST /api/backups/recovery-drill` 创建合成恢复演练，需显式确认后逐步推进；可用稳定 UUID `requestId` 对创建请求幂等去重，同一 ID 配不同计划会拒绝；`GET /api/backups/recovery-drill?id=...` 查询持久化状态/结果。检查、恢复、检查点和回滚均仅操作内存合成目标，不读取备份或修改业务库；最多保留 16 次。
 - `POST /api/alerts/dedup/preview` 保留纯预览，响应除逐事件决定外还返回按首个输入索引定位的脱敏聚合组，含事件索引、首末时间、重复/抑制数和严重度；不会包含来源 ID 或指纹。定时监控 webhook 发送路径另按告警码执行有状态同码合并、冷却和升级；成功通知启用时必须配置队列文件，否则失败关闭。默认通知仍关闭。
 - 管理员 `GET|POST /api/health/alert-subscriptions` 管理最多 32 个告警订阅。更新或删除使用全局和条目 revision。订阅仅保存名称、启用状态、允许的告警码和最低严重度，不接受发送目标或凭据。正式 `GET /api/health/alerts` 持久化每次匹配的订阅状态 revision、按码和严重度分组的匹配数、未匹配数及命中订阅 ID。没有待通知事件时记录空决定集。`preview=1` 不写匹配审计。订阅路由只做规则匹配，不发送网络通知。
@@ -410,6 +412,9 @@
 | GET | /api/backups | admin | 自动备份元数据 |
 | GET | /api/backups/download | admin | 完整性校验后下载 |
 | POST | /api/backups/compare | admin | 两个恢复点的脱敏差异预览或下载 |
+| POST | /api/backups/compare/evidence/preview | admin | 预览重新校验的脱敏比较证据追加计划 |
+| POST | /api/backups/compare/evidence/apply | admin | 重验恢复点并原子追加比较证据 |
+| GET | /api/backups/compare/evidence | admin | 分页查询或下载脱敏比较证据与趋势 |
 | POST | /api/backups/delete | admin | 删除自动备份 |
 | GET | /api/clash/status | admin | 受出站开关保护的控制器状态 |
 | POST | /api/clash/sync | admin | 受出站开关保护的延迟同步 |

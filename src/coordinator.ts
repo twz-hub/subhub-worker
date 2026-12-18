@@ -6,7 +6,7 @@ import { SubscriptionDownloads, type DownloadBudget } from './subscription-downl
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { readAlertChannelState, readConfiguredAlertChannelPolicy,
-  routeAlertChannels as planAlertChannels } from './alert-channels-v2';
+  routeAlertChannels as planAlertChannels, type AlertChannelEvent } from './alert-channels-v2';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { auditRetentionDuration, auditRetentionStatus, previewAuditRetention, readAuditRetentionPolicy,
   updateAuditRetentionPolicy, DEFAULT_AUDIT_RETENTION_POLICY, type AuditRetentionPolicy } from './audit-retention';
@@ -35,6 +35,8 @@ import { auditAlertHistoryDownload, type AuditAlertHistoryExportFilters } from '
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
+import { applyBackupComparisonEvidence, exportBackupComparisonEvidence, previewBackupComparisonEvidence,
+  queryBackupComparisonEvidence, readBackupComparisonEvidence } from './backup-comparison-evidence';
 import { auditExport } from './audit-export';
 import { canonicalApiRequest } from './api-version';
 import { normalizeSmartGroupsPolicy, type SmartGroupsPolicy } from './smart-groups';
@@ -199,6 +201,7 @@ const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
 const EXPORT_RETENTION_PROFILES = 'export-retention-profiles';
 const EXPORT_RETENTION_PROFILE_HISTORY = 'export-retention-profile-history';
 const EXPORT_RETENTION_EVALUATIONS = 'export-retention-evaluations';
+const BACKUP_COMPARISON_EVIDENCE = 'backup-comparison-evidence';
 const IMPORT_STATISTICS = 'import-statistics';
 
 function exportRuleAuditFailure(error: PublicError): ExportRuleAuditReason {
@@ -604,6 +607,65 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }, () => this.guard.view().rows_written < capacityLimits(this.capacityState).rows_written - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
+        previewBackupComparisonEvidence: async report => {
+          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE]);
+          return (await previewBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), report)).plan;
+        },
+        applyBackupComparisonEvidence: async (report, command) => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const stored = await transaction.get([BACKUP_COMPARISON_EVIDENCE, ALERT_CHANNEL_ROUTING_STATE]);
+            const current = stored.get(BACKUP_COMPARISON_EVIDENCE);
+            const candidate = command && typeof command === 'object' && !Array.isArray(command)
+              ? command as Record<string, unknown> : {};
+            const entry = candidate.entry && typeof candidate.entry === 'object' && !Array.isArray(candidate.entry)
+              ? candidate.entry as Record<string, unknown> : {};
+            const before = readBackupComparisonEvidence(current);
+            if (before.degraded) throw new PublicError('备份比较证据状态损坏，拒绝覆盖');
+            if (!Number.isSafeInteger(candidate.expectedRevision) || before.state.revision !== candidate.expectedRevision) {
+              throw new PublicError('备份比较证据版本冲突，请重新预览');
+            }
+            if (Number.isSafeInteger(entry.at) && Number(entry.at) >= 0 && Number(entry.at) <= 8_640_000_000_000_000) {
+              const expected = await previewBackupComparisonEvidence(current, report, Number(entry.at));
+              if (expected.plan.fingerprint !== candidate.fingerprint ||
+                  JSON.stringify(expected.plan.entry) !== JSON.stringify(entry)) {
+                throw new PublicError('备份比较证据预览已变更，请重新预览');
+              }
+            }
+            const update = await applyBackupComparisonEvidence(current, command);
+            const routingState = readAlertChannelState(stored.get(ALERT_CHANNEL_ROUTING_STATE), Date.now());
+            if (routingState.degraded) throw new PublicError('告警渠道状态存储损坏，拒绝覆盖');
+            const previous = before.state.entries.at(-1) ?? null;
+            const details = { evidenceSequence: update.entry.sequence, evidenceAnomaly: 'change_spike' as const,
+              addedCount: update.entry.summary.totals.added, removedCount: update.entry.summary.totals.removed,
+              changedCount: update.entry.summary.totals.changed, integrityFailures: update.entry.summary.integrityFailures,
+              bytesDelta: update.entry.trend.bytesDelta ?? 0 };
+            const events: AlertChannelEvent[] = update.entry.anomalies.map(anomaly => ({
+              code: 'BACKUP_COMPARISON_ANOMALY', fingerprint: undefined,
+              details: { ...details, evidenceAnomaly: anomaly },
+            }));
+            for (const anomaly of previous?.anomalies ?? []) if (!update.entry.anomalies.includes(anomaly)) {
+              events.push({ code: 'BACKUP_COMPARISON_RECOVERED', details: { ...details, evidenceAnomaly: anomaly,
+                resolvedCode: 'BACKUP_COMPARISON_ANOMALY' } });
+            }
+            const routedEvents = await Promise.all(events.map(async event => ({ ...event,
+              fingerprint: await sha256(`backup-comparison:${event.code}:${event.details?.evidenceAnomaly ?? 'unknown'}`) })));
+            const routing = planAlertChannels(this.readRetentionAlertPolicy(), routedEvents, routingState.state, Date.now());
+            await transaction.put({ [BACKUP_COMPARISON_EVIDENCE]: update.state,
+              ...(JSON.stringify(routing.state) === JSON.stringify(routingState.state) ? {} :
+                { [ALERT_CHANNEL_ROUTING_STATE]: routing.state }) });
+            return { entry: update.entry, channelRouting: { enabled: routing.enabled, notifications: routing.notifications,
+              routes: routing.routes.map(route => ({ code: route.code, action: route.action, details: route.details })) } };
+          });
+          return result;
+        },
+        backupComparisonEvidence: async query => {
+          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE]);
+          return queryBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), query);
+        },
+        downloadBackupComparisonEvidence: async (query, format) => {
+          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE]);
+          return exportBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), query, format);
+        },
         createRecoveryDrill: (input, requestId) => createRecoveryDrill({
           get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
           put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),

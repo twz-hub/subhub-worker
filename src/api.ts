@@ -19,6 +19,7 @@ import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore,
   readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { compareBackups, exportBackupComparison, parseBackupComparisonFormat, parseBackupComparisonRequest } from './backup-comparison';
+import { parseBackupComparisonEvidenceQuery } from './backup-comparison-evidence';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
@@ -3235,6 +3236,81 @@ const routes: Record<string, Handler> = {
     response.headers.set('X-Subhub-Backup-Comparison-SHA256', await sha256(attachment.text));
     response.headers.set('X-Subhub-Backup-Comparison-Bytes', String(textEncoder.encode(attachment.text).byteLength));
     return response;
+  },
+  'POST /api/backups/compare/evidence/preview': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('备份比较证据预览不接受查询参数');
+    const request = parseBackupComparisonRequest(ctx.data);
+    if (!ctx.env.CLOUD?.previewBackupComparisonEvidence) return fail('备份比较证据需要云端协调器', 503);
+    let report: Awaited<ReturnType<typeof compareBackups>>;
+    try { report = await compareBackups(ctx.env, request.left, request.right); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('完整性校验')) return fail(error.message, 503);
+      throw error;
+    }
+    if (!report) return fail('备份不存在', 404);
+    try { return ok({ plan: await ctx.env.CLOUD.previewBackupComparisonEvidence(report) }); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/backups/compare/evidence/apply': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const expectedKeys = ['action', 'confirmed', 'entry', 'expectedRevision', 'fingerprint', 'left', 'right'];
+    if (ctx.url.search || Object.keys(ctx.data).sort().join(',') !== expectedKeys.join(',') ||
+        ctx.data.action !== 'apply' || ctx.data.confirmed !== true || !Number.isSafeInteger(ctx.data.expectedRevision) ||
+        ctx.data.expectedRevision < 0 || typeof ctx.data.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ctx.data.fingerprint) ||
+        !ctx.data.entry || typeof ctx.data.entry !== 'object' || Array.isArray(ctx.data.entry)) {
+      throw new PublicError('备份比较证据应用参数无效');
+    }
+    const request = parseBackupComparisonRequest({ left: ctx.data.left, right: ctx.data.right });
+    if (!ctx.env.CLOUD?.applyBackupComparisonEvidence) return fail('备份比较证据需要云端协调器', 503);
+    let report: Awaited<ReturnType<typeof compareBackups>>;
+    try { report = await compareBackups(ctx.env, request.left, request.right); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('完整性校验')) return fail(error.message, 503);
+      throw error;
+    }
+    if (!report) return fail('备份不存在', 404);
+    try {
+      const result = await ctx.env.CLOUD.applyBackupComparisonEvidence(report, { action: ctx.data.action,
+        confirmed: ctx.data.confirmed, expectedRevision: ctx.data.expectedRevision,
+        fingerprint: ctx.data.fingerprint, entry: ctx.data.entry });
+      return ok({ applied: true, ...result });
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突') || error.message.includes('预览已变更')) return fail(error.message, 409);
+      if (error.message.includes('状态损坏') || error.message.includes('存储损坏') || error.message.includes('容量超限')) {
+        return fail(error.message, 503);
+      }
+      throw error;
+    }
+  },
+  'GET /api/backups/compare/evidence': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const params = new URLSearchParams(ctx.url.searchParams);
+    const formatValues = params.getAll('format');
+    if (formatValues.length > 1 || formatValues.some(format => !['json', 'ndjson', 'csv'].includes(format))) {
+      throw new PublicError('备份比较证据查询参数无效');
+    }
+    params.delete('format');
+    const query = parseBackupComparisonEvidenceQuery(params);
+    if (!ctx.env.CLOUD?.backupComparisonEvidence) return fail('备份比较证据需要云端协调器', 503);
+    try {
+      if (!formatValues.length) return ok({ ...await ctx.env.CLOUD.backupComparisonEvidence(query) });
+      if (!ctx.env.CLOUD.downloadBackupComparisonEvidence) return fail('备份比较证据下载需要云端协调器', 503);
+      const result = await ctx.env.CLOUD.downloadBackupComparisonEvidence(query, formatValues[0] as 'json' | 'ndjson' | 'csv');
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Backup-Comparison-Evidence-SHA256', result.sha256);
+      response.headers.set('X-Subhub-Backup-Comparison-Evidence-Bytes', String(result.bytes));
+      response.headers.set('X-Subhub-Backup-Comparison-Evidence-Sequence', String(result.sequence));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      if (error instanceof PublicError && error.message.includes('序号不存在')) return fail(error.message, 404);
+      throw error;
+    }
   },
   'POST /api/backups/refresh': async ctx => {
     if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');
