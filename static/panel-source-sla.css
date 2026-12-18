@@ -9,6 +9,9 @@
 .panel-source-sla [hidden]{display:none!important}
 .panel-source-sla-status{min-height:1.5em;color:var(--text-dim);line-height:1.5}
 .panel-source-sla-toolbar{display:grid;gap:.7rem;margin-block:1rem;padding:.8rem;border:1px solid var(--border);border-radius:var(--radius);min-width:0}
+.panel-source-sla-saved-views{display:grid;gap:.55rem;padding:.75rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-subtle,var(--panel));min-width:0}
+.panel-source-sla-saved-views h4{margin:0;font-size:.95rem}
+.panel-source-sla-saved-view-status{margin:0;color:var(--text-dim);font-size:.86rem;line-height:1.45}
 .panel-source-sla-filter-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:.7rem;min-width:0}
 .panel-source-sla-pager{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:.6rem;margin-block:.65rem}
 .panel-source-sla-pager [role=status]{min-width:7rem;text-align:center;color:var(--text-dim);font-variant-numeric:tabular-nums}

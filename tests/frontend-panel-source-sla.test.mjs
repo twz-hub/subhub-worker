@@ -57,9 +57,11 @@ function fixture({ admin = true } = {}) {
   const calls = [];
   const downloads = [];
   const downloadUrls = new Map();
+  const storedValues = new Map();
   let nextUrl = 1;
   let allowed = admin;
   let owner = 4;
+  let accountId = 'admin-1';
   const document = { createElement: tag => new Element(tag) };
   const URL = {
     createObjectURL(blob) {
@@ -70,13 +72,18 @@ function fixture({ admin = true } = {}) {
     },
     revokeObjectURL(url) { downloadUrls.delete(url); },
   };
-  const context = { globalThis: null, document, Date, Blob, URL, setTimeout(callback) { callback(); } };
+  const localStorage = {
+    getItem(key) { return storedValues.has(key) ? storedValues.get(key) : null; },
+    setItem(key, value) { storedValues.set(key, String(value)); },
+  };
+  const context = { globalThis: null, document, Date, Blob, URL, localStorage, setTimeout(callback) { callback(); } };
   context.globalThis = context;
   runInNewContext(script, context);
   const panel = context.SubHubPanelSourceSla;
   panel.bind({
     authorized: () => allowed,
     epoch: () => owner,
+    getUser: () => accountId,
     api(path, options) {
       const task = deferred();
       calls.push({ path, options, ...task });
@@ -94,6 +101,9 @@ function fixture({ admin = true } = {}) {
     button(label) { return all().find(item => item.tagName === 'button' && item.textContent === label); },
     setAuth(value) { allowed = value; owner++; },
     setOwner(value) { owner = value; },
+    setUser(value) { accountId = value; owner++; },
+    storage: storedValues,
+    storageKey(user = accountId) { return `subhub.source-sla.views.v1.${encodeURIComponent(user)}`; },
     remount(nextParent = parent) { root = panel.mount(nextParent); return root; },
   };
 }
@@ -391,6 +401,164 @@ test('source evidence supports stable anonymous filtering, sorting, paging and s
   assert.match(csv, /"来源 10","breached"/);
   assert.doesNotMatch(csv, /source-010|opaque-a|opaque-b/);
   assert.equal(view.calls.length, 1, 'filters, paging and exports never issue another API request');
+});
+
+test('account-scoped saved triage views persist, restore, update and require deliberate deletion', async () => {
+  const view = fixture();
+  const loading = view.button('读取当前证据').click();
+  view.calls[0].resolve(reportWithSources(3));
+  assert.equal(await loading, true);
+
+  view.filter('current-search').value = '来源 2';
+  view.filter('current-search').events.input();
+  view.filter('current-status').value = 'breached';
+  view.filter('current-status').events.change();
+  view.filter('current-finding').value = 'SLA_SYNC_FAILURE_RATE_EXCEEDED';
+  view.filter('current-finding').events.change();
+  view.filter('current-sort').value = 'attempts';
+  view.filter('current-sort').events.change();
+  view.filter('current-page-size').value = '10';
+  view.filter('current-page-size').events.change();
+  const name = view.all().find(item => item.getAttribute('aria-label') === '筛选视图名称');
+  name.value = '失败证据优先';
+  assert.equal(view.button('保存当前筛选').click(), true);
+  const key = view.storageKey();
+  const stored = view.storage.get(key);
+  const payload = JSON.parse(stored);
+  assert.equal(payload.version, 1);
+  assert.equal(payload.views.length, 1);
+  assert.deepEqual(payload.views[0].filters, {
+    query: '来源 2', status: 'breached', finding: 'SLA_SYNC_FAILURE_RATE_EXCEEDED', sort: 'attempts', pageSize: 10,
+  });
+  assert.doesNotMatch(stored, /admin-1|source-002|opaque-/);
+  assert.deepEqual(tableRows(view, '当前各来源状态'), ['来源 2']);
+
+  view.filter('current-search').value = '';
+  view.filter('current-search').events.input();
+  view.filter('current-status').value = 'all';
+  view.filter('current-status').events.change();
+  const selector = view.filter('saved-view');
+  selector.value = payload.views[0].id;
+  selector.events.change();
+  assert.equal(view.button('应用所选视图').click(), true);
+  assert.equal(view.filter('current-search').value, '来源 2');
+  assert.equal(view.filter('current-status').value, 'breached');
+  assert.deepEqual(tableRows(view, '当前各来源状态'), ['来源 2']);
+
+  name.value = '失败证据-复核';
+  view.filter('current-search').value = '来源 2';
+  view.filter('current-search').events.input();
+  assert.equal(view.button('更新所选视图').click(), true);
+  assert.equal(JSON.parse(view.storage.get(key)).views[0].name, '失败证据-复核');
+
+  view.remount();
+  const remountedLoad = view.button('读取当前证据').click();
+  view.calls.at(-1).resolve(reportWithSources(3));
+  assert.equal(await remountedLoad, true);
+  const restored = JSON.parse(view.storage.get(key)).views[0];
+  assert.equal(restored.name, '失败证据-复核');
+  const restoredSelect = view.filter('saved-view');
+  restoredSelect.value = restored.id;
+  restoredSelect.events.change();
+  assert.equal(view.button('应用所选视图').click(), true);
+  assert.equal(view.filter('current-search').value, '来源 2');
+  assert.deepEqual(tableRows(view, '当前各来源状态'), ['来源 2']);
+
+  assert.equal(view.button('删除所选视图').click(), false);
+  assert.equal(view.button('确认删除所选视图').textContent, '确认删除所选视图');
+  assert.equal(view.button('确认删除所选视图').click(), true);
+  assert.equal(JSON.parse(view.storage.get(key)).views.length, 0);
+  assert.equal(view.filter('current-search').value, '来源 2', 'deleting a view does not change active filters');
+  assert.match(walk(view.root), /0 \/ 8 个账号隔离的本机筛选预设/);
+});
+
+test('saved triage views are isolated by account and survive invalid storage without overwrite', async () => {
+  const view = fixture();
+  const loading = view.button('读取当前证据').click();
+  view.calls[0].resolve(rawReport);
+  await loading;
+  const name = view.all().find(item => item.getAttribute('aria-label') === '筛选视图名称');
+  name.value = '账号甲视图';
+  assert.equal(view.button('保存当前筛选').click(), true);
+  const firstKey = view.storageKey('admin-1');
+  const firstSnapshot = view.storage.get(firstKey);
+
+  view.setUser('admin-2');
+  view.panel.sync();
+  assert.notEqual(view.storageKey('admin-2'), firstKey);
+  const secondAccountLoad = view.button('读取当前证据').click();
+  view.calls.at(-1).resolve(rawReport);
+  await secondAccountLoad;
+  assert.doesNotMatch(walk(view.root), /账号甲视图/);
+  assert.match(walk(view.root), /0 \/ 8 个账号隔离的本机筛选预设/);
+  assert.equal(view.storage.get(firstKey), firstSnapshot);
+
+  view.setUser('admin-1');
+  view.panel.sync();
+  const firstAccountLoad = view.button('读取当前证据').click();
+  view.calls.at(-1).resolve(rawReport);
+  await firstAccountLoad;
+  assert.match(walk(view.root), /账号甲视图/);
+
+  const malicious = '{"version":1,"views":[{"id":"view-1","name":"bad","createdAt":0,"updatedAt":0,"filters":{},"account":"admin-1"}]}';
+  view.storage.set(firstKey, malicious);
+  view.remount();
+  const invalidLoad = view.button('读取当前证据').click();
+  view.calls.at(-1).resolve(rawReport);
+  await invalidLoad;
+  const status = view.all().find(item => item.getAttribute('aria-live') === 'polite' && item.className === 'panel-source-sla-saved-view-status');
+  assert.match(status.textContent, /存档无效/);
+  assert.equal(view.button('保存当前筛选').disabled, true);
+  assert.equal(view.storage.get(firstKey), malicious, 'invalid local data is preserved byte-for-byte');
+
+  const oversized = ' '.repeat(8193);
+  view.storage.set(firstKey, oversized);
+  view.remount();
+  const oversizedLoad = view.button('读取当前证据').click();
+  view.calls.at(-1).resolve(rawReport);
+  await oversizedLoad;
+  const oversizedStatus = view.all().find(item => item.className === 'panel-source-sla-saved-view-status');
+  assert.match(oversizedStatus.textContent, /超过容量上限/);
+  assert.equal(view.storage.get(firstKey), oversized);
+});
+
+test('saved triage view writes detect cross-tab changes and enforce bounded unique names', async () => {
+  const view = fixture();
+  const loading = view.button('读取当前证据').click();
+  view.calls[0].resolve(rawReport);
+  await loading;
+  const name = view.all().find(item => item.getAttribute('aria-label') === '筛选视图名称');
+  const save = view.button('保存当前筛选');
+  name.value = '视图 1';
+  assert.equal(save.click(), true);
+  const key = view.storageKey();
+  const baseline = JSON.parse(view.storage.get(key));
+
+  name.value = '视图 1';
+  const unchanged = view.storage.get(key);
+  assert.equal(save.click(), false, 'duplicate names are never silently overwritten');
+  assert.equal(view.storage.get(key), unchanged);
+  assert.match(walk(view.root), /明确点击“更新所选视图”覆盖/);
+
+  const external = JSON.stringify({ version: 1, views: [...baseline.views, {
+    id: 'vexternal', name: '其他标签视图', createdAt: 10, updatedAt: 10,
+    filters: { query: '', status: 'all', finding: 'all', sort: 'alias', pageSize: 25 },
+  }] });
+  view.storage.set(key, external);
+  assert.equal(view.button('更新所选视图').click(), false);
+  assert.equal(view.storage.get(key), external, 'a stale tab does not overwrite a newer local snapshot');
+  assert.match(walk(view.root), /本次修改已取消/);
+
+  for (let index = 2; index <= 7; index++) {
+    name.value = `视图 ${index}`;
+    assert.equal(save.click(), true);
+  }
+  assert.equal(JSON.parse(view.storage.get(key)).views.length, 8);
+  assert.equal(save.disabled, true);
+  const full = view.storage.get(key);
+  name.value = '视图 9';
+  assert.equal(save.click(), false);
+  assert.equal(view.storage.get(key), full);
 });
 
 test('preview differences can be triaged, paged and exported without source identifiers', async () => {

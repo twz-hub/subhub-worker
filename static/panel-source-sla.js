@@ -5,6 +5,10 @@
   const MAX_HOURS = 24 * 30;
   const MAX_SOURCES = 100;
   const PAGE_SIZES = [10, 25, 50];
+  const MAX_SAVED_VIEWS = 8;
+  const MAX_SAVED_VIEW_BYTES = 8192;
+  const MAX_VIEW_NAME_LENGTH = 40;
+  const SAVED_VIEW_VERSION = 1;
   const MAX_TIMESTAMP = 8_640_000_000_000_000;
   const STATUSES = new Set(['within_sla', 'breached', 'unknown']);
   const UNKNOWN_REASONS = new Set(['disabled', 'insufficient_attempts', 'missing_success_timestamp']);
@@ -69,6 +73,21 @@
   let previewPage = 0;
   let previewExportCsv = null;
   let previewExportJson = null;
+  let savedViewOwnerKey = null;
+  let savedViewOwnerEpoch = null;
+  let savedViewSnapshot = null;
+  let savedViews = [];
+  let selectedSavedViewId = '';
+  let deleteConfirmationId = '';
+  let savedViewStorageProblem = '';
+  let savedViewStatus = null;
+  let savedViewSelect = null;
+  let savedViewName = null;
+  let savedViewApply = null;
+  let savedViewUpdate = null;
+  let savedViewDelete = null;
+  let savedViewSave = null;
+  let savedViewSequence = 0;
 
   const create = (tag, value, className) => {
     const node = document.createElement(tag);
@@ -87,6 +106,277 @@
 
   function active(token, owner) {
     return !!root && requestVersion === token && authorized() && epoch() === owner && epochAtMount === owner;
+  }
+
+  function userId() {
+    if (typeof dependencies.getUser !== 'function') return null;
+    let value;
+    try { value = dependencies.getUser(); } catch { return null; }
+    if (typeof value !== 'string' && typeof value !== 'number') return null;
+    const normalized = String(value);
+    return normalized.length > 0 && normalized.length <= 128 && !/[\u0000-\u001f\u007f]/.test(normalized)
+      ? normalized : null;
+  }
+
+  function savedViewKey() {
+    const owner = userId();
+    return owner === null ? null : `subhub.source-sla.views.v${SAVED_VIEW_VERSION}.${encodeURIComponent(owner)}`;
+  }
+
+  function storage() {
+    try {
+      const value = globalThis.localStorage;
+      return value && typeof value.getItem === 'function' && typeof value.setItem === 'function' ? value : null;
+    } catch { return null; }
+  }
+
+  function textSize(value) {
+    try { return new Blob([value]).size; } catch { return value.length; }
+  }
+
+  function hasOnlyKeys(value, keys) {
+    return value && typeof value === 'object' && !Array.isArray(value) &&
+      Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+  }
+
+  function validViewFilters(value) {
+    return hasOnlyKeys(value, ['query', 'status', 'finding', 'sort', 'pageSize']) &&
+      typeof value.query === 'string' && value.query.length <= 32 && !/[\u0000-\u001f\u007f]/.test(value.query) &&
+      ['all', 'within_sla', 'breached', 'unknown'].includes(value.status) &&
+      ['all', 'SLA_SYNC_FAILURE_RATE_EXCEEDED', 'SLA_SYNC_SUCCESS_STALE', 'none'].includes(value.finding) &&
+      ['alias', 'failure_rate', 'attempts', 'freshness'].includes(value.sort) &&
+      PAGE_SIZES.includes(value.pageSize);
+  }
+
+  function normalizeSavedViews(value) {
+    if (!hasOnlyKeys(value, ['version', 'views']) || value.version !== SAVED_VIEW_VERSION ||
+        !Array.isArray(value.views) || value.views.length > MAX_SAVED_VIEWS) return null;
+    const ids = new Set();
+    const names = new Set();
+    const views = [];
+    for (const item of value.views) {
+      if (!hasOnlyKeys(item, ['id', 'name', 'createdAt', 'updatedAt', 'filters']) ||
+          typeof item.id !== 'string' || !/^v[a-z0-9]{1,20}$/.test(item.id) || ids.has(item.id) ||
+          typeof item.name !== 'string' || item.name.trim() !== item.name || item.name.length < 1 ||
+          item.name.length > MAX_VIEW_NAME_LENGTH || /[\u0000-\u001f\u007f]/.test(item.name) ||
+          names.has(item.name.toLocaleLowerCase()) || !integer(item.createdAt, 0, MAX_TIMESTAMP) ||
+          !integer(item.updatedAt, item.createdAt, MAX_TIMESTAMP) || !validViewFilters(item.filters)) return null;
+      ids.add(item.id);
+      names.add(item.name.toLocaleLowerCase());
+      views.push({ id: item.id, name: item.name, createdAt: item.createdAt, updatedAt: item.updatedAt,
+        filters: { ...item.filters } });
+    }
+    return views;
+  }
+
+  function loadSavedViews() {
+    savedViews = [];
+    selectedSavedViewId = '';
+    deleteConfirmationId = '';
+    savedViewStorageProblem = '';
+    savedViewOwnerKey = authorized() ? savedViewKey() : null;
+    savedViewOwnerEpoch = authorized() ? epoch() : null;
+    savedViewSnapshot = null;
+    const store = storage();
+    if (!savedViewOwnerKey) {
+      if (authorized()) savedViewStorageProblem = '当前账号标识不可用；筛选预设暂不可保存。';
+      return;
+    }
+    if (!store) {
+      savedViewStorageProblem = '浏览器本地存储不可用；筛选预设暂不可保存。';
+      return;
+    }
+    try {
+      const raw = store.getItem(savedViewOwnerKey);
+      savedViewSnapshot = raw;
+      if (raw === null) return;
+      if (textSize(raw) > MAX_SAVED_VIEW_BYTES) {
+        savedViewStorageProblem = '本机筛选预设存档超过容量上限；为保护原数据，已停用编辑。';
+        return;
+      }
+      let parsed;
+      try { parsed = JSON.parse(raw); } catch { parsed = null; }
+      const normalized = normalizeSavedViews(parsed);
+      if (!normalized) {
+        savedViewStorageProblem = '本机筛选预设存档无效；为保护原数据，已停用编辑。';
+        return;
+      }
+      savedViews = normalized;
+    } catch {
+      savedViewStorageProblem = '无法读取本机筛选预设；为保护原数据，已停用编辑。';
+    }
+  }
+
+  function savedViewPayload(views) {
+    return JSON.stringify({ version: SAVED_VIEW_VERSION, views });
+  }
+
+  function persistSavedViews(nextViews) {
+    const store = storage();
+    if (!authorized() || !savedViewOwnerKey || savedViewOwnerEpoch !== epoch() ||
+        savedViewKey() !== savedViewOwnerKey || !store || savedViewStorageProblem) {
+      announce('当前登录状态或本机存储不可用；筛选预设未更改。');
+      return false;
+    }
+    try {
+      const current = store.getItem(savedViewOwnerKey);
+      if (current !== savedViewSnapshot) {
+        loadSavedViews();
+        renderSavedViewControls();
+        announce('检测到其他标签页更新了筛选预设；已载入最新版本，本次修改已取消。');
+        return false;
+      }
+      const serialized = savedViewPayload(nextViews);
+      if (textSize(serialized) > MAX_SAVED_VIEW_BYTES) {
+        announce('筛选预设将超过 8 KiB 容量上限；本次修改未保存。');
+        return false;
+      }
+      const normalized = normalizeSavedViews(JSON.parse(serialized));
+      if (!normalized) {
+        announce('筛选预设校验失败；本次修改未保存。');
+        return false;
+      }
+      store.setItem(savedViewOwnerKey, serialized);
+      savedViewSnapshot = serialized;
+      savedViews = normalized;
+      savedViewStorageProblem = '';
+      renderSavedViewControls();
+      return true;
+    } catch {
+      savedViewStorageProblem = '本机存储写入失败；现有筛选预设保持不变。';
+      renderSavedViewControls();
+      announce(savedViewStorageProblem);
+      return false;
+    }
+  }
+
+  function currentViewFilters() {
+    return {
+      query: currentSearch.value.trim(),
+      status: currentStatusFilter.value,
+      finding: currentFindingFilter.value,
+      sort: currentSort.value,
+      pageSize: Number(currentPageSize.value),
+    };
+  }
+
+  function renderSavedViewControls() {
+    if (!savedViewSelect) return;
+    const selected = selectedSavedViewId;
+    savedViewSelect.replaceChildren();
+    const placeholder = create('option', '选择已保存的筛选视图');
+    placeholder.value = '';
+    savedViewSelect.appendChild(placeholder);
+    for (const view of savedViews) {
+      const option = create('option', view.name);
+      option.value = view.id;
+      savedViewSelect.appendChild(option);
+    }
+    selectedSavedViewId = savedViews.some(view => view.id === selected) ? selected : '';
+    savedViewSelect.value = selectedSavedViewId;
+    const chosen = savedViews.find(view => view.id === selectedSavedViewId);
+    const usable = authorized() && !!savedViewOwnerKey && savedViewOwnerEpoch === epoch() &&
+      savedViewKey() === savedViewOwnerKey && !savedViewStorageProblem;
+    savedViewSelect.disabled = !usable;
+    savedViewName.disabled = !usable;
+    savedViewApply.disabled = !usable || !chosen || !report;
+    savedViewUpdate.disabled = !usable || !chosen || !report;
+    savedViewDelete.disabled = !usable || !chosen;
+    savedViewSave.disabled = !usable || !report || savedViews.length >= MAX_SAVED_VIEWS;
+    savedViewDelete.textContent = deleteConfirmationId === selectedSavedViewId && selectedSavedViewId
+      ? '确认删除所选视图' : '删除所选视图';
+    savedViewDelete.setAttribute('aria-label', savedViewDelete.textContent);
+    savedViewStatus.textContent = savedViewStorageProblem ||
+      `${savedViews.length} / ${MAX_SAVED_VIEWS} 个账号隔离的本机筛选预设。预设只保存匿名编号筛选条件，不含来源标识或证据。`;
+  }
+
+  function applySavedView() {
+    const selected = savedViews.find(view => view.id === selectedSavedViewId);
+    if (!selected || !report || !authorized() || savedViewOwnerEpoch !== epoch() || savedViewKey() !== savedViewOwnerKey) return false;
+    currentSearch.value = selected.filters.query;
+    currentStatusFilter.value = selected.filters.status;
+    currentFindingFilter.value = selected.filters.finding;
+    currentSort.value = selected.filters.sort;
+    currentPageSize.value = String(selected.filters.pageSize);
+    currentPage = 0;
+    renderCurrentRows();
+    announce(`已应用筛选视图“${selected.name}”；条件仅作用于本次已加载证据。`);
+    return true;
+  }
+
+  function saveCurrentView() {
+    const name = savedViewName.value.trim();
+    if (!report || !name || name.length > MAX_VIEW_NAME_LENGTH || /[\u0000-\u001f\u007f]/.test(name)) {
+      announce('请输入 1–40 个字符的筛选视图名称；名称不可包含控制字符。');
+      savedViewName.focus?.({ preventScroll: true });
+      return false;
+    }
+    if (savedViews.length >= MAX_SAVED_VIEWS) {
+      announce(`每个账号最多保存 ${MAX_SAVED_VIEWS} 个筛选视图；请更新或删除已有视图。`);
+      return false;
+    }
+    if (savedViews.some(view => view.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+      const duplicate = savedViews.find(view => view.name.toLocaleLowerCase() === name.toLocaleLowerCase());
+      selectedSavedViewId = duplicate.id;
+      renderSavedViewControls();
+      announce(`“${duplicate.name}”已存在；检查当前筛选后，可明确点击“更新所选视图”覆盖。`);
+      return false;
+    }
+    const now = Math.min(Date.now(), MAX_TIMESTAMP);
+    let id;
+    do { id = `v${now.toString(36)}${(++savedViewSequence).toString(36)}`; }
+    while (savedViews.some(view => view.id === id));
+    const next = [...savedViews, { id, name, createdAt: now, updatedAt: now, filters: currentViewFilters() }];
+    if (!persistSavedViews(next)) return false;
+    selectedSavedViewId = id;
+    savedViewName.value = name;
+    renderSavedViewControls();
+    announce(`筛选视图“${name}”已保存在当前账号的本机存储中。`);
+    return true;
+  }
+
+  function updateSavedView() {
+    const selected = savedViews.find(view => view.id === selectedSavedViewId);
+    const name = savedViewName.value.trim();
+    if (!selected || !report || !name || name.length > MAX_VIEW_NAME_LENGTH || /[\u0000-\u001f\u007f]/.test(name)) {
+      announce('选择一个视图并输入 1–40 个字符的有效名称后再更新。');
+      savedViewName.focus?.({ preventScroll: true });
+      return false;
+    }
+    if (savedViews.some(view => view.id !== selected.id && view.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+      announce('另一个筛选视图已使用此名称；请使用不同名称。');
+      savedViewName.focus?.({ preventScroll: true });
+      return false;
+    }
+    const updated = { ...selected, name, updatedAt: Math.min(Date.now(), MAX_TIMESTAMP), filters: currentViewFilters() };
+    const next = savedViews.map(view => view.id === selected.id ? updated : view);
+    if (!persistSavedViews(next)) return false;
+    selectedSavedViewId = selected.id;
+    savedViewName.value = name;
+    renderSavedViewControls();
+    announce(`筛选视图“${name}”已更新。`);
+    return true;
+  }
+
+  function deleteSavedView() {
+    const selected = savedViews.find(view => view.id === selectedSavedViewId);
+    if (!selected) return false;
+    if (deleteConfirmationId !== selected.id) {
+      deleteConfirmationId = selected.id;
+      renderSavedViewControls();
+      announce(`再次按“确认删除所选视图”以删除“${selected.name}”；当前筛选不会改变。`);
+      savedViewDelete.focus?.({ preventScroll: true });
+      return false;
+    }
+    const next = savedViews.filter(view => view.id !== selected.id);
+    if (!persistSavedViews(next)) return false;
+    selectedSavedViewId = '';
+    deleteConfirmationId = '';
+    savedViewName.value = '';
+    renderSavedViewControls();
+    announce(`筛选视图“${selected.name}”已删除；当前证据和筛选保持不变。`);
+    savedViewSelect.focus?.({ preventScroll: true });
+    return true;
   }
 
   function integer(value, minimum = 0, maximum = Number.MAX_SAFE_INTEGER) {
@@ -392,6 +682,7 @@
       create('p', `管理员已读取 ${summary.sourceCount} 个来源，其中 ${summary.enabledSources} 个当前启用。观察为首次保留记录以来的累计值，不是固定时间窗。列表只使用本次响应内的匿名序号。成功新鲜度按读取时的服务端时钟计算。`, 'panel-source-sla-scope'),
       create('p', `证据读取于 ${new Date(report.generatedAt).toISOString()}。预演接口会重新读取观察，若中间发生同步，预演基准可能比上表更新。`, 'panel-source-sla-scope'));
     currentControls.hidden = !summary.sourceCount;
+    renderSavedViewControls();
     currentOutput.append(currentControls, currentCount, currentTableOutput);
     renderCurrentRows();
   }
@@ -480,7 +771,38 @@
     currentExportCsv = actionButton('导出筛选结果 CSV', '导出全部匹配当前筛选的匿名来源证据为 CSV', () => exportReport('current', 'csv'));
     currentExportJson = actionButton('导出筛选结果 JSON', '导出全部匹配当前筛选的匿名来源证据为 JSON', () => exportReport('current', 'json'));
     exports.append(currentExportCsv, currentExportJson);
-    currentControls.append(toolbar, exports);
+    const savedViewsPanel = create('section', undefined, 'panel-source-sla-saved-views');
+    savedViewsPanel.appendChild(create('h4', '保存与恢复筛选视图'));
+    const savedSelect = selectControl('已保存筛选视图', 'saved-view', [['', '选择已保存的筛选视图']]);
+    savedViewSelect = savedSelect.input;
+    const nameWrapper = create('label', undefined, 'panel-source-sla-field');
+    savedViewName = create('input');
+    savedViewName.type = 'text';
+    savedViewName.maxLength = MAX_VIEW_NAME_LENGTH;
+    savedViewName.autocomplete = 'off';
+    savedViewName.placeholder = '例如：失败率优先';
+    savedViewName.setAttribute('aria-label', '筛选视图名称');
+    nameWrapper.append(create('span', '筛选视图名称'), savedViewName);
+    const presetFields = create('div', undefined, 'panel-source-sla-filter-grid');
+    presetFields.append(savedSelect.wrapper, nameWrapper);
+    const presetActions = create('div', undefined, 'panel-source-sla-actions');
+    savedViewSave = actionButton('保存当前筛选', '以当前匿名来源筛选条件创建本机视图', saveCurrentView);
+    savedViewApply = actionButton('应用所选视图', '将所选本机视图筛选条件应用到当前证据', applySavedView);
+    savedViewUpdate = actionButton('更新所选视图', '用当前筛选条件和名称更新所选本机视图', updateSavedView);
+    savedViewDelete = actionButton('删除所选视图', '两步确认后删除所选本机筛选视图', deleteSavedView);
+    presetActions.append(savedViewSave, savedViewApply, savedViewUpdate, savedViewDelete);
+    savedViewStatus = create('p', '', 'panel-source-sla-saved-view-status');
+    savedViewStatus.setAttribute('role', 'status');
+    savedViewStatus.setAttribute('aria-live', 'polite');
+    savedViewsPanel.append(presetFields, presetActions, savedViewStatus);
+    currentControls.append(toolbar, savedViewsPanel, exports);
+    savedViewSelect.addEventListener('change', () => {
+      selectedSavedViewId = savedViewSelect.value;
+      deleteConfirmationId = '';
+      const selected = savedViews.find(view => view.id === selectedSavedViewId);
+      if (selected) savedViewName.value = selected.name;
+      renderSavedViewControls();
+    });
     const pager = createPager('来源证据分页', () => {
       currentPage = Math.max(0, currentPage - 1);
       renderCurrentRows();
@@ -500,6 +822,7 @@
     for (const input of [currentStatusFilter, currentFindingFilter, currentSort, currentPageSize]) {
       input.addEventListener('change', changed);
     }
+    renderSavedViewControls();
   }
 
   function buildPreviewControls() {
@@ -881,6 +1204,7 @@
     root = create('section', undefined, 'panel-source-sla');
     root.setAttribute('aria-labelledby', 'panel-source-sla-title');
     epochAtMount = epoch();
+    loadSavedViews();
     requestVersion++;
     report = null; preview = null; pending = false; currentAliases = new Map();
     const title = create('h2', '同步证据门槛预演台', 'panel-source-sla-title');
@@ -920,6 +1244,7 @@
     previewExportCsv.disabled = true; previewExportJson.disabled = true;
     currentOutput.append(currentCount, currentTableOutput);
     previewOutput.append(previewCount, previewTableOutput);
+    renderSavedViewControls();
     root.append(actions, feedback, form, limitation, create('h3', '当前来源证据'), currentOutput,
       create('h3', '门槛差异预览'), previewOutput);
     parent.appendChild(root);
@@ -953,6 +1278,7 @@
     if (currentExportJson) currentExportJson.disabled = true;
     if (previewExportCsv) previewExportCsv.disabled = true;
     if (previewExportJson) previewExportJson.disabled = true;
+    if (savedViewName) savedViewName.value = '';
     if (currentCount) currentCount.textContent = '证据未加载。';
     if (previewCount) previewCount.textContent = '尚无预演差异。';
     if (currentOutput) currentOutput.replaceChildren(currentCount, currentTableOutput);
@@ -962,6 +1288,8 @@
     if (feedback) feedback.textContent = '';
     if (refreshButton) { refreshButton.disabled = !authorized(); refreshButton.setAttribute('aria-busy', 'false'); }
     if (previewButton) { previewButton.disabled = true; previewButton.setAttribute('aria-busy', 'false'); }
+    loadSavedViews();
+    renderSavedViewControls();
     if (root) root.hidden = !authorized();
   }
 
