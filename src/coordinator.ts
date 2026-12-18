@@ -31,6 +31,8 @@ import { auditExportTemplateExecutionUrl, diffAuditExportTemplateRevisions, read
   planAuditExportTemplateRollback, resolveAuditExportTemplate, updateAuditExportTemplates } from './audit-export-templates';
 import { appendAuditAlertHistory, queryAuditAlertHistory, readAuditAlertHistory, type AuditAlertHistoryQuery,
   type AuditAlertHistoryState } from './audit-alert-history';
+import { queryHealthAlertInbox, readHealthAlertInbox, recordHealthAlertInboxEvaluation, updateHealthAlertInbox,
+  type HealthAlertInboxQuery } from './health-alert-inbox';
 import { auditAlertHistoryDownload, type AuditAlertHistoryExportFilters } from './audit-alert-history-export';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
@@ -170,6 +172,7 @@ const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
 const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
 const AUDIT_EXPORT_TEMPLATES = 'audit-export-templates';
 const AUDIT_ALERT_HISTORY = 'audit-alert-history';
+const HEALTH_ALERT_INBOX = 'health-alert-inbox';
 const AUDIT_RETENTION_POLICY = 'audit-retention-policy';
 const AUDIT_RETENTION_HISTORY = 'audit-retention-history';
 const AUDIT_RETENTION_CHECKSUM = 'audit-retention-history-sha256';
@@ -2059,6 +2062,29 @@ export class SubHubCoordinator extends DurableObject<Env> {
           this.healthAlerts = result.state;
           return result.report;
         },
+        evaluateHealthAlertsWithInbox: async (config, trends) => {
+          const result = evaluateHealthAlerts(config, trends, this.healthAlerts);
+          await ctx.storage.transaction(async transaction => {
+            const inbox = recordHealthAlertInboxEvaluation(await transaction.get(HEALTH_ALERT_INBOX), result.report);
+            const writes: Record<string, unknown> = { 'health-alerts': result.state };
+            if (inbox.changed) writes[HEALTH_ALERT_INBOX] = inbox.state;
+            await transaction.put(writes);
+          });
+          this.healthAlerts = result.state;
+          this.savedHealthAlerts = JSON.stringify(result.state);
+          return result.report;
+        },
+        healthAlertInbox: async (query: HealthAlertInboxQuery) => {
+          const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
+          return queryHealthAlertInbox(storedInbox, query);
+        },
+        updateHealthAlertInbox: async command => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(HEALTH_ALERT_INBOX);
+          const update = updateHealthAlertInbox(current, command);
+          if (!update) return null;
+          if (update.changed) await transaction.put({ [HEALTH_ALERT_INBOX]: update.state });
+          return update;
+        }),
         routeAlertChannels: async (policy, events, persistState) => {
           const nowMs = Date.now();
           if (persistState) {

@@ -12,6 +12,7 @@ import { NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS, NEGOTIATION_AUDIT_RETENTION_MS 
 import { DAY_MS } from '../src/free-policy';
 import { allocateProbes, normalizeProbeFairness, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
 import { createSchedulerState } from '../src/scheduler';
+import { recordHealthAlertInboxEvaluation } from '../src/health-alert-inbox';
 import type { Env } from '../src/types';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -2472,6 +2473,64 @@ test('audit correlates pool evidence with scheduler and source observations with
   }
   assert.equal(view.stored.has('health-alerts'), false);
   assert.equal(view.changes(), before);
+});
+
+test('coordinator persists health alert inbox acknowledgements atomically across restart and denies non-admins', async context => {
+  const view = fixture(context), at = Date.now() - 1_000;
+  const stored = recordHealthAlertInboxEvaluation(undefined, { active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 2 }],
+    notifications: ['HEALTH_SUCCESS_RATE_LOW'], evaluations: [{ code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'opened' }] }, at).state;
+  view.stored.set('health-alert-inbox', stored);
+  view.restart();
+  const path = '/api/health/alerts/inbox';
+  assert.equal((await view.call(path)).status, 401);
+  assert.equal((await view.call(path, 'reader')).status, 403);
+  const page = await (await view.call(path + '?status=open', 'admin')).json() as any;
+  assert.equal(page.total, 1);
+  const action = await view.call(path + '/actions', 'admin', { action: 'acknowledge', id: page.entries[0].id,
+    expectedStateRevision: page.revision, expectedRevision: page.entries[0].revision });
+  assert.equal(action.status, 200, await action.clone().text());
+  assert.equal((view.stored.get('health-alert-inbox') as any).entries[0].status, 'acknowledged');
+  view.restart();
+  const persisted = await (await view.call(path, 'admin')).json() as any;
+  assert.equal(persisted.entries[0].status, 'acknowledged');
+  assert.equal(persisted.entries[0].audit.at(-1).actor, 'admin');
+  view.stored.set('health-alert-inbox', { ...stored, entries: [{ ...stored.entries[0], occurrences: -1 }] });
+  view.restart();
+  assert.equal((await view.call(path, 'admin')).status, 503);
+  const corruptAction = await view.call(path + '/actions', 'admin', { action: 'acknowledge', id: 1,
+    expectedStateRevision: stored.revision, expectedRevision: stored.entries[0].revision });
+  assert.equal(corruptAction.status, 503);
+  assert.equal((view.stored.get('health-alert-inbox') as any).entries[0].occurrences, -1);
+});
+
+test('health alert recovery remains retryable when its atomic state and inbox transaction rolls back', async context => {
+  const view = fixture(context);
+  const rules = { enabled: true, rules: [{ id: 'low-rate', metric: 'success-rate-below', threshold: 80,
+    minSamples: 3, suppressSeconds: 300 }] };
+  view.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('health_alert_rules', JSON.stringify(rules));
+  const setHistory = (ok: number) => {
+    const history = JSON.stringify([1, 2, 3].map(minutes => ({ t: new Date(Date.now() - minutes * 60_000).toISOString(), ok, ms: 500 })));
+    view.sqlite.prepare('UPDATE nodes SET history=?').run(history);
+  };
+  setHistory(0);
+  const opened = await view.call('/api/health/alerts', 'admin');
+  assert.equal(opened.status, 200, await opened.clone().text());
+  assert.equal((view.stored.get('health-alert-inbox') as any).entries[0].status, 'open');
+  assert.equal((view.stored.get('health-alerts') as any).rules[0].active, true);
+
+  setHistory(1);
+  view.restart();
+  view.failCleanup();
+  const failedRecovery = await view.call('/api/health/alerts', 'admin');
+  assert.equal(failedRecovery.status, 500);
+  assert.equal((view.stored.get('health-alert-inbox') as any).entries[0].status, 'open');
+  assert.equal((view.stored.get('health-alerts') as any).rules[0].active, true);
+
+  const retried = await view.call('/api/health/alerts', 'admin');
+  assert.equal(retried.status, 200, await retried.clone().text());
+  assert.deepEqual((await retried.json() as any).notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.equal((view.stored.get('health-alert-inbox') as any).entries[0].status, 'recovered');
+  assert.equal((view.stored.get('health-alerts') as any).rules[0].active, false);
 });
 
 test('failover previews project the same backup freshness after restart without persisting a recommendation', async context => {

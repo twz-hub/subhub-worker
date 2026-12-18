@@ -28,6 +28,7 @@ const actions = new Set([
   'GET /api/backups/compare/evidence/verify',
   'GET /api/backups/compare/evidence/attestation', 'GET /api/backups/compare/evidence/attestation/keys',
   'POST /api/backups/compare/evidence/attestation/verify',
+  'POST /api/health/alerts/inbox/actions',
   'POST /api/ops/observability',
   'POST /api/health/scores/snapshot', 'POST /api/me/sessions/revoke',
   'POST /api/health/scores/snapshot-retention', 'POST /api/health/alert-subscriptions',

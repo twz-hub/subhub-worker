@@ -5,6 +5,8 @@ import test from 'node:test';
 import type { Env } from '../src/types.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 import { evaluateHealthAlerts, previewHealthAlerts, type HealthAlertState } from '../src/health-alerts.ts';
+import { parseHealthAlertInboxQuery, queryHealthAlertInbox, readHealthAlertInbox,
+  recordHealthAlertInboxEvaluation, updateHealthAlertInbox } from '../src/health-alert-inbox.ts';
 import { matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from '../src/alert-subscriptions.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -24,6 +26,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   let samples = [0, 0, 0];
   let latencies: Array<number | null> = [null, null, null];
   let state: HealthAlertState | undefined;
+  let inboxState: unknown;
   let subscriptionState: unknown;
   const matchModes: boolean[] = [];
   const statements: string[] = [];
@@ -55,6 +58,19 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
       state = JSON.parse(JSON.stringify(result.state));
       return result.report;
     },
+    evaluateHealthAlertsWithInbox: async (rules, trends) => {
+      const result = evaluateHealthAlerts(rules, trends, state);
+      const update = recordHealthAlertInboxEvaluation(inboxState, result.report);
+      state = JSON.parse(JSON.stringify(result.state));
+      if (update.changed) inboxState = structuredClone(update.state);
+      return result.report;
+    },
+    healthAlertInbox: query => queryHealthAlertInbox(inboxState, query),
+    updateHealthAlertInbox: async command => {
+      const update = updateHealthAlertInbox(inboxState, command);
+      if (update?.changed) inboxState = structuredClone(update.state);
+      return update;
+    },
     alertSubscriptions: async () => readAlertSubscriptions(subscriptionState),
     updateAlertSubscriptions: async command => {
       const change = updateAlertSubscriptions(subscriptionState, command);
@@ -80,8 +96,9 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
       ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }), env);
-  return { request, requestPath, env, reads: () => healthReads, statements, state: () => state, matchModes,
-    setSamples(values: number[]) { samples = values; }, setLatencies(values: Array<number | null>) { latencies = values; } };
+  return { request, requestPath, env, reads: () => healthReads, statements, state: () => state, inboxState: () => inboxState, matchModes,
+    setSamples(values: number[]) { samples = values; }, setLatencies(values: Array<number | null>) { latencies = values; },
+    setInboxState(value: unknown) { inboxState = value; } };
 }
 
 test('candidate alert rules preview is admin-only and never consumes incident state', async () => {
@@ -187,6 +204,7 @@ test('preview shows prospective alerts and recoveries without consuming them or 
     { minimumMeasurements: 2, unestimatedNodes: 0, byMinimum: [{ measurements: 2, nodes: 1 }] });
   assert.deepEqual((await (await view.request()).json() as any).evaluations[0].retestPlan, incomplete.evaluations[0].retestPlan);
   assert.deepEqual(view.state(), original);
+  assert.equal((view.inboxState() as any)?.entries[0]?.status, 'open');
   view.setSamples([1, 1, 1]);
   const recovery = await preview();
   assert.deepEqual(recovery.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);
@@ -199,6 +217,70 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   assert.deepEqual((await (await view.request()).json() as any).notifications, recovery.wouldNotify);
   assert.equal(view.state()?.rules[0].active, false);
   assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
+});
+
+test('health alert inbox is admin-only, records only real evaluations and applies revision-guarded actions', async () => {
+  const view = fixture('admin');
+  const path = '/api/health/alerts/inbox';
+  assert.equal((await view.requestPath(path, false)).status, 401);
+  const ordinary = fixture('user');
+  assert.equal((await ordinary.requestPath(path)).status, 403);
+  assert.equal((await view.request(true, '?preview=1')).status, 200);
+  assert.equal(view.inboxState(), undefined);
+  const real = await view.request(true, '?preview=0');
+  assert.equal(real.status, 200);
+  let page = await view.requestPath(path);
+  assert.equal(page.status, 200);
+  let body = await page.json() as any;
+  assert.equal(body.total, 1);
+  assert.equal(body.entries[0].code, 'HEALTH_SUCCESS_RATE_LOW');
+  assert.equal(body.entries[0].status, 'open');
+  assert.equal(body.entries[0].occurrences, 1);
+  assert.doesNotMatch(JSON.stringify(body), /PRIVATE|password|server|ruleId|nodeIds/);
+  await view.request(true, '?preview=0');
+  body = await (await view.requestPath(path + '?status=open&limit=1')).json() as any;
+  assert.equal(body.entries[0].occurrences, 2);
+  const incident = body.entries[0];
+  const actionPath = path + '/actions';
+  const command = { action: 'acknowledge', id: incident.id, expectedStateRevision: body.revision,
+    expectedRevision: incident.revision };
+  assert.equal((await view.requestPath(actionPath, false, 'POST', command)).status, 401);
+  const stale = await view.requestPath(actionPath, true, 'POST', { ...command, expectedRevision: incident.revision + 1 });
+  assert.equal(stale.status, 409, await stale.clone().text());
+  assert.equal((await view.requestPath(actionPath + '?unexpected=1', true, 'POST', command)).status, 400);
+  const acknowledged = await view.requestPath(actionPath, true, 'POST', command);
+  assert.equal(acknowledged.status, 200, await acknowledged.clone().text());
+  const result = await acknowledged.json() as any;
+  assert.equal(result.incident.status, 'acknowledged');
+  assert.equal(result.incident.audit.at(-1).actor, 'admin');
+  view.setSamples([1, 1, 1]);
+  await view.request(true, '?preview=0');
+  body = await (await view.requestPath(path)).json() as any;
+  assert.equal(body.entries[0].status, 'recovered');
+  assert.equal(body.entries[0].audit.at(-1).action, 'recovered');
+});
+
+test('health alert inbox rejects malformed cursors and returns 503 for corrupt persisted state', async () => {
+  const view = fixture('admin');
+  for (const query of ['unknown=1', 'limit=0', 'beforeId=0', 'status=private',
+    'from=2026-12-18T12%3A00%3A00.000Z&through=2026-12-18T11%3A00%3A00.000Z']) {
+    assert.equal((await view.requestPath('/api/health/alerts/inbox?' + query)).status, 400, query);
+  }
+  const parsed = parseHealthAlertInboxQuery(new URLSearchParams('limit=1'));
+  assert.equal(parsed.limit, 1);
+  view.env.CLOUD!.healthAlertInbox = () => queryHealthAlertInbox({ version: 1, revision: 0, sequence: 0,
+    entries: [{ invalid: true }] }, parsed);
+  const corrupt = await view.requestPath('/api/health/alerts/inbox');
+  assert.equal(corrupt.status, 503);
+});
+
+test('a failed inbox commit leaves health alert suppression state unchanged', async () => {
+  const view = fixture('admin');
+  view.setInboxState(null);
+  const failed = await view.request(true, '?preview=0');
+  assert.equal(failed.status, 503, await failed.clone().text());
+  assert.equal(view.state(), undefined);
+  assert.equal(view.inboxState(), null);
 });
 
 test('preview validates selection and never falls back to a stateful coordinator method', async () => {

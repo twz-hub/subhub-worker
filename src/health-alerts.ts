@@ -148,7 +148,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     suppressionEndProjection: { afterMs: number; matchedEvidenceValid: number; matchedEvidenceExpired: number };
     matchedEvidenceAgeMs: { oldest: number; median: number; p90: number };
     notify: boolean }> = [];
-  const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
+  const evaluations: Array<{ ruleId: string; code: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
     retestPlan: { minimumMeasurements: number; unestimatedNodes: number; byMinimum: Array<{ measurements: number; nodes: number }> };
     evidenceExpiry: { withinHour: number; matchedWithinHour: number; firstInMs: number | null };
     thresholdApproach: { margin: number; approachingNodes: number; closestGap: number | null };
@@ -278,7 +278,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       }
       state.rules.push({ ...retained, active: false });
     }
-    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
+    evaluations.push({ ruleId: rule.id, code: CODES[rule.metric], eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
       retestPlan: { minimumMeasurements, unestimatedNodes, byMinimum: [...retests].sort(([left], [right]) => left - right)
         .map(([measurements, nodes]) => ({ measurements, nodes })) },
       thresholdApproach: { margin, approachingNodes, closestGap },

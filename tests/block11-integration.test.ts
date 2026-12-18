@@ -56,6 +56,17 @@ function fixture(context: TestContext) {
       new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
     delete: async (keys: string[]) => { for (const key of keys) stored.delete(key); },
+    transaction: async (work: (transaction: unknown) => Promise<unknown>) => {
+      const writes = new Map<string, unknown>(), removals = new Set<string>();
+      const result = await work({
+        get: async (key: string) => structuredClone(stored.get(key)),
+        put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) writes.set(key, structuredClone(value)); },
+        delete: async (keys: string[]) => { for (const key of keys) removals.add(key); },
+      });
+      for (const key of removals) stored.delete(key);
+      for (const [key, value] of writes) stored.set(key, value);
+      return result;
+    },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;

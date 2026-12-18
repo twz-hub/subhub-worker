@@ -26,6 +26,7 @@ import { advanceChecks, queueChecks, runtime } from './health';
 import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
+import { parseHealthAlertInboxQuery } from './health-alert-inbox';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
@@ -2681,11 +2682,21 @@ const routes: Record<string, Handler> = {
     }
     const settings = await getSettings(ctx.env);
     const config = normalizeHealthAlertRules(settings.health_alert_rules);
-    const available = preview === '1' ? ctx.env.CLOUD?.previewHealthAlerts : ctx.env.CLOUD?.evaluateHealthAlerts;
+    const available = preview === '1' ? ctx.env.CLOUD?.previewHealthAlerts : ctx.env.CLOUD?.evaluateHealthAlertsWithInbox;
     if (config.enabled && !available) return fail('健康告警需要云端协调器', 503);
     const trends = await healthTrends(ctx.env, selection);
-    const report = preview === '1' ? ctx.env.CLOUD?.previewHealthAlerts?.(config, trends) ?? previewHealthAlerts(config, trends) :
-      ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report;
+    let report;
+    if (preview === '1') {
+      report = ctx.env.CLOUD?.previewHealthAlerts?.(config, trends) ?? previewHealthAlerts(config, trends);
+    } else if (ctx.env.CLOUD?.evaluateHealthAlertsWithInbox) {
+      try { report = await ctx.env.CLOUD.evaluateHealthAlertsWithInbox(config, trends); }
+      catch (error) {
+        if (error instanceof PublicError && (error.message.includes('收件箱') || error.message.includes('告警事件'))) {
+          return fail(error.message, 503);
+        }
+        throw error;
+      }
+    } else report = ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report;
     const codes = new Set<string>(ALERT_CHANNEL_CODES);
     const pending: string[] = 'wouldNotify' in report && Array.isArray(report.wouldNotify)
       ? report.wouldNotify : report.notifications;
@@ -2707,6 +2718,30 @@ const routes: Record<string, Handler> = {
       throw error;
     }
     return ok({ ...report, subscriptionRouting, channelRouting });
+  },
+  'GET /api/health/alerts/inbox': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.healthAlertInbox) return fail('健康告警收件箱需要云端协调器', 503);
+    try { return ok(await ctx.env.CLOUD.healthAlertInbox(parseHealthAlertInboxQuery(ctx.url.searchParams))); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/health/alerts/inbox/actions': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('健康告警收件箱处置不接受查询参数');
+    if (!ctx.env.CLOUD?.updateHealthAlertInbox) return fail('健康告警收件箱需要云端协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.updateHealthAlertInbox(ctx.data);
+      return result ? ok(result) : fail('健康告警事件不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('版本冲突')) return fail(error.message, 409);
+      if (error instanceof PublicError && (error.message.includes('收件箱存储损坏') || error.message.includes('容量已达上限'))) {
+        return fail(error.message, 503);
+      }
+      throw error;
+    }
   },
   'GET /api/health/alert-subscriptions': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -3531,6 +3566,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/rate-limits/alerts/report-subscriptions/dead-letters/discard',
   'POST /api/audit/export/signature/rotation-notices/ack',
   'POST /api/health/scores/snapshot-delta-alerts', 'POST /api/health/scores/snapshot-delta-alerts/evaluate',
+  'POST /api/health/alerts/inbox/actions',
   'POST /api/nodes/import/statistics/prune',
   'POST /api/audit/trends/profiles', 'POST /api/audit/trends/profiles/comparisons', 'POST /api/audit/trends/profiles/import/preview',
   'POST /api/health/report/profiles',
