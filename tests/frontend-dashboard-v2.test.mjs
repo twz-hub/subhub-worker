@@ -1405,6 +1405,133 @@ test('dashboard groups daily sample density per node without retaining identitie
   assert.doesNotMatch(JSON.stringify(day), /PRIVATE/);
 });
 
+test('dashboard evidence partitions current source categories with isolated daily denominators', () => {
+  const api = fixture();
+  const baselineDay = utcDay(-3), targetDay = utcDay(-2);
+  const data = api.analyze([
+    { id: 'PRIVATE_MANUAL', source: 'manual', history: [
+      { t: `${baselineDay}T01:00:00Z`, ok: 1 }, { t: `${baselineDay}T02:00:00Z`, ok: 0 },
+      { t: `${targetDay}T01:00:00Z`, ok: 1 },
+    ] },
+    { id: 'PRIVATE_TEXT', source: 'text', history: [
+      { t: `${baselineDay}T01:00:00Z`, ok: 1 }, { t: `${targetDay}T01:00:00Z`, ok: 0 },
+    ] },
+    { id: 'PRIVATE_UNKNOWN', source: 'untrusted-origin-secret', history: [
+      { t: `${targetDay}T01:00:00Z`, ok: 1 },
+    ] },
+  ], [], now);
+  const bySource = data.recentTrendBySource;
+  assert.equal(bySource.manual.find(day => day.day === baselineDay).samples, 2);
+  assert.equal(bySource.manual.find(day => day.day === baselineDay).measuredNodes, 1);
+  assert.equal(bySource.text.find(day => day.day === baselineDay).samples, 1);
+  assert.equal(bySource.text.find(day => day.day === baselineDay).failures, 0);
+  assert.equal(bySource.other.find(day => day.day === targetDay).samples, 1);
+  assert.equal(bySource.other.find(day => day.day === targetDay).measuredNodes, 1);
+  assert.equal(data.origins.find(item => item.key === 'other').count, 1);
+  assert.equal(data.recentTrend.find(day => day.day === targetDay).samples,
+    ['manual', 'text', 'other'].reduce((sum, source) => sum + bySource[source].find(day => day.day === targetDay).samples, 0));
+  assert.doesNotMatch(JSON.stringify(data), /PRIVATE_|untrusted-origin-secret/);
+});
+
+test('dashboard source matrix scopes trend, complete-day comparison and redacted exports together', () => {
+  const downloads = [];
+  const browser = {
+    Blob: class { constructor(parts, options) { this.parts = parts; this.options = options; } },
+    URL: { createObjectURL(blob) { downloads.push(blob); return `blob:source-${downloads.length}`; }, revokeObjectURL() {} },
+    setTimeout(callback) { callback(); },
+  };
+  const api = fixture(() => 'zh-CN', new Map(), null, now, browser);
+  const parent = new Element();
+  const baselineDay = utcDay(-3), targetDay = utcDay(-2);
+  const nodes = [
+    { id: 'PRIVATE_MANUAL', source: 'manual', history: [
+      { t: `${baselineDay}T01:00:00Z`, ok: 0 }, { t: `${targetDay}T01:00:00Z`, ok: 1 },
+    ] },
+    { id: 'PRIVATE_MANUAL_SECOND', source: 'manual', history: [{ t: `${targetDay}T01:00:00Z`, ok: 1 }] },
+    { id: 'PRIVATE_TEXT', source: 'text', history: [
+      { t: `${baselineDay}T01:00:00Z`, ok: 1 }, { t: `${targetDay}T01:00:00Z`, ok: 0 },
+      { t: `${targetDay}T02:00:00Z`, ok: 0 },
+    ] },
+  ];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  const root = api.mount(parent);
+  const all = allElements(root);
+  const sourceSelect = all.find(item => item.dataset?.dashboardEvidenceSourceSelect);
+  const baseline = all.find(item => item.dataset?.dashboardEvidenceCompare === 'baseline');
+  const target = all.find(item => item.dataset?.dashboardEvidenceCompare === 'target');
+  assert.ok(sourceSelect && baseline && target);
+  assert.equal(sourceSelect.getAttribute('aria-label'), '筛选测活来源类型');
+  assert.equal(sourceSelect.children[0].value, '');
+
+  sourceSelect.value = 'manual';
+  sourceSelect.events.change();
+  baseline.value = baselineDay;
+  target.value = targetDay;
+  target.events.change();
+  let output = walk(root);
+  assert.match(output, /手动添加：完整 UTC 日有样本/);
+  assert.match(output, /1 \/ 2 个节点有样本/);
+  const comparisonTitle = allElements(root).find(item => item.id === 'panel-dashboard-v2-evidence-comparison-title');
+  assert.match(comparisonTitle.textContent, /手动添加/);
+
+  const jsonButton = allElements(root).find(item => item.dataset?.dashboardEvidenceExport === 'json');
+  jsonButton.events.click();
+  const report = JSON.parse(downloads[0].parts.join(''));
+  assert.equal(report.schema, 'subhub.dashboard-evidence-comparison.v2');
+  assert.equal(report.source_type, 'manual');
+  assert.equal(report.comparison.baseline.source_type, 'manual');
+  assert.equal(report.comparison.baseline.loaded_node_count, 2);
+  assert.equal(report.comparison.baseline.failure_rate_percent, 100);
+  assert.equal(report.comparison.delta_target_minus_baseline.node_coverage_percentage_points, 50);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_|untrusted-origin-secret|node_id|account_id/);
+  allElements(root).find(item => item.dataset?.dashboardEvidenceExport === 'csv').events.click();
+  const csv = downloads[1].parts.join('');
+  assert.match(csv, /"source_type","manual","manual",""/);
+  assert.match(csv, /"loaded_node_count","2","2","0"/);
+  assert.doesNotMatch(csv, /PRIVATE_|untrusted-origin-secret/);
+
+  const textSource = allElements(root).find(item => item.dataset?.dashboardEvidenceSource === 'text');
+  textSource.events.click();
+  assert.equal(sourceSelect.value, 'text');
+  assert.match(walk(root), /粘贴导入：完整 UTC 日有样本/);
+  assert.match(comparisonTitle.textContent, /粘贴导入/);
+  assert.equal(textSource.getAttribute('aria-pressed'), 'true');
+  assert.equal(allElements(root).find(item => item.dataset?.dashboardEvidenceSource === '').getAttribute('aria-pressed'), 'false');
+  const trend = allElements(root).find(item => item.className === 'panel-dashboard-v2-trend');
+  assert.equal(trend.children.find(item => item.dataset.dashboardEvidenceDay === targetDay).children[1].textContent, '2 / 2 · 100%');
+  assert.doesNotMatch(walk(root), /PRIVATE_|untrusted-origin-secret/);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_|untrusted-origin-secret/);
+});
+
+test('source comparison exports keep missing-day coverage unknown, not zero', () => {
+  const downloads = [];
+  const browser = {
+    Blob: class { constructor(parts, options) { this.parts = parts; this.options = options; } },
+    URL: { createObjectURL(blob) { downloads.push(blob); return 'blob:missing-source'; }, revokeObjectURL() {} },
+    setTimeout(callback) { callback(); },
+  };
+  const api = fixture(() => 'zh-CN', new Map(), null, now, browser);
+  api.bind({ authorized: () => true, getNodes: () => [{ source: 'manual', id: 'PRIVATE_EMPTY' }], getSubs: () => [] });
+  const root = api.mount(new Element());
+  const controls = allElements(root);
+  const sourceSelect = controls.find(item => item.dataset?.dashboardEvidenceSourceSelect);
+  sourceSelect.value = 'manual';
+  sourceSelect.events.change();
+  const baseline = controls.find(item => item.dataset?.dashboardEvidenceCompare === 'baseline');
+  const target = controls.find(item => item.dataset?.dashboardEvidenceCompare === 'target');
+  baseline.value = utcDay(-3);
+  target.value = utcDay(-2);
+  target.events.change();
+  assert.match(walk(root), /缺测不按 0 计算/);
+  controls.find(item => item.dataset?.dashboardEvidenceExport === 'json').events.click();
+  const report = JSON.parse(downloads[0].parts.join(''));
+  assert.equal(report.comparison.baseline.sample_status, 'no_samples');
+  assert.equal(report.comparison.baseline.measured_nodes, null);
+  assert.equal(report.comparison.baseline.node_coverage_percent, null);
+  assert.equal(report.comparison.delta_target_minus_baseline, null);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_EMPTY/);
+});
+
 test('dashboard complete-day comparison handles coverage, missing evidence and accessible controls', () => {
   const api = fixture(() => 'zh-CN', new Map(), null, now); const parent = new Element();
   const baseDay = utcDay(-3), targetDay = utcDay(-2);
@@ -1482,7 +1609,8 @@ test('dashboard exports bounded aggregate day comparisons and refuses an unautho
   assert.equal(jsonButton.events.click(), true);
   assert.equal(downloads[0].options.type, 'application/json;charset=utf-8');
   const report = JSON.parse(downloads[0].parts.join(''));
-  assert.equal(report.schema, 'subhub.dashboard-evidence-comparison.v1');
+  assert.equal(report.schema, 'subhub.dashboard-evidence-comparison.v2');
+  assert.equal(report.source_type, 'all');
   assert.equal(report.comparison.baseline.failure_rate_percent, 100);
   assert.equal(report.comparison.target.failure_rate_percent, 0);
   assert.equal(report.comparison.target.sample_status, 'sampled');

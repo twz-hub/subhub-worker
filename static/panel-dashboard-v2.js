@@ -1459,12 +1459,18 @@
     const clock = finite(now) && now > 0 ? now : Date.now();
     const list = bounded(nodes, 5000), subscriptions = bounded(sources, 100);
     const today = Math.floor(clock / DAY) * DAY;
-    const recentTrend = Array.from({ length: 7 }, (_, index) => ({
-      day: new Date(today - (6 - index) * DAY).toISOString().slice(0, 10),
-      samples: 0, failures: 0, measuredNodes: 0, sparseNodes: 0, steadyNodes: 0, denseNodes: 0, maxSamplesPerNode: 0,
+    const sourceKeys = [...Object.keys(origins), 'other'];
+    const newEvidenceDay = day => ({
+      day, samples: 0, failures: 0, measuredNodes: 0, sparseNodes: 0, steadyNodes: 0, denseNodes: 0, maxSamplesPerNode: 0,
       medianSamplesPerNode: null, meanSamplesPerNode: null,
-    }));
+    });
+    const recentTrend = Array.from({ length: 7 }, (_, index) => newEvidenceDay(
+      new Date(today - (6 - index) * DAY).toISOString().slice(0, 10)));
+    const recentTrendBySource = Object.fromEntries(sourceKeys.map(source => [
+      source, recentTrend.map(day => newEvidenceDay(day.day)),
+    ]));
     const sampleCountsByDay = recentTrend.map(() => []);
+    const sampleCountsBySourceDay = Object.fromEntries(sourceKeys.map(source => [source, recentTrend.map(() => [])]));
     const distribution = Object.fromEntries(grades.map(grade => [grade, 0]));
     const originCounts = new Map();
     let alive = 0, dead = 0, stale = 0, scoreTotal = 0, scored = 0, sourceFresh = 0, sourceStale = 0;
@@ -1477,6 +1483,9 @@
       if (finite(result.score) && result.score >= 0 && result.score <= 100) { scored++; scoreTotal += result.score; }
       const freshnessMissing = result.grade === 'unknown' || (Array.isArray(result.deductions) && result.deductions.some(item => item && (item.code === 'freshness' || item.code === 'freshness_missing')));
       if (freshnessMissing) stale++;
+      const source = Object.hasOwn(origins, node.source) ? node.source : 'other';
+      const sourceTrend = recentTrendBySource[source];
+      const sourceSamplesByDay = Array(recentTrend.length).fill(0);
       const nodeSamplesByDay = Array(recentTrend.length).fill(0);
       for (const entry of (Array.isArray(node.history) ? node.history : []).slice(-14)) {
         if (!record(entry) || ![0, 1].includes(entry.ok) || ['dns', 'udp_unsupported', 'platform_restricted'].includes(entry.reason)) continue;
@@ -1486,6 +1495,9 @@
         recentTrend[index].samples++;
         nodeSamplesByDay[index]++;
         if (entry.ok === 0) recentTrend[index].failures++;
+        sourceTrend[index].samples++;
+        sourceSamplesByDay[index]++;
+        if (entry.ok === 0) sourceTrend[index].failures++;
       }
       nodeSamplesByDay.forEach((samples, index) => {
         if (!samples) return;
@@ -1497,7 +1509,16 @@
         else if (samples <= 5) day.steadyNodes++;
         else day.denseNodes++;
       });
-      const source = Object.hasOwn(origins, node.source) ? node.source : 'other';
+      sourceSamplesByDay.forEach((samples, index) => {
+        if (!samples) return;
+        const day = sourceTrend[index];
+        day.measuredNodes++;
+        day.maxSamplesPerNode = Math.max(day.maxSamplesPerNode, samples);
+        sampleCountsBySourceDay[source][index].push(samples);
+        if (samples <= 2) day.sparseNodes++;
+        else if (samples <= 5) day.steadyNodes++;
+        else day.denseNodes++;
+      });
       originCounts.set(source, (originCounts.get(source) || 0) + 1);
     }
     for (const source of subscriptions) {
@@ -1513,14 +1534,16 @@
         if (remaining !== null) remaining = integer(remaining + available) ? remaining + available : null;
       }
     }
-    recentTrend.forEach((day, index) => {
-      const counts = sampleCountsByDay[index].sort((left, right) => left - right);
+    const finalizeTrend = (trend, samplesByDay) => trend.forEach((day, index) => {
+      const counts = samplesByDay[index].sort((left, right) => left - right);
       if (!counts.length) return;
       const middle = Math.floor(counts.length / 2);
       day.medianSamplesPerNode = counts.length % 2 ? counts[middle]
         : Math.round((counts[middle - 1] + counts[middle]) / 2 * 10) / 10;
       day.meanSamplesPerNode = Math.round(day.samples / counts.length * 10) / 10;
     });
+    finalizeTrend(recentTrend, sampleCountsByDay);
+    for (const source of sourceKeys) finalizeTrend(recentTrendBySource[source], sampleCountsBySourceDay[source]);
     const availability = alive + dead ? Math.round(alive / (alive + dead) * 1000) / 10 : null;
     const recentEvidence = {
       days: recentTrend.length,
@@ -1539,7 +1562,7 @@
       failures: latestCompleteDay.failures,
       failureRate: latestCompleteDay.samples ? Math.round(latestCompleteDay.failures / latestCompleteDay.samples * 1000) / 10 : null,
     };
-    return { total: list.length, alive, dead, unknown: list.length - alive - dead, availability, stale, distribution, recentTrend, recentEvidence,
+    return { total: list.length, alive, dead, unknown: list.length - alive - dead, availability, stale, distribution, recentTrend, recentTrendBySource, recentEvidence,
       latestCompleteEvidence,
       nodesLoaded: Array.isArray(nodes), sourcesLoaded: Array.isArray(sources),
       nodesTruncated: Array.isArray(nodes) && nodes.length > 5000, sourcesTruncated: Array.isArray(sources) && sources.length > 100,
@@ -1582,6 +1605,37 @@
     return section;
   }
 
+  function evidenceSourceLabel(source) {
+    if (!source) return text('全部来源类型', 'All source types');
+    return label(Object.hasOwn(origins, source) ? origins[source] : ['其他来源', 'Other']);
+  }
+  function evidenceSourceKey(data, source) {
+    return source && data.origins.some(item => item.key === source) ? source : '';
+  }
+  function evidenceSeries(data, source) {
+    return source ? data.recentTrendBySource?.[source] || [] : data.recentTrend;
+  }
+  function evidenceNodeCount(data, source) {
+    if (!source) return data.total;
+    return data.origins.find(item => item.key === source)?.count || 0;
+  }
+  function summarizeEvidence(data, source) {
+    const series = evidenceSeries(data, source);
+    const partial = series.at(-1) || { samples: 0, failures: 0 };
+    const complete = series.slice(0, -1);
+    const samples = series.reduce((total, day) => total + day.samples, 0);
+    const failures = series.reduce((total, day) => total + day.failures, 0);
+    return {
+      days: series.length,
+      completeDays: complete.filter(day => day.samples > 0).length,
+      sampledDays: series.filter(day => day.samples > 0).length,
+      samples,
+      failures,
+      partialSamples: partial.samples,
+      partialFailures: partial.failures,
+      failureRate: samples ? Math.round(failures / samples * 1000) / 10 : null,
+    };
+  }
   function evidenceDayText(day, total) {
     if (!day.samples) return text('无有效 TCP 样本', 'No valid TCP samples');
     return text(
@@ -1590,17 +1644,109 @@
     );
   }
 
-  function renderEvidenceComparison(data) {
-    const days = data.recentTrend.slice(0, -1);
+  function evidenceMatrixCell(day, nodeCount) {
+    if (!day?.samples) return text('无样本', 'No samples');
+    const coverage = nodeCount ? `${day.measuredNodes} / ${nodeCount}` : text('未知覆盖', 'Unknown coverage');
+    return `${coverage} · ${percentage(day.failures, day.samples)} · ${day.samples} ${text('个样本', 'samples')}`;
+  }
+
+  function renderEvidenceSourceMatrix(data, sourceSelect, selectSource) {
+    const section = create('section', undefined, 'panel-dashboard-v2-evidence-source-matrix');
+    const title = create('h4', text('来源类型 × 完整日覆盖', 'Source type × complete-day coverage'));
+    title.id = 'panel-dashboard-v2-evidence-source-matrix-title';
+    section.setAttribute('aria-labelledby', title.id);
+    section.appendChild(title);
+    section.appendChild(create('p', text(
+      '按节点当前来源类型归组，不代表历史探测时的来源；每格依次显示有样本节点 / 已加载节点、失败占比与样本数。缺测保留为无样本，不当作零失败。',
+      'Groups by each node’s current source category, not the source at probe time. Cells show sampled / loaded nodes, failure share and sample count. Missing evidence stays “No samples”, not zero failures.'
+    ), 'panel-dashboard-v2-evidence-source-note'));
+
+    const completeDays = data.recentTrend.slice(0, -1);
+    const host = create('div', undefined, 'panel-dashboard-v2-evidence-source-table-host');
+    const table = create('table', undefined, 'panel-dashboard-v2-evidence-source-table');
+    const caption = create('caption', text('仅显示最近六个已结束 UTC 日；选择一行可筛选趋势与对比。', 'Shows only the last six completed UTC days; choose a row to filter the trend and comparison.'));
+    table.appendChild(caption);
+    const head = create('thead');
+    const header = create('tr');
+    const sourceHeader = create('th', text('来源类型', 'Source type'));
+    sourceHeader.setAttribute('scope', 'col');
+    const countHeader = create('th', text('已加载节点', 'Loaded nodes'));
+    countHeader.setAttribute('scope', 'col');
+    header.append(sourceHeader, countHeader);
+    for (const day of completeDays) {
+      const dayHeader = create('th', day.day);
+      dayHeader.setAttribute('scope', 'col');
+      header.appendChild(dayHeader);
+    }
+    head.appendChild(header);
+    table.appendChild(head);
+
+    const body = create('tbody');
+    const groups = [{ key: '', count: data.total, series: data.recentTrend }, ...data.origins.map(origin => ({
+      key: origin.key,
+      count: origin.count,
+      series: data.recentTrendBySource?.[origin.key] || [],
+    }))];
+    const sourceButtons = [];
+    const updateSelection = () => {
+      const selected = evidenceSourceKey(data, sourceSelect.value || '');
+      for (const button of sourceButtons) button.setAttribute('aria-pressed', String(button.dataset.dashboardEvidenceSource === selected));
+    };
+    for (const group of groups) {
+      const row = create('tr');
+      const labelCell = create('th');
+      labelCell.setAttribute('scope', 'row');
+      const select = create('button', evidenceSourceLabel(group.key), 'panel-dashboard-v2-evidence-source-select');
+      select.type = 'button';
+      select.dataset.dashboardEvidenceSource = group.key;
+      select.setAttribute('aria-pressed', 'false');
+      select.addEventListener('click', () => {
+        sourceSelect.value = group.key;
+        selectSource(group.key);
+      });
+      sourceButtons.push(select);
+      labelCell.appendChild(select);
+      const countCell = create('td', group.count ? String(group.count) : text('无节点', 'No nodes'));
+      row.append(labelCell, countCell);
+      for (const day of completeDays) {
+        const scopedDay = group.series.find(item => item.day === day.day);
+        const cell = create('td', evidenceMatrixCell(scopedDay, group.count));
+        if (scopedDay?.samples) {
+          cell.setAttribute('aria-label', text(
+            `${evidenceSourceLabel(group.key)}，${day.day}：${scopedDay.measuredNodes} / ${group.count} 个节点有样本，失败占比 ${percentage(scopedDay.failures, scopedDay.samples)}，${scopedDay.samples} 个样本`,
+            `${evidenceSourceLabel(group.key)}, ${day.day}: ${scopedDay.measuredNodes} / ${group.count} nodes sampled, ${percentage(scopedDay.failures, scopedDay.samples)} failure share, ${scopedDay.samples} samples`
+          ));
+        } else {
+          cell.setAttribute('aria-label', text(
+            `${evidenceSourceLabel(group.key)}，${day.day}：无有效样本`,
+            `${evidenceSourceLabel(group.key)}, ${day.day}: no valid samples`
+          ));
+        }
+        row.appendChild(cell);
+      }
+      body.appendChild(row);
+    }
+    table.appendChild(body);
+    host.appendChild(table);
+    section.appendChild(host);
+    updateSelection();
+    return { section, updateSelection };
+  }
+
+  function renderEvidenceComparison(data, sourceSelect) {
+    const completeDays = data.recentTrend.slice(0, -1).map(day => day.day);
     const ownerEpoch = dependencies.epoch?.();
+    const currentSource = () => evidenceSourceKey(data, sourceSelect.value || '');
+    const findDay = day => evidenceSeries(data, currentSource()).find(item => item.day === day);
+    const currentNodeCount = () => evidenceNodeCount(data, currentSource());
     const section = create('section', undefined, 'panel-dashboard-v2-evidence-comparison');
     const title = create('h4', text('完整 UTC 日对比', 'Compare complete UTC days'));
     title.id = 'panel-dashboard-v2-evidence-comparison-title';
     section.setAttribute('aria-labelledby', title.id);
     section.appendChild(title);
     section.appendChild(create('p', text(
-      '选择两个已结束日期；对比只使用当前已加载节点末尾 14 条历史中的有效 TCP 样本，不补零、不推断原因。',
-      'Choose two completed days. Comparison uses only valid TCP samples in the last 14 history entries per currently loaded node; missing evidence is not filled with zero and does not imply cause.'
+      '选择两个已结束日期；可按来源类型缩小范围。对比使用当前类型节点末尾 14 条历史中的有效 TCP 样本，不补零、不推断原因。',
+      'Choose two completed days and optionally scope them by source type. Comparison uses valid TCP samples in the last 14 history entries of currently loaded nodes in that type; missing evidence is not filled with zero and does not imply cause.'
     )));
 
     const controls = create('div', undefined, 'panel-dashboard-v2-evidence-comparison-controls');
@@ -1610,11 +1756,9 @@
       const select = create('select');
       select.dataset.dashboardEvidenceCompare = kind;
       select.setAttribute('aria-label', text(caption, englishCaption));
-      for (const day of days) {
-        const option = create('option', day.day + ' · ' + (day.samples
-          ? text(day.samples + ' 个样本', day.samples + ' samples')
-          : text('无样本', 'no samples')));
-        option.value = day.day;
+      for (const day of completeDays) {
+        const option = create('option');
+        option.value = day;
         select.appendChild(option);
       }
       field.appendChild(select);
@@ -1623,8 +1767,8 @@
     };
     const baseline = createDaySelect('baseline', '基准日', 'Baseline day');
     const target = createDaySelect('target', '目标日', 'Comparison day');
-    baseline.value = days.at(-2)?.day || days[0]?.day || '';
-    target.value = days.at(-1)?.day || days[0]?.day || '';
+    baseline.value = completeDays.at(-2) || completeDays[0] || '';
+    target.value = completeDays.at(-1) || completeDays[0] || '';
     section.appendChild(controls);
 
     const status = create('p', undefined, 'panel-dashboard-v2-evidence-comparison-status');
@@ -1645,8 +1789,8 @@
     section.appendChild(tableHost);
 
     const exportComparison = format => {
-      const before = days.find(day => day.day === baseline.value);
-      const after = days.find(day => day.day === target.value);
+      const before = findDay(baseline.value);
+      const after = findDay(target.value);
       if (dependencies.authorized?.() !== true || (ownerEpoch !== undefined && dependencies.epoch?.() !== ownerEpoch)) {
         status.textContent = text('登录状态已变化；未生成报告。', 'Authorization changed; no report was created.');
         return false;
@@ -1657,13 +1801,14 @@
       }
       const daily = day => ({
         day_utc: day.day,
+        source_type: currentSource() || 'all',
         sample_status: day.samples ? 'sampled' : 'no_samples',
         samples: day.samples,
         failures: day.samples ? day.failures : null,
         failure_rate_percent: day.samples ? Math.round(day.failures / day.samples * 1000) / 10 : null,
         measured_nodes: day.samples ? day.measuredNodes : null,
-        loaded_node_count: data.total,
-        node_coverage_percent: data.total ? Math.round(day.measuredNodes / data.total * 1000) / 10 : null,
+        loaded_node_count: currentNodeCount(),
+        node_coverage_percent: day.samples && currentNodeCount() ? Math.round(day.measuredNodes / currentNodeCount() * 1000) / 10 : null,
         nodes_with_1_to_2_samples: day.samples ? day.sparseNodes : null,
         nodes_with_3_to_5_samples: day.samples ? day.steadyNodes : null,
         nodes_with_6_or_more_samples: day.samples ? day.denseNodes : null,
@@ -1676,8 +1821,8 @@
         failures: after.failures - before.failures,
         failure_rate_percentage_points: Math.round((after.failures / after.samples - before.failures / before.samples) * 1000) / 10,
         measured_nodes: after.measuredNodes - before.measuredNodes,
-        node_coverage_percentage_points: data.total
-          ? Math.round((after.measuredNodes - before.measuredNodes) / data.total * 1000) / 10
+        node_coverage_percentage_points: currentNodeCount()
+          ? Math.round((after.measuredNodes - before.measuredNodes) / currentNodeCount() * 1000) / 10
           : null,
         nodes_with_1_to_2_samples: after.sparseNodes - before.sparseNodes,
         nodes_with_3_to_5_samples: after.steadyNodes - before.steadyNodes,
@@ -1687,10 +1832,11 @@
         median_samples_per_measured_node: Math.round((after.medianSamplesPerNode - before.medianSamplesPerNode) * 10) / 10,
       } : null;
       const report = {
-        schema: 'subhub.dashboard-evidence-comparison.v1',
-        version: 1,
+        schema: 'subhub.dashboard-evidence-comparison.v2',
+        version: 2,
         exported_at_utc: new Date().toISOString(),
-        scope: 'current loaded nodes; last 14 history entries per node; valid TCP samples only; no node or account identifiers',
+        scope: 'current loaded nodes by current source category; last 14 history entries per node; valid TCP samples only; no node, original source, or account identifiers',
+        source_type: currentSource() || 'all',
         comparison: { baseline: daily(before), target: daily(after), delta_target_minus_baseline: delta },
       };
       const csvRows = [
@@ -1698,12 +1844,13 @@
         ['day_utc', before.day, after.day, ''],
         ['sample_status', daily(before).sample_status, daily(after).sample_status, ''],
         ['samples', before.samples, after.samples, delta?.samples],
+        ['source_type', currentSource() || 'all', currentSource() || 'all', ''],
         ['failures', before.samples ? before.failures : null, after.samples ? after.failures : null, delta?.failures],
         ['failure_rate_percent', daily(before).failure_rate_percent, daily(after).failure_rate_percent, delta?.failure_rate_percentage_points],
         ['measured_nodes', daily(before).measured_nodes, daily(after).measured_nodes, delta?.measured_nodes],
-        ['loaded_node_count', data.total, data.total, 0],
-        ['node_coverage_percent', daily(before).measured_nodes === null ? null : Math.round(before.measuredNodes / Math.max(1, data.total) * 1000) / 10,
-          daily(after).measured_nodes === null ? null : Math.round(after.measuredNodes / Math.max(1, data.total) * 1000) / 10, delta?.node_coverage_percentage_points],
+        ['loaded_node_count', currentNodeCount(), currentNodeCount(), 0],
+        ['node_coverage_percent', daily(before).node_coverage_percent,
+          daily(after).node_coverage_percent, delta?.node_coverage_percentage_points],
         ['nodes_with_1_to_2_samples', daily(before).nodes_with_1_to_2_samples, daily(after).nodes_with_1_to_2_samples, delta?.nodes_with_1_to_2_samples],
         ['nodes_with_3_to_5_samples', daily(before).nodes_with_3_to_5_samples, daily(after).nodes_with_3_to_5_samples, delta?.nodes_with_3_to_5_samples],
         ['nodes_with_6_or_more_samples', daily(before).nodes_with_6_or_more_samples, daily(after).nodes_with_6_or_more_samples, delta?.nodes_with_6_or_more_samples],
@@ -1748,8 +1895,8 @@
     };
 
     const renderComparison = () => {
-      const before = days.find(day => day.day === baseline.value);
-      const after = days.find(day => day.day === target.value);
+      const before = findDay(baseline.value);
+      const after = findDay(target.value);
       tableHost.replaceChildren();
       if (!before || !after) {
         status.textContent = text('日期选择已过期；请重新选择完整 UTC 日。', 'The selected day is no longer available; choose complete UTC days again.');
@@ -1806,9 +1953,9 @@
           `1–2 ${signed(after.sparseNodes - before.sparseNodes)} · 3–5 ${signed(after.steadyNodes - before.steadyNodes)} · 6+ ${signed(after.denseNodes - before.denseNodes)}`)
         : text('不可比较', 'Not comparable');
       const rows = [
-        [text('失败与样本', 'Failures / samples'), evidenceDayText(before, data.total), evidenceDayText(after, data.total), numericDelta(before.samples, after.samples)],
+        [text('失败与样本', 'Failures / samples'), evidenceDayText(before, currentNodeCount()), evidenceDayText(after, currentNodeCount()), numericDelta(before.samples, after.samples)],
         [text('失败比例', 'Failure share'), before.samples ? percentage(before.failures, before.samples) : text('未知', 'Unknown'), after.samples ? percentage(after.failures, after.samples) : text('未知', 'Unknown'), rateDelta],
-        [text('有样本节点', 'Nodes with samples'), before.samples ? `${before.measuredNodes} / ${data.total}` : text('未知', 'Unknown'), after.samples ? `${after.measuredNodes} / ${data.total}` : text('未知', 'Unknown'), numericDelta(before.measuredNodes, after.measuredNodes)],
+        [text('有样本节点', 'Nodes with samples'), before.samples && currentNodeCount() ? `${before.measuredNodes} / ${currentNodeCount()}` : text('未知', 'Unknown'), after.samples && currentNodeCount() ? `${after.measuredNodes} / ${currentNodeCount()}` : text('未知', 'Unknown'), numericDelta(before.measuredNodes, after.measuredNodes)],
         [text('按节点样本密度', 'Per-node sample density'), density(before), density(after), densityDelta],
         [text('单节点最多样本', 'Most samples for one node'), before.samples ? String(before.maxSamplesPerNode) : text('未知', 'Unknown'), after.samples ? String(after.maxSamplesPerNode) : text('未知', 'Unknown'), numericDelta(before.maxSamplesPerNode, after.maxSamplesPerNode)],
         [text('每个有样本节点的均值 / 中位数', 'Mean / median samples per measured node'),
@@ -1831,32 +1978,59 @@
     target.addEventListener('change', renderComparison);
     exportJson.addEventListener('click', () => exportComparison('json'));
     exportCsv.addEventListener('click', () => exportComparison('csv'));
-    renderComparison();
-    return section;
+    const refreshSource = () => {
+      const series = evidenceSeries(data, currentSource());
+      for (const select of [baseline, target]) {
+        for (const option of select.children) {
+          const day = series.find(item => item.day === option.value);
+          if (day) option.textContent = `${day.day} · ${day.samples
+            ? text(day.samples + ' 个样本', day.samples + ' samples')
+            : text('无样本', 'no samples')}`;
+        }
+      }
+      const sourceCaption = currentSource() ? ` · ${evidenceSourceLabel(currentSource())}` : '';
+      title.textContent = text('完整 UTC 日对比', 'Compare complete UTC days') + sourceCaption;
+      renderComparison();
+    };
+    refreshSource();
+    return { section, refreshSource };
   }
 
   function renderEvidence(data) {
     const section = create('section', undefined, 'panel-dashboard-v2-details');
     section.appendChild(create('h3', text('最近 7 个 UTC 日的测活证据', 'Probe evidence over the last 7 UTC days')));
-    section.appendChild(create('p', text('每节点最多取末尾 14 条 TCP 历史；排除 DNS、UDP、平台跳过及未来记录。柱条为失败样本占比，非 SLA；今天尚未结束。', 'Uses at most the last 14 TCP history entries per node; excludes DNS, UDP, platform skips and future records. Bars show the failed sample share, not SLA; today is incomplete.')));
-    const evidence = data.recentEvidence;
     section.appendChild(create('p', text(
-      '完整 UTC 日有样本：' + evidence.completeDays + ' / ' + (evidence.days - 1) + ' · 7 日有效样本：' + evidence.samples + ' · 失败：' + evidence.failures + ' · 今日部分日：' + evidence.partialSamples + ' 个样本（失败 ' + evidence.partialFailures + '）',
-      'Complete UTC days with samples: ' + evidence.completeDays + ' / ' + (evidence.days - 1) + ' · Valid samples over 7 days: ' + evidence.samples + ' · Failures: ' + evidence.failures + ' · Today partial day: ' + evidence.partialSamples + ' samples (' + evidence.partialFailures + ' failures)'
-    ), 'panel-dashboard-v2-evidence-summary'));
-    const latest = data.latestCompleteEvidence;
-    const latestSummary = latest.failureRate === null
-      ? text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + text('：无有效样本。', ': no valid samples.')
-      : text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + text('：', ': ') + latest.failures + ' / ' + latest.samples + text(' 次失败 · ', ' failures · ') + percentage(latest.failures, latest.samples) + text('。', '.');
-    section.appendChild(create('p', latestSummary, 'panel-dashboard-v2-latest-complete'));
-    const observed = data.recentTrend.filter(day => day.samples > 0);
-    const peak = observed.length ? observed.reduce((highest, day) => day.failures / day.samples > highest.failures / highest.samples ? day : highest) : null;
-    const peakSummary = !peak
-      ? text('所选窗口内没有有效测活样本。', 'No valid probe samples in the selected window.')
-      : evidence.failures === 0
-        ? text('有样本日期均未记录失败。', 'No failures were recorded on sampled days.')
-        : text('样本日失败比例最高：', 'Highest sampled-day failure share: ') + peak.day + ' · ' + peak.failures + ' / ' + peak.samples + ' · ' + percentage(peak.failures, peak.samples) + text('；样本有限，不代表 SLA。', '. Limited samples, not an SLA.');
-    section.appendChild(create('p', peakSummary, 'panel-dashboard-v2-peak-summary'));
+      '每节点最多取末尾 14 条 TCP 历史；排除 DNS、UDP、平台跳过及未来记录。可按当前来源类型筛选；柱条为失败样本占比，非 SLA；今天尚未结束。',
+      'Uses at most the last 14 TCP history entries per node; excludes DNS, UDP, platform skips and future records. Filter by current source category; bars show failed sample share, not SLA; today is incomplete.'
+    )));
+
+    const sourceControls = create('div', undefined, 'panel-dashboard-v2-trend-controls');
+    const sourceLabel = create('label');
+    sourceLabel.appendChild(create('span', text('来源范围', 'Source scope')));
+    const sourceSelect = create('select');
+    sourceSelect.dataset.dashboardEvidenceSourceSelect = 'true';
+    sourceSelect.setAttribute('aria-label', text('筛选测活来源类型', 'Filter probe evidence by source type'));
+    const allSources = create('option', evidenceSourceLabel(''));
+    allSources.value = '';
+    sourceSelect.appendChild(allSources);
+    for (const source of data.origins) {
+      const option = create('option', `${evidenceSourceLabel(source.key)} · ${source.count}`);
+      option.value = source.key;
+      sourceSelect.appendChild(option);
+    }
+    sourceLabel.appendChild(sourceSelect);
+    sourceControls.appendChild(sourceLabel);
+    section.appendChild(sourceControls);
+
+    const summary = create('p', undefined, 'panel-dashboard-v2-evidence-summary');
+    const latestSummary = create('p', undefined, 'panel-dashboard-v2-latest-complete');
+    const peakSummary = create('p', undefined, 'panel-dashboard-v2-peak-summary');
+    const scopeStatus = create('p', undefined, 'panel-dashboard-v2-evidence-scope-status');
+    scopeStatus.setAttribute('role', 'status');
+    scopeStatus.setAttribute('aria-live', 'polite');
+    scopeStatus.setAttribute('aria-atomic', 'true');
+    section.append(summary, latestSummary, peakSummary, scopeStatus);
+
     const controls = create('div', undefined, 'panel-dashboard-v2-trend-controls');
     const metricLabel = create('label', text('图表指标', 'Chart metric'));
     const metricSelect = create('select'); metricSelect.setAttribute('aria-label', text('选择趋势图指标', 'Choose trend chart metric'));
@@ -1867,49 +2041,101 @@
     const hint = create('span', text('点击日期查看该日样本详情；可切换失败比例、样本数量或节点覆盖。', 'Select a day to inspect its sample details; switch between failure share, sample count or node coverage.'), 'panel-dashboard-v2-trend-hint'); controls.appendChild(hint);
     section.appendChild(controls);
     const list = create('ul', undefined, 'panel-dashboard-v2-trend');
-    const renderTrendRows = metric => {
-      [...list.children].forEach((item, index) => {
-        const day = data.recentTrend[index];
+    const renderTrendRows = (metric, source) => {
+      const series = evidenceSeries(data, source);
+      const nodeCount = evidenceNodeCount(data, source);
+      list.replaceChildren();
+      for (const [index, day] of series.entries()) {
+        const item = create('li');
+        item.dataset.dashboardEvidenceDay = day.day;
         const value = metric === 'samples'
           ? (day.samples ? Math.min(100, day.samples) : 0)
           : metric === 'nodes'
-            ? (data.total ? day.measuredNodes / data.total * 100 : 0)
+            ? (nodeCount ? day.measuredNodes / nodeCount * 100 : 0)
             : (day.samples ? day.failures / day.samples * 100 : 0);
         const labelValue = metric === 'samples'
           ? text(day.samples + ' 个样本', day.samples + ' samples')
           : metric === 'nodes'
-            ? text(`${day.measuredNodes} / ${data.total} 个节点`, `${day.measuredNodes} / ${data.total} nodes`)
+            ? day.samples ? text(`${day.measuredNodes} / ${nodeCount} 个节点`, `${day.measuredNodes} / ${nodeCount} nodes`)
+              : text('无样本', 'No samples')
             : day.samples ? day.failures + ' / ' + day.samples + ' · ' + percentage(day.failures, day.samples) : text('无样本', 'No samples');
-        const strong = item.querySelector?.('strong'); if (strong) strong.textContent = labelValue;
-        const bar = item.querySelector?.('.panel-dashboard-v2-failure'); if (bar) bar.style.width = value + '%';
+        item.append(create('span', day.day), create('strong', labelValue));
+        const track = create('div', undefined, 'panel-dashboard-v2-track');
+        track.setAttribute('aria-hidden', 'true');
+        const bar = create('div', undefined, 'panel-dashboard-v2-failure');
+        bar.style.width = value + '%';
+        track.appendChild(bar);
+        item.appendChild(track);
+
+        const detail = create('div', undefined, 'panel-dashboard-v2-trend-detail');
+        detail.id = 'panel-dashboard-v2-trend-detail-' + index;
+        detail.hidden = true;
+        detail.appendChild(create('p', day.samples
+          ? text('失败 ' + day.failures + ' 次，共 ' + day.samples + ' 次有效 TCP 样本。', day.failures + ' failures across ' + day.samples + ' valid TCP samples.')
+          : text('该日没有有效 TCP 样本；不能解释为零失败。', 'No valid TCP samples; this is not zero failures.')));
+        detail.appendChild(create('p', day.samples
+          ? text(`有样本节点 ${day.measuredNodes} / ${nodeCount}；每节点样本 1–2 次：${day.sparseNodes}，3–5 次：${day.steadyNodes}，6 次以上：${day.denseNodes}；单节点最多 ${day.maxSamplesPerNode} 次；有样本节点均值 / 中位数 ${day.meanSamplesPerNode} / ${day.medianSamplesPerNode}。`,
+            `${day.measuredNodes} / ${nodeCount} loaded nodes sampled; per-node samples 1–2: ${day.sparseNodes}, 3–5: ${day.steadyNodes}, 6+: ${day.denseNodes}; maximum ${day.maxSamplesPerNode}; mean / median ${day.meanSamplesPerNode} / ${day.medianSamplesPerNode} per measured node.`)
+          : text(`已加载 ${nodeCount} 个节点中没有节点有有效样本。`, `No loaded nodes had valid samples out of ${nodeCount}.`)));
+        detail.appendChild(create('p', text('按每个节点末尾最多 14 条记录统计；样本密度用于描述覆盖，不是可靠性等级。', 'Uses up to the last 14 entries per node. Sample density describes coverage, not a reliability grade.')));
+        const toggle = create('button', text('查看详情', 'View details'), 'btn btn-ghost btn-sm');
+        toggle.type = 'button';
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.setAttribute('aria-controls', detail.id);
+        toggle.addEventListener('click', () => {
+          detail.hidden = !detail.hidden;
+          toggle.setAttribute('aria-expanded', String(!detail.hidden));
+          toggle.textContent = detail.hidden ? text('查看详情', 'View details') : text('收起详情', 'Hide details');
+        });
         item.setAttribute('aria-label', day.day + ' ' + labelValue);
-      });
+        item.append(toggle, detail);
+        list.appendChild(item);
+      }
     };
-    for (const [index, day] of data.recentTrend.entries()) {
-      const item = create('li');
-      item.append(create('span', day.day), create('strong', day.samples ? day.failures + ' / ' + day.samples + ' · ' + percentage(day.failures, day.samples) : text('无样本', 'No samples')));
-      const track = create('div', undefined, 'panel-dashboard-v2-track'); track.setAttribute('aria-hidden', 'true');
-      const bar = create('div', undefined, 'panel-dashboard-v2-failure'); bar.style.width = (day.samples ? day.failures / day.samples * 100 : 0) + '%';
-      track.appendChild(bar); item.appendChild(track);
-      const detail = create('div', undefined, 'panel-dashboard-v2-trend-detail');
-      detail.id = 'panel-dashboard-v2-trend-detail-' + index;
-      detail.hidden = true;
-      detail.appendChild(create('p', day.samples
-        ? text('失败 ' + day.failures + ' 次，共 ' + day.samples + ' 次有效 TCP 样本。', day.failures + ' failures across ' + day.samples + ' valid TCP samples.')
-        : text('该日没有有效 TCP 样本；不能解释为零失败。', 'No valid TCP samples; this is not zero failures.')));
-      detail.appendChild(create('p', day.samples
-        ? text(`有样本节点 ${day.measuredNodes} / ${data.total}；每节点样本 1–2 次：${day.sparseNodes}，3–5 次：${day.steadyNodes}，6 次以上：${day.denseNodes}；单节点最多 ${day.maxSamplesPerNode} 次；有样本节点均值 / 中位数 ${day.meanSamplesPerNode} / ${day.medianSamplesPerNode}。`,
-          `${day.measuredNodes} / ${data.total} loaded nodes sampled; per-node samples 1–2: ${day.sparseNodes}, 3–5: ${day.steadyNodes}, 6+: ${day.denseNodes}; maximum ${day.maxSamplesPerNode}; mean / median ${day.meanSamplesPerNode} / ${day.medianSamplesPerNode} per measured node.`)
-        : text(`已加载 ${data.total} 个节点中没有节点有有效样本。`, `No loaded nodes had valid samples out of ${data.total}.`)));
-      detail.appendChild(create('p', text('按每个节点末尾最多 14 条记录统计；样本密度用于描述覆盖，不是可靠性等级。', 'Uses up to the last 14 entries per node. Sample density describes coverage, not a reliability grade.')));
-      const toggle = create('button', text('查看详情', 'View details'), 'btn btn-ghost btn-sm'); toggle.type = 'button'; toggle.setAttribute('aria-expanded', 'false'); toggle.setAttribute('aria-controls', detail.id);
-      toggle.addEventListener('click', () => { detail.hidden = !detail.hidden; toggle.setAttribute('aria-expanded', String(!detail.hidden)); toggle.textContent = detail.hidden ? text('查看详情', 'View details') : text('收起详情', 'Hide details'); });
-      item.append(toggle, detail); list.appendChild(item);
-    }
-    metricSelect.addEventListener('change', () => renderTrendRows(metricSelect.value));
-    renderTrendRows('failure');
+    const matrix = renderEvidenceSourceMatrix(data, sourceSelect, source => {
+      sourceSelect.value = source;
+      updateSourceView();
+    });
+    section.appendChild(matrix.section);
     section.appendChild(list);
-    section.appendChild(renderEvidenceComparison(data));
+
+    let comparison = null;
+    const updateSourceView = () => {
+      const source = evidenceSourceKey(data, sourceSelect.value || '');
+      const series = evidenceSeries(data, source);
+      const evidence = summarizeEvidence(data, source);
+      const nodeCount = evidenceNodeCount(data, source);
+      const sourceCaption = source ? ` · ${evidenceSourceLabel(source)}` : '';
+      summary.textContent = text(
+        `${evidenceSourceLabel(source)}：完整 UTC 日有样本：${evidence.completeDays} / ${Math.max(0, evidence.days - 1)} · 7 日有效样本：${evidence.samples} · 失败：${evidence.failures} · 今日部分日：${evidence.partialSamples} 个样本（失败 ${evidence.partialFailures}） · 已加载节点：${nodeCount}`,
+        `${evidenceSourceLabel(source)}: completed UTC days sampled ${evidence.completeDays} / ${Math.max(0, evidence.days - 1)} · valid samples in 7 days ${evidence.samples} · failures ${evidence.failures} · today partial ${evidence.partialSamples} samples (${evidence.partialFailures} failures) · ${nodeCount} loaded nodes`
+      );
+      const latest = series.at(-2);
+      latestSummary.textContent = !latest || !latest.samples
+        ? text('最近完整 UTC 日 ', 'Latest complete UTC day ') + (latest?.day || '') + text('：无有效样本。', ': no valid samples.')
+        : text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + text('：', ': ') + latest.failures + ' / ' + latest.samples + text(' 次失败 · ', ' failures · ') + percentage(latest.failures, latest.samples) + text('。', '.');
+      const observed = series.filter(day => day.samples > 0);
+      const peak = observed.length ? observed.reduce((highest, day) => day.failures / day.samples > highest.failures / highest.samples ? day : highest) : null;
+      peakSummary.textContent = !peak
+        ? source ? text('所选来源类型在窗口内没有有效测活样本。', 'No valid probe samples for this source type in the selected window.')
+          : text('所选窗口内没有有效测活样本。', 'No valid probe samples in the selected window.')
+        : evidence.failures === 0
+          ? source ? text('所选来源类型的有样本日期均未记录失败。', 'No failures were recorded on sampled days for this source type.')
+            : text('有样本日期均未记录失败。', 'No failures were recorded on sampled days.')
+          : text('样本日失败比例最高', 'Highest sampled-day failure share') + sourceCaption + '：' + peak.day + ' · ' + peak.failures + ' / ' + peak.samples + ' · ' + percentage(peak.failures, peak.samples) + text('；样本有限，不代表 SLA。', '. Limited samples, not an SLA.');
+      scopeStatus.textContent = text(
+        `当前范围：${evidenceSourceLabel(source)}，${nodeCount} 个已加载节点。来源类别取当前节点记录；不会推断历史样本的来源。`,
+        `Current scope: ${evidenceSourceLabel(source)}, ${nodeCount} loaded nodes. Categories come from current node records; historical probe source is not inferred.`
+      );
+      matrix.updateSelection();
+      renderTrendRows(metricSelect.value || 'failure', source);
+      comparison?.refreshSource();
+    };
+    sourceSelect.addEventListener('change', updateSourceView);
+    metricSelect.addEventListener('change', updateSourceView);
+    comparison = renderEvidenceComparison(data, sourceSelect);
+    section.appendChild(comparison.section);
+    updateSourceView();
     return section;
   }
 
