@@ -86,7 +86,7 @@ export function normalizeSettings(data: Record<string, any>) {
 const BACKUP_CHUNK_SIZE = 100_000;
 const MAX_BACKUP_CHUNKS = Math.ceil(BACKUP_MAX_BODY / BACKUP_CHUNK_SIZE);
 
-async function loadVerifiedBackup(env: Env, name: string) {
+export async function loadVerifiedBackup(env: Env, name: string) {
   const metadata = await env.DB.prepare('SELECT size,sha256 FROM backups WHERE name=?').bind(name).first<{ size: number; sha256: string | null }>();
   if (!metadata) return null;
   const invalid = (integrityCode = 'BACKUP_INVALID', part?: number) => Object.assign(
@@ -122,8 +122,30 @@ async function loadVerifiedBackup(env: Env, name: string) {
   }
   const integrity = metadata.sha256 === null ? 'legacy-size' as const : 'sha256' as const;
   try { return { body, payload: parseBackup(body), integrity, chunkIntegrity: hasChunkDigests ? 'sha256' as const : 'legacy' as const,
-    contentSha256: await sha256(body) }; }
+    contentSha256: await sha256(body), size: metadata.size }; }
   catch { throw invalid(); }
+}
+
+function stableBackupValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableBackupValue);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key =>
+    [key, stableBackupValue((value as Record<string, unknown>)[key])]));
+}
+
+export async function backupRestoreTargetFingerprint(env: Env) {
+  const payload = await backupPayload(env);
+  const activeJobs = await env.DB.prepare("SELECT * FROM health_jobs WHERE state='running' ORDER BY id LIMIT 2")
+    .all<Record<string, unknown>>();
+  const target = {
+    version: payload.version,
+    nodes: [...payload.nodes].sort((first, second) => str(first.id).localeCompare(str(second.id))),
+    tokens: [...payload.tokens].sort((first, second) => str(first.id).localeCompare(str(second.id))),
+    subs: [...payload.subs].sort((first, second) => str(first.id).localeCompare(str(second.id))),
+    settings: payload.settings,
+    runningHealthJobs: activeJobs.results,
+  };
+  return sha256(JSON.stringify(stableBackupValue(target)));
 }
 
 export async function readVerifiedBackup(env: Env, name: string) {
@@ -392,7 +414,9 @@ export async function previewStoredBackupRestore(env: Env, name: string) {
   if (!backup) return null;
   const preview = await previewParsedBackupRestore(backup.payload);
   if (backup.integrity === 'legacy-size') preview.reviewReasons.push('LEGACY_SIZE_ONLY');
-  return { ...preview, integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity, contentSha256: backup.contentSha256 };
+  const targetSha256 = await backupRestoreTargetFingerprint(env);
+  return { ...preview, integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity,
+    contentSha256: backup.contentSha256, targetSha256 };
 }
 
 export function normalizeBackupForRestore(payload: Record<string, any>) {
@@ -429,7 +453,8 @@ export async function inspectRecoveryPoints(env: Env) {
 
 export async function restoreStoredBackup(env: Env, name: string, confirmation: Record<string, unknown>) {
   if (confirmation?.confirmed !== true || typeof confirmation.expectedSha256 !== 'string' ||
-    !/^[a-f0-9]{64}$/.test(confirmation.expectedSha256)) throw new PublicError('备份恢复确认无效，请重新预览并确认');
+    !/^[a-f0-9]{64}$/.test(confirmation.expectedSha256) || typeof confirmation.expectedTargetSha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(confirmation.expectedTargetSha256)) throw new PublicError('备份恢复确认无效，请重新预览并确认');
   let backup: Awaited<ReturnType<typeof loadVerifiedBackup>>;
   try { backup = await loadVerifiedBackup(env, name); }
   catch (error) {
@@ -440,10 +465,13 @@ export async function restoreStoredBackup(env: Env, name: string, confirmation: 
   }
   if (!backup) throw new PublicError('备份不存在，请重新选择');
   if (backup.contentSha256 !== confirmation.expectedSha256) throw new PublicError('备份内容已变化，请重新预览并确认');
+  if (await backupRestoreTargetFingerprint(env) !== confirmation.expectedTargetSha256) {
+    throw new PublicError('恢复目标数据已变化，请重新预览并确认');
+  }
   return restoreBackup(env, backup.payload);
 }
 
-export async function restoreBackup(env: Env, payload: Record<string, any>) {
+export async function restoreBackup(env: Env, payload: Record<string, any>, finalStatements: D1PreparedStatement[] = []) {
   serializeBackup(payload);
   const compatiblePayload = normalizeBackupForRestore(payload);
   const { nodes, restoredTokens, restoredSubs, patch, impact } = await prepareRestore(compatiblePayload, env);
@@ -461,6 +489,6 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
     env.DB.prepare('DELETE FROM settings'),
   ];
   for (const [key, value] of Object.entries(patch)) statements.push(env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key, JSON.stringify(value)));
-  await env.DB.batch(statements);
+  await env.DB.batch([...statements, ...finalStatements]);
   return impact;
 }

@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
 import { inspectRecoveryPoints, normalizeBackupForRestore, previewBackupRestore, previewStoredBackupRestore, restoreBackup,
-  restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
+  backupRestoreTargetFingerprint, restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
 import { FINGERPRINT_VERSION, fingerprint } from '../src/parser.ts';
 import { backupPayload, nodeInsertStatements, syncSubscription } from '../src/store.ts';
@@ -202,14 +202,14 @@ test('restore preview summarizes retained node health evidence without reading o
   assert.deepEqual((await restoreBackup(env, input)).restored_node_observation_coverage, coverage);
 });
 
-test('stored preview reads only verified backup rows and flags legacy integrity', async context => {
+test('stored preview reads verified source and target snapshots and flags legacy integrity', async context => {
   const { db, env } = fixture(context);
   assert.equal(await previewStoredBackupRestore(env, 'subhub-missing.json'), null);
   await saveAutoBackup(env);
   const { name } = db.rows('SELECT name FROM backups')[0];
   const { reads, writes } = db;
   const preview = await previewStoredBackupRestore(env, name);
-  assert.equal(db.reads - reads, 2);
+  assert.equal(db.reads - reads, 7);
   assert.equal(preview?.integrity, 'sha256');
   assert.match(preview?.contentSha256 || '', /^[a-f0-9]{64}$/);
   assert.equal(preview?.reviewReasons.includes('LEGACY_SIZE_ONLY'), false);
@@ -304,18 +304,81 @@ test('stored restore binds confirmation to the exact previewed snapshot', async 
   const [{ name }] = db.rows('SELECT name FROM backups');
   const firstPreview = await previewStoredBackupRestore(env, name);
   assert.ok(firstPreview);
-  await assert.rejects(restoreStoredBackup(env, name, { confirmed: false, expectedSha256: firstPreview.contentSha256 }), /确认无效/);
+  await assert.rejects(restoreStoredBackup(env, name, { confirmed: false, expectedSha256: firstPreview.contentSha256,
+    expectedTargetSha256: firstPreview.targetSha256 }), /确认无效/);
 
   db.connection.prepare("UPDATE nodes SET status='alive' WHERE id='node-1'").run();
   await saveAutoBackup(env);
-  await assert.rejects(restoreStoredBackup(env, name, { confirmed: true, expectedSha256: firstPreview.contentSha256 }), /内容已变化/);
+  await assert.rejects(restoreStoredBackup(env, name, { confirmed: true, expectedSha256: firstPreview.contentSha256,
+    expectedTargetSha256: firstPreview.targetSha256 }), /内容已变化/);
   assert.equal(db.rows("SELECT status FROM nodes WHERE id='node-1'")[0].status, 'alive');
 
   const refreshedPreview = await previewStoredBackupRestore(env, name);
   assert.ok(refreshedPreview);
-  const result = await restoreStoredBackup(env, name, { confirmed: true, expectedSha256: refreshedPreview.contentSha256 });
+  const result = await restoreStoredBackup(env, name, { confirmed: true, expectedSha256: refreshedPreview.contentSha256,
+    expectedTargetSha256: refreshedPreview.targetSha256 });
   assert.equal(result.restored_nodes, 1);
   assert.equal(db.rows("SELECT status FROM nodes WHERE id='node-1'")[0].status, 'alive');
+});
+
+test('stored restore refuses a stale target snapshot even while the backup bytes remain unchanged', async context => {
+  const { db, env } = fixture(context);
+  await db.batch(nodeInsertStatements(env, [node(1)]));
+  await saveAutoBackup(env);
+  const [{ name }] = db.rows('SELECT name FROM backups');
+  const preview = await previewStoredBackupRestore(env, name);
+  assert.ok(preview);
+  const originalBackupSha256 = preview.contentSha256;
+
+  db.connection.prepare("UPDATE nodes SET status='alive' WHERE id='node-1'").run();
+  await assert.rejects(restoreStoredBackup(env, name, { confirmed: true,
+    expectedSha256: originalBackupSha256, expectedTargetSha256: preview.targetSha256 }), /目标数据已变化/);
+  assert.equal(db.rows("SELECT status FROM nodes WHERE id='node-1'")[0].status, 'alive');
+  assert.equal((await previewStoredBackupRestore(env, name))?.contentSha256, originalBackupSha256,
+    'the stored source backup remains unchanged when target state drifts');
+
+  const current = await previewStoredBackupRestore(env, name);
+  assert.ok(current);
+  await restoreStoredBackup(env, name, { confirmed: true,
+    expectedSha256: current.contentSha256, expectedTargetSha256: current.targetSha256 });
+  assert.equal(db.rows("SELECT status FROM nodes WHERE id='node-1'")[0].status, 'dead');
+});
+
+test('restore target fingerprint is stable and covers every replaced business section and active jobs', async context => {
+  const { db, env } = fixture(context);
+  await db.batch(nodeInsertStatements(env, [node(1)]));
+  const initial = await backupRestoreTargetFingerprint(env);
+  assert.equal(await backupRestoreTargetFingerprint(env), initial, 'export timestamps do not change the target fingerprint');
+
+  db.connection.prepare("UPDATE nodes SET status='alive' WHERE id='node-1'").run();
+  const afterNode = await backupRestoreTargetFingerprint(env);
+  assert.notEqual(afterNode, initial);
+  db.connection.prepare('INSERT INTO tokens(id,token,remark,created,hits) VALUES(?,?,?,?,?)')
+    .run('token-1', 'sk-synthetic-token-12345678', 'token', '2026-12-18', 0);
+  const afterToken = await backupRestoreTargetFingerprint(env);
+  assert.notEqual(afterToken, afterNode);
+  db.connection.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run('sub-1', 'sub', 'https://source.example.invalid/feed', '[]', '2026-12-18');
+  const afterSubscription = await backupRestoreTargetFingerprint(env);
+  assert.notEqual(afterSubscription, afterToken);
+  db.connection.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('check_interval_min', '15');
+  const afterSettings = await backupRestoreTargetFingerprint(env);
+  assert.notEqual(afterSettings, afterSubscription);
+  db.connection.prepare(`INSERT INTO health_jobs(id,state,reason,created,updated_at,total,lease_token,lease_until)
+    VALUES(?,?,?,?,?,?,?,?)`).run('job-1', 'running', 'manual', '2026-12-18', 100, 1, 'lease-secret', 200);
+  const afterActiveJob = await backupRestoreTargetFingerprint(env);
+  assert.notEqual(afterActiveJob, afterSettings);
+  assert.doesNotMatch(afterActiveJob, /lease-secret|source\.example|sk-synthetic/);
+});
+
+test('restore final statements share the business transaction and roll back as one unit', async context => {
+  const { db, env } = fixture(context);
+  await restoreBackup(env, payload([node(1)]));
+  const before = db.rows('SELECT id,name,status FROM nodes ORDER BY id');
+  await assert.rejects(restoreBackup(env, payload([node(2)]), [
+    env.DB.prepare('UPDATE missing_restore_table SET id=?').bind('forced_failure'),
+  ]));
+  assert.deepEqual(db.rows('SELECT id,name,status FROM nodes ORDER BY id'), before);
 });
 
 test('preview rejects the same invalid business payloads as restore', async context => {

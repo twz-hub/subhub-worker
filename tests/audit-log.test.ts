@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { auditExport } from '../src/audit-export.ts';
-import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_RETENTION_MS } from '../src/audit-log.ts';
+import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_RETENTION_MS, isAuditedAction } from '../src/audit-log.ts';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
 const recentWindow = { since: '2026-12-11T12:00:00.000Z', until: '2026-12-12T12:00:00.000Z' };
 const noRecentActivity = { ...recentWindow, entries: 0, byOutcome: { success: 0, rejected: 0, failed: 0 }, byAction: [] };
+test('backup comparison attestation exports and checks are auditable actions', () => {
+  assert.equal(isAuditedAction('GET /api/backups/compare/evidence/attestation'), true);
+  assert.equal(isAuditedAction('POST /api/backups/compare/evidence/attestation/verify'), true);
+});
+
 test('audit retention is bounded, ordered, paginated and expiry removes old entries', () => {
   let state = normalizeAuditLog(undefined, now);
   for (let index = 0; index < 205; index++) state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now + index);

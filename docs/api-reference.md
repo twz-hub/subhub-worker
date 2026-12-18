@@ -18,9 +18,13 @@
 - `GET /api/ops/consistency-audit` 有界读取最多 100 个订阅和 5,000 个节点，关联 SLA 观测、订阅节点引用、24 小时测活、备份清单/调度器状态和最多 100 个节点的告警证据。超出库存不会静默截断；告警范围为趋势 API 选出的首批节点。只返回固定问题码、数量、修复说明和固定请求建议，不返回节点/来源标识。快照时间使用应用统一的上海本地时间解析；没有可读时间与没有快照分别报告。建议只读请求可复核数据，恢复演练建议指向合成数据 dry-run，不自动执行修复。
 - `POST /api/subs/sla/preview` 接受完整版本 1 候选 SLA 策略，在同一观测快照比较当前默认和候选门槛。按来源仅列出状态、未知原因或固定违约码发生改变的差异，不保存策略或同步来源。
 - `GET /api/nodes/pool-plan` 可选 `maxAgeMinutes`（1–43200）筛选超过测活年龄的库存，或配合更大的 `maxStaleMinutes`（不高于 43200）将结果限制在有界陈旧窗口内；`pinned=only|exclude` 只选或排除固定节点。筛选可与优先级及游标组合。缺省筛选保持原有行为；以请求时刻计算年龄边界，恰在下限仍视为新鲜，恰在陈旧上限仍符合。
-- `POST /api/backups/restore-preview` 接受 `{ "name": "subhub-auto-20261214.json" }`，只允许选择 `/api/backups` 中的服务端备份名。端点校验备份完整性后，用正式恢复共用的业务规范化和引用合并逻辑报告脱敏影响。缺摘要、显式清空或跳过无效数据均需复核；不读目标库存、不写业务库、不应用可选元数据，亦不保证后续事务可成功。
-- `POST /api/backups/restore` 接受 `{ "name": "subhub-auto-20261214.json", "confirmed": true, "expectedSha256": "<contentSha256>" }`，对预览中完全相同的已存快照做二次完整性校验后再恢复；快照变化时拒绝并要求重新预览。使用此端点恢复的哈希须来自 `/api/backups/restore-preview`。原始上传恢复仍使用 `POST /api/restore`。
+- `POST /api/backups/restore-preview` 接受 `{ "name": "subhub-auto-20261214.json" }`，只允许选择 `/api/backups` 中的服务端备份名。端点校验备份完整性后，用正式恢复共用的业务规范化和引用合并逻辑报告脱敏影响，并返回 `contentSha256` 与 `targetSha256`：后者绑定当前会被替换的节点、订阅、令牌、设置及正在运行的健康任务。端点不写业务库、不应用可选元数据；目标投影只用于哈希，不返回原始库存字段。缺摘要、显式清空或跳过无效数据均需复核，预览也不保证后续事务可成功。
+- `POST /api/backups/restore` 接受 `{ "name": "subhub-auto-20261214.json", "confirmed": true, "expectedSha256": "<contentSha256>", "expectedTargetSha256": "<targetSha256>" }`，在数据写锁内复核预览的备份正文和目标状态；任一变化都要求重新预览，目标变化返回 409 且不写入。两项哈希都须来自 `/api/backups/restore-preview`。原始上传 `POST /api/restore` 仍是即时、明确提交的覆盖操作；可选 `?metadata=1` 在同一数据写锁内执行 D1 恢复、DO 元数据目标比对与事务提交，并且只在恢复后 D1 指纹仍相同时执行单批次补偿，避免覆盖并发目标变化。
 - `POST /api/backups/refresh` 仅接受 `{ "confirmed": true }`，在写锁内生成或刷新当天滚动快照。每日自动调度频率不变；若当天数据变更需要立即推进恢复点，可由管理员显式调用。相同内容不会写库，校验损坏的既有快照会失败关闭。
+- `POST /api/backups/compare` 接受 `{ "left": "subhub-auto-20261214.json", "right": "subhub-auto-20261215.json" }`，只读校验两个服务端恢复点的正文、分块和 SHA-256，再按节点身份、订阅源、令牌、设置与可选元数据输出脱敏的增删改计数。不会返回节点标识、订阅 URL、令牌、设置值、元数据值或备份正文；两个名称必须不同且均来自有界服务端备份名。可选 `format=json|ndjson|csv` 下载同一比较报告，附 `X-Subhub-Backup-Comparison-SHA256` 与 `X-Subhub-Backup-Comparison-Bytes`；损坏、缺块、摘要不符或恢复结构无效均失败关闭，不产生写入。
+- 管理员可用 `POST /api/backups/compare/evidence/preview` 对相同的 `{left,right}` 备份名称创建只读证据计划，再通过 `POST /api/backups/compare/evidence/apply` 提交 `{left,right,action:"apply",confirmed:true,expectedRevision,expectedChainRevision,expectedChainHead,fingerprint,entry}`。应用端会重新读取并验证两个恢复点，以当前 SHA-256 和重新计算的脱敏摘要重建计划；恢复点、摘要、证据 revision 或链头变化均返回 409。旧 v1 证据状态可继续读取，原先未封链的历史明确返回 `partial/legacy_unsealed`；封链后新追加的主状态带 `chainVersion:1`，丢失链、链头或初始化标记时不会降级为 legacy。账本最多保留 128 条/96 KiB，链记录最多 128 条/32 KiB；条目正文、链记录、独立链头和初始化标记在同一 DO 事务写入。证据仅含源内容 SHA-256、字节数、完整性模式、分区聚合计数、趋势 delta 与固定异常码，不保存备份名、时间文本、节点/来源/令牌标识、设置值或正文。管理员 `GET /api/backups/compare/evidence/verify` 提供只读完整性报告：`verified` 表示保留链全部匹配，`partial` 表示存在未封链旧前缀或有界历史淘汰，`invalid` 表示正文、链记录或独立链头不匹配；报告给出固定原因码、首个错误序号、保留范围、expected/computed head 和最多 128 条 `{sequence,previousDigest,digest}` proof。管理员历史 JSON 查询与 JSON/NDJSON/CSV 下载均先验证链，无效状态返回 503；响应 `integrity` 为 `verified|partial`，`integrityReasons` 为固定原因码数组，`partial` 在存在 legacy 前缀或淘汰时为 `true`。SHA-256 链用于检测部分状态损坏或内容不一致，不是签名；可同时改写全部同存储状态的特权写入者不在其认证能力范围内。异常链状态阻止预览/追加并以 503 失败关闭。管理员 `GET /api/backups/compare/evidence?limit=50&before=<sequence>&compareSequence=<sequence>&format=json|ndjson|csv` 查询倒序分页历史、相邻趋势与指定序号比较；下载最多一页并附 `X-Subhub-Backup-Comparison-Evidence-SHA256`、`-Bytes` 与 `-Sequence`。阈值固定为变化总量至少 5 且相对上一条增长至少 1.5 倍，或两侧净字节差扩大至少 2 倍；首次零变化、旧完整性格式会分别标为 `empty_history`、`integrity_legacy`。每次应用在同一 DO 事务比较当前异常与上条证据，产生固定 `BACKUP_COMPARISON_ANOMALY`/`BACKUP_COMPARISON_RECOVERED` 码，复用渠道持久去重/抑制状态；响应仅报告路由计划，不启用外部投递。损坏或超限证据/渠道状态返回 503 且拒绝覆盖，历史淘汰通过 `partial` 明示。
+- 管理员 `GET /api/backups/compare/evidence/attestation` 在一次协调器存储快照中导出最多 128 条脱敏证据、对应链记录、锚点、独立链头和 marker；JSON 包最大 256 KiB，响应附整体字节 SHA-256、UTF-8 字节数、revision、链头和 `verified|partial`。管理员可 POST `{ "attestation": <验证包> }` 至 `/api/backups/compare/evidence/attestation/verify` 进行无写入复核；校验包自摘要及每条保留链记录，损坏返回 `integrity=invalid`，旧未封链前缀/淘汰锚点返回 `partial` 与固定原因码。导出和复核均不含备份名、正文、节点/订阅/令牌标识或设置值；内含 SHA-256 是可移交的一致性证明，不是签名或身份认证，无法阻止能同时改写所有包字段的攻击者重算摘要。
+- 查询参数 `compareSequence` 的逐条 current/prior 对照同时包含在 JSON `comparison`、NDJSON `type=comparison` 记录和 CSV `comparison` JSON 单元中；CSV 每条证据行还保留完整 `trend` 对象，避免导出丢失 delta 与 ratio。
 - `POST /api/backups/recovery-plan` 保留纯预览。`POST /api/backups/recovery-drill` 创建合成恢复演练，需显式确认后逐步推进；可用稳定 UUID `requestId` 对创建请求幂等去重，同一 ID 配不同计划会拒绝；`GET /api/backups/recovery-drill?id=...` 查询持久化状态/结果。检查、恢复、检查点和回滚均仅操作内存合成目标，不读取备份或修改业务库；最多保留 16 次。
 - `POST /api/alerts/dedup/preview` 保留纯预览，响应除逐事件决定外还返回按首个输入索引定位的脱敏聚合组，含事件索引、首末时间、重复/抑制数和严重度；不会包含来源 ID 或指纹。定时监控 webhook 发送路径另按告警码执行有状态同码合并、冷却和升级；成功通知启用时必须配置队列文件，否则失败关闭。默认通知仍关闭。
 - 管理员 `GET|POST /api/health/alert-subscriptions` 管理最多 32 个告警订阅。更新或删除使用全局和条目 revision。订阅仅保存名称、启用状态、允许的告警码和最低严重度，不接受发送目标或凭据。正式 `GET /api/health/alerts` 持久化每次匹配的订阅状态 revision、按码和严重度分组的匹配数、未匹配数及命中订阅 ID。没有待通知事件时记录空决定集。`preview=1` 不写匹配审计。订阅路由只做规则匹配，不发送网络通知。
@@ -141,7 +145,7 @@
 | GET | /api/backups/recovery-drill | admin | 查询恢复演练状态 |
 | POST | /api/backups/recovery-drill | admin | 创建、确认或推进合成恢复演练 |
 | POST | /api/backups/restore-preview | admin | 校验已存备份并预检业务恢复影响 |
-| POST | /api/backups/restore | admin | 按预览快照哈希确认并恢复已存备份 |
+| POST | /api/backups/restore | admin | 按备份与目标快照双哈希确认并恢复已存备份 |
 | POST | /api/backups/refresh | admin | 明确确认生成或刷新当天滚动备份 |
 | POST | /api/alerts/dedup/preview | admin | 同源告警去重、抑制与升级预览 |
 | GET | /api/subs/sla | admin | 已观测订阅同步 SLA 摘要 |
@@ -408,6 +412,13 @@
 | POST | /api/restore | admin | 恢复业务数据 |
 | GET | /api/backups | admin | 自动备份元数据 |
 | GET | /api/backups/download | admin | 完整性校验后下载 |
+| POST | /api/backups/compare | admin | 两个恢复点的脱敏差异预览或下载 |
+| POST | /api/backups/compare/evidence/preview | admin | 预览重新校验的脱敏比较证据追加计划 |
+| POST | /api/backups/compare/evidence/apply | admin | 重验恢复点并原子追加比较证据 |
+| GET | /api/backups/compare/evidence | admin | 分页查询或下载脱敏比较证据与趋势 |
+| GET | /api/backups/compare/evidence/verify | admin | 校验证据哈希链与独立链头 |
+| GET | /api/backups/compare/evidence/attestation | admin | 导出同快照证据链验证包 |
+| POST | /api/backups/compare/evidence/attestation/verify | admin | 无写入校验证据链移交包 |
 | POST | /api/backups/delete | admin | 删除自动备份 |
 | GET | /api/clash/status | admin | 受出站开关保护的控制器状态 |
 | POST | /api/clash/sync | admin | 受出站开关保护的延迟同步 |

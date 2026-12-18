@@ -78,21 +78,30 @@ test('stored restore API rejects a stale preview hash before applying backup dat
   const [{ name }] = view.sqlite.prepare('SELECT name FROM backups').all() as Array<{ name: string }>;
   const previewResponse = await view.call('/api/backups/restore-preview', 'admin', { name });
   assert.equal(previewResponse.status, 200);
-  const preview = await previewResponse.json() as { contentSha256: string };
+  const preview = await previewResponse.json() as { contentSha256: string; targetSha256: string };
   assert.match(preview.contentSha256, /^[a-f0-9]{64}$/);
+  assert.match(preview.targetSha256, /^[a-f0-9]{64}$/);
 
   view.sqlite.prepare("UPDATE nodes SET status='alive' WHERE id='checked'").run();
   await saveAutoBackup(view.env);
-  const stale = await view.call('/api/backups/restore', 'admin', { name, confirmed: true, expectedSha256: preview.contentSha256 });
+  const stale = await view.call('/api/backups/restore', 'admin', { name, confirmed: true,
+    expectedSha256: preview.contentSha256, expectedTargetSha256: preview.targetSha256 });
   assert.equal(stale.status, 400);
   assert.equal(view.sqlite.prepare("SELECT status FROM nodes WHERE id='checked'").get()!.status, 'alive');
 
   view.sqlite.prepare("UPDATE nodes SET status='dead' WHERE id='checked'").run();
   await saveAutoBackup(view.env);
   const latestResponse = await view.call('/api/backups/restore-preview', 'admin', { name });
-  const latest = await latestResponse.json() as { contentSha256: string };
+  const latest = await latestResponse.json() as { contentSha256: string; targetSha256: string };
   view.sqlite.prepare("UPDATE nodes SET status='alive' WHERE id='checked'").run();
-  const restored = await view.call('/api/backups/restore', 'admin', { name, confirmed: true, expectedSha256: latest.contentSha256 });
+  const staleTarget = await view.call('/api/backups/restore', 'admin', { name, confirmed: true,
+    expectedSha256: latest.contentSha256, expectedTargetSha256: latest.targetSha256 });
+  assert.equal(staleTarget.status, 409);
+  assert.equal(view.sqlite.prepare("SELECT status FROM nodes WHERE id='checked'").get()!.status, 'alive');
+  const currentResponse = await view.call('/api/backups/restore-preview', 'admin', { name });
+  const current = await currentResponse.json() as { contentSha256: string; targetSha256: string };
+  const restored = await view.call('/api/backups/restore', 'admin', { name, confirmed: true,
+    expectedSha256: current.contentSha256, expectedTargetSha256: current.targetSha256 });
   assert.equal(restored.status, 200, JSON.stringify(await restored.json()));
   assert.equal(view.sqlite.prepare("SELECT status FROM nodes WHERE id='checked'").get()!.status, 'dead');
 });

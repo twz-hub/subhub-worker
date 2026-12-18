@@ -10,6 +10,7 @@ export const ALERT_CHANNEL_CODES = Object.freeze([
   'HEALTH_RULES_UNAVAILABLE', 'SCORE_SNAPSHOT_SCORE_DROP',
   'SCORE_SNAPSHOT_SUCCESS_RATE_DROP', 'SCORE_SNAPSHOT_SCORE_RECOVERED', 'SCORE_SNAPSHOT_SUCCESS_RATE_RECOVERED',
   'EXPORT_RETENTION_ANOMALY', 'EXPORT_RETENTION_EVALUATION_FAILED', 'EXPORT_RETENTION_RECOVERED',
+  'BACKUP_COMPARISON_ANOMALY', 'BACKUP_COMPARISON_RECOVERED',
 ] as const);
 export type AlertChannelCode = typeof ALERT_CHANNEL_CODES[number];
 export type AlertChannelKind = 'webhook' | 'email' | 'log';
@@ -37,7 +38,14 @@ export interface AlertChannelEventDetails {
   retainedCount?: number;
   trendDelta?: number;
   consecutiveFailures?: number;
-  resolvedCode?: 'EXPORT_RETENTION_ANOMALY' | 'EXPORT_RETENTION_EVALUATION_FAILED';
+  resolvedCode?: 'EXPORT_RETENTION_ANOMALY' | 'EXPORT_RETENTION_EVALUATION_FAILED' | 'BACKUP_COMPARISON_ANOMALY';
+  evidenceSequence?: number;
+  evidenceAnomaly?: 'change_spike' | 'size_drift' | 'integrity_legacy' | 'empty_history';
+  addedCount?: number;
+  removedCount?: number;
+  changedCount?: number;
+  integrityFailures?: number;
+  bytesDelta?: number;
 }
 export interface AlertChannelStateEntry { key: string; lastDeliveredAt: number; suppressedUntil: number }
 export interface AlertChannelState { version: 1; entries: AlertChannelStateEntry[] }
@@ -88,14 +96,22 @@ function validateEndpoint(kind: AlertChannelKind, value: unknown): string | null
 
 function validateEventDetails(value: unknown): AlertChannelEventDetails {
   if (!record(value) || Object.keys(value).some(key => !['profileId', 'issue', 'currentCount', 'removeCount', 'retainedCount',
-    'trendDelta', 'consecutiveFailures', 'resolvedCode'].includes(key))) throw invalid('告警事件载荷无效');
+    'trendDelta', 'consecutiveFailures', 'resolvedCode', 'evidenceSequence', 'evidenceAnomaly', 'addedCount', 'removedCount',
+    'changedCount', 'integrityFailures', 'bytesDelta'].includes(key))) throw invalid('告警事件载荷无效');
   const counters = ['currentCount', 'removeCount', 'retainedCount', 'consecutiveFailures'];
   if (Object.keys(value).some(key => key === 'profileId' && (typeof value.profileId !== 'string' || !retentionProfilePattern.test(value.profileId)) ||
       counters.includes(key) && (!Number.isSafeInteger(value[key]) || Number(value[key]) < 0 || Number(value[key]) > 1_000_000) ||
+      ['addedCount', 'removedCount', 'changedCount'].includes(key) && (!Number.isSafeInteger(value[key]) || Number(value[key]) < 0 || Number(value[key]) > 1_000_000) ||
+      key === 'evidenceSequence' && (!Number.isSafeInteger(value.evidenceSequence) || Number(value.evidenceSequence) < 1) ||
+      key === 'integrityFailures' && (!Number.isSafeInteger(value.integrityFailures) || Number(value.integrityFailures) < 0 || Number(value.integrityFailures) > 2) ||
+      key === 'bytesDelta' && (!Number.isSafeInteger(value.bytesDelta) || Math.abs(Number(value.bytesDelta)) > 64 * 1024 * 1024) ||
+      key === 'evidenceAnomaly' && !['change_spike', 'size_drift', 'integrity_legacy', 'empty_history'].includes(String(value.evidenceAnomaly)) ||
       key === 'trendDelta' && (!Number.isSafeInteger(value.trendDelta) || Math.abs(Number(value.trendDelta)) > 512) ||
       key === 'issue' && value.issue !== 'remove_spike' && value.issue !== 'empty_history' ||
       key === 'resolvedCode' && value.resolvedCode !== 'EXPORT_RETENTION_ANOMALY' &&
-        value.resolvedCode !== 'EXPORT_RETENTION_EVALUATION_FAILED')) throw invalid('告警事件载荷无效');
+        value.resolvedCode !== 'EXPORT_RETENTION_EVALUATION_FAILED' && value.resolvedCode !== 'BACKUP_COMPARISON_ANOMALY')) {
+    throw invalid('告警事件载荷无效');
+  }
   return { ...value } as AlertChannelEventDetails;
 }
 

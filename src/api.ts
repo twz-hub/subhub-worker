@@ -16,7 +16,10 @@ import { parseSigningRotationReportQuery } from './audit-signing-rotation';
 import { exportAuditExportIntegrityReport, buildAuditExportIntegrityReport,
   type AuditExportIntegrityReportFormat } from './audit-export-integrity-report';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
-import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
+import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore,
+  readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
+import { compareBackups, exportBackupComparison, parseBackupComparisonFormat, parseBackupComparisonRequest } from './backup-comparison';
+import { parseBackupComparisonEvidenceQuery, verifyBackupComparisonEvidenceAttestation } from './backup-comparison-evidence';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
@@ -3176,26 +3179,33 @@ const routes: Record<string, Handler> = {
     const applyMetadata = ctx.url.searchParams.has('metadata');
     if (applyMetadata && (ctx.url.searchParams.getAll('metadata').length !== 1 || ctx.url.searchParams.get('metadata') !== '1')) throw new PublicError('元数据恢复选项无效');
     const metadata = ctx.data.metadata === undefined ? undefined : validateMetadataBackup(ctx.data.metadata);
-    if (applyMetadata && (!metadata || !ctx.env.CLOUD?.restoreMetadataBackup)) return fail('元数据恢复需要有效备份段与云端协调器', 400);
+    if (applyMetadata && (!metadata || !ctx.env.CLOUD?.restoreMetadataBackup || !ctx.env.CLOUD.exportMetadataBackup)) {
+      return fail('元数据恢复需要有效备份段与云端协调器', 400);
+    }
     const rollbackPayload = applyMetadata ? await backupPayload(ctx.env) : null;
     const rollbackJobs = applyMetadata ? (await ctx.env.DB.prepare('SELECT * FROM health_jobs').all<Record<string, unknown>>()).results : [];
+    const rollbackMetadata = applyMetadata ? ctx.env.CLOUD!.exportMetadataBackup!() : null;
     const result = await restoreBackup(ctx.env, ctx.data);
     if (applyMetadata) {
+      let restoredTargetSha256: string | null = null;
       try {
+        restoredTargetSha256 = await backupRestoreTargetFingerprint(ctx.env);
         const sources = new Set((await ctx.env.DB.prepare('SELECT id FROM subscriptions').all<{ id: string }>()).results.map(row => row.id));
         const nodes = new Set((await ctx.env.DB.prepare('SELECT id FROM nodes').all<{ id: string }>()).results.map(row => row.id));
         const filtered = validateMetadataBackup({ ...metadata!, sourceLabels: { version: 1,
           entries: Object.fromEntries(Object.entries(metadata!.sourceLabels.entries).filter(([id]) => sources.has(id))) },
           regionalProbes: { version: 1, observations: metadata!.regionalProbes.observations.filter(row => nodes.has(row.nodeId)) } });
-        await ctx.env.CLOUD!.restoreMetadataBackup!(filtered);
+        await ctx.env.CLOUD!.restoreMetadataBackup!(filtered, rollbackMetadata!);
       } catch {
         let rollbackComplete = false;
         try {
-          await restoreBackup(ctx.env, rollbackPayload!);
-          const jobRestores = rollbackJobs.map(job => ctx.env.DB.prepare("UPDATE health_jobs SET state=?,updated_at=?,done=?,alive=?,dead=?,skipped=?,newly_disabled=?,lease_token=?,lease_until=? WHERE id=?")
-            .bind(job.state, job.updated_at, job.done, job.alive, job.dead, job.skipped, job.newly_disabled, job.lease_token, job.lease_until, job.id));
-          if (jobRestores.length) await ctx.env.DB.batch(jobRestores);
-          rollbackComplete = true;
+          const currentTargetSha256 = await backupRestoreTargetFingerprint(ctx.env);
+          if (!restoredTargetSha256 || currentTargetSha256 === restoredTargetSha256) {
+            const jobRestores = rollbackJobs.map(job => ctx.env.DB.prepare("UPDATE health_jobs SET state=?,updated_at=?,done=?,alive=?,dead=?,skipped=?,newly_disabled=?,lease_token=?,lease_until=? WHERE id=?")
+              .bind(job.state, job.updated_at, job.done, job.alive, job.dead, job.skipped, job.newly_disabled, job.lease_token, job.lease_until, job.id));
+            await restoreBackup(ctx.env, rollbackPayload!, jobRestores);
+            rollbackComplete = true;
+          }
         } catch {}
         return fail(rollbackComplete ? '元数据未能持久化，业务数据已回滚' : '元数据未能持久化，业务回滚也未完成；请立即检查状态', 503,
           { businessRestored: !rollbackComplete, metadataApplied: false, rollbackComplete });
@@ -3208,6 +3218,135 @@ const routes: Record<string, Handler> = {
   'GET /api/backups': async ctx => {
     const { points } = await inspectRecoveryPoints(ctx.env);
     return ok({ backups: points, recoveryPoints: points });
+  },
+  'POST /api/backups/compare': async ctx => {
+    const request = parseBackupComparisonRequest(ctx.data);
+    const format = parseBackupComparisonFormat(ctx.url.searchParams);
+    let report: Awaited<ReturnType<typeof compareBackups>>;
+    try {
+      report = await compareBackups(ctx.env, request.left, request.right);
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('完整性校验')) return fail(error.message, 503);
+      throw error;
+    }
+    if (!report) return fail('备份不存在', 404);
+    if (!format) return ok(report);
+    const attachment = exportBackupComparison(report, format);
+    const response = textResponse(ctx, attachment.text, attachment.contentType, attachment.filename, true);
+    response.headers.set('X-Subhub-Backup-Comparison-SHA256', await sha256(attachment.text));
+    response.headers.set('X-Subhub-Backup-Comparison-Bytes', String(textEncoder.encode(attachment.text).byteLength));
+    return response;
+  },
+  'POST /api/backups/compare/evidence/preview': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('备份比较证据预览不接受查询参数');
+    const request = parseBackupComparisonRequest(ctx.data);
+    if (!ctx.env.CLOUD?.previewBackupComparisonEvidence) return fail('备份比较证据需要云端协调器', 503);
+    let report: Awaited<ReturnType<typeof compareBackups>>;
+    try { report = await compareBackups(ctx.env, request.left, request.right); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('完整性校验')) return fail(error.message, 503);
+      throw error;
+    }
+    if (!report) return fail('备份不存在', 404);
+    try { return ok({ plan: await ctx.env.CLOUD.previewBackupComparisonEvidence(report) }); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/backups/compare/evidence/apply': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const expectedKeys = ['action', 'confirmed', 'entry', 'expectedChainHead', 'expectedChainRevision', 'expectedRevision', 'fingerprint', 'left', 'right'];
+    if (ctx.url.search || Object.keys(ctx.data).sort().join(',') !== expectedKeys.join(',') ||
+        ctx.data.action !== 'apply' || ctx.data.confirmed !== true || !Number.isSafeInteger(ctx.data.expectedRevision) ||
+        ctx.data.expectedRevision < 0 || !Number.isSafeInteger(ctx.data.expectedChainRevision) || ctx.data.expectedChainRevision < 0 ||
+        typeof ctx.data.expectedChainHead !== 'string' || !/^[a-f0-9]{64}$/.test(ctx.data.expectedChainHead) ||
+        typeof ctx.data.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ctx.data.fingerprint) ||
+        !ctx.data.entry || typeof ctx.data.entry !== 'object' || Array.isArray(ctx.data.entry)) {
+      throw new PublicError('备份比较证据应用参数无效');
+    }
+    const request = parseBackupComparisonRequest({ left: ctx.data.left, right: ctx.data.right });
+    if (!ctx.env.CLOUD?.applyBackupComparisonEvidence) return fail('备份比较证据需要云端协调器', 503);
+    let report: Awaited<ReturnType<typeof compareBackups>>;
+    try { report = await compareBackups(ctx.env, request.left, request.right); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('完整性校验')) return fail(error.message, 503);
+      throw error;
+    }
+    if (!report) return fail('备份不存在', 404);
+    try {
+      const result = await ctx.env.CLOUD.applyBackupComparisonEvidence(report, { action: ctx.data.action,
+        confirmed: ctx.data.confirmed, expectedRevision: ctx.data.expectedRevision,
+        expectedChainRevision: ctx.data.expectedChainRevision, expectedChainHead: ctx.data.expectedChainHead,
+        fingerprint: ctx.data.fingerprint, entry: ctx.data.entry });
+      return ok({ applied: true, ...result });
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('版本冲突') || error.message.includes('预览已变更')) return fail(error.message, 409);
+      if (error.message.includes('状态损坏') || error.message.includes('存储损坏') || error.message.includes('容量超限')) {
+        return fail(error.message, 503);
+      }
+      throw error;
+    }
+  },
+  'GET /api/backups/compare/evidence': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const params = new URLSearchParams(ctx.url.searchParams);
+    const formatValues = params.getAll('format');
+    if (formatValues.length > 1 || formatValues.some(format => !['json', 'ndjson', 'csv'].includes(format))) {
+      throw new PublicError('备份比较证据查询参数无效');
+    }
+    params.delete('format');
+    const query = parseBackupComparisonEvidenceQuery(params);
+    if (!ctx.env.CLOUD?.backupComparisonEvidence) return fail('备份比较证据需要云端协调器', 503);
+    try {
+      if (!formatValues.length) return ok({ ...await ctx.env.CLOUD.backupComparisonEvidence(query) });
+      if (!ctx.env.CLOUD.downloadBackupComparisonEvidence) return fail('备份比较证据下载需要云端协调器', 503);
+      const result = await ctx.env.CLOUD.downloadBackupComparisonEvidence(query, formatValues[0] as 'json' | 'ndjson' | 'csv');
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Backup-Comparison-Evidence-SHA256', result.sha256);
+      response.headers.set('X-Subhub-Backup-Comparison-Evidence-Bytes', String(result.bytes));
+      response.headers.set('X-Subhub-Backup-Comparison-Evidence-Sequence', String(result.sequence));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      if (error instanceof PublicError && error.message.includes('序号不存在')) return fail(error.message, 404);
+      throw error;
+    }
+  },
+  'GET /api/backups/compare/evidence/verify': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份比较证据完整性查询不接受参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.backupComparisonEvidenceIntegrity) return fail('备份比较证据校验需要云端协调器', 503);
+    return ok({ ...await ctx.env.CLOUD.backupComparisonEvidenceIntegrity() });
+  },
+  'GET /api/backups/compare/evidence/attestation': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份比较证据验证包导出不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.downloadBackupComparisonEvidenceAttestation) return fail('备份比较证据验证包需要云端协调器', 503);
+    try {
+      const attachment = await ctx.env.CLOUD.downloadBackupComparisonEvidenceAttestation();
+      const response = textResponse(ctx, attachment.text, 'application/json; charset=utf-8',
+        'subhub-backup-comparison-evidence-attestation.json', true);
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-SHA256', attachment.sha256);
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Bytes', String(attachment.bytes));
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Sequence', String(attachment.sequence));
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Head', attachment.head);
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Integrity', attachment.integrity);
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && /状态损坏|容量超限|大小限制/u.test(error.message)) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/backups/compare/evidence/attestation/verify': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份比较证据验证包校验不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'attestation')) {
+      throw new PublicError('备份比较证据验证包校验参数无效');
+    }
+    return ok({ ...await verifyBackupComparisonEvidenceAttestation(ctx.data.attestation) });
   },
   'POST /api/backups/refresh': async ctx => {
     if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');
@@ -3225,10 +3364,17 @@ const routes: Record<string, Handler> = {
     return preview ? ok(preview) : fail('备份不存在', 404);
   },
   'POST /api/backups/restore': async ctx => {
-    if (ctx.url.search || Object.keys(ctx.data).length !== 3 || typeof ctx.data.name !== 'string' ||
+    if (ctx.url.search || Object.keys(ctx.data).length !== 4 || typeof ctx.data.name !== 'string' ||
         !/^subhub-[\w-]{1,128}\.json$/.test(ctx.data.name)) throw new PublicError('恢复预检确认参数无效');
-    const result = await restoreStoredBackup(ctx.env, ctx.data.name,
-      { confirmed: ctx.data.confirmed, expectedSha256: ctx.data.expectedSha256 });
+    let result: Awaited<ReturnType<typeof restoreStoredBackup>>;
+    try {
+      result = await restoreStoredBackup(ctx.env, ctx.data.name,
+        { confirmed: ctx.data.confirmed, expectedSha256: ctx.data.expectedSha256,
+          expectedTargetSha256: ctx.data.expectedTargetSha256 });
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('目标数据已变化')) return fail(error.message, 409);
+      throw error;
+    }
     const restoredTokens = await ctx.env.DB.prepare('SELECT id FROM tokens ORDER BY id LIMIT 501').all<{ id: string }>();
     if (restoredTokens.results.length <= 500) ctx.env.CLOUD?.resetTokenPermissionTiers?.(restoredTokens.results.map(token => token.id));
     return ok(result);

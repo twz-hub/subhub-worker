@@ -10,6 +10,25 @@ All file-producing operations now write a private 0600 temporary file beside the
 
 ## Existing backup scope
 
+The authenticated `POST /api/backups/compare` endpoint provides a read-only
+consistency report for two retained recovery points. The request contains two
+different bounded backup names, `left` and `right`; both points are loaded
+through the same ordered chunk, UTF-8 size, content SHA-256 and JSON parser
+checks used by restore. Restore-compatible normalization is also run before a
+comparison is produced, so malformed node, token, subscription or settings
+sections fail closed instead of producing a misleading diff.
+
+The report includes only each point's name, creation time, bounded byte size,
+integrity mode and content digest. Node, subscription and token collections are
+matched by a stable identity (node fingerprints when available, otherwise a
+bounded record identity); settings and metadata are compared by aggregate map
+entries. Every section reports left/right counts, added, removed, changed,
+unchanged and duplicate counts. No node ID, endpoint, subscription URL, token,
+setting value, metadata value or backup body is returned. The JSON response is
+preview-only (`dryRun:true`, `mutationsPerformed:false`) and performs no D1 or
+Durable Object writes. `format=json|ndjson|csv` projects the exact same report
+for offline review and supplies SHA-256 and UTF-8 byte headers on downloads.
+
 SubHub already keeps the latest seven daily automatic business backups in the
 same D1 database. A database or account loss can therefore affect both live data
 and these backups. Export a business backup from the authenticated settings page
@@ -120,16 +139,20 @@ restore counts and fixed warnings described above. `sections` identifies
 tokens and subscriptions. Settings are rebuilt from defaults plus the
 supported overrides (`replace`), or `defaults` if no overrides survive.
 When `subs` is absent, restore retains and repairs the target subscriptions.
-Preview does not load them, so all three subscription coverage and link
-summaries are `null` and `TARGET_SUBSCRIPTIONS_UNCHECKED` requires review.
+Preview does not analyze those target subscriptions, so all three subscription
+coverage and link summaries are `null` and `TARGET_SUBSCRIPTIONS_UNCHECKED`
+requires review.
 
 Check `reviewReasons` for explicit clears, skipped or merged records,
 missing or duplicate links, subscriptions losing all nodes, settings resets
 and removal of invalid local controller addresses. `LEGACY_SIZE_ONLY` marks
-a stored backup without a digest. Even an empty list of reasons cannot
-guarantee a successful transaction. The preview omits credentials, raw rows
-and identifiers, skips target inventory comparisons, and does not exercise
-database writes, apply optional metadata or replace an isolated drill.
+a stored backup without a digest. The response also includes `targetSha256`,
+a stable digest of the current sections that restore can replace: nodes,
+tokens, subscriptions, settings and running health jobs. This target projection
+is used only for the digest; no target rows or identifiers are returned. Even
+an empty list of reasons cannot guarantee a successful transaction. Preview
+does not exercise database writes, apply optional metadata or replace an
+isolated drill.
 
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
@@ -184,14 +207,24 @@ encrypted exports for protection against same-database loss.
 ### Phase 30 — Bind stored restore to its preview
 
 Stored restore previews include `contentSha256`, a SHA-256 digest over the
-exact verified backup body used to build the preview. To restore that stored
-backup, send `POST /api/backups/restore` with
-`{"name":"subhub-auto-20261214.json","confirmed":true,"expectedSha256":"<contentSha256>"}`.
-The worker re-reads and validates the named backup immediately before preparing
-restore; if the snapshot has changed since preview, it fails closed and
-requires a new preview and confirmation. The digest binds confirmation to
-content; it is not an authorization token or a substitute for restore audit
-and data-lock controls.
+exact verified backup body, and `targetSha256`, a digest over the current
+restore-owned target state. To restore that stored backup, send
+`POST /api/backups/restore` with
+`{"name":"subhub-auto-20261214.json","confirmed":true,"expectedSha256":"<contentSha256>","expectedTargetSha256":"<targetSha256>"}`.
+The worker re-reads and validates the named backup and target while holding the
+data-write lock. A changed source or target fails closed before any business
+write; target drift returns 409 and requires a fresh preview. Both digests
+bind confirmation to their snapshots; they are not authorization tokens or a
+substitute for restore audit and data-lock controls.
+
+Raw upload restore through `POST /api/restore` remains an immediate explicit
+operation, not a two-step preview. Its optional `?metadata=1` path captures the
+business rollback point under the same data-write lock, compares the current
+allowlisted Durable Object metadata to the captured pre-restore snapshot, and
+writes both metadata sections in one storage transaction. On failure, D1
+compensation and health-job restoration share one D1 batch and run only if the
+restored target still matches its post-restore fingerprint. This prevents both
+the metadata apply and its compensation from overwriting a concurrent change.
 
 ## Archive a downloaded business backup
 

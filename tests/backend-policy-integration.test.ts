@@ -2278,7 +2278,7 @@ test('SLA policy preview respects disabled sync on both aliases and leaves the l
   assert.equal(view.changes(), before);
 });
 
-test('stored restore preview verifies chunks and redacts normalization results without loading target inventory', async context => {
+test('stored restore preview verifies chunks and redacts both backup impact and target fingerprint', async context => {
   const view = fixture(context);
   const name = 'subhub-auto-20261214.json';
   const node = { id: 'original', name: 'PRIVATE_NAME', detail: {
@@ -2295,6 +2295,8 @@ test('stored restore preview verifies chunks and redacts normalization results w
     assert.equal(response.status, 200);
     const preview = await response.json() as any;
     assert.equal(preview.integrity, 'sha256');
+    assert.match(preview.contentSha256, /^[a-f0-9]{64}$/);
+    assert.match(preview.targetSha256, /^[a-f0-9]{64}$/);
     assert.equal(preview.dryRun, true);
     assert.equal(preview.mutationsPerformed, false);
     assert.equal(preview.impact.restored_nodes, 1);
@@ -2305,7 +2307,10 @@ test('stored restore preview verifies chunks and redacts normalization results w
   }
   assert.equal((await view.call('/api' + path, 'admin', { name: 'subhub-missing.json' })).status, 404);
   assert.equal(view.changes(), before);
-  assert.ok(view.queries.every(query => !/FROM (tokens|subscriptions|nodes)|INTO leases/.test(query)));
+  assert.ok(view.queries.some(query => /FROM nodes/i.test(query)));
+  assert.ok(view.queries.some(query => /FROM tokens/i.test(query)));
+  assert.ok(view.queries.some(query => /FROM subscriptions/i.test(query)));
+  assert.ok(view.queries.every(query => !/INTO leases|^(?:DELETE|UPDATE|INSERT)\b/i.test(query)));
   view.sqlite.prepare('UPDATE backups SET sha256=?').run('a'.repeat(64));
   const corrupt = await view.call('/api' + path, 'admin', { name });
   assert.equal(corrupt.status, 400);

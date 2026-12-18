@@ -8,6 +8,10 @@ import type { buildHealthTrends } from './health-trends';
 import type { RegionalProbe, regionalProbeReport } from './regional-probes';
 import type { sourceLabelsView } from './source-labels';
 import type { MetadataBackup } from './metadata-backup';
+import type { BackupComparisonEvidenceFormat, BackupComparisonEvidenceQuery, applyBackupComparisonEvidence,
+  BackupComparisonEvidenceIntegrityReport, BackupComparisonEvidenceView, exportBackupComparisonEvidence,
+  exportBackupComparisonEvidenceAttestation,
+  previewBackupComparisonEvidence } from './backup-comparison-evidence';
 import type { applyScoreSnapshotRetention, captureScoreSnapshots, previewScoreSnapshotRetention, scoreSnapshotReport } from './score-explanations';
 import type { DeviceSession, DeviceSessionView } from './device-sessions';
 import type { StagedSync } from './staged-sync';
@@ -298,6 +302,16 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  previewBackupComparisonEvidence?(report: unknown): Promise<Awaited<ReturnType<typeof previewBackupComparisonEvidence>>['plan']>;
+  applyBackupComparisonEvidence?(report: unknown, command: unknown): Promise<{
+    entry: Awaited<ReturnType<typeof applyBackupComparisonEvidence>>['entry'];
+    channelRouting: { enabled: boolean; notifications: number; routes: Array<{ code: string; action: string; details?: unknown }> };
+  }>;
+  backupComparisonEvidence?(query: BackupComparisonEvidenceQuery): Promise<BackupComparisonEvidenceView>;
+  downloadBackupComparisonEvidence?(query: BackupComparisonEvidenceQuery, format: BackupComparisonEvidenceFormat):
+    Promise<Awaited<ReturnType<typeof exportBackupComparisonEvidence>>>;
+  downloadBackupComparisonEvidenceAttestation?(): Promise<Awaited<ReturnType<typeof exportBackupComparisonEvidenceAttestation>>>;
+  backupComparisonEvidenceIntegrity?(): Promise<BackupComparisonEvidenceIntegrityReport>;
   auditAlertPolicy?(): AuditAlertPolicy;
   setAuditAlertPolicy?(policy: AuditAlertPolicy): void;
   auditAlerts?(): ReturnType<typeof evaluateAuditAlerts>;
@@ -481,7 +495,7 @@ export interface CloudRuntime {
   checkDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
   deviceSessions?(userId: string, version: string, currentSid?: string): Promise<DeviceSessionView[]>;
   revokeDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
-  restoreMetadataBackup?(metadata: MetadataBackup): void;
+  restoreMetadataBackup?(metadata: MetadataBackup, expectedCurrent?: MetadataBackup): void;
   scoreSnapshots?(ids: string[]): ReturnType<typeof scoreSnapshotReport>;
   exportScoreSnapshotComparison?(query: ScoreSnapshotComparisonExportQuery): Promise<Awaited<ReturnType<typeof exportScoreSnapshotComparison>>>;
   previewScoreSnapshotRetention?(policy: unknown): ReturnType<typeof previewScoreSnapshotRetention>;
