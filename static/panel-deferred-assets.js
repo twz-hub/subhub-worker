@@ -29,6 +29,7 @@
     signedLinks: { mount: 'signedLinksMount', button: 'signedLinksLoad', label: '按需加载签名链接管理', script: 'signed-links', style: 'signed-links' },
     healthAlertRules: { mount: 'healthAlertRulesMount', button: 'healthAlertRulesLoad', label: '按需加载健康告警规则', script: 'health-alert-rules', style: 'health-alert-rules' },
     sourceSyncStatus: { mount: 'sourceSyncStatusMount', button: 'sourceSyncStatusLoad', label: '加载云端同步状态', script: 'source-sync-status', style: 'source-sync-status' },
+    sourceSlaPreview: { script: 'panel-source-sla', style: 'panel-source-sla' },
     healthTrends: { mount: 'healthTrendsMount', button: 'healthTrendsLoad', label: '加载保留健康趋势', script: 'health-trends-api', style: 'health-trends-api' },
     regions: { mount: 'panelRegionsMount', button: 'panelRegionsLoad', label: '查看地区分布', script: 'panel-regions', style: 'panel-regions' },
     weeklyReport: { mount: 'panelWeeklyReportMount', button: 'panelWeeklyReportLoad', label: '生成本地健康周报', script: 'panel-weekly-report', style: 'panel-weekly-report' },

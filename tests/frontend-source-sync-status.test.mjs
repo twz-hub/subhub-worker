@@ -30,11 +30,15 @@ class ElementStub {
   setAttribute(key, value) { this.attributes.set(key, value); }
   addEventListener(type, callback) { this.listeners.set(type, callback); }
   click() { return this.listeners.get('click')?.({ target: this }); }
+  focus() { this.focused = true; }
+  querySelector() { return this.children.find(child => child.tagName === 'button') || null; }
   removeChild(child) { this.children = this.children.filter(item => item !== child); child.parentNode = null; }
   insertBefore(child, before) { const index = this.children.indexOf(before); this.children.splice(index < 0 ? this.children.length : index, 0, child); child.parentNode = this; }
+  remove() { this.parentNode?.removeChild(this); }
+  getAttribute(key) { return this.attributes.get(key) ?? null; }
 }
 
-function fixture({ admin = true } = {}) {
+function fixture({ admin = true, loadPreviewAsset = async () => true } = {}) {
   const nodes = [];
   const parent = new ElementStub('main');
   const requests = [];
@@ -44,17 +48,30 @@ function fixture({ admin = true } = {}) {
   let nextTimer = 1;
   let panelVisible = true;
   let routeObserver = null;
+  let roleObserver = null;
+  const previewCalls = [];
+  const panelDependencies = {
+    authorized: () => allowed,
+    epoch: () => epoch,
+    api(path) { const task = deferred(); requests.push({ path, ...task }); return task.promise; },
+  };
+  const previewPanel = {
+    bind(value) { previewCalls.push({ type: 'bind', value }); },
+    mount(target) { target.appendChild(new ElementStub('button')); previewCalls.push({ type: 'mount', target }); return target; },
+    clear() { previewCalls.push({ type: 'clear' }); },
+    sync() { previewCalls.push({ type: 'sync' }); },
+  };
   const navigator = { onLine: true };
   const window = { addEventListener(type, callback) { windowListeners.set(type, callback); },
     clearTimeout(id) { timers.delete(id); },
     setTimeout(callback, delay) { const id = nextTimer++; timers.set(id, { callback, delay }); return id; } };
-  const document = { visibilityState: 'visible', createElement: tag => { const node = new ElementStub(tag); nodes.push(node); return node; },
+  const document = { visibilityState: 'visible', body: new ElementStub('body'), createElement: tag => { const node = new ElementStub(tag); nodes.push(node); return node; },
     addEventListener(type, callback) { documentListeners.set(type, callback); } };
   let epoch = 3;
   let allowed = admin;
   class MutationObserverStub {
     constructor(callback) { routeObserver = callback; }
-    observe() {}
+    observe(target) { if (target === document.body) roleObserver = routeObserver; }
     disconnect() {}
   }
   const page = new ElementStub('section');
@@ -65,17 +82,15 @@ function fixture({ admin = true } = {}) {
     node.closest = () => page;
     return node;
   };
-  runInNewContext(script, { window, document, Date, navigator, MutationObserver: MutationObserverStub });
+  runInNewContext(script, { window, document, Date, navigator, MutationObserver: MutationObserverStub,
+    SubHubPanelDeferredAssets: { loadAsset(name) { return loadPreviewAsset(name); } }, SubHubPanelSourceSla: previewPanel });
   const panel = window.SubHubSourceSyncStatus;
-  panel.bind({
-    authorized: () => allowed,
-    epoch: () => epoch,
-    api(path) { const task = deferred(); requests.push({ path, ...task }); return task.promise; },
-  });
+  panel.bind(panelDependencies);
   const root = panel.mount(parent);
   return {
-    panel, parent, root, nodes, requests, timers, document, windowListeners, documentListeners,
+    panel, parent, root, nodes, requests, timers, document, windowListeners, documentListeners, previewCalls, panelDependencies,
     setAuth(value, nextEpoch = epoch + 1) { allowed = value; epoch = nextEpoch; },
+    changeRole(value) { allowed = value; epoch++; roleObserver?.(); },
     setOnline(value) { navigator.onLine = value; windowListeners.get(value ? 'online' : 'offline')?.(); },
     setVisibility(value) { document.visibilityState = value; documentListeners.get('visibilitychange')?.(); },
     setPanelVisible(value) { panelVisible = value; routeObserver?.(); },
@@ -268,4 +283,74 @@ test('cancelled timer and old same-session request cannot interfere after clear'
   assert.equal(view.timers.size, 0);
   view.requests[3].resolve({ sources: [] }); await next;
   assert.equal(view.timers.size, 1);
+});
+
+test('the SLA preview has a separate explicit lazy-load action and mounts into the shared panel', async () => {
+  const assetCalls = [];
+  const view = fixture({ loadPreviewAsset: async name => { assetCalls.push(name); return true; } });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  assert.ok(button);
+  assert.equal(assetCalls.length, 0);
+  assert.match(button.getAttribute('aria-describedby'), /PreviewStatus/);
+  assert.equal(button.getAttribute('aria-busy'), 'false');
+  view.document.activeElement = button;
+  assert.equal(await button.click(), true);
+  assert.deepEqual(assetCalls, ['sourceSlaPreview']);
+  const mounting = view.previewCalls.slice(-2);
+  assert.deepEqual(mounting.map(call => call.type), ['bind', 'mount']);
+  assert.equal(mounting[0].value, view.panelDependencies);
+  assert.equal(mounting[1].target.id, 'sourceSyncStatusPreviewMount');
+  assert.equal(mounting[1].target.children[0].focused, true);
+  assert.equal(button.parentNode, null);
+});
+
+test('failed preview asset loads remain retryable and do not leak error details', async () => {
+  const assetCalls = [];
+  const view = fixture({ loadPreviewAsset: async name => { assetCalls.push(name); return assetCalls.length > 1; } });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  assert.equal(await button.click(), false);
+  const status = view.nodes.find(node => node.id === 'sourceSyncStatusPreviewStatus');
+  assert.equal(button.disabled, false);
+  assert.match(status.textContent, /手动重试/);
+  assert.doesNotMatch(status.textContent, /Error|stack|token/i);
+  assert.equal(await button.click(), true);
+  assert.deepEqual(assetCalls, ['sourceSlaPreview', 'sourceSlaPreview']);
+});
+
+test('logout invalidates pending preview asset loads and clears mounted SLA state', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  const loading = button.click();
+  view.setAuth(false);
+  view.panel.clear();
+  pending.resolve(true);
+  assert.equal(await loading, false);
+  assert.ok(view.previewCalls.length > 0);
+  assert.ok(view.previewCalls.every(call => call.type === 'clear'));
+  assert.match(view.nodes.find(node => node.id === 'sourceSyncStatusPreviewStatus').textContent, /管理员登录/);
+});
+
+test('preview loading does not steal focus after the administrator moves elsewhere', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  const loading = button.click();
+  const nextFocus = new ElementStub('input');
+  view.document.activeElement = nextFocus;
+  pending.resolve(true);
+  assert.equal(await loading, true);
+  assert.equal(nextFocus.focused, undefined);
+  assert.equal(view.previewCalls.at(-1).target.children[0].focused, undefined);
+});
+
+test('role changes hide and clear the preview when access is removed, then restore its action', async () => {
+  const view = fixture();
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  view.changeRole(false);
+  assert.equal(button.disabled, true);
+  assert.equal(view.previewCalls.at(-1).type, 'clear');
+  view.changeRole(true);
+  assert.equal(button.disabled, false);
+  assert.equal(view.previewCalls.at(-1).type, 'clear');
 });

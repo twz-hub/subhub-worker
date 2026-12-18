@@ -16,6 +16,10 @@
 .source-sync-status-heading .btn { min-height: 44px; }
 .source-sync-status-heading .btn:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 .source-sync-status-message[role="status"] { line-height: 1.5; }
+.source-sync-status-preview { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.source-sync-status-preview .btn { min-height: 44px; max-width: 100%; white-space: normal; }
+.source-sync-status-preview .btn:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.source-sync-status-preview-mount { min-width: 0; }
 
 .source-sync-status-message {
   margin: 6px 0 12px;

@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const loader = readFileSync(new URL('../static/panel-deferred-assets.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const sourceSync = readFileSync(new URL('../static/source-sync-status.js', import.meta.url), 'utf8');
 
 class Element {
   children = [];
@@ -61,7 +62,7 @@ function fixture({ failOnce = false } = {}) {
 }
 
 test('new feature assets are absent from eager HTML and exposed as accessible explicit actions', () => {
-  for (const file of ['panel-observations', 'signed-links', 'health-alert-rules', 'source-sync-status', 'health-trends-api', 'panel-dashboard-v2', 'node-compare-v2', 'panel-share-page-v2', 'panel-shortcuts-v2', 'panel-keyboard-macros', 'panel-offline']) {
+  for (const file of ['panel-observations', 'signed-links', 'health-alert-rules', 'source-sync-status', 'panel-source-sla', 'health-trends-api', 'panel-dashboard-v2', 'node-compare-v2', 'panel-share-page-v2', 'panel-shortcuts-v2', 'panel-keyboard-macros', 'panel-offline']) {
     assert.doesNotMatch(html, new RegExp(`<script[^>]+src="/${file}\\.js"`));
     assert.doesNotMatch(html, new RegExp(`<link[^>]+href="/${file}\\.css"`));
   }
@@ -83,6 +84,18 @@ test('dashboard analytics and import-preview helpers stay outside the eager appl
   const view = fixture();
   assert.equal(await view.api.loadAsset('healthAnalytics'), true);
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/health-analytics.css', '/health-analytics.js']);
+});
+
+test('source evidence preview assets remain deferred until an explicit administrator action', async () => {
+  assert.doesNotMatch(app, /SubHubPanelSourceSla/);
+  assert.match(loader, /sourceSlaPreview:\s*\{\s*script:\s*'panel-source-sla',\s*style:\s*'panel-source-sla'\s*\}/);
+  assert.match(sourceSync, /loadAsset\('sourceSlaPreview'\)/);
+  assert.match(sourceSync, /加载同步证据门槛预演台/);
+  const view = fixture();
+  assert.equal(await view.api.loadAsset('sourceSlaPreview'), true);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/panel-source-sla.css', '/panel-source-sla.js',
+  ]);
 });
 
 test('personal workspace and download assets can be loaded on demand without eager HTML requests', async () => {
