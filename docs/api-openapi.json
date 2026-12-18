@@ -2269,6 +2269,81 @@
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },
+    "/api/backups/compare/evidence/attestation": {
+      "get": {
+        "operationId": "getApiBackupsCompareEvidenceAttestation",
+        "summary": "导出同快照证据链验证包",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Evidence state is corrupt or over its configured capacity; it is not overwritten."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/backups/compare/evidence/attestation"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/backups/compare/evidence/attestation/verify": {
+      "post": {
+        "operationId": "postApiBackupsCompareEvidenceAttestationVerify",
+        "summary": "无写入校验证据链移交包",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/backups/compare/evidence/attestation/verify"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
     "/api/backups/compare/evidence/preview": {
       "post": {
         "operationId": "postApiBackupsCompareEvidencePreview",

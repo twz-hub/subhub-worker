@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
   applyBackupComparisonEvidence,
+  exportBackupComparisonEvidenceAttestation,
   exportBackupComparisonEvidence,
   parseBackupComparisonEvidenceQuery,
   previewBackupComparisonEvidence,
@@ -9,10 +11,26 @@ import {
   queryVerifiedBackupComparisonEvidence,
   readBackupComparisonEvidence,
   summarizeBackupComparisonReport,
+  verifyBackupComparisonEvidenceAttestation,
   verifyBackupComparisonEvidenceIntegrity,
 } from '../src/backup-comparison-evidence.ts';
 
 const digest = (letter: string) => letter.repeat(64);
+function stableJson(value: any): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+  return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + stableJson(value[key])).join(',') + '}';
+}
+function reorderKeys(value: any): any {
+  if (Array.isArray(value)) return value.map(reorderKeys);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.keys(value).sort().reverse().map(key => [key, reorderKeys(value[key])]));
+}
+function resealAttestation(attestation: any) {
+  const { snapshotSha256: _snapshotSha256, ...base } = attestation;
+  attestation.snapshotSha256 = createHash('sha256').update(stableJson(base)).digest('hex');
+  return attestation;
+}
 const applyCommand = (plan: any) => ({ action: 'apply' as const, confirmed: true as const,
   expectedRevision: plan.expectedRevision, expectedChainRevision: plan.expectedChainRevision,
   expectedChainHead: plan.expectedChainHead, fingerprint: plan.fingerprint, entry: plan.entry });
@@ -128,6 +146,70 @@ test('comparison evidence chain detects payload changes and independently damage
   await assert.rejects(previewBackupComparisonEvidence(applied.state, report(), 1_700_000_000_001, changedHead), /链状态损坏/);
 });
 
+test('portable attestation binds entries, chain, head, and checksum to one snapshot', async () => {
+  const empty = await exportBackupComparisonEvidenceAttestation(undefined, undefined, 1_700_000_000_000);
+  const emptyVerification = await verifyBackupComparisonEvidenceAttestation(empty.attestation, 1_700_000_000_001);
+  assert.equal(emptyVerification.integrity, 'verified');
+  assert.equal(emptyVerification.retainedEntries, 0);
+
+  const first = await previewBackupComparisonEvidence(undefined, report(), 1_700_000_000_000);
+  const applied = await applyBackupComparisonEvidence(undefined, applyCommand(first.plan), 1_700_000_000_000);
+  const exported = await exportBackupComparisonEvidenceAttestation(applied.state, sealOf(applied), 1_700_000_000_100);
+  const attestation = JSON.parse(exported.text);
+  assert.equal(exported.sequence, 1);
+  assert.equal(attestation.evidence.revision, attestation.seal.head.revision);
+  assert.equal(attestation.seal.chain.records[0].sequence, attestation.evidence.entries[0].sequence);
+  assert.equal(exported.bytes, Buffer.byteLength(exported.text));
+  assert.equal(exported.bytes <= 256 * 1024, true);
+  assert.doesNotMatch(exported.text, /subhub-private|created|password/);
+  const verified = await verifyBackupComparisonEvidenceAttestation(attestation, 1_700_000_000_200);
+  assert.equal(verified.integrity, 'verified');
+  assert.equal(verified.verifiedEntries, 1);
+  assert.equal(verified.expectedHead, exported.head);
+  const reordered = await verifyBackupComparisonEvidenceAttestation(reorderKeys(attestation), 1_700_000_000_200);
+  assert.equal(reordered.integrity, 'verified');
+  const clockSkewed = await verifyBackupComparisonEvidenceAttestation(attestation, 1_600_000_000_000);
+  assert.equal(clockSkewed.integrity, 'verified');
+  const extendedSeal = { ...attestation, seal: { ...attestation.seal, unexpected: true } };
+  await assert.rejects(verifyBackupComparisonEvidenceAttestation(extendedSeal, 1_700_000_000_200), /格式无效/u);
+
+  const edited = structuredClone(attestation);
+  edited.evidence.entries[0].at++;
+  const checksumFailure = await verifyBackupComparisonEvidenceAttestation(edited, 1_700_000_000_200);
+  assert.equal(checksumFailure.integrity, 'invalid');
+  assert.deepEqual(checksumFailure.reasons, ['snapshot_digest_mismatch']);
+
+  const forgedContent = resealAttestation(structuredClone(attestation));
+  forgedContent.evidence.entries[0].at++;
+  resealAttestation(forgedContent);
+  const entryFailure = await verifyBackupComparisonEvidenceAttestation(forgedContent, 1_700_000_000_200);
+  assert.equal(entryFailure.integrity, 'invalid');
+  assert.deepEqual(entryFailure.reasons, ['entry_digest_mismatch']);
+  assert.equal(entryFailure.firstInvalidSequence, 1);
+
+  const forgedHead = resealAttestation(structuredClone(attestation));
+  forgedHead.seal.head.digest = digest('f');
+  resealAttestation(forgedHead);
+  const headFailure = await verifyBackupComparisonEvidenceAttestation(forgedHead, 1_700_000_000_200);
+  assert.equal(headFailure.integrity, 'invalid');
+  assert.deepEqual(headFailure.reasons, ['head_mismatch']);
+
+  const secondPreview = await previewBackupComparisonEvidence(applied.state, report(110, 140), 1_700_000_000_001, sealOf(applied));
+  const appliedSecond = await applyBackupComparisonEvidence(applied.state, applyCommand(secondPreview.plan),
+    1_700_000_000_001, sealOf(applied));
+  const twoEntryBundle = (await exportBackupComparisonEvidenceAttestation(appliedSecond.state, sealOf(appliedSecond),
+    1_700_000_000_002)).attestation;
+  const missingLink = structuredClone(twoEntryBundle);
+  missingLink.seal.chain.records[1].sequence++;
+  resealAttestation(missingLink);
+  const gapFailure = await verifyBackupComparisonEvidenceAttestation(missingLink, 1_700_000_000_200);
+  assert.equal(gapFailure.integrity, 'invalid');
+  assert.deepEqual(gapFailure.reasons, ['chain_gap']);
+
+  const oversized = { ...attestation, extra: 'x'.repeat(256 * 1024) };
+  await assert.rejects(verifyBackupComparisonEvidenceAttestation(oversized, 1_700_000_000_200), /大小限制/);
+});
+
 test('missing retained evidence is reported as a chain gap with its first sequence', async () => {
   const first = await previewBackupComparisonEvidence(undefined, report(), 1_700_000_000_000);
   const appliedFirst = await applyBackupComparisonEvidence(undefined, applyCommand(first.plan), 1_700_000_000_000);
@@ -149,6 +231,16 @@ test('legacy entries stay explicitly partial while new entries gain a verifiable
   const unsealed = await verifyBackupComparisonEvidenceIntegrity(legacy, undefined, 1_700_000_000_001);
   assert.equal(unsealed.integrity, 'partial');
   assert.deepEqual(unsealed.reasons, ['legacy_unsealed']);
+  const legacyAttestation = await exportBackupComparisonEvidenceAttestation(legacy, undefined, 1_700_000_000_001);
+  const portableLegacy = await verifyBackupComparisonEvidenceAttestation(legacyAttestation.attestation, 1_700_000_000_002);
+  assert.equal(portableLegacy.integrity, 'partial');
+  assert.deepEqual(portableLegacy.reasons, ['legacy_unsealed']);
+  const alteredLegacy = structuredClone(legacyAttestation.attestation);
+  alteredLegacy.evidence.entries[0]!.at++;
+  resealAttestation(alteredLegacy);
+  const alteredLegacyResult = await verifyBackupComparisonEvidenceAttestation(alteredLegacy, 1_700_000_000_002);
+  assert.equal(alteredLegacyResult.integrity, 'invalid');
+  assert.deepEqual(alteredLegacyResult.reasons, ['attestation_seal_mismatch']);
   const legacyView = await queryVerifiedBackupComparisonEvidence(legacy, undefined, { limit: 10 }, 1_700_000_000_001);
   assert.equal(legacyView.integrity, 'partial');
   assert.equal(legacyView.partial, true);
@@ -212,6 +304,11 @@ test('bounded evidence chain advances its anchor as retained entries roll off', 
   assert.ok(reportValue.reasons.includes('history_pruned'));
   assert.equal(reportValue.verifiedEntries, storedState.entries.length);
   assert.equal(reportValue.proof[0]?.sequence, storedState.entries[0].sequence);
+  const attestation = await exportBackupComparisonEvidenceAttestation(storedState, seal, 1_700_000_002_000);
+  const portable = await verifyBackupComparisonEvidenceAttestation(attestation.attestation, 1_700_000_002_001);
+  assert.equal(portable.integrity, 'partial');
+  assert.ok(portable.reasons.includes('history_pruned'));
+  assert.equal(portable.retainedEntries, storedState.entries.length);
 });
 
 test('query parser and corrupt/pruned state fail closed safely', () => {

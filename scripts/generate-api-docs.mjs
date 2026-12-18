@@ -50,7 +50,8 @@ export function buildOpenApi(markdown) {
           ? { '409': { description: 'Evidence revision, fingerprint, or verified recovery point changed since preview; no evidence was appended.' } } : {}),
         ...(route.path === '/api/backups/compare/evidence/verify'
           ? { '503': { description: 'Integrity verifier coordinator is unavailable.' } } : {}),
-        ...(route.path.startsWith('/api/backups/compare/evidence') && route.path !== '/api/backups/compare/evidence/verify'
+        ...(route.path.startsWith('/api/backups/compare/evidence') && route.path !== '/api/backups/compare/evidence/verify' &&
+          !(route.method === 'post' && route.path === '/api/backups/compare/evidence/attestation/verify')
           ? { '503': { description: 'Evidence state is corrupt or over its configured capacity; it is not overwritten.' } } : {}),
         '429': { description: 'Rate limited where applicable; may include Retry-After.' },
         '500': { description: 'Service error; public response does not expose internal error codes consistently.' },

@@ -19,7 +19,7 @@ import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore,
   readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { compareBackups, exportBackupComparison, parseBackupComparisonFormat, parseBackupComparisonRequest } from './backup-comparison';
-import { parseBackupComparisonEvidenceQuery } from './backup-comparison-evidence';
+import { parseBackupComparisonEvidenceQuery, verifyBackupComparisonEvidenceAttestation } from './backup-comparison-evidence';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
@@ -3320,6 +3320,33 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (!ctx.env.CLOUD?.backupComparisonEvidenceIntegrity) return fail('备份比较证据校验需要云端协调器', 503);
     return ok({ ...await ctx.env.CLOUD.backupComparisonEvidenceIntegrity() });
+  },
+  'GET /api/backups/compare/evidence/attestation': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份比较证据验证包导出不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.downloadBackupComparisonEvidenceAttestation) return fail('备份比较证据验证包需要云端协调器', 503);
+    try {
+      const attachment = await ctx.env.CLOUD.downloadBackupComparisonEvidenceAttestation();
+      const response = textResponse(ctx, attachment.text, 'application/json; charset=utf-8',
+        'subhub-backup-comparison-evidence-attestation.json', true);
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-SHA256', attachment.sha256);
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Bytes', String(attachment.bytes));
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Sequence', String(attachment.sequence));
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Head', attachment.head);
+      response.headers.set('X-Subhub-Backup-Comparison-Attestation-Integrity', attachment.integrity);
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && /状态损坏|容量超限|大小限制/u.test(error.message)) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/backups/compare/evidence/attestation/verify': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份比较证据验证包校验不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'attestation')) {
+      throw new PublicError('备份比较证据验证包校验参数无效');
+    }
+    return ok({ ...await verifyBackupComparisonEvidenceAttestation(ctx.data.attestation) });
   },
   'POST /api/backups/refresh': async ctx => {
     if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');

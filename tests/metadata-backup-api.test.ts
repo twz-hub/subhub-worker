@@ -270,6 +270,31 @@ test('backup comparison evidence revalidates preview sources and persists only b
   assert.match(downloadBody, /^record_type,schema,version,sequence/m);
   assert.match(downloadBody, /,verified,/);
 
+  const attestationResponse = await view.call('/api/backups/compare/evidence/attestation');
+  assert.equal(attestationResponse.status, 200);
+  assert.equal(attestationResponse.headers.get('X-Subhub-Backup-Comparison-Attestation-Integrity'), 'verified');
+  assert.match(attestationResponse.headers.get('X-Subhub-Backup-Comparison-Attestation-SHA256') || '', /^[a-f0-9]{64}$/);
+  const attestationText = await attestationResponse.text();
+  assert.equal(attestationResponse.headers.get('X-Subhub-Backup-Comparison-Attestation-Bytes'), String(Buffer.byteLength(attestationText)));
+  const attestation = JSON.parse(attestationText);
+  assert.equal(attestation.evidence.revision, attestation.seal.head.revision);
+  assert.equal(attestation.evidence.entries.at(-1).sequence, attestation.seal.chain.records.at(-1).sequence);
+  const persistedEvidenceBeforeVerify = structuredClone(view.stored.get('backup-comparison-evidence'));
+  const persistedChainBeforeVerify = structuredClone(view.stored.get('backup-comparison-evidence-chain'));
+  const attestationVerification = await view.call('/api/backups/compare/evidence/attestation/verify', { attestation });
+  assert.equal(attestationVerification.status, 200);
+  assert.equal((await attestationVerification.json() as any).integrity, 'verified');
+  assert.deepEqual(view.stored.get('backup-comparison-evidence'), persistedEvidenceBeforeVerify);
+  assert.deepEqual(view.stored.get('backup-comparison-evidence-chain'), persistedChainBeforeVerify);
+  const invalidRequest = await view.call('/api/backups/compare/evidence/attestation/verify', { attestation, extra: true });
+  assert.equal(invalidRequest.status, 400);
+  const invalidAttestation = structuredClone(attestation);
+  invalidAttestation.seal.head.digest = 'f'.repeat(64);
+  const invalidAttestationResponse = await view.call('/api/backups/compare/evidence/attestation/verify',
+    { attestation: invalidAttestation });
+  assert.equal(invalidAttestationResponse.status, 200);
+  assert.equal((await invalidAttestationResponse.json() as any).integrity, 'invalid');
+
   const sealKeys = ['backup-comparison-evidence-chain', 'backup-comparison-evidence-head',
     'backup-comparison-evidence-chain-marker'];
   const savedSeal = new Map(sealKeys.map(key => [key, structuredClone(view.stored.get(key))]));
@@ -286,12 +311,19 @@ test('backup comparison evidence revalidates preview sources and persists only b
   const legacyDownload = await view.call('/api/backups/compare/evidence?format=ndjson');
   assert.equal(legacyDownload.status, 200);
   assert.equal(JSON.parse((await legacyDownload.text()).split('\n')[0]!).integrity, 'partial');
+  const legacyAttestation = await view.call('/api/backups/compare/evidence/attestation');
+  assert.equal(legacyAttestation.status, 200);
+  assert.equal(legacyAttestation.headers.get('X-Subhub-Backup-Comparison-Attestation-Integrity'), 'partial');
+  const legacyVerify = await view.call('/api/backups/compare/evidence/attestation/verify',
+    { attestation: await legacyAttestation.json() });
+  assert.equal((await legacyVerify.json() as any).integrity, 'partial');
   view.stored.set('backup-comparison-evidence', persisted);
   for (const [key, value] of savedSeal) view.stored.set(key, value);
 
   for (const key of sealKeys) view.stored.delete(key);
   assert.equal((await view.call('/api/backups/compare/evidence')).status, 503);
   assert.equal((await view.call('/api/backups/compare/evidence?format=ndjson')).status, 503);
+  assert.equal((await view.call('/api/backups/compare/evidence/attestation')).status, 503);
   for (const [key, value] of savedSeal) view.stored.set(key, value);
 
   const evidence = structuredClone(view.stored.get('backup-comparison-evidence')) as any;

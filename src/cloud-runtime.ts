@@ -10,6 +10,7 @@ import type { sourceLabelsView } from './source-labels';
 import type { MetadataBackup } from './metadata-backup';
 import type { BackupComparisonEvidenceFormat, BackupComparisonEvidenceQuery, applyBackupComparisonEvidence,
   BackupComparisonEvidenceIntegrityReport, BackupComparisonEvidenceView, exportBackupComparisonEvidence,
+  exportBackupComparisonEvidenceAttestation,
   previewBackupComparisonEvidence } from './backup-comparison-evidence';
 import type { applyScoreSnapshotRetention, captureScoreSnapshots, previewScoreSnapshotRetention, scoreSnapshotReport } from './score-explanations';
 import type { DeviceSession, DeviceSessionView } from './device-sessions';
@@ -309,6 +310,7 @@ export interface CloudRuntime {
   backupComparisonEvidence?(query: BackupComparisonEvidenceQuery): Promise<BackupComparisonEvidenceView>;
   downloadBackupComparisonEvidence?(query: BackupComparisonEvidenceQuery, format: BackupComparisonEvidenceFormat):
     Promise<Awaited<ReturnType<typeof exportBackupComparisonEvidence>>>;
+  downloadBackupComparisonEvidenceAttestation?(): Promise<Awaited<ReturnType<typeof exportBackupComparisonEvidenceAttestation>>>;
   backupComparisonEvidenceIntegrity?(): Promise<BackupComparisonEvidenceIntegrityReport>;
   auditAlertPolicy?(): AuditAlertPolicy;
   setAuditAlertPolicy?(policy: AuditAlertPolicy): void;

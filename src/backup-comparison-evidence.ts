@@ -137,6 +137,25 @@ export interface BackupComparisonEvidenceIntegrityReport {
   proof: BackupComparisonEvidenceChainRecord[];
 }
 
+export interface BackupComparisonEvidenceAttestation {
+  schema: 'subhub.backup-comparison-evidence-attestation.v1';
+  version: 1;
+  snapshotAt: number;
+  evidence: BackupComparisonEvidenceState;
+  seal: {
+    chain: BackupComparisonEvidenceChainState;
+    head: BackupComparisonEvidenceChainHead;
+    marker: { schema: 'subhub.backup-comparison-evidence-chain-marker.v1'; version: 1 };
+  };
+  snapshotSha256: string;
+}
+
+export interface BackupComparisonEvidenceAttestationVerification extends Omit<BackupComparisonEvidenceIntegrityReport, 'schema'> {
+  schema: 'subhub.backup-comparison-evidence-attestation-verification.v1';
+  snapshotAt: number | null;
+  snapshotSha256: string | null;
+}
+
 export interface BackupComparisonEvidenceQuery {
   limit: number;
   before?: number;
@@ -173,6 +192,8 @@ const chainSchema = 'subhub.backup-comparison-evidence-chain.v1' as const;
 const headSchema = 'subhub.backup-comparison-evidence-head.v1' as const;
 const markerSchema = 'subhub.backup-comparison-evidence-chain-marker.v1' as const;
 const integritySchema = 'subhub.backup-comparison-evidence-integrity-report.v1' as const;
+const attestationSchema = 'subhub.backup-comparison-evidence-attestation.v1' as const;
+const attestationVerificationSchema = 'subhub.backup-comparison-evidence-attestation-verification.v1' as const;
 const maxTimestamp = 8_640_000_000_000_000;
 const sha256Pattern = /^[a-f0-9]{64}$/u;
 const genesisDigest = '0'.repeat(64);
@@ -200,6 +221,18 @@ function encodedSize(value: unknown): number {
   } catch {
     return Number.POSITIVE_INFINITY;
   }
+}
+
+function canonicalJson(value: unknown, depth = 0): string {
+  if (depth > 100) throw new PublicError('备份比较证据验证包嵌套过深');
+  if (value === null || typeof value !== 'object') {
+    const encoded = JSON.stringify(value);
+    if (encoded === undefined) throw new PublicError('备份比较证据验证包无法规范化');
+    return encoded;
+  }
+  if (Array.isArray(value)) return '[' + value.map(item => canonicalJson(item, depth + 1)).join(',') + ']';
+  if (!isRecord(value)) throw new PublicError('备份比较证据验证包格式无效');
+  return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonicalJson(value[key], depth + 1)).join(',') + '}';
 }
 
 function emptyState(): BackupComparisonEvidenceState {
@@ -426,7 +459,7 @@ async function resolveEvidenceChain(input: unknown, seal: BackupComparisonEviden
     if (state.chainVersion === 1) throw new BackupComparisonEvidenceChainError('chain_missing');
     if (state.revision === 0) chain = emptyEvidenceChain();
     else {
-      const legacyDigest = await sha256(`${chainDomain}:legacy-anchor\n${state.revision}\n${JSON.stringify(state)}`);
+      const legacyDigest = await sha256(`${chainDomain}:legacy-anchor\n${state.revision}\n${canonicalJson(state)}`);
       chain = { schema: chainSchema, version: 1, revision: state.revision, anchorSequence: state.revision,
         anchorDigest: legacyDigest, legacyThrough: state.revision, records: [] };
     }
@@ -539,6 +572,73 @@ async function appendEvidenceChain(resolved: ResolvedEvidenceChain, state: Backu
 export async function verifyBackupComparisonEvidenceIntegrity(input: unknown, seal: BackupComparisonEvidenceSealInput | undefined,
   nowMs = Date.now()): Promise<BackupComparisonEvidenceIntegrityReport> {
   return verifyBackupComparisonEvidenceChain(input, seal, nowMs);
+}
+
+export async function exportBackupComparisonEvidenceAttestation(input: unknown,
+  seal: BackupComparisonEvidenceSealInput | undefined, snapshotAt = Date.now()) {
+  if (!isTimestamp(snapshotAt)) throw new PublicError('备份比较证据验证包时刻无效');
+  const read = readBackupComparisonEvidence(input, snapshotAt);
+  if (read.degraded) throw new PublicError('备份比较证据状态损坏，拒绝导出验证包');
+  const resolved = await resolveEvidenceChain(input, seal, snapshotAt);
+  const base = { schema: attestationSchema, version: 1 as const, snapshotAt,
+    evidence: read.state, seal: { chain: resolved.chain, head: resolved.head, marker: resolved.marker } };
+  const snapshotSha256 = await sha256(canonicalJson(base));
+  const attestation: BackupComparisonEvidenceAttestation = { ...base, snapshotSha256 };
+  const text = JSON.stringify(attestation) + '\n';
+  const bytes = textEncoder.encode(text).byteLength;
+  if (bytes > BACKUP_COMPARISON_EVIDENCE_LIMITS.outputBytes) throw new PublicError('备份比较证据验证包超出大小限制');
+  return { attestation, text, bytes, sha256: await sha256(text), sequence: read.state.revision,
+    head: resolved.head.digest, integrity: resolved.report.integrity };
+}
+
+function attestationVerificationReport(nowMs: number, report: BackupComparisonEvidenceIntegrityReport,
+  snapshotAt: number | null, snapshotSha256: string | null): BackupComparisonEvidenceAttestationVerification {
+  return { ...report, schema: attestationVerificationSchema, verifiedAt: nowMs, snapshotAt, snapshotSha256 };
+}
+
+export async function verifyBackupComparisonEvidenceAttestation(input: unknown,
+  nowMs = Date.now()): Promise<BackupComparisonEvidenceAttestationVerification> {
+  if (!isTimestamp(nowMs)) throw new PublicError('备份比较证据验证时刻无效');
+  if (!isRecord(input) || encodedSize(input) > BACKUP_COMPARISON_EVIDENCE_LIMITS.outputBytes ||
+      !exactKeys(input, ['schema', 'version', 'snapshotAt', 'evidence', 'seal', 'snapshotSha256']) ||
+      input.schema !== attestationSchema || input.version !== 1 || !isTimestamp(input.snapshotAt) ||
+      !isRecord(input.seal) || !exactKeys(input.seal, ['chain', 'head', 'marker']) ||
+      typeof input.snapshotSha256 !== 'string' || !sha256Pattern.test(input.snapshotSha256)) {
+    throw new PublicError('备份比较证据验证包格式无效或超出大小限制');
+  }
+  const snapshotAt = input.snapshotAt as number;
+  const snapshotSha256 = input.snapshotSha256 as string;
+  const base = { schema: input.schema, version: input.version, snapshotAt: input.snapshotAt,
+    evidence: input.evidence, seal: input.seal };
+  const snapshotDigest = await sha256(canonicalJson(base));
+  if (snapshotDigest !== snapshotSha256) {
+    return attestationVerificationReport(nowMs, invalidEvidenceChainReport(nowMs, null, 'snapshot_digest_mismatch'),
+      snapshotAt, snapshotSha256);
+  }
+  const read = readBackupComparisonEvidence(input.evidence, snapshotAt);
+  if (read.degraded) return attestationVerificationReport(nowMs,
+    invalidEvidenceChainReport(nowMs, null, 'state_corrupt'), snapshotAt, snapshotSha256);
+  try {
+    const isLegacyState = read.state.chainVersion !== 1;
+    const resolved = await resolveEvidenceChain(input.evidence, isLegacyState ? undefined :
+      input.seal as unknown as BackupComparisonEvidenceSealInput, snapshotAt);
+    if (isLegacyState && (!isRecord(input.seal) || !exactKeys(input.seal, ['chain', 'head', 'marker']) ||
+        !validEvidenceChain(input.seal.chain) || !validEvidenceChainHead(input.seal.head) ||
+        !validEvidenceChainMarker(input.seal.marker) || canonicalJson(input.seal.chain) !== canonicalJson(resolved.chain) ||
+        canonicalJson(input.seal.head) !== canonicalJson(resolved.head) ||
+        canonicalJson(input.seal.marker) !== canonicalJson(resolved.marker))) {
+      throw new BackupComparisonEvidenceChainError('attestation_seal_mismatch');
+    }
+    return attestationVerificationReport(nowMs, resolved.report, snapshotAt, snapshotSha256);
+  } catch (error) {
+    if (error instanceof BackupComparisonEvidenceChainError) {
+      return attestationVerificationReport(nowMs, reportBase(nowMs, read.state, 'invalid', [error.reason], {
+        expectedHead: error.expectedHead, computedHead: error.computedHead, firstInvalidSequence: error.sequence,
+      }), snapshotAt, snapshotSha256);
+    }
+    return attestationVerificationReport(nowMs, invalidEvidenceChainReport(nowMs, read.state, 'chain_mismatch'),
+      snapshotAt, snapshotSha256);
+  }
 }
 
 function diffFromReport(value: unknown): BackupComparisonEvidenceDiff {

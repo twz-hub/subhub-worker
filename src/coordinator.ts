@@ -35,7 +35,8 @@ import { auditAlertHistoryDownload, type AuditAlertHistoryExportFilters } from '
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
-import { applyBackupComparisonEvidence, exportBackupComparisonEvidence, previewBackupComparisonEvidence,
+import { applyBackupComparisonEvidence, exportBackupComparisonEvidence, exportBackupComparisonEvidenceAttestation,
+  previewBackupComparisonEvidence,
   queryVerifiedBackupComparisonEvidence, readBackupComparisonEvidence, verifyBackupComparisonEvidenceIntegrity } from './backup-comparison-evidence';
 import { auditExport } from './audit-export';
 import { canonicalApiRequest } from './api-version';
@@ -683,6 +684,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE, BACKUP_COMPARISON_EVIDENCE_CHAIN,
             BACKUP_COMPARISON_EVIDENCE_HEAD, BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER]);
           return exportBackupComparisonEvidence(stored.get(BACKUP_COMPARISON_EVIDENCE), query, format, Date.now(), {
+            chain: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN), head: stored.get(BACKUP_COMPARISON_EVIDENCE_HEAD),
+            marker: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER),
+          });
+        },
+        downloadBackupComparisonEvidenceAttestation: async () => {
+          const stored = await ctx.storage.get<unknown>([BACKUP_COMPARISON_EVIDENCE, BACKUP_COMPARISON_EVIDENCE_CHAIN,
+            BACKUP_COMPARISON_EVIDENCE_HEAD, BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER]);
+          return exportBackupComparisonEvidenceAttestation(stored.get(BACKUP_COMPARISON_EVIDENCE), {
             chain: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN), head: stored.get(BACKUP_COMPARISON_EVIDENCE_HEAD),
             marker: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER),
           });
