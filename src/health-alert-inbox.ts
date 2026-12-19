@@ -1,7 +1,7 @@
 import { PublicError } from './util';
 
 export const HEALTH_ALERT_INBOX_LIMITS = Object.freeze({ incidents: 64, bytes: 48 * 1024, page: 50, maxPage: 100,
-  auditEvents: 12, minSnoozeMs: 60_000, maxSnoozeMs: 7 * 86_400_000 });
+  auditEvents: 12, batchActions: 64, minSnoozeMs: 60_000, maxSnoozeMs: 7 * 86_400_000 });
 
 export type HealthAlertInboxCode = 'HEALTH_SUCCESS_RATE_LOW' | 'HEALTH_LATENCY_HIGH' | 'HEALTH_SUCCESS_RATE_DECLINING';
 export type HealthAlertInboxStatus = 'open' | 'acknowledged' | 'snoozed' | 'recovered' | 'resolved' | 'policy_changed';
@@ -39,10 +39,16 @@ export interface HealthAlertInboxQuery {
   lastSeenThroughAt: number | null;
   limit: number;
 }
-export type HealthAlertInboxCommand =
+export type HealthAlertInboxActionCommand =
   | { action: 'acknowledge'; expectedStateRevision: number; expectedRevision: number; id: number }
   | { action: 'snooze'; expectedStateRevision: number; expectedRevision: number; id: number; until: number }
   | { action: 'resolve'; expectedStateRevision: number; expectedRevision: number; id: number; confirmed: true };
+export type HealthAlertInboxBatchItem =
+  | { action: 'acknowledge'; expectedRevision: number; id: number }
+  | { action: 'snooze'; expectedRevision: number; id: number; until: number }
+  | { action: 'resolve'; expectedRevision: number; id: number; confirmed: true };
+export type HealthAlertInboxCommand = HealthAlertInboxActionCommand |
+  { action: 'batch'; expectedStateRevision: number; items: HealthAlertInboxBatchItem[] };
 
 const alertCodes = new Set<HealthAlertInboxCode>([
   'HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING',
@@ -309,7 +315,7 @@ export function recordHealthAlertInboxEvaluation(input: unknown, report: unknown
   return { state, changed, migrated: current.migrated };
 }
 
-function parseCommand(input: unknown): HealthAlertInboxCommand {
+function parseActionCommand(input: unknown): HealthAlertInboxActionCommand {
   if (!record(input) || typeof input.action !== 'string' || !integer(input.expectedStateRevision) ||
       !integer(input.expectedRevision, 1) || !integer(input.id, 1)) throw new PublicError('健康告警收件箱处置参数无效');
   if (input.action === 'acknowledge' && exact(input, ['action', 'expectedStateRevision', 'expectedRevision', 'id'])) {
@@ -325,29 +331,80 @@ function parseCommand(input: unknown): HealthAlertInboxCommand {
   throw new PublicError('健康告警收件箱处置参数无效');
 }
 
+function parseCommand(input: unknown): HealthAlertInboxCommand {
+  if (!record(input) || typeof input.action !== 'string') throw new PublicError('健康告警收件箱处置参数无效');
+  if (input.action !== 'batch') return parseActionCommand(input);
+  if (!exact(input, ['action', 'expectedStateRevision', 'items']) || !integer(input.expectedStateRevision) ||
+      !Array.isArray(input.items) || input.items.length < 1 || input.items.length > HEALTH_ALERT_INBOX_LIMITS.batchActions) {
+    throw new PublicError('健康告警收件箱批量处置参数无效');
+  }
+  const ids = new Set<number>();
+  const items = input.items.map(raw => {
+    if (!record(raw) || raw.action === 'batch' || Object.hasOwn(raw, 'expectedStateRevision')) {
+      throw new PublicError('健康告警收件箱批量处置参数无效');
+    }
+    const command = parseActionCommand({ ...raw, expectedStateRevision: input.expectedStateRevision });
+    if (ids.has(command.id)) throw new PublicError('健康告警收件箱批量处置事件重复');
+    ids.add(command.id);
+    const { expectedStateRevision: _expectedStateRevision, ...item } = command;
+    return item;
+  });
+  return { action: 'batch', expectedStateRevision: Number(input.expectedStateRevision), items };
+}
+
+function validateAction(entry: HealthAlertInboxIncident, command: HealthAlertInboxActionCommand, nowMs: number): void {
+  if (entry.revision !== command.expectedRevision) throw new PublicError('健康告警事件版本冲突，请重新读取');
+  if (!activeStatuses.has(entry.status)) throw new PublicError('健康告警事件已关闭，不能处置');
+  if (command.action === 'snooze' && (command.until < nowMs + HEALTH_ALERT_INBOX_LIMITS.minSnoozeMs ||
+      command.until > nowMs + HEALTH_ALERT_INBOX_LIMITS.maxSnoozeMs)) throw new PublicError('健康告警静默时长无效');
+}
+
+function applyAction(entry: HealthAlertInboxIncident, command: HealthAlertInboxActionCommand, revision: number,
+  nowMs: number): HealthAlertInboxIncident {
+  const nextStatus: HealthAlertInboxStatus = command.action === 'acknowledge' ? 'acknowledged' :
+    command.action === 'snooze' ? 'snoozed' : 'resolved';
+  const auditAction: HealthAlertInboxAuditAction = command.action === 'acknowledge' ? 'acknowledged' :
+    command.action === 'snooze' ? 'snoozed' : 'resolved';
+  return { ...entry, revision, status: nextStatus,
+    acknowledgedAt: command.action === 'acknowledge' ? nowMs : entry.acknowledgedAt,
+    snoozedUntil: command.action === 'snooze' ? command.until : null,
+    recoveredAt: null, resolvedAt: command.action === 'resolve' ? nowMs : null,
+    policyChangedAt: null, policyChanges: [], audit: appendAudit(entry, auditAction, nowMs, 'admin') };
+}
+
 export function updateHealthAlertInbox(input: unknown, commandInput: unknown, nowMs = Date.now()) {
   if (!timestamp(nowMs)) throw new PublicError('健康告警收件箱处置时间无效');
   const command = parseCommand(commandInput);
   const current = readHealthAlertInbox(input, nowMs);
   if (current.degraded) throw new PublicError('健康告警收件箱存储损坏，拒绝覆盖');
   if (current.state.revision !== command.expectedStateRevision) throw new PublicError('健康告警收件箱版本冲突，请重新读取');
+  if (command.action === 'batch') {
+    const selected = command.items.map(item => {
+      const index = current.state.entries.findIndex(entry => entry.id === item.id);
+      if (index < 0) return null;
+      const previous = current.state.entries[index];
+      validateAction(previous, { ...item, expectedStateRevision: command.expectedStateRevision }, nowMs);
+      return { index, previous, item };
+    });
+    if (selected.some(item => item === null)) return null;
+    const revision = nextStateRevision(current.state);
+    const entries = current.state.entries.map(copyIncident);
+    const incidents = selected.map(item => {
+      const applied = applyAction(item!.previous, { ...item!.item,
+        expectedStateRevision: command.expectedStateRevision }, revision, nowMs);
+      entries[item!.index] = applied;
+      return copyIncident(applied);
+    });
+    const state: HealthAlertInboxState = { version: 2, revision, sequence: current.state.sequence, entries };
+    assertWithinLimit(state);
+    return { state, changed: true, incidents };
+  }
   const index = current.state.entries.findIndex(entry => entry.id === command.id);
   if (index < 0) return null;
   const previous = current.state.entries[index];
-  if (previous.revision !== command.expectedRevision) throw new PublicError('健康告警事件版本冲突，请重新读取');
-  if (!activeStatuses.has(previous.status)) throw new PublicError('健康告警事件已关闭，不能处置');
-  if (command.action === 'snooze' && (command.until < nowMs + HEALTH_ALERT_INBOX_LIMITS.minSnoozeMs ||
-      command.until > nowMs + HEALTH_ALERT_INBOX_LIMITS.maxSnoozeMs)) throw new PublicError('健康告警静默时长无效');
+  validateAction(previous, command, nowMs);
   const revision = nextStateRevision(current.state);
-  const nextStatus: HealthAlertInboxStatus = command.action === 'acknowledge' ? 'acknowledged' :
-    command.action === 'snooze' ? 'snoozed' : 'resolved';
-  const auditAction: HealthAlertInboxAuditAction = command.action === 'acknowledge' ? 'acknowledged' :
-    command.action === 'snooze' ? 'snoozed' : 'resolved';
-  const entry: HealthAlertInboxIncident = { ...previous, revision, status: nextStatus,
-    acknowledgedAt: command.action === 'acknowledge' ? nowMs : previous.acknowledgedAt,
-    snoozedUntil: command.action === 'snooze' ? command.until : null,
-    recoveredAt: null, resolvedAt: command.action === 'resolve' ? nowMs : null, policyChangedAt: null, policyChanges: [],
-    audit: appendAudit(previous, auditAction, nowMs, 'admin') };
+  const entry = applyAction(previous, command, revision, nowMs);
   const entries = current.state.entries.map((item, itemIndex) => itemIndex === index ? entry : copyIncident(item));
   const state: HealthAlertInboxState = { version: 2, revision, sequence: current.state.sequence, entries };
   assertWithinLimit(state);

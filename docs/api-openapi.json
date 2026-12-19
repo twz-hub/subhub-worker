@@ -5041,7 +5041,7 @@
     "/api/health/alerts/inbox/actions": {
       "post": {
         "operationId": "postApiHealthAlertsInboxActions",
-        "summary": "版本保护的确认、静默与处置",
+        "summary": "版本保护的确认、静默与原子批量处置",
         "security": [
           {
             "PanelSession": []
@@ -5059,6 +5059,12 @@
           },
           "403": {
             "description": "Insufficient role or request rejected where applicable."
+          },
+          "404": {
+            "description": "Health alert incident does not exist."
+          },
+          "409": {
+            "description": "Inbox or incident revision conflict."
           },
           "429": {
             "description": "Rate limited where applicable; may include Retry-After."

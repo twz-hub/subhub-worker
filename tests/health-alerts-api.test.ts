@@ -262,6 +262,49 @@ test('health alert inbox is admin-only, records only real evaluations and applie
   assert.equal(body.entries[0].audit.at(-1).action, 'recovered');
 });
 
+test('health alert inbox batches mixed actions atomically with one revision increment', async () => {
+  const view = fixture('admin');
+  const now = Date.now();
+  const opened = recordHealthAlertInboxEvaluation(undefined, {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 2 }, { code: 'HEALTH_LATENCY_HIGH', matchedNodes: 1 }],
+    notifications: [], evaluations: [
+      { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'ongoing' },
+      { ruleId: 'latency', code: 'HEALTH_LATENCY_HIGH', incidentStatus: 'ongoing' },
+    ],
+  }, now).state;
+  view.setInboxState(opened);
+  const [rate, latency] = opened.entries;
+  const command = { action: 'batch', expectedStateRevision: opened.revision, items: [
+    { action: 'resolve', id: rate.id, expectedRevision: rate.revision, confirmed: true },
+    { action: 'snooze', id: latency.id, expectedRevision: latency.revision, until: now + 120_000 },
+  ] };
+  const path = '/api/health/alerts/inbox/actions';
+  const response = await view.requestPath(path, true, 'POST', command);
+  assert.equal(response.status, 200, await response.clone().text());
+  const result = await response.json() as any;
+  assert.deepEqual(result.incidents.map((entry: any) => [entry.id, entry.status]), [
+    [rate.id, 'resolved'], [latency.id, 'snoozed'],
+  ]);
+  assert.equal(result.state.revision, opened.revision + 1);
+  assert.equal(result.state.entries.find((entry: any) => entry.id === rate.id).revision, result.state.revision);
+  assert.equal(result.state.entries.find((entry: any) => entry.id === latency.id).revision, result.state.revision);
+  assert.equal(view.inboxState() && (view.inboxState() as any).revision, result.state.revision);
+
+  const currentRate = result.state.entries.find((entry: any) => entry.id === rate.id);
+  const currentLatency = result.state.entries.find((entry: any) => entry.id === latency.id);
+  const staleItemBatch = { action: 'batch', expectedStateRevision: result.state.revision, items: [
+    { action: 'acknowledge', id: currentLatency.id, expectedRevision: currentLatency.revision },
+    { action: 'acknowledge', id: currentRate.id, expectedRevision: currentRate.revision + 1 },
+  ] };
+  const staleItem = await view.requestPath(path, true, 'POST', staleItemBatch);
+  assert.equal(staleItem.status, 409, await staleItem.clone().text());
+  assert.deepEqual(view.inboxState(), result.state);
+
+  const stale = await view.requestPath(path, true, 'POST', command);
+  assert.equal(stale.status, 409, await stale.clone().text());
+  assert.equal((view.inboxState() as any).revision, result.state.revision);
+});
+
 test('health alert inbox can find a continuing incident by its recent occurrence time', async () => {
   const view = fixture('admin');
   const firstSeenAt = Date.now() - 86_400_000;

@@ -188,6 +188,72 @@ test('acknowledgement and resolution require fresh revisions and leave an admin-
     expectedStateRevision: resolved.state.revision, expectedRevision: 1 }, now + 3), null);
 });
 
+test('batch inbox actions validate against one snapshot and commit one revision in input order', () => {
+  const opened = recordHealthAlertInboxEvaluation(undefined,
+    report([active('HEALTH_SUCCESS_RATE_LOW'), active('HEALTH_LATENCY_HIGH')], []), now).state;
+  const [rate, latency] = opened.entries;
+  const result = updateHealthAlertInbox(opened, { action: 'batch', expectedStateRevision: opened.revision, items: [
+    { action: 'snooze', id: latency.id, expectedRevision: latency.revision,
+      until: now + HEALTH_ALERT_INBOX_LIMITS.minSnoozeMs + 1 },
+    { action: 'acknowledge', id: rate.id, expectedRevision: rate.revision },
+  ] }, now + 1)!;
+
+  assert.equal(result.changed, true);
+  assert.equal(result.state.revision, opened.revision + 1);
+  assert.deepEqual(result.incidents.map(entry => [entry.id, entry.status]), [
+    [latency.id, 'snoozed'], [rate.id, 'acknowledged'],
+  ]);
+  assert.ok(result.incidents.every(entry => entry.revision === result.state.revision));
+  assert.equal(result.incidents[0].audit.at(-1)?.action, 'snoozed');
+  assert.equal(result.incidents[1].audit.at(-1)?.action, 'acknowledged');
+  assert.deepEqual(opened.entries.map(entry => entry.status), ['open', 'open']);
+});
+
+test('batch inbox actions reject late conflicts, closed targets, duplicates and missing confirmations atomically', () => {
+  const opened = recordHealthAlertInboxEvaluation(undefined,
+    report([active('HEALTH_SUCCESS_RATE_LOW'), active('HEALTH_LATENCY_HIGH')], []), now).state;
+  const [rate, latency] = opened.entries;
+  const command = { action: 'batch', expectedStateRevision: opened.revision, items: [
+    { action: 'acknowledge', id: rate.id, expectedRevision: rate.revision },
+    { action: 'resolve', id: latency.id, expectedRevision: latency.revision + 1, confirmed: true },
+  ] };
+  const snapshot = structuredClone(opened);
+  assert.throws(() => updateHealthAlertInbox(opened, command, now + 1), /版本冲突/);
+  assert.deepEqual(opened, snapshot);
+
+  const recovered = recordHealthAlertInboxEvaluation(opened,
+    report([active('HEALTH_SUCCESS_RATE_LOW')], ['HEALTH_LATENCY_RECOVERED']), now + 1).state;
+  const activeRate = recovered.entries.find(entry => entry.code === 'HEALTH_SUCCESS_RATE_LOW')!;
+  const closedLatency = recovered.entries.find(entry => entry.code === 'HEALTH_LATENCY_HIGH')!;
+  const recoveredSnapshot = structuredClone(recovered);
+  assert.throws(() => updateHealthAlertInbox(recovered, { action: 'batch', expectedStateRevision: recovered.revision,
+    items: [{ action: 'acknowledge', id: activeRate.id, expectedRevision: activeRate.revision },
+      { action: 'acknowledge', id: closedLatency.id, expectedRevision: closedLatency.revision }] }, now + 2), /已关闭/);
+  assert.deepEqual(recovered, recoveredSnapshot);
+  assert.throws(() => updateHealthAlertInbox(opened, { action: 'batch', expectedStateRevision: opened.revision,
+    items: [{ action: 'acknowledge', id: rate.id, expectedRevision: rate.revision },
+      { action: 'acknowledge', id: rate.id, expectedRevision: rate.revision }] }, now + 1), /重复/);
+  assert.throws(() => updateHealthAlertInbox(opened, { action: 'batch', expectedStateRevision: opened.revision,
+    items: [{ action: 'acknowledge', id: rate.id, expectedRevision: rate.revision },
+      { action: 'resolve', id: latency.id, expectedRevision: latency.revision }] }, now + 1), /参数无效/);
+  assert.equal(updateHealthAlertInbox(opened, { action: 'batch', expectedStateRevision: opened.revision,
+    items: [{ action: 'acknowledge', id: rate.id, expectedRevision: rate.revision },
+      { action: 'acknowledge', id: 99, expectedRevision: 1 }] }, now + 1), null);
+  assert.deepEqual(opened, snapshot);
+});
+
+test('batch inbox actions enforce the bounded item count and common state revision', () => {
+  const opened = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const entry = opened.entries[0];
+  const tooMany = Array.from({ length: HEALTH_ALERT_INBOX_LIMITS.batchActions + 1 }, (_, index) => ({
+    action: 'acknowledge', id: index + 1, expectedRevision: entry.revision,
+  }));
+  assert.throws(() => updateHealthAlertInbox(opened, { action: 'batch', expectedStateRevision: opened.revision,
+    items: tooMany }, now + 1), /批量处置参数无效/);
+  assert.throws(() => updateHealthAlertInbox(opened, { action: 'batch', expectedStateRevision: opened.revision + 1,
+    items: [{ action: 'acknowledge', id: entry.id, expectedRevision: entry.revision }] }, now + 1), /版本冲突/);
+});
+
 test('snooze bounds, expiry reopening and recovery after acknowledgement are deterministic', () => {
   const opened = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
   const incident = opened.entries[0];
