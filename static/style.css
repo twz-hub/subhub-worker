@@ -374,6 +374,10 @@ button.chip:hover { border-color: var(--border-strong); color: var(--text); }
 .settings-browser-load p { flex: 1 1 16rem; margin: 0; }
 .settings-browser-load button { min-height: 44px; max-width: 100%; white-space: normal; }
 .settings-browser-load :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.source-cards-load-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 8px 12px; min-width: 0; }
+.source-cards-load-recovery [role="status"] { flex: 1 1 16rem; min-width: 0; }
+.source-cards-load-recovery button { min-height: 44px; max-width: 100%; white-space: normal; }
+.source-cards-load-recovery :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .toolbar-batch {
   background: rgba(255,255,255,.03); border: 1px solid var(--border);
   border-radius: var(--radius-sm); padding: 9px 13px;

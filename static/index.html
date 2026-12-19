@@ -657,7 +657,11 @@
         <div class="card-title">已保存的订阅源 <span class="source-count" id="subSourceCount">0</span></div>
         <button class="icon-btn" id="btnRefreshSubs" type="button" title="刷新订阅源列表" aria-label="刷新订阅源列表"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button>
       </div>
-      <div id="subSourceList" class="sub-source-list" aria-live="polite"><div class="empty-mini">正在加载订阅源...</div></div>
+      <div id="subSourceList" class="sub-source-list" aria-live="polite" tabindex="-1"><div class="empty-mini">正在加载订阅源...</div></div>
+      <div class="source-cards-load-recovery">
+        <span id="sourceCardsLoadStatus" role="status" aria-live="polite" aria-atomic="true">订阅源卡片增强将在打开导入页时加载。</span>
+        <button class="btn btn-ghost btn-sm" id="retrySourceCards" type="button" aria-describedby="sourceCardsLoadStatus" hidden>重试加载订阅源卡片增强</button>
+      </div>
       <div id="sourceSyncStatusMount">
         <button id="sourceSyncStatusLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="sourceSyncStatusMount" aria-describedby="sourceSyncStatusLoadStatus">加载云端同步状态</button>
         <span id="sourceSyncStatusLoadStatus" role="status" aria-live="polite">只读状态按需加载；预演工具需在面板内另行加载。</span>

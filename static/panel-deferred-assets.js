@@ -6,7 +6,7 @@
     authRecovery: { script: 'auth-recovery', style: 'auth-recovery' },
     personalDownload: { mount: '', button: '', label: '个人订阅下载', script: 'personal-download', style: 'user-workspace' },
     healthAnalytics: { mount: '', button: '', label: '节点健康分析', script: 'health-analytics', style: 'health-analytics' },
-    sourceCards: { script: 'source-cards', style: 'source-cards' },
+    sourceCards: { script: 'source-cards', style: 'source-cards', failureStatus: 'sourceCardsLoadStatus', retryButton: 'retrySourceCards', successFocus: 'subSourceList', retryingStatus: '正在重试加载订阅源卡片增强…', successStatus: '订阅源卡片增强已加载。', failureStatusText: '订阅源卡片增强加载失败；订阅源列表仍可使用，可在此重试。' },
     importTemplates: { script: 'import-templates', style: 'import-templates', failureStatus: 'importTemplatesLoadStatus', retryButton: 'retryImportTemplates', successFocus: 'importTemplatesSummary', retryingStatus: '正在重试加载导入模板库…', successStatus: '导入模板库已加载；可展开使用。', failureStatusText: '导入模板库加载失败；可在此重试，未发出 API 请求。' },
     settingsBrowser: { script: 'settings-browser', style: 'settings-browser', failureStatus: 'settingsBrowserLoadStatus', retryButton: 'retrySettingsBrowser', successFocus: 'settingsSearch', retryingStatus: '正在重试加载设置搜索与分组…', successStatus: '设置搜索与分组已加载。', failureStatusText: '设置搜索与分组加载失败；全部设置仍可使用，可在此重试。' },
     nodeBatchEdit: { mount: 'nodeBatchEditMount', button: 'nodeBatchEditLoad', label: '批量编辑节点', script: 'node-batch-edit', style: 'node-batch-edit' },
@@ -202,7 +202,22 @@
 
   async function loadPageModule(name, ready, restoreFocus = false) {
     const definition = definitions[name];
+    const existing = records.get(name);
+    const showFailure = () => {
+      if (definition.failureStatus) {
+        const status = document.getElementById(definition.failureStatus);
+        const button = definition.retryButton && document.getElementById(definition.retryButton);
+        if (status) status.textContent = definition.failureStatusText || '筛选视图加载失败；可在此重试，未发出 API 请求。';
+        if (button) button.hidden = false;
+      }
+    };
+    if (existing?.failed) {
+      showFailure();
+      return false;
+    }
     if (await loadAsset(name)) {
+      const record = records.get(name);
+      if (record) record.failed = false;
       const button = definition.retryButton && document.getElementById(definition.retryButton);
       const active = document.activeElement;
       const focusReleased = !active || active === document.body || active === document.documentElement;
@@ -215,12 +230,9 @@
       focusTarget?.focus?.({ preventScroll: true });
       return true;
     }
-    if (definition.failureStatus) {
-      const status = document.getElementById(definition.failureStatus);
-      const button = definition.retryButton && document.getElementById(definition.retryButton);
-      if (status) status.textContent = definition.failureStatusText || '筛选视图加载失败；可在此重试，未发出 API 请求。';
-      if (button) button.hidden = false;
-    }
+    const record = records.get(name);
+    if (record) record.failed = true;
+    showFailure();
     return false;
   }
 
@@ -238,6 +250,8 @@
         button.setAttribute('aria-busy', 'true');
         const status = document.getElementById(definition.failureStatus);
         if (status) status.textContent = definition.retryingStatus || '正在重试加载保存视图…';
+        const record = records.get(name);
+        if (record) record.failed = false;
         return loadPageModule(name, ready, restoreFocus).finally(() => {
           button.disabled = false;
           button.removeAttribute('aria-busy');

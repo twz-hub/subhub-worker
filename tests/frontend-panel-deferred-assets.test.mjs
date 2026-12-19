@@ -32,8 +32,8 @@ class Element {
   click() { return this.onclick?.() ?? this.events.click?.(); }
 }
 
-function fixture({ failOnce = false } = {}) {
-  const document = { head: new Element(), body: new Element(), documentElement: new Element(), activeElement: null, elements: new Map(), resources: [], failOnce };
+function fixture({ failOnce = false, failResource = null } = {}) {
+  const document = { head: new Element(), body: new Element(), documentElement: new Element(), activeElement: null, elements: new Map(), resources: [], failOnce, failResource };
   document.head.ownerDocument = document;
   document.body.ownerDocument = document;
   document.documentElement.ownerDocument = document;
@@ -58,6 +58,16 @@ function fixture({ failOnce = false } = {}) {
   retryButton.id = 'retrySavedNodeViews';
   retryButton.hidden = true;
   document.elements.set(retryButton.id, retryButton);
+  const sourceCardsRetry = new Element();
+  sourceCardsRetry.id = 'retrySourceCards';
+  sourceCardsRetry.hidden = true;
+  document.elements.set(sourceCardsRetry.id, sourceCardsRetry);
+  const sourceCardsStatus = new Element();
+  sourceCardsStatus.id = 'sourceCardsLoadStatus';
+  document.elements.set(sourceCardsStatus.id, sourceCardsStatus);
+  const sourceList = new Element();
+  sourceList.id = 'subSourceList';
+  document.elements.set(sourceList.id, sourceList);
   const importRetry = document.elements.get('retryImportTemplates');
   importRetry.hidden = true;
   document.elements.get('importTemplates').hidden = true;
@@ -86,7 +96,10 @@ function fixture({ failOnce = false } = {}) {
   document.head.appendChild = child => {
     child.parentNode = document.head; child.tagName = child.tagName || child.rel || 'script';
     document.head.children.push(child); document.resources.push(child);
-    const fail = document.failOnce; document.failOnce = false;
+    const resource = child.src || child.href;
+    const fail = document.failOnce || document.failResource === resource;
+    document.failOnce = false;
+    if (document.failResource === resource) document.failResource = null;
     queueMicrotask(() => fail ? child.onerror?.() : child.onload?.());
     return child;
   };
@@ -188,6 +201,60 @@ test('failed import template assets expose an in-place retry and return focus to
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
     '/import-templates.css', '/source-cards.css', '/source-cards.js', '/import-templates.css', '/import-templates.js',
   ]);
+});
+
+test('failed source-card styles expose an accessible retry and restore focus to the source list', async () => {
+  const view = fixture({ failResource: '/source-cards.css' });
+  const status = view.document.getElementById('sourceCardsLoadStatus');
+  const retry = view.document.getElementById('retrySourceCards');
+  const sourceList = view.document.getElementById('subSourceList');
+  const ready = [];
+  assert.match(html, /id="retrySourceCards"[^>]+aria-describedby="sourceCardsLoadStatus"[^>]+hidden/);
+  assert.match(html, /id="sourceCardsLoadStatus"[^>]+role="status"[^>]+aria-live="polite"/);
+  assert.match(loader, /sourceCards:\s*\{[^}]*failureStatus:\s*'sourceCardsLoadStatus'[^}]*retryButton:\s*'retrySourceCards'[^}]*successFocus:\s*'subSourceList'/);
+  assert.match(html, /id="subSourceList"[^>]*tabindex="-1"/);
+  assert.match(readFileSync(new URL('../static/style.css', import.meta.url), 'utf8'), /\.source-cards-load-recovery\s*\{[^}]*flex-wrap:\s*wrap/s);
+  await view.api.loadPage('import', name => ready.push(name));
+  assert.deepEqual(ready, ['importTemplates']);
+  assert.equal(retry.hidden, false);
+  assert.match(status.textContent, /增强加载失败；订阅源列表仍可使用，可在此重试/);
+  const failedResources = view.document.resources.length;
+  await view.api.loadPage('import', name => ready.push(name));
+  assert.deepEqual(ready.filter(name => name === 'sourceCards'), []);
+  assert.equal(view.document.resources.length, failedResources);
+  ready.length = 0;
+  view.document.activeElement = retry;
+  const pending = retry.click();
+  assert.equal(retry.disabled, true);
+  assert.equal(retry.attributes['aria-busy'], 'true');
+  assert.match(status.textContent, /正在重试加载订阅源卡片增强/);
+  await pending;
+  assert.deepEqual(ready, ['sourceCards']);
+  assert.equal(retry.hidden, true);
+  assert.equal(retry.disabled, false);
+  assert.equal(retry.attributes['aria-busy'], undefined);
+  assert.equal(status.textContent, '订阅源卡片增强已加载。');
+  assert.equal(sourceList.focused, true);
+  assert.equal(view.document.resources.filter(resource => (resource.href || resource.src) === '/source-cards.css').length, 2);
+  assert.equal(view.document.resources.filter(resource => (resource.href || resource.src) === '/source-cards.js').length, 1);
+});
+
+test('failed source-card scripts retry without reloading their successful stylesheet', async () => {
+  const view = fixture({ failResource: '/source-cards.js' });
+  const retry = view.document.getElementById('retrySourceCards');
+  const status = view.document.getElementById('sourceCardsLoadStatus');
+  const ready = [];
+  await view.api.loadPage('import', name => ready.push(name));
+  assert.deepEqual(ready, ['importTemplates']);
+  assert.equal(retry.hidden, false);
+  assert.match(status.textContent, /订阅源卡片增强加载失败/);
+  view.document.activeElement = retry;
+  await retry.click();
+  assert.deepEqual(ready, ['importTemplates', 'sourceCards']);
+  assert.equal(retry.hidden, true);
+  assert.equal(status.textContent, '订阅源卡片增强已加载。');
+  assert.equal(view.document.resources.filter(resource => (resource.href || resource.src) === '/source-cards.css').length, 1);
+  assert.equal(view.document.resources.filter(resource => (resource.href || resource.src) === '/source-cards.js').length, 2);
 });
 
 test('failed settings search assets expose an in-place retry and restore focus after mounting', async () => {
