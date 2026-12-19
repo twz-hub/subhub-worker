@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { HEALTH_ALERT_INBOX_LIMITS, parseHealthAlertInboxQuery, queryHealthAlertInbox, readHealthAlertInbox,
-  recordHealthAlertInboxEvaluation, updateHealthAlertInbox } from '../src/health-alert-inbox';
+import { exportHealthAlertInbox, HEALTH_ALERT_INBOX_LIMITS, parseHealthAlertInboxExportQuery,
+  parseHealthAlertInboxQuery, queryHealthAlertInbox, readHealthAlertInbox, recordHealthAlertInboxEvaluation,
+  updateHealthAlertInbox } from '../src/health-alert-inbox';
 
 const now = Date.parse('2026-12-18T12:00:00.000Z');
 const ruleIdForCode = (code: string) => code === 'HEALTH_SUCCESS_RATE_LOW' ? 'low-rate' :
@@ -318,6 +319,38 @@ test('inbox query parser validates latest-occurrence windows and duplicate times
   assert.throws(() => parseHealthAlertInboxQuery(new URLSearchParams(`lastSeenFrom=${end}&lastSeenThrough=${start}`)), /查询参数无效/);
   assert.throws(() => parseHealthAlertInboxQuery(new URLSearchParams(`lastSeenFrom=${start}&lastSeenFrom=${end}`)), /查询参数无效/);
   assert.throws(() => parseHealthAlertInboxQuery(new URLSearchParams('lastSeenFrom=2026-12-18')), /查询参数无效/);
+});
+
+test('inbox export parses bounded filters and emits equivalent redacted JSON, NDJSON and CSV', () => {
+  const opened = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const changed = recordHealthAlertInboxEvaluation(opened, report([], [], [], [
+    { ruleId: 'private-rule-id', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_changed' },
+  ]), now + 1).state;
+  const query = parseHealthAlertInboxExportQuery(new URLSearchParams('format=json&status=policy_changed&limit=1'));
+  assert.equal(query.format, 'json');
+  assert.equal(query.query.limit, 1);
+  const json = exportHealthAlertInbox(changed, query.query, query.format, now + 2);
+  const reportJson = JSON.parse(json.text);
+  assert.equal(reportJson.scope, 'retained_health_alert_inbox_export');
+  assert.equal(reportJson.entries.length, 1);
+  assert.equal(reportJson.entries[0].policyChangeCount, 1);
+  assert.deepEqual(reportJson.entries[0].policyChangeReasons, ['rule_changed']);
+  assert.deepEqual(reportJson.entries[0].audit.map((event: any) => event.action), ['opened', 'policy_changed']);
+  assert.doesNotMatch(json.text, /private-rule-id|PRIVATE_NODE|PRIVATE_DIAGNOSTIC|private\.invalid/);
+  const ndjson = exportHealthAlertInbox(changed, query.query, 'ndjson', now + 2);
+  const records = ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(records[0].type, 'summary');
+  assert.equal(records[1].type, 'incident');
+  assert.equal(records[1].id, reportJson.entries[0].id);
+  const csv = exportHealthAlertInbox(changed, query.query, 'csv', now + 2);
+  const csvRows = csv.text.trimEnd().split('\r\n');
+  assert.match(csvRows[0], /^"recordType","version","scope"/);
+  assert.equal(csvRows.length, 3);
+  assert.match(csvRows[2], /HEALTH_SUCCESS_RATE_LOW/);
+  assert.doesNotMatch(csvRows[2], /private-rule-id/);
+  assert.throws(() => parseHealthAlertInboxExportQuery(new URLSearchParams('format=xml')), /导出参数无效/);
+  assert.throws(() => parseHealthAlertInboxExportQuery(new URLSearchParams('format=json&format=csv')), /导出参数无效/);
+  assert.throws(() => parseHealthAlertInboxExportQuery(new URLSearchParams('private=1')), /导出参数无效/);
 });
 
 test('corrupt or oversized inbox state is never repaired by an evaluation or an action', () => {

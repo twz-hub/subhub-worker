@@ -55,6 +55,8 @@ export function buildOpenApi(markdown) {
         ...(route.method === 'get' && route.path === '/api/backups/recovery-drill/events'
           ? { '404': { description: 'Requested recovery drill does not exist.' },
             '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt.' } } : {}),
+        ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export'
+          ? { '503': { description: 'Health alert inbox coordinator is unavailable or retained state is corrupt; no partial export is returned.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/recovery-drill'
           ? { '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
@@ -83,6 +85,31 @@ export function buildOpenApi(markdown) {
           completeness: ['complete', 'partial'],
           integrityHeaders: ['X-Subhub-Recovery-Drill-Timeline-SHA256', 'X-Subhub-Recovery-Drill-Timeline-Bytes'],
           contentDisposition: 'attachment',
+        },
+      } : {}),
+      ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export' ? {
+        parameters: [
+          { name: 'format', in: 'query', required: false, schema: { type: 'string', enum: ['json', 'ndjson', 'csv'], default: 'json' } },
+          { name: 'beforeId', in: 'query', required: false, schema: { type: 'integer', minimum: 1 }, description: 'Optional descending incident cursor.' },
+          { name: 'code', in: 'query', required: false, schema: { type: 'string', enum: ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING'] } },
+          { name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['open', 'acknowledged', 'snoozed', 'recovered', 'resolved', 'policy_changed'] } },
+          { name: 'from', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Inclusive firstSeenAt UTC millisecond timestamp.' },
+          { name: 'through', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Inclusive firstSeenAt UTC millisecond timestamp.' },
+          { name: 'lastSeenFrom', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Inclusive lastSeenAt UTC millisecond timestamp.' },
+          { name: 'lastSeenThrough', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Inclusive lastSeenAt UTC millisecond timestamp.' },
+          { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 100, default: 100 } },
+        ],
+        'x-subhub-export-contract': {
+          summaryFields: ['version', 'scope', 'generatedAt', 'revision', 'sequence', 'partial', 'total', 'filters', 'nextBefore'],
+          incidentFields: ['id', 'revision', 'code', 'severity', 'status', 'firstSeenAt', 'lastSeenAt', 'occurrences',
+            'matchedNodes', 'acknowledgedAt', 'snoozedUntil', 'recoveredAt', 'resolvedAt', 'policyChangedAt',
+            'policyChangeCount', 'policyChangeReasons', 'audit'],
+          formats: ['json', 'ndjson', 'csv'],
+          auditFields: ['action', 'at', 'actor'],
+          integrityHeaders: ['X-Subhub-Health-Alert-Inbox-SHA256', 'X-Subhub-Health-Alert-Inbox-Bytes',
+            'X-Subhub-Health-Alert-Inbox-Sequence', 'X-Subhub-Health-Alert-Inbox-Revision'],
+          contentDisposition: 'attachment',
+          redaction: 'fixed alert code/status/timestamps/counts and bounded audit actions; no rule IDs or private payloads',
         },
       } : {}),
       'x-subhub-response-contract': 'JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md.',

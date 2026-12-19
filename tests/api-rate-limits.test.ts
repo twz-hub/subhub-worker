@@ -29,6 +29,8 @@ test('matrix classifies every composed route with a bounded default for future r
   assert.equal(apiRateLimitClass('POST', '/api/me/sessions/revoke'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/backups/recovery-drill/events'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/v1/backups/recovery-drill/events'), 'recovery');
+  assert.equal(apiRateLimitClass('GET', '/api/health/alerts/inbox/export'), 'recovery');
+  assert.equal(apiRateLimitClass('GET', '/api/v1/health/alerts/inbox/export'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/export/links'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/subs/sync/staged'), 'read');
   assert.equal(apiRateLimitClass('POST', '/api/subs/sync/staged'), 'heavy');

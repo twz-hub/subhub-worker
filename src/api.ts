@@ -26,7 +26,7 @@ import { advanceChecks, queueChecks, runtime } from './health';
 import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
-import { parseHealthAlertInboxQuery } from './health-alert-inbox';
+import { parseHealthAlertInboxExportQuery, parseHealthAlertInboxQuery } from './health-alert-inbox';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
@@ -2768,6 +2768,23 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.healthAlertInbox) return fail('健康告警收件箱需要云端协调器', 503);
     try { return ok(await ctx.env.CLOUD.healthAlertInbox(parseHealthAlertInboxQuery(ctx.url.searchParams))); }
     catch (error) {
+      if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/health/alerts/inbox/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.exportHealthAlertInbox) return fail('健康告警收件箱导出需要云端协调器', 503);
+    const parsed = parseHealthAlertInboxExportQuery(ctx.url.searchParams);
+    try {
+      const result = await ctx.env.CLOUD.exportHealthAlertInbox(parsed.query, parsed.format);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Health-Alert-Inbox-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Bytes', String(textEncoder.encode(result.text).byteLength));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Sequence', String(result.sequence));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Revision', String(result.revision));
+      return response;
+    } catch (error) {
       if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
       throw error;
     }

@@ -2683,6 +2683,60 @@ test('coordinator persists health alert inbox acknowledgements atomically across
   assert.equal((view.stored.get('health-alert-inbox') as any).entries[0].occurrences, -1);
 });
 
+test('health alert inbox export is admin-only, redacted, cursor-compatible and integrity-addressed', async context => {
+  const view = fixture(context);
+  const at = Date.now() - 2_000;
+  const state = recordHealthAlertInboxEvaluation(undefined, {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 2, ruleId: 'private-rule-id', nodeIds: ['PRIVATE_NODE'],
+      evidence: { password: 'PRIVATE_PASSWORD' } }], notifications: ['HEALTH_SUCCESS_RATE_LOW'],
+    evaluations: [{ ruleId: 'private-rule-id', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'opened' }],
+  }, at).state;
+  view.stored.set('health-alert-inbox', state);
+  view.restart();
+  const path = '/api/health/alerts/inbox/export';
+  assert.equal((await view.call(path)).status, 401);
+  assert.equal((await view.call(path, 'reader')).status, 403);
+  for (const query of ['format=xml', 'format=json&format=csv', 'private=1', 'limit=0', 'limit=101']) {
+    assert.equal((await view.call(`${path}?${query}`, 'admin')).status, 400, query);
+  }
+  const jsonResponse = await view.call(`${path}?format=json&limit=1`, 'admin');
+  assert.equal(jsonResponse.status, 200, await jsonResponse.clone().text());
+  assert.match(jsonResponse.headers.get('Content-Disposition') ?? '', /attachment; filename="health-alert-inbox\.json"/);
+  const jsonText = await jsonResponse.text();
+  const json = JSON.parse(jsonText);
+  assert.equal(json.scope, 'retained_health_alert_inbox_export');
+  assert.equal(json.entries.length, 1);
+  assert.equal(json.entries[0].matchedNodes, 2);
+  assert.equal(json.entries[0].audit[0].action, 'opened');
+  assert.equal(json.nextBefore, null);
+  assert.doesNotMatch(jsonText, /PRIVATE|private-rule-id|private\.invalid|password|nodeIds|evidence/);
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-SHA256'),
+    createHash('sha256').update(jsonText, 'utf8').digest('hex'));
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-Bytes'), String(Buffer.byteLength(jsonText, 'utf8')));
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-Sequence'), String(state.sequence));
+  const ndjsonResponse = await view.call(`${path}?format=ndjson`, 'admin');
+  assert.equal(ndjsonResponse.status, 200);
+  const records = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(records[0].type, 'summary');
+  assert.equal(records[1].type, 'incident');
+  const csvResponse = await view.call(`${path}?format=csv&code=HEALTH_SUCCESS_RATE_LOW`, 'admin');
+  assert.equal(csvResponse.status, 200);
+  const csvRows = (await csvResponse.text()).trimEnd().split('\r\n');
+  assert.match(csvRows[0], /^"recordType","version","scope"/);
+  assert.equal(csvRows.length, 3);
+  assert.match(csvRows[2], /HEALTH_SUCCESS_RATE_LOW/);
+  assert.doesNotMatch(csvRows[2], /private-rule-id|PRIVATE_PASSWORD/);
+  await view.waitForAudit();
+  const audit = await (await view.call('/api/audit?action=GET%20%2Fapi%2Fhealth%2Falerts%2Finbox%2Fexport', 'admin')).json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.status === 200));
+  view.stored.set('health-alert-inbox', { ...state, entries: [{ ...state.entries[0], occurrences: -1 }] });
+  view.restart();
+  const before = structuredClone(view.stored.get('health-alert-inbox'));
+  const damaged = await view.call(path, 'admin');
+  assert.equal(damaged.status, 503, await damaged.clone().text());
+  assert.deepEqual(view.stored.get('health-alert-inbox'), before);
+});
+
 test('health alert recovery remains retryable when its atomic state and inbox transaction rolls back', async context => {
   const view = fixture(context);
   const rules = { enabled: true, rules: [{ id: 'low-rate', metric: 'success-rate-below', threshold: 80,

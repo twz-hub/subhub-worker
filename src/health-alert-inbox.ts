@@ -39,6 +39,35 @@ export interface HealthAlertInboxQuery {
   lastSeenThroughAt: number | null;
   limit: number;
 }
+export type HealthAlertInboxExportFormat = 'json' | 'ndjson' | 'csv';
+export interface HealthAlertInboxExportQuery {
+  query: HealthAlertInboxQuery;
+  format: HealthAlertInboxExportFormat;
+}
+export interface HealthAlertInboxExportAuditEvent {
+  action: HealthAlertInboxAuditAction;
+  at: number;
+  actor: 'admin' | 'system';
+}
+export interface HealthAlertInboxExportIncident {
+  id: number;
+  revision: number;
+  code: HealthAlertInboxCode;
+  severity: 'alert';
+  status: HealthAlertInboxStatus;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  occurrences: number;
+  matchedNodes: number;
+  acknowledgedAt: number | null;
+  snoozedUntil: number | null;
+  recoveredAt: number | null;
+  resolvedAt: number | null;
+  policyChangedAt: number | null;
+  policyChangeCount: number;
+  policyChangeReasons: HealthAlertPolicyResetReason[];
+  audit: HealthAlertInboxExportAuditEvent[];
+}
 export type HealthAlertInboxActionCommand =
   | { action: 'acknowledge'; expectedStateRevision: number; expectedRevision: number; id: number }
   | { action: 'snooze'; expectedStateRevision: number; expectedRevision: number; id: number; until: number }
@@ -441,6 +470,22 @@ export function parseHealthAlertInboxQuery(params: URLSearchParams): HealthAlert
   return { beforeId, code, status, fromAt, throughAt, lastSeenFromAt, lastSeenThroughAt, limit };
 }
 
+export function parseHealthAlertInboxExportQuery(params: URLSearchParams): HealthAlertInboxExportQuery {
+  const invalid = () => new PublicError('健康告警收件箱导出参数无效');
+  if (params.getAll('format').length > 1) throw invalid();
+  const formatText = params.get('format') ?? 'json';
+  if (!['json', 'ndjson', 'csv'].includes(formatText)) throw invalid();
+  const filtered = new URLSearchParams();
+  params.forEach((value, key) => { if (key !== 'format') filtered.append(key, value); });
+  if (!filtered.has('limit')) filtered.set('limit', String(HEALTH_ALERT_INBOX_LIMITS.maxPage));
+  try {
+    return { query: parseHealthAlertInboxQuery(filtered), format: formatText as HealthAlertInboxExportFormat };
+  } catch (error) {
+    if (error instanceof PublicError) throw invalid();
+    throw error;
+  }
+}
+
 export function queryHealthAlertInbox(input: unknown, query: HealthAlertInboxQuery, nowMs = Date.now()) {
   if (!query || typeof query !== 'object' || !integer(query.limit, 1, HEALTH_ALERT_INBOX_LIMITS.maxPage) ||
       query.beforeId !== null && !integer(query.beforeId, 1) ||
@@ -467,4 +512,60 @@ export function queryHealthAlertInbox(input: unknown, query: HealthAlertInboxQue
   return { version: 1 as const, scope: 'retained_health_alert_incidents' as const, generatedAt: nowMs,
     revision: read.state.revision, sequence: read.state.sequence, partial: read.state.sequence > read.state.entries.length,
     total: selected.length, entries: page.map(copyIncident), nextBefore: hasMore ? page.at(-1)?.id ?? null : null };
+}
+
+function exportIncident(entry: HealthAlertInboxIncident): HealthAlertInboxExportIncident {
+  return { id: entry.id, revision: entry.revision, code: entry.code, severity: 'alert', status: entry.status,
+    firstSeenAt: entry.firstSeenAt, lastSeenAt: entry.lastSeenAt, occurrences: entry.occurrences,
+    matchedNodes: entry.matchedNodes, acknowledgedAt: entry.acknowledgedAt, snoozedUntil: entry.snoozedUntil,
+    recoveredAt: entry.recoveredAt, resolvedAt: entry.resolvedAt, policyChangedAt: entry.policyChangedAt,
+    policyChangeCount: entry.policyChanges.length,
+    policyChangeReasons: entry.policyChanges.map(change => change.reason),
+    audit: entry.audit.map(event => ({ action: event.action, at: event.at, actor: event.actor })) };
+}
+
+function quoteHealthAlertInboxCsvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : String(value);
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return `"${safe.replaceAll('"', '""')}"`;
+}
+
+function healthAlertInboxExportReport(input: ReturnType<typeof queryHealthAlertInbox>, query: HealthAlertInboxQuery) {
+  return { version: 1 as const, scope: 'retained_health_alert_inbox_export' as const,
+    generatedAt: input.generatedAt, revision: input.revision, sequence: input.sequence, partial: input.partial,
+    total: input.total, filters: { ...query }, entries: input.entries.map(exportIncident), nextBefore: input.nextBefore };
+}
+
+function healthAlertInboxExportCsv(report: ReturnType<typeof healthAlertInboxExportReport>): string {
+  const columns = ['recordType', 'version', 'scope', 'generatedAt', 'revision', 'sequence', 'partial', 'total',
+    'nextBefore', 'beforeId', 'codeFilter', 'statusFilter', 'fromAt', 'throughAt', 'lastSeenFromAt',
+    'lastSeenThroughAt', 'limit', 'id', 'incidentRevision', 'code', 'severity', 'status', 'firstSeenAt',
+    'lastSeenAt', 'occurrences', 'matchedNodes', 'acknowledgedAt', 'snoozedUntil', 'recoveredAt', 'resolvedAt',
+    'policyChangedAt', 'policyChangeCount', 'policyChangeReasons', 'audit'];
+  const filters = report.filters;
+  const summary = ['summary', report.version, report.scope, report.generatedAt, report.revision, report.sequence,
+    report.partial, report.total, report.nextBefore, filters.beforeId, filters.code, filters.status, filters.fromAt,
+    filters.throughAt, filters.lastSeenFromAt, filters.lastSeenThroughAt, filters.limit, ...Array(17).fill(null)];
+  const rows = [columns, summary, ...report.entries.map(entry => ['incident', report.version, report.scope, report.generatedAt,
+    report.revision, report.sequence, report.partial, report.total, report.nextBefore, filters.beforeId, filters.code,
+    filters.status, filters.fromAt, filters.throughAt, filters.lastSeenFromAt, filters.lastSeenThroughAt, filters.limit,
+    entry.id, entry.revision, entry.code, entry.severity, entry.status, entry.firstSeenAt, entry.lastSeenAt,
+    entry.occurrences, entry.matchedNodes, entry.acknowledgedAt, entry.snoozedUntil, entry.recoveredAt,
+    entry.resolvedAt, entry.policyChangedAt, entry.policyChangeCount, entry.policyChangeReasons.join('|'),
+    JSON.stringify(entry.audit)])];
+  return rows.map(row => row.map(quoteHealthAlertInboxCsvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+export function exportHealthAlertInbox(input: unknown, query: HealthAlertInboxQuery,
+  format: HealthAlertInboxExportFormat = 'json', nowMs = Date.now()) {
+  if (!['json', 'ndjson', 'csv'].includes(format)) throw new PublicError('健康告警收件箱导出格式无效');
+  const report = healthAlertInboxExportReport(queryHealthAlertInbox(input, query, nowMs), query);
+  const { entries, ...summary } = report;
+  const text = format === 'json' ? JSON.stringify(report) : format === 'ndjson'
+    ? [{ type: 'summary', ...summary }, ...entries.map(entry => ({ type: 'incident', ...entry }))]
+      .map(record => JSON.stringify(record)).join('\n') + '\n'
+    : healthAlertInboxExportCsv(report);
+  const extension = format === 'ndjson' ? 'ndjson' : format;
+  return { text, contentType: format === 'ndjson' ? 'application/x-ndjson' : format === 'csv' ? 'text/csv' : 'application/json',
+    filename: `health-alert-inbox.${extension}`, sequence: report.sequence, revision: report.revision };
 }
