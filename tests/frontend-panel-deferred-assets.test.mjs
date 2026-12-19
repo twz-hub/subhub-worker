@@ -17,14 +17,18 @@ class Element {
   textContent = '';
   isConnected = true;
   parentNode = null;
+  onclick = null;
+  focused = false;
   appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
   addEventListener(name, handler) { this.events[name] = handler; }
   setAttribute(name, value) { this.attributes[name] = value; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  focus() { this.focused = true; }
   remove() {
     this.isConnected = false;
     if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this);
   }
-  click() { this.events.click?.(); }
+  click() { return this.onclick?.() ?? this.events.click?.(); }
 }
 
 function fixture({ failOnce = false } = {}) {
@@ -44,6 +48,13 @@ function fixture({ failOnce = false } = {}) {
     document.elements.set(buttonId, button); document.elements.set(statusId, status); document.elements.set(parentId, parent);
     parent.appendChild(button); parent.appendChild(status);
   }
+  const retryButton = new Element();
+  retryButton.id = 'retrySavedNodeViews';
+  retryButton.hidden = true;
+  document.elements.set(retryButton.id, retryButton);
+  const savedViews = new Element();
+  savedViews.id = 'savedNodeViews';
+  document.elements.set(savedViews.id, savedViews);
   document.createElement = tag => new Element(tag);
   document.getElementById = id => document.elements.get(id) || null;
   document.querySelector = selector => {
@@ -95,17 +106,32 @@ test('saved node views load without styles only when entering the node workspace
   await view.api.loadPage('nodes', name => ready.push(name));
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/node-saved-views.js']);
   assert.deepEqual(ready, ['nodeSavedViews']);
+  assert.equal(view.document.getElementById('retrySavedNodeViews').hidden, true);
 });
 
-test('failed node-view loading stays disabled, reports a manual retry path and retries on re-entry', async () => {
+test('failed node-view loading offers an accessible in-place retry without leaving the node page', async () => {
   const view = fixture({ failOnce: true });
   const status = view.document.getElementById('savedNodeViewStatus');
+  const retry = view.document.getElementById('retrySavedNodeViews');
+  const savedViews = view.document.getElementById('savedNodeViews');
   const ready = [];
+  assert.match(html, /id="retrySavedNodeViews"[^>]+aria-describedby="savedNodeViewStatus"[^>]+hidden/);
   await view.api.loadPage('nodes', name => ready.push(name));
-  assert.match(status.textContent, /离开并重新进入节点页可手动重试/);
+  assert.equal(retry.hidden, false);
+  assert.match(status.textContent, /可在此重试/);
   assert.deepEqual(ready, []);
-  await view.api.loadPage('nodes', name => ready.push(name));
+  view.document.activeElement = retry;
+  const retryRequest = retry.click();
+  assert.equal(retry.disabled, true);
+  assert.equal(retry.attributes['aria-busy'], 'true');
+  assert.match(status.textContent, /正在重试/);
+  await retryRequest;
   assert.deepEqual(ready, ['nodeSavedViews']);
+  assert.equal(retry.hidden, true);
+  assert.equal(retry.disabled, false);
+  assert.equal(retry.attributes['aria-busy'], undefined);
+  assert.equal(savedViews.focused, true);
+  assert.equal(status.textContent, '筛选视图已加载。');
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
     '/node-saved-views.js', '/node-saved-views.js',
   ]);

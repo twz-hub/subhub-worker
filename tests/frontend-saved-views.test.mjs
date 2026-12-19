@@ -59,7 +59,7 @@ test('saved node views expose labeled disabled controls and load on demand on th
   assert.match(html, /id="savedNodeViews"[^>]*disabled/);
   assert.match(html, /id="savedNodeViewName"[^>]*disabled/);
   assert.match(html, /id="btnSaveNodeView"[^>]*disabled/);
-  assert.match(loader, /nodeSavedViews:\s*\{\s*script:\s*'node-saved-views',\s*failureStatus:\s*'savedNodeViewStatus'\s*\}/);
+  assert.match(loader, /nodeSavedViews:\s*\{\s*script:\s*'node-saved-views',\s*failureStatus:\s*'savedNodeViewStatus',\s*retryButton:\s*'retrySavedNodeViews',\s*successFocus:\s*'savedNodeViews'\s*\}/);
   assert.match(app, /name === 'nodeSavedViews'\)[\s\S]*?SubHubNodeSavedViews\?\.bind\(/);
 });
 

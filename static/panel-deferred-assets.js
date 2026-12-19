@@ -38,7 +38,7 @@
     subscriptionTraffic: { mount: 'panelSubscriptionTrafficMount', button: 'panelSubscriptionTrafficLoad', label: '查看订阅流量图表', script: 'panel-subscription-traffic', style: 'panel-subscription-traffic' },
     settingsBackup: { mount: 'panelSettingsBackupMount', button: 'panelSettingsBackupLoad', label: '打开设置本地备份', script: 'panel-settings-backup', style: 'panel-settings-backup' },
     nodeFavorites: { mount: 'nodeFavoritesMount', button: 'nodeFavoritesLoad', label: '打开节点收藏夹', script: 'node-favorites', style: 'node-favorites' },
-    nodeSavedViews: { script: 'node-saved-views', failureStatus: 'savedNodeViewStatus' },
+    nodeSavedViews: { script: 'node-saved-views', failureStatus: 'savedNodeViewStatus', retryButton: 'retrySavedNodeViews', successFocus: 'savedNodeViews' },
     subscriptionTools: { mount: '', button: '', label: '订阅来源工具', script: 'subscription-tools', style: 'subscription-tools' },
     onboardingStats: { mount: '', button: '', label: '首次使用引导统计', script: 'panel-onboarding-stats', style: 'panel-onboarding-stats' },
     syncTimeline: { mount: 'panelSyncTimelineMount', button: 'panelSyncTimelineLoad', label: '查看同步日志时间线', script: 'panel-sync-timeline', style: 'panel-sync-timeline' },
@@ -202,11 +202,39 @@
 
   async function loadPage(page, ready) {
     const modules = page === 'nodes' ? ['nodeSavedViews'] : page === 'import' ? ['importTemplates', 'sourceCards'] : page === 'settings' ? ['settingsBrowser'] : [];
+    for (const name of modules) {
+      const definition = definitions[name];
+      if (!definition.retryButton) continue;
+      const button = document.getElementById(definition.retryButton);
+      if (!button) continue;
+      button.onclick = () => {
+        if (button.disabled) return;
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+        const status = document.getElementById(definition.failureStatus);
+        if (status) status.textContent = '正在重试加载保存视图…';
+        return loadPage(page, ready).finally(() => {
+          button.disabled = false;
+          button.removeAttribute('aria-busy');
+        });
+      };
+    }
     await Promise.all(modules.map(async name => {
-      if (await loadAsset(name)) ready(name);
-      else if (definitions[name].failureStatus) {
-        const status = document.getElementById(definitions[name].failureStatus);
-        if (status) status.textContent = '筛选视图加载失败；离开并重新进入节点页可手动重试。';
+      const definition = definitions[name];
+      if (await loadAsset(name)) {
+        const button = definition.retryButton && document.getElementById(definition.retryButton);
+        const focusTarget = button && document.activeElement === button && definition.successFocus
+          ? document.getElementById(definition.successFocus) : null;
+        if (button) button.hidden = true;
+        const status = definition.failureStatus && document.getElementById(definition.failureStatus);
+        if (status) status.textContent = '筛选视图已加载。';
+        ready(name);
+        focusTarget?.focus?.({ preventScroll: true });
+      } else if (definition.failureStatus) {
+        const status = document.getElementById(definition.failureStatus);
+        const button = definition.retryButton && document.getElementById(definition.retryButton);
+        if (status) status.textContent = '筛选视图加载失败；可在此重试，未发出 API 请求。';
+        if (button) button.hidden = false;
       }
     }));
   }
