@@ -574,7 +574,7 @@
         <button class="import-tab" id="importTabFile" type="button" role="tab" aria-selected="false" aria-controls="importPanelFile" data-import-mode="file" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#t-folder"/></svg>本地文件</button>
       </div>
       <details id="importTemplates" class="import-templates" hidden>
-        <summary>导入模板库 <span id="templateActive"></span></summary>
+        <summary id="importTemplatesSummary">导入模板库 <span id="templateActive"></span></summary>
         <p class="hint">适用于粘贴和本地文件。模板仅在本机保存名称、格式、分组与新增预期，请勿填写密钥。不会保存正文或自动导入。</p>
         <div class="template-fields">
           <label>复用模板<select class="input select" id="templatePicker"></select></label>
@@ -614,6 +614,10 @@
         </div>
         <p class="hint" id="templateStatus" role="status"></p>
       </details>
+      <div class="import-template-load-recovery">
+        <button class="btn btn-ghost btn-sm" id="retryImportTemplates" type="button" aria-describedby="importTemplatesLoadStatus" hidden>重试加载导入模板库</button>
+        <span id="importTemplatesLoadStatus" role="status" aria-live="polite" aria-atomic="true"></span>
+      </div>
       <div class="import-panel" id="importPanelUrl" role="tabpanel" aria-labelledby="importTabUrl" hidden>
         <div class="import-panel-head">
           <div class="card-title">订阅链接</div>

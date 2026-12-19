@@ -35,6 +35,7 @@ function fixture({ failOnce = false } = {}) {
   const document = { head: new Element(), elements: new Map(), resources: [], failOnce };
   for (const [name, buttonId, statusId, parentId] of [
     ['nodeSavedViews', '', 'savedNodeViewStatus', ''],
+    ['importTemplates', 'retryImportTemplates', 'importTemplatesLoadStatus', 'importTemplates'],
     ['panelLayout', 'panelLayoutLoad', 'panelLayoutLoadStatus', 'panelLayoutMount'],
     ['observations', 'panelObservationsLoad', 'panelObservationsLoadStatus', 'panelObservationsMount'],
     ['signedLinks', 'signedLinksLoad', 'signedLinksLoadStatus', 'signedLinksMount'],
@@ -52,6 +53,12 @@ function fixture({ failOnce = false } = {}) {
   retryButton.id = 'retrySavedNodeViews';
   retryButton.hidden = true;
   document.elements.set(retryButton.id, retryButton);
+  const importRetry = document.elements.get('retryImportTemplates');
+  importRetry.hidden = true;
+  document.elements.get('importTemplates').hidden = true;
+  const importSummary = new Element();
+  importSummary.id = 'importTemplatesSummary';
+  document.elements.set(importSummary.id, importSummary);
   const savedViews = new Element();
   savedViews.id = 'savedNodeViews';
   document.elements.set(savedViews.id, savedViews);
@@ -134,6 +141,37 @@ test('failed node-view loading offers an accessible in-place retry without leavi
   assert.equal(status.textContent, '筛选视图已加载。');
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
     '/node-saved-views.js', '/node-saved-views.js',
+  ]);
+});
+
+test('failed import template assets expose an in-place retry and return focus to the library', async () => {
+  const view = fixture({ failOnce: true });
+  const status = view.document.getElementById('importTemplatesLoadStatus');
+  const retry = view.document.getElementById('retryImportTemplates');
+  const summary = view.document.getElementById('importTemplatesSummary');
+  const ready = [];
+  assert.match(html, /id="retryImportTemplates"[^>]+aria-describedby="importTemplatesLoadStatus"[^>]+hidden/);
+  assert.match(html, /id="importTemplatesLoadStatus"[^>]+role="status"[^>]+aria-live="polite"/);
+  assert.match(loader, /importTemplates:\s*\{[^}]*failureStatus:\s*'importTemplatesLoadStatus'[^}]*retryButton:\s*'retryImportTemplates'/);
+  await view.api.loadPage('import', name => ready.push(name));
+  assert.equal(retry.hidden, false);
+  assert.match(status.textContent, /模板库加载失败；可在此重试/);
+  assert.deepEqual(ready, ['sourceCards']);
+  view.document.activeElement = retry;
+  const pending = retry.click();
+  assert.equal(retry.disabled, true);
+  assert.equal(retry.attributes['aria-busy'], 'true');
+  assert.match(status.textContent, /正在重试/);
+  assert.equal(retry.click(), undefined);
+  await pending;
+  assert.deepEqual(ready, ['sourceCards', 'importTemplates']);
+  assert.equal(retry.hidden, true);
+  assert.equal(retry.disabled, false);
+  assert.equal(retry.attributes['aria-busy'], undefined);
+  assert.equal(summary.focused, true);
+  assert.equal(status.textContent, '导入模板库已加载；可展开使用。');
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/import-templates.css', '/source-cards.css', '/source-cards.js', '/import-templates.css', '/import-templates.js',
   ]);
 });
 
