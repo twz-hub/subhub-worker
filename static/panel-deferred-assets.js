@@ -38,6 +38,7 @@
     subscriptionTraffic: { mount: 'panelSubscriptionTrafficMount', button: 'panelSubscriptionTrafficLoad', label: '查看订阅流量图表', script: 'panel-subscription-traffic', style: 'panel-subscription-traffic' },
     settingsBackup: { mount: 'panelSettingsBackupMount', button: 'panelSettingsBackupLoad', label: '打开设置本地备份', script: 'panel-settings-backup', style: 'panel-settings-backup' },
     nodeFavorites: { mount: 'nodeFavoritesMount', button: 'nodeFavoritesLoad', label: '打开节点收藏夹', script: 'node-favorites', style: 'node-favorites' },
+    nodeSavedViews: { script: 'node-saved-views', failureStatus: 'savedNodeViewStatus' },
     subscriptionTools: { mount: '', button: '', label: '订阅来源工具', script: 'subscription-tools', style: 'subscription-tools' },
     onboardingStats: { mount: '', button: '', label: '首次使用引导统计', script: 'panel-onboarding-stats', style: 'panel-onboarding-stats' },
     syncTimeline: { mount: 'panelSyncTimelineMount', button: 'panelSyncTimelineLoad', label: '查看同步日志时间线', script: 'panel-sync-timeline', style: 'panel-sync-timeline' },
@@ -190,7 +191,7 @@
     }
     if (record.loaded) return true;
     try {
-      await loadStyle(record);
+      if (record.definition.style) await loadStyle(record);
       await loadScript(record);
       record.loaded = true;
       return true;
@@ -200,9 +201,13 @@
   }
 
   async function loadPage(page, ready) {
-    const modules = page === 'import' ? ['importTemplates', 'sourceCards'] : page === 'settings' ? ['settingsBrowser'] : [];
+    const modules = page === 'nodes' ? ['nodeSavedViews'] : page === 'import' ? ['importTemplates', 'sourceCards'] : page === 'settings' ? ['settingsBrowser'] : [];
     await Promise.all(modules.map(async name => {
       if (await loadAsset(name)) ready(name);
+      else if (definitions[name].failureStatus) {
+        const status = document.getElementById(definitions[name].failureStatus);
+        if (status) status.textContent = '筛选视图加载失败；离开并重新进入节点页可手动重试。';
+      }
     }));
   }
 

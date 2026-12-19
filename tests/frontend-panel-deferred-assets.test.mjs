@@ -30,6 +30,7 @@ class Element {
 function fixture({ failOnce = false } = {}) {
   const document = { head: new Element(), elements: new Map(), resources: [], failOnce };
   for (const [name, buttonId, statusId, parentId] of [
+    ['nodeSavedViews', '', 'savedNodeViewStatus', ''],
     ['panelLayout', 'panelLayoutLoad', 'panelLayoutLoadStatus', 'panelLayoutMount'],
     ['observations', 'panelObservationsLoad', 'panelObservationsLoadStatus', 'panelObservationsMount'],
     ['signedLinks', 'signedLinksLoad', 'signedLinksLoadStatus', 'signedLinksMount'],
@@ -84,6 +85,30 @@ test('dashboard analytics and import-preview helpers stay outside the eager appl
   const view = fixture();
   assert.equal(await view.api.loadAsset('healthAnalytics'), true);
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/health-analytics.css', '/health-analytics.js']);
+});
+
+test('saved node views load without styles only when entering the node workspace', async () => {
+  const view = fixture();
+  const ready = [];
+  assert.doesNotMatch(html, /<script[^>]+src="\/node-saved-views\.js"/);
+  assert.match(app, /name === 'nodeSavedViews'\)[\s\S]*?SubHubNodeSavedViews\?\.bind\(/);
+  await view.api.loadPage('nodes', name => ready.push(name));
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/node-saved-views.js']);
+  assert.deepEqual(ready, ['nodeSavedViews']);
+});
+
+test('failed node-view loading stays disabled, reports a manual retry path and retries on re-entry', async () => {
+  const view = fixture({ failOnce: true });
+  const status = view.document.getElementById('savedNodeViewStatus');
+  const ready = [];
+  await view.api.loadPage('nodes', name => ready.push(name));
+  assert.match(status.textContent, /离开并重新进入节点页可手动重试/);
+  assert.deepEqual(ready, []);
+  await view.api.loadPage('nodes', name => ready.push(name));
+  assert.deepEqual(ready, ['nodeSavedViews']);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/node-saved-views.js', '/node-saved-views.js',
+  ]);
 });
 
 test('source evidence preview assets remain deferred until an explicit administrator action', async () => {

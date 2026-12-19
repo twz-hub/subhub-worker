@@ -757,6 +757,7 @@ function goto(page, options) {
   if (page === 'settings') loadSettings();
   globalThis.SubHubPanelDeferredAssets?.loadPage?.(page, name => {
     if (page !== state.page || !isAdmin()) return;
+    if (name === 'nodeSavedViews') globalThis.SubHubNodeSavedViews?.bind({ getUser: () => state.me.id });
     if (name === 'settingsBrowser') globalThis.SubHubSettingsBrowser?.mount({ api, post, confirm: confirmModal, refresh: loadSettings,
       remote: remoteHttpAvailable, apply: applySettings, pending: () => scheduleSave ||
         [...settingWrites.values()].some(write => write.epoch === authEpoch && write.pending) });
@@ -3515,7 +3516,6 @@ globalThis.SubHubSelfSecurity?.bind({
   openDialogFocus, closeDialogFocus, confirmModal,
   signedOut: () => showAuthMask(),
 });
-globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
 globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText });
 globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
 globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes',
