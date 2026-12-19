@@ -8,6 +8,7 @@ const recentWindow = { since: '2026-12-11T12:00:00.000Z', until: '2026-12-12T12:
 const noRecentActivity = { ...recentWindow, entries: 0, byOutcome: { success: 0, rejected: 0, failed: 0 }, byAction: [] };
 test('backup comparison attestation exports and checks are auditable actions', () => {
   assert.equal(isAuditedAction('GET /api/backups/compare/evidence/attestation'), true);
+  assert.equal(isAuditedAction('GET /api/backups/compare/evidence/attestation/keys'), true);
   assert.equal(isAuditedAction('POST /api/backups/compare/evidence/attestation/verify'), true);
 });
 

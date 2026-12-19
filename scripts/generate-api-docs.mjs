@@ -44,6 +44,10 @@ export function buildOpenApi(markdown) {
         '400': { description: 'Invalid request where applicable.' },
         '401': { description: 'Authentication required where applicable.' },
         '403': { description: 'Insufficient role or request rejected where applicable.' },
+        ...(route.method === 'post' && route.path === '/api/health/alerts/inbox/actions'
+          ? { '404': { description: 'Health alert incident does not exist.' } } : {}),
+        ...(route.method === 'post' && route.path === '/api/health/alerts/inbox/actions'
+          ? { '409': { description: 'Inbox or incident revision conflict.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
           ? { '409': { description: 'Stored backup target changed since preview; no restore writes were applied.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/compare/evidence/apply'

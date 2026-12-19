@@ -166,6 +166,23 @@ test('suppression persists across restarts, is bounded and resets only on change
   assert.deepEqual(evaluateHealthAlerts({ enabled: false, rules: [] }, report(), first.state, now).state.rules, []);
 });
 
+test('active rule removal, signature changes and global disable emit explicit policy reset causes', () => {
+  const opened = evaluateHealthAlerts(config, report(), undefined, now);
+  const removed = evaluateHealthAlerts({ enabled: true, rules: [] }, report(), opened.state, now + 1);
+  assert.deepEqual(removed.report.policyResets, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_removed' }]);
+  assert.deepEqual(removed.report.notifications, []);
+
+  const changed = evaluateHealthAlerts({ enabled: true, rules: [{ ...rule, threshold: 70 }] }, report(), opened.state, now + 2);
+  assert.deepEqual(changed.report.policyResets, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_changed' }]);
+  assert.equal(changed.report.evaluations[0].incidentResetByRuleChange, true);
+  assert.deepEqual(changed.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+
+  const disabled = evaluateHealthAlerts({ enabled: false, rules: [] }, report(), opened.state, now + 3);
+  assert.deepEqual(disabled.report.policyResets, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'alerts_disabled' }]);
+  assert.deepEqual(disabled.report.evaluations, []);
+  assert.deepEqual(disabled.report.notifications, []);
+});
+
 test('suppression end counts only matched evidence and includes the exact 24-hour freshness boundary', () => {
   const trends = report();
   const measured = trends.nodes[0];
@@ -275,7 +292,7 @@ test('recovery closes an incident and a later recurrence alerts immediately', ()
   const recovered = evaluateHealthAlerts(config, report([1, 1, 1, 1, 1, 1]), opened.state, now + 10_000);
   assert.deepEqual(recovered.report.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
   assert.equal(recovered.state.rules[0].active, false);
-  assert.deepEqual(recovered.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 0, matchedNodes: 0,
+  assert.deepEqual(recovered.report.evaluations, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', eligibleNodes: 1, unknownNodes: 0, matchedNodes: 0,
     retestPlan: { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: 86_330_001 },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: 20 },
@@ -304,7 +321,7 @@ test('incomplete or empty evidence does not falsely close an active alert', () =
   assert.deepEqual(insufficient.report.notifications, []);
   assert.equal(insufficient.state.rules[0].active, true);
   assert.equal(insufficient.state.rules[0].lastNotifiedAt, opened.state.rules[0].lastNotifiedAt);
-  assert.deepEqual(insufficient.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
+  assert.deepEqual(insufficient.report.evaluations, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
     retestPlan: { minimumMeasurements: 1, unestimatedNodes: 0, byMinimum: [{ measurements: 1, nodes: 1 }] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
@@ -317,7 +334,7 @@ test('incomplete or empty evidence does not falsely close an active alert', () =
   const empty = evaluateHealthAlerts(config, buildHealthTrends([], 7, now), opened.state, now + 20_000);
   assert.deepEqual(empty.report.notifications, []);
   assert.equal(empty.state.rules[0].active, true);
-  assert.deepEqual(empty.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 0, matchedNodes: 0,
+  assert.deepEqual(empty.report.evaluations, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', eligibleNodes: 0, unknownNodes: 0, matchedNodes: 0,
     retestPlan: { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
@@ -536,7 +553,7 @@ test('recovery requires sufficient evidence for every node in the selected page'
   const result = evaluateHealthAlerts(config, mixed, opened.state, now + 10_000);
   assert.deepEqual(result.report.notifications, []);
   assert.equal(result.state.rules[0].active, true);
-  assert.deepEqual(result.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 1, matchedNodes: 0,
+  assert.deepEqual(result.report.evaluations, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', eligibleNodes: 1, unknownNodes: 1, matchedNodes: 0,
     retestPlan: { minimumMeasurements: 2, unestimatedNodes: 0, byMinimum: [{ measurements: 2, nodes: 1 }] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: 86_330_001 },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: 20 },
@@ -556,7 +573,7 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
   assert.deepEqual(staleResult.report.notifications, []);
   assert.equal(staleResult.report.active.length, 0);
   assert.equal(staleResult.state.rules[0].active, true);
-  assert.deepEqual(staleResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
+  assert.deepEqual(staleResult.report.evaluations, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
     retestPlan: { minimumMeasurements: 1, unestimatedNodes: 0, byMinimum: [{ measurements: 1, nodes: 1 }] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
@@ -571,7 +588,7 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
   })) }], 7, now + 10 * 60_000);
   const futureResult = evaluateHealthAlerts(config, future, undefined, now + 10 * 60_000);
   assert.deepEqual(futureResult.report.notifications, []);
-  assert.deepEqual(futureResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
+  assert.deepEqual(futureResult.report.evaluations, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
     retestPlan: { minimumMeasurements: 3, unestimatedNodes: 0, byMinimum: [{ measurements: 3, nodes: 1 }] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
