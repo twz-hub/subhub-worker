@@ -30,6 +30,7 @@ const ALERT_EVIDENCE_MAX_AGE_MS = 24 * HOUR_MS;
 const diagnosticPrecision = (value: number) => Math.round(value * 1_000_000) / 1_000_000;
 type HealthAlertUnknownReason = 'insufficient_samples' | 'unusable_evidence_time' | 'insufficient_successes' | 'metric_unavailable';
 type HealthAlertIncidentStatus = 'opened' | 'ongoing' | 'recovery_pending' | 'recovered' | 'clear' | 'unknown';
+type HealthAlertPolicyResetReason = 'alerts_disabled' | 'rule_removed' | 'rule_changed';
 
 function validRecoveryThreshold(metric: HealthAlertMetric, threshold: number, value: unknown): value is number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return false;
@@ -143,12 +144,22 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const now = timestamp(nowMs) ? nowMs : Date.now();
   const previous = normalizeHealthAlertState(inputState, now);
   const state: HealthAlertState = { version: 2, rules: [] };
+  const currentRules = new Map(settings.rules.map(rule => [rule.id, rule]));
+  const policyResets: Array<{ ruleId: string; code: string; reason: HealthAlertPolicyResetReason }> = [];
+  for (const prior of previous.rules) {
+    if (!prior.active) continue;
+    const metric = JSON.parse(prior.signature)[0] as HealthAlertMetric;
+    const currentRule = currentRules.get(prior.id);
+    const reason = !settings.enabled ? 'alerts_disabled' : !currentRule ? 'rule_removed' :
+      signature(currentRule) !== prior.signature ? 'rule_changed' : null;
+    if (reason) policyResets.push({ ruleId: prior.id, code: CODES[metric], reason });
+  }
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean;
     suppressionRemainingMs: number | null; suppressionUntil: string | null;
     suppressionEndProjection: { afterMs: number; matchedEvidenceValid: number; matchedEvidenceExpired: number };
     matchedEvidenceAgeMs: { oldest: number; median: number; p90: number };
     notify: boolean }> = [];
-  const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
+  const evaluations: Array<{ ruleId: string; code: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
     retestPlan: { minimumMeasurements: number; unestimatedNodes: number; byMinimum: Array<{ measurements: number; nodes: number }> };
     evidenceExpiry: { withinHour: number; matchedWithinHour: number; firstInMs: number | null };
     thresholdApproach: { margin: number; approachingNodes: number; closestGap: number | null };
@@ -278,7 +289,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       }
       state.rules.push({ ...retained, active: false });
     }
-    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
+    evaluations.push({ ruleId: rule.id, code: CODES[rule.metric], eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
       retestPlan: { minimumMeasurements, unestimatedNodes, byMinimum: [...retests].sort(([left], [right]) => left - right)
         .map(([measurements, nodes]) => ({ measurements, nodes })) },
       thresholdApproach: { margin, approachingNodes, closestGap },
@@ -307,7 +318,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     notifyingRules: active.filter(entry => entry.notify).length,
     notificationCodes: notifications.length,
   };
-  return { state, report: { enabled: settings.enabled, evaluatedAt: new Date(now).toISOString(),
+  return { state, report: { enabled: settings.enabled, evaluatedAt: new Date(now).toISOString(), policyResets,
     scope: 'selected_nodes_retained_tcp_observations', nodeCount: nodes.length, summary, evaluations, active, notifications } };
 }
 
