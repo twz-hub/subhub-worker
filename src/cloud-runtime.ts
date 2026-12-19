@@ -98,7 +98,7 @@ import type { AuditAlertPolicy } from './audit-alerts';
 import type { evaluateAuditAlerts } from './audit-alerts';
 import type { compareConfigSnapshots } from './config-snapshot-diff';
 import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill,
-  listRecoveryDrills, RecoveryDrillListQuery } from './recovery-plan';
+  exportRecoveryDrillTimeline, listRecoveryDrills, RecoveryDrillListQuery, RecoveryDrillTimelineQuery } from './recovery-plan';
 import type { ResumableSubscriptionSync } from './resumable-subscription-sync';
 import type { CapacityAction } from './capacity-alerts';
 import type { capacityCleanupView, CapacityReport, CapacityRetryIdentity } from './capacity-retries';
@@ -463,6 +463,7 @@ export interface CloudRuntime {
   confirmRecoveryDrill?(id: string, confirmed: unknown): ReturnType<typeof confirmRecoveryDrill>;
   getRecoveryDrill?(id: string): ReturnType<typeof getRecoveryDrill>;
   listRecoveryDrills?(query: RecoveryDrillListQuery): ReturnType<typeof listRecoveryDrills>;
+  exportRecoveryDrillTimeline?(query: RecoveryDrillTimelineQuery): ReturnType<typeof exportRecoveryDrillTimeline>;
   advanceRecoveryDrill?(id: string): ReturnType<typeof advanceRecoveryDrill>;
   distributionOrder?(): DistributionOrderPolicy;
   setDistributionOrder?(policy: DistributionOrderPolicy): void;

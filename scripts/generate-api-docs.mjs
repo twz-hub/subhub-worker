@@ -52,6 +52,9 @@ export function buildOpenApi(markdown) {
           ? { '404': { description: 'Requested recovery drill does not exist.' },
             '409': { description: 'Recovery drill history cursor has expired.' },
             '503': { description: 'Recovery drill index or retained state is corrupt; no partial list is returned.' } } : {}),
+        ...(route.method === 'get' && route.path === '/api/backups/recovery-drill/events'
+          ? { '404': { description: 'Requested recovery drill does not exist.' },
+            '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/recovery-drill'
           ? { '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
@@ -68,6 +71,20 @@ export function buildOpenApi(markdown) {
       },
       'x-subhub-access-class': route.access,
       'x-subhub-api-aliases': ['/api/v1' + route.path.slice(4)],
+      ...(route.method === 'get' && route.path === '/api/backups/recovery-drill/events' ? {
+        parameters: [
+          { name: 'id', in: 'query', required: true, schema: { type: 'string', format: 'uuid' }, description: 'Retained recovery drill identifier.' },
+          { name: 'format', in: 'query', required: false, schema: { type: 'string', enum: ['json', 'ndjson', 'csv'], default: 'json' } },
+        ],
+        'x-subhub-export-contract': {
+          summaryFields: ['version', 'scope', 'drillId', 'currentPhase', 'completeness', 'eventCount'],
+          eventFields: ['sequence', 'at', 'action', 'phase', 'stepId', 'rollbackPoint'],
+          formats: ['json', 'ndjson', 'csv'],
+          completeness: ['complete', 'partial'],
+          integrityHeaders: ['X-Subhub-Recovery-Drill-Timeline-SHA256', 'X-Subhub-Recovery-Drill-Timeline-Bytes'],
+          contentDisposition: 'attachment',
+        },
+      } : {}),
       'x-subhub-response-contract': 'JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md.',
     };
     paths[route.path] ??= {};

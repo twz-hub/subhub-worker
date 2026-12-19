@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { advanceRecoveryDrill, buildRecoveryPlan, confirmRecoveryDrill, createRecoveryDrill,
-  getRecoveryDrill, listRecoveryDrills, parseRecoveryDrillListQuery } from '../src/recovery-plan.ts';
+  exportRecoveryDrillTimeline, getRecoveryDrill, listRecoveryDrills, parseRecoveryDrillListQuery,
+  parseRecoveryDrillTimelineQuery } from '../src/recovery-plan.ts';
 
 function memoryStore() {
   const entries = new Map<string, unknown>();
@@ -272,9 +273,181 @@ test('recovery drill persistence failures escape the synthetic step failure hand
   await assert.rejects(advanceRecoveryDrill(store, created.id, 102), /RECOVERY_STORE_WRITE_FAILED/);
   assert.equal((await getRecoveryDrill(store, created.id))?.phase, 'ready');
   assert.equal((await getRecoveryDrill(store, created.id))?.nextStep, 0);
+  assert.equal((await getRecoveryDrill(store, created.id))?.timeline?.events.length, 2);
 
   const awaiting = await createRecoveryDrill(store, { version: 1, checks: ['archive_authentication'] }, 103);
   store.failNextPut();
   await assert.rejects(confirmRecoveryDrill(store, awaiting.id, true, 104), /RECOVERY_STORE_WRITE_FAILED/);
-  assert.equal((await getRecoveryDrill(store, awaiting.id))?.phase, 'awaiting_confirmation');
+  const stillAwaiting = await getRecoveryDrill(store, awaiting.id);
+  assert.equal(stillAwaiting?.phase, 'awaiting_confirmation');
+  assert.equal(stillAwaiting?.timeline?.events.length, 1);
+});
+
+test('recovery drill timeline preserves ordered lifecycle across storage restart and exports equivalent formats', async () => {
+  const store = memoryStore();
+  const created = await createRecoveryDrill(store, { version: 1, checks: ['archive_authentication'] }, 100);
+  assert.deepEqual(created.timeline, { version: 1, complete: true, events: [
+    { sequence: 1, at: 100, action: 'created', phase: 'awaiting_confirmation', stepId: null, rollbackPoint: null },
+  ] });
+  await confirmRecoveryDrill(store, created.id, true, 101);
+  await advanceRecoveryDrill(store, created.id, 102);
+
+  const restarted = await getRecoveryDrill(store, created.id);
+  assert.deepEqual(restarted?.timeline?.events.map(event => [event.sequence, event.action, event.phase, event.stepId]), [
+    [1, 'created', 'awaiting_confirmation', null],
+    [2, 'confirmed', 'ready', null],
+    [3, 'step_succeeded', 'completed', 'archive_authentication'],
+  ]);
+  assert.equal(restarted?.timeline?.complete, true);
+  const query = parseRecoveryDrillTimelineQuery(new URLSearchParams(`id=${created.id}`));
+  const json = await exportRecoveryDrillTimeline(store, query);
+  assert.ok(json);
+  const report = JSON.parse(json.text);
+  assert.equal(report.scope, 'synthetic_backup_recovery_drill_timeline');
+  assert.equal(report.completeness, 'complete');
+  assert.equal(report.eventCount, 3);
+  assert.deepEqual(report.events.map((event: { action: string }) => event.action), ['created', 'confirmed', 'step_succeeded']);
+
+  const ndjson = await exportRecoveryDrillTimeline(store, { ...query, format: 'ndjson' });
+  assert.ok(ndjson);
+  const ndjsonRows = ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line));
+  const { events, ...summary } = report;
+  assert.deepEqual(ndjsonRows[0], { type: 'summary', ...summary });
+  assert.deepEqual(ndjsonRows.slice(1), events.map((event: object) => ({ type: 'event', drillId: created.id, ...event })));
+
+  const csv = await exportRecoveryDrillTimeline(store, { ...query, format: 'csv' });
+  assert.ok(csv);
+  const csvRows = csv.text.trimEnd().split('\r\n');
+  assert.equal(csvRows.length, report.eventCount + 2);
+  assert.match(csvRows[0], /^"recordType","version","scope","drillId".*"eventCount".*"rollbackPoint"$/);
+  assert.equal(csvRows[1].split(',')[6], '"3"');
+  assert.ok(csvRows.slice(2).every(row => row.split(',')[6] === '"3"'));
+  assert.deepEqual(csvRows.slice(2), report.events.map((event: any) => [
+    'event', report.version, report.scope, report.drillId, report.currentPhase, report.completeness, report.eventCount,
+    event.sequence, event.at, event.action, event.phase, event.stepId ?? '', event.rollbackPoint ?? '',
+  ].map(value => `"${value}"`).join(',')));
+  assert.equal(ndjson.contentType, 'application/x-ndjson');
+  assert.equal(csv.contentType, 'text/csv');
+});
+
+test('legacy recovery drills expose partial timelines without inventing earlier events', async () => {
+  const store = memoryStore();
+  const created = await createRecoveryDrill(store, { version: 1, checks: ['archive_authentication'] }, 200);
+  const legacy = { ...created };
+  delete legacy.timeline;
+  store.entries.set(`recovery-drill:${created.id}`, legacy);
+
+  const unchanged = await getRecoveryDrill(store, created.id);
+  assert.equal(unchanged?.timeline, undefined);
+  const preview = await exportRecoveryDrillTimeline(store, { id: created.id, format: 'json' });
+  assert.ok(preview);
+  assert.equal(JSON.parse(preview.text).completeness, 'partial');
+  assert.deepEqual(JSON.parse(preview.text).events, []);
+
+  await confirmRecoveryDrill(store, created.id, true, 201);
+  await advanceRecoveryDrill(store, created.id, 202);
+  const resumed = await exportRecoveryDrillTimeline(store, { id: created.id, format: 'json' });
+  assert.ok(resumed);
+  const report = JSON.parse(resumed.text);
+  assert.equal(report.completeness, 'partial');
+  assert.deepEqual(report.events.map((event: { action: string }) => event.action), ['confirmed', 'step_succeeded']);
+  assert.equal(report.events.some((event: { action: string }) => event.action === 'created'), false);
+});
+
+test('recovery drill timeline corruption fails closed and failed writes do not advance the timeline', async () => {
+  const store = memoryStore();
+  const created = await createRecoveryDrill(store, { version: 1, checks: ['archive_authentication'] }, 300);
+  await confirmRecoveryDrill(store, created.id, true, 301);
+  const beforeFailure = structuredClone(store.entries.get(`recovery-drill:${created.id}`));
+  store.failNextPut();
+  await assert.rejects(advanceRecoveryDrill(store, created.id, 302), /RECOVERY_STORE_WRITE_FAILED/);
+  assert.deepEqual(store.entries.get(`recovery-drill:${created.id}`), beforeFailure);
+  const afterRetry = await advanceRecoveryDrill(store, created.id, 303);
+  assert.deepEqual(afterRetry.timeline?.events.map(event => event.sequence), [1, 2, 3]);
+
+  const corrupt = structuredClone(afterRetry);
+  corrupt.timeline.events[2].sequence = 8;
+  store.entries.set(`recovery-drill:${created.id}`, corrupt);
+  await assert.rejects(getRecoveryDrill(store, created.id), /存储损坏/);
+  await assert.rejects(exportRecoveryDrillTimeline(store, { id: created.id, format: 'json' }), /存储损坏/);
+});
+
+test('recovery drill timeline query rejects duplicate and unknown parameters', () => {
+  const id = '00000000-0000-4000-8000-000000000001';
+  for (const value of [`id=${id}&id=${id}`, `id=${id}&format=xml`, `id=${id}&private=1`, 'format=json']) {
+    assert.throws(() => parseRecoveryDrillTimelineQuery(new URLSearchParams(value)), /时间线查询参数无效/, value);
+  }
+});
+
+test('recovery drill timelines cover the maximum successful plan and every modeled failure without exceeding their bound', async () => {
+  for (const failAt of [undefined, 'archive_authentication', 'backup_integrity', 'business_restore', 'account_retention', 'transaction_rollback']) {
+    const store = memoryStore();
+    const created = await createRecoveryDrill(store, { version: 1, ...(failAt ? { failAt } : {}) }, 400);
+    let current = await confirmRecoveryDrill(store, created.id, true, 401);
+    let at = 402;
+    while (current.phase === 'ready' || current.phase === 'running') {
+      current = await advanceRecoveryDrill(store, created.id, at++);
+      assert.deepEqual(await getRecoveryDrill(store, created.id), current);
+    }
+    const last = current.timeline!.events.at(-1)!;
+    assert.equal(last.action, failAt ? 'step_failed' : 'step_succeeded');
+    assert.equal(last.rollbackPoint, current.rollbackPoint);
+    assert.equal(last.stepId, failAt ?? 'transaction_rollback');
+    assert.equal(current.timeline!.events.length, current.nextStep + (failAt ? 3 : 2));
+    assert.ok(current.timeline!.events.length <= 8);
+  }
+});
+
+test('legacy drills can start recording at any running step and preserve failure and start time semantics', async () => {
+  for (const migratedAfter of [0, 1, 2, 3]) {
+    const store = memoryStore();
+    const created = await createRecoveryDrill(store, { version: 1, failAt: 'business_restore' }, 500);
+    let current = await confirmRecoveryDrill(store, created.id, true, 501);
+    for (let index = 0; index < migratedAfter; index++) current = await advanceRecoveryDrill(store, created.id, 502 + index);
+    delete current.timeline;
+    store.entries.set(`recovery-drill:${created.id}`, current);
+    while (current.phase === 'ready' || current.phase === 'running') {
+      current = await advanceRecoveryDrill(store, created.id, 510 + current.nextStep);
+      assert.deepEqual(await getRecoveryDrill(store, created.id), current);
+    }
+    assert.equal(current.phase, 'failed');
+    assert.equal(current.timeline!.complete, false);
+    assert.equal(current.timeline!.events.length, 4 - migratedAfter);
+    assert.equal(current.timeline!.events[0].stepId, current.plan.steps[migratedAfter].id);
+    assert.equal(current.timeline!.events.at(-1)!.action, 'step_failed');
+    assert.equal(current.timeline!.events.at(-1)!.rollbackPoint, 'restore_transaction');
+  }
+});
+
+test('timeline validation rejects missing tails, impossible transitions, inconsistent timestamps and explicit invalid state', async () => {
+  const store = memoryStore();
+  const created = await createRecoveryDrill(store, { version: 1, checks: ['backup_integrity'] }, 600);
+  await confirmRecoveryDrill(store, created.id, true, 601);
+  await advanceRecoveryDrill(store, created.id, 602);
+  const completed = await advanceRecoveryDrill(store, created.id, 603);
+  const variants = [
+    { ...completed, timeline: undefined },
+    { ...completed, timeline: null },
+    { ...completed, startedAt: 601 },
+    { ...completed, updatedAt: 604 },
+    { ...completed, timeline: { ...completed.timeline, version: 2 } },
+    { ...completed, timeline: { ...completed.timeline, events: completed.timeline!.events.slice(0, -1) } },
+    { ...completed, timeline: { ...completed.timeline, events: Array(9).fill(completed.timeline!.events[0]) } },
+  ];
+  const corruptPartial = structuredClone(completed);
+  corruptPartial.timeline!.complete = false;
+  corruptPartial.timeline!.events.splice(0, 1);
+  corruptPartial.timeline!.events.forEach((event, index) => { event.sequence = index + 1; });
+  corruptPartial.timeline!.events.splice(1, 0, { sequence: 2, at: 601, action: 'created', phase: 'awaiting_confirmation',
+    stepId: null, rollbackPoint: null });
+  corruptPartial.timeline!.events.forEach((event, index) => { event.sequence = index + 1; });
+  variants.push(corruptPartial);
+  for (const variant of variants) {
+    store.entries.set(`recovery-drill:${created.id}`, variant);
+    const before = structuredClone(variant);
+    await assert.rejects(getRecoveryDrill(store, created.id), /存储损坏/);
+    await assert.rejects(confirmRecoveryDrill(store, created.id, true, 605), /存储损坏/);
+    await assert.rejects(advanceRecoveryDrill(store, created.id, 605), /存储损坏/);
+    assert.deepEqual(store.entries.get(`recovery-drill:${created.id}`), before);
+  }
 });

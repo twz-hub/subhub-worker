@@ -24,6 +24,7 @@ const actions = new Set([
   'POST /api/nodes/failed-cleanup',
   'ALARM /api/retention',
   'POST /api/backups/recovery-drill',
+  'GET /api/backups/recovery-drill/events',
   'POST /api/backups/compare/evidence/apply', 'GET /api/backups/compare/evidence',
   'GET /api/backups/compare/evidence/verify',
   'GET /api/backups/compare/evidence/attestation', 'GET /api/backups/compare/evidence/attestation/keys',

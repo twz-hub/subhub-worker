@@ -117,7 +117,7 @@ import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-e
 import { ALERT_CHANNEL_CODES, readConfiguredAlertChannelPolicy, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
-import { buildRecoveryPlan, parseRecoveryDrillListQuery } from './recovery-plan';
+import { buildRecoveryPlan, parseRecoveryDrillListQuery, parseRecoveryDrillTimelineQuery } from './recovery-plan';
 import { simulatePoolFairness } from './pool-fairness';
 import { planAlertDedup } from './alert-dedup';
 import { applyConsistencyRepairPlan, createConsistencyRepairPlan, createConsistencyRollbackToken,
@@ -311,6 +311,22 @@ const routes: Record<string, Handler> = {
     catch (error) {
       if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
       if (error instanceof PublicError && error.message.includes('游标已过期')) return fail(error.message, 409);
+      throw error;
+    }
+  },
+  'GET /api/backups/recovery-drill/events': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseRecoveryDrillTimelineQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportRecoveryDrillTimeline) return fail('恢复演练时间线需要可用协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.exportRecoveryDrillTimeline(query);
+      if (!result) return fail('恢复演练不存在', 404);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Recovery-Drill-Timeline-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Recovery-Drill-Timeline-Bytes', String(textEncoder.encode(result.text).byteLength));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
       throw error;
     }
   },

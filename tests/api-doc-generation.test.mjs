@@ -17,6 +17,12 @@ test('OpenAPI generation reflects each canonical route without inventing schemas
     assert.equal(Object.hasOwn(operation, 'requestBody'), false);
   }
   assert.equal(document.components.securitySchemes.PanelSession.name, '__Host-subhub_panel');
+  const timeline = document.paths['/api/backups/recovery-drill/events'].get;
+  assert.deepEqual(timeline.parameters.map(parameter => parameter.name), ['id', 'format']);
+  assert.deepEqual(timeline.responses['404'], { description: 'Requested recovery drill does not exist.' });
+  assert.deepEqual(timeline.responses['503'], { description: 'Recovery drill coordinator is unavailable or retained state is corrupt.' });
+  assert.deepEqual(timeline['x-subhub-export-contract'].formats, ['json', 'ndjson', 'csv']);
+  assert.ok(timeline['x-subhub-export-contract'].integrityHeaders.includes('X-Subhub-Recovery-Drill-Timeline-SHA256'));
 });
 
 test('generation is deterministic and generated summary discloses contract limitations', () => {

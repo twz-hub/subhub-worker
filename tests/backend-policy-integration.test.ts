@@ -13,7 +13,7 @@ import { DAY_MS } from '../src/free-policy';
 import { allocateProbes, normalizeProbeFairness, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
 import { createSchedulerState } from '../src/scheduler';
 import { recordHealthAlertInboxEvaluation } from '../src/health-alert-inbox';
-import type { Env } from '../src/types';
+import type { Context, Env } from '../src/types';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -2455,7 +2455,109 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   const afterRestart = await (await view.call(queryPath, 'admin')).json() as any;
   assert.equal(afterRestart.phase, 'failed');
   assert.equal(afterRestart.errorCode, 'STEP_FAILED');
+  assert.deepEqual(afterRestart.timeline.events.map((event: any) => event.action), [
+    'created', 'confirmed', 'step_succeeded', 'step_succeeded', 'step_succeeded', 'step_failed',
+  ]);
   assert.equal((await view.call(queryPath + '&extra=1', 'admin')).status, 400);
+});
+
+test('recovery drill timeline export enforces admin access, stable projections and integrity headers', async context => {
+  const view = fixture(context);
+  const id = '00000000-0000-4000-8000-000000000099';
+  assert.equal((await view.call(`/api/backups/recovery-drill/events?id=${id}`)).status, 401);
+  assert.equal((await view.call(`/api/backups/recovery-drill/events?id=${id}`, 'reader')).status, 403);
+  for (const query of [`id=${id}&id=${id}`, `id=${id}&format=xml`, `id=${id}&private=1`, 'format=json']) {
+    assert.equal((await view.call(`/api/backups/recovery-drill/events?${query}`, 'admin')).status, 400, query);
+  }
+
+  const created = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, checks: ['archive_authentication'] },
+  })).json() as any;
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'confirm', id: created.id, confirmed: true });
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id });
+
+  const jsonResponse = await view.call(`/api/backups/recovery-drill/events?id=${created.id}`, 'admin');
+  assert.equal(jsonResponse.status, 200);
+  assert.match(jsonResponse.headers.get('Content-Type') ?? '', /^application\/json; charset=utf-8/);
+  assert.match(jsonResponse.headers.get('Content-Disposition') ?? '', /^attachment; filename="recovery-drill-/);
+  const jsonText = await jsonResponse.text();
+  const report = JSON.parse(jsonText);
+  assert.equal(report.completeness, 'complete');
+  assert.equal(report.eventCount, 3);
+  assert.deepEqual(report.events.map((event: any) => event.action), ['created', 'confirmed', 'step_succeeded']);
+  assert.equal(jsonResponse.headers.get('X-Subhub-Recovery-Drill-Timeline-SHA256'),
+    createHash('sha256').update(jsonText, 'utf8').digest('hex'));
+  assert.equal(jsonResponse.headers.get('X-Subhub-Recovery-Drill-Timeline-Bytes'), String(Buffer.byteLength(jsonText, 'utf8')));
+  assert.doesNotMatch(jsonText, /PRIVATE_SOURCE_NAME|PRIVATE_PASSWORD|source\.private\.invalid/);
+
+  const ndjsonResponse = await view.call(`/api/v1/backups/recovery-drill/events?id=${created.id}&format=ndjson`, 'admin');
+  assert.equal(ndjsonResponse.status, 200);
+  assert.match(ndjsonResponse.headers.get('Content-Type') ?? '', /^application\/x-ndjson; charset=utf-8/);
+  const ndjsonRows = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjsonRows[0].type, 'summary');
+  assert.equal(ndjsonRows[0].eventCount, report.eventCount);
+  assert.deepEqual(ndjsonRows.slice(1).map((event: any) => [event.sequence, event.action]),
+    report.events.map((event: any) => [event.sequence, event.action]));
+
+  const csvResponse = await view.call(`/api/backups/recovery-drill/events?id=${created.id}&format=csv`, 'admin');
+  assert.equal(csvResponse.status, 200);
+  assert.match(csvResponse.headers.get('Content-Type') ?? '', /^text\/csv; charset=utf-8/);
+  const csvRows = (await csvResponse.text()).trimEnd().split('\r\n');
+  assert.equal(csvRows[0], '"recordType","version","scope","drillId","currentPhase","completeness","eventCount","sequence","at","action","phase","stepId","rollbackPoint"');
+  assert.equal(csvRows.length, report.eventCount + 2);
+  assert.equal(csvRows[1].split(',')[6], '"3"');
+  assert.ok(csvRows.slice(2).every(row => row.split(',')[6] === '"3"'));
+  assert.equal((await view.call(`/api/backups/recovery-drill/events?id=${id}&format=json`, 'admin')).status, 404);
+  await view.waitForAudit();
+  const audit = await (await view.call('/api/audit?action=GET%20%2Fapi%2Fbackups%2Frecovery-drill%2Fevents', 'admin')).json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.status === 200));
+  assert.ok(audit.entries.some((entry: any) => entry.status === 404));
+
+  const key = `recovery-drill:${created.id}`;
+  const corrupt = structuredClone(view.stored.get(key)) as any;
+  corrupt.timeline.events[0].sequence = 2;
+  view.stored.set(key, corrupt);
+  view.restart();
+  const before = structuredClone(view.stored.get(key));
+  const damaged = await view.call(`/api/backups/recovery-drill/events?id=${created.id}`, 'admin');
+  assert.equal(damaged.status, 503, await damaged.clone().text());
+  assert.deepEqual(view.stored.get(key), before);
+});
+
+test('recovery drill timeline downloads keep legacy history partial after restart and first mutation', async context => {
+  const view = fixture(context);
+  const created = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, checks: ['archive_authentication'] },
+  })).json() as any;
+  const key = `recovery-drill:${created.id}`;
+  const legacy = structuredClone(view.stored.get(key)) as any;
+  delete legacy.timeline;
+  view.stored.set(key, legacy);
+  view.restart();
+  const eventsPath = `/api/backups/recovery-drill/events?id=${created.id}`;
+  const original = await (await view.call(eventsPath, 'admin')).json() as any;
+  assert.equal(original.completeness, 'partial');
+  assert.equal(original.eventCount, 0);
+  assert.deepEqual(original.events, []);
+  assert.deepEqual(view.stored.get(key), legacy);
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'confirm', id: created.id, confirmed: true });
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id });
+  view.restart();
+  const resumed = await (await view.call(eventsPath, 'admin')).json() as any;
+  assert.equal(resumed.completeness, 'partial');
+  assert.deepEqual(resumed.events.map((event: any) => event.action), ['confirmed', 'step_succeeded']);
+});
+
+test('recovery drill timeline download fails closed when the coordinator capability is unavailable', async () => {
+  const { apiRoutes } = await import('../src/api');
+  const url = new URL('https://backend-policy.example.invalid/api/backups/recovery-drill/events?id=00000000-0000-4000-8000-000000000099');
+  for (const cloud of [undefined, {}]) {
+    const ctx = { request: new Request(url), url, data: {},
+      env: { CLOUD: cloud, DB: { prepare() { throw new Error('UNEXPECTED_DATABASE_ACCESS'); } } },
+      session: { id: 'admin', username: 'admin', role: 'admin', version: 'v1' } } as unknown as Context;
+    const response = await apiRoutes['GET /api/backups/recovery-drill/events'](ctx);
+    assert.equal(response.status, 503);
+  }
 });
 
 test('recovery drill API lists retained runs after restart with phase filters and stable cursors', async context => {

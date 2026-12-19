@@ -79,7 +79,7 @@ import { compareConfigSnapshots } from './config-snapshot-diff';
 import { StagedSync } from './staged-sync';
 import { ResumableSubscriptionSync } from './resumable-subscription-sync';
 import { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill,
-  listRecoveryDrills, type RecoveryDrillStore } from './recovery-plan';
+  exportRecoveryDrillTimeline, listRecoveryDrills, type RecoveryDrillStore } from './recovery-plan';
 import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
 import { applyRetentionHistoryPlan, createRetentionHistoryPlan, normalizeRetentionPolicy, pruneRetainedMetadata,
   retentionPlanView, RETENTION_BATCH_SIZE, RETENTION_SCAN_INTERVAL_MS, rollbackRetentionHistoryPlan,
@@ -724,6 +724,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         confirmRecoveryDrill: (id, confirmed) => confirmRecoveryDrill(recoveryDrillStore, id, confirmed),
         getRecoveryDrill: id => getRecoveryDrill(recoveryDrillStore, id),
         listRecoveryDrills: query => listRecoveryDrills(recoveryDrillStore, query),
+        exportRecoveryDrillTimeline: query => exportRecoveryDrillTimeline(recoveryDrillStore, query),
         advanceRecoveryDrill: id => advanceRecoveryDrill(recoveryDrillStore, id),
         stagedSyncStatus: () => this.staged.status(),
         resumableSyncSourceId: async () => {
