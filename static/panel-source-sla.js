@@ -7,6 +7,7 @@
   const PAGE_SIZES = [10, 25, 50];
   const MAX_SAVED_VIEWS = 8;
   const MAX_SAVED_VIEW_BYTES = 8192;
+  const SAVED_VIEW_BACKUP_SCHEMA = 'subhub.source-sla-filter-views.v1';
   const MAX_VIEW_NAME_LENGTH = 40;
   const SAVED_VIEW_VERSION = 1;
   const MAX_TIMESTAMP = 8_640_000_000_000_000;
@@ -88,6 +89,14 @@
   let savedViewDelete = null;
   let savedViewSave = null;
   let savedViewSequence = 0;
+  let savedViewExportConsent = null;
+  let savedViewExportButton = null;
+  let savedViewTransferStatus = null;
+  let savedViewImportText = null;
+  let savedViewImportPreviewButton = null;
+  let savedViewImportButton = null;
+  let savedViewImportOutput = null;
+  let savedViewImportPreview = null;
 
   const create = (tag, value, className) => {
     const node = document.createElement(tag);
@@ -173,6 +182,7 @@
     savedViews = [];
     selectedSavedViewId = '';
     deleteConfirmationId = '';
+    savedViewImportPreview = null;
     savedViewStorageProblem = '';
     savedViewOwnerKey = authorized() ? savedViewKey() : null;
     savedViewOwnerEpoch = authorized() ? epoch() : null;
@@ -240,6 +250,8 @@
       savedViewSnapshot = serialized;
       savedViews = normalized;
       savedViewStorageProblem = '';
+      savedViewImportPreview = null;
+      savedViewImportOutput?.replaceChildren?.();
       renderSavedViewControls();
       return true;
     } catch {
@@ -288,6 +300,7 @@
     savedViewDelete.setAttribute('aria-label', savedViewDelete.textContent);
     savedViewStatus.textContent = savedViewStorageProblem ||
       `${savedViews.length} / ${MAX_SAVED_VIEWS} 个账号隔离的本机筛选预设。预设只保存匿名编号筛选条件，不含来源标识或证据。`;
+    renderSavedViewTransferControls();
   }
 
   function applySavedView() {
@@ -375,6 +388,296 @@
     savedViewName.value = '';
     renderSavedViewControls();
     announce(`筛选视图“${selected.name}”已删除；当前证据和筛选保持不变。`);
+    savedViewSelect.focus?.({ preventScroll: true });
+    return true;
+  }
+
+  function backupViewPayload() {
+    return JSON.stringify({
+      schema: SAVED_VIEW_BACKUP_SCHEMA,
+      views: savedViews.map(view => ({ name: view.name, filters: { ...view.filters } })),
+    }, null, 2);
+  }
+
+  function importViewPayload(raw) {
+    if (typeof raw !== 'string' || !raw.trim() || raw.length > MAX_SAVED_VIEW_BYTES ||
+        textSize(raw) > MAX_SAVED_VIEW_BYTES) return null;
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { return null; }
+    if (!hasOnlyKeys(parsed, ['schema', 'views']) || parsed.schema !== SAVED_VIEW_BACKUP_SCHEMA ||
+        !Array.isArray(parsed.views) || parsed.views.length < 1 || parsed.views.length > MAX_SAVED_VIEWS) return null;
+    const names = new Set();
+    const views = [];
+    for (const view of parsed.views) {
+      if (!hasOnlyKeys(view, ['name', 'filters']) || typeof view.name !== 'string' ||
+          view.name.trim() !== view.name || view.name.length < 1 || view.name.length > MAX_VIEW_NAME_LENGTH ||
+          /[\u0000-\u001f\u007f]/.test(view.name) || names.has(view.name.toLocaleLowerCase()) ||
+          !validViewFilters(view.filters)) return null;
+      names.add(view.name.toLocaleLowerCase());
+      views.push({ name: view.name, filters: { ...view.filters } });
+    }
+    return views;
+  }
+
+  function viewNameIndex(name, views) {
+    const normalized = name.toLocaleLowerCase();
+    return views.findIndex(view => view.name.toLocaleLowerCase() === normalized);
+  }
+
+  function uniqueImportedName(name, reservedNames) {
+    const suffix = '（导入）';
+    const base = name.slice(0, Math.max(1, MAX_VIEW_NAME_LENGTH - suffix.length)).trimEnd() + suffix;
+    if (!reservedNames.has(base.toLocaleLowerCase())) return base;
+    for (let number = 2; number <= MAX_SAVED_VIEWS + 1; number++) {
+      const numberedSuffix = `（导入 ${number}）`;
+      const candidate = name.slice(0, Math.max(1, MAX_VIEW_NAME_LENGTH - numberedSuffix.length)).trimEnd() + numberedSuffix;
+      if (!reservedNames.has(candidate.toLocaleLowerCase())) return candidate;
+    }
+    return null;
+  }
+
+  function importPlan(preview = savedViewImportPreview) {
+    if (!preview) return null;
+    const next = savedViews.map(view => ({ ...view, filters: { ...view.filters } }));
+    const reservedNames = new Set([...savedViews, ...preview.views].map(view => view.name.toLocaleLowerCase()));
+    const outcomes = [];
+    let added = 0;
+    let replaced = 0;
+    let skipped = 0;
+    const now = Math.min(Date.now(), MAX_TIMESTAMP);
+    for (let index = 0; index < preview.views.length; index++) {
+      const incoming = preview.views[index];
+      const existingIndex = viewNameIndex(incoming.name, next);
+      if (!preview.include[index]) {
+        skipped++;
+        outcomes.push({ name: incoming.name, action: existingIndex >= 0 ? 'skip' : 'omit',
+          target: existingIndex >= 0 ? next[existingIndex].name : incoming.name });
+        continue;
+      }
+      if (existingIndex < 0) {
+        next.push({ id: '', name: incoming.name, createdAt: now, updatedAt: now, filters: { ...incoming.filters } });
+        added++;
+        outcomes.push({ name: incoming.name, action: 'add', target: incoming.name });
+        continue;
+      }
+      const choice = preview.choices[index] || 'skip';
+      if (choice === 'replace') {
+        const existing = next[existingIndex];
+        next[existingIndex] = { ...existing, updatedAt: Math.max(now, existing.createdAt), filters: { ...incoming.filters } };
+        replaced++;
+        outcomes.push({ name: incoming.name, action: 'replace', target: existing.name });
+      } else if (choice === 'rename') {
+        const target = uniqueImportedName(incoming.name, reservedNames);
+        if (!target) return null;
+        reservedNames.add(target.toLocaleLowerCase());
+        next.push({ id: '', name: target, createdAt: now, updatedAt: now, filters: { ...incoming.filters } });
+        added++;
+        outcomes.push({ name: incoming.name, action: 'rename', target });
+      } else {
+        skipped++;
+        outcomes.push({ name: incoming.name, action: 'skip', target: next[existingIndex].name });
+      }
+    }
+    return { next, outcomes, added, replaced, skipped, changed: added + replaced };
+  }
+
+  function savedViewSnapshotIsCurrent() {
+    const store = storage();
+    if (!authorized() || !savedViewOwnerKey || savedViewOwnerEpoch !== epoch() ||
+        savedViewKey() !== savedViewOwnerKey || !store || savedViewStorageProblem) return false;
+    try {
+      if (store.getItem(savedViewOwnerKey) === savedViewSnapshot) return true;
+    } catch {}
+    loadSavedViews();
+    renderSavedViewControls();
+    return false;
+  }
+
+  function renderSavedViewImportPreview() {
+    if (!savedViewImportOutput || !savedViewImportButton) return;
+    savedViewImportOutput.replaceChildren();
+    const plan = importPlan();
+    const valid = !!plan && savedViewSnapshotIsCurrent() && !!savedViewImportPreview &&
+      savedViewImportPreview.ownerKey === savedViewOwnerKey &&
+      savedViewImportPreview.ownerEpoch === savedViewOwnerEpoch &&
+      savedViewImportPreview.raw === savedViewImportText.value;
+    const fits = valid && plan.next.length <= MAX_SAVED_VIEWS && plan.changed > 0;
+    savedViewImportButton.disabled = !fits;
+    if (!savedViewImportPreview) return;
+    if (!valid) {
+      savedViewImportPreview = null;
+      savedViewTransferStatus.textContent = '本机存档、登录状态或备份内容已变化；请重新预览后再导入。';
+      return;
+    }
+    const summary = create('p', `预览：${plan.added} 个新增，${plan.replaced} 个替换，${plan.skipped} 个跳过；导入后共 ${plan.next.length}/${MAX_SAVED_VIEWS} 个。确认后只写入筛选条件，不会自动应用。`, 'panel-source-sla-transfer-summary');
+    savedViewImportOutput.appendChild(summary);
+    const list = create('ul', undefined, 'panel-source-sla-import-list');
+    plan.outcomes.forEach((outcome, index) => {
+      const item = create('li');
+      const includeLabel = create('label', undefined, 'panel-source-sla-import-include');
+      const include = create('input');
+      include.type = 'checkbox';
+      include.checked = savedViewImportPreview.include[index];
+      include.dataset.sourceSlaInput = `saved-view-import-include-${index}`;
+      include.setAttribute('aria-label', `导入“${outcome.name}”`);
+      include.addEventListener('change', () => {
+        savedViewImportPreview.include[index] = include.checked;
+        renderSavedViewImportPreview();
+        findSourceSlaInput(savedViewImportOutput, `saved-view-import-include-${index}`)?.focus?.({ preventScroll: true });
+      });
+      includeLabel.append(include, create('span', '导入此项'));
+      item.appendChild(includeLabel);
+      const label = create('span', `“${outcome.name}” — ${outcome.action === 'add' ? '新增' : outcome.action === 'replace' ? '替换' : outcome.action === 'rename' ? `重命名为“${outcome.target}”` : outcome.action === 'omit' ? '跳过导入' : '保留本机'}`);
+      item.appendChild(label);
+      if (viewNameIndex(savedViewImportPreview.views[index].name, savedViews) >= 0) {
+        const select = create('select');
+        select.dataset.sourceSlaInput = `saved-view-import-choice-${index}`;
+        select.setAttribute('aria-label', `“${outcome.name}”的同名冲突处理`);
+        select.disabled = !savedViewImportPreview.include[index];
+        for (const [value, title] of [['skip', '保留本机并跳过'], ['replace', '替换本机条件'], ['rename', '另存为新名称']]) {
+          const option = create('option', title);
+          option.value = value;
+          select.appendChild(option);
+        }
+        select.value = savedViewImportPreview.choices[index] || 'skip';
+        select.addEventListener('change', () => {
+          savedViewImportPreview.choices[index] = select.value;
+          renderSavedViewImportPreview();
+          const replacement = findSourceSlaInput(savedViewImportOutput, `saved-view-import-choice-${index}`);
+          replacement?.focus?.({ preventScroll: true });
+        });
+        item.appendChild(select);
+      }
+      list.appendChild(item);
+    });
+    savedViewImportOutput.appendChild(list);
+    if (plan.next.length > MAX_SAVED_VIEWS) {
+      savedViewTransferStatus.textContent = `导入后将超过 ${MAX_SAVED_VIEWS} 个视图上限；请取消勾选要跳过的项目或改为保留本机。`;
+    } else if (!plan.changed) {
+      savedViewTransferStatus.textContent = '当前选择不会更改本机视图；请勾选需要导入的项目，并选择必要的冲突处理。';
+    } else {
+      savedViewTransferStatus.textContent = `待确认：新增 ${plan.added} 个、替换 ${plan.replaced} 个、跳过 ${plan.skipped} 个。确认后仅写入本机预设，不会套用筛选。`;
+    }
+  }
+
+  function findSourceSlaInput(node, name) {
+    if (!node) return null;
+    if (node.dataset?.sourceSlaInput === name) return node;
+    for (const child of node.children || []) {
+      const found = findSourceSlaInput(child, name);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function renderSavedViewTransferControls() {
+    if (!savedViewExportButton) return;
+    const usable = authorized() && !!savedViewOwnerKey && savedViewOwnerEpoch === epoch() &&
+      savedViewKey() === savedViewOwnerKey && !savedViewStorageProblem;
+    savedViewExportConsent.disabled = !usable;
+    savedViewExportButton.disabled = !usable || !savedViews.length || !savedViewExportConsent.checked;
+    savedViewImportText.disabled = !usable;
+    savedViewImportPreviewButton.disabled = !usable || !savedViewImportText.value.trim();
+    if (!usable) savedViewImportButton.disabled = true;
+    else if (!savedViewImportPreview) savedViewImportButton.disabled = true;
+  }
+
+  function exportSavedViews() {
+    if (!savedViewExportConsent?.checked || !savedViews.length || !savedViewSnapshotIsCurrent()) {
+      renderSavedViewControls();
+      savedViewTransferStatus.textContent = '登录状态、存档版本或隐私确认不可用；未创建备份。';
+      return false;
+    }
+    let objectUrl = null;
+    let link = null;
+    try {
+      const content = backupViewPayload();
+      if (textSize(content) > MAX_SAVED_VIEW_BYTES) throw new Error('oversized');
+      const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+      objectUrl = URL.createObjectURL(blob);
+      link = create('a');
+      link.href = objectUrl;
+      link.download = `subhub-filter-views-${new Date().toISOString().slice(0, 10)}.json`;
+      link.hidden = true;
+      root.appendChild(link);
+      link.click();
+      link.remove();
+      const revoke = () => URL.revokeObjectURL(objectUrl);
+      if (typeof globalThis.setTimeout === 'function') globalThis.setTimeout(revoke, 0);
+      else revoke();
+      savedViewTransferStatus.textContent = '筛选视图备份已下载；请确认文件中没有不宜分享的名称或搜索词。';
+      return true;
+    } catch {
+      link?.remove?.();
+      if (objectUrl) { try { URL.revokeObjectURL(objectUrl); } catch {} }
+      savedViewTransferStatus.textContent = '无法创建备份文件；本机视图没有改变。';
+      return false;
+    }
+  }
+
+  function previewSavedViewImport() {
+    savedViewImportPreview = null;
+    savedViewImportOutput.replaceChildren();
+    if (!savedViewSnapshotIsCurrent()) {
+      renderSavedViewControls();
+      savedViewTransferStatus.textContent = '本机存档已变化或不可用；请重新读取后再预览。';
+      return false;
+    }
+    const raw = savedViewImportText.value;
+    const views = importViewPayload(raw);
+    if (!views) {
+      savedViewTransferStatus.textContent = `备份 JSON 无效、字段不受支持或超过 ${MAX_SAVED_VIEW_BYTES} 字节；没有修改本机存档。`;
+      renderSavedViewTransferControls();
+      return false;
+    }
+    savedViewImportPreview = { raw, views, include: Array(views.length).fill(true), choices: Array(views.length).fill('skip'),
+      snapshot: savedViewSnapshot, ownerKey: savedViewOwnerKey, ownerEpoch: savedViewOwnerEpoch };
+    renderSavedViewImportPreview();
+    return true;
+  }
+
+  function createImportedViewId(views) {
+    let id;
+    do { id = `v${Math.min(Date.now(), MAX_TIMESTAMP).toString(36)}${(++savedViewSequence).toString(36)}`; }
+    while (views.some(view => view.id === id));
+    return id;
+  }
+
+  function confirmSavedViewImport() {
+    const preview = savedViewImportPreview;
+    if (!preview || preview.raw !== savedViewImportText.value || preview.ownerKey !== savedViewOwnerKey ||
+        preview.ownerEpoch !== savedViewOwnerEpoch || preview.snapshot !== savedViewSnapshot || !savedViewSnapshotIsCurrent()) {
+      savedViewImportPreview = null;
+      renderSavedViewImportPreview();
+      savedViewTransferStatus.textContent = '备份预览、本机存档或账号状态已变化；没有导入，请重新预览。';
+      return false;
+    }
+    const plan = importPlan(preview);
+    if (!plan || plan.next.length > MAX_SAVED_VIEWS || !plan.changed) {
+      renderSavedViewImportPreview();
+      savedViewTransferStatus.textContent = '导入方案无效、超出视图上限或没有变更；存档未写入。';
+      return false;
+    }
+    const now = Math.min(Date.now(), MAX_TIMESTAMP);
+    const next = plan.next.map(view => {
+      const isNew = !view.id;
+      return { ...view,
+        id: isNew ? createImportedViewId(plan.next) : view.id,
+        createdAt: isNew ? now : view.createdAt,
+        updatedAt: isNew ? now : view.updatedAt,
+        filters: { ...view.filters },
+      };
+    });
+    if (!persistSavedViews(next)) {
+      savedViewTransferStatus.textContent = '本机存档未能安全更新；请检查状态后重试。';
+      return false;
+    }
+    savedViewImportPreview = null;
+    savedViewImportText.value = '';
+    savedViewImportOutput.replaceChildren();
+    selectedSavedViewId = '';
+    renderSavedViewControls();
+    savedViewTransferStatus.textContent = `已导入 ${plan.added} 个、替换 ${plan.replaced} 个并跳过 ${plan.skipped} 个；当前筛选没有应用或改变。`;
     savedViewSelect.focus?.({ preventScroll: true });
     return true;
   }
@@ -794,7 +1097,43 @@
     savedViewStatus = create('p', '', 'panel-source-sla-saved-view-status');
     savedViewStatus.setAttribute('role', 'status');
     savedViewStatus.setAttribute('aria-live', 'polite');
-    savedViewsPanel.append(presetFields, presetActions, savedViewStatus);
+    const transferPanel = create('section', undefined, 'panel-source-sla-view-transfer');
+    transferPanel.appendChild(create('h5', '备份与迁移筛选视图'));
+    const privacy = create('p', '备份会包含视图名称和搜索词，可能含敏感信息；文件不含账号、来源 ID、证据或订阅内容。导入只修改本机视图库，不会自动应用筛选。', 'panel-source-sla-scope');
+    const consentLabel = create('label', undefined, 'panel-source-sla-consent');
+    savedViewExportConsent = create('input');
+    savedViewExportConsent.type = 'checkbox';
+    savedViewExportConsent.checked = false;
+    savedViewExportConsent.setAttribute('aria-label', '我已检查并同意导出可能敏感的筛选视图名称和搜索词');
+    consentLabel.append(savedViewExportConsent, create('span', '我已检查并同意导出可能敏感的视图名称和搜索词'));
+    savedViewExportButton = actionButton('下载筛选视图 JSON', '下载所有本机筛选视图的有界 JSON 备份', exportSavedViews);
+    const importLabel = create('label', undefined, 'panel-source-sla-field');
+    importLabel.appendChild(create('span', '粘贴筛选视图备份 JSON'));
+    savedViewImportText = create('textarea');
+    savedViewImportText.maxLength = MAX_SAVED_VIEW_BYTES;
+    savedViewImportText.rows = 5;
+    savedViewImportText.spellcheck = false;
+    savedViewImportText.setAttribute('aria-label', '粘贴筛选视图备份 JSON');
+    savedViewImportText.setAttribute('aria-describedby', 'panel-source-sla-view-import-help');
+    importLabel.appendChild(savedViewImportText);
+    const importHelp = create('small', `仅接受 ${MAX_SAVED_VIEW_BYTES} 字节内的版本化筛选条件文件；搜索词会进入本机存档。`, 'panel-source-sla-view-import-help');
+    importHelp.id = 'panel-source-sla-view-import-help';
+    savedViewImportPreviewButton = actionButton('预览备份差异', '校验备份并预览新增、同名冲突及导入后数量', previewSavedViewImport);
+    savedViewImportButton = actionButton('确认导入筛选视图', '按逐项冲突选择写入本机视图库', confirmSavedViewImport);
+    savedViewImportOutput = create('div', undefined, 'panel-source-sla-import-preview');
+    savedViewTransferStatus = create('p', '导出前请确认名称和搜索词适合保存或分享。', 'panel-source-sla-transfer-status');
+    savedViewTransferStatus.setAttribute('role', 'status');
+    savedViewTransferStatus.setAttribute('aria-live', 'polite');
+    transferPanel.append(privacy, consentLabel, savedViewExportButton, importLabel, importHelp,
+      savedViewImportPreviewButton, savedViewImportOutput, savedViewImportButton, savedViewTransferStatus);
+    savedViewsPanel.append(presetFields, presetActions, savedViewStatus, transferPanel);
+    savedViewExportConsent.addEventListener('change', renderSavedViewTransferControls);
+    savedViewImportText.addEventListener('input', () => {
+      savedViewImportPreview = null;
+      savedViewImportOutput.replaceChildren();
+      savedViewTransferStatus.textContent = '备份内容已变化；请重新预览后再导入。';
+      renderSavedViewTransferControls();
+    });
     currentControls.append(toolbar, savedViewsPanel, exports);
     savedViewSelect.addEventListener('change', () => {
       selectedSavedViewId = savedViewSelect.value;
@@ -1279,6 +1618,11 @@
     if (previewExportCsv) previewExportCsv.disabled = true;
     if (previewExportJson) previewExportJson.disabled = true;
     if (savedViewName) savedViewName.value = '';
+    if (savedViewExportConsent) savedViewExportConsent.checked = false;
+    if (savedViewImportText) savedViewImportText.value = '';
+    savedViewImportPreview = null;
+    if (savedViewImportOutput) savedViewImportOutput.replaceChildren();
+    if (savedViewTransferStatus) savedViewTransferStatus.textContent = '登录状态变化后，旧备份预览已清除。';
     if (currentCount) currentCount.textContent = '证据未加载。';
     if (previewCount) previewCount.textContent = '尚无预演差异。';
     if (currentOutput) currentOutput.replaceChildren(currentCount, currentTableOutput);

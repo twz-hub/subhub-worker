@@ -561,6 +561,175 @@ test('saved triage view writes detect cross-tab changes and enforce bounded uniq
   assert.equal(view.storage.get(key), full);
 });
 
+test('saved triage view backups require privacy acknowledgement and round-trip without account or evidence data', async () => {
+  const source = fixture();
+  const loading = source.button('读取当前证据').click();
+  source.calls[0].resolve(rawReport);
+  await loading;
+  source.filter('current-search').value = '来源 2';
+  source.filter('current-search').events.input();
+  const name = source.all().find(item => item.getAttribute('aria-label') === '筛选视图名称');
+  name.value = '过期成功复核';
+  assert.equal(source.button('保存当前筛选').click(), true);
+
+  const download = source.button('下载筛选视图 JSON');
+  assert.equal(download.disabled, true);
+  assert.equal(download.click(), false, 'download is blocked until sensitive-name consent is explicit');
+  assert.equal(source.downloads.length, 0);
+  const consent = source.all().find(item => item.getAttribute('aria-label') ===
+    '我已检查并同意导出可能敏感的筛选视图名称和搜索词');
+  consent.checked = true;
+  consent.events.change();
+  assert.equal(download.disabled, false);
+  assert.equal(download.click(), true);
+  const backup = await source.downloads[0].blob.text();
+  const packageData = JSON.parse(backup);
+  assert.equal(packageData.schema, 'subhub.source-sla-filter-views.v1');
+  assert.deepEqual(packageData.views, [{ name: '过期成功复核', filters: {
+    query: '来源 2', status: 'all', finding: 'all', sort: 'alias', pageSize: 25,
+  } }]);
+  assert.doesNotMatch(backup, /admin-1|opaque-|source-00\d|createdAt|updatedAt/);
+
+  const target = fixture();
+  target.setUser('admin-2');
+  target.panel.sync();
+  const targetLoad = target.button('读取当前证据').click();
+  target.calls[0].resolve(rawReport);
+  await targetLoad;
+  const importText = target.all().find(item => item.getAttribute('aria-label') === '粘贴筛选视图备份 JSON');
+  importText.value = backup;
+  importText.events.input();
+  assert.equal(target.button('预览备份差异').click(), true);
+  assert.match(walk(target.root), /1 个新增/);
+  assert.equal(target.button('确认导入筛选视图').disabled, false);
+  assert.equal(target.button('确认导入筛选视图').click(), true);
+  const imported = JSON.parse(target.storage.get(target.storageKey()));
+  assert.equal(imported.views.length, 1);
+  assert.equal(imported.views[0].name, '过期成功复核');
+  assert.equal(imported.views[0].filters.query, '来源 2');
+  assert.equal(target.storage.has(target.storageKey('admin-1')), false);
+  assert.equal(target.storage.has(target.storageKey('admin-2')), true);
+  assert.equal(target.filter('current-search').value, '', 'import never applies a view implicitly');
+  assert.equal(target.calls.length, 1, 'import and view filtering never create business API calls');
+  assert.match(walk(target.root), /已导入 1 个/);
+});
+
+test('saved triage view import previews per-name conflict choices and enforces the eight-view limit', async () => {
+  const view = fixture();
+  const loading = view.button('读取当前证据').click();
+  view.calls[0].resolve(rawReport);
+  await loading;
+  const name = view.all().find(item => item.getAttribute('aria-label') === '筛选视图名称');
+  for (let index = 0; index < 8; index++) {
+    name.value = index === 0 ? 'shared' : `Local ${index}`;
+    assert.equal(view.button('保存当前筛选').click(), true);
+  }
+  const before = JSON.parse(view.storage.get(view.storageKey()));
+  const backup = JSON.stringify({ schema: 'subhub.source-sla-filter-views.v1', views: [
+    { name: 'shared', filters: { query: '来源 2', status: 'breached', finding: 'all', sort: 'attempts', pageSize: 10 } },
+    { name: 'Local 1', filters: { query: '', status: 'all', finding: 'none', sort: 'freshness', pageSize: 50 } },
+    { name: 'Portable', filters: { query: '', status: 'all', finding: 'all', sort: 'alias', pageSize: 10 } },
+  ] });
+  const text = view.all().find(item => item.getAttribute('aria-label') === '粘贴筛选视图备份 JSON');
+  text.value = backup;
+  text.events.input();
+  assert.equal(view.button('预览备份差异').click(), true);
+  assert.equal(view.button('确认导入筛选视图').disabled, true, 'a new item cannot exceed the eight-view bound');
+  const portable = view.all().find(item => item.getAttribute('aria-label') === '导入“Portable”');
+  portable.checked = false;
+  portable.events.change();
+  assert.equal(view.button('确认导入筛选视图').disabled, true, 'skipping every imported item produces no write');
+  const conflict = view.all().find(item => item.getAttribute('aria-label') === '“shared”的同名冲突处理');
+  conflict.value = 'replace';
+  conflict.events.change();
+  assert.equal(view.button('确认导入筛选视图').disabled, false);
+  const renameChoice = view.all().find(item => item.getAttribute('aria-label') === '“shared”的同名冲突处理');
+  renameChoice.value = 'rename';
+  renameChoice.events.change();
+  assert.equal(view.button('确认导入筛选视图').disabled, true, 'renaming a conflict cannot exceed the eight-view bound');
+  assert.match(walk(view.root), /超过 8 个视图上限/);
+  const replaceChoice = view.all().find(item => item.getAttribute('aria-label') === '“shared”的同名冲突处理');
+  replaceChoice.value = 'replace';
+  replaceChoice.events.change();
+  const replacement = view.all().find(item => item.getAttribute('aria-label') === '“shared”的同名冲突处理');
+  assert.equal(replacement.focused, true);
+  assert.equal(view.button('确认导入筛选视图').disabled, false);
+  assert.equal(view.button('确认导入筛选视图').click(), true);
+  const after = JSON.parse(view.storage.get(view.storageKey()));
+  assert.equal(after.views.length, 8);
+  assert.equal(after.views[0].id, before.views[0].id);
+  assert.equal(after.views[0].createdAt, before.views[0].createdAt);
+  assert.equal(after.views[0].filters.query, '来源 2');
+  assert.deepEqual(after.views[1], before.views[1], 'skipped conflicts preserve their original metadata and conditions');
+  assert.equal(after.views.some(item => item.name === 'Portable'), false, 'unchecked non-conflict items are skipped');
+});
+
+test('saved triage view import can preserve same-name views as a unique renamed copy', async () => {
+  const view = fixture();
+  const loading = view.button('读取当前证据').click();
+  view.calls[0].resolve(rawReport);
+  await loading;
+  const name = view.all().find(item => item.getAttribute('aria-label') === '筛选视图名称');
+  name.value = 'Shared';
+  assert.equal(view.button('保存当前筛选').click(), true);
+  const text = view.all().find(item => item.getAttribute('aria-label') === '粘贴筛选视图备份 JSON');
+  text.value = JSON.stringify({ schema: 'subhub.source-sla-filter-views.v1', views: [
+    { name: 'shared', filters: { query: '来源 3', status: 'unknown', finding: 'none', sort: 'alias', pageSize: 10 } },
+  ] });
+  text.events.input();
+  assert.equal(view.button('预览备份差异').click(), true);
+  const choice = view.all().find(item => item.getAttribute('aria-label') === '“shared”的同名冲突处理');
+  choice.value = 'rename';
+  choice.events.change();
+  assert.equal(view.button('确认导入筛选视图').click(), true);
+  const imported = JSON.parse(view.storage.get(view.storageKey()));
+  assert.deepEqual(imported.views.map(item => item.name), ['Shared', 'shared（导入）']);
+  assert.equal(imported.views[0].filters.query, '');
+  assert.equal(imported.views[1].filters.query, '来源 3');
+});
+
+test('invalid, oversized and stale saved-view imports leave the original or newer account snapshot untouched', async () => {
+  const view = fixture();
+  const loading = view.button('读取当前证据').click();
+  view.calls[0].resolve(rawReport);
+  await loading;
+  const name = view.all().find(item => item.getAttribute('aria-label') === '筛选视图名称');
+  name.value = '保留视图';
+  assert.equal(view.button('保存当前筛选').click(), true);
+  const key = view.storageKey();
+  const baseline = view.storage.get(key);
+  const text = view.all().find(item => item.getAttribute('aria-label') === '粘贴筛选视图备份 JSON');
+  const malformed = JSON.stringify({ schema: 'subhub.source-sla-filter-views.v1', views: [
+    { name: '坏字段', account: 'admin-1', filters: { query: '', status: 'all', finding: 'all', sort: 'alias', pageSize: 25 } },
+  ] });
+  text.value = malformed;
+  text.events.input();
+  assert.equal(view.button('预览备份差异').click(), false);
+  assert.match(walk(view.root), /JSON 无效/);
+  assert.equal(view.button('确认导入筛选视图').click(), false);
+  assert.equal(view.storage.get(key), baseline);
+
+  text.value = 'x'.repeat(8193);
+  text.events.input();
+  assert.equal(view.button('预览备份差异').click(), false);
+  assert.equal(view.storage.get(key), baseline);
+
+  const valid = JSON.stringify({ schema: 'subhub.source-sla-filter-views.v1', views: [
+    { name: '新增视图', filters: { query: '来源 1', status: 'all', finding: 'all', sort: 'alias', pageSize: 25 } },
+  ] });
+  text.value = valid;
+  text.events.input();
+  assert.equal(view.button('预览备份差异').click(), true);
+  const external = JSON.stringify({ version: 1, views: [...JSON.parse(baseline).views, {
+    id: 'vexternal', name: '外部标签变更', createdAt: 10, updatedAt: 10,
+    filters: { query: '', status: 'all', finding: 'all', sort: 'alias', pageSize: 25 },
+  }] });
+  view.storage.set(key, external);
+  assert.equal(view.button('确认导入筛选视图').click(), false);
+  assert.equal(view.storage.get(key), external, 'stale preview must not overwrite a newer cross-tab snapshot');
+  assert.match(walk(view.root), /没有导入，请重新预览/);
+});
+
 test('preview differences can be triaged, paged and exported without source identifiers', async () => {
   const view = fixture();
   const largeReport = reportWithSources(32);
