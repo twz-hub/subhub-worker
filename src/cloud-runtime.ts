@@ -40,8 +40,8 @@ import type { AuditRetentionHistoryExportFormat, AuditRetentionHistoryQuery, que
   exportAuditRetentionHistory } from './audit-retention-history';
 import type { previewAuditRetentionLedgerRepair, applyAuditRetentionLedgerRepair } from './audit-retention-repair';
 import type { AlertSubscriptionEvent, matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from './alert-subscriptions';
-import type { HealthAlertInboxExportFormat, HealthAlertInboxQuery, exportHealthAlertInbox,
-  queryHealthAlertInbox, updateHealthAlertInbox } from './health-alert-inbox';
+import type { HealthAlertInboxAuditFormat, HealthAlertInboxAuditQuery, HealthAlertInboxExportFormat, HealthAlertInboxQuery,
+  exportHealthAlertInbox, exportHealthAlertInboxAudit, queryHealthAlertInbox, queryHealthAlertInboxAudit, updateHealthAlertInbox } from './health-alert-inbox';
 import type { AlertChannelEvent, AlertChannelPolicy, routeAlertChannels } from './alert-channels-v2';
 import type { AlertSubscriptionAuditFormat, AlertSubscriptionAuditQuery, exportAlertSubscriptionMatchAudit,
   queryAlertSubscriptionMatchAudit } from './alert-subscription-audit';
@@ -580,6 +580,9 @@ export interface CloudRuntime {
   healthAlertInbox?(query: HealthAlertInboxQuery): Promise<ReturnType<typeof queryHealthAlertInbox>>;
   exportHealthAlertInbox?(query: HealthAlertInboxQuery, format: HealthAlertInboxExportFormat):
     Promise<ReturnType<typeof exportHealthAlertInbox>>;
+  healthAlertInboxAudit?(query: HealthAlertInboxAuditQuery): Promise<ReturnType<typeof queryHealthAlertInboxAudit>>;
+  exportHealthAlertInboxAudit?(query: HealthAlertInboxAuditQuery, format: HealthAlertInboxAuditFormat):
+    Promise<ReturnType<typeof exportHealthAlertInboxAudit>>;
   updateHealthAlertInbox?(command: unknown): Promise<Awaited<ReturnType<typeof updateHealthAlertInbox>> | null>;
   dataWriteSerialized?: true;
   memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;

@@ -2737,6 +2737,84 @@ test('health alert inbox export is admin-only, redacted, cursor-compatible and i
   assert.deepEqual(view.stored.get('health-alert-inbox'), before);
 });
 
+test('health alert inbox audit query and export are admin-only, paged and corruption-safe', async context => {
+  const view = fixture(context);
+  const at = Date.now() - 2_000;
+  let state = recordHealthAlertInboxEvaluation(undefined, {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 2 }, { code: 'HEALTH_LATENCY_HIGH', matchedNodes: 1 }],
+    notifications: ['HEALTH_SUCCESS_RATE_LOW'],
+    evaluations: [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'opened' },
+      { ruleId: 'latency', code: 'HEALTH_LATENCY_HIGH', incidentStatus: 'opened' }],
+  }, at).state;
+  const action = state.entries[0];
+  state = recordHealthAlertInboxEvaluation(state, {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 2 }],
+    notifications: ['HEALTH_LATENCY_RECOVERED'],
+    evaluations: [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'ongoing' },
+      { ruleId: 'latency', code: 'HEALTH_LATENCY_HIGH', incidentStatus: 'recovered' }],
+  }, at + 1).state;
+  view.stored.set('health-alert-inbox', state);
+  view.restart();
+  const ack = await view.call('/api/health/alerts/inbox/actions', 'admin', { action: 'acknowledge', id: action.id,
+    expectedStateRevision: state.revision, expectedRevision: state.entries[0].revision });
+  assert.equal(ack.status, 200, await ack.clone().text());
+  assert.equal((view.stored.get('health-alert-inbox') as any).entries[0].status, 'acknowledged');
+  assert.equal((await view.call('/api/health/alerts/inbox/audit?limit=1')).status, 401);
+  assert.equal((await view.call('/api/health/alerts/inbox/audit?limit=1', 'reader')).status, 403);
+  for (const query of ['limit=0', 'limit=101', 'actor=admin&actor=system', 'before=bad', 'private=1']) {
+    assert.equal((await view.call(`/api/health/alerts/inbox/audit?${query}`, 'admin')).status, 400, query);
+  }
+  const page = await view.call('/api/health/alerts/inbox/audit?limit=1', 'admin');
+  assert.equal(page.status, 200, await page.clone().text());
+  const pageJson = await page.json() as any;
+  assert.equal(pageJson.scope, 'retained_health_alert_inbox_audit');
+  assert.equal(pageJson.rows.length, 1);
+  assert.equal(pageJson.rows[0].action, 'acknowledged');
+  assert.equal(pageJson.rows[0].actor, 'admin');
+  assert.equal(pageJson.rows[0].status, 'acknowledged');
+  assert.ok(pageJson.nextBefore);
+  const next = await (await view.call(`/api/health/alerts/inbox/audit?before=${encodeURIComponent(pageJson.nextBefore)}&limit=10`, 'admin')).json() as any;
+  assert.ok(next.rows.some((row: any) => row.action === 'opened' && row.actor === 'system'));
+  const changedAt = Date.now() + 1;
+  const changedState = recordHealthAlertInboxEvaluation(view.stored.get('health-alert-inbox'), {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 3 }], notifications: [], evaluations: [
+      { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'ongoing' },
+    ],
+  }, changedAt).state;
+  view.stored.set('health-alert-inbox', changedState);
+  view.restart();
+  const stale = await view.call(`/api/health/alerts/inbox/audit?before=${encodeURIComponent(pageJson.nextBefore)}&limit=10`, 'admin');
+  assert.equal(stale.status, 409, await stale.clone().text());
+  const exportPath = '/api/health/alerts/inbox/audit/export';
+  const staleExport = await view.call(`${exportPath}?before=${encodeURIComponent(pageJson.nextBefore)}`, 'admin');
+  assert.equal(staleExport.status, 409, await staleExport.clone().text());
+  const jsonResponse = await view.call(`${exportPath}?format=json&actor=admin`, 'admin');
+  assert.equal(jsonResponse.status, 200, await jsonResponse.clone().text());
+  assert.match(jsonResponse.headers.get('Content-Disposition') ?? '', /attachment; filename="health-alert-inbox-audit\.json"/);
+  const jsonText = await jsonResponse.text();
+  const exported = JSON.parse(jsonText);
+  assert.equal(exported.rows.length, 1);
+  assert.equal(exported.rows[0].action, 'acknowledged');
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-Audit-SHA256'),
+    createHash('sha256').update(jsonText, 'utf8').digest('hex'));
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-Audit-Bytes'), String(Buffer.byteLength(jsonText, 'utf8')));
+  const ndjsonResponse = await view.call(`${exportPath}?format=ndjson&action=opened`, 'admin');
+  assert.equal(ndjsonResponse.status, 200);
+  const records = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(records[0].type, 'summary');
+  assert.ok(records.slice(1).every((record: any) => record.type === 'audit' && record.action === 'opened'));
+  const csvResponse = await view.call(`${exportPath}?format=csv`, 'admin');
+  assert.equal(csvResponse.status, 200);
+  assert.match((await csvResponse.text()).split('\r\n')[0], /^"recordType","version","scope"/);
+  await view.waitForAudit();
+  const audit = await (await view.call('/api/audit?action=GET%20%2Fapi%2Fhealth%2Falerts%2Finbox%2Faudit%2Fexport', 'admin')).json() as any;
+  assert.ok(audit.entries?.some((entry: any) => entry.status === 200), JSON.stringify(audit));
+  view.stored.set('health-alert-inbox', { ...state, entries: [{ ...state.entries[0], occurrences: -1 }] });
+  view.restart();
+  assert.equal((await view.call('/api/health/alerts/inbox/audit', 'admin')).status, 503);
+  assert.equal((await view.call(exportPath, 'admin')).status, 503);
+});
+
 test('health alert recovery remains retryable when its atomic state and inbox transaction rolls back', async context => {
   const view = fixture(context);
   const rules = { enabled: true, rules: [{ id: 'low-rate', metric: 'success-rate-below', threshold: 80,

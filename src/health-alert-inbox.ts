@@ -1,7 +1,8 @@
 import { PublicError } from './util';
 
 export const HEALTH_ALERT_INBOX_LIMITS = Object.freeze({ incidents: 64, bytes: 48 * 1024, page: 50, maxPage: 100,
-  auditEvents: 12, batchActions: 64, minSnoozeMs: 60_000, maxSnoozeMs: 7 * 86_400_000 });
+  auditEvents: 12, auditPage: 50, auditMaxPage: 100, auditOutputBytes: 256 * 1024,
+  batchActions: 64, minSnoozeMs: 60_000, maxSnoozeMs: 7 * 86_400_000 });
 
 export type HealthAlertInboxCode = 'HEALTH_SUCCESS_RATE_LOW' | 'HEALTH_LATENCY_HIGH' | 'HEALTH_SUCCESS_RATE_DECLINING';
 export type HealthAlertInboxStatus = 'open' | 'acknowledged' | 'snoozed' | 'recovered' | 'resolved' | 'policy_changed';
@@ -40,6 +41,32 @@ export interface HealthAlertInboxQuery {
   limit: number;
 }
 export type HealthAlertInboxExportFormat = 'json' | 'ndjson' | 'csv';
+export type HealthAlertInboxAuditFormat = 'json' | 'ndjson' | 'csv';
+export type HealthAlertInboxAuditActor = 'admin' | 'system';
+export interface HealthAlertInboxAuditQuery {
+  before: string | null;
+  incidentId: number | null;
+  action: HealthAlertInboxAuditAction | null;
+  actor: HealthAlertInboxAuditActor | null;
+  fromAt: number | null;
+  throughAt: number | null;
+  limit: number;
+}
+export interface HealthAlertInboxAuditRow {
+  cursor: string;
+  id: number;
+  code: HealthAlertInboxCode;
+  action: HealthAlertInboxAuditAction;
+  actor: HealthAlertInboxAuditActor;
+  at: number;
+  status: HealthAlertInboxStatus;
+  revision: number;
+  auditIndex: number;
+}
+export interface HealthAlertInboxAuditExportQuery {
+  query: HealthAlertInboxAuditQuery;
+  format: HealthAlertInboxAuditFormat;
+}
 export interface HealthAlertInboxExportQuery {
   query: HealthAlertInboxQuery;
   format: HealthAlertInboxExportFormat;
@@ -568,4 +595,160 @@ export function exportHealthAlertInbox(input: unknown, query: HealthAlertInboxQu
   const extension = format === 'ndjson' ? 'ndjson' : format;
   return { text, contentType: format === 'ndjson' ? 'application/x-ndjson' : format === 'csv' ? 'text/csv' : 'application/json',
     filename: `health-alert-inbox.${extension}`, sequence: report.sequence, revision: report.revision };
+}
+
+const healthAlertInboxAuditCursorPattern = /^(0|[1-9]\d{0,15}):(0|[1-9]\d{0,15}):([1-9]\d{0,15}):(?:[1-9]|1[0-2])$/u;
+
+function auditStatus(action: HealthAlertInboxAuditAction): HealthAlertInboxStatus {
+  if (action === 'opened' || action === 'reopened') return 'open';
+  if (action === 'acknowledged') return 'acknowledged';
+  if (action === 'snoozed') return 'snoozed';
+  if (action === 'recovered') return 'recovered';
+  if (action === 'resolved') return 'resolved';
+  return 'policy_changed';
+}
+
+function auditCursorParts(value: string): [number, number, number, number] | null {
+  if (!healthAlertInboxAuditCursorPattern.test(value)) return null;
+  const [revision, at, id, index] = value.split(':').map(Number);
+  return integer(revision) && timestamp(at) && integer(id, 1) && integer(index, 1, HEALTH_ALERT_INBOX_LIMITS.auditEvents)
+    ? [revision, at, id, index] : null;
+}
+
+function auditCursor(row: Pick<HealthAlertInboxAuditRow, 'at' | 'id' | 'auditIndex'>, stateRevision: number): string {
+  return `${stateRevision}:${row.at}:${row.id}:${row.auditIndex}`;
+}
+
+function compareAuditCursor(left: [number, number, number, number], right: [number, number, number, number]): number {
+  for (let index = 1; index < left.length; index++) {
+    if (left[index] < right[index]) return -1;
+    if (left[index] > right[index]) return 1;
+  }
+  return 0;
+}
+
+function validAuditQuery(query: HealthAlertInboxAuditQuery, nowMs: number): void {
+  if (!query || typeof query !== 'object' || !exact(query as unknown as Record<string, unknown>,
+    ['before', 'incidentId', 'action', 'actor', 'fromAt', 'throughAt', 'limit']) || !timestamp(nowMs) ||
+      query.before !== null && (typeof query.before !== 'string' || auditCursorParts(query.before) === null) ||
+      query.incidentId !== null && !integer(query.incidentId, 1) ||
+      query.action !== null && !actions.has(query.action) || query.actor !== null && (query.actor !== 'admin' && query.actor !== 'system') ||
+      query.fromAt !== null && !timestamp(query.fromAt) || query.throughAt !== null && !timestamp(query.throughAt) ||
+      query.fromAt !== null && query.throughAt !== null && query.fromAt > query.throughAt ||
+      !integer(query.limit, 1, HEALTH_ALERT_INBOX_LIMITS.auditMaxPage)) {
+    throw new PublicError('健康告警收件箱审计查询参数无效');
+  }
+}
+
+function flattenHealthAlertInboxAudit(state: HealthAlertInboxState): HealthAlertInboxAuditRow[] {
+  const rows: HealthAlertInboxAuditRow[] = [];
+  for (const entry of state.entries) for (let index = 0; index < entry.audit.length; index++) {
+    const event = entry.audit[index];
+    const row: HealthAlertInboxAuditRow = { cursor: '', id: entry.id, code: entry.code, action: event.action,
+      actor: event.actor, at: event.at, status: auditStatus(event.action), revision: entry.revision, auditIndex: index + 1 };
+    row.cursor = auditCursor(row, state.revision);
+    rows.push(row);
+  }
+  return rows.sort((left, right) => {
+    const order = compareAuditCursor(auditCursorParts(left.cursor)!, auditCursorParts(right.cursor)!);
+    return order === 0 ? 0 : -order;
+  });
+}
+
+export function parseHealthAlertInboxAuditQuery(params: URLSearchParams): HealthAlertInboxAuditQuery {
+  const invalid = () => new PublicError('健康告警收件箱审计查询参数无效');
+  const allowed = new Set(['before', 'incidentId', 'action', 'actor', 'from', 'through', 'limit']);
+  params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) throw invalid(); });
+  const beforeText = params.get('before');
+  const before = beforeText === null ? null : auditCursorParts(beforeText) ? beforeText : undefined;
+  const incidentText = params.get('incidentId');
+  const incidentId = incidentText === null ? null : /^[1-9]\d{0,15}$/u.test(incidentText) && integer(Number(incidentText), 1)
+    ? Number(incidentText) : undefined;
+  const actionText = params.get('action');
+  const action = actionText === null ? null : actions.has(actionText as HealthAlertInboxAuditAction)
+    ? actionText as HealthAlertInboxAuditAction : undefined;
+  const actorText = params.get('actor');
+  const actor = actorText === null ? null : actorText === 'admin' || actorText === 'system' ? actorText : undefined;
+  const parseTime = (value: string | null) => {
+    if (value === null) return null;
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(value)) return undefined;
+    const at = Date.parse(value);
+    return timestamp(at) && at <= Date.now() && new Date(at).toISOString() === value ? at : undefined;
+  };
+  const fromAt = parseTime(params.get('from'));
+  const throughAt = parseTime(params.get('through'));
+  const limitText = params.get('limit') ?? String(HEALTH_ALERT_INBOX_LIMITS.auditPage);
+  const limit = /^(?:[1-9]|[1-9]\d|100)$/u.test(limitText) ? Number(limitText) : undefined;
+  if (before === undefined || incidentId === undefined || action === undefined || actor === undefined || fromAt === undefined ||
+      throughAt === undefined || limit === undefined || fromAt !== null && throughAt !== null && fromAt > throughAt) throw invalid();
+  return { before, incidentId, action, actor, fromAt, throughAt, limit };
+}
+
+export function parseHealthAlertInboxAuditExportQuery(params: URLSearchParams): HealthAlertInboxAuditExportQuery {
+  const invalid = () => new PublicError('健康告警收件箱审计导出参数无效');
+  if (params.getAll('format').length > 1) throw invalid();
+  const formatText = params.get('format') ?? 'json';
+  if (!['json', 'ndjson', 'csv'].includes(formatText)) throw invalid();
+  const filtered = new URLSearchParams();
+  params.forEach((value, key) => { if (key !== 'format') filtered.append(key, value); });
+  if (!filtered.has('limit')) filtered.set('limit', String(HEALTH_ALERT_INBOX_LIMITS.auditMaxPage));
+  try {
+    return { query: parseHealthAlertInboxAuditQuery(filtered), format: formatText as HealthAlertInboxAuditFormat };
+  } catch (error) {
+    if (error instanceof PublicError) throw invalid();
+    throw error;
+  }
+}
+
+export function queryHealthAlertInboxAudit(input: unknown, query: HealthAlertInboxAuditQuery, nowMs = Date.now()) {
+  validAuditQuery(query, nowMs);
+  const read = readHealthAlertInbox(input, nowMs);
+  if (read.degraded) throw new PublicError('健康告警收件箱存储损坏，拒绝读取');
+  const cursor = query.before === null ? null : auditCursorParts(query.before);
+  if (cursor && cursor[0] !== read.state.revision) throw new PublicError('健康告警收件箱审计游标已失效，请重新读取');
+  const selected = flattenHealthAlertInboxAudit(read.state).filter(row =>
+    (query.incidentId === null || row.id === query.incidentId) &&
+    (query.action === null || row.action === query.action) &&
+    (query.actor === null || row.actor === query.actor) &&
+    (query.fromAt === null || row.at >= query.fromAt) &&
+    (query.throughAt === null || row.at <= query.throughAt));
+  const before = query.before === null ? selected : selected.filter(row =>
+    compareAuditCursor(auditCursorParts(row.cursor)!, cursor!) < 0);
+  const rows = before.slice(0, query.limit);
+  return { version: 1 as const, scope: 'retained_health_alert_inbox_audit' as const, generatedAt: nowMs,
+    revision: read.state.revision, sequence: read.state.sequence,
+    partial: read.state.sequence > read.state.entries.length || read.state.entries.some(entry => entry.audit.length >= HEALTH_ALERT_INBOX_LIMITS.auditEvents),
+    total: selected.length, filters: { ...query }, rows, nextBefore: before.length > rows.length ? rows.at(-1)?.cursor ?? null : null };
+}
+
+function healthAlertInboxAuditCsv(report: ReturnType<typeof queryHealthAlertInboxAudit>): string {
+  const columns = ['recordType', 'version', 'scope', 'generatedAt', 'revision', 'sequence', 'partial', 'total', 'nextBefore',
+    'before', 'incidentIdFilter', 'actionFilter', 'actorFilter', 'fromAt', 'throughAt', 'limit', 'id', 'code', 'action',
+    'actor', 'at', 'status', 'incidentRevision', 'auditIndex', 'cursor'];
+  const filters = report.filters;
+  const summary = ['summary', report.version, report.scope, report.generatedAt, report.revision, report.sequence, report.partial,
+    report.total, report.nextBefore, filters.before, filters.incidentId, filters.action, filters.actor, filters.fromAt,
+    filters.throughAt, filters.limit, ...Array(9).fill(null)];
+  const rows = [columns, summary, ...report.rows.map(row => ['audit', report.version, report.scope, report.generatedAt,
+    report.revision, report.sequence, report.partial, report.total, report.nextBefore, filters.before, filters.incidentId,
+    filters.action, filters.actor, filters.fromAt, filters.throughAt, filters.limit, row.id, row.code, row.action, row.actor,
+    row.at, row.status, row.revision, row.auditIndex, row.cursor])];
+  return rows.map(row => row.map(quoteHealthAlertInboxCsvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+export function exportHealthAlertInboxAudit(input: unknown, query: HealthAlertInboxAuditQuery,
+  format: HealthAlertInboxAuditFormat = 'json', nowMs = Date.now()) {
+  if (!['json', 'ndjson', 'csv'].includes(format)) throw new PublicError('健康告警收件箱审计导出格式无效');
+  const report = queryHealthAlertInboxAudit(input, query, nowMs);
+  const { rows, ...summary } = report;
+  const text = format === 'json' ? JSON.stringify(report) : format === 'ndjson'
+    ? [{ type: 'summary', ...summary }, ...rows.map(row => ({ type: 'audit', ...row }))]
+      .map(record => JSON.stringify(record)).join('\n') + '\n'
+    : healthAlertInboxAuditCsv(report);
+  if (new TextEncoder().encode(text).byteLength > HEALTH_ALERT_INBOX_LIMITS.auditOutputBytes) {
+    throw new PublicError('健康告警收件箱审计导出超出大小限制');
+  }
+  const extension = format === 'ndjson' ? 'ndjson' : format;
+  return { text, contentType: format === 'ndjson' ? 'application/x-ndjson' : format === 'csv' ? 'text/csv' : 'application/json',
+    filename: `health-alert-inbox-audit.${extension}`, sequence: report.sequence, revision: report.revision };
 }

@@ -26,7 +26,8 @@ import { advanceChecks, queueChecks, runtime } from './health';
 import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
-import { parseHealthAlertInboxExportQuery, parseHealthAlertInboxQuery } from './health-alert-inbox';
+import { parseHealthAlertInboxAuditExportQuery, parseHealthAlertInboxAuditQuery, parseHealthAlertInboxExportQuery,
+  parseHealthAlertInboxQuery } from './health-alert-inbox';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
@@ -2785,6 +2786,34 @@ const routes: Record<string, Handler> = {
       response.headers.set('X-Subhub-Health-Alert-Inbox-Revision', String(result.revision));
       return response;
     } catch (error) {
+      if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/health/alerts/inbox/audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.healthAlertInboxAudit) return fail('健康告警收件箱审计需要云端协调器', 503);
+    try { return ok(await ctx.env.CLOUD.healthAlertInboxAudit(parseHealthAlertInboxAuditQuery(ctx.url.searchParams))); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('审计游标已失效')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/health/alerts/inbox/audit/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.exportHealthAlertInboxAudit) return fail('健康告警收件箱审计导出需要云端协调器', 503);
+    const parsed = parseHealthAlertInboxAuditExportQuery(ctx.url.searchParams);
+    try {
+      const result = await ctx.env.CLOUD.exportHealthAlertInboxAudit(parsed.query, parsed.format);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Audit-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Audit-Bytes', String(textEncoder.encode(result.text).byteLength));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Audit-Sequence', String(result.sequence));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Audit-Revision', String(result.revision));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('审计游标已失效')) return fail(error.message, 409);
       if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
       throw error;
     }

@@ -31,8 +31,8 @@ import { auditExportTemplateExecutionUrl, diffAuditExportTemplateRevisions, read
   planAuditExportTemplateRollback, resolveAuditExportTemplate, updateAuditExportTemplates } from './audit-export-templates';
 import { appendAuditAlertHistory, queryAuditAlertHistory, readAuditAlertHistory, type AuditAlertHistoryQuery,
   type AuditAlertHistoryState } from './audit-alert-history';
-import { exportHealthAlertInbox, queryHealthAlertInbox, readHealthAlertInbox, recordHealthAlertInboxEvaluation,
-  updateHealthAlertInbox, type HealthAlertInboxQuery } from './health-alert-inbox';
+import { exportHealthAlertInbox, exportHealthAlertInboxAudit, queryHealthAlertInbox, queryHealthAlertInboxAudit,
+  readHealthAlertInbox, recordHealthAlertInboxEvaluation, updateHealthAlertInbox, type HealthAlertInboxQuery } from './health-alert-inbox';
 import { auditAlertHistoryDownload, type AuditAlertHistoryExportFilters } from './audit-alert-history-export';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
@@ -2084,6 +2084,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
         exportHealthAlertInbox: async (query, format) => {
           const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
           return exportHealthAlertInbox(storedInbox, query, format);
+        },
+        healthAlertInboxAudit: async query => {
+          const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
+          return queryHealthAlertInboxAudit(storedInbox, query);
+        },
+        exportHealthAlertInboxAudit: async (query, format) => {
+          const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
+          return exportHealthAlertInboxAudit(storedInbox, query, format);
         },
         updateHealthAlertInbox: async command => ctx.storage.transaction(async transaction => {
           const current = await transaction.get(HEALTH_ALERT_INBOX);

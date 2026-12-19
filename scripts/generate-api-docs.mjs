@@ -57,6 +57,9 @@ export function buildOpenApi(markdown) {
             '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export'
           ? { '503': { description: 'Health alert inbox coordinator is unavailable or retained state is corrupt; no partial export is returned.' } } : {}),
+        ...(route.method === 'get' && (route.path === '/api/health/alerts/inbox/audit' || route.path === '/api/health/alerts/inbox/audit/export')
+          ? { '409': { description: 'Health alert inbox audit cursor belongs to an older revision; no partial result is returned.' },
+            '503': { description: 'Health alert inbox audit coordinator is unavailable or retained state is corrupt; no partial result is returned.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/recovery-drill'
           ? { '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
@@ -110,6 +113,29 @@ export function buildOpenApi(markdown) {
             'X-Subhub-Health-Alert-Inbox-Sequence', 'X-Subhub-Health-Alert-Inbox-Revision'],
           contentDisposition: 'attachment',
           redaction: 'fixed alert code/status/timestamps/counts and bounded audit actions; no rule IDs or private payloads',
+        },
+      } : {}),
+      ...(route.method === 'get' && (route.path === '/api/health/alerts/inbox/audit' || route.path === '/api/health/alerts/inbox/audit/export') ? {
+        parameters: [
+          ...(route.path.endsWith('/export') ? [{ name: 'format', in: 'query', required: false,
+            schema: { type: 'string', enum: ['json', 'ndjson', 'csv'], default: 'json' } }] : []),
+          { name: 'before', in: 'query', required: false, schema: { type: 'string', pattern: '^(?:0|[1-9]\\d{0,15}):(?:0|[1-9]\\d{0,15}):[1-9]\\d{0,15}:(?:[1-9]|1[0-2])$' },
+            description: 'Optional descending revision-bound audit cursor (revision:at:id:auditIndex); stale revisions return 409.' },
+          { name: 'incidentId', in: 'query', required: false, schema: { type: 'integer', minimum: 1 } },
+          { name: 'action', in: 'query', required: false, schema: { type: 'string', enum: ['opened', 'acknowledged', 'snoozed', 'recovered', 'resolved', 'reopened', 'policy_changed'] } },
+          { name: 'actor', in: 'query', required: false, schema: { type: 'string', enum: ['admin', 'system'] } },
+          { name: 'from', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Inclusive audit UTC millisecond timestamp.' },
+          { name: 'through', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Inclusive audit UTC millisecond timestamp.' },
+          { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 100, default: route.path.endsWith('/export') ? 100 : 50 } },
+        ],
+        'x-subhub-export-contract': {
+          summaryFields: ['version', 'scope', 'generatedAt', 'revision', 'sequence', 'partial', 'total', 'filters', 'nextBefore'],
+          auditFields: ['cursor', 'id', 'code', 'action', 'actor', 'at', 'status', 'revision', 'auditIndex'],
+          formats: route.path.endsWith('/export') ? ['json', 'ndjson', 'csv'] : ['json'],
+          integrityHeaders: route.path.endsWith('/export') ? ['X-Subhub-Health-Alert-Inbox-Audit-SHA256',
+            'X-Subhub-Health-Alert-Inbox-Audit-Bytes', 'X-Subhub-Health-Alert-Inbox-Audit-Sequence',
+            'X-Subhub-Health-Alert-Inbox-Audit-Revision'] : [],
+          redaction: 'fixed incident code/status/action/actor/timestamps and bounded revisions; no rule IDs or private payloads',
         },
       } : {}),
       'x-subhub-response-contract': 'JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md.',
