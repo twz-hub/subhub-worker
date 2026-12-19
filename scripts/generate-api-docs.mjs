@@ -48,6 +48,12 @@ export function buildOpenApi(markdown) {
           ? { '404': { description: 'Health alert incident does not exist.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/health/alerts/inbox/actions'
           ? { '409': { description: 'Inbox or incident revision conflict.' } } : {}),
+        ...(route.method === 'get' && route.path === '/api/backups/recovery-drill'
+          ? { '404': { description: 'Requested recovery drill does not exist.' },
+            '409': { description: 'Recovery drill history cursor has expired.' },
+            '503': { description: 'Recovery drill index or retained state is corrupt; no partial list is returned.' } } : {}),
+        ...(route.method === 'post' && route.path === '/api/backups/recovery-drill'
+          ? { '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
           ? { '409': { description: 'Stored backup target changed since preview; no restore writes were applied.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/compare/evidence/apply'

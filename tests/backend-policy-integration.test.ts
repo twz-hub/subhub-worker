@@ -78,6 +78,9 @@ function fixture(context: TestContext) {
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) :
       new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
+    list: async ({ prefix, limit }: { prefix?: string; limit?: number } = {}) => new Map([...stored.entries()]
+      .filter(([key]) => !prefix || key.startsWith(prefix)).sort(([left], [right]) => left.localeCompare(right))
+      .slice(0, limit).map(([key, value]) => [key, structuredClone(value)])),
     put: async (values: Record<string, unknown>) => {
       if (rejectRollbackAuditWrite && values['config-rollback-audit']) {
         rejectRollbackAuditWrite = false;
@@ -115,6 +118,9 @@ function fixture(context: TestContext) {
       const writes = new Map<string, unknown>(), removals = new Set<string>();
       const result = await work({
         get: async (key: string) => structuredClone(stored.get(key)),
+        list: async ({ prefix, limit }: { prefix?: string; limit?: number } = {}) => new Map([...stored.entries()]
+          .filter(([key]) => !prefix || key.startsWith(prefix)).sort(([left], [right]) => left.localeCompare(right))
+          .slice(0, limit).map(([key, value]) => [key, structuredClone(value)])),
         delete: async (keys: string[]) => { for (const key of keys) removals.add(key); },
         put: async (values: Record<string, unknown>) => {
           for (const [key, value] of Object.entries(values)) writes.set(key, structuredClone(value));
@@ -2409,6 +2415,9 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   const view = fixture(context);
   assert.equal((await view.call('/api/backups/recovery-drill', undefined, { action: 'create', plan: { version: 1 } })).status, 401);
   assert.equal((await view.call('/api/backups/recovery-drill', 'reader', { action: 'create', plan: { version: 1 } })).status, 403);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId: 123, plan: { version: 1 },
+  })).status, 400);
   const created = await (await view.call('/api/v1/backups/recovery-drill', 'admin', {
     action: 'create', requestId: '11111111-1111-4111-8111-111111111111', plan: { version: 1, failAt: 'business_restore' },
   })).json() as any;
@@ -2447,6 +2456,75 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   assert.equal(afterRestart.phase, 'failed');
   assert.equal(afterRestart.errorCode, 'STEP_FAILED');
   assert.equal((await view.call(queryPath + '&extra=1', 'admin')).status, 400);
+});
+
+test('recovery drill API lists retained runs after restart with phase filters and stable cursors', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/backups/recovery-drill')).status, 401);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'reader')).status, 403);
+  const create = async (checks: string[]) => await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, checks },
+  })).json() as any;
+  const first = await create(['archive_authentication']);
+  const second = await create(['backup_integrity']);
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'confirm', id: second.id, confirmed: true });
+  const third = await create(['account_retention']);
+
+  const firstPageResponse = await view.call('/api/v1/backups/recovery-drill?limit=2', 'admin');
+  assert.equal(firstPageResponse.status, 200, await firstPageResponse.clone().text());
+  const firstPage = await firstPageResponse.json() as any;
+  assert.equal(firstPage.scope, 'retained_backup_recovery_drills');
+  assert.deepEqual(firstPage.entries.map((entry: any) => entry.id), [third.id, second.id]);
+  assert.equal(firstPage.total, 3);
+  assert.equal(firstPage.nextBefore, second.id);
+  const older = await (await view.call(`/api/backups/recovery-drill?before=${second.id}&limit=2`, 'admin')).json() as any;
+  assert.deepEqual(older.entries.map((entry: any) => entry.id), [first.id]);
+  assert.equal(older.nextBefore, null);
+  const ready = await (await view.call('/api/backups/recovery-drill?phase=ready', 'admin')).json() as any;
+  assert.deepEqual(ready.entries.map((entry: any) => entry.id), [second.id]);
+  const expiredCursor = await view.call('/api/backups/recovery-drill?before=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'admin');
+  assert.equal(expiredCursor.status, 409, await expiredCursor.clone().text());
+  for (const query of ['limit=0', 'limit=17', 'phase=private', 'limit=1&limit=2', `before=${first.id}&phase=ready&phase=failed`]) {
+    assert.equal((await view.call(`/api/backups/recovery-drill?${query}`, 'admin')).status, 400, query);
+  }
+  view.restart();
+  const afterRestart = await (await view.call('/api/backups/recovery-drill', 'admin')).json() as any;
+  assert.deepEqual(afterRestart.entries.map((entry: any) => entry.id), [third.id, second.id, first.id]);
+  assert.equal((await view.call('/api/backups/recovery-drill?id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'admin')).status, 404);
+
+  view.stored.set('recovery-drill:index', [first.id, first.id]);
+  view.restart();
+  const corruptIndex = await view.call('/api/backups/recovery-drill', 'admin');
+  assert.equal(corruptIndex.status, 503, await corruptIndex.clone().text());
+  view.stored.set('recovery-drill:index', [first.id, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb']);
+  view.restart();
+  const missingRecord = await view.call('/api/backups/recovery-drill', 'admin');
+  assert.equal(missingRecord.status, 503, await missingRecord.clone().text());
+
+  view.stored.set('recovery-drill:index', [first.id, second.id, third.id]);
+  view.restart();
+  const requestId = '00000000-0000-4000-8000-000000000099';
+  const idempotentRun = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId, plan: { version: 1, checks: ['archive_authentication'] },
+  })).json() as any;
+  view.stored.delete('recovery-drill:index');
+  view.restart();
+  const missingIndex = await view.call('/api/backups/recovery-drill', 'admin');
+  assert.equal(missingIndex.status, 503, await missingIndex.clone().text());
+  const damagedReplay = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId, plan: { version: 1, checks: ['archive_authentication'] },
+  });
+  assert.equal(damagedReplay.status, 503, await damagedReplay.clone().text());
+  const damagedConfirm = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'confirm', id: idempotentRun.id, confirmed: true,
+  });
+  assert.equal(damagedConfirm.status, 503, await damagedConfirm.clone().text());
+  const damagedAdvance = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: idempotentRun.id,
+  });
+  assert.equal(damagedAdvance.status, 503, await damagedAdvance.clone().text());
+  assert.equal(view.stored.has('recovery-drill:index'), false);
+  assert.ok(view.stored.has(`recovery-drill:${idempotentRun.id}`));
 });
 
 test('audit correlates pool evidence with scheduler and source observations without triggering a drill', async context => {

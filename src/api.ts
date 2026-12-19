@@ -117,7 +117,7 @@ import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-e
 import { ALERT_CHANNEL_CODES, readConfiguredAlertChannelPolicy, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
-import { buildRecoveryPlan } from './recovery-plan';
+import { buildRecoveryPlan, parseRecoveryDrillListQuery } from './recovery-plan';
 import { simulatePoolFairness } from './pool-fairness';
 import { planAlertDedup } from './alert-dedup';
 import { applyConsistencyRepairPlan, createConsistencyRepairPlan, createConsistencyRollbackToken,
@@ -293,11 +293,26 @@ const routes: Record<string, Handler> = {
   'POST /api/nodes/pool-fairness': previewRequest(simulatePoolFairness),
   'POST /api/alerts/dedup/preview': previewRequest(planAlertDedup),
   'GET /api/backups/recovery-drill': async ctx => {
-    if (ctx.url.searchParams.size !== 1 || !ctx.url.searchParams.has('id')) throw new PublicError('恢复演练查询参数无效');
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (!ctx.env.CLOUD?.getRecoveryDrill) return fail('恢复演练需要可用协调器', 503);
-    const state = await ctx.env.CLOUD.getRecoveryDrill(ctx.url.searchParams.get('id') || '');
-    return state ? ok({ ...state }) : fail('恢复演练不存在', 404);
+    const cloud = ctx.env.CLOUD;
+    if (ctx.url.searchParams.has('id')) {
+      if (ctx.url.searchParams.size !== 1) throw new PublicError('恢复演练查询参数无效');
+      if (!cloud?.getRecoveryDrill) return fail('恢复演练需要可用协调器', 503);
+      try {
+        const state = await cloud.getRecoveryDrill(ctx.url.searchParams.get('id') || '');
+        return state ? ok({ ...state }) : fail('恢复演练不存在', 404);
+      } catch (error) {
+        if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    if (!cloud?.listRecoveryDrills) return fail('恢复演练需要可用协调器', 503);
+    try { return ok(await cloud.listRecoveryDrills(parseRecoveryDrillListQuery(ctx.url.searchParams))); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      if (error instanceof PublicError && error.message.includes('游标已过期')) return fail(error.message, 409);
+      throw error;
+    }
   },
   'POST /api/backups/recovery-drill': async ctx => {
     if (ctx.url.search) throw new PublicError('恢复演练不接受查询参数');
@@ -307,13 +322,26 @@ const routes: Record<string, Handler> = {
       return fail('恢复演练需要可用协调器', 503);
     }
     if (ctx.data.action === 'create' && Object.keys(ctx.data).every(key => ['action', 'plan', 'requestId'].includes(key)) && ctx.data.plan !== undefined) {
-      return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan, ctx.data.requestId) });
+      if (ctx.data.requestId !== undefined && typeof ctx.data.requestId !== 'string') throw new PublicError('恢复演练请求编号无效');
+      try { return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan, ctx.data.requestId) }); }
+      catch (error) {
+        if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        throw error;
+      }
     }
     if (ctx.data.action === 'confirm' && Object.keys(ctx.data).every(key => ['action', 'id', 'confirmed'].includes(key)) && typeof ctx.data.id === 'string') {
-      return ok({ ...await cloud.confirmRecoveryDrill(ctx.data.id, ctx.data.confirmed) });
+      try { return ok({ ...await cloud.confirmRecoveryDrill(ctx.data.id, ctx.data.confirmed) }); }
+      catch (error) {
+        if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        throw error;
+      }
     }
     if (ctx.data.action === 'advance' && Object.keys(ctx.data).length === 2 && typeof ctx.data.id === 'string') {
-      return ok({ ...await cloud.advanceRecoveryDrill(ctx.data.id) });
+      try { return ok({ ...await cloud.advanceRecoveryDrill(ctx.data.id) }); }
+      catch (error) {
+        if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        throw error;
+      }
     }
     throw new PublicError('恢复演练请求无效');
   },

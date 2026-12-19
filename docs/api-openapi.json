@@ -2536,7 +2536,7 @@
     "/api/backups/recovery-drill": {
       "get": {
         "operationId": "getApiBackupsRecoveryDrill",
-        "summary": "查询恢复演练状态",
+        "summary": "查询单次演练或列出保留的恢复演练",
         "security": [
           {
             "PanelSession": []
@@ -2555,11 +2555,20 @@
           "403": {
             "description": "Insufficient role or request rejected where applicable."
           },
+          "404": {
+            "description": "Requested recovery drill does not exist."
+          },
+          "409": {
+            "description": "Recovery drill history cursor has expired."
+          },
           "429": {
             "description": "Rate limited where applicable; may include Retry-After."
           },
           "500": {
             "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Recovery drill index or retained state is corrupt; no partial list is returned."
           }
         },
         "x-subhub-access-class": "admin",
@@ -2594,6 +2603,9 @@
           },
           "500": {
             "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written."
           }
         },
         "x-subhub-access-class": "admin",
