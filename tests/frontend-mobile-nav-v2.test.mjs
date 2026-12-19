@@ -65,12 +65,54 @@ test('narrow navigation wraps arrow focus without activating routes', () => {
 
 test('desktop navigation leaves arrow key behavior to the browser', () => {
   const source = readFileSync(new URL('../static/mobile-ux.js', import.meta.url), 'utf8');
-  let handler, prevented = false;
-  const nav = { addEventListener: (_name, value) => { handler = value; }, querySelectorAll: () => [], setAttribute() {} };
+  const listeners = {}, windowListeners = {};
+  let mutation;
+  const buttons = Array.from({ length: 4 }, (_, index) => ({
+    active: index === 0,
+    hidden: false,
+    disabled: false,
+    isConnected: true,
+    attributes: {},
+    focusCalls: 0,
+    classList: { contains(name) { return name === 'active' && this.owner.active; } },
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
+    getClientRects() { return [{}]; },
+    closest() { return null; },
+    focus() { this.focusCalls++; document.activeElement = this; },
+  }));
+  buttons.forEach(button => { button.classList.owner = button; });
+  const nav = { addEventListener: (name, value) => { listeners[name] = value; }, querySelectorAll: () => buttons, setAttribute() {} };
   const document = { body: { prepend() {} }, createElement: () => ({ hidden: false, dataset: {}, append() {}, setAttribute() {}, addEventListener() {} }),
     querySelector: selector => selector === '#nav' ? nav : null, addEventListener() {} };
-  runInNewContext(source, { document, window: { innerWidth: 1024, addEventListener() {} },
+  const window = { innerWidth: 1024, addEventListener: (name, value) => { windowListeners[name] = value; } };
+  class Observer { constructor(callback) { mutation = callback; } observe() {} }
+  runInNewContext(source, { document, window, MutationObserver: Observer,
     navigator: { onLine: true }, SubHubI18n: { getLang: () => 'zh-CN' } });
-  handler({ key: 'ArrowRight', preventDefault() { prevented = true; } });
+
+  assert.deepEqual(buttons.map(button => button.attributes.tabindex), [undefined, undefined, undefined, undefined]);
+  listeners.click({ target: { closest: () => buttons[2] } });
+  assert.deepEqual(buttons.map(button => button.attributes.tabindex), [undefined, undefined, undefined, undefined]);
+  assert.equal(buttons[2].focusCalls, 0);
+  buttons[0].active = false;
+  buttons[2].active = true;
+  mutation();
+  assert.deepEqual(buttons.map(button => button.attributes.tabindex), [undefined, undefined, undefined, undefined]);
+  let prevented = false;
+  listeners.keydown({ key: 'ArrowRight', preventDefault() { prevented = true; } });
   assert.equal(prevented, false);
+
+  window.innerWidth = 400;
+  windowListeners.resize();
+  assert.deepEqual(buttons.map(button => button.attributes.tabindex), ['-1', '-1', '0', '-1']);
+  document.activeElement = buttons[2];
+  prevented = false;
+  listeners.keydown({ key: 'ArrowRight', preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(document.activeElement, buttons[3]);
+  assert.deepEqual(buttons.map(button => button.attributes.tabindex), ['-1', '-1', '-1', '0']);
+
+  window.innerWidth = 1024;
+  windowListeners.resize();
+  assert.deepEqual(buttons.map(button => button.attributes.tabindex), [undefined, undefined, undefined, undefined]);
 });
