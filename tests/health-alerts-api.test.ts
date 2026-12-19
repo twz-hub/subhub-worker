@@ -262,10 +262,45 @@ test('health alert inbox is admin-only, records only real evaluations and applie
   assert.equal(body.entries[0].audit.at(-1).action, 'recovered');
 });
 
+test('health alert inbox can find a continuing incident by its recent occurrence time', async () => {
+  const view = fixture('admin');
+  const firstSeenAt = Date.now() - 86_400_000;
+  view.setInboxState(recordHealthAlertInboxEvaluation(undefined, {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 1 }], notifications: [],
+    evaluations: [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'ongoing' }],
+  }, firstSeenAt).state);
+
+  const evaluated = await view.request(true, '?preview=0');
+  assert.equal(evaluated.status, 200, await evaluated.clone().text());
+  const lastSeenAt = (view.inboxState() as any).entries[0].lastSeenAt as number;
+  assert.ok(lastSeenAt > firstSeenAt);
+  const recentPoint = new Date(lastSeenAt).toISOString();
+  const recent = await view.requestPath('/api/health/alerts/inbox?' + new URLSearchParams({
+    lastSeenFrom: recentPoint, lastSeenThrough: recentPoint,
+  }));
+  assert.equal(recent.status, 200);
+  assert.deepEqual((await recent.json() as any).entries.map((entry: any) => entry.id), [1]);
+
+  const firstSeenPoint = new Date(firstSeenAt).toISOString();
+  const originalWindow = await view.requestPath('/api/health/alerts/inbox?' + new URLSearchParams({
+    from: firstSeenPoint, through: firstSeenPoint,
+  }));
+  assert.equal(originalWindow.status, 200);
+  assert.deepEqual((await originalWindow.json() as any).entries.map((entry: any) => entry.id), [1]);
+
+  const noFirstOccurrence = await view.requestPath('/api/health/alerts/inbox?' + new URLSearchParams({
+    from: recentPoint, through: recentPoint, lastSeenFrom: recentPoint, lastSeenThrough: recentPoint,
+  }));
+  assert.equal(noFirstOccurrence.status, 200);
+  assert.deepEqual((await noFirstOccurrence.json() as any).entries, []);
+});
+
 test('health alert inbox rejects malformed cursors and returns 503 for corrupt persisted state', async () => {
   const view = fixture('admin');
   for (const query of ['unknown=1', 'limit=0', 'beforeId=0', 'status=private',
-    'from=2026-12-18T12%3A00%3A00.000Z&through=2026-12-18T11%3A00%3A00.000Z']) {
+    'from=2026-12-18T12%3A00%3A00.000Z&through=2026-12-18T11%3A00%3A00.000Z',
+    'lastSeenFrom=2026-12-18T12%3A00%3A00.000Z&lastSeenThrough=2026-12-18T11%3A00%3A00.000Z',
+    'lastSeenFrom=2026-12-18T11%3A00%3A00.000Z&lastSeenFrom=2026-12-18T12%3A00%3A00.000Z']) {
     assert.equal((await view.requestPath('/api/health/alerts/inbox?' + query)).status, 400, query);
   }
   const parsed = parseHealthAlertInboxQuery(new URLSearchParams('limit=1'));

@@ -35,6 +35,8 @@ export interface HealthAlertInboxQuery {
   status: HealthAlertInboxStatus | null;
   fromAt: number | null;
   throughAt: number | null;
+  lastSeenFromAt: number | null;
+  lastSeenThroughAt: number | null;
   limit: number;
 }
 export type HealthAlertInboxCommand =
@@ -354,7 +356,7 @@ export function updateHealthAlertInbox(input: unknown, commandInput: unknown, no
 
 export function parseHealthAlertInboxQuery(params: URLSearchParams): HealthAlertInboxQuery {
   const invalid = () => new PublicError('健康告警收件箱查询参数无效');
-  const allowed = new Set(['beforeId', 'code', 'status', 'from', 'through', 'limit']);
+  const allowed = new Set(['beforeId', 'code', 'status', 'from', 'through', 'lastSeenFrom', 'lastSeenThrough', 'limit']);
   params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) throw invalid(); });
   const beforeText = params.get('beforeId');
   const beforeId = beforeText === null ? null : /^[1-9]\d{0,15}$/.test(beforeText) && Number.isSafeInteger(Number(beforeText))
@@ -371,11 +373,15 @@ export function parseHealthAlertInboxQuery(params: URLSearchParams): HealthAlert
   };
   const fromAt = parseTime(params.get('from'));
   const throughAt = parseTime(params.get('through'));
+  const lastSeenFromAt = parseTime(params.get('lastSeenFrom'));
+  const lastSeenThroughAt = parseTime(params.get('lastSeenThrough'));
   const limitText = params.get('limit') ?? String(HEALTH_ALERT_INBOX_LIMITS.page);
   const limit = /^(?:[1-9]|[1-9]\d|100)$/.test(limitText) ? Number(limitText) : undefined;
   if (beforeId === undefined || code === undefined || status === undefined || fromAt === undefined || throughAt === undefined ||
-      limit === undefined || fromAt !== null && throughAt !== null && fromAt > throughAt) throw invalid();
-  return { beforeId, code, status, fromAt, throughAt, limit };
+      lastSeenFromAt === undefined || lastSeenThroughAt === undefined || limit === undefined ||
+      fromAt !== null && throughAt !== null && fromAt > throughAt ||
+      lastSeenFromAt !== null && lastSeenThroughAt !== null && lastSeenFromAt > lastSeenThroughAt) throw invalid();
+  return { beforeId, code, status, fromAt, throughAt, lastSeenFromAt, lastSeenThroughAt, limit };
 }
 
 export function queryHealthAlertInbox(input: unknown, query: HealthAlertInboxQuery, nowMs = Date.now()) {
@@ -383,14 +389,21 @@ export function queryHealthAlertInbox(input: unknown, query: HealthAlertInboxQue
       query.beforeId !== null && !integer(query.beforeId, 1) ||
       query.code !== null && !alertCodes.has(query.code) || query.status !== null && !statuses.has(query.status) ||
       query.fromAt !== null && !timestamp(query.fromAt) || query.throughAt !== null && !timestamp(query.throughAt) ||
+      query.lastSeenFromAt !== null && !timestamp(query.lastSeenFromAt) ||
+      query.lastSeenThroughAt !== null && !timestamp(query.lastSeenThroughAt) ||
       query.fromAt !== null && query.throughAt !== null && query.fromAt > query.throughAt || !timestamp(nowMs)) {
+    throw new PublicError('健康告警收件箱查询参数无效');
+  }
+  if (query.lastSeenFromAt !== null && query.lastSeenThroughAt !== null && query.lastSeenFromAt > query.lastSeenThroughAt) {
     throw new PublicError('健康告警收件箱查询参数无效');
   }
   const read = readHealthAlertInbox(input, nowMs);
   if (read.degraded) throw new PublicError('健康告警收件箱存储损坏，拒绝读取');
   const selected = read.state.entries.filter(entry => (query.code === null || entry.code === query.code) &&
     (query.status === null || entry.status === query.status) && (query.fromAt === null || entry.firstSeenAt >= query.fromAt) &&
-    (query.throughAt === null || entry.firstSeenAt <= query.throughAt));
+    (query.throughAt === null || entry.firstSeenAt <= query.throughAt) &&
+    (query.lastSeenFromAt === null || entry.lastSeenAt >= query.lastSeenFromAt) &&
+    (query.lastSeenThroughAt === null || entry.lastSeenAt <= query.lastSeenThroughAt));
   const before = query.beforeId === null ? selected : selected.filter(entry => entry.id < query.beforeId!);
   const page = before.slice(-query.limit).reverse();
   const hasMore = before.length > page.length;

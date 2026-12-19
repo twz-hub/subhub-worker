@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { HEALTH_ALERT_INBOX_LIMITS, queryHealthAlertInbox, readHealthAlertInbox,
+import { HEALTH_ALERT_INBOX_LIMITS, parseHealthAlertInboxQuery, queryHealthAlertInbox, readHealthAlertInbox,
   recordHealthAlertInboxEvaluation, updateHealthAlertInbox } from '../src/health-alert-inbox';
 
 const now = Date.parse('2026-12-18T12:00:00.000Z');
@@ -209,15 +209,49 @@ test('snooze bounds, expiry reopening and recovery after acknowledgement are det
 test('inbox query validates filters, orders by descending cursor and reports retained gaps', () => {
   let state = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
   state = recordHealthAlertInboxEvaluation(state, report([active('HEALTH_LATENCY_HIGH')]), now + 1).state;
-  const page = queryHealthAlertInbox(state, { beforeId: null, code: null, status: null, fromAt: null, throughAt: null, limit: 1 }, now + 2);
+  const page = queryHealthAlertInbox(state, { beforeId: null, code: null, status: null, fromAt: null, throughAt: null,
+    lastSeenFromAt: null, lastSeenThroughAt: null, limit: 1 }, now + 2);
   assert.deepEqual(page.entries.map(entry => entry.id), [2]);
   assert.equal(page.nextBefore, 2);
   const older = queryHealthAlertInbox(state, { beforeId: page.nextBefore, code: 'HEALTH_SUCCESS_RATE_LOW', status: 'open',
-    fromAt: null, throughAt: null, limit: 10 }, now + 2);
+    fromAt: null, throughAt: null, lastSeenFromAt: null, lastSeenThroughAt: null, limit: 10 }, now + 2);
   assert.deepEqual(older.entries.map(entry => entry.id), [1]);
   assert.equal(older.total, 1);
   assert.throws(() => queryHealthAlertInbox(state, { beforeId: 0, code: null, status: null,
-    fromAt: null, throughAt: null, limit: 1 } as any, now + 2), /查询参数无效/);
+    fromAt: null, throughAt: null, lastSeenFromAt: null, lastSeenThroughAt: null, limit: 1 } as any, now + 2), /查询参数无效/);
+});
+
+test('inbox filters first occurrence and latest occurrence independently and inclusively', () => {
+  const firstSeenAt = now - 86_400_000;
+  const lastSeenAt = now;
+  const opened = recordHealthAlertInboxEvaluation(undefined, report(), firstSeenAt).state;
+  const repeated = recordHealthAlertInboxEvaluation(opened, report(), lastSeenAt).state;
+  const query = (fromAt: number | null, throughAt: number | null, lastSeenFromAt: number | null, lastSeenThroughAt: number | null) =>
+    queryHealthAlertInbox(repeated, { beforeId: null, code: null, status: null, fromAt, throughAt, lastSeenFromAt,
+      lastSeenThroughAt, limit: 10 }, lastSeenAt);
+
+  assert.deepEqual(query(firstSeenAt, firstSeenAt, null, null).entries.map(entry => entry.id), [1]);
+  assert.deepEqual(query(lastSeenAt, lastSeenAt, null, null).entries, []);
+  assert.deepEqual(query(null, null, lastSeenAt, lastSeenAt).entries.map(entry => entry.id), [1]);
+  assert.deepEqual(query(lastSeenAt, lastSeenAt, lastSeenAt, lastSeenAt).entries, []);
+  assert.deepEqual(query(firstSeenAt, firstSeenAt, lastSeenAt, lastSeenAt).entries.map(entry => entry.id), [1]);
+  assert.deepEqual(queryHealthAlertInbox(repeated, { beforeId: 2, code: 'HEALTH_SUCCESS_RATE_LOW', status: 'open',
+    fromAt: firstSeenAt, throughAt: firstSeenAt, lastSeenFromAt: lastSeenAt, lastSeenThroughAt: lastSeenAt, limit: 10 },
+  lastSeenAt).entries.map(entry => entry.id), [1]);
+  assert.deepEqual(query(null, null, lastSeenAt + 1, null).entries, []);
+  assert.throws(() => queryHealthAlertInbox(repeated, { beforeId: null, code: null, status: null, fromAt: null,
+    throughAt: null, lastSeenFromAt: lastSeenAt, lastSeenThroughAt: lastSeenAt - 1, limit: 10 }, lastSeenAt), /查询参数无效/);
+});
+
+test('inbox query parser validates latest-occurrence windows and duplicate timestamps', () => {
+  const start = new Date(now - 60_000).toISOString();
+  const end = new Date(now).toISOString();
+  const parsed = parseHealthAlertInboxQuery(new URLSearchParams(`lastSeenFrom=${start}&lastSeenThrough=${end}`));
+  assert.equal(parsed.lastSeenFromAt, now - 60_000);
+  assert.equal(parsed.lastSeenThroughAt, now);
+  assert.throws(() => parseHealthAlertInboxQuery(new URLSearchParams(`lastSeenFrom=${end}&lastSeenThrough=${start}`)), /查询参数无效/);
+  assert.throws(() => parseHealthAlertInboxQuery(new URLSearchParams(`lastSeenFrom=${start}&lastSeenFrom=${end}`)), /查询参数无效/);
+  assert.throws(() => parseHealthAlertInboxQuery(new URLSearchParams('lastSeenFrom=2026-12-18')), /查询参数无效/);
 });
 
 test('corrupt or oversized inbox state is never repaired by an evaluation or an action', () => {
