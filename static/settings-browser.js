@@ -997,14 +997,16 @@
       });
     }
     function filterValues() {
-      function utcDate(value) {
+      function utcDate(control) {
+        if (control.validity?.badInput) return NaN;
+        const value = control.value;
         if (!value) return null;
         if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
         const time = Date.parse(`${value}T00:00:00.000Z`);
         return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value ? time : NaN;
       }
-      const from = utcDate(startDate.value);
-      const to = utcDate(endDate.value);
+      const from = utcDate(startDate);
+      const to = utcDate(endDate);
       const count = minimum.value === '' ? 0 : Number(minimum.value);
       const validCount = /^(0|[1-9]\d{0,6})$/.test(minimum.value || '0') && Number.isSafeInteger(count) && count <= 1000000;
       const reversed = from !== null && to !== null && from > to;
