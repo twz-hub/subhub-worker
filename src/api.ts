@@ -28,6 +28,7 @@ import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
 import { parseHealthAlertInboxAuditExportQuery, parseHealthAlertInboxAuditQuery, parseHealthAlertInboxExportQuery,
   parseHealthAlertInboxQuery } from './health-alert-inbox';
+import { exportHealthAlertInboxIntegrityReport, parseHealthAlertInboxIntegrityQuery } from './health-alert-inbox-integrity';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
@@ -2815,6 +2816,24 @@ const routes: Record<string, Handler> = {
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('审计游标已失效')) return fail(error.message, 409);
       if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/health/alerts/inbox/integrity': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.healthAlertInboxIntegrity) return fail('健康告警收件箱完整性报表需要云端协调器', 503);
+    const parsed = parseHealthAlertInboxIntegrityQuery(ctx.url.searchParams);
+    try {
+      const report = await ctx.env.CLOUD.healthAlertInboxIntegrity();
+      if (report.integrity === 'invalid') return fail('健康告警收件箱完整性校验失败', 503, { report });
+      if (parsed.format === null) return ok({ ...report });
+      const result = exportHealthAlertInboxIntegrityReport(report, parsed.format);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Integrity-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Integrity-Bytes', String(result.bytes));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Integrity', report.integrity);
+      return response;
+    } catch (error) {
       throw error;
     }
   },

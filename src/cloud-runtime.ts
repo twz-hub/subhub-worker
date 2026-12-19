@@ -42,6 +42,7 @@ import type { previewAuditRetentionLedgerRepair, applyAuditRetentionLedgerRepair
 import type { AlertSubscriptionEvent, matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from './alert-subscriptions';
 import type { HealthAlertInboxAuditFormat, HealthAlertInboxAuditQuery, HealthAlertInboxExportFormat, HealthAlertInboxQuery,
   exportHealthAlertInbox, exportHealthAlertInboxAudit, queryHealthAlertInbox, queryHealthAlertInboxAudit, updateHealthAlertInbox } from './health-alert-inbox';
+import type { buildHealthAlertInboxIntegrityReport } from './health-alert-inbox-integrity';
 import type { AlertChannelEvent, AlertChannelPolicy, routeAlertChannels } from './alert-channels-v2';
 import type { AlertSubscriptionAuditFormat, AlertSubscriptionAuditQuery, exportAlertSubscriptionMatchAudit,
   queryAlertSubscriptionMatchAudit } from './alert-subscription-audit';
@@ -583,6 +584,7 @@ export interface CloudRuntime {
   healthAlertInboxAudit?(query: HealthAlertInboxAuditQuery): Promise<ReturnType<typeof queryHealthAlertInboxAudit>>;
   exportHealthAlertInboxAudit?(query: HealthAlertInboxAuditQuery, format: HealthAlertInboxAuditFormat):
     Promise<ReturnType<typeof exportHealthAlertInboxAudit>>;
+  healthAlertInboxIntegrity?(): Promise<ReturnType<typeof buildHealthAlertInboxIntegrityReport>>;
   updateHealthAlertInbox?(command: unknown): Promise<Awaited<ReturnType<typeof updateHealthAlertInbox>> | null>;
   dataWriteSerialized?: true;
   memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;

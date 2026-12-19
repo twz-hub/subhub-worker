@@ -5712,6 +5712,88 @@
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },
+    "/api/health/alerts/inbox/integrity": {
+      "get": {
+        "operationId": "getApiHealthAlertsInboxIntegrity",
+        "summary": "校验健康告警收件箱持久状态完整性",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Health alert inbox integrity is invalid or the coordinator/state is unavailable; no state is repaired."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/health/alerts/inbox/integrity"
+        ],
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "ndjson",
+                "csv"
+              ],
+              "default": "json"
+            }
+          }
+        ],
+        "x-subhub-export-contract": {
+          "summaryFields": [
+            "version",
+            "scope",
+            "generatedAt",
+            "integrity",
+            "partial",
+            "revision",
+            "sequence",
+            "retainedIncidents",
+            "retainedAuditEvents",
+            "reasons",
+            "checks"
+          ],
+          "formats": [
+            "json",
+            "ndjson",
+            "csv"
+          ],
+          "integrityHeaders": [
+            "X-Subhub-Health-Alert-Inbox-Integrity-SHA256",
+            "X-Subhub-Health-Alert-Inbox-Integrity-Bytes",
+            "X-Subhub-Health-Alert-Inbox-Integrity"
+          ],
+          "contentDisposition": "attachment",
+          "redaction": "fixed integrity reasons, counts, sequence and boolean checks; no rule IDs or private payloads"
+        },
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
     "/api/health/alerts/preview": {
       "post": {
         "operationId": "postApiHealthAlertsPreview",

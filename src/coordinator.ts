@@ -33,6 +33,7 @@ import { appendAuditAlertHistory, queryAuditAlertHistory, readAuditAlertHistory,
   type AuditAlertHistoryState } from './audit-alert-history';
 import { exportHealthAlertInbox, exportHealthAlertInboxAudit, queryHealthAlertInbox, queryHealthAlertInboxAudit,
   readHealthAlertInbox, recordHealthAlertInboxEvaluation, updateHealthAlertInbox, type HealthAlertInboxQuery } from './health-alert-inbox';
+import { buildHealthAlertInboxIntegrityReport } from './health-alert-inbox-integrity';
 import { auditAlertHistoryDownload, type AuditAlertHistoryExportFilters } from './audit-alert-history-export';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
@@ -2092,6 +2093,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
         exportHealthAlertInboxAudit: async (query, format) => {
           const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
           return exportHealthAlertInboxAudit(storedInbox, query, format);
+        },
+        healthAlertInboxIntegrity: async () => {
+          const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
+          return buildHealthAlertInboxIntegrityReport(storedInbox);
         },
         updateHealthAlertInbox: async command => ctx.storage.transaction(async transaction => {
           const current = await transaction.get(HEALTH_ALERT_INBOX);

@@ -60,6 +60,8 @@ export function buildOpenApi(markdown) {
         ...(route.method === 'get' && (route.path === '/api/health/alerts/inbox/audit' || route.path === '/api/health/alerts/inbox/audit/export')
           ? { '409': { description: 'Health alert inbox audit cursor belongs to an older revision; no partial result is returned.' },
             '503': { description: 'Health alert inbox audit coordinator is unavailable or retained state is corrupt; no partial result is returned.' } } : {}),
+        ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/integrity'
+          ? { '503': { description: 'Health alert inbox integrity is invalid or the coordinator/state is unavailable; no state is repaired.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/recovery-drill'
           ? { '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
@@ -136,6 +138,20 @@ export function buildOpenApi(markdown) {
             'X-Subhub-Health-Alert-Inbox-Audit-Bytes', 'X-Subhub-Health-Alert-Inbox-Audit-Sequence',
             'X-Subhub-Health-Alert-Inbox-Audit-Revision'] : [],
           redaction: 'fixed incident code/status/action/actor/timestamps and bounded revisions; no rule IDs or private payloads',
+        },
+      } : {}),
+      ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/integrity' ? {
+        parameters: [
+          { name: 'format', in: 'query', required: false, schema: { type: 'string', enum: ['json', 'ndjson', 'csv'], default: 'json' } },
+        ],
+        'x-subhub-export-contract': {
+          summaryFields: ['version', 'scope', 'generatedAt', 'integrity', 'partial', 'revision', 'sequence',
+            'retainedIncidents', 'retainedAuditEvents', 'reasons', 'checks'],
+          formats: ['json', 'ndjson', 'csv'],
+          integrityHeaders: ['X-Subhub-Health-Alert-Inbox-Integrity-SHA256', 'X-Subhub-Health-Alert-Inbox-Integrity-Bytes',
+            'X-Subhub-Health-Alert-Inbox-Integrity'],
+          contentDisposition: 'attachment',
+          redaction: 'fixed integrity reasons, counts, sequence and boolean checks; no rule IDs or private payloads',
         },
       } : {}),
       'x-subhub-response-contract': 'JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md.',

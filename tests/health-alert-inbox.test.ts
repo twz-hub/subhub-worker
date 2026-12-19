@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { buildHealthAlertInboxIntegrityReport, exportHealthAlertInboxIntegrityReport,
+  parseHealthAlertInboxIntegrityQuery } from '../src/health-alert-inbox-integrity';
 import { exportHealthAlertInbox, exportHealthAlertInboxAudit, HEALTH_ALERT_INBOX_LIMITS, parseHealthAlertInboxAuditExportQuery,
   parseHealthAlertInboxAuditQuery, parseHealthAlertInboxExportQuery, parseHealthAlertInboxQuery, queryHealthAlertInbox,
   queryHealthAlertInboxAudit, readHealthAlertInbox, recordHealthAlertInboxEvaluation, updateHealthAlertInbox } from '../src/health-alert-inbox';
@@ -445,4 +447,65 @@ test('corrupt or oversized inbox state is never repaired by an evaluation or an 
   assert.throws(() => exportHealthAlertInboxAudit(corrupt, { before: null, incidentId: null, action: null, actor: null,
     fromAt: null, throughAt: null, limit: 10 }, 'json', now), /存储损坏/);
   assert.equal(HEALTH_ALERT_INBOX_LIMITS.incidents, 64);
+});
+
+test('health alert inbox integrity reports distinguish verified, truncated and corrupt state', () => {
+  const valid = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const verified = buildHealthAlertInboxIntegrityReport(valid, now + 1);
+  assert.equal(verified.integrity, 'verified');
+  assert.equal(verified.partial, false);
+  assert.deepEqual(verified.reasons, []);
+  assert.equal(verified.checks.audit.statusAligned, true);
+  const partial = buildHealthAlertInboxIntegrityReport({ ...valid, sequence: 2,
+    entries: [{ ...valid.entries[0], id: 2 }] }, now + 1);
+  assert.equal(partial.integrity, 'partial');
+  assert.equal(partial.partial, true);
+  assert.deepEqual(partial.reasons, ['INCIDENT_HISTORY_TRUNCATED']);
+  assert.equal(partial.checks.sequence.truncated, true);
+  const corrupt = buildHealthAlertInboxIntegrityReport({ ...valid,
+    entries: [{ ...valid.entries[0], status: 'acknowledged' }] }, now + 1);
+  assert.equal(corrupt.integrity, 'invalid');
+  assert.equal(corrupt.partial, false);
+  assert.ok(corrupt.reasons.includes('AUDIT_STATUS_MISMATCH'));
+  assert.doesNotMatch(JSON.stringify(corrupt), /PRIVATE|private-rule|nodeIds|evidence/);
+});
+
+test('health alert inbox integrity exports bounded equivalent JSON, NDJSON and CSV reports', () => {
+  const state = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const parsed = parseHealthAlertInboxIntegrityQuery(new URLSearchParams());
+  assert.equal(parsed.format, null);
+  for (const format of ['json', 'ndjson', 'csv'] as const) {
+    const attachment = exportHealthAlertInboxIntegrityReport(buildHealthAlertInboxIntegrityReport(state, now + 1), format);
+    assert.equal(attachment.filename, `health-alert-inbox-integrity.${format}`);
+    assert.ok(attachment.bytes > 0);
+    if (format === 'json') {
+      assert.equal(JSON.parse(attachment.text).integrity, 'verified');
+    } else if (format === 'ndjson') {
+      const lines = attachment.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(lines[0].recordType, 'manifest');
+      assert.equal(lines[1].recordType, 'state');
+    } else {
+      const rows = attachment.text.trimEnd().split('\r\n');
+      assert.match(rows[0], /^"record_type","version","scope"/);
+      assert.match(rows[1], /verified/);
+      assert.match(rows[2], /state/);
+    }
+    assert.doesNotMatch(attachment.text, /PRIVATE|private-rule|nodeIds|evidence/);
+  }
+  assert.equal(parseHealthAlertInboxIntegrityQuery(new URLSearchParams('format=csv')).format, 'csv');
+  assert.throws(() => parseHealthAlertInboxIntegrityQuery(new URLSearchParams('format=xml')), /格式无效/);
+  assert.throws(() => parseHealthAlertInboxIntegrityQuery(new URLSearchParams('format=json&format=csv')), /格式无效/);
+  assert.throws(() => parseHealthAlertInboxIntegrityQuery(new URLSearchParams('unexpected=1')), /格式无效/);
+});
+
+test('health alert inbox integrity bounds scans of sparse oversized state', () => {
+  const entries: unknown[] = [];
+  entries.length = 1_000_000_000;
+  const report = buildHealthAlertInboxIntegrityReport({ version: 2, revision: 1, sequence: 1_000_000_000, entries }, now + 1);
+  assert.equal(report.integrity, 'invalid');
+  assert.ok(report.reasons.includes('STATE_CAPACITY_EXCEEDED'));
+  assert.equal(report.retainedIncidents, HEALTH_ALERT_INBOX_LIMITS.incidents + 1);
+  assert.equal(report.retainedAuditEvents, 0);
+  assert.equal(report.checks.sequence.retained, HEALTH_ALERT_INBOX_LIMITS.incidents + 1);
+  assert.equal(report.checks.revisions.checked, HEALTH_ALERT_INBOX_LIMITS.incidents + 1);
 });
