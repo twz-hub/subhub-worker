@@ -17,13 +17,14 @@ class Element {
   textContent = '';
   isConnected = true;
   parentNode = null;
+  ownerDocument = null;
   onclick = null;
   focused = false;
   appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
   addEventListener(name, handler) { this.events[name] = handler; }
   setAttribute(name, value) { this.attributes[name] = value; }
   removeAttribute(name) { delete this.attributes[name]; }
-  focus() { this.focused = true; }
+  focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   remove() {
     this.isConnected = false;
     if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this);
@@ -32,10 +33,14 @@ class Element {
 }
 
 function fixture({ failOnce = false } = {}) {
-  const document = { head: new Element(), elements: new Map(), resources: [], failOnce };
+  const document = { head: new Element(), body: new Element(), documentElement: new Element(), activeElement: null, elements: new Map(), resources: [], failOnce };
+  document.head.ownerDocument = document;
+  document.body.ownerDocument = document;
+  document.documentElement.ownerDocument = document;
   for (const [name, buttonId, statusId, parentId] of [
     ['nodeSavedViews', '', 'savedNodeViewStatus', ''],
     ['importTemplates', 'retryImportTemplates', 'importTemplatesLoadStatus', 'importTemplates'],
+    ['settingsBrowser', 'retrySettingsBrowser', 'settingsBrowserLoadStatus', 'page-settings'],
     ['panelLayout', 'panelLayoutLoad', 'panelLayoutLoadStatus', 'panelLayoutMount'],
     ['observations', 'panelObservationsLoad', 'panelObservationsLoadStatus', 'panelObservationsMount'],
     ['signedLinks', 'signedLinksLoad', 'signedLinksLoadStatus', 'signedLinksMount'],
@@ -62,6 +67,16 @@ function fixture({ failOnce = false } = {}) {
   const savedViews = new Element();
   savedViews.id = 'savedNodeViews';
   document.elements.set(savedViews.id, savedViews);
+  const settingsSearchBar = new Element();
+  settingsSearchBar.id = 'settingsSearchBar';
+  settingsSearchBar.hidden = true;
+  const settingsSearch = new Element();
+  settingsSearch.id = 'settingsSearch';
+  settingsSearch.ownerDocument = document;
+  settingsSearchBar.appendChild(settingsSearch);
+  document.elements.set(settingsSearchBar.id, settingsSearchBar);
+  document.elements.set(settingsSearch.id, settingsSearch);
+  document.elements.get('retrySettingsBrowser').hidden = true;
   document.createElement = tag => new Element(tag);
   document.getElementById = id => document.elements.get(id) || null;
   document.querySelector = selector => {
@@ -173,6 +188,59 @@ test('failed import template assets expose an in-place retry and return focus to
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
     '/import-templates.css', '/source-cards.css', '/source-cards.js', '/import-templates.css', '/import-templates.js',
   ]);
+});
+
+test('failed settings search assets expose an in-place retry and restore focus after mounting', async () => {
+  const view = fixture({ failOnce: true });
+  const status = view.document.getElementById('settingsBrowserLoadStatus');
+  const retry = view.document.getElementById('retrySettingsBrowser');
+  const searchBar = view.document.getElementById('settingsSearchBar');
+  const search = view.document.getElementById('settingsSearch');
+  const ready = [];
+  assert.match(html, /id="retrySettingsBrowser"[^>]+aria-describedby="settingsBrowserLoadStatus"[^>]+hidden/);
+  assert.match(html, /id="settingsBrowserLoadStatus"[^>]+role="status"[^>]+aria-live="polite"/);
+  assert.match(readFileSync(new URL('../static/style.css', import.meta.url), 'utf8'), /\.settings-browser-load\s*\{[^}]*display:\s*flex[^}]*flex-wrap:\s*wrap/s);
+  assert.match(loader, /settingsBrowser:\s*\{[^}]*failureStatus:\s*'settingsBrowserLoadStatus'[^}]*retryButton:\s*'retrySettingsBrowser'[^}]*successFocus:\s*'settingsSearch'/);
+  assert.match(app, /name === 'settingsBrowser'\)[\s\S]*?SubHubSettingsBrowser\?\.mount\(/);
+  await view.api.loadPage('settings', name => {
+    ready.push(name);
+    searchBar.hidden = false;
+  });
+  assert.equal(retry.hidden, false);
+  assert.match(status.textContent, /全部设置仍可使用，可在此重试/);
+  assert.deepEqual(ready, []);
+  view.document.activeElement = retry;
+  const pending = retry.click();
+  assert.equal(retry.disabled, true);
+  assert.equal(retry.attributes['aria-busy'], 'true');
+  assert.match(status.textContent, /正在重试加载设置搜索与分组/);
+  view.document.activeElement = view.document.body;
+  await pending;
+  assert.deepEqual(ready, ['settingsBrowser']);
+  assert.equal(retry.hidden, true);
+  assert.equal(retry.disabled, false);
+  assert.equal(retry.attributes['aria-busy'], undefined);
+  assert.equal(searchBar.hidden, false);
+  assert.equal(search.focused, true);
+  assert.equal(view.document.activeElement, search);
+  assert.equal(status.textContent, '设置搜索与分组已加载。');
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/settings-browser.css', '/settings-browser.css', '/settings-browser.js',
+  ]);
+});
+
+test('settings retry does not steal focus moved elsewhere before loading completes', async () => {
+  const view = fixture({ failOnce: true });
+  const retry = view.document.getElementById('retrySettingsBrowser');
+  const search = view.document.getElementById('settingsSearch');
+  await view.api.loadPage('settings', () => {});
+  view.document.activeElement = retry;
+  const pending = retry.click();
+  const otherControl = new Element();
+  view.document.activeElement = otherControl;
+  await pending;
+  assert.equal(search.focused, false);
+  assert.equal(view.document.activeElement, otherControl);
 });
 
 test('source evidence preview assets remain deferred until an explicit administrator action', async () => {

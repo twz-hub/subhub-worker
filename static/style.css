@@ -370,6 +370,10 @@ button.chip:hover { border-color: var(--border-strong); color: var(--text); }
 .toolbar {
   display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap;
 }
+.settings-browser-load { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-end: 10px; }
+.settings-browser-load p { flex: 1 1 16rem; margin: 0; }
+.settings-browser-load button { min-height: 44px; max-width: 100%; white-space: normal; }
+.settings-browser-load :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .toolbar-batch {
   background: rgba(255,255,255,.03); border: 1px solid var(--border);
   border-radius: var(--radius-sm); padding: 9px 13px;

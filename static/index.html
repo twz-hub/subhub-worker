@@ -751,6 +751,10 @@
   <!-- ============ 设置 ============ -->
   <section class="page" id="page-settings" hidden>
     <div class="page-head"><h2>设置</h2></div>
+    <div class="settings-browser-load">
+      <p id="settingsBrowserLoadStatus" role="status" aria-live="polite" aria-atomic="true">设置搜索与分组将在打开设置页后加载。</p>
+      <button type="button" class="btn btn-ghost" id="retrySettingsBrowser" aria-describedby="settingsBrowserLoadStatus" hidden>重试加载搜索与分组</button>
+    </div>
     <div id="settingsSearchBar" hidden>
       <label for="settingsSearch">搜索设置</label>
       <input class="input" id="settingsSearch" type="search" maxlength="80" placeholder="例如 超时、快捷键、备份" autocomplete="off" aria-describedby="settingsMatches">
