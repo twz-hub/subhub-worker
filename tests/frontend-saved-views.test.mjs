@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const script = readFileSync(new URL('../static/node-saved-views.js', import.meta.url), 'utf8');
+const loader = readFileSync(new URL('../static/panel-deferred-assets.js', import.meta.url), 'utf8');
 
 const key = id => 'subhub_node_views_v2:' + id;
 
@@ -26,8 +27,9 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map()) {
   elements.get('countryFilter').value = '';
   const activeStatus = { dataset: { status: '' } };
   const events = [];
+  const windowEvents = new Map();
   let user = initialUser;
-  const window = {};
+  const window = { addEventListener(type, callback) { windowEvents.set(type, callback); } };
   runInNewContext(script, {
     window,
     document: {
@@ -45,14 +47,20 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map()) {
   });
   window.SubHubNodeSavedViews.bind({ getUser: () => user });
   return { elements, values, activeStatus, events, savedViews: window.SubHubNodeSavedViews,
-    setUser(value, synchronize = true) { user = value; if (synchronize) window.SubHubNodeSavedViews.sync(); } };
+    setUser(value, synchronize = true) { user = value; if (synchronize) window.SubHubNodeSavedViews.sync(); },
+    storageChanged(changedKey) { windowEvents.get('storage')?.({ key: changedKey }); } };
 }
 
-test('saved node views expose labeled controls and load as a separate local module', () => {
+test('saved node views expose labeled disabled controls and load on demand on the nodes page', () => {
   for (const id of ['savedNodeViews', 'savedNodeViewName', 'btnSaveNodeView', 'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView']) {
     assert.match(html, new RegExp('id="' + id + '"'));
   }
-  assert.match(html, /<script\b[^>]*\bsrc="\/node-saved-views\.js"[^>]*><\/script>/);
+  assert.doesNotMatch(html, /<script\b[^>]*\bsrc="\/node-saved-views\.js"/);
+  assert.match(html, /id="savedNodeViews"[^>]*disabled/);
+  assert.match(html, /id="savedNodeViewName"[^>]*disabled/);
+  assert.match(html, /id="btnSaveNodeView"[^>]*disabled/);
+  assert.match(loader, /nodeSavedViews:\s*\{\s*script:\s*'node-saved-views',\s*failureStatus:\s*'savedNodeViewStatus',\s*retryButton:\s*'retrySavedNodeViews',\s*successFocus:\s*'savedNodeViews'\s*\}/);
+  assert.match(app, /name === 'nodeSavedViews'\)[\s\S]*?SubHubNodeSavedViews\?\.bind\(/);
 });
 
 test('views create, apply, update, and delete only bounded non-secret filters', () => {
@@ -68,7 +76,7 @@ test('views create, apply, update, and delete only bounded non-secret filters', 
   ]);
   assert.equal(elements.get('savedNodeViewStatus').textContent, '已保存（搜索关键词不保存）');
 
-  elements.get('savedNodeViews').value = '0';
+  elements.get('savedNodeViews').value = 'Fast Japan';
   elements.get('savedNodeViews').dispatch('change');
   elements.get('btnApplyNodeView').click();
   assert.equal(events[0].type, 'subhub:apply-node-view');
@@ -111,7 +119,7 @@ test('legacy views default to all grades while invalid stored and current grades
     { name: 'Null', status: '', country: '', sort: 'quality', quality: null },
   ]));
   assert.equal(elements.get('savedNodeViews').children.length, 2);
-  elements.get('savedNodeViews').value = '0';
+  elements.get('savedNodeViews').value = 'Legacy';
   elements.get('savedNodeViews').dispatch('change');
   elements.get('btnApplyNodeView').click();
   assert.equal(events[0].detail.quality, '');
@@ -155,7 +163,7 @@ test('legacy facet fields default to all while malformed facet tokens cannot be 
     { name: 'Newline', status: '', country: '', sort: 'default', protocol: 'ss\n' },
   ]));
   assert.equal(elements.get('savedNodeViews').children.length, 2);
-  elements.get('savedNodeViews').value = '0';
+  elements.get('savedNodeViews').value = 'Legacy';
   elements.get('savedNodeViews').dispatch('change');
   elements.get('btnApplyNodeView').click();
   assert.equal(events[0].detail.protocol, '');
@@ -237,7 +245,7 @@ test('a saved-view click observes the latest account before writing or applying 
   const { elements, events, values } = view;
   elements.get('savedNodeViewName').value = 'Private A';
   elements.get('btnSaveNodeView').click();
-  elements.get('savedNodeViews').value = '0';
+  elements.get('savedNodeViews').value = 'Private A';
   view.setUser('admin-b', false);
   elements.get('btnApplyNodeView').click();
   assert.equal(events.length, 0);
@@ -245,9 +253,105 @@ test('a saved-view click observes the latest account before writing or applying 
   assert.equal(values.has(key('admin-b')), false);
 });
 
+test('stale cross-tab update and delete are cancelled instead of targeting a shifted array index', () => {
+  const values = new Map();
+  const first = fixture(null, 'admin-a', values);
+  first.elements.get('savedNodeViewName').value = 'Alpha';
+  first.elements.get('btnSaveNodeView').click();
+  first.elements.get('savedNodeViewName').value = 'Beta';
+  first.elements.get('btnSaveNodeView').click();
+  first.elements.get('savedNodeViewName').value = 'Gamma';
+  first.elements.get('btnSaveNodeView').click();
+  const second = fixture(null, 'admin-a', values);
+
+  first.elements.get('savedNodeViews').value = 'Beta';
+  first.elements.get('savedNodeViews').dispatch('change');
+  second.elements.get('savedNodeViews').value = 'Alpha';
+  second.elements.get('savedNodeViews').dispatch('change');
+  second.elements.get('btnDeleteNodeView').click();
+  const afterRemoteDelete = values.get(key('admin-a'));
+
+  first.elements.get('countryFilter').value = 'SG';
+  first.elements.get('btnUpdateNodeView').click();
+  assert.equal(values.get(key('admin-a')), afterRemoteDelete);
+  assert.deepEqual(JSON.parse(afterRemoteDelete).map(view => view.name), ['Beta', 'Gamma']);
+  assert.equal(first.elements.get('savedNodeViews').value, '');
+  assert.match(first.elements.get('savedNodeViewStatus').textContent, /其他标签页已更新/);
+
+  first.elements.get('savedNodeViews').value = 'Beta';
+  first.elements.get('savedNodeViews').dispatch('change');
+  second.elements.get('savedNodeViews').value = 'Beta';
+  second.elements.get('savedNodeViews').dispatch('change');
+  second.elements.get('btnDeleteNodeView').click();
+  const afterSecondDelete = values.get(key('admin-a'));
+  first.elements.get('btnDeleteNodeView').click();
+  assert.equal(values.get(key('admin-a')), afterSecondDelete);
+  assert.deepEqual(JSON.parse(afterSecondDelete).map(view => view.name), ['Gamma']);
+  assert.equal(first.elements.get('savedNodeViews').value, '');
+  assert.match(first.elements.get('savedNodeViewStatus').textContent, /其他标签页已更新/);
+});
+
+test('stale apply and save are cancelled until the latest cross-tab view list is selected', () => {
+  const values = new Map();
+  const first = fixture(null, 'admin-a', values);
+  first.elements.get('savedNodeViewName').value = 'Shared';
+  first.elements.get('btnSaveNodeView').click();
+  const second = fixture(null, 'admin-a', values);
+  first.elements.get('savedNodeViews').value = 'Shared';
+  first.elements.get('savedNodeViews').dispatch('change');
+  second.elements.get('savedNodeViews').value = 'Shared';
+  second.elements.get('savedNodeViews').dispatch('change');
+  second.elements.get('countryFilter').value = 'JP';
+  second.elements.get('btnUpdateNodeView').click();
+
+  first.elements.get('btnApplyNodeView').click();
+  assert.equal(first.events.length, 0);
+  assert.equal(first.elements.get('savedNodeViews').value, '');
+  assert.match(first.elements.get('savedNodeViewStatus').textContent, /其他标签页已更新/);
+
+  first.elements.get('savedNodeViewName').value = 'Another';
+  second.elements.get('countryFilter').value = 'SG';
+  second.elements.get('btnUpdateNodeView').click();
+  const afterRemoteUpdate = values.get(key('admin-a'));
+  first.elements.get('btnSaveNodeView').click();
+  assert.equal(values.get(key('admin-a')), afterRemoteUpdate);
+  assert.deepEqual(JSON.parse(afterRemoteUpdate).map(view => view.name), ['Shared']);
+  assert.match(first.elements.get('savedNodeViewStatus').textContent, /其他标签页已更新/);
+});
+
+test('storage events refresh the selected view list and ignore other accounts', () => {
+  const values = new Map();
+  const first = fixture(null, 'admin-a', values);
+  first.elements.get('savedNodeViewName').value = 'First';
+  first.elements.get('btnSaveNodeView').click();
+  const second = fixture(null, 'admin-a', values);
+  first.elements.get('savedNodeViews').value = 'First';
+  first.elements.get('savedNodeViews').dispatch('change');
+
+  second.elements.get('savedNodeViewName').value = 'Second';
+  second.elements.get('btnSaveNodeView').click();
+  first.storageChanged(key('admin-a'));
+  assert.deepEqual(first.elements.get('savedNodeViews').children.slice(1).map(option => option.textContent), ['First', 'Second']);
+  assert.equal(first.elements.get('savedNodeViews').value, 'First');
+  assert.match(first.elements.get('savedNodeViewStatus').textContent, /已同步/);
+
+  second.elements.get('savedNodeViews').value = 'First';
+  second.elements.get('savedNodeViews').dispatch('change');
+  second.elements.get('btnDeleteNodeView').click();
+  first.storageChanged(key('admin-a'));
+  assert.equal(first.elements.get('savedNodeViews').value, '');
+  assert.deepEqual(first.elements.get('savedNodeViews').children.slice(1).map(option => option.textContent), ['Second']);
+  assert.match(first.elements.get('savedNodeViewStatus').textContent, /已在其他标签页删除/);
+
+  first.setUser('admin-b');
+  const accountBViews = first.elements.get('savedNodeViews').children.map(option => option.textContent);
+  first.storageChanged(key('admin-a'));
+  assert.deepEqual(first.elements.get('savedNodeViews').children.map(option => option.textContent), accountBViews);
+  assert.equal(values.has(key('admin-b')), false);
+});
+
 test('authentication lifecycle keeps the stable user ID for saved views and deferred subscription tools', () => {
-  const views = html.indexOf('src="/node-saved-views.js"');
-  assert.ok(views >= 0 && views < html.indexOf('src="/app.js"'));
+  assert.doesNotMatch(html, /src="\/node-saved-views\.js"/);
   assert.doesNotMatch(html, /src="\/subscription-tools\.js"/);
   assert.match(app, /state\.me = \{ id: typeof data\.id === 'string' \? data\.id : ''/);
   const mask = app.slice(app.indexOf('function showAuthMask('), app.indexOf('function renderAuthMode('));

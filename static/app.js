@@ -757,6 +757,7 @@ function goto(page, options) {
   if (page === 'settings') loadSettings();
   globalThis.SubHubPanelDeferredAssets?.loadPage?.(page, name => {
     if (page !== state.page || !isAdmin()) return;
+    if (name === 'nodeSavedViews') globalThis.SubHubNodeSavedViews?.bind({ getUser: () => state.me.id });
     if (name === 'settingsBrowser') globalThis.SubHubSettingsBrowser?.mount({ api, post, confirm: confirmModal, refresh: loadSettings,
       remote: remoteHttpAvailable, apply: applySettings, pending: () => scheduleSave ||
         [...settingWrites.values()].some(write => write.epoch === authEpoch && write.pending) });
@@ -1626,7 +1627,7 @@ function updateBatchBar() {
   $('#btnTestSelected').disabled = !sel.size || (state.runtime && state.runtime.checking);
   $('#btnPinSelected').disabled = !sel.size;
   $('#btnPinSelected').innerHTML = iconHTML('bookmark') + (pinAction ? '置顶所选' : '取消置顶');
-  $('#btnPinSelected').setAttribute('aria-label', pinAction ? '将所选节点设为置顶' : '取消所选节点置顶');
+  $('#btnPinSelected').setAttribute('aria-label',pinAction ? '将所选节点设为置顶' : '取消所选节点置顶');
   $('#btnDelSelected').disabled = !sel.size;
   $('#btnClearSelection').disabled = !sel.size;
   $('#selInfo').textContent = sel.size ? (globalThis.SubHubI18n?.t('nodes.selectedCount', { count: sel.size }) ?? ('已选 ' + sel.size + ' 个节点')) : '';
@@ -1867,7 +1868,7 @@ $('#btnPinSelected').addEventListener('click', async () => {
   if (!nodes.length) return;
   const pin = nodes.some(n => !n.pinned);
   try {
-    const result = await post('/api/nodes/pin', { ids: nodes.map(n => n.id), pinned: pin });
+    const result = await post('/api/nodes/pin', { ids: nodes.map(n => n.id),pinned: pin });
     if (!current()) return;
     toast((pin ? '已置顶 ' : '已取消置顶 ') + result.updated + ' 个节点');
     loadNodes(); refreshPreview();
@@ -3515,7 +3516,6 @@ globalThis.SubHubSelfSecurity?.bind({
   openDialogFocus, closeDialogFocus, confirmModal,
   signedOut: () => showAuthMask(),
 });
-globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
 globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText });
 globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
 globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes',
@@ -3656,7 +3656,7 @@ globalThis.SubHubPanelDeferredAssets?.register('healthAlertRules', parent => {
   globalThis.SubHubHealthAlertRules?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('sourceSyncStatus', parent => {
-  globalThis.SubHubSourceSyncStatus?.bind({ api, authorized: isAdmin, epoch: () => authEpoch });
+  globalThis.SubHubSourceSyncStatus?.bind({ api, getUser: () => state.me.id, authorized: isAdmin, epoch: () => authEpoch });
   globalThis.SubHubSourceSyncStatus?.mount(parent);
   globalThis.SubHubSourceSyncStatus?.update(state.subs);
 }, { authorized: isAdmin, epoch: () => authEpoch });

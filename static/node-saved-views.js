@@ -16,6 +16,9 @@
   };
   let deps;
   let owner = null;
+  let savedSnapshot = null;
+  let savedSnapshotOwner = null;
+  let savedStorageReadable = false;
 
   function currentUser() {
     const value = deps?.getUser();
@@ -24,6 +27,9 @@
 
   function clear() {
     owner = null;
+    savedSnapshot = null;
+    savedSnapshotOwner = null;
+    savedStorageReadable = false;
     const placeholder = document.createElement('option');
     placeholder.value = '';
     placeholder.textContent = '选择已保存视图';
@@ -64,45 +70,85 @@
     return views;
   }
 
-  function readViews() {
-    if (!owner || owner !== currentUser()) return [];
-    try { return cleanViews(JSON.parse(localStorage.getItem(KEY_PREFIX + owner) || '[]')); }
-    catch { return []; }
+  function readStoredViews() {
+    if (!owner || owner !== currentUser()) return { ok: false, raw: null, views: [] };
+    try {
+      const raw = localStorage.getItem(KEY_PREFIX + owner);
+      const parsed = JSON.parse(raw || '[]');
+      if (!Array.isArray(parsed)) return { ok: false, raw, views: [] };
+      return { ok: true, raw, views: cleanViews(parsed) };
+    } catch { return { ok: false, raw: null, views: [] }; }
   }
 
   function writeViews(views) {
     if (!owner || owner !== currentUser()) return false;
+    const stored = readStoredViews();
+    if (!stored.ok) {
+      render();
+      controls.status.textContent = '无法安全读取筛选视图存档；未修改原数据';
+      return false;
+    }
+    if (!savedStorageReadable || savedSnapshotOwner !== owner || stored.raw !== savedSnapshot) {
+      render();
+      controls.status.textContent = '其他标签页已更新筛选视图；已取消本次操作，请重新选择后重试';
+      return false;
+    }
     try {
-      localStorage.setItem(KEY_PREFIX + owner, JSON.stringify(cleanViews(views)));
+      const key = KEY_PREFIX + owner;
+      const serialized = JSON.stringify(cleanViews(views));
+      localStorage.setItem(key, serialized);
+      savedSnapshot = serialized;
+      savedSnapshotOwner = owner;
       return true;
-    } catch { return false; }
+    } catch { controls.status.textContent = '浏览器存储不可用'; return false; }
   }
 
-  function selectedIndex() {
-    const raw = controls.list.value;
-    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return -1;
-    const index = Number(raw);
-    return Number.isInteger(index) && index >= 0 ? index : -1;
+  function selectedView(views) {
+    const name = controls.list.value;
+    return typeof name === 'string' && name ? views.find(view => view.name === name) || null : null;
+  }
+
+  function currentViewsIfFresh() {
+    if (!owner || owner !== currentUser()) return null;
+    const stored = readStoredViews();
+    if (!stored.ok) {
+      render();
+      controls.status.textContent = '无法安全读取筛选视图存档；未修改原数据';
+      return null;
+    }
+    if (!savedStorageReadable || savedSnapshotOwner !== owner || stored.raw !== savedSnapshot) {
+      render();
+      controls.status.textContent = '其他标签页已更新筛选视图；已取消本次操作，请重新选择后重试';
+      return null;
+    }
+    return stored.views;
   }
 
   function render(selected = '') {
     if (!owner || owner !== currentUser()) { clear(); return; }
-    const views = readViews();
+    const stored = readStoredViews();
+    savedSnapshot = stored.raw;
+    savedSnapshotOwner = owner;
+    savedStorageReadable = stored.ok;
+    const views = stored.views;
     const placeholder = document.createElement('option');
     placeholder.value = '';
     placeholder.textContent = '选择已保存视图';
-    controls.list.replaceChildren(placeholder, ...views.map((view, index) => {
+    controls.list.replaceChildren(placeholder, ...views.map(view => {
       const option = document.createElement('option');
-      option.value = String(index);
+      option.value = view.name;
       option.textContent = view.name;
       return option;
     }));
-    controls.list.value = views.some((_, index) => String(index) === selected) ? selected : '';
-    controls.list.disabled = controls.name.disabled = controls.save.disabled = false;
-    controls.apply.disabled = controls.update.disabled = controls.remove.disabled = selectedIndex() < 0;
-    if (controls.share) controls.share.disabled = selectedIndex() < 0;
-    const selectedView = views[selectedIndex()];
-    controls.name.value = selectedView?.name || '';
+    const selectionStillExists = !selected || views.some(view => view.name === selected);
+    controls.list.value = selectionStillExists ? selected : '';
+    controls.list.disabled = controls.name.disabled = controls.save.disabled = !stored.ok;
+    const selectedItem = selectedView(views);
+    controls.apply.disabled = controls.update.disabled = controls.remove.disabled = !selectedItem || !stored.ok;
+    if (controls.share) controls.share.disabled = !selectedItem || !stored.ok;
+    controls.name.value = selectedItem?.name || '';
+    if (!stored.ok) controls.status.textContent = '无法安全读取筛选视图存档；未修改原数据';
+    return selectionStillExists;
   }
 
   function currentFilters() {
@@ -118,28 +164,35 @@
     return { status, country, sort, quality, protocol, source };
   }
 
-  controls.list.addEventListener('change', () => { if (sync()) render(controls.list.value); });
+  controls.list.addEventListener('change', () => {
+    if (!sync()) return;
+    const selected = controls.list.value;
+    if (currentViewsIfFresh()) render(selected);
+  });
 
   controls.save.addEventListener('click', () => {
     if (!sync()) return;
+    const views = currentViewsIfFresh();
+    if (!views) return;
     const name = controls.name.value.trim();
     if (!name || name.length > 40) { controls.status.textContent = '名称需为 1–40 个字符'; return; }
     const filters = currentFilters();
     if (!filters) { controls.status.textContent = '当前筛选无效'; return; }
-    const views = readViews();
     if (views.some(view => view.name.toLowerCase() === name.toLowerCase())) {
       controls.status.textContent = '名称已存在'; return;
     }
     if (views.length >= MAX_VIEWS) { controls.status.textContent = '最多保存 20 个视图'; return; }
     views.push({ name, ...filters });
-    if (!writeViews(views)) { controls.status.textContent = '浏览器存储不可用'; return; }
-    render(String(views.length - 1));
+    if (!writeViews(views)) return;
+    render(name);
     controls.status.textContent = '已保存（搜索关键词不保存）';
   });
 
   controls.apply.addEventListener('click', () => {
     if (!sync()) return;
-    const view = readViews()[selectedIndex()];
+    const views = currentViewsIfFresh();
+    if (!views) return;
+    const view = selectedView(views);
     if (!view) return;
     document.dispatchEvent(new CustomEvent('subhub:apply-node-view', { detail: view }));
     controls.status.textContent = '已应用';
@@ -147,11 +200,13 @@
 
   controls.update.addEventListener('click', () => {
     if (!sync()) return;
-    const index = selectedIndex(), views = readViews(), filters = currentFilters();
-    if (!views[index] || !filters) return;
+    const views = currentViewsIfFresh();
+    if (!views) return;
+    const name = controls.list.value, index = views.findIndex(view => view.name === name), filters = currentFilters();
+    if (index < 0 || !filters) return;
     views[index] = { name: views[index].name, ...filters };
-    if (!writeViews(views)) { controls.status.textContent = '浏览器存储不可用'; return; }
-    render(String(index));
+    if (!writeViews(views)) return;
+    render(name);
     controls.status.textContent = '已更新（搜索关键词不保存）';
   });
 
@@ -167,7 +222,9 @@
   };
   controls.share?.addEventListener('click', async () => {
     if (!sync()) return;
-    const view = readViews()[selectedIndex()];
+    const views = currentViewsIfFresh();
+    if (!views) return;
+    const view = selectedView(views);
     if (!view) return;
     const token = encode({ version: 1, view: { ...view, name: undefined } });
     if (!token) return;
@@ -193,12 +250,26 @@
 
   controls.remove.addEventListener('click', () => {
     if (!sync()) return;
-    const index = selectedIndex(), views = readViews();
-    if (!views[index]) return;
+    const views = currentViewsIfFresh();
+    if (!views) return;
+    const name = controls.list.value, index = views.findIndex(view => view.name === name);
+    if (index < 0) return;
     views.splice(index, 1);
-    if (!writeViews(views)) { controls.status.textContent = '浏览器存储不可用'; return; }
+    if (!writeViews(views)) return;
     render();
     controls.status.textContent = '已删除';
+  });
+
+  window.addEventListener?.('storage', event => {
+    const next = currentUser();
+    if (owner !== next) { sync(); return; }
+    if (!owner || (event?.key !== null && event?.key !== KEY_PREFIX + owner)) return;
+    const selected = controls.list.value;
+    const retained = render(selected);
+    if (!savedStorageReadable) return;
+    controls.status.textContent = selected && !retained
+      ? '所选视图已在其他标签页删除；列表已同步，请重新选择'
+      : '已同步其他标签页的筛选视图变更';
   });
 
   window.SubHubNodeSavedViews = Object.freeze({

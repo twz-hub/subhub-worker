@@ -492,15 +492,16 @@
     <details class="node-view-library">
       <summary>保存与复用筛选视图<span>将常用筛选保存在当前浏览器</span></summary>
       <div class="node-saved-views" aria-label="保存的筛选视图">
-      <label class="filter-field"><span>筛选视图</span><select class="input" id="savedNodeViews" aria-label="选择筛选视图"><option value="">选择已保存视图</option></select></label>
-      <label class="filter-field"><span>视图名称</span><input class="input" id="savedNodeViewName" type="text" maxlength="40" autocomplete="off" placeholder="输入名称"></label>
+      <label class="filter-field"><span>筛选视图</span><select class="input" id="savedNodeViews" aria-label="选择筛选视图" disabled><option value="">选择已保存视图</option></select></label>
+      <label class="filter-field"><span>视图名称</span><input class="input" id="savedNodeViewName" type="text" maxlength="40" autocomplete="off" placeholder="输入名称" disabled></label>
       <div class="node-saved-actions">
-        <button class="btn btn-ghost btn-sm" id="btnSaveNodeView" type="button">保存当前筛选</button>
+        <button class="btn btn-ghost btn-sm" id="btnSaveNodeView" type="button" disabled>保存当前筛选</button>
         <button class="btn btn-ghost btn-sm" id="btnApplyNodeView" type="button" disabled>应用</button>
         <button class="btn btn-ghost btn-sm" id="btnUpdateNodeView" type="button" disabled>更新</button>
         <button class="btn btn-ghost btn-sm" id="btnShareNodeView" type="button" disabled aria-describedby="savedNodeViewStatus">分享</button>
         <button class="icon-btn" id="btnDeleteNodeView" type="button" title="删除筛选视图" aria-label="删除筛选视图" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg></button>
-        <span class="muted" id="savedNodeViewStatus" role="status" aria-live="polite"></span>
+        <button class="btn btn-ghost btn-sm" id="retrySavedNodeViews" type="button" aria-describedby="savedNodeViewStatus" hidden>重试加载保存视图</button>
+        <span class="muted" id="savedNodeViewStatus" role="status" aria-live="polite">进入节点页后按需加载保存视图。</span>
       </div>
       </div>
     </details>
@@ -655,7 +656,7 @@
       <div id="subSourceList" class="sub-source-list" aria-live="polite"><div class="empty-mini">正在加载订阅源...</div></div>
       <div id="sourceSyncStatusMount">
         <button id="sourceSyncStatusLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="sourceSyncStatusMount" aria-describedby="sourceSyncStatusLoadStatus">加载云端同步状态</button>
-        <span id="sourceSyncStatusLoadStatus" role="status" aria-live="polite">点击后读取状态；可见且在线时每 60 秒更新，可暂停，不会触发来源同步。</span>
+        <span id="sourceSyncStatusLoadStatus" role="status" aria-live="polite">只读状态按需加载；预演工具需在面板内另行加载。</span>
       </div>
     </div>
   </section>
@@ -1188,7 +1189,6 @@
 <script defer src="/node-quality.js"></script>
 <script defer src="/account-security.js"></script>
 <script defer src="/self-security.js"></script>
-<script defer src="/node-saved-views.js"></script>
 <script defer src="/node-workspace.js"></script>
 <script defer src="/keyboard-shortcuts.js"></script>
 <script defer src="/panel-preferences.js"></script>

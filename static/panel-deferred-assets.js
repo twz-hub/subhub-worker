@@ -29,6 +29,7 @@
     signedLinks: { mount: 'signedLinksMount', button: 'signedLinksLoad', label: '按需加载签名链接管理', script: 'signed-links', style: 'signed-links' },
     healthAlertRules: { mount: 'healthAlertRulesMount', button: 'healthAlertRulesLoad', label: '按需加载健康告警规则', script: 'health-alert-rules', style: 'health-alert-rules' },
     sourceSyncStatus: { mount: 'sourceSyncStatusMount', button: 'sourceSyncStatusLoad', label: '加载云端同步状态', script: 'source-sync-status', style: 'source-sync-status' },
+    sourceSlaPreview: { script: 'panel-source-sla', style: 'panel-source-sla' },
     healthTrends: { mount: 'healthTrendsMount', button: 'healthTrendsLoad', label: '加载保留健康趋势', script: 'health-trends-api', style: 'health-trends-api' },
     regions: { mount: 'panelRegionsMount', button: 'panelRegionsLoad', label: '查看地区分布', script: 'panel-regions', style: 'panel-regions' },
     weeklyReport: { mount: 'panelWeeklyReportMount', button: 'panelWeeklyReportLoad', label: '生成本地健康周报', script: 'panel-weekly-report', style: 'panel-weekly-report' },
@@ -37,6 +38,7 @@
     subscriptionTraffic: { mount: 'panelSubscriptionTrafficMount', button: 'panelSubscriptionTrafficLoad', label: '查看订阅流量图表', script: 'panel-subscription-traffic', style: 'panel-subscription-traffic' },
     settingsBackup: { mount: 'panelSettingsBackupMount', button: 'panelSettingsBackupLoad', label: '打开设置本地备份', script: 'panel-settings-backup', style: 'panel-settings-backup' },
     nodeFavorites: { mount: 'nodeFavoritesMount', button: 'nodeFavoritesLoad', label: '打开节点收藏夹', script: 'node-favorites', style: 'node-favorites' },
+    nodeSavedViews: { script: 'node-saved-views', failureStatus: 'savedNodeViewStatus', retryButton: 'retrySavedNodeViews', successFocus: 'savedNodeViews' },
     subscriptionTools: { mount: '', button: '', label: '订阅来源工具', script: 'subscription-tools', style: 'subscription-tools' },
     onboardingStats: { mount: '', button: '', label: '首次使用引导统计', script: 'panel-onboarding-stats', style: 'panel-onboarding-stats' },
     syncTimeline: { mount: 'panelSyncTimelineMount', button: 'panelSyncTimelineLoad', label: '查看同步日志时间线', script: 'panel-sync-timeline', style: 'panel-sync-timeline' },
@@ -189,7 +191,7 @@
     }
     if (record.loaded) return true;
     try {
-      await loadStyle(record);
+      if (record.definition.style) await loadStyle(record);
       await loadScript(record);
       record.loaded = true;
       return true;
@@ -199,9 +201,41 @@
   }
 
   async function loadPage(page, ready) {
-    const modules = page === 'import' ? ['importTemplates', 'sourceCards'] : page === 'settings' ? ['settingsBrowser'] : [];
+    const modules = page === 'nodes' ? ['nodeSavedViews'] : page === 'import' ? ['importTemplates', 'sourceCards'] : page === 'settings' ? ['settingsBrowser'] : [];
+    for (const name of modules) {
+      const definition = definitions[name];
+      if (!definition.retryButton) continue;
+      const button = document.getElementById(definition.retryButton);
+      if (!button) continue;
+      button.onclick = () => {
+        if (button.disabled) return;
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+        const status = document.getElementById(definition.failureStatus);
+        if (status) status.textContent = '正在重试加载保存视图…';
+        return loadPage(page, ready).finally(() => {
+          button.disabled = false;
+          button.removeAttribute('aria-busy');
+        });
+      };
+    }
     await Promise.all(modules.map(async name => {
-      if (await loadAsset(name)) ready(name);
+      const definition = definitions[name];
+      if (await loadAsset(name)) {
+        const button = definition.retryButton && document.getElementById(definition.retryButton);
+        const focusTarget = button && document.activeElement === button && definition.successFocus
+          ? document.getElementById(definition.successFocus) : null;
+        if (button) button.hidden = true;
+        const status = definition.failureStatus && document.getElementById(definition.failureStatus);
+        if (status) status.textContent = '筛选视图已加载。';
+        ready(name);
+        focusTarget?.focus?.({ preventScroll: true });
+      } else if (definition.failureStatus) {
+        const status = document.getElementById(definition.failureStatus);
+        const button = definition.retryButton && document.getElementById(definition.retryButton);
+        if (status) status.textContent = '筛选视图加载失败；可在此重试，未发出 API 请求。';
+        if (button) button.hidden = false;
+      }
     }));
   }
 

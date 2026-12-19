@@ -40,6 +40,10 @@
   let pollMessage = null;
   let pause = null;
   let visibilityObserver = null;
+  let previewButton = null;
+  let previewMessage = null;
+  let previewHost = null;
+  let previewRequest = 0;
 
   function visible() {
     return !!root && document.visibilityState !== 'hidden' &&
@@ -86,6 +90,8 @@
 
   function resume() {
     if (!authorized() || ownerEpoch !== epoch()) { clear(); return; }
+    globalThis.SubHubPanelSourceSla?.sync();
+    if (previewButton) previewButton.disabled = false;
     schedule();
   }
 
@@ -250,6 +256,59 @@
     return owner.promise;
   }
 
+  async function loadSlaPreview() {
+    if (!authorized() || !previewButton || previewButton.disabled) return false;
+    const token = ++previewRequest;
+    const owner = epoch();
+    const transferFocus = document.activeElement === previewButton;
+    previewButton.disabled = true;
+    previewButton.setAttribute('aria-busy', 'true');
+    previewMessage.textContent = '正在按需加载门槛预演工具；此步骤不会读取证据或触发同步。';
+    try {
+      const loaded = await globalThis.SubHubPanelDeferredAssets?.loadAsset('sourceSlaPreview');
+      if (!loaded || !globalThis.SubHubPanelSourceSla?.bind || !globalThis.SubHubPanelSourceSla?.mount) throw new Error('preview_unavailable');
+      if (token !== previewRequest || !authorized() || epoch() !== owner || !root || !previewHost?.parentNode) return false;
+      globalThis.SubHubPanelSourceSla.bind(dependencies);
+      const mounted = globalThis.SubHubPanelSourceSla.mount(previewHost);
+      if (!mounted) throw new Error('preview_unavailable');
+      if (transferFocus && document.activeElement === previewButton) {
+        previewHost.querySelector?.('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')?.focus?.({ preventScroll: true });
+      }
+      previewButton.remove();
+      previewMessage.remove();
+      previewButton = null;
+      previewMessage = null;
+      return true;
+    } catch {
+      if (token === previewRequest && authorized()) {
+        previewButton.disabled = false;
+        previewButton.setAttribute('aria-busy', 'false');
+        previewMessage.textContent = '门槛预演工具加载失败；检查网络后可手动重试。尚未读取累计证据。';
+      }
+      return false;
+    } finally {
+      if (token === previewRequest && previewButton) previewButton.setAttribute('aria-busy', 'false');
+    }
+  }
+
+  function mountSlaPreviewAction() {
+    const section = element('div', 'source-sync-status-preview');
+    previewButton = element('button', 'btn btn-ghost btn-sm', '加载同步证据门槛预演台');
+    previewButton.type = 'button';
+    previewButton.disabled = !authorized();
+    previewButton.setAttribute('aria-controls', 'sourceSyncStatusPreviewMount');
+    previewButton.setAttribute('aria-describedby', 'sourceSyncStatusPreviewStatus');
+    previewButton.addEventListener('click', loadSlaPreview);
+    previewMessage = element('p', 'source-sync-status-message', '手动预演不保存门槛、不触发来源同步；点击后才加载工具。');
+    previewMessage.id = 'sourceSyncStatusPreviewStatus';
+    previewMessage.setAttribute('role', 'status');
+    previewMessage.setAttribute('aria-live', 'polite');
+    previewHost = element('div', 'source-sync-status-preview-mount');
+    previewHost.id = 'sourceSyncStatusPreviewMount';
+    section.append(previewButton, previewMessage, previewHost);
+    root.appendChild(section);
+  }
+
   function update(nextSources, options = {}) {
     const nextEpoch = epoch();
     if (!authorized()) { clear(); return Promise.resolve(false); }
@@ -258,12 +317,15 @@
       ownerEpoch = nextEpoch;
     }
     sources = Array.isArray(nextSources) ? nextSources.slice(0, MAX_SOURCES) : [];
+    globalThis.SubHubPanelSourceSla?.sync();
     render();
     return refresh(options.force === true);
   }
 
   function clear() {
     cancelTimer();
+    previewRequest++;
+    globalThis.SubHubPanelSourceSla?.clear();
     failures = 0;
     autoEnabled = true;
     requestSequence++;
@@ -282,6 +344,13 @@
       pause.setAttribute('aria-pressed', 'true');
     }
     if (pollMessage) pollMessage.textContent = '自动更新已停止，等待读取当前会话的来源。';
+    if (previewButton) {
+      previewButton.disabled = !authorized();
+      previewButton.setAttribute('aria-busy', 'false');
+    }
+    if (previewMessage) previewMessage.textContent = authorized()
+      ? '手动预演不保存门槛、不触发来源同步；点击后才加载工具。'
+      : '需要管理员登录以加载同步证据门槛预演台。';
   }
 
   function mount(parent, before = null) {
@@ -309,12 +378,14 @@
     pollMessage = element('p', 'source-sync-status-message');
     pollMessage.setAttribute('role', 'status');
     root.append(heading, status, list, pollMessage);
+    mountSlaPreviewAction();
     if (before && before.parentNode === parent && typeof parent.insertBefore === 'function') parent.insertBefore(root, before);
     else parent.appendChild(root);
     const page = root.closest?.('.page');
-    if (page && typeof MutationObserver === 'function') {
+    if (typeof MutationObserver === 'function') {
       visibilityObserver = new MutationObserver(resume);
-      visibilityObserver.observe(page, { attributes: true, attributeFilter: ['hidden'] });
+      if (page) visibilityObserver.observe(page, { attributes: true, attributeFilter: ['hidden'] });
+      if (document.body) visibilityObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
     }
     if (authorized()) refresh(); else clear();
     return root;

@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const loader = readFileSync(new URL('../static/panel-deferred-assets.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const sourceSync = readFileSync(new URL('../static/source-sync-status.js', import.meta.url), 'utf8');
 
 class Element {
   children = [];
@@ -16,19 +17,24 @@ class Element {
   textContent = '';
   isConnected = true;
   parentNode = null;
+  onclick = null;
+  focused = false;
   appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
   addEventListener(name, handler) { this.events[name] = handler; }
   setAttribute(name, value) { this.attributes[name] = value; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  focus() { this.focused = true; }
   remove() {
     this.isConnected = false;
     if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this);
   }
-  click() { this.events.click?.(); }
+  click() { return this.onclick?.() ?? this.events.click?.(); }
 }
 
 function fixture({ failOnce = false } = {}) {
   const document = { head: new Element(), elements: new Map(), resources: [], failOnce };
   for (const [name, buttonId, statusId, parentId] of [
+    ['nodeSavedViews', '', 'savedNodeViewStatus', ''],
     ['panelLayout', 'panelLayoutLoad', 'panelLayoutLoadStatus', 'panelLayoutMount'],
     ['observations', 'panelObservationsLoad', 'panelObservationsLoadStatus', 'panelObservationsMount'],
     ['signedLinks', 'signedLinksLoad', 'signedLinksLoadStatus', 'signedLinksMount'],
@@ -42,6 +48,13 @@ function fixture({ failOnce = false } = {}) {
     document.elements.set(buttonId, button); document.elements.set(statusId, status); document.elements.set(parentId, parent);
     parent.appendChild(button); parent.appendChild(status);
   }
+  const retryButton = new Element();
+  retryButton.id = 'retrySavedNodeViews';
+  retryButton.hidden = true;
+  document.elements.set(retryButton.id, retryButton);
+  const savedViews = new Element();
+  savedViews.id = 'savedNodeViews';
+  document.elements.set(savedViews.id, savedViews);
   document.createElement = tag => new Element(tag);
   document.getElementById = id => document.elements.get(id) || null;
   document.querySelector = selector => {
@@ -61,7 +74,7 @@ function fixture({ failOnce = false } = {}) {
 }
 
 test('new feature assets are absent from eager HTML and exposed as accessible explicit actions', () => {
-  for (const file of ['panel-observations', 'signed-links', 'health-alert-rules', 'source-sync-status', 'health-trends-api', 'panel-dashboard-v2', 'node-compare-v2', 'panel-share-page-v2', 'panel-shortcuts-v2', 'panel-keyboard-macros', 'panel-offline']) {
+  for (const file of ['panel-observations', 'signed-links', 'health-alert-rules', 'source-sync-status', 'panel-source-sla', 'health-trends-api', 'panel-dashboard-v2', 'node-compare-v2', 'panel-share-page-v2', 'panel-shortcuts-v2', 'panel-keyboard-macros', 'panel-offline']) {
     assert.doesNotMatch(html, new RegExp(`<script[^>]+src="/${file}\\.js"`));
     assert.doesNotMatch(html, new RegExp(`<link[^>]+href="/${file}\\.css"`));
   }
@@ -83,6 +96,57 @@ test('dashboard analytics and import-preview helpers stay outside the eager appl
   const view = fixture();
   assert.equal(await view.api.loadAsset('healthAnalytics'), true);
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/health-analytics.css', '/health-analytics.js']);
+});
+
+test('saved node views load without styles only when entering the node workspace', async () => {
+  const view = fixture();
+  const ready = [];
+  assert.doesNotMatch(html, /<script[^>]+src="\/node-saved-views\.js"/);
+  assert.match(app, /name === 'nodeSavedViews'\)[\s\S]*?SubHubNodeSavedViews\?\.bind\(/);
+  await view.api.loadPage('nodes', name => ready.push(name));
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/node-saved-views.js']);
+  assert.deepEqual(ready, ['nodeSavedViews']);
+  assert.equal(view.document.getElementById('retrySavedNodeViews').hidden, true);
+});
+
+test('failed node-view loading offers an accessible in-place retry without leaving the node page', async () => {
+  const view = fixture({ failOnce: true });
+  const status = view.document.getElementById('savedNodeViewStatus');
+  const retry = view.document.getElementById('retrySavedNodeViews');
+  const savedViews = view.document.getElementById('savedNodeViews');
+  const ready = [];
+  assert.match(html, /id="retrySavedNodeViews"[^>]+aria-describedby="savedNodeViewStatus"[^>]+hidden/);
+  await view.api.loadPage('nodes', name => ready.push(name));
+  assert.equal(retry.hidden, false);
+  assert.match(status.textContent, /可在此重试/);
+  assert.deepEqual(ready, []);
+  view.document.activeElement = retry;
+  const retryRequest = retry.click();
+  assert.equal(retry.disabled, true);
+  assert.equal(retry.attributes['aria-busy'], 'true');
+  assert.match(status.textContent, /正在重试/);
+  await retryRequest;
+  assert.deepEqual(ready, ['nodeSavedViews']);
+  assert.equal(retry.hidden, true);
+  assert.equal(retry.disabled, false);
+  assert.equal(retry.attributes['aria-busy'], undefined);
+  assert.equal(savedViews.focused, true);
+  assert.equal(status.textContent, '筛选视图已加载。');
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/node-saved-views.js', '/node-saved-views.js',
+  ]);
+});
+
+test('source evidence preview assets remain deferred until an explicit administrator action', async () => {
+  assert.doesNotMatch(app, /SubHubPanelSourceSla/);
+  assert.match(loader, /sourceSlaPreview:\s*\{\s*script:\s*'panel-source-sla',\s*style:\s*'panel-source-sla'\s*\}/);
+  assert.match(sourceSync, /loadAsset\('sourceSlaPreview'\)/);
+  assert.match(sourceSync, /加载同步证据门槛预演台/);
+  const view = fixture();
+  assert.equal(await view.api.loadAsset('sourceSlaPreview'), true);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/panel-source-sla.css', '/panel-source-sla.js',
+  ]);
 });
 
 test('personal workspace and download assets can be loaded on demand without eager HTML requests', async () => {
