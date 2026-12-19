@@ -4,18 +4,21 @@ import { HEALTH_ALERT_INBOX_LIMITS, queryHealthAlertInbox, readHealthAlertInbox,
   recordHealthAlertInboxEvaluation, updateHealthAlertInbox } from '../src/health-alert-inbox';
 
 const now = Date.parse('2026-12-18T12:00:00.000Z');
+const ruleIdForCode = (code: string) => code === 'HEALTH_SUCCESS_RATE_LOW' ? 'low-rate' :
+  code === 'HEALTH_SUCCESS_RATE_DECLINING' ? 'declining-rate' : 'latency';
 const active = (code = 'HEALTH_SUCCESS_RATE_LOW', matchedNodes = 2) => ({ code, matchedNodes,
   ruleId: 'private-rule-id', nodeIds: ['PRIVATE_NODE'], evidence: { host: 'private.invalid' } });
 const report = (entries: unknown[] = [active()], notifications: string[] = ['HEALTH_SUCCESS_RATE_LOW'],
-  evaluations?: Array<{ code: string; incidentStatus: string }>) => ({
-  enabled: true, active: entries, notifications,
-  evaluations: evaluations ?? [
-    ...entries.map((entry: any) => ({ code: entry.code, incidentStatus: 'ongoing' })),
+  evaluations?: Array<{ ruleId?: string; code: string; incidentStatus: string }>,
+  policyResets: Array<{ ruleId: string; code: string; reason: string }> = []) => ({
+  enabled: true, active: entries, notifications, policyResets,
+  evaluations: evaluations?.map(entry => ({ ...entry, ruleId: entry.ruleId ?? ruleIdForCode(entry.code) })) ?? [
+    ...entries.map((entry: any) => ({ ruleId: ruleIdForCode(entry.code), code: entry.code, incidentStatus: 'ongoing' })),
     ...notifications.flatMap(code => code === 'HEALTH_SUCCESS_RATE_RECOVERED'
       ? ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_SUCCESS_RATE_DECLINING']
       : code === 'HEALTH_LATENCY_RECOVERED' ? ['HEALTH_LATENCY_HIGH'] : [])
       .filter(code => !entries.some((entry: any) => entry.code === code))
-      .map(code => ({ code, incidentStatus: 'recovered' })),
+      .map(code => ({ ruleId: ruleIdForCode(code), code, incidentStatus: 'recovered' })),
   ],
   privateDiagnostic: 'PRIVATE_DIAGNOSTIC',
 });
@@ -63,12 +66,95 @@ test('a recovery code closes only its recovered rule when a sibling rule awaits 
     report([active(), active('HEALTH_SUCCESS_RATE_DECLINING', 1)]), now).state;
   const evaluated = recordHealthAlertInboxEvaluation(opened,
     report([], ['HEALTH_SUCCESS_RATE_RECOVERED'], [
-      { code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'recovered' },
-      { code: 'HEALTH_SUCCESS_RATE_DECLINING', incidentStatus: 'recovery_pending' },
+      { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'recovered' },
+      { ruleId: 'declining-rate', code: 'HEALTH_SUCCESS_RATE_DECLINING', incidentStatus: 'recovery_pending' },
     ]), now + 1);
   assert.deepEqual(evaluated.state.entries.map(entry => [entry.code, entry.status]), [
     ['HEALTH_SUCCESS_RATE_LOW', 'recovered'], ['HEALTH_SUCCESS_RATE_DECLINING', 'open'],
   ]);
+});
+
+test('removed, changed and globally disabled policies close incidents without false recovery', () => {
+  const opened = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  for (const reason of ['rule_removed', 'rule_changed', 'alerts_disabled']) {
+    const closed = recordHealthAlertInboxEvaluation(opened, report([], [], [], [
+      { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason },
+    ]), now + 1);
+    assert.equal(closed.state.entries[0].status, 'policy_changed', reason);
+    assert.equal(closed.state.entries[0].policyChangedAt, now + 1);
+    assert.deepEqual(closed.state.entries[0].policyChanges, [{ ruleId: 'low-rate', reason }]);
+    assert.equal(closed.state.entries[0].audit.at(-1)?.action, 'policy_changed');
+    assert.deepEqual(closed.state.entries[0].audit.at(-1), { action: 'policy_changed', at: now + 1, actor: 'system' });
+    assert.equal(closed.state.entries[0].recoveredAt, null);
+  }
+  const disabledEvaluation = recordHealthAlertInboxEvaluation(opened, report([], [], [], [
+    { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'alerts_disabled' },
+  ]), now + 2);
+  const reenabled = recordHealthAlertInboxEvaluation(disabledEvaluation.state, report([active()], [], [
+    { code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'opened' },
+  ]), now + 3);
+  assert.equal(reenabled.state.sequence, 2);
+  assert.deepEqual(reenabled.state.entries.map(entry => [entry.id, entry.status]), [[1, 'policy_changed'], [2, 'open']]);
+});
+
+test('a same-code sibling still in progress keeps its shared inbox incident open', () => {
+  const opened = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const ongoingSibling = recordHealthAlertInboxEvaluation(opened, report([], [], [
+    { ruleId: 'sibling-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'recovery_pending' },
+  ], [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_removed' }]), now + 1);
+  assert.equal(ongoingSibling.state.entries[0].status, 'open');
+  assert.equal(ongoingSibling.state.entries[0].policyChangedAt, null);
+  const noSupport = recordHealthAlertInboxEvaluation(ongoingSibling.state, report([], ['HEALTH_SUCCESS_RATE_RECOVERED'], [
+    { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'recovered' },
+  ]), now + 2);
+  assert.equal(noSupport.state.entries[0].status, 'recovered');
+  const reset = recordHealthAlertInboxEvaluation(opened, report([], [], [
+    { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'recovered' },
+  ], [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_changed' }]), now + 1);
+  assert.equal(reset.state.entries[0].status, 'policy_changed');
+  const changedWhileActive = recordHealthAlertInboxEvaluation(opened, report([active()], [], [
+    { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'opened' },
+  ], [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_changed' }]), now + 1);
+  assert.deepEqual(changedWhileActive.state.entries.map(entry => [entry.id, entry.status]), [
+    [1, 'policy_changed'], [2, 'open'],
+  ]);
+});
+
+test('policy reset closes persist every bounded rule cause and malformed cause ledgers fail closed', () => {
+  const opened = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const reset = recordHealthAlertInboxEvaluation(opened, report([], [], [], [
+    { ruleId: 'first-rule', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_removed' },
+    { ruleId: 'second-rule', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_changed' },
+  ]), now + 1);
+  assert.deepEqual(reset.state.entries[0].policyChanges, [
+    { ruleId: 'first-rule', reason: 'rule_removed' }, { ruleId: 'second-rule', reason: 'rule_changed' },
+  ]);
+  const malformed = { ...reset.state, entries: [{ ...reset.state.entries[0], policyChanges: [
+    { ruleId: 'first-rule', reason: 'rule_removed' }, { ruleId: 'first-rule', reason: 'rule_changed' },
+  ] }] };
+  assert.equal(readHealthAlertInbox(malformed, now + 1).degraded, true);
+  const mismatchedAudit = { ...reset.state, entries: [{ ...reset.state.entries[0], audit: [
+    ...reset.state.entries[0].audit.slice(0, -1), { action: 'resolved', at: now + 1, actor: 'system' },
+  ] }] };
+  assert.equal(readHealthAlertInbox(mismatchedAudit, now + 1).degraded, true);
+});
+
+test('v1 inbox state migrates without losing entries and persists v2 on next evaluation', () => {
+  const current = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const legacyEntry = { ...current.entries[0] } as Record<string, unknown>;
+  delete legacyEntry.policyChangedAt;
+  delete legacyEntry.policyChanges;
+  const legacy = { version: 1, revision: current.revision, sequence: current.sequence, entries: [legacyEntry] };
+  const read = readHealthAlertInbox(legacy, now);
+  assert.equal(read.degraded, false);
+  assert.equal(read.migrated, true);
+  assert.equal(read.state.version, 2);
+  assert.equal(read.state.entries[0].policyChangedAt, null);
+  assert.deepEqual(read.state.entries[0].policyChanges, []);
+  const persisted = recordHealthAlertInboxEvaluation(legacy, report(), now + 1);
+  assert.equal(persisted.changed, true);
+  assert.equal(persisted.state.version, 2);
+  assert.equal(persisted.state.entries[0].occurrences, 2);
 });
 
 test('unknown codes, malformed active projections and backward time fail closed', () => {
@@ -76,7 +162,7 @@ test('unknown codes, malformed active projections and backward time fail closed'
   assert.throws(() => recordHealthAlertInboxEvaluation(undefined, report([{ ...active(), matchedNodes: 101 }]), now), /评估输入无效/);
   const state = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
   assert.throws(() => recordHealthAlertInboxEvaluation(state, report(), now - 1), /存储损坏/);
-  assert.equal(readHealthAlertInbox({ version: 2, revision: 0, sequence: 0, entries: [] }, now).degraded, true);
+  assert.equal(readHealthAlertInbox({ version: 3, revision: 0, sequence: 0, entries: [] }, now).degraded, true);
   assert.equal(readHealthAlertInbox(null, now).degraded, true);
   assert.equal(readHealthAlertInbox({ ...state, extra: 'bad' }, now).degraded, true);
   assert.equal(readHealthAlertInbox({ ...state, entries: [...state.entries, state.entries[0]] }, now).degraded, true);
@@ -144,5 +230,9 @@ test('corrupt or oversized inbox state is never repaired by an evaluation or an 
   assert.throws(() => recordHealthAlertInboxEvaluation(null, report(), now), /存储损坏/);
   assert.throws(() => updateHealthAlertInbox(null, { action: 'acknowledge', id: 1,
     expectedStateRevision: 0, expectedRevision: 1 }, now), /存储损坏/);
+  const policyChanged = recordHealthAlertInboxEvaluation(valid, report([], [], [], [
+    { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_removed' },
+  ]), now + 1).state;
+  assert.equal(readHealthAlertInbox({ ...policyChanged, entries: [{ ...policyChanged.entries[0], policyChanges: [] }] }, now + 1).degraded, true);
   assert.equal(HEALTH_ALERT_INBOX_LIMITS.incidents, 64);
 });

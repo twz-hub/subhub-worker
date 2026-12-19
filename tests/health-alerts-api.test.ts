@@ -25,6 +25,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   let healthReads = 0;
   let samples = [0, 0, 0];
   let latencies: Array<number | null> = [null, null, null];
+  let configValue = config;
   let state: HealthAlertState | undefined;
   let inboxState: unknown;
   let subscriptionState: unknown;
@@ -40,7 +41,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
         throw new Error('Unexpected query');
       },
       async all() {
-        if (sql === 'SELECT key, value FROM settings') return { results: [{ key: 'health_alert_rules', value: JSON.stringify(config) }] };
+        if (sql === 'SELECT key, value FROM settings') return { results: [{ key: 'health_alert_rules', value: JSON.stringify(configValue) }] };
         assert.match(sql, /^SELECT id,CASE WHEN length\(history\)/);
         healthReads++;
         if (!samples.length) return { results: [] };
@@ -98,6 +99,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   }), env);
   return { request, requestPath, env, reads: () => healthReads, statements, state: () => state, inboxState: () => inboxState, matchModes,
     setSamples(values: number[]) { samples = values; }, setLatencies(values: Array<number | null>) { latencies = values; },
+    setConfig(value: unknown) { configValue = value; },
     setInboxState(value: unknown) { inboxState = value; } };
 }
 
@@ -350,6 +352,42 @@ test('administrator can distinguish an empty alert page from confirmed recovery'
   assert.doesNotMatch(JSON.stringify([pending, recovered]), /PRIVATE|password|server|signature/);
   assert.equal(view.reads(), 3);
   assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
+});
+
+test('policy disable closes the old inbox incident and re-enable starts a distinct incident', async () => {
+  const view = fixture('admin');
+  const opened = await (await view.request()).json() as any;
+  assert.equal(opened.evaluations[0].incidentStatus, 'opened');
+  let page = await (await view.requestPath('/api/health/alerts/inbox')).json() as any;
+  assert.deepEqual(page.entries.map((entry: any) => [entry.id, entry.status]), [[1, 'open']]);
+
+  view.setConfig({ enabled: false, rules: [] });
+  const disabled = await (await view.request()).json() as any;
+  assert.deepEqual(disabled.policyResets, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'alerts_disabled' }]);
+  assert.deepEqual(disabled.notifications, []);
+  page = await (await view.requestPath('/api/health/alerts/inbox?status=policy_changed')).json() as any;
+  assert.deepEqual(page.entries.map((entry: any) => [entry.id, entry.status, entry.policyChangedAt]),
+    [[1, 'policy_changed', Date.parse(disabled.evaluatedAt)]]);
+  assert.deepEqual(page.entries[0].policyChanges, [{ ruleId: 'low-rate', reason: 'alerts_disabled' }]);
+  assert.deepEqual(page.entries[0].audit.at(-1), { action: 'policy_changed', at: Date.parse(disabled.evaluatedAt), actor: 'system' });
+
+  view.setConfig(validConfig);
+  const reenabled = await (await view.request()).json() as any;
+  assert.deepEqual(reenabled.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  page = await (await view.requestPath('/api/health/alerts/inbox')).json() as any;
+  assert.deepEqual(page.entries.map((entry: any) => [entry.id, entry.status]), [[2, 'open'], [1, 'policy_changed']]);
+});
+
+test('changing an active rule signature terminates its inbox event before opening the replacement', async () => {
+  const view = fixture('admin');
+  await view.request();
+  view.setConfig({ enabled: true, rules: [{ ...validConfig.rules[0], threshold: 70 }] });
+  const changed = await (await view.request()).json() as any;
+  assert.deepEqual(changed.policyResets, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_changed' }]);
+  assert.deepEqual(changed.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  const inbox = await (await view.requestPath('/api/health/alerts/inbox')).json() as any;
+  assert.deepEqual(inbox.entries.map((entry: any) => [entry.id, entry.status]), [[2, 'open'], [1, 'policy_changed']]);
+  assert.deepEqual(inbox.entries[1].policyChanges, [{ ruleId: 'low-rate', reason: 'rule_changed' }]);
 });
 
 test('enabled configuration requires persistent coordinator and invalid stored rules default disabled', async () => {

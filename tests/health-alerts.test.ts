@@ -166,6 +166,23 @@ test('suppression persists across restarts, is bounded and resets only on change
   assert.deepEqual(evaluateHealthAlerts({ enabled: false, rules: [] }, report(), first.state, now).state.rules, []);
 });
 
+test('active rule removal, signature changes and global disable emit explicit policy reset causes', () => {
+  const opened = evaluateHealthAlerts(config, report(), undefined, now);
+  const removed = evaluateHealthAlerts({ enabled: true, rules: [] }, report(), opened.state, now + 1);
+  assert.deepEqual(removed.report.policyResets, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_removed' }]);
+  assert.deepEqual(removed.report.notifications, []);
+
+  const changed = evaluateHealthAlerts({ enabled: true, rules: [{ ...rule, threshold: 70 }] }, report(), opened.state, now + 2);
+  assert.deepEqual(changed.report.policyResets, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_changed' }]);
+  assert.equal(changed.report.evaluations[0].incidentResetByRuleChange, true);
+  assert.deepEqual(changed.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+
+  const disabled = evaluateHealthAlerts({ enabled: false, rules: [] }, report(), opened.state, now + 3);
+  assert.deepEqual(disabled.report.policyResets, [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'alerts_disabled' }]);
+  assert.deepEqual(disabled.report.evaluations, []);
+  assert.deepEqual(disabled.report.notifications, []);
+});
+
 test('suppression end counts only matched evidence and includes the exact 24-hour freshness boundary', () => {
   const trends = report();
   const measured = trends.nodes[0];

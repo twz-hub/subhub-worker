@@ -2067,7 +2067,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
           await ctx.storage.transaction(async transaction => {
             const inbox = recordHealthAlertInboxEvaluation(await transaction.get(HEALTH_ALERT_INBOX), result.report);
             const writes: Record<string, unknown> = { 'health-alerts': result.state };
-            if (inbox.changed) writes[HEALTH_ALERT_INBOX] = inbox.state;
+            if (inbox.changed || inbox.migrated) writes[HEALTH_ALERT_INBOX] = inbox.state;
             await transaction.put(writes);
           });
           this.healthAlerts = result.state;
