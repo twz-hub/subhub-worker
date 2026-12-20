@@ -35,6 +35,16 @@
 .panel-sub-health-trend-export > span { margin-inline-end: .25rem; font-weight: 600; }
 .panel-sub-health-trend-export button { min-height: 44px; }
 .panel-sub-health-trend-export button:disabled { cursor: not-allowed; opacity: .6; }
+.panel-sub-health-retention { margin-block-start: 1rem; padding: .75rem; border: 1px solid var(--border, #94a3b8); border-radius: .65rem; min-width: 0; }
+.panel-sub-health-retention > summary { min-height: 44px; align-content: center; cursor: pointer; font-weight: 600; }
+.panel-sub-health-retention > summary:focus-visible { outline: 3px solid var(--accent, #2563eb); outline-offset: 3px; }
+.panel-sub-health-retention-field { display: grid; gap: .35rem; max-width: 24rem; margin-block: .75rem; color: var(--text-dim); }
+.panel-sub-health-retention-field select { width: 100%; min-width: 0; min-height: 44px; padding: .4rem .55rem; border: 1px solid var(--border, #94a3b8); border-radius: .4rem; background: var(--surface, transparent); color: inherit; }
+.panel-sub-health-retention-controls { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.panel-sub-health-retention-controls button { flex: 1 1 10rem; min-width: 0; min-height: 44px; }
+.panel-sub-health-retention-field select:focus-visible, .panel-sub-health-retention-controls button:focus-visible { outline: 3px solid var(--accent, #2563eb); outline-offset: 2px; }
+.panel-sub-health-retention-controls button:disabled { cursor: not-allowed; opacity: .6; }
+.panel-sub-health-retention-status { min-height: 1.5em; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .panel-sub-health-calendar { margin-block: 1rem; padding: .75rem; border: 1px solid var(--border, #94a3b8); border-radius: .75rem; }
 .panel-sub-health-calendar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(3.25rem, 1fr)); gap: .35rem; }
 .panel-sub-health-calendar-day { min-height: 44px; border: 1px solid var(--border, #94a3b8); border-radius: .4rem; background: var(--surface, transparent); color: inherit; cursor: pointer; }

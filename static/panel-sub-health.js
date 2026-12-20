@@ -5,9 +5,10 @@
   const MAX_DATE = 8640000000000000;
   const TREND_STORAGE_PREFIX = 'subhub_panel_sub_health_trend_v1:';
   const TREND_SAMPLE_LIMIT = 12;
+  const TREND_RETENTION_OPTIONS = [3, 6, 12];
   const TREND_ARCHIVE_LIMIT = 2048;
   let dependencies = {}, root = null, body = null, selectedSources = new Set(), batchBusy = false, batchMessage = '';
-  let trendOwner = null, trendEpoch = null, trendRaw = null, trendSamples = [], trendLoaded = false, trendIssue = '';
+  let trendOwner = null, trendEpoch = null, trendRaw = null, trendSamples = [], trendRetentionLimit = TREND_SAMPLE_LIMIT, trendLoaded = false, trendIssue = '';
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
@@ -33,8 +34,12 @@
     } catch { return null; }
   }
   function normalizeTrendArchive(value) {
-    if (!record(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, 'version') || !Object.hasOwn(value, 'samples') ||
-      value.version !== 1 || !Array.isArray(value.samples) || value.samples.length > TREND_SAMPLE_LIMIT) return null;
+    if (!record(value) || !Object.hasOwn(value, 'version') || !Object.hasOwn(value, 'samples') || value.version !== 1 ||
+      !Array.isArray(value.samples)) return null;
+    const hasRetentionLimit = Object.hasOwn(value, 'retentionLimit');
+    if (Object.keys(value).length !== (hasRetentionLimit ? 3 : 2) || (hasRetentionLimit && !TREND_RETENTION_OPTIONS.includes(value.retentionLimit))) return null;
+    const retentionLimit = hasRetentionLimit ? value.retentionLimit : TREND_SAMPLE_LIMIT;
+    if (value.samples.length > retentionLimit) return null;
     let previousAt = -1;
     const samples = [];
     for (const sample of value.samples) {
@@ -45,11 +50,15 @@
       previousAt = sample.at;
       samples.push({ at: sample.at, score: sample.score, rated: sample.rated, total: sample.total });
     }
-    return { version: 1, samples };
+    return { version: 1, retentionLimit, samples };
+  }
+  function serializeTrendArchive(samples, retentionLimit) {
+    return JSON.stringify({ version: 1, retentionLimit, samples });
   }
   function resetTrendArchive() {
     trendOwner = trendEpoch = trendRaw = null;
     trendSamples = [];
+    trendRetentionLimit = TREND_SAMPLE_LIMIT;
     trendLoaded = false;
     trendIssue = '';
   }
@@ -72,6 +81,7 @@
     trendRaw = raw;
     trendLoaded = true;
     trendSamples = [];
+    trendRetentionLimit = TREND_SAMPLE_LIMIT;
     trendIssue = '';
     if (raw === null) return true;
     if (typeof raw !== 'string' || raw.length > TREND_ARCHIVE_LIMIT) { trendIssue = 'damaged'; return false; }
@@ -79,6 +89,7 @@
       const normalized = normalizeTrendArchive(JSON.parse(raw));
       if (!normalized) { trendIssue = 'damaged'; return false; }
       trendSamples = normalized.samples;
+      trendRetentionLimit = normalized.retentionLimit;
       return true;
     } catch { trendIssue = 'damaged'; return false; }
   }
@@ -110,8 +121,9 @@
     if (previous && now <= previous.at) return { ok: false, reason: 'clock' };
     const data = aggregate(Array.isArray(subscriptions) ? subscriptions : [], now);
     const sample = { at: now, score: data.average, rated: data.rated, total: data.total };
-    const samples = [...trendSamples, sample].slice(-TREND_SAMPLE_LIMIT);
-    const serialized = JSON.stringify({ version: 1, samples });
+    const samples = [...trendSamples, sample].slice(-trendRetentionLimit);
+    const removed = Math.max(0, trendSamples.length + 1 - samples.length);
+    const serialized = serializeTrendArchive(samples, trendRetentionLimit);
     if (serialized.length > TREND_ARCHIVE_LIMIT) return { ok: false, reason: 'size' };
     try {
       storage.setItem(key, serialized);
@@ -124,7 +136,45 @@
     trendSamples = samples;
     trendLoaded = true;
     trendIssue = '';
-    return { ok: true, sample };
+    return { ok: true, sample, removed };
+  }
+  function applyTrendRetention(retentionLimit, expectedOwner = trendOwner, expectedEpoch = trendEpoch) {
+    if (!TREND_RETENTION_OPTIONS.includes(retentionLimit)) return { ok: false, reason: 'limit' };
+    const owner = currentTrendOwner();
+    const epoch = dependencies.epoch?.();
+    if (dependencies.authorized?.() !== true || !owner || owner !== expectedOwner || epoch !== expectedEpoch ||
+      trendOwner !== expectedOwner || trendEpoch !== expectedEpoch || !trendLoaded) {
+      loadTrendArchive();
+      return { ok: false, reason: 'owner' };
+    }
+    if (trendIssue) return { ok: false, reason: trendIssue };
+    const storage = trendStorage();
+    if (!storage) return { ok: false, reason: 'unavailable' };
+    const key = TREND_STORAGE_PREFIX + encodeURIComponent(owner);
+    let currentRaw;
+    try { currentRaw = storage.getItem(key); }
+    catch { return { ok: false, reason: 'unavailable' }; }
+    if (currentRaw !== trendRaw) {
+      loadTrendArchive();
+      return { ok: false, reason: 'conflict' };
+    }
+    const removed = Math.max(0, trendSamples.length - retentionLimit);
+    const samples = trendSamples.slice(-retentionLimit);
+    const serialized = serializeTrendArchive(samples, retentionLimit);
+    if (serialized.length > TREND_ARCHIVE_LIMIT) return { ok: false, reason: 'size' };
+    try {
+      storage.setItem(key, serialized);
+      if (storage.getItem(key) !== serialized) {
+        loadTrendArchive();
+        return { ok: false, reason: 'conflict' };
+      }
+    } catch { return { ok: false, reason: 'unavailable' }; }
+    trendRaw = serialized;
+    trendSamples = samples;
+    trendRetentionLimit = retentionLimit;
+    trendLoaded = true;
+    trendIssue = '';
+    return { ok: true, retentionLimit, removed, sampleCount: samples.length, size: serialized.length };
   }
   function compareTrendSamples(samples, baselineIndex, laterIndex) {
     if (!Array.isArray(samples) || samples.length > TREND_SAMPLE_LIMIT || !Number.isSafeInteger(baselineIndex) ||
@@ -290,6 +340,109 @@
     const exportCsv = create('button', text('下载 CSV', 'Download CSV'), 'btn btn-ghost'); exportCsv.type = 'button';
     const exportJson = create('button', text('下载 JSON', 'Download JSON'), 'btn btn-ghost'); exportJson.type = 'button';
     exportCsv.setAttribute('aria-describedby', feedback.id); exportJson.setAttribute('aria-describedby', feedback.id);
+    const retention = create('details', undefined, 'panel-sub-health-retention');
+    const retentionSummary = create('summary', text('采样保留与容量策略', 'Sample retention and storage policy'));
+    retention.appendChild(retentionSummary);
+    retention.appendChild(create('p', text('策略只作用于当前账号的本机存档。调整前会预览将保留与删除的点；确认后即时清理旧点，后续采样也遵循该上限。导出仍只包含采样汇总。', 'The policy applies only to this account’s local archive. Preview retained and removed points before confirming; old points are pruned on confirmation and future samples follow the same limit. Exports still contain samples only.')));
+    const retentionLabel = create('label', text('最多保留采样点', 'Keep at most'), 'panel-sub-health-retention-field');
+    const retentionSelect = create('select'); retentionSelect.setAttribute('aria-label', text('选择每账号最多保留的采样点', 'Choose the maximum samples retained per account'));
+    TREND_RETENTION_OPTIONS.forEach(limit => {
+      const option = create('option', text(`${limit} 个时间点`, `${limit} samples`)); option.value = String(limit); retentionSelect.appendChild(option);
+    });
+    retentionLabel.appendChild(retentionSelect); retention.appendChild(retentionLabel);
+    const retentionControls = create('div', undefined, 'panel-sub-health-retention-controls');
+    const retentionPreview = create('button', text('预览清理', 'Preview cleanup'), 'btn btn-ghost'); retentionPreview.type = 'button';
+    const retentionApply = create('button', text('确认应用策略', 'Confirm policy'), 'btn btn-ghost'); retentionApply.type = 'button'; retentionApply.disabled = true;
+    const retentionStatus = create('p', '', 'panel-sub-health-retention-status'); retentionStatus.id = 'subHealthTrendRetentionStatus'; retentionStatus.setAttribute('role', 'status'); retentionStatus.setAttribute('aria-live', 'polite'); retentionStatus.setAttribute('aria-atomic', 'true');
+    retentionPreview.setAttribute('aria-describedby', retentionStatus.id); retentionApply.setAttribute('aria-describedby', retentionStatus.id);
+    retentionControls.appendChild(retentionPreview); retentionControls.appendChild(retentionApply);
+    retention.appendChild(retentionControls); retention.appendChild(retentionStatus);
+    const renderOwner = trendOwner, renderEpoch = trendEpoch;
+    let previewRetentionLimit = null, previewRetentionRaw = null;
+    function updateRetentionStatus(message) {
+      const currentSize = trendRaw === null ? 0 : trendRaw.length;
+      retentionStatus.textContent = message || text(
+        `当前 ${trendSamples.length} / ${trendRetentionLimit} 个点，存档 ${currentSize} / ${TREND_ARCHIVE_LIMIT} 字符。`,
+        `${trendSamples.length} / ${trendRetentionLimit} samples; archive ${currentSize} / ${TREND_ARCHIVE_LIMIT} characters.`);
+      const available = dependencies.authorized?.() === true && currentTrendOwner() === renderOwner &&
+        dependencies.epoch?.() === renderEpoch && trendIssue === '';
+      retentionSelect.disabled = !available;
+      retentionPreview.disabled = !available;
+      if (!available) retentionApply.disabled = true;
+    }
+    function clearRetentionPreview(message) {
+      previewRetentionLimit = previewRetentionRaw = null;
+      retentionApply.disabled = true;
+      updateRetentionStatus(message);
+    }
+    function previewRetentionChange() {
+      const retentionLimit = Number(retentionSelect.value);
+      if (!TREND_RETENTION_OPTIONS.includes(retentionLimit) || dependencies.authorized?.() !== true ||
+        currentTrendOwner() !== renderOwner || dependencies.epoch?.() !== renderEpoch || trendIssue) {
+        clearRetentionPreview(text('当前账号或存档不可用；没有生成清理预览。', 'The account or archive is unavailable; no cleanup preview was created.'));
+        return;
+      }
+      const storage = trendStorage();
+      if (!storage) {
+        clearRetentionPreview(text('本机存储不可用；没有生成清理预览。', 'Local storage is unavailable; no cleanup preview was created.'));
+        return;
+      }
+      let currentRaw;
+      try { currentRaw = storage?.getItem(TREND_STORAGE_PREFIX + encodeURIComponent(renderOwner)); }
+      catch {
+        clearRetentionPreview(text('本机存储不可用；没有生成清理预览。', 'Local storage is unavailable; no cleanup preview was created.'));
+        return;
+      }
+      if (currentRaw !== trendRaw) {
+        loadTrendArchive();
+        drawSamples();
+        updateRetentionStatus(text('存档已在其他标签页变化；已载入最新内容，请重新预览。', 'Another tab changed the archive. Latest data is loaded; preview again.'));
+        return;
+      }
+      const projectedSamples = trendSamples.slice(-retentionLimit);
+      const removed = trendSamples.length - projectedSamples.length;
+      const projectedSize = serializeTrendArchive(projectedSamples, retentionLimit).length;
+      if (projectedSize > TREND_ARCHIVE_LIMIT) {
+        clearRetentionPreview(text('预览仍超过本机安全容量；未允许写入。', 'The preview still exceeds the local safety limit; writing is disabled.'));
+        return;
+      }
+      previewRetentionLimit = retentionLimit;
+      previewRetentionRaw = trendRaw;
+      retentionApply.textContent = removed > 0
+        ? text(`确认保留最近 ${retentionLimit} 点并删除 ${removed} 个旧点`, `Keep the latest ${retentionLimit} and delete ${removed} older samples`)
+        : text(`确认保留上限 ${retentionLimit} 点`, `Confirm limit of ${retentionLimit} samples`);
+      retentionApply.disabled = false;
+      updateRetentionStatus(text(`预览：保留最近 ${projectedSamples.length} 点，删除 ${removed} 点；预计 ${projectedSize} / ${TREND_ARCHIVE_LIMIT} 字符。再次确认后才会写入。`,
+        `Preview: keep ${projectedSamples.length}, remove ${removed}; estimated ${projectedSize} / ${TREND_ARCHIVE_LIMIT} characters. Nothing is written until confirmed.`));
+    }
+    function confirmRetentionChange() {
+      const requestedLimit = Number(retentionSelect.value);
+      if (previewRetentionLimit !== requestedLimit || previewRetentionRaw !== trendRaw) {
+        clearRetentionPreview(text('请先为当前选择重新生成预览。', 'Create a fresh preview for the current selection first.'));
+        return;
+      }
+      const result = applyTrendRetention(previewRetentionLimit, renderOwner, renderEpoch);
+      if (!result.ok) {
+        const messages = {
+          owner: text('账号或授权状态已变化；没有修改存档。', 'Account or authorization changed; the archive was not modified.'),
+          unavailable: text('本机存储不可用；没有修改存档。', 'Local storage is unavailable; the archive was not modified.'),
+          damaged: text('存档无法验证；原内容保持不变。', 'The archive could not be validated; original content is unchanged.'),
+          conflict: text('其他标签页更新了存档；已载入最新内容，请重新预览。', 'Another tab updated the archive. Latest data is loaded; preview again.'),
+          size: text('本机安全容量不足；没有修改存档。', 'The local safety limit would be exceeded; the archive was not modified.'),
+        };
+        if (result.reason === 'conflict') drawSamples();
+        clearRetentionPreview(messages[result.reason] || text('保留策略没有应用。', 'The retention policy was not applied.'));
+        retentionSelect.focus?.({ preventScroll: true });
+        return;
+      }
+      feedback.textContent = text(`已应用当前账号的 ${result.retentionLimit} 点上限；清理 ${result.removed} 个旧点。`,
+        `Applied a ${result.retentionLimit}-sample limit for this account; removed ${result.removed} older samples.`);
+      drawSamples();
+      retentionSelect.focus?.({ preventScroll: true });
+    }
+    retentionSelect.addEventListener('change', () => clearRetentionPreview());
+    retentionPreview.addEventListener('click', previewRetentionChange);
+    retentionApply.addEventListener('click', confirmRetentionChange);
     function renderComparison() {
       const selectedComparison = !trendIssue && trendSamples.length > 1
         ? compareTrendSamples(trendSamples, Number(baselineSelect.value), Number(laterSelect.value)) : null;
@@ -363,6 +516,8 @@
       renderComparison();
       const canExport = !trendIssue && trendSamples.length > 0;
       exportCsv.disabled = !canExport; exportJson.disabled = !canExport;
+      retentionSelect.value = String(trendRetentionLimit);
+      clearRetentionPreview();
     }
     capture.addEventListener('click', () => {
       const result = saveTrendSample(dependencies.getSubs?.(), Date.now());
@@ -375,7 +530,9 @@
         size: text('本机存档已达到安全容量；未覆盖旧记录。', 'The local archive reached its safety limit; older records were not overwritten.'),
       };
       feedback.textContent = result.ok
-        ? text('已保存本机采样点（', 'Saved local sample (') + formatTime(result.sample.at) + text('）。不代表连续监控。', '). This is not continuous monitoring.')
+        ? result.removed
+          ? text(`已保存本机采样点（${formatTime(result.sample.at)}），按策略移除 ${result.removed} 个最早点。`, `Saved local sample (${formatTime(result.sample.at)}); the policy removed ${result.removed} oldest samples.`)
+          : text('已保存本机采样点（', 'Saved local sample (') + formatTime(result.sample.at) + text('）。不代表连续监控。', '). This is not continuous monitoring.')
         : messages[result.reason] || text('未能保存采样。', 'The sample could not be saved.');
       drawSamples();
       capture.focus?.({ preventScroll: true });
@@ -404,7 +561,7 @@
     exportJson.addEventListener('click', () => exportSamples('json'));
     drawSamples();
     section.appendChild(chart); section.appendChild(detail); section.appendChild(capture); section.appendChild(feedback);
-    section.appendChild(compareSection); exportSection.appendChild(exportCsv); exportSection.appendChild(exportJson); section.appendChild(exportSection);
+    section.appendChild(compareSection); exportSection.appendChild(exportCsv); exportSection.appendChild(exportJson); section.appendChild(exportSection); section.appendChild(retention);
     const anomalies = subscriptions.filter(item => item?.last_attempt && item?.last_sync && timestamp(item.last_attempt, Date.now()) > timestamp(item.last_sync, Date.now()));
     if (anomalies.length) {
       const drill = create('details', undefined, 'panel-sub-health-anomalies'); const summary = create('summary', text('异常下钻（' + anomalies.length + '）', 'Drill into anomalies (' + anomalies.length + ')')); drill.appendChild(summary);

@@ -129,7 +129,7 @@ test('render supports English, native disclosures and clears private snapshots o
   assert.match(view.root.textContent, /订阅证据评分卡/);
   assert.doesNotMatch(view.root.textContent, /secret/);
   const descendants = root => [root, ...root.children.flatMap(descendants)];
-  assert.equal(descendants(view.root).filter(element => element.tag === 'summary').length, 1);
+  assert.equal(descendants(view.root).filter(element => element.tag === 'summary').length, 2);
   view.context.SubHubI18n = { getLang: () => 'en' };
   view.api.update();
   assert.match(view.root.textContent, /Subscription evidence scorecards/);
@@ -146,7 +146,7 @@ test('health trend stores only explicit account-scoped samples and compares real
   assert.equal(view.storage.has(key), false);
   const firstAt = Date.parse('2026-12-12T00:00:00Z');
   const first = view.api.saveTrendSample([complete], firstAt);
-  assert.deepEqual(JSON.parse(JSON.stringify(first)), { ok: true, sample: { at: firstAt, score: 100, rated: 1, total: 1 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(first)), { ok: true, sample: { at: firstAt, score: 100, rated: 1, total: 1 }, removed: 0 });
   view.api.update();
   const descendants = root => [root, ...root.children.flatMap(descendants)];
   const points = () => descendants(view.root).filter(item => item.attributes['data-sample-index'] !== undefined);
@@ -160,7 +160,7 @@ test('health trend stores only explicit account-scoped samples and compares real
   assert.match(points()[1].attributes['aria-label'], /较前次 -35 分/);
   points()[1].handlers.click();
   assert.match(descendants(view.root).find(item => item.className === 'panel-sub-health-trend-detail').textContent, /较前次 -35 分/);
-  assert.deepEqual(Object.keys(JSON.parse(view.storage.get(key))).sort(), ['samples', 'version']);
+  assert.deepEqual(Object.keys(JSON.parse(view.storage.get(key))).sort(), ['retentionLimit', 'samples', 'version']);
   assert.doesNotMatch(view.storage.get(key), /admin-1|SECRET|Alpha|https?:/);
   assert.equal(view.api.saveTrendSample([complete], secondAt).reason, 'clock');
   view.setUser('admin-2');
@@ -188,6 +188,159 @@ test('health trend keeps missing scores unknown and bounds retained samples', ()
   assert.equal(view.api.normalizeTrendArchive({ version: 1, samples: [{ at: firstAt, score: 0, rated: 0, total: 1 }] }), null);
   assert.equal(view.api.normalizeTrendArchive({ version: 1, samples: Array(13).fill({ at: firstAt, score: 100, rated: 1, total: 1 }) }), null);
   assert.equal(view.api.saveTrendSample([complete], Date.now() + 120000).reason, 'clock');
+});
+
+test('retention limits validate legacy archives and reject unsupported or over-limit policies', () => {
+  const api = fixture().api;
+  assert.deepEqual(JSON.parse(JSON.stringify(api.normalizeTrendArchive({ version: 1, samples: [] }))),
+    { version: 1, retentionLimit: 12, samples: [] });
+  for (const retentionLimit of [3, 6, 12]) {
+    assert.equal(api.normalizeTrendArchive({ version: 1, retentionLimit, samples: [] }).retentionLimit, retentionLimit);
+  }
+  assert.equal(api.normalizeTrendArchive({ version: 1, retentionLimit: 4, samples: [] }), null);
+  const firstAt = Date.now() - DAY;
+  const tooMany = Array.from({ length: 4 }, (_, index) => ({ at: firstAt + index, score: 100, rated: 1, total: 1 }));
+  assert.equal(api.normalizeTrendArchive({ version: 1, retentionLimit: 3, samples: tooMany }), null);
+});
+
+test('legacy trend archives retain the default limit and migrate only on the next explicit sample', () => {
+  const view = fixture([complete]);
+  const key = 'subhub_panel_sub_health_trend_v1:admin-1';
+  const firstAt = Date.now() - 2 * DAY;
+  const legacy = JSON.stringify({ version: 1, samples: [{ at: firstAt, score: 100, rated: 1, total: 1 }] });
+  view.storage.set(key, legacy);
+  view.api.update();
+  assert.equal(view.storage.get(key), legacy);
+  const retentionSelect = view.createdElements.find(item => item.attributes['aria-label'] === '选择每账号最多保留的采样点');
+  assert.equal(retentionSelect.value, '12');
+  assert.equal(view.api.saveTrendSample([complete], firstAt + DAY).ok, true);
+  const migrated = JSON.parse(view.storage.get(key));
+  assert.equal(migrated.retentionLimit, 12);
+  assert.equal(migrated.samples.length, 2);
+});
+
+test('retention preview requires confirmation, prunes locally and caps future samples without changing export schema', () => {
+  const view = fixture([{ ...complete, id: 'SECRET_ID', name: 'SECRET_NAME' }]);
+  const firstAt = Date.now() - 10 * DAY;
+  for (let index = 0; index < 6; index++) view.api.saveTrendSample([{ ...complete, id: 'SECRET_ID', name: 'SECRET_NAME' }], firstAt + index * DAY);
+  view.api.update();
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const nodes = descendants(view.root);
+  const retentionSelect = nodes.find(item => item.attributes['aria-label'] === '选择每账号最多保留的采样点');
+  const preview = nodes.find(item => item.className === 'btn btn-ghost' && item.textContent === '预览清理');
+  const apply = nodes.find(item => item.className === 'btn btn-ghost' && item.textContent === '确认应用策略');
+  const retentionStatus = nodes.find(item => item.className === 'panel-sub-health-retention-status');
+  const key = 'subhub_panel_sub_health_trend_v1:admin-1';
+  const original = view.storage.get(key);
+  assert.equal(retentionSelect.value, '12');
+  assert.equal(preview.attributes['aria-describedby'], retentionStatus.id);
+  assert.equal(apply.attributes['aria-describedby'], retentionStatus.id);
+  assert.ok(retentionStatus.id);
+  assert.equal(retentionStatus.attributes['aria-live'], 'polite');
+  assert.match(retentionStatus.textContent, /2048 字符/);
+  retentionSelect.value = '3'; retentionSelect.handlers.change();
+  assert.equal(apply.disabled, true);
+  preview.handlers.click();
+  assert.match(retentionStatus.textContent, /保留最近 3 点，删除 3 点/);
+  assert.match(retentionStatus.textContent, /再次确认后才会写入/);
+  assert.equal(apply.disabled, false);
+  assert.equal(view.storage.get(key), original);
+  apply.handlers.click();
+  const archive = JSON.parse(view.storage.get(key));
+  assert.equal(archive.retentionLimit, 3);
+  assert.equal(archive.samples.length, 3);
+  assert.equal(archive.samples[0].at, firstAt + 3 * DAY);
+  assert.equal(retentionSelect.value, '3');
+  assert.equal(retentionSelect.focused, true);
+  assert.match(retentionStatus.textContent, /3 \/ 3 个点/);
+  const exported = JSON.parse(view.api.prepareTrendExport('json').content);
+  assert.deepEqual(Object.keys(exported).sort(), ['kind', 'samples', 'version']);
+  assert.doesNotMatch(view.storage.get(key), /SECRET|admin-1/);
+  view.api.saveTrendSample([{ ...complete, id: 'SECRET_ID', name: 'SECRET_NAME' }], firstAt + 6 * DAY);
+  const afterNextSample = JSON.parse(view.storage.get(key));
+  assert.equal(afterNextSample.samples.length, 3);
+  assert.equal(afterNextSample.samples[0].at, firstAt + 4 * DAY);
+});
+
+test('retention policy is account scoped and keeps each account archive independent', () => {
+  const view = fixture([complete]);
+  const firstAt = Date.now() - DAY;
+  for (let index = 0; index < 5; index++) view.api.saveTrendSample([complete], firstAt + index * 1000);
+  view.api.update();
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const nodes = descendants(view.root);
+  const retentionSelect = nodes.find(item => item.attributes['aria-label'] === '选择每账号最多保留的采样点');
+  const preview = nodes.find(item => item.textContent === '预览清理');
+  const apply = nodes.find(item => item.textContent === '确认应用策略');
+  retentionSelect.value = '3'; retentionSelect.handlers.change(); preview.handlers.click(); apply.handlers.click();
+  assert.equal(JSON.parse(view.storage.get('subhub_panel_sub_health_trend_v1:admin-1')).samples.length, 3);
+  view.setUser('admin-2');
+  let currentSelect = descendants(view.root).find(item => item.attributes['aria-label'] === '选择每账号最多保留的采样点');
+  assert.equal(currentSelect.value, '12');
+  assert.equal(view.storage.has('subhub_panel_sub_health_trend_v1:admin-2'), false);
+  view.setUser('admin-1');
+  currentSelect = descendants(view.root).find(item => item.attributes['aria-label'] === '选择每账号最多保留的采样点');
+  assert.equal(currentSelect.value, '3');
+  assert.equal(JSON.parse(view.storage.get('subhub_panel_sub_health_trend_v1:admin-1')).samples.length, 3);
+});
+
+test('retention preview is invalidated by account epoch changes and never writes into the next account', () => {
+  const view = fixture([complete]);
+  const firstAt = Date.now() - DAY;
+  for (let index = 0; index < 5; index++) view.api.saveTrendSample([complete], firstAt + index * 1000);
+  view.api.update();
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const nodes = descendants(view.root);
+  const retentionSelect = nodes.find(item => item.attributes['aria-label'] === '选择每账号最多保留的采样点');
+  const preview = nodes.find(item => item.textContent === '预览清理');
+  const apply = nodes.find(item => item.textContent === '确认应用策略');
+  const original = view.storage.get('subhub_panel_sub_health_trend_v1:admin-1');
+  retentionSelect.value = '3'; retentionSelect.handlers.change(); preview.handlers.click();
+  view.setUser('admin-2');
+  apply.handlers.click();
+  assert.equal(view.storage.get('subhub_panel_sub_health_trend_v1:admin-1'), original);
+  assert.equal(view.storage.has('subhub_panel_sub_health_trend_v1:admin-2'), false);
+});
+
+test('retention policy leaves oversized or damaged archives untouched and read-only', () => {
+  const view = fixture([complete]);
+  const key = 'subhub_panel_sub_health_trend_v1:admin-1';
+  const oversized = 'x'.repeat(2049);
+  view.storage.set(key, oversized);
+  view.api.update();
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const nodes = descendants(view.root);
+  const retentionSelect = nodes.find(item => item.attributes['aria-label'] === '选择每账号最多保留的采样点');
+  const preview = nodes.find(item => item.textContent === '预览清理');
+  const apply = nodes.find(item => item.textContent === '确认应用策略');
+  assert.equal(retentionSelect.disabled, true);
+  assert.equal(preview.disabled, true);
+  assert.equal(apply.disabled, true);
+  assert.match(view.root.textContent, /存档无法验证/);
+  assert.equal(view.storage.get(key), oversized);
+});
+
+test('retention confirmation aborts when another tab changes the archive after preview', () => {
+  const view = fixture([complete]);
+  const firstAt = Date.now() - DAY;
+  for (let index = 0; index < 5; index++) view.api.saveTrendSample([complete], firstAt + index * 1000);
+  view.api.update();
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const nodes = descendants(view.root);
+  const retentionSelect = nodes.find(item => item.attributes['aria-label'] === '选择每账号最多保留的采样点');
+  const preview = nodes.find(item => item.className === 'btn btn-ghost' && item.textContent === '预览清理');
+  const apply = nodes.find(item => item.className === 'btn btn-ghost' && item.textContent === '确认应用策略');
+  const retentionStatus = nodes.find(item => item.className === 'panel-sub-health-retention-status');
+  const key = 'subhub_panel_sub_health_trend_v1:admin-1';
+  const external = JSON.stringify({ version: 1, samples: [{ at: firstAt + 20 * 1000, score: 50, rated: 1, total: 1 }] });
+  retentionSelect.value = '3'; retentionSelect.handlers.change(); preview.handlers.click();
+  view.localStorage.setItem(key, external);
+  apply.handlers.click();
+  assert.equal(view.storage.get(key), external);
+  assert.match(retentionStatus.textContent, /其他标签页更新了存档/);
+  assert.equal(apply.disabled, true);
+  assert.equal(retentionSelect.focused, true);
+  assert.equal(JSON.parse(view.storage.get(key)).samples.length, 1);
 });
 
 test('sample comparison uses an ordered pair and preserves unknown scores and zero denominators', () => {
@@ -241,6 +394,14 @@ test('trend panel compares selected points with native controls and polite resul
   assert.match(result.textContent, /覆盖率 100.0% → 100.0%（0 个百分点）/);
   baseline.value = '1'; later.value = '1'; baseline.handlers.change();
   assert.match(result.textContent, /请选择较早的基线和较晚的采样/);
+});
+
+test('retention controls keep disclosure and action targets usable on narrow screens', () => {
+  assert.match(css, /panel-sub-health-retention > summary \{[^}]*min-height: 44px/s);
+  assert.match(css, /panel-sub-health-retention-controls \{[^}]*flex-wrap: wrap/s);
+  assert.match(css, /panel-sub-health-retention-field select \{[^}]*min-height: 44px/s);
+  assert.match(css, /panel-sub-health-retention-controls button \{[^}]*min-height: 44px/s);
+  assert.match(css, /panel-sub-health-retention-status \{[^}]*overflow-wrap: anywhere/s);
 });
 
 test('trend export has a fixed anonymous schema and triggers explicit local downloads', () => {
