@@ -1503,6 +1503,43 @@ test('staged history export keeps an empty history deterministic and read-only',
   assert.deepEqual([...view.stored.keys()].filter(key => key.startsWith('staged-sync:')), []);
 });
 
+test('history export audits fixed statuses without recording query values or export content', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/v1/subs/sync/staged/history/export')).status, 200);
+  assert.equal((await view.call('/api/subs/sync/staged/history/export?format=private-format')).status, 400);
+  assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: links(1) })).status, 200);
+  assert.equal((await view.call('/api/subs/sync/staged/cancel', {})).status, 200);
+  const entry = (await (await view.call('/api/subs/sync/staged/history?limit=1')).json() as any).entries[0];
+  assert.equal((await view.call(`/api/subs/sync/staged/history/export?sourceId=other&beforeId=${entry.id}`)).status, 409);
+  view.stored.set('staged-sync:history', { version: 99, truncated: false, entries: [] });
+  assert.equal((await view.call('/api/subs/sync/staged/history/export')).status, 503);
+  await view.waitForAudit();
+
+  const log = view.stored.get('audit-log') as any;
+  const entries = log.entries.filter((item: any) => item.action === 'GET /api/subs/sync/staged/history/export');
+  assert.deepEqual(entries.map((item: any) => item.status), [200, 400, 409, 503]);
+  assert.deepEqual(entries.map((item: any) => item.outcome), ['success', 'rejected', 'rejected', 'failed']);
+  assert.doesNotMatch(JSON.stringify(entries), /private-format|sourceId|other|source-b|PRIVATE|staged-sync-history/);
+});
+
+test('history export quota is shared by v1 aliases and its denial is auditable', async context => {
+  const view = fixture(context);
+  for (let index = 0; index < 30; index++) {
+    const prefix = index % 2 ? '/api' : '/api/v1';
+    assert.equal((await view.call(`${prefix}/subs/sync/staged/history/export`)).status, 200);
+  }
+  const denied = await view.call('/api/v1/subs/sync/staged/history/export?format=csv');
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get('Retry-After'), '60');
+  await view.waitForAudit();
+  const entries = (view.stored.get('audit-log') as any).entries.filter((item: any) =>
+    item.action === 'GET /api/subs/sync/staged/history/export');
+  assert.equal(entries.length, 31);
+  assert.equal(entries.at(-1).status, 429);
+  assert.equal(entries.at(-1).outcome, 'rejected');
+  assert.doesNotMatch(JSON.stringify(entries), /format=csv|query|PRIVATE|staged-sync-history/);
+});
+
 test('staged history returns 503 and blocks enqueue when the persisted history is corrupt', async context => {
   const view = fixture(context);
   assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: links(1) })).status, 200);

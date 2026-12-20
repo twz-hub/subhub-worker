@@ -27,6 +27,14 @@ export const isApplicationRoute = (path: string) => methods.has(path);
 
 const preparedBodies = new WeakMap<Request, Record<string, any>>();
 const admittedRequests = new WeakMap<Request, { env: Env; owner: string }>();
+const stagedHistoryExportAction = 'GET /api/subs/sync/staged/history/export';
+
+function recordAdminAudit(env: Env, action: string, status: number) {
+  try {
+    void Promise.resolve(env.CLOUD?.recordAdminAudit?.({ action, status }))
+      .catch(() => console.error('audit_record_deferred'));
+  } catch { console.error('audit_record_deferred'); }
+}
 
 async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Context; route: Handler } | Response> {
   const url = new URL(request.url);
@@ -51,6 +59,10 @@ async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Co
     if (!admitted || admitted.env !== env || admitted.owner !== owner) {
       const retry = env.CLOUD.admitApiRequest(request.method, url.pathname, owner);
       if (retry > 0) {
+        const action = request.method + ' ' + url.pathname;
+        if (ctx.session?.role === 'admin' && action === stagedHistoryExportAction && isAuditedAction(action)) {
+          recordAdminAudit(env, action, 429);
+        }
         const response = fail('接口请求过于频繁，请稍后重试', 429, { retry_after: retry });
         response.headers.set('Retry-After', String(retry));
         return response;
@@ -128,10 +140,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       env.CLOUD.recordApiSecurityOutcome(owner, response.status);
     }
     if (ctx.session?.role === 'admin' && isAuditedAction(action)) {
-      try {
-        void Promise.resolve(env.CLOUD?.recordAdminAudit?.({ action, status: response.status }))
-          .catch(() => console.error('audit_record_deferred'));
-      } catch { console.error('audit_record_deferred'); }
+      recordAdminAudit(env, action, response.status);
     }
     return response;
   };

@@ -94,6 +94,33 @@ test('persisted owner/global budgets are isolated by class, bounded and reset by
   assert.equal(admitApiRequest(global, 'POST', '/api/login', '', current).retrySeconds, 0);
 });
 
+test('staged history export aliases share the fixed per-owner and global recovery quotas', () => {
+  const path = '/api/subs/sync/staged/history/export';
+  let ownerState = normalizeApiRateLimits(undefined, current);
+  for (let index = 0; index < API_RATE_LIMITS.recovery.owner; index++) {
+    const alias = index % 2 ? path : path.replace('/api/', '/api/v1/');
+    const admitted = admitApiRequest(ownerState, 'GET', alias, owner, current);
+    assert.equal(admitted.retrySeconds, 0);
+    ownerState = admitted.state;
+  }
+  const ownerDenied = admitApiRequest(ownerState, 'GET', path, owner, current);
+  assert.equal(ownerDenied.retrySeconds, 60);
+  assert.equal(ownerDenied.state.global.recovery?.count, API_RATE_LIMITS.recovery.owner);
+  assert.equal(ownerDenied.state.owners.find(item => item.key === owner)?.windows.recovery?.count,
+    API_RATE_LIMITS.recovery.owner);
+
+  let globalState = normalizeApiRateLimits(undefined, current);
+  for (let index = 0; index < API_RATE_LIMITS.recovery.global; index++) {
+    const account = index.toString(16).padStart(64, '0');
+    const admitted = admitApiRequest(globalState, 'GET', path, account, current);
+    assert.equal(admitted.retrySeconds, 0);
+    globalState = admitted.state;
+  }
+  const globalDenied = admitApiRequest(globalState, 'GET', path.replace('/api/', '/api/v1/'), owner, current);
+  assert.equal(globalDenied.retrySeconds, 60);
+  assert.equal(globalDenied.state.global.recovery?.count, API_RATE_LIMITS.recovery.global);
+});
+
 test('live subscription matching has a dedicated conservative persisted per-account and global budget', () => {
   let state = normalizeApiRateLimits(undefined, current);
   for (let count = 0; count < API_RATE_LIMITS.alert_match.owner; count++) {

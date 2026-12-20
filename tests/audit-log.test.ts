@@ -16,6 +16,14 @@ test('recovery drill timeline downloads are auditable', () => {
   assert.equal(isAuditedAction('GET /api/backups/recovery-drill/events'), true);
 });
 
+test('staged sync history export records only its fixed route action', () => {
+  const action = 'GET /api/subs/sync/staged/history/export';
+  assert.equal(isAuditedAction(action), true);
+  const state = appendAuditLog(null, { action, status: 429 }, now);
+  assert.deepEqual(state.entries.map(({ action: recordedAction, status, outcome }) =>
+    ({ action: recordedAction, status, outcome })), [{ action, status: 429, outcome: 'rejected' }]);
+});
+
 test('audit retention is bounded, ordered, paginated and expiry removes old entries', () => {
   let state = normalizeAuditLog(undefined, now);
   for (let index = 0; index < 205; index++) state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now + index);

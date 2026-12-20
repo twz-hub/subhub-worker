@@ -10829,7 +10829,29 @@
             "X-Subhub-Staged-Sync-History-Total"
           ],
           "contentDisposition": "attachment",
-          "redaction": "fixed terminal summary only; no body, nodes, source URL, traffic header, credentials, or checkpoint hashes"
+          "redaction": "fixed terminal summary only; no body, nodes, source URL, traffic header, credentials, or checkpoint hashes",
+          "maxEntries": 32,
+          "maxBytes": 131072,
+          "quota": {
+            "category": "recovery",
+            "windowMs": 60000,
+            "perOwnerRequests": 30,
+            "globalRequests": 120,
+            "aliasesShareBucket": true
+          },
+          "audit": {
+            "action": "GET /api/subs/sync/staged/history/export",
+            "fields": [
+              "action",
+              "status"
+            ],
+            "includesAdmissionRateLimit": true,
+            "excludes": [
+              "query",
+              "responseBody",
+              "credentials"
+            ]
+          }
         },
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }

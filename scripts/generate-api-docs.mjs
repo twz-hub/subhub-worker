@@ -132,6 +132,11 @@ export function buildOpenApi(markdown) {
             'X-Subhub-Staged-Sync-History-Partial', 'X-Subhub-Staged-Sync-History-Total'],
           contentDisposition: 'attachment',
           redaction: 'fixed terminal summary only; no body, nodes, source URL, traffic header, credentials, or checkpoint hashes',
+          maxEntries: 32,
+          maxBytes: 131072,
+          quota: { category: 'recovery', windowMs: 60000, perOwnerRequests: 30, globalRequests: 120, aliasesShareBucket: true },
+          audit: { action: 'GET /api/subs/sync/staged/history/export', fields: ['action', 'status'],
+            includesAdmissionRateLimit: true, excludes: ['query', 'responseBody', 'credentials'] },
         },
       } : {}),
       ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export' ? {
