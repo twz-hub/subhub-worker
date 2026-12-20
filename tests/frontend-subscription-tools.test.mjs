@@ -28,7 +28,7 @@ function fixture({ bind = true } = {}) {
   let observer;
   let document;
   class Element {
-    constructor(tag) { this.tag = tag; this.children = []; this.handlers = new Map(); this._value = ''; this.textContent = ''; this.disabled = false; this.hidden = false; }
+    constructor(tag) { this.tag = tag; this.children = []; this.handlers = new Map(); this._value = ''; this.textContent = ''; this.disabled = false; this.hidden = false; this.checked = false; }
     get value() { return this._value; }
     set value(value) { this._value = value; }
     append(...children) {
@@ -44,9 +44,9 @@ function fixture({ bind = true } = {}) {
     addEventListener(type, callback) { this.handlers.set(type, callback); }
     click() {
       if (this.tag === 'a') downloads.push({ href: this.href, name: this.download });
-      return this.handlers.get('click')?.({ target: this });
+      return this.handlers.get('click')?.({ target: this, detail: 1 });
     }
-    dispatch(type) { return this.handlers.get(type)?.({ target: this }); }
+    dispatch(type, event = {}) { return this.handlers.get(type)?.({ target: this, ...event }); }
     remove() {}
   }
   const page = { hidden: true };
@@ -103,6 +103,18 @@ function fixture({ bind = true } = {}) {
     forget: buttons[4], windowEvents,
     set clipboardError(value) { clipboardError = value; },
     source: selects[0], target: selects[1], download: buttons[0], copy: buttons[1], refresh: buttons[2], retry: buttons[3],
+    batchDetails: elements.find(item => item.tag === 'details'),
+    batchSearch: elements.find(item => item.getAttribute?.('aria-label') === '筛选批量导出的订阅来源' || item['aria-label'] === '筛选批量导出的订阅来源'),
+    batchChoices: elements.find(item => item.className === 'source-export-batch-choices'),
+    batchSelectVisible: buttons.find(item => item.textContent === '全选当前结果'),
+    batchClearSelection: buttons.find(item => item.textContent === '清空选择'),
+    batchStart: buttons.find(item => item.textContent === '开始批量下载'),
+    batchCancel: buttons.find(item => item.textContent === '取消后续导出'),
+    batchRetryFailed: buttons.find(item => item.textContent === '仅重试失败来源'),
+    batchPreview: elements.find(item => item.className?.includes('source-export-batch-preview')),
+    batchStatus: elements.find(item => item.className?.includes('source-export-batch-status')),
+    batchResults: elements.find(item => item.className?.includes('source-export-batch-results')),
+    batchInputs() { return (this.batchChoices?.children || []).flatMap(row => row.children.filter(item => item.className === 'source-export-batch-checkbox')); },
     hint: elements.find(item => item.className === 'source-export-format-hint'),
     safety: elements.find(item => item.className === 'source-export-safety'),
     status: elements.find(item => item.tag === 'p'),
@@ -114,6 +126,10 @@ function fixture({ bind = true } = {}) {
 
 function sourceResponse(name = 'Source A', id = 'source-a') {
   return { ok: true, status: 200, json: async () => ({ ok: true, sources: [{ id, name, node_count: 2 }] }) };
+}
+
+function sourceListResponse(sources) {
+  return { ok: true, status: 200, json: async () => ({ ok: true, sources }) };
 }
 
 async function load(view, name, id) {
@@ -359,8 +375,249 @@ test('source picker discloses when its bounded list omits additional sources', a
   assert.equal(view.source.children.length, 100);
   assert.equal(view.source.children[99].value, 'source-99');
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
+  assert.match(view.batchPreview.textContent, /仅载入前 100 项/);
   await view.source.dispatch('change');
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
+});
+
+test('batch export is an accessible bounded source picker with explicit empty and oversized states', async () => {
+  const view = fixture();
+  assert.equal(view.batchDetails.tag, 'details');
+  assert.equal(view.batchPreview['aria-live'], 'polite');
+  assert.equal(view.batchStatus['aria-live'], 'polite');
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve(sourceListResponse([
+    { id: 'empty', name: 'Empty source', node_count: 0 },
+    { id: 'at-limit', name: 'Maximum source', node_count: 5000 },
+    { id: 'over-limit', name: 'Oversized source', node_count: 5001 },
+  ]));
+  await loading;
+  assert.match(view.batchPreview.textContent, /请选择至少一个/);
+  const [empty, maximum, oversized] = view.batchInputs();
+  assert.equal(empty.disabled, true);
+  assert.equal(maximum.disabled, false);
+  assert.equal(oversized.disabled, true);
+  assert.match(view.batchChoices.children[0].children[2].textContent, /没有已关联节点/);
+  assert.match(view.batchChoices.children[2].children[2].textContent, /超过单来源上限 5000 个/);
+  view.batchSelectVisible.click();
+  assert.equal(view.batchInputs()[1].checked, true);
+  assert.match(view.batchPreview.textContent, /已选 1 个来源、5000 个关联节点/);
+  assert.equal(view.batchStart.disabled, false);
+  view.batchClearSelection.click();
+  assert.equal(view.batchStart.disabled, true);
+  assert.equal(view.batchInputs().some(input => input.checked), false);
+
+  const filtering = view.batchSearch.dispatch('input');
+  view.batchSearch.value = 'missing';
+  view.batchSearch.dispatch('input');
+  assert.match(view.batchChoices.children[0].textContent, /没有匹配的来源/);
+  void filtering;
+});
+
+test('batch export runs sequentially, previews totals, and downloads uniquely named safe files', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve(sourceListResponse([
+    { id: 'first', name: '../Private\\Name\u0000', node_count: 2 },
+    { id: 'second', name: 'Second source', node_count: 3 },
+  ]));
+  await loading;
+  view.batchSelectVisible.click();
+  assert.match(view.batchPreview.textContent, /已选 2 个来源、5 个关联节点/);
+  const running = view.batchStart.click();
+  assert.match(view.requests.at(-1).url, /id=first/);
+  assert.equal(view.requests.filter(request => request.url.includes('/api/subs/export')).length, 1);
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ secret: 'not retained' }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(view.requests.at(-1).url, /id=second/);
+  assert.equal(view.requests.filter(request => request.url.includes('/api/subs/export')).length, 2);
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ config: true }) });
+  await running;
+  assert.equal(view.downloads.length, 2);
+  assert.equal(new Set(view.downloads.map(item => item.name)).size, 2);
+  assert.match(view.downloads[0].name, /^subhub-001-Private-Name\.yaml$/);
+  assert.match(view.downloads[1].name, /^subhub-002-Second source\.yaml$/);
+  assert.match(view.batchStatus.textContent, /下载 2 个，失败 0 个/);
+  assert.equal(view.batchResults.children.length, 2);
+});
+
+test('batch export keeps partial success visible and retries only failed sources', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve(sourceListResponse([
+    { id: 'success', name: 'Successful', node_count: 1 },
+    { id: 'failure', name: 'Retry me', node_count: 2 },
+    { id: 'later', name: 'Later', node_count: 3 },
+  ]));
+  await loading;
+  view.batchSelectVisible.click();
+  const running = view.batchStart.click();
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({}) });
+  await new Promise(resolve => setImmediate(resolve));
+  view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: 'source unavailable' }) });
+  await new Promise(resolve => setImmediate(resolve));
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({}) });
+  await running;
+  assert.equal(view.downloads.length, 2);
+  assert.equal(view.batchResults.children.length, 3);
+  assert.match(view.batchResults.children[1].textContent, /导出失败/);
+  assert.match(view.batchStatus.textContent, /下载 2 个，失败 1 个/);
+
+  const retrying = view.batchRetryFailed.click();
+  assert.match(view.requests.at(-1).url, /id=failure/);
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({}) });
+  await retrying;
+  assert.equal(view.downloads.length, 3);
+  assert.match(view.batchStatus.textContent, /下载 3 个，失败 0 个/);
+  assert.ok(view.batchResults.children.every(row => !row.className.includes('is-failed')));
+});
+
+test('canceling a batch aborts its active request and never starts remaining sources', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve(sourceListResponse([
+    { id: 'active', name: 'Active', node_count: 1 },
+    { id: 'not-started', name: 'Not started', node_count: 1 },
+  ]));
+  await loading;
+  view.batchSelectVisible.click();
+  view.batchStart.focus();
+  view.batchStart.dispatch('keydown', { key: 'Enter' });
+  const running = view.batchStart.click();
+  const request = view.requests.at(-1);
+  assert.equal(view.batchCancel.hidden, false);
+  assert.equal(view.document.activeElement, view.batchCancel);
+  view.batchCancel.dispatch('keydown', { key: 'Enter' });
+  view.batchCancel.click();
+  assert.equal(request.options.signal.aborted, true);
+  const aborted = new Error('aborted'); aborted.name = 'AbortError';
+  request.reject(aborted);
+  await running;
+  assert.equal(view.requests.filter(item => item.url.includes('/api/subs/export')).length, 1);
+  assert.match(view.batchStatus.textContent, /已取消后续导出/);
+  assert.equal(view.document.activeElement, view.batchStart);
+});
+
+test('cancel during delayed blob reading prevents the current download and later requests', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve(sourceListResponse([
+    { id: 'delayed', name: 'Delayed', node_count: 1 },
+    { id: 'later', name: 'Later', node_count: 1 },
+  ]));
+  await loading;
+  view.batchSelectVisible.click();
+  const running = view.batchStart.click();
+  const request = view.requests.at(-1);
+  const blobGate = deferred();
+  const blobStarted = deferred();
+  request.resolve({ ok: true, blob: async () => {
+    blobStarted.resolve();
+    return blobGate.promise;
+  } });
+  await blobStarted.promise;
+
+  view.batchCancel.click();
+  assert.equal(request.options.signal.aborted, true);
+  blobGate.resolve({ sensitive: true });
+  await running;
+
+  assert.equal(view.downloads.length, 0);
+  assert.equal(view.requests.filter(item => item.url.includes('/api/subs/export')).length, 1);
+  assert.match(view.batchStatus.textContent, /已取消后续导出/);
+});
+
+test('mouse-started batch does not steal focus while keyboard-started batch hands focus to cancel', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve(sourceListResponse([{ id: 'only', name: 'Only', node_count: 1 }]));
+  await loading;
+  view.batchSelectVisible.click();
+
+  const mouseRun = view.batchStart.click();
+  assert.notEqual(view.document.activeElement, view.batchCancel);
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({}) });
+  await mouseRun;
+
+  view.batchStart.focus();
+  view.batchStart.dispatch('keydown', { key: ' ' });
+  const keyboardRun = view.batchStart.click();
+  assert.equal(view.document.activeElement, view.batchCancel);
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({}) });
+  await keyboardRun;
+  assert.equal(view.document.activeElement, view.batchStart);
+});
+
+test('batch completion leaves focus alone after the user moves away from queue controls', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve(sourceListResponse([{ id: 'only', name: 'Only', node_count: 1 }]));
+  await loading;
+  view.batchSelectVisible.click();
+  view.batchStart.focus();
+  view.batchStart.dispatch('keydown', { key: 'Enter' });
+  const running = view.batchStart.click();
+  const outsideControl = { id: 'global-navigation' };
+  view.document.activeElement = outsideControl;
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({}) });
+  await running;
+  assert.equal(view.document.activeElement, outsideControl);
+});
+
+test('session changes clear batch choices, abort active work, and ignore delayed blobs', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve(sourceListResponse([
+    { id: 'private-a', name: 'Private A', node_count: 1 },
+  ]));
+  await loading;
+  view.batchSelectVisible.click();
+  const running = view.batchStart.click();
+  const request = view.requests.at(-1);
+  view.setSession({ epoch: 2, id: 'admin-b', admin: true });
+  assert.equal(request.options.signal.aborted, true);
+  assert.equal(view.batchChoices.children.length, 0);
+  assert.equal(view.batchStatus.textContent, '');
+  request.resolve({ ok: true, blob: async () => ({ secret: true }) });
+  await running;
+  assert.equal(view.downloads.length, 0);
+  assert.equal(view.batchSelected?.size, undefined);
+});
+
+test('leaving the import view or a batch timeout never carries its queue into a later visit', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve(sourceListResponse([
+    { id: 'one', name: 'One', node_count: 1 },
+    { id: 'two', name: 'Two', node_count: 1 },
+  ]));
+  await loading;
+  view.batchSelectVisible.click();
+  const running = view.batchStart.click();
+  const request = view.requests.at(-1);
+  view.page.hidden = true;
+  view.observer();
+  assert.equal(request.options.signal.aborted, true);
+  assert.equal(view.batchChoices.children.length, 0);
+  request.resolve({ ok: true, blob: async () => ({ stale: true }) });
+  await running;
+  assert.equal(view.downloads.length, 0);
+
+  view.page.hidden = false;
+  view.observer();
+  view.requests.at(-1).resolve(sourceListResponse([{ id: 'one', name: 'One', node_count: 1 }]));
+  await new Promise(resolve => setImmediate(resolve));
+  view.batchInputs()[0].checked = true;
+  await view.batchInputs()[0].dispatch('change');
+  const timed = view.batchStart.click();
+  const timedRequest = view.requests.at(-1);
+  view.expireRequest();
+  const timeout = new Error('The operation was aborted'); timeout.name = 'AbortError';
+  timedRequest.reject(timeout);
+  await timed;
+  assert.match(view.batchStatus.textContent, /失败 1 个/);
+  assert.match(view.batchResults.children[0].textContent, /超过 30 秒/);
+  assert.equal(view.batchRetryFailed.hidden, false);
 });
 
 test('refresh never silently changes an unavailable source selection to another export target', async () => {
