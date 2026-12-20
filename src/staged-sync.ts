@@ -14,7 +14,7 @@ export const STAGED_SYNC_LIMITS = Object.freeze({ bodyBytes: 8 * 1024 * 1024, pa
   pageNodes: 100, maxNodes: 5000, lifetimeMs: 48 * 3600_000, chunkCharacters: 16_000 });
 type Phase = 'receiving' | 'parsing' | 'fingerprinting' | 'committing' | 'complete' | 'failed' | 'cancelled';
 interface Job {
-  version: 1;
+  version: 1 | 2;
   id: string;
   sourceId: string;
   baselineVersion: string;
@@ -27,6 +27,7 @@ interface Job {
   processed: number;
   total: number;
   userinfo: string | null;
+  bodyLength?: number;
   contentHash?: string;
   kind?: string;
   error?: string;
@@ -34,12 +35,102 @@ interface Job {
   nextAt: number;
   cleanupPending?: boolean;
 }
-interface Page { nodes: ParsedNode[]; fingerprints?: string[] }
+interface Page { nodes: ParsedNode[]; fingerprints?: string[]; nodesHash?: string; fingerprintsHash?: string }
 const JOB_KEY = 'staged-sync:job';
+const phases: readonly Phase[] = ['receiving', 'parsing', 'fingerprinting', 'committing', 'complete', 'failed', 'cancelled'];
+const failureCodes = ['STAGED_SYNC_EXPIRED', 'STAGED_SYNC_SOURCE_MISSING', 'STAGED_SYNC_OVERSIZED',
+  'STAGED_SYNC_SOURCE_CHANGED', 'STAGED_SYNC_INVALID_CONTENT', 'STAGED_SYNC_FAILED'] as const;
+const hashPattern = /^[a-f0-9]{64}$/;
+const jobRequiredKeys = ['version', 'id', 'sourceId', 'baselineVersion', 'phase', 'createdAt', 'expiresAt', 'rawCount',
+  'pageCount', 'pageCursor', 'processed', 'total', 'userinfo', 'nextAt'];
+const jobOptionalKeys = ['bodyLength', 'contentHash', 'kind', 'error', 'result', 'cleanupPending'];
 const terminal = (job: Job) => ['complete', 'failed', 'cancelled'].includes(job.phase);
 const rawKey = (job: Job, index: number) => `staged-sync:${job.id}:raw:${index}`;
 const pageKey = (job: Job, index: number) => `staged-sync:${job.id}:page:${index}`;
 const sourceVersion = (sub: Record<string, any>) => sha256(JSON.stringify([str(sub.content_hash), str(sub.node_ids), str(sub.url)]));
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const safeInteger = (value: unknown, min: number, max: number) => Number.isSafeInteger(value) && Number(value) >= min && Number(value) <= max;
+
+export class StagedSyncStorageCorruptionError extends PublicError {
+  constructor() { super('分片同步存储损坏，拒绝操作'); }
+}
+
+function validResult(value: unknown): boolean {
+  if (!isRecord(value) || Object.keys(value).some(key => !['added', 'removed', 'skipped', 'unchanged', 'retained'].includes(key)) ||
+      !['added', 'removed', 'skipped'].every(key => safeInteger(value[key], 0, STAGED_SYNC_LIMITS.maxNodes)) ||
+      value.unchanged !== undefined && typeof value.unchanged !== 'boolean' ||
+      value.retained !== undefined && typeof value.retained !== 'boolean' || value.unchanged === true && value.retained === true) return false;
+  return true;
+}
+
+function validJob(value: unknown): value is Job {
+  if (!isRecord(value) || jobRequiredKeys.some(key => !(key in value)) ||
+      Object.keys(value).some(key => !jobRequiredKeys.includes(key) && !jobOptionalKeys.includes(key)) ||
+      value.version !== 1 && value.version !== 2 || typeof value.id !== 'string' || !/^[\w-]{1,128}$/.test(value.id) ||
+      typeof value.sourceId !== 'string' || !/^[\w-]{1,128}$/.test(value.sourceId) ||
+      typeof value.baselineVersion !== 'string' || !hashPattern.test(value.baselineVersion) ||
+      !phases.includes(value.phase as Phase) || !safeInteger(value.createdAt, 0, 8_640_000_000_000_000) ||
+      !safeInteger(value.expiresAt, Number(value.createdAt), 8_640_000_000_000_000) ||
+      Number(value.expiresAt) - Number(value.createdAt) !== STAGED_SYNC_LIMITS.lifetimeMs ||
+      !safeInteger(value.rawCount, 1, Math.ceil(STAGED_SYNC_LIMITS.bodyBytes / STAGED_SYNC_LIMITS.chunkCharacters)) ||
+      !safeInteger(value.pageCount, 0, STAGED_SYNC_LIMITS.maxNodes) ||
+      !safeInteger(value.pageCursor, 0, Number(value.pageCount)) ||
+      !safeInteger(value.processed, 0, STAGED_SYNC_LIMITS.maxNodes) || !safeInteger(value.total, 0, STAGED_SYNC_LIMITS.maxNodes) ||
+      typeof value.userinfo !== 'string' && value.userinfo !== null || typeof value.userinfo === 'string' && value.userinfo.length > 4096 ||
+      !safeInteger(value.nextAt, 0, 8_640_000_000_000_000) ||
+      Number(value.nextAt) < Number(value.createdAt) ||
+      value.bodyLength !== undefined && !safeInteger(value.bodyLength, 1, STAGED_SYNC_LIMITS.bodyBytes) ||
+      value.bodyLength !== undefined && Math.ceil(Number(value.bodyLength) / STAGED_SYNC_LIMITS.chunkCharacters) !== value.rawCount ||
+      value.contentHash !== undefined && (typeof value.contentHash !== 'string' || !hashPattern.test(value.contentHash)) ||
+      value.kind !== undefined && (typeof value.kind !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(value.kind)) ||
+      value.error !== undefined && !failureCodes.includes(value.error as typeof failureCodes[number]) ||
+      value.cleanupPending !== undefined && typeof value.cleanupPending !== 'boolean' ||
+      value.result !== undefined && !validResult(value.result)) return false;
+  if (value.version === 2 && (value.bodyLength === undefined || value.contentHash === undefined)) return false;
+  if ((Number(value.pageCount) === 0) !== (Number(value.total) === 0) ||
+      Number(value.pageCount) > Number(value.total) || Number(value.total) > Number(value.pageCount) * STAGED_SYNC_LIMITS.pageNodes) return false;
+  if (value.phase === 'receiving' && (Number(value.pageCount) !== 0 || Number(value.pageCursor) !== 0 ||
+      Number(value.processed) !== 0 || Number(value.total) !== 0)) return false;
+  if (value.phase === 'parsing' && (Number(value.pageCursor) !== 0 || Number(value.processed) !== 0)) return false;
+  if (value.phase === 'fingerprinting' && (Number(value.pageCount) < 1 || Number(value.pageCursor) >= Number(value.pageCount) ||
+      Number(value.total) < 1 || Number(value.processed) >= Number(value.total) ||
+      Number(value.processed) < Number(value.pageCursor) || Number(value.processed) > Number(value.pageCursor) * STAGED_SYNC_LIMITS.pageNodes ||
+      Number(value.total) - Number(value.processed) < Number(value.pageCount) - Number(value.pageCursor) ||
+      Number(value.total) - Number(value.processed) > (Number(value.pageCount) - Number(value.pageCursor)) * STAGED_SYNC_LIMITS.pageNodes)) return false;
+  if (['fingerprinting', 'committing'].includes(value.phase as string) && (!value.contentHash || !value.kind)) return false;
+  if (value.phase === 'committing' && (Number(value.pageCount) < 1 || Number(value.pageCursor) !== Number(value.pageCount) ||
+      Number(value.processed) !== Number(value.total))) return false;
+  if (value.cleanupPending === true && !terminal(value as unknown as Job) ||
+      terminal(value as unknown as Job) && value.userinfo !== null ||
+      value.phase === 'complete' && (value.result === undefined || value.error !== undefined) ||
+      value.phase === 'failed' && value.error === undefined ||
+      value.phase !== 'failed' && value.error !== undefined) return false;
+  return true;
+}
+
+async function hashJson(value: unknown): Promise<string> {
+  let serialized: string;
+  try { serialized = JSON.stringify(value); } catch { throw new StagedSyncStorageCorruptionError(); }
+  if (typeof serialized !== 'string') throw new StagedSyncStorageCorruptionError();
+  return sha256(serialized);
+}
+
+function validPage(value: unknown, requireNodesHash = false, requireFingerprintsHash = false): value is Page {
+  if (!isRecord(value) || Object.keys(value).some(key => !['nodes', 'fingerprints', 'nodesHash', 'fingerprintsHash'].includes(key)) ||
+      !Array.isArray(value.nodes) || value.nodes.length < 1 || value.nodes.length > STAGED_SYNC_LIMITS.pageNodes ||
+      value.nodes.some(node => !isRecord(node) || Object.keys(node).some(key => !['detail', 'name'].includes(key)) ||
+        !isRecord(node.detail) || typeof node.name !== 'string' || node.name.length < 1 || node.name.length > 256)) return false;
+  let nodesJson: string;
+  try { nodesJson = JSON.stringify(value.nodes); } catch { return false; }
+  if (textEncoder.encode(nodesJson).byteLength > STAGED_SYNC_LIMITS.pageBytes ||
+      value.fingerprints !== undefined && (!Array.isArray(value.fingerprints) || value.fingerprints.length !== value.nodes.length ||
+        value.fingerprints.some(item => typeof item !== 'string' || !hashPattern.test(item))) ||
+      value.nodesHash !== undefined && (typeof value.nodesHash !== 'string' || !hashPattern.test(value.nodesHash)) ||
+      value.fingerprintsHash !== undefined && (typeof value.fingerprintsHash !== 'string' || !hashPattern.test(value.fingerprintsHash))) return false;
+  if (value.fingerprints === undefined && value.fingerprintsHash !== undefined) return false;
+  if (requireNodesHash && value.nodesHash === undefined || requireFingerprintsHash && value.fingerprintsHash === undefined) return false;
+  return true;
+}
 
 function pagesFor(nodes: ParsedNode[]): Page[] {
   const pages: Page[] = [];
@@ -60,13 +151,9 @@ export class StagedSync {
   constructor(private storage: StagedSyncStorage, private clock: () => number = Date.now) {}
 
   private async load(): Promise<Job | undefined> {
-    const job = await this.storage.get<Job>(JOB_KEY);
-    if (!job || job.version !== 1 || !/^[\w-]{1,128}$/.test(job.id) || !/^[\w-]{1,128}$/.test(job.sourceId) ||
-        !['receiving', 'parsing', 'fingerprinting', 'committing', 'complete', 'failed', 'cancelled'].includes(job.phase) ||
-        !Number.isSafeInteger(job.rawCount) || job.rawCount < 1 || job.rawCount > 525 ||
-        !Number.isSafeInteger(job.pageCount) || job.pageCount < 0 || job.pageCount > 5000 ||
-        !Number.isSafeInteger(job.pageCursor) || job.pageCursor < 0 || job.pageCursor > job.pageCount ||
-        !Number.isSafeInteger(job.expiresAt) || !Number.isSafeInteger(job.nextAt)) return undefined;
+    const job: unknown = await this.storage.get<unknown>(JOB_KEY);
+    if (job === undefined) return undefined;
+    if (!validJob(job)) throw new StagedSyncStorageCorruptionError();
     return job;
   }
 
@@ -86,10 +173,10 @@ export class StagedSync {
     const previous = await this.load();
     if (previous && !terminal(previous) && previous.expiresAt > this.clock()) throw new PublicError('已有分片同步任务，请等待完成或取消');
     if (previous) await this.cleanup(previous);
-    const createdAt = this.clock();
-    const job: Job = { version: 1, id: id(), sourceId: str(sub.id), baselineVersion: await sourceVersion(sub), phase: 'receiving', createdAt,
+    const createdAt = this.clock(), contentHash = await sha256(value);
+    const job: Job = { version: 2, id: id(), sourceId: str(sub.id), baselineVersion: await sourceVersion(sub), phase: 'receiving', createdAt,
       expiresAt: createdAt + STAGED_SYNC_LIMITS.lifetimeMs, rawCount: Math.ceil(value.length / STAGED_SYNC_LIMITS.chunkCharacters),
-      pageCount: 0, pageCursor: 0, processed: 0, total: 0, userinfo, nextAt: createdAt + 1000 };
+      pageCount: 0, pageCursor: 0, processed: 0, total: 0, userinfo, bodyLength: value.length, contentHash, nextAt: createdAt + 1000 };
     await this.storage.put({ [JOB_KEY]: job });
     for (let start = 0; start < job.rawCount; start += 64) {
       const values: Record<string, unknown> = {};
@@ -142,11 +229,20 @@ export class StagedSync {
         const pieces: string[] = [];
         for (let index = 0; index < job.rawCount; index++) {
           const part = await this.storage.get<string>(rawKey(job, index));
-          if (typeof part !== 'string') throw new Error('MISSING_STAGE');
+          const expectedLength = job.bodyLength === undefined
+            ? index === job.rawCount - 1 ? part?.length ?? 0 : STAGED_SYNC_LIMITS.chunkCharacters
+            : Math.min(STAGED_SYNC_LIMITS.chunkCharacters, job.bodyLength - index * STAGED_SYNC_LIMITS.chunkCharacters);
+          if (typeof part !== 'string' || part.length !== expectedLength || expectedLength < 1 ||
+              part.length > STAGED_SYNC_LIMITS.chunkCharacters) {
+            throw new StagedSyncStorageCorruptionError();
+          }
           pieces.push(part);
         }
         const body = pieces.join('');
-        job.contentHash = await sha256(body);
+        if (textEncoder.encode(body).byteLength > STAGED_SYNC_LIMITS.bodyBytes) throw new StagedSyncStorageCorruptionError();
+        const bodyHash = await sha256(body);
+        if (job.contentHash && job.contentHash !== bodyHash) throw new StagedSyncStorageCorruptionError();
+        if (!job.contentHash) job.contentHash = bodyHash;
         const sub = await env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(job.sourceId).first<Record<string, any>>();
         if (!sub) { await this.finish(job, 'failed', 'STAGED_SYNC_SOURCE_MISSING'); return { active: false, nextAt: null, changed: false }; }
         if (str(sub.content_hash) === job.contentHash) {
@@ -159,6 +255,7 @@ export class StagedSync {
         const parsed = parseSubscriptionResponse(body);
         if (parsed.errors.length) throw new PublicError('分片同步要求完整解析');
         const pages = pagesFor(parsed.nodes);
+        for (const page of pages) page.nodesHash = await hashJson(page.nodes);
         job.pageCount = pages.length; job.total = parsed.nodes.length; job.kind = parsed.kind;
         await this.storage.put({ [JOB_KEY]: job });
         for (let start = 0; start < pages.length; start += 64) {
@@ -167,9 +264,30 @@ export class StagedSync {
         job.phase = 'fingerprinting';
       } else if (job.phase === 'fingerprinting') {
         const key = pageKey(job, job.pageCursor), page = await this.storage.get<Page>(key);
-        if (!page || !Array.isArray(page.nodes) || !page.nodes.length || page.nodes.length > STAGED_SYNC_LIMITS.pageNodes) throw new Error('INVALID_STAGE');
+        if (!validPage(page, job.version === 2)) throw new StagedSyncStorageCorruptionError();
+        const nodesHash = await hashJson(page.nodes);
+        if (page.nodesHash && page.nodesHash !== nodesHash) throw new StagedSyncStorageCorruptionError();
+        if (page.fingerprints === undefined && page.fingerprintsHash !== undefined) throw new StagedSyncStorageCorruptionError();
+        if (page.fingerprints !== undefined) {
+          const fingerprintsHash = await hashJson(page.fingerprints);
+          if (page.fingerprintsHash && fingerprintsHash !== page.fingerprintsHash ||
+              job.version === 2 && !page.fingerprintsHash) {
+            throw new StagedSyncStorageCorruptionError();
+          }
+          const recalculated = await Promise.all(page.nodes.map(node => fingerprint(node.detail)));
+          if (recalculated.some((value, index) => value !== page.fingerprints![index])) {
+            throw new StagedSyncStorageCorruptionError();
+          }
+          page.fingerprintsHash = fingerprintsHash;
+        }
+        page.nodesHash = nodesHash;
         page.fingerprints = await Promise.all(page.nodes.map(node => fingerprint(node.detail)));
-        job.pageCursor++; job.processed += page.nodes.length;
+        page.fingerprintsHash = await hashJson(page.fingerprints);
+        const nextCursor = job.pageCursor + 1, nextProcessed = job.processed + page.nodes.length;
+        if (nextProcessed > job.total || nextCursor === job.pageCount && nextProcessed !== job.total) {
+          throw new StagedSyncStorageCorruptionError();
+        }
+        job.pageCursor = nextCursor; job.processed = nextProcessed;
         if (job.pageCursor === job.pageCount) job.phase = 'committing';
         job.nextAt = nowMs + 1000;
         await this.storage.put({ [key]: page, [JOB_KEY]: job });
@@ -186,10 +304,19 @@ export class StagedSync {
         const nodes: ParsedNode[] = [], fingerprints: string[] = [];
         for (let index = 0; index < job.pageCount; index++) {
           const page = await this.storage.get<Page>(pageKey(job, index));
-          if (!page || !Array.isArray(page.nodes) || !Array.isArray(page.fingerprints) || page.nodes.length !== page.fingerprints.length) throw new Error('INVALID_STAGE');
+          if (!validPage(page, job.version === 2, job.version === 2) || !page.fingerprints) throw new StagedSyncStorageCorruptionError();
+          const nodesHash = await hashJson(page.nodes), fingerprintsHash = await hashJson(page.fingerprints);
+          if (page.nodesHash && page.nodesHash !== nodesHash ||
+              page.fingerprintsHash && page.fingerprintsHash !== fingerprintsHash) throw new StagedSyncStorageCorruptionError();
+          if (!page.fingerprintsHash) {
+            const recalculated = await Promise.all(page.nodes.map(node => fingerprint(node.detail)));
+            if (recalculated.some((value, fingerprintIndex) => value !== page.fingerprints![fingerprintIndex])) {
+              throw new StagedSyncStorageCorruptionError();
+            }
+          }
           nodes.push(...page.nodes); fingerprints.push(...page.fingerprints);
         }
-        if (nodes.length !== job.total) throw new Error('INVALID_STAGE');
+        if (nodes.length !== job.total) throw new StagedSyncStorageCorruptionError();
         const { withDataLock } = await import('./api');
         const result = await withDataLock(env, async () => {
           const sub = await env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(job.sourceId).first<Record<string, any>>();
@@ -208,6 +335,7 @@ export class StagedSync {
       return { active: true, nextAt: job.nextAt, changed: false };
     } catch (error) {
       if (committed) throw error;
+      if (error instanceof StagedSyncStorageCorruptionError) throw error;
       if (isQuotaError(error)) {
         job.nextAt = nextUtcDay(nowMs);
         await this.storage.put({ [JOB_KEY]: job });

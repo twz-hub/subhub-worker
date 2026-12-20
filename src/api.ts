@@ -82,6 +82,7 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import type { AuditAlertCode } from './audit-alerts';
+import { StagedSyncStorageCorruptionError } from './staged-sync';
 import { parseAuditRetentionHistoryExportQuery, parseAuditRetentionHistoryQuery } from './audit-retention-history';
 import { parseAuditExportTemplateAuditQuery } from './audit-export-template-audit';
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
@@ -2152,7 +2153,11 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/subs/sync/staged': async ctx => {
     if (!ctx.env.CLOUD?.stagedSyncStatus) return fail('分片同步需要云端协调器', 503);
-    return ok(await ctx.env.CLOUD.stagedSyncStatus());
+    try { return ok(await ctx.env.CLOUD.stagedSyncStatus()); }
+    catch (error) {
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
   },
   'POST /api/subs/sync/staged': async ctx => {
     if (!ctx.env.CLOUD?.enqueueStagedSync) return fail('分片同步需要云端协调器', 503);
@@ -2164,12 +2169,20 @@ const routes: Record<string, Handler> = {
     if (retry) return fail('导入请求过于频繁，请稍后重试', 429, { retry_after: retry });
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(ctx.data.id).first<Record<string, any>>();
     if (!sub) return fail('订阅源不存在', 404);
-    return ok(await ctx.env.CLOUD.enqueueStagedSync(sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+    try { return ok(await ctx.env.CLOUD.enqueueStagedSync(sub, ctx.data.value, ctx.data.subscription_userinfo || null)); }
+    catch (error) {
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
   },
   'POST /api/subs/sync/staged/cancel': async ctx => {
     if (Object.keys(ctx.data).length) throw new PublicError('取消正文需为空对象');
     if (!ctx.env.CLOUD?.cancelStagedSync) return fail('分片同步需要云端协调器', 503);
-    return ok(await ctx.env.CLOUD.cancelStagedSync());
+    try { return ok(await ctx.env.CLOUD.cancelStagedSync()); }
+    catch (error) {
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
   },
   'GET /api/distribution/order': async ctx => {
     if (!ctx.env.CLOUD?.distributionOrder) return fail('分发排序需要云端协调器', 503);

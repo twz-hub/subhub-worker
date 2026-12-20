@@ -1408,3 +1408,24 @@ test('staged API validates input, rejects concurrent submissions and cancellatio
   assert.equal(view.changes(), before);
   assert.deepEqual([...view.stored.keys()].filter(key => key.startsWith('staged-sync:')), ['staged-sync:job']);
 });
+
+test('staged API returns 503 for a corrupt job and preserves it across reads and mutations', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: links(1) })).status, 200);
+  const job = view.stored.get('staged-sync:job') as any;
+  job.phase = 'unknown';
+  view.stored.set('staged-sync:job', job);
+  const corrupted = structuredClone(job);
+
+  for (const [path, body] of [['/api/subs/sync/staged', undefined],
+    ['/api/subs/sync/staged', { id: 'source', value: links(2) }], ['/api/subs/sync/staged/cancel', {}]] as const) {
+    const response = await view.call(path, body);
+    assert.equal(response.status, 503);
+    const payload = await response.json() as any;
+    assert.equal(payload.ok, false);
+    assert.equal(payload.error, '分片同步存储损坏，拒绝操作');
+    assert.deepEqual(Object.keys(payload).sort(), ['error', 'ok']);
+    assert.deepEqual(view.stored.get('staged-sync:job'), corrupted);
+  }
+  assert.equal(view.source().node_ids, '[]');
+});

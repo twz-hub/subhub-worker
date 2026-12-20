@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { StagedSync, STAGED_SYNC_LIMITS, type StagedSyncStorage } from '../src/staged-sync';
+import { StagedSync, STAGED_SYNC_LIMITS, StagedSyncStorageCorruptionError, type StagedSyncStorage } from '../src/staged-sync';
 import type { Env } from '../src/types';
 import { sha256 } from '../src/util';
 
@@ -18,7 +18,9 @@ class StageStorage implements StagedSyncStorage {
   values = new Map<string, unknown>();
   maxValueBytes = 0;
   failComplete = false;
-  async get<Value>(key: string): Promise<Value | undefined> { return structuredClone(this.values.get(key)) as Value | undefined; }
+  async get<Value>(key: string): Promise<Value | undefined> {
+    return structuredClone(this.values.get(key)) as Value | undefined;
+  }
   async put(values: Record<string, unknown>) {
     assert.ok(Object.keys(values).length <= 128);
     if (this.failComplete && (values['staged-sync:job'] as any)?.phase === 'complete') {
@@ -115,6 +117,16 @@ test('single source fingerprints across alarms/restarts and publishes membership
   assert.equal(view.mutations(), written);
 });
 
+test('new job pins a bounded UTF-8 body digest without exposing the digest or body in status', async context => {
+  const view = fixture(context), body = links(1) + '\n#中文续抓';
+  await view.engine().enqueue(view.sub(), body);
+  const job = view.storage.values.get('staged-sync:job') as any;
+  assert.equal(job.version, 2);
+  assert.equal(job.bodyLength, body.length);
+  assert.equal(job.contentHash, await sha256(body));
+  assert.doesNotMatch(JSON.stringify(await view.engine().status()), /#中文续抓|[a-f0-9]{64}/);
+});
+
 test('invalid partial content, concurrent source updates and expired jobs retain authoritative membership', async context => {
   const view = fixture(context), baseline = view.mutations();
   await view.engine().enqueue(view.sub(), links(1) + '\ntrojan://demo@b.example.com:invalid#b');
@@ -164,6 +176,148 @@ test('duplicate enqueue, cancel, oversized input and interrupted receiving fail 
   await view.advance();
   assert.equal((await view.engine().status()).job?.error, 'STAGED_SYNC_FAILED');
   assert.equal(view.mutations(), baseline);
+});
+
+test('corrupted persisted job is visible as an error and cannot be overwritten or cancelled', async context => {
+  const view = fixture(context), engine = view.engine();
+  await engine.enqueue(view.sub(), links(1));
+  const job = view.storage.values.get('staged-sync:job') as any;
+  job.phase = 'unknown';
+  view.storage.values.set('staged-sync:job', job);
+  const before = structuredClone([...view.storage.values.entries()]);
+  const baseline = view.mutations();
+
+  await assert.rejects(engine.status(), StagedSyncStorageCorruptionError);
+  await assert.rejects(engine.enqueue(view.sub(), links(2)), StagedSyncStorageCorruptionError);
+  await assert.rejects(engine.cancel(), StagedSyncStorageCorruptionError);
+  await assert.rejects(engine.advance(view.env), StagedSyncStorageCorruptionError);
+  assert.deepEqual([...view.storage.values.entries()], before);
+  assert.equal(view.mutations(), baseline);
+  assert.equal(view.sub().node_ids, '[]');
+});
+
+test('persisted job invariants reject invalid cursors, lengths, hashes and unknown fields without writes', async context => {
+  const corruptions: Array<(job: Record<string, any>) => void> = [
+    job => { job.pageCursor = 1; },
+    job => { job.bodyLength = STAGED_SYNC_LIMITS.chunkCharacters + 1; },
+    job => { job.contentHash = 'not-a-hash'; },
+    job => { job.version = 3; },
+    job => { job.unrecognized = 'SECRET'; },
+    job => { job.result = { added: 0, removed: 0, skipped: 0, sourceUrl: 'https://private.invalid/token' }; },
+    job => { job.cleanupPending = true; },
+  ];
+  for (const corrupt of corruptions) {
+    const view = fixture(context), engine = view.engine();
+    await engine.enqueue(view.sub(), links(1));
+    const job = view.storage.values.get('staged-sync:job') as Record<string, any>;
+    corrupt(job);
+    view.storage.values.set('staged-sync:job', job);
+    const before = structuredClone([...view.storage.values.entries()]);
+    const baseline = view.mutations();
+    await assert.rejects(engine.status(), StagedSyncStorageCorruptionError);
+    await assert.rejects(engine.enqueue(view.sub(), links(2)), StagedSyncStorageCorruptionError);
+    assert.deepEqual([...view.storage.values.entries()], before);
+    assert.equal(view.mutations(), baseline);
+  }
+});
+
+test('a persisted null job value is corruption rather than an empty queue', async context => {
+  const view = fixture(context), engine = view.engine();
+  view.storage.values.set('staged-sync:job', null);
+  const before = structuredClone([...view.storage.values.entries()]);
+  const baseline = view.mutations();
+  await assert.rejects(engine.status(), StagedSyncStorageCorruptionError);
+  await assert.rejects(engine.enqueue(view.sub(), links(1)), StagedSyncStorageCorruptionError);
+  await assert.rejects(engine.cancel(), StagedSyncStorageCorruptionError);
+  await assert.rejects(engine.advance(view.env), StagedSyncStorageCorruptionError);
+  assert.deepEqual([...view.storage.values.entries()], before);
+  assert.equal(view.mutations(), baseline);
+});
+
+test('modified staged body is rejected before parsing and preserves every checkpoint', async context => {
+  const view = fixture(context), engine = view.engine(), body = links(2);
+  await engine.enqueue(view.sub(), body);
+  const rawKey = [...view.storage.values.keys()].find(key => key.endsWith(':raw:0'))!;
+  view.storage.values.set(rawKey, body.replace('node-0.example.com', 'other.example.com'));
+  const before = structuredClone([...view.storage.values.entries()]);
+  const baseline = view.mutations();
+
+  await assert.rejects(view.advance(), StagedSyncStorageCorruptionError);
+  assert.deepEqual([...view.storage.values.entries()], before);
+  assert.equal(view.mutations(), baseline);
+  assert.equal(view.sub().node_ids, '[]');
+});
+
+test('modified node or fingerprint page is rejected before final D1 publication', async context => {
+  for (const field of ['node', 'fingerprint', 'fingerprint-hash', 'missing-fingerprints', 'missing-page', 'oversized-page'] as const) {
+    const view = fixture(context), body = links(1);
+    await view.engine().enqueue(view.sub(), body);
+    await view.advance(); await view.advance();
+    const key = [...view.storage.values.keys()].find(item => item.endsWith(':page:0'))!;
+    const page = view.storage.values.get(key) as any;
+    if (field === 'node') { page.nodes[0].detail.port = 444; view.storage.values.set(key, page); }
+    else if (field === 'fingerprint') { page.fingerprints[0] = 'f'.repeat(64); view.storage.values.set(key, page); }
+    else if (field === 'fingerprint-hash') { delete page.fingerprintsHash; view.storage.values.set(key, page); }
+    else if (field === 'missing-fingerprints') { delete page.fingerprints; view.storage.values.set(key, page); }
+    else if (field === 'oversized-page') { page.nodes[0].detail.extension = 'x'.repeat(STAGED_SYNC_LIMITS.pageBytes); view.storage.values.set(key, page); }
+    else view.storage.values.delete(key);
+    const before = structuredClone([...view.storage.values.entries()]);
+    const baseline = view.mutations();
+
+    await assert.rejects(view.advance(), StagedSyncStorageCorruptionError);
+    assert.deepEqual([...view.storage.values.entries()], before);
+    assert.equal(view.mutations(), baseline);
+    assert.equal(view.sub().node_ids, '[]');
+  }
+});
+
+test('UTF-8 content spanning a durable chunk boundary keeps its original fingerprint', async context => {
+  const view = fixture(context), body = '\n'.repeat(STAGED_SYNC_LIMITS.chunkCharacters - 1) + '#中\n' + links(1);
+  await view.engine().enqueue(view.sub(), body);
+  await view.advance(); await view.advance();
+  assert.equal((await view.engine().status()).job?.phase, 'committing');
+  assert.equal((await view.advance()).changed, true);
+  assert.equal(view.sub().content_hash, await sha256(body));
+  assert.equal(JSON.parse(view.sub().node_ids as string).length, 1);
+});
+
+test('legacy v1 staged jobs resume and gain checksummed checkpoints', async context => {
+  const view = fixture(context), engine = view.engine(), body = links(1);
+  await engine.enqueue(view.sub(), body);
+  const job = view.storage.values.get('staged-sync:job') as any;
+  job.version = 1;
+  delete job.bodyLength;
+  delete job.contentHash;
+  view.storage.values.set('staged-sync:job', job);
+  await view.advance();
+  await view.advance();
+  const page = [...view.storage.values.entries()].find(([key]) => key.endsWith(':page:0'))![1] as any;
+  assert.match(page.nodesHash, /^[a-f0-9]{64}$/);
+  assert.match(page.fingerprintsHash, /^[a-f0-9]{64}$/);
+  assert.equal((await engine.status()).job?.phase, 'committing');
+});
+
+test('legacy page cardinality drift is preserved as corruption instead of being cleaned as a failed sync', async context => {
+  const view = fixture(context), body = links(2);
+  await view.engine().enqueue(view.sub(), body);
+  const job = view.storage.values.get('staged-sync:job') as any;
+  job.version = 1;
+  delete job.bodyLength;
+  delete job.contentHash;
+  view.storage.values.set('staged-sync:job', job);
+  await view.advance(); await view.advance();
+  const key = [...view.storage.values.keys()].find(item => item.endsWith(':page:0'))!;
+  const page = view.storage.values.get(key) as any;
+  page.nodes.pop(); page.fingerprints.pop();
+  delete page.nodesHash; delete page.fingerprintsHash;
+  view.storage.values.set(key, page);
+  const before = structuredClone([...view.storage.values.entries()]);
+  const baseline = view.mutations();
+
+  await assert.rejects(view.advance(), StagedSyncStorageCorruptionError);
+  assert.deepEqual([...view.storage.values.entries()], before);
+  assert.equal(view.mutations(), baseline);
+  assert.equal(view.sub().node_ids, '[]');
 });
 
 test('a lost DO completion write retries the committed hash without a second business write', async context => {

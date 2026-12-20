@@ -55,6 +55,8 @@ export function buildOpenApi(markdown) {
         ...(route.method === 'get' && route.path === '/api/backups/recovery-drill/events'
           ? { '404': { description: 'Requested recovery drill does not exist.' },
             '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt.' } } : {}),
+        ...(route.path.startsWith('/api/subs/sync/staged')
+          ? { '503': { description: 'Staged sync job header is corrupt; it is preserved and not overwritten.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export'
           ? { '503': { description: 'Health alert inbox coordinator is unavailable or retained state is corrupt; no partial export is returned.' } } : {}),
         ...(route.method === 'get' && (route.path === '/api/health/alerts/inbox/audit' || route.path === '/api/health/alerts/inbox/audit/export')

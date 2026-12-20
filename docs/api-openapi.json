@@ -10520,6 +10520,9 @@
           },
           "500": {
             "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Staged sync job header is corrupt; it is preserved and not overwritten."
           }
         },
         "x-subhub-access-class": "admin",
@@ -10554,6 +10557,9 @@
           },
           "500": {
             "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Staged sync job header is corrupt; it is preserved and not overwritten."
           }
         },
         "x-subhub-access-class": "admin",
@@ -10590,6 +10596,9 @@
           },
           "500": {
             "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Staged sync job header is corrupt; it is preserved and not overwritten."
           }
         },
         "x-subhub-access-class": "admin",
