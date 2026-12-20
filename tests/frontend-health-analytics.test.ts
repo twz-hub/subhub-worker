@@ -22,6 +22,7 @@ class ElementStub {
   removeChild(child: ElementStub) { this.children = this.children.filter(value => value !== child); child.parentNode = null; return child; }
   addEventListener(type: string, callback: () => unknown) { this.listeners.set(type, callback); }
   click() { return this.listeners.get('click')?.(); }
+  dispatch(type: string) { return this.listeners.get(type)?.(); }
 }
 function fixture(options: any = {}) {
   const { ClockDate = Date, ...dependencies } = options;
@@ -117,6 +118,7 @@ test('empty and all-unmeasured nodes show honest compact states without a fake t
   assert.match(root.textContent, /其他来源/);
   assert.doesNotMatch(root.textContent, /secret.invalid|token|NaN|Infinity/);
   assert.equal(find(root, node => node.tagName === 'svg'), undefined);
+  assert.equal(find(root, node => node.className === 'health-analytics-drilldown'), undefined);
 });
 
 test('authorization loss and epoch changes clear cached nodes and block old navigation controls', () => {
@@ -149,6 +151,7 @@ test('trend aggregates only the last fourteen valid samples and matches skipped-
   const active = report.trend.find((point: any) => point.day === '2026-12-12');
   assert.equal(active?.checks, 10);
   assert.equal(active?.failures, 0);
+  assert.deepEqual(Array.from(report.trendDetails.find((point: any) => point.day === '2026-12-12')?.failedNodes || []), []);
 });
 
 test('trend fills each selected calendar window while keeping sample-free days disconnected', () => {
@@ -260,4 +263,124 @@ test('failure trend names the highest observed failure day and explains sample l
   assert.match(root.textContent, /样本数量有限，不代表长期可用率/);
   analytics.updateNodes([{ ...healthy, history: [] }]);
   assert.match(root.textContent, /所选窗口内暂无有效测活历史/);
+});
+
+test('daily failure drilldown aggregates nodes, keeps no-failure dates explicit and navigates by stable id', () => {
+  const now = Date.parse('2026-12-21T12:00:00.000Z');
+  class ClockDate extends Date { static now() { return now; } }
+  const opened: string[] = [];
+  const { analytics, root } = fixture({ ClockDate, onNode: (id: string) => opened.push(id) });
+  const nodes = [
+    { ...healthy, id: 'private-node-a', name: 'Repeated node label', history: [
+      { t: '2026-12-20T09:00:00.000Z', ok: 0 }, { t: '2026-12-20T10:00:00.000Z', ok: 0 },
+      { t: '2026-12-21T09:00:00.000Z', ok: 1 },
+    ] },
+    { ...healthy, id: 'private-node-b', name: 'No failure today', history: [
+      { t: '2026-12-20T11:00:00.000Z', ok: 1 }, { t: '2026-12-21T10:00:00.000Z', ok: 1 },
+    ] },
+    { ...healthy, id: '', name: 'No stable id', history: [{ t: '2026-12-20T12:00:00.000Z', ok: 0 }] },
+  ];
+  const report = analytics.analyze(nodes, now, 14);
+  const failedDay = report.trendDetails.find((item: any) => item.day === '2026-12-20');
+  assert.equal(failedDay.checks, 4);
+  assert.equal(failedDay.failures, 3);
+  assert.deepEqual(Array.from(failedDay.failedNodes, (item: any) => [item.id, item.failures]), [
+    ['private-node-a', 2], [null, 1],
+  ]);
+
+  analytics.updateNodes(nodes);
+  const select = find(root, node => node.tagName === 'select' && node.attributes.get('aria-label') === '选择日期查看失败节点');
+  const list = find(root, node => node.className === 'health-analytics-drilldown-list');
+  const status = find(root, node => node.className === 'health-analytics-drilldown-status');
+  assert.ok(select); assert.ok(list); assert.ok(status);
+  assert.equal(status?.attributes.get('role'), 'status');
+  assert.equal(status?.attributes.get('aria-live'), 'polite');
+  assert.equal(select?.children.length, 2);
+  assert.match(status?.textContent || '', /2026-12-21 · 0\/2 次失败（0%）.*涉及 0 个失败节点/);
+  assert.match(list?.textContent || '', /该日有效样本没有失败节点/);
+  select!.value = '2026-12-20'; select!.dispatch('change');
+  assert.match(status?.textContent || '', /2026-12-20 · 3\/4 次失败（75%）.*涉及 2 个失败节点/);
+  const actions = collect(list!, node => node.className.includes('health-analytics-drilldown-action'));
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].tagName, 'button');
+  assert.match(actions[0].attributes.get('aria-label') || '', /Repeated node label，2 次失败/);
+  assert.match(list?.textContent || '', /No stable id/);
+  assert.doesNotMatch(root.textContent, /private-node-a|private-node-b/);
+  actions[0].click();
+  assert.deepEqual(opened, ['private-node-a']);
+});
+
+test('failure drilldown clears old account data and rejects detached actions after an epoch change', () => {
+  const now = Date.parse('2026-12-21T12:00:00.000Z');
+  class ClockDate extends Date { static now() { return now; } }
+  let epoch = 1, currentNodes = [{ ...healthy, id: 'account-a-id', name: 'Private account A', history: [{ t: '2026-12-21T09:00:00.000Z', ok: 0 }] }];
+  const opened: string[] = [];
+  const { analytics, root } = fixture({ ClockDate, epoch: () => epoch, getNodes: () => currentNodes,
+    onNode: (id: string) => opened.push(id) });
+  const stale = find(root, node => node.className.includes('health-analytics-drilldown-action'));
+  assert.ok(stale);
+  epoch = 2;
+  currentNodes = [{ ...healthy, id: 'account-b-id', name: 'Private account B', history: [{ t: '2026-12-21T10:00:00.000Z', ok: 0 }] }];
+  stale!.click();
+  assert.deepEqual(opened, []);
+  analytics.refresh();
+  assert.match(root.textContent, /Private account B/);
+  assert.doesNotMatch(root.textContent, /Private account A|account-a-id/);
+  const current = find(root, node => node.className.includes('health-analytics-drilldown-action'));
+  current?.click();
+  assert.deepEqual(opened, ['account-b-id']);
+});
+
+test('failed local snapshot reads clear stale analysis, hide raw errors and recover by retry', () => {
+  let unavailable = false;
+  let currentNodes = [{ ...healthy, id: 'old-node', name: 'Private previous snapshot' }];
+  const opened: string[] = [];
+  const { analytics, root } = fixture({ getNodes: () => {
+    if (unavailable) throw new Error('private address and token');
+    return currentNodes;
+  }, onNode: (id: string) => opened.push(id) });
+  const oldAction = find(root, node => node.className.includes('health-analytics-action') && node.textContent.includes('Private previous snapshot'));
+  assert.ok(oldAction);
+  assert.match(root.textContent, /Private previous snapshot/);
+  unavailable = true;
+  analytics.refresh();
+  oldAction!.click();
+  assert.deepEqual(opened, []);
+  assert.match(root.textContent, /健康分析读取失败/);
+  assert.match(root.textContent, /无法读取当前节点列表/);
+  assert.doesNotMatch(root.textContent, /Private previous snapshot|private address|token/);
+  const recalculate = find(root, node => node.tagName === 'button' && node.textContent.includes('重算当前列表'));
+  assert.equal(recalculate?.disabled, false);
+
+  unavailable = false;
+  currentNodes = [{ ...healthy, id: 'new-node', name: 'Recovered current snapshot' }];
+  recalculate?.click();
+  assert.match(root.textContent, /Recovered current snapshot/);
+  assert.doesNotMatch(root.textContent, /Private previous snapshot|private address/);
+  find(root, node => node.className.includes('health-analytics-action') && node.textContent.includes('Recovered current snapshot'))?.click();
+  assert.deepEqual(opened, ['new-node']);
+});
+
+test('failure drilldown bounds keyboard actions to fifty nodes and reports the remainder', () => {
+  const now = Date.parse('2026-12-21T12:00:00.000Z');
+  class ClockDate extends Date { static now() { return now; } }
+  const opened: string[] = [];
+  const { analytics, root } = fixture({ ClockDate, onNode: (id: string) => opened.push(id) });
+  const nodes = Array.from({ length: 52 }, (_, index) => ({ ...healthy,
+    id: 'private-overflow-' + index, name: 'Failed node ' + String(index).padStart(2, '0'),
+    history: [{ t: '2026-12-20T09:00:00.000Z', ok: 0 }],
+  }));
+  analytics.updateNodes(nodes);
+  const list = find(root, node => node.className === 'health-analytics-drilldown-list');
+  const status = find(root, node => node.className === 'health-analytics-drilldown-status');
+  assert.ok(list); assert.ok(status);
+  const actions = collect(list!, node => node.className.includes('health-analytics-drilldown-action'));
+  assert.equal(actions.length, 50);
+  assert.equal(actions.every(node => node.tagName === 'button' && node.type === 'button'), true);
+  assert.match(status!.textContent, /涉及 52 个失败节点/);
+  assert.match(list!.textContent, /仅显示前 50 个节点；2 个节点未展开/);
+  assert.match(list!.textContent, /Failed node 00/);
+  assert.doesNotMatch(list!.textContent, /Failed node 51|private-overflow/);
+  actions[0].click(); actions.at(-1)!.click();
+  assert.deepEqual(opened, ['private-overflow-0', 'private-overflow-49']);
 });

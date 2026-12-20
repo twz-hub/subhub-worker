@@ -11,7 +11,7 @@
     return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(valueText) ? valueText : valueText + '+08:00');
   };
   const dayLabel = stamp => new Date(stamp + 8 * 3600000).toISOString().slice(0, 10);
-  let root = null, controls = null, nodes = [], deps = {}, owner = null, days = 14;
+  let root = null, controls = null, nodes = [], deps = {}, owner = null, days = 14, generation = 0;
   const allowed = () => typeof deps.authorized === 'function' && deps.authorized();
   const epoch = () => typeof deps.epoch === 'function' ? deps.epoch() : 0;
 
@@ -25,12 +25,12 @@
   function analyze(input, now = Date.now(), period = 14) {
     const list = Array.isArray(input) ? input.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
     const quality = Object.fromEntries(Object.keys(grades).map(key => [key, 0]));
-    const protocols = new Map(), origins = new Map(), countries = new Map(), trend = new Map(), sourceHealth = new Map();
+    const protocols = new Map(), origins = new Map(), countries = new Map(), trend = new Map(), sourceHealth = new Map(), failureNodesByDay = new Map();
     let alive = 0, checked = 0, latencyTotal = 0, latencyCount = 0;
     const windowDays = [7, 14, 30].includes(period) ? period : 14;
     const lastTrendStamp = Date.parse(dayLabel(now) + 'T00:00:00+08:00'), firstTrendStamp = lastTrendStamp - (windowDays - 1) * DAY;
     const slow = [], cutoff = firstTrendStamp;
-    for (const node of list) {
+    for (const [nodeIndex, node] of list.entries()) {
       const rating = globalThis.SubHubNodeQuality.scoreNodeQuality(node, now);
       quality[rating.grade]++;
       const protocol = safeText(node.type), origin = Object.hasOwn(sources, node.source) ? sources[node.source] : '其他来源';
@@ -59,6 +59,17 @@
         if (!Number.isFinite(stamp) || stamp < cutoff || stamp > now + 300000) continue;
         const day = dayLabel(stamp), point = trend.get(day) || { day, checks: 0, failures: 0 };
         point.checks++; point.failures += entry.ok === 0 ? 1 : 0; trend.set(day, point);
+        if (entry.ok === 0) {
+          let failedNodes = failureNodesByDay.get(day);
+          if (!failedNodes) { failedNodes = new Map(); failureNodesByDay.set(day, failedNodes); }
+          let failedNode = failedNodes.get(nodeIndex);
+          if (!failedNode) {
+            const id = typeof node.id === 'string' && node.id.length <= 128 && node.id.trim() ? node.id : null;
+            failedNode = { id, name: safeText(node.name), failures: 0 };
+            failedNodes.set(nodeIndex, failedNode);
+          }
+          failedNode.failures++;
+        }
       }
     }
     const breakdown = map => Array.from(map, ([key, count]) => ({ key, count })).sort((left, right) => right.count - left.count || left.key.localeCompare(right.key));
@@ -68,10 +79,15 @@
         const day = dayLabel(stamp); points.push(trend.get(day) || { day, checks: 0, failures: 0 });
       }
     }
+    const trendDetails = points.filter(point => point.checks).map(point => ({
+      day: point.day, checks: point.checks, failures: point.failures,
+      failedNodes: Array.from(failureNodesByDay.get(point.day)?.values() || [])
+        .sort((left, right) => right.failures - left.failures || left.name.localeCompare(right.name)),
+    }));
     return { total: list.length, alive, checked, quality, protocols: breakdown(protocols), sources: breakdown(origins),
       sourceHealth: Array.from(sourceHealth.values()).sort((left, right) => right.count - left.count || left.key.localeCompare(right.key)),
       countries: Array.from(countries.values()).sort((left, right) => right.count - left.count),
-      average: latencyCount ? Math.round(latencyTotal / latencyCount) : null,
+      average: latencyCount ? Math.round(latencyTotal / latencyCount) : null, trendDetails,
       slow: slow.sort((left, right) => right.ms - left.ms).slice(0, 5), trend: points };
   }
 
@@ -93,9 +109,17 @@
   }
 
   function clear() {
-    nodes = []; owner = null;
+    generation++; nodes = []; owner = null;
     if (!controls) return;
     controls.content.replaceChildren(); controls.status.textContent = '分析暂不可用'; controls.button.disabled = controls.select.disabled = true;
+  }
+
+  function showReadError() {
+    generation++; nodes = []; owner = null;
+    if (!controls) return;
+    controls.content.replaceChildren(element('p', 'health-analytics-error', '无法读取当前节点列表。修复或刷新列表后可重算。'));
+    controls.status.textContent = '健康分析读取失败；未保留旧账号分析结果。';
+    controls.button.disabled = controls.select.disabled = !allowed();
   }
 
   function section(title) { const result = element('section', 'health-analytics-section'); result.appendChild(element('h3', '', title)); return result; }
@@ -118,7 +142,61 @@
     return `${point.day} · ${point.failures}/${point.checks} 次失败（${share}）`;
   }
 
-  function drawTrend(parent, points) {
+  function renderFailureDrilldown(select, status, list, details, renderOwner, renderGeneration) {
+    const detail = details.find(item => item.day === select.value) || details.at(-1);
+    if (!detail) {
+      status.textContent = '当前窗口没有可展开的测活日期。';
+      list.replaceChildren(element('li', 'health-analytics-empty', '暂无失败节点详情。'));
+      return;
+    }
+    const failureShare = dailyFailureLabel(detail);
+    status.textContent = failureShare + '；涉及 ' + detail.failedNodes.length + ' 个失败节点。';
+    const rows = [];
+    const shown = detail.failedNodes.slice(0, 50);
+    if (!shown.length) rows.push(element('li', 'health-analytics-empty', '该日有效样本没有失败节点。'));
+    for (const item of shown) {
+      const actionable = typeof item.id === 'string' && typeof deps.onNode === 'function';
+      const row = element(actionable ? 'button' : 'span', 'health-analytics-drilldown-node' + (actionable ? ' health-analytics-drilldown-action' : ''));
+      if (actionable) {
+        row.type = 'button';
+        row.setAttribute('aria-label', item.name + '，' + item.failures + ' 次失败；打开节点详情');
+        row.addEventListener('click', () => {
+          if (allowed() && renderOwner === owner && renderOwner === epoch() && renderGeneration === generation) deps.onNode(item.id);
+        });
+      }
+      row.append(element('span', 'health-analytics-row-name', item.name), element('span', 'health-analytics-row-meta', item.failures + ' 次失败'));
+      const container = element('li', 'health-analytics-drilldown-item'); container.appendChild(row); rows.push(container);
+    }
+    if (detail.failedNodes.length > shown.length) {
+      rows.push(element('li', 'health-analytics-note', '仅显示前 50 个节点；' + (detail.failedNodes.length - shown.length) + ' 个节点未展开。'));
+    }
+    list.replaceChildren(...rows);
+  }
+
+  function drawFailureDrilldown(parent, details, renderOwner, renderGeneration) {
+    const group = element('div', 'health-analytics-drilldown');
+    group.appendChild(element('h4', '', '按日期查看失败节点'));
+    const label = element('label', 'health-analytics-drilldown-label', '有样本的日期');
+    const select = element('select', 'input select'); select.setAttribute('aria-label', '选择日期查看失败节点');
+    for (const detail of details) {
+      const option = element('option', '', detail.day + ' · ' + detail.failures + '/' + detail.checks + ' 次失败');
+      option.value = detail.day; select.appendChild(option);
+    }
+    select.value = details.at(-1)?.day || '';
+    label.appendChild(select);
+    const status = element('p', 'health-analytics-drilldown-status');
+    status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
+    const list = element('ul', 'health-analytics-drilldown-list'); list.setAttribute('aria-label', '所选日期的失败节点');
+    select.addEventListener('change', () => {
+      if (allowed() && renderOwner === owner && renderOwner === epoch() && renderGeneration === generation) {
+        renderFailureDrilldown(select, status, list, details, renderOwner, renderGeneration);
+      }
+    });
+    group.append(label, status, list); parent.appendChild(group);
+    renderFailureDrilldown(select, status, list, details, renderOwner, renderGeneration);
+  }
+
+  function drawTrend(parent, points, trendDetails, renderOwner, renderGeneration) {
     if (!points.length) { parent.appendChild(element('p', 'health-analytics-empty', '所选窗口内暂无有效测活历史；测活后将显示失败趋势。')); return; }
     const svg = document.createElementNS(NS, 'svg'); svg.setAttribute('viewBox', '0 0 640 190'); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', '每日测活失败比例，缺少样本的日期断开');
     const title = document.createElementNS(NS, 'title'); title.textContent = '近期失败比例（0%–100%）'; svg.appendChild(title);
@@ -142,6 +220,7 @@
     const list = element('ul', 'health-analytics-trend-list');
     for (const point of points) list.appendChild(element('li', '', dailyFailureLabel(point)));
     details.appendChild(list); parent.appendChild(details);
+    drawFailureDrilldown(parent, trendDetails, renderOwner, renderGeneration);
     const checks = points.reduce((sum, point) => sum + point.checks, 0), failures = points.reduce((sum, point) => sum + point.failures, 0);
     const observed = points.filter(point => point.checks > 0);
     if (!failures) parent.appendChild(element('p', 'health-analytics-trend-summary', '所选窗口的有效历史未记录失败。'));
@@ -182,8 +261,10 @@
   function render(input) {
     if (!allowed() || owner !== epoch()) { clear(); return; }
     if (!controls) return;
-    const renderOwner = owner;
-    const report = analyze(Array.isArray(input) ? input : input?.nodes || nodes, Date.now(), days);
+    const renderOwner = owner, renderGeneration = ++generation;
+    let report;
+    try { report = analyze(Array.isArray(input) ? input : input?.nodes || nodes, Date.now(), days); }
+    catch { showReadError(); return; }
     controls.content.replaceChildren(); controls.button.disabled = controls.select.disabled = false;
     controls.status.textContent = `当前已加载列表 ${report.total} 个节点；历史窗口 ${days} 天、每节点最多 14 条有效 TCP 测活记录。评分与列表一致，不代表长期可用率或实际网速。`;
     if (!report.total) { controls.content.appendChild(element('p', 'health-analytics-empty', '当前列表没有节点。导入节点或调整节点筛选后，分析会随列表更新。')); return; }
@@ -199,11 +280,16 @@
     const origin = section('来源构成'); bars(origin, report.sources, report.total); origin.appendChild(element('p', 'health-analytics-note', '来源按公开类型归类，不区分供应商，也不评价来源质量。'));
     grid.append(quality, protocol, origin); controls.content.appendChild(grid);
     const comparison = section('来源类型健康对比'); drawSourceComparison(comparison, report.sourceHealth); controls.content.appendChild(comparison);
-    const trend = section('近期失败趋势'); drawTrend(trend, report.trend); controls.content.appendChild(trend);
+    const trend = section('近期失败趋势'); drawTrend(trend, report.trend, report.trendDetails, renderOwner, renderGeneration); controls.content.appendChild(trend);
     const lower = element('div', 'health-analytics-grid'), countries = section('地区健康'), slow = section('高延迟节点');
     for (const place of report.countries.slice(0, 10)) {
       const row = element(deps.onCountry ? 'button' : 'div', 'health-analytics-row' + (deps.onCountry ? ' health-analytics-action' : ''));
-      if (deps.onCountry) { row.type = 'button'; row.addEventListener('click', () => { if (allowed() && renderOwner === epoch()) deps.onCountry(place.key); }); }
+      if (deps.onCountry) {
+        row.type = 'button';
+        row.addEventListener('click', () => {
+          if (allowed() && renderOwner === owner && renderOwner === epoch() && renderGeneration === generation) deps.onCountry(place.key);
+        });
+      }
       row.append(element('span', 'health-analytics-row-name', deps.countryLabel ? safeText(deps.countryLabel(place.key)) : place.key), element('span', 'health-analytics-row-meta', `${place.count} 个 · ${place.checked ? Math.round(place.alive / place.checked * 100) + '% 存活' : '未检测'}`)); countries.appendChild(row);
     }
     if (!report.slow.length) slow.appendChild(element('p', 'health-analytics-empty', '暂无有效延迟样本'));
@@ -212,7 +298,9 @@
       const row = element(actionable ? 'button' : 'div', 'health-analytics-row' + (actionable ? ' health-analytics-action' : ''));
       if (actionable) {
         row.type = 'button';
-        row.addEventListener('click', () => { if (allowed() && renderOwner === epoch()) deps.onNode(item.id); });
+        row.addEventListener('click', () => {
+          if (allowed() && renderOwner === owner && renderOwner === epoch() && renderGeneration === generation) deps.onNode(item.id);
+        });
       }
       row.append(element('span', 'health-analytics-row-name', item.name), element('span', 'health-analytics-row-meta', item.ms + ' ms')); slow.appendChild(row);
     }
@@ -220,7 +308,14 @@
   }
 
   function updateNodes(input) { if (!allowed()) { clear(); return; } nodes = Array.isArray(input) ? input : []; owner = epoch(); render(nodes); }
-  function refresh() { if (!allowed()) { clear(); return; } if (typeof deps.getNodes === 'function') updateNodes(deps.getNodes()); else if (owner === epoch()) render(nodes); else clear(); }
+  function refresh() {
+    if (!allowed()) { clear(); return; }
+    try {
+      if (typeof deps.getNodes === 'function') updateNodes(deps.getNodes());
+      else if (owner === epoch()) render(nodes);
+      else clear();
+    } catch { showReadError(); }
+  }
   function bind(options) { clear(); deps = options || {}; }
   window.SubHubHealthAnalytics = Object.freeze({ bind, mount, refresh, render, clear, updateNodes, analyze });
 })();
