@@ -729,6 +729,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         advanceRecoveryDrill: (id, expectedNextStep) => advanceRecoveryDrill(recoveryDrillStore, id, Date.now(), expectedNextStep),
         stagedSyncStatus: () => this.staged.status(),
         stagedSyncHistory: query => this.staged.history(query),
+        stagedSyncHistoryExport: query => this.staged.historyExport(query),
         resumableSyncSourceId: async () => {
           await this.resumableSync.discardExpired();
           const job = await ctx.storage.get<{ sourceId?: unknown; expiresAt?: unknown; phase?: unknown }>('remote-sync:job');

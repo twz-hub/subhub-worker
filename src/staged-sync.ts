@@ -11,7 +11,8 @@ export interface StagedSyncStorage {
   delete(keys: string[]): Promise<unknown>;
 }
 export const STAGED_SYNC_LIMITS = Object.freeze({ bodyBytes: 8 * 1024 * 1024, pageBytes: 96 * 1024,
-  pageNodes: 100, maxNodes: 5000, historyEntries: 32, lifetimeMs: 48 * 3600_000, chunkCharacters: 16_000 });
+  pageNodes: 100, maxNodes: 5000, historyEntries: 32, historyOutputBytes: 128 * 1024,
+  lifetimeMs: 48 * 3600_000, chunkCharacters: 16_000 });
 type Phase = 'receiving' | 'parsing' | 'fingerprinting' | 'committing' | 'complete' | 'failed' | 'cancelled';
 type TerminalPhase = Extract<Phase, 'complete' | 'failed' | 'cancelled'>;
 interface Job {
@@ -75,6 +76,12 @@ interface StagedSyncHistoryState {
 export interface StagedSyncHistoryQuery {
   beforeId: string | null;
   limit: number;
+  sourceId?: string | null;
+}
+
+export type StagedSyncHistoryExportFormat = 'json' | 'ndjson' | 'csv';
+export interface StagedSyncHistoryExportQuery extends StagedSyncHistoryQuery {
+  format: StagedSyncHistoryExportFormat;
 }
 
 export class StagedSyncHistoryCursorError extends PublicError {
@@ -83,6 +90,35 @@ export class StagedSyncHistoryCursorError extends PublicError {
 
 export class StagedSyncStorageCorruptionError extends PublicError {
   constructor() { super('分片同步存储损坏，拒绝操作'); }
+}
+
+export function parseStagedSyncHistoryQuery(params: URLSearchParams): StagedSyncHistoryQuery {
+  const invalid = () => new PublicError('分片同步历史查询参数无效');
+  const allowed = new Set(['beforeId', 'sourceId', 'limit']);
+  params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) throw invalid(); });
+  const beforeText = params.get('beforeId');
+  const beforeId = beforeText === null || /^[a-f0-9]{16}$/.test(beforeText) ? beforeText : undefined;
+  const sourceText = params.get('sourceId');
+  const sourceId = sourceText === null || /^[\w-]{1,128}$/.test(sourceText) ? sourceText : undefined;
+  const limitText = params.get('limit') ?? '20';
+  const limit = /^(?:[1-9]|[12]\d|3[0-2])$/.test(limitText) ? Number(limitText) : undefined;
+  if (beforeId === undefined || sourceId === undefined || limit === undefined) throw invalid();
+  return { beforeId, sourceId, limit };
+}
+
+export function parseStagedSyncHistoryExportQuery(params: URLSearchParams): StagedSyncHistoryExportQuery {
+  const invalid = () => new PublicError('分片同步历史导出参数无效');
+  if (params.getAll('format').length > 1) throw invalid();
+  const formatText = params.get('format') ?? 'json';
+  if (formatText !== 'json' && formatText !== 'ndjson' && formatText !== 'csv') throw invalid();
+  const filtered = new URLSearchParams();
+  params.forEach((value, key) => { if (key !== 'format') filtered.append(key, value); });
+  try {
+    return { ...parseStagedSyncHistoryQuery(filtered), format: formatText };
+  } catch (error) {
+    if (error instanceof PublicError) throw invalid();
+    throw error;
+  }
 }
 
 function validHistoryEntry(value: unknown): value is StagedSyncHistoryEntry {
@@ -132,6 +168,30 @@ function appendHistory(state: StagedSyncHistoryState, entry: StagedSyncHistoryEn
   const entries = [entry, ...state.entries];
   return { version: 1, truncated: state.truncated || entries.length > STAGED_SYNC_LIMITS.historyEntries,
     entries: entries.slice(0, STAGED_SYNC_LIMITS.historyEntries) };
+}
+
+function quoteStagedSyncHistoryCsvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : String(value);
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return `"${safe.replaceAll('"', '""')}"`;
+}
+
+function stagedSyncHistoryCsv(report: {
+  version: number; scope: string; generatedAt: number; partial: boolean; total: number;
+  filters: { beforeId: string | null; sourceId: string | null; limit: number };
+  entries: StagedSyncHistoryEntry[]; nextBeforeId: string | null;
+}): string {
+  const columns = ['recordType', 'version', 'scope', 'generatedAt', 'partial', 'total', 'nextBeforeId',
+    'beforeId', 'sourceIdFilter', 'limit', 'id', 'sourceId', 'phase', 'createdAt', 'finishedAt',
+    'expiresAt', 'processed', 'entryTotal', 'error', 'result'];
+  const filters = report.filters;
+  const summary = ['summary', report.version, report.scope, report.generatedAt, report.partial, report.total,
+    report.nextBeforeId, filters.beforeId, filters.sourceId, filters.limit, ...Array(10).fill(null)];
+  const rows = [columns, summary, ...report.entries.map(entry => ['history', report.version, report.scope,
+    report.generatedAt, report.partial, report.total, report.nextBeforeId, filters.beforeId, filters.sourceId,
+    filters.limit, entry.id, entry.sourceId, entry.phase, entry.createdAt, entry.finishedAt, entry.expiresAt,
+    entry.processed, entry.total, entry.error, entry.result ? JSON.stringify(entry.result) : null])];
+  return rows.map(row => row.map(quoteStagedSyncHistoryCsvCell).join(',')).join('\r\n') + '\r\n';
 }
 
 function validResult(value: unknown): boolean {
@@ -262,17 +322,57 @@ export class StagedSync {
   }
 
   private async historyUnlocked(query: StagedSyncHistoryQuery) {
-    if (!isRecord(query) || Object.keys(query).some(key => !['beforeId', 'limit'].includes(key)) ||
+    const page = await this.historyPage(query);
+    return { version: page.state.version, partial: page.state.truncated, entries: page.entries,
+      nextBeforeId: page.hasMore && page.entries.length ? page.entries[page.entries.length - 1].id : null };
+  }
+
+  historyExport(query: StagedSyncHistoryExportQuery) {
+    return this.serialize(() => this.historyExportUnlocked(query));
+  }
+
+  private async historyExportUnlocked(query: StagedSyncHistoryExportQuery) {
+    if (!isRecord(query) || query.format !== 'json' && query.format !== 'ndjson' && query.format !== 'csv') {
+      throw new PublicError('分片同步历史导出参数无效');
+    }
+    await this.load();
+    const page = await this.historyPage({ beforeId: query.beforeId, sourceId: query.sourceId, limit: query.limit });
+    const nextBeforeId = page.hasMore && page.entries.length ? page.entries[page.entries.length - 1].id : null;
+    const report = { version: page.state.version, scope: 'retained_staged_sync_history_export' as const,
+      generatedAt: this.clock(), partial: page.state.truncated, total: page.selected.length,
+      filters: { beforeId: query.beforeId, sourceId: page.sourceId, limit: query.limit },
+      entries: page.entries, nextBeforeId };
+    const { entries, ...summary } = report;
+    const text = query.format === 'json' ? JSON.stringify(report) : query.format === 'ndjson'
+      ? [{ type: 'summary', ...summary }, ...entries.map(entry => ({ type: 'history', ...entry }))]
+        .map(record => JSON.stringify(record)).join('\n') + '\n'
+      : stagedSyncHistoryCsv(report);
+    if (textEncoder.encode(text).byteLength > STAGED_SYNC_LIMITS.historyOutputBytes) {
+      throw new PublicError('分片同步历史导出超出大小限制');
+    }
+    const extension = query.format === 'ndjson' ? 'ndjson' : query.format;
+    return { text, contentType: query.format === 'ndjson' ? 'application/x-ndjson' :
+      query.format === 'csv' ? 'text/csv' : 'application/json',
+      filename: `staged-sync-history.${extension}`, partial: report.partial, total: report.total };
+  }
+
+  private async historyPage(query: StagedSyncHistoryQuery) {
+    if (!isRecord(query) || Object.keys(query).some(key => !['beforeId', 'limit', 'sourceId'].includes(key)) ||
         query.beforeId !== null && (typeof query.beforeId !== 'string' || !/^[a-f0-9]{16}$/.test(query.beforeId)) ||
-        !safeInteger(query.limit, 1, STAGED_SYNC_LIMITS.historyEntries)) throw new PublicError('分片同步历史查询参数无效');
+        !safeInteger(query.limit, 1, STAGED_SYNC_LIMITS.historyEntries) ||
+        query.sourceId !== undefined && query.sourceId !== null &&
+        (typeof query.sourceId !== 'string' || !/^[\w-]{1,128}$/.test(query.sourceId))) {
+      throw new PublicError('分片同步历史查询参数无效');
+    }
     const state = readHistory(await this.storage.get<unknown>(HISTORY_KEY));
-    const cursorIndex = query.beforeId === null ? -1 : state.entries.findIndex(entry => entry.id === query.beforeId);
+    const sourceId = query.sourceId === undefined ? null : query.sourceId;
+    const selected = sourceId === null ? state.entries : state.entries.filter(entry => entry.sourceId === sourceId);
+    const cursorIndex = query.beforeId === null ? -1 : selected.findIndex(entry => entry.id === query.beforeId);
     if (query.beforeId !== null && cursorIndex < 0) throw new StagedSyncHistoryCursorError();
     const start = cursorIndex + 1;
-    const entries = state.entries.slice(start, start + query.limit);
-    const hasMore = start + entries.length < state.entries.length;
-    return { version: state.version, partial: state.truncated, entries,
-      nextBeforeId: hasMore && entries.length ? entries[entries.length - 1].id : null };
+    const entries = selected.slice(start, start + query.limit);
+    const hasMore = start + entries.length < selected.length;
+    return { state, sourceId, selected, entries, hasMore };
   }
 
   enqueue(sub: Record<string, any>, value: string, userinfo: string | null = null) {

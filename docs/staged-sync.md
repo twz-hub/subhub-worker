@@ -8,8 +8,11 @@ semantics or publish partial source memberships.
 The coordinator owns one job globally. The optional API is
 `POST /api/subs/sync/staged` with `{id,value,subscription_userinfo?}` and
 `GET /api/subs/sync/staged` for the current/last job. `GET
-/api/subs/sync/staged/history?limit=20&beforeId=<job-id>` pages recent terminal
-jobs. Cancellation is exposed by
+/api/subs/sync/staged/history?limit=20&beforeId=<job-id>&sourceId=<source-id>`
+pages recent terminal jobs. An optional `sourceId` filter is applied before the
+exclusive cursor; a cursor outside the selected source or evicted from the
+bounded history returns 409. Requests without `sourceId` retain the legacy
+`{beforeId,limit}` shape. Cancellation is exposed by
 `POST /api/subs/sync/staged/cancel` with an empty object. These routes require an
 administrator and the coordinator. The stage engine accepts a source already
 loaded and checked by the API. Duplicate submissions while any job is active
@@ -87,6 +90,13 @@ subsequent alarms. D1 and DO storage do not share a transaction, so consumers
 must check status after interruption. There are no new D1 writes before final
 commit, and no partial nodes or references are visible between fingerprinting
 alarms.
+
+`GET /api/subs/sync/staged/history/export?format=json|ndjson|csv&limit=32&beforeId=<job-id>&sourceId=<source-id>`
+exports the same bounded, filtered page. JSON, NDJSON and CSV use fixed
+redacted fields; the response includes SHA-256, UTF-8 byte count, `partial` and
+matching-total headers. Export is read-only, capped at 128 KiB, and never
+contains the body, nodes, source URL, traffic header, credentials or checkpoint
+hashes. Corrupt history returns 503 and an evicted cursor returns 409.
 
 The coordinator schedules the next stage opportunity, runs ordinary scheduler
 phases fairly, invalidates data/inventory caches after a changed commit, and

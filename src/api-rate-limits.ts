@@ -27,6 +27,7 @@ const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/r
   '/api/backups/recovery-drill', '/api/backups/recovery-drill/events', '/api/ops/consistency-repair',
   '/api/health/alerts/inbox/audit', '/api/health/alerts/inbox/audit/export', '/api/health/alerts/inbox/export',
   '/api/health/alerts/inbox/integrity',
+  '/api/subs/sync/staged/history/export',
   '/api/health/probe-fairness/emergency-recovery',
   '/api/nodes/failed-cleanup',
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);

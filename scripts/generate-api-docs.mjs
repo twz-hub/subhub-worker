@@ -54,6 +54,8 @@ export function buildOpenApi(markdown) {
             '503': { description: 'Recovery drill index or retained state is corrupt; no partial list is returned.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/subs/sync/staged/history'
           ? { '409': { description: 'Staged sync history cursor is no longer retained; restart at the newest page.' } } : {}),
+        ...(route.method === 'get' && route.path === '/api/subs/sync/staged/history/export'
+          ? { '409': { description: 'Staged sync history cursor is no longer retained or is outside the selected source; restart at the newest page.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/backups/recovery-drill/events'
           ? { '404': { description: 'Requested recovery drill does not exist.' },
             '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt.' } } : {}),
@@ -109,6 +111,27 @@ export function buildOpenApi(markdown) {
           terminalPhases: ['complete', 'failed', 'cancelled'],
           maxRetainedEntries: 32,
           redaction: 'no source URL, body, node data, traffic header, or credentials',
+        },
+      } : {}),
+      ...(route.method === 'get' && route.path === '/api/subs/sync/staged/history/export' ? {
+        parameters: [
+          { name: 'format', in: 'query', required: false, schema: { type: 'string', enum: ['json', 'ndjson', 'csv'], default: 'json' } },
+          { name: 'beforeId', in: 'query', required: false, schema: { type: 'string', pattern: '^[a-f0-9]{16}$' },
+            description: 'Optional descending cursor from the previous page; an evicted or source-mismatched cursor returns 409.' },
+          { name: 'sourceId', in: 'query', required: false, schema: { type: 'string', pattern: '^[\\w-]{1,128}$' },
+            description: 'Optional source filter applied before the exclusive cursor.' },
+          { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 32, default: 20 } },
+        ],
+        'x-subhub-export-contract': {
+          summaryFields: ['version', 'scope', 'generatedAt', 'partial', 'total', 'filters', 'nextBeforeId'],
+          entryFields: ['id', 'sourceId', 'phase', 'createdAt', 'finishedAt', 'expiresAt', 'processed', 'total', 'error', 'result'],
+          formats: ['json', 'ndjson', 'csv'],
+          ndjsonRecordTypes: ['summary', 'history'],
+          csv: { encoding: 'UTF-8', lineEnding: 'CRLF', fixedColumns: true },
+          integrityHeaders: ['X-Subhub-Staged-Sync-History-SHA256', 'X-Subhub-Staged-Sync-History-Bytes',
+            'X-Subhub-Staged-Sync-History-Partial', 'X-Subhub-Staged-Sync-History-Total'],
+          contentDisposition: 'attachment',
+          redaction: 'fixed terminal summary only; no body, nodes, source URL, traffic header, credentials, or checkpoint hashes',
         },
       } : {}),
       ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export' ? {

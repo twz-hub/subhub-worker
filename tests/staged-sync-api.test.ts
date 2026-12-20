@@ -1339,7 +1339,8 @@ test('staged sync API rejects anonymous and ordinary users before reading source
   const view = fixture(context), before = view.changes();
   for (const account of [null, 'reader']) {
     for (const [path, body] of [['/api/subs/sync/staged', undefined], ['/api/subs/sync/staged', { id: 'source', value: links(1) }],
-      ['/api/subs/sync/staged/history', undefined], ['/api/subs/sync/staged/cancel', {}]] as const) {
+      ['/api/subs/sync/staged/history', undefined], ['/api/subs/sync/staged/history/export', undefined],
+      ['/api/subs/sync/staged/cancel', {}]] as const) {
       assert.equal((await view.call(path, body, account)).status, account ? 403 : 401);
     }
   }
@@ -1348,6 +1349,9 @@ test('staged sync API rejects anonymous and ordinary users before reading source
   assert.ok([...view.stored.keys()].every(key => !key.startsWith('staged-sync:')));
   assert.equal((await view.call('/api/v1/subs/sync/staged/history?limit=0')).status, 400);
   assert.equal((await view.call('/api/subs/sync/staged/history?unknown=1')).status, 400);
+  assert.equal((await view.call('/api/v1/subs/sync/staged/history/export?format=xml')).status, 400);
+  assert.equal((await view.call('/api/subs/sync/staged/history/export?format=csv&format=json')).status, 400);
+  assert.equal((await view.call('/api/subs/sync/staged/history/export?sourceId=bad%2Fid')).status, 400);
 });
 
 test('manual staged API resumes multi-alarm work after coordinator restart and publishes only complete membership', async context => {
@@ -1420,6 +1424,49 @@ test('staged API validates input, rejects concurrent submissions and cancellatio
     ['staged-sync:history', 'staged-sync:job']);
 });
 
+test('staged history API filters by source and exports equivalent redacted formats', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run('source-b', 'PRIVATE_OTHER_SOURCE', 'https://PRIVATE_OTHER.invalid/OTHER_TOKEN', '[]', '');
+  const stage = async (id: string, value: string) => {
+    assert.equal((await view.call('/api/subs/sync/staged', { id, value })).status, 200);
+    assert.equal((await view.call('/api/subs/sync/staged/cancel', {})).status, 200);
+  };
+  await stage('source', links(1));
+  await stage('source-b', links(2));
+  await stage('source', links(3));
+  const filtered = await view.call('/api/subs/sync/staged/history?sourceId=source-b&limit=10');
+  assert.equal(filtered.status, 200, await filtered.clone().text());
+  const filteredBody = await filtered.json() as any;
+  assert.deepEqual(filteredBody.entries.map((entry: any) => entry.sourceId), ['source-b']);
+  const cursorFromOther = (await (await view.call('/api/subs/sync/staged/history?limit=1')).json() as any).entries[0].id;
+  assert.equal((await view.call('/api/subs/sync/staged/history?sourceId=source-b&beforeId=' + cursorFromOther)).status, 409);
+
+  const outputs = await Promise.all(['json', 'ndjson', 'csv'].map(format => view.call(
+    `/api/subs/sync/staged/history/export?format=${format}&sourceId=source-b&limit=10`)));
+  assert.deepEqual(outputs.map(response => response.status), [200, 200, 200]);
+  const [json, ndjson, csv] = outputs;
+  const jsonText = await json.text(), ndjsonText = await ndjson.text(), csvText = await csv.text();
+  assert.equal(JSON.parse(jsonText).entries.length, 1);
+  assert.equal(JSON.parse(ndjsonText.split('\n')[0]).type, 'summary');
+  assert.equal(ndjsonText.split('\n').filter(Boolean).length, 2);
+  assert.match(csvText, /"recordType","version","scope"/);
+  assert.match(csvText, /source-b/);
+  assert.doesNotMatch([jsonText, ndjsonText, csvText].join('\n'), /PRIVATE_OTHER|OTHER_TOKEN|private\.invalid|PRIVATE_PASSWORD/);
+  for (const response of outputs) {
+    assert.match(response.headers.get('X-Subhub-Staged-Sync-History-SHA256') || '', /^[a-f0-9]{64}$/);
+    assert.ok(Number(response.headers.get('X-Subhub-Staged-Sync-History-Bytes')) > 0);
+    assert.equal(response.headers.get('X-Subhub-Staged-Sync-History-Partial'), 'false');
+    assert.equal(response.headers.get('X-Subhub-Staged-Sync-History-Total'), '1');
+    assert.match(response.headers.get('Content-Disposition') || '', /staged-sync-history\.(?:json|ndjson|csv)/);
+  }
+  const jsonBytes = new TextEncoder().encode(jsonText).byteLength;
+  assert.equal(Number(json.headers.get('X-Subhub-Staged-Sync-History-Bytes')), jsonBytes);
+  assert.match(json.headers.get('Content-Type') || '', /^application\/json(?:;|$)/);
+  assert.match(ndjson.headers.get('Content-Type') || '', /^application\/x-ndjson(?:;|$)/);
+  assert.match(csv.headers.get('Content-Type') || '', /^text\/csv(?:;|$)/);
+});
+
 test('staged API returns 503 for a corrupt job and preserves it across reads and mutations', async context => {
   const view = fixture(context);
   assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: links(1) })).status, 200);
@@ -1438,7 +1485,22 @@ test('staged API returns 503 for a corrupt job and preserves it across reads and
     assert.deepEqual(Object.keys(payload).sort(), ['error', 'ok']);
     assert.deepEqual(view.stored.get('staged-sync:job'), corrupted);
   }
+  const exported = await view.call('/api/subs/sync/staged/history/export?format=csv');
+  assert.equal(exported.status, 503);
+  assert.equal((await exported.json() as any).error, '分片同步存储损坏，拒绝操作');
   assert.equal(view.source().node_ids, '[]');
+});
+
+test('staged history export keeps an empty history deterministic and read-only', async context => {
+  const view = fixture(context);
+  const response = await view.call('/api/subs/sync/staged/history/export');
+  assert.equal(response.status, 200);
+  const payload = await response.json() as any;
+  assert.equal(payload.scope, 'retained_staged_sync_history_export');
+  assert.deepEqual(payload.entries, []);
+  assert.equal(payload.total, 0);
+  assert.equal(payload.nextBeforeId, null);
+  assert.deepEqual([...view.stored.keys()].filter(key => key.startsWith('staged-sync:')), []);
 });
 
 test('staged history returns 503 and blocks enqueue when the persisted history is corrupt', async context => {
@@ -1450,5 +1512,6 @@ test('staged history returns 503 and blocks enqueue when the persisted history i
   assert.equal(response.status, 503);
   assert.equal((await response.json() as any).error, '分片同步存储损坏，拒绝操作');
   assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: links(2) })).status, 503);
+  assert.equal((await view.call('/api/subs/sync/staged/history/export')).status, 503);
   assert.deepEqual([...view.stored.entries()].filter(([key]) => key.startsWith('staged-sync:')), before);
 });

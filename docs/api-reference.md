@@ -402,6 +402,7 @@
 | GET | /api/subs/changes | admin | 查询协调器保留的来源正文变更通知 |
 | GET | /api/subs/sync/staged | admin | 分片正文同步状态 |
 | GET | /api/subs/sync/staged/history | admin | 查询脱敏分片同步终态历史 |
+| GET | /api/subs/sync/staged/history/export | admin | 导出脱敏分片同步终态历史 |
 | POST | /api/subs/sync/staged | admin | 创建分片正文同步任务 |
 | POST | /api/subs/sync/staged/cancel | admin | 取消分片正文同步 |
 | POST | /api/subs/update | admin | 更新来源名称/URL |
@@ -452,7 +453,9 @@
 
 分片同步任务以版本化持久状态保留，新任务在接收时固定正文哈希，解析页和指纹检查点在继续处理与最终提交前复核。读取到损坏任务头时，状态、入队和取消接口返回 `503`；后台若发现正文分片或检查点与其摘要不符，会保留原任务并中止该步，不发布任何部分节点。现存 v1 任务可继续处理；新任务使用 v2 完整性字段。
 
-`GET /api/subs/sync/staged/history?limit=20&beforeId=<job-id>` 按终态写入顺序倒序分页，`limit` 为 1–32，默认 20；`nextBeforeId` 可用于下一页。最近 32 条完成、失败、取消或过期任务以版本化摘要保留；淘汰旧记录后 `partial` 为 `true`，被淘汰的游标返回 409。摘要仅含任务/来源 ID、终态、时间、已处理/总数、固定失败码和结果计数，不含正文、节点、订阅 URL、流量头或凭证。缺失历史状态表示空历史；历史结构损坏时返回 503，不会在查询或新任务入队时覆盖。
+`GET /api/subs/sync/staged/history?limit=20&beforeId=<job-id>&sourceId=<source-id>` 按终态写入顺序倒序分页，`limit` 为 1–32，默认 20；`sourceId` 可选且只接受来源 ID 字符集，筛选后再应用 `beforeId` 排他游标，游标不属于筛选来源或已被淘汰时返回 409。未带 `sourceId` 的旧请求形状保持兼容。最近 32 条完成、失败、取消或过期任务以版本化摘要保留；淘汰旧记录后 `partial` 为 `true`。摘要仅含任务/来源 ID、终态、时间、已处理/总数、固定失败码和结果计数，不含正文、节点、订阅 URL、流量头或凭证。缺失历史状态表示空历史；历史结构损坏时返回 503，不会在查询或新任务入队时覆盖。
+
+`GET /api/subs/sync/staged/history/export?format=json|ndjson|csv&limit=32&beforeId=<job-id>&sourceId=<source-id>` 导出同一筛选和游标语义的脱敏历史页，默认 `format=json`、`limit=20`。JSON 含 `version/scope/generatedAt/partial/total/filters/entries/nextBeforeId`；NDJSON 首行为 `type=summary`，后续为 `type=history`；CSV 使用 UTF-8、CRLF 和固定列。导出最多 32 条，响应附 `X-Subhub-Staged-Sync-History-SHA256`、`X-Subhub-Staged-Sync-History-Bytes`、`X-Subhub-Staged-Sync-History-Partial` 和 `X-Subhub-Staged-Sync-History-Total`，只读不改变任务或历史。所有格式仅含固定终态摘要，不含正文、节点、订阅 URL、流量头、密钥或检查点哈希；损坏状态返回 503，失效游标返回 409。
 
 `POST /api/subs/sync` 接受新正文后返回 `change.counts` 和 `change.delta`。新增、删除、重命名、原样保留、关联已有节点、仅解除关联分别为 `added`、`removed`、`renamed`、`retained`、`linked`、`unlinked`。每类最多返回 100 个节点 ID，`truncated` 表示省略个数。相同指纹且配置相同的重复项采用首个名称，`conflicts` 给出从 1 开始的选中和忽略位置，最多 100 对。配置冲突时整批拒绝。已有手工节点和共享节点仍受合并策略保护。
 

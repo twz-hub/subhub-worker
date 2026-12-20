@@ -14,7 +14,7 @@ import type { BackupComparisonEvidenceFormat, BackupComparisonEvidenceQuery, app
   previewBackupComparisonEvidence } from './backup-comparison-evidence';
 import type { applyScoreSnapshotRetention, captureScoreSnapshots, previewScoreSnapshotRetention, scoreSnapshotReport } from './score-explanations';
 import type { DeviceSession, DeviceSessionView } from './device-sessions';
-import type { StagedSync, StagedSyncHistoryQuery } from './staged-sync';
+import type { StagedSync, StagedSyncHistoryExportQuery, StagedSyncHistoryQuery } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
@@ -456,6 +456,7 @@ export interface CloudRuntime {
   setSmartGroups?(policy: SmartGroupsPolicy): void;
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;
   stagedSyncHistory?(query: StagedSyncHistoryQuery): ReturnType<StagedSync['history']>;
+  stagedSyncHistoryExport?(query: StagedSyncHistoryExportQuery): ReturnType<StagedSync['historyExport']>;
   resumableSyncSourceId?(): Promise<string | null>;
   syncSubscriptionResumable?(env: import('./types').Env, sub: Record<string, any>): ReturnType<ResumableSubscriptionSync['advance']>;
   discardResumableSyncSource?(sourceId: string): Promise<boolean>;

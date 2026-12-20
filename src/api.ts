@@ -82,7 +82,8 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import type { AuditAlertCode } from './audit-alerts';
-import { StagedSyncHistoryCursorError, StagedSyncStorageCorruptionError } from './staged-sync';
+import { parseStagedSyncHistoryExportQuery, parseStagedSyncHistoryQuery,
+  StagedSyncHistoryCursorError, StagedSyncStorageCorruptionError } from './staged-sync';
 import { parseAuditRetentionHistoryExportQuery, parseAuditRetentionHistoryQuery } from './audit-retention-history';
 import { parseAuditExportTemplateAuditQuery } from './audit-export-template-audit';
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
@@ -2161,17 +2162,25 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/subs/sync/staged/history': async ctx => {
     if (!ctx.env.CLOUD?.stagedSyncHistory) return fail('分片同步历史需要云端协调器', 503);
-    const params = ctx.url.searchParams, allowed = new Set(['beforeId', 'limit']);
-    const beforeValues = params.getAll('beforeId'), limitValues = params.getAll('limit');
-    const beforeText = beforeValues[0] ?? null, limitText = limitValues[0] ?? '20';
-    const beforeId = beforeText === null || /^[a-f0-9]{16}$/.test(beforeText) ? beforeText : undefined;
-    const limit = /^[1-9]\d{0,1}$/.test(limitText) && Number(limitText) <= 32 ? Number(limitText) : undefined;
-    let unknownParameter = false;
-    params.forEach((_value, key) => { if (!allowed.has(key)) unknownParameter = true; });
-    if (unknownParameter || beforeValues.length > 1 || limitValues.length > 1 ||
-        beforeId === undefined || limit === undefined) return fail('分片同步历史查询参数无效', 400);
-    try { return ok(await ctx.env.CLOUD.stagedSyncHistory({ beforeId, limit })); }
+    try { return ok(await ctx.env.CLOUD.stagedSyncHistory(parseStagedSyncHistoryQuery(ctx.url.searchParams))); }
     catch (error) {
+      if (error instanceof StagedSyncHistoryCursorError) return fail(error.message, 409);
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/subs/sync/staged/history/export': async ctx => {
+    if (!ctx.env.CLOUD?.stagedSyncHistoryExport) return fail('分片同步历史导出需要云端协调器', 503);
+    const parsed = parseStagedSyncHistoryExportQuery(ctx.url.searchParams);
+    try {
+      const result = await ctx.env.CLOUD.stagedSyncHistoryExport(parsed);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Staged-Sync-History-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Staged-Sync-History-Bytes', String(textEncoder.encode(result.text).byteLength));
+      response.headers.set('X-Subhub-Staged-Sync-History-Partial', String(result.partial));
+      response.headers.set('X-Subhub-Staged-Sync-History-Total', String(result.total));
+      return response;
+    } catch (error) {
       if (error instanceof StagedSyncHistoryCursorError) return fail(error.message, 409);
       if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
       throw error;

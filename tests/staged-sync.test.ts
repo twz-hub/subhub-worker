@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { StagedSync, STAGED_SYNC_LIMITS, StagedSyncStorageCorruptionError, type StagedSyncStorage } from '../src/staged-sync';
+import { parseStagedSyncHistoryExportQuery, parseStagedSyncHistoryQuery, StagedSync, STAGED_SYNC_LIMITS,
+  StagedSyncStorageCorruptionError, type StagedSyncStorage } from '../src/staged-sync';
 import type { Env } from '../src/types';
 import { sha256 } from '../src/util';
 
@@ -424,6 +425,53 @@ test('history evicts only the oldest terminal jobs and rejects an evicted cursor
   assert.equal(history.partial, true);
   assert.equal(history.nextBeforeId, null);
   await assert.rejects(() => engine.history({ beforeId: firstId, limit: 1 }), /游标已失效/);
+});
+
+test('history filters by source before applying cursors and exports equivalent redacted formats', async context => {
+  const view = fixture(context), engine = view.engine();
+  view.sqlite.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run('source-b', 'PRIVATE_OTHER_SOURCE', 'https://private.invalid/OTHER_TOKEN', '[]', '2026-12-12');
+  const sourceB = () => view.sqlite.prepare('SELECT * FROM subscriptions WHERE id=?').get('source-b')!;
+  await engine.enqueue(view.sub(), links(1)); await engine.cancel();
+  await engine.enqueue(sourceB(), links(2)); await engine.cancel();
+  await engine.enqueue(view.sub(), links(3)); await engine.cancel();
+
+  const all = await engine.history({ beforeId: null, limit: 32 });
+  assert.deepEqual(all.entries.map(entry => entry.sourceId), ['source', 'source-b', 'source']);
+  const filtered = await engine.history({ beforeId: null, sourceId: 'source-b', limit: 32 });
+  assert.deepEqual(filtered.entries.map(entry => entry.sourceId), ['source-b']);
+  await assert.rejects(() => engine.history({ beforeId: all.entries[0].id, sourceId: 'source-b', limit: 32 }), /游标已失效/);
+
+  const json = await engine.historyExport({ beforeId: null, sourceId: 'source-b', limit: 32, format: 'json' });
+  const ndjson = await engine.historyExport({ beforeId: null, sourceId: 'source-b', limit: 32, format: 'ndjson' });
+  const csv = await engine.historyExport({ beforeId: null, sourceId: 'source-b', limit: 32, format: 'csv' });
+  const jsonReport = JSON.parse(json.text);
+  assert.equal(jsonReport.entries.length, 1);
+  assert.equal(jsonReport.filters.sourceId, 'source-b');
+  assert.equal(JSON.parse(ndjson.text.split('\n')[0]).type, 'summary');
+  assert.equal(ndjson.text.split('\n').filter(Boolean).length, 2);
+  assert.match(csv.text, /"recordType","version","scope"/);
+  assert.match(csv.text, /source-b/);
+  assert.doesNotMatch([json.text, ndjson.text, csv.text].join('\n'), /OTHER_TOKEN|private\.invalid|private-password/);
+  assert.equal(json.contentType, 'application/json');
+  assert.equal(ndjson.contentType, 'application/x-ndjson');
+  assert.equal(csv.contentType, 'text/csv');
+  assert.equal(json.filename, 'staged-sync-history.json');
+  assert.equal(ndjson.filename, 'staged-sync-history.ndjson');
+  assert.equal(csv.filename, 'staged-sync-history.csv');
+  assert.equal(json.partial, false);
+  assert.equal(json.total, 1);
+  assert.ok(new TextEncoder().encode(json.text).byteLength <= STAGED_SYNC_LIMITS.historyOutputBytes);
+});
+
+test('staged history parsers reject malformed filters and preserve legacy query shape', () => {
+  assert.deepEqual(parseStagedSyncHistoryQuery(new URLSearchParams('limit=2')), { beforeId: null, sourceId: null, limit: 2 });
+  assert.deepEqual(parseStagedSyncHistoryQuery(new URLSearchParams('sourceId=source&limit=2')), { beforeId: null, sourceId: 'source', limit: 2 });
+  assert.deepEqual(parseStagedSyncHistoryExportQuery(new URLSearchParams('format=csv&sourceId=source')), {
+    beforeId: null, sourceId: 'source', limit: 20, format: 'csv' });
+  for (const query of ['sourceId=', 'sourceId=bad%2Fid', 'sourceId=source&sourceId=other', 'format=xml', 'format=csv&format=json', 'limit=33']) {
+    assert.throws(() => parseStagedSyncHistoryExportQuery(new URLSearchParams(query)), /参数无效/);
+  }
 });
 
 test('damaged history fails closed and prevents a new staged job from replacing existing state', async context => {
