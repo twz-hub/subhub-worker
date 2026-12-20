@@ -106,6 +106,16 @@ policy change is part of this feature.
 
 ## Remote source circuit integrity
 
+For a ranged response, the first accepted `Content-Range` total is pinned for
+the lifetime of that resumable checkpoint. Every later range must report the
+same total as well as a matching offset and representation validator; a changed
+total is treated as a mixed-representation response even when an upstream
+reuses its ETag or `Last-Modified`. The checkpoint is discarded, the existing
+source membership is left untouched, and the normal per-source failure circuit
+records the rejected response. The body hash is not used as a substitute for
+this check because hashing an assembled mixed body only proves that the mixed
+bytes are internally stable, not that they came from one representation.
+
 Scheduled resumable source fetches keep a versioned circuit per source. A
 missing value means the circuit has never recorded a failure. A present value
 must match the complete v1 shape and its counter, cooldown, probe lease and

@@ -276,6 +276,7 @@ export class ResumableSubscriptionSync {
         const expectedEnd = Math.min(end, total - 1);
         if (job.fullFetch || !match || Number(match[1]) !== job.offset || rangeEnd !== expectedEnd ||
             rangeEnd + 1 !== job.offset + body.byteLength || total > MAX_BODY || total <= rangeEnd ||
+            job.total !== undefined && job.total !== total ||
             job.etag && job.etag !== etag || !job.etag && job.lastModified && job.lastModified !== lastModified) {
           await this.recordCircuitFailure(sourceId, halfOpen);
           await this.clear(job);

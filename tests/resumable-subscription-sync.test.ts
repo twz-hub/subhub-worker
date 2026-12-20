@@ -138,6 +138,37 @@ test('servers that ignore If-Range and change ETag cannot append mixed represent
   assert.equal(view.storage.values.has('remote-sync:job'), false);
 });
 
+test('a changed Content-Range total cannot append a continuation under a reused validator', async context => {
+  const chunkBytes = 96 * 1024;
+  const view = fixture(context, 'x'.repeat(chunkBytes * 3 + 100));
+  const firstBytes = new Uint8Array(chunkBytes * 3 + 100).fill(0x61);
+  const changedBytes = new Uint8Array(chunkBytes * 2 + 200).fill(0x62);
+  const baseline = view.mutations(), priorSource = view.source();
+  view.setResponder((start, end) => {
+    const bytes = view.ranges.length === 1 ? firstBytes : changedBytes;
+    const total = bytes.byteLength;
+    const rangeEnd = Math.min(end, total - 1);
+    return new Response(bytes.slice(start, rangeEnd + 1), { status: 206, headers: {
+      'Content-Range': `bytes ${start}-${rangeEnd}/${total}`, ETag: '"reused-validator"',
+    } });
+  });
+
+  const engine = new ResumableSubscriptionSync(view.storage);
+  await engine.advance(view.env, priorSource);
+  const checkpoint = structuredClone(view.storage.values.get('remote-sync:job'));
+  assert.equal((checkpoint as any).total, firstBytes.byteLength);
+  assert.equal((checkpoint as any).offset, chunkBytes);
+
+  await assert.rejects(() => engine.advance(view.env, priorSource), /分片响应不一致/);
+  assert.equal(view.ranges.length, 2);
+  assert.equal(view.mutations(), baseline);
+  assert.equal(view.source().content_hash, priorSource.content_hash);
+  assert.equal(view.source().node_ids, priorSource.node_ids);
+  assert.equal((view.storage.values.get('remote-sync:circuit:source') as any).failures, 1);
+  assert.equal(view.storage.values.has('remote-sync:job'), false);
+  assert.equal([...view.storage.values.keys()].some(key => key.startsWith('remote-sync:part:')), false);
+});
+
 test('same source id with a changed subscription URL restarts at byte zero without persisting the URL', async context => {
   const view = fixture(context, body), engine = new ResumableSubscriptionSync(view.storage);
   const source = view.source();
