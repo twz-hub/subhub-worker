@@ -7,6 +7,7 @@ import { parse as parseYAML } from 'yaml';
 import { ApplicationCache } from '../src/cloud-runtime.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 import { subscriptionAccessRoutes } from '../src/subscription-access.ts';
+import { readSubscriptionAccessLedger, SUBSCRIPTION_ACCESS_LEDGER_LIMITS } from '../src/subscription-access-ledger.ts';
 import type { Context, Env, Session } from '../src/types.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -24,10 +25,11 @@ const { restoreBackup } = await import('../src/backups.ts');
 class MemoryD1 {
   db = new DatabaseSync(':memory:');
   queries: string[] = [];
+  batchTail: Promise<void> = Promise.resolve();
 
   constructor() {
     this.db.exec('PRAGMA foreign_keys=ON');
-    for (const name of ['0001_initial', '0002_free_indexes', '0003_subscription_access']) {
+    for (const name of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0013_subscription_access_ledger']) {
       this.db.exec(readFileSync(new URL(`../migrations/${name}.sql`, import.meta.url), 'utf8'));
     }
     this.db.prepare("INSERT INTO settings(key,value) VALUES('fingerprint_version',?)").run(String(FINGERPRINT_VERSION));
@@ -42,7 +44,13 @@ class MemoryD1 {
     let values: any[] = [];
     const bound = {
       bind: (...args: any[]) => { values = args; return bound; },
-      all: async () => { this.queries.push(sql); return { results: statement.all(...values) }; },
+      all: async () => { this.queries.push(sql);
+        if (/^\s*(?:INSERT|UPDATE|DELETE)\b/i.test(sql) && !/\bRETURNING\b/i.test(sql)) {
+          const result = statement.run(...values);
+          return { results: [], meta: { changes: Number(result.changes) } };
+        }
+        return { results: statement.all(...values) };
+      },
       first: async () => { this.queries.push(sql); return statement.get(...values) ?? null; },
       run: async () => { this.queries.push(sql); return { meta: { changes: statement.run(...values).changes } }; },
     };
@@ -50,16 +58,22 @@ class MemoryD1 {
   }
 
   async batch(statements: Array<{ all: () => Promise<unknown> }>) {
-    this.db.exec('BEGIN');
+    const previous = this.batchTail;
+    let release!: () => void;
+    this.batchTail = new Promise(resolve => { release = resolve; });
+    await previous;
     try {
-      const result = [];
-      for (const statement of statements) result.push(await statement.all());
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+      this.db.exec('BEGIN');
+      try {
+        const result = [];
+        for (const statement of statements) result.push(await statement.all());
+        this.db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+    } finally { release(); }
   }
 
   addNode() {
@@ -85,8 +99,8 @@ function fixture(t: { after: (fn: () => void) => void }, cached = false) {
     request: new Request(new URL(path, 'https://subscription.example.invalid')),
     ...(user ? { session: { id: user, username: user, role: user === 'admin' ? 'admin' : 'user', version: '' } as Session } : {}),
   });
-  const call = (route: string, user: string | null, data: Record<string, unknown> = {}) =>
-    subscriptionAccessRoutes[route](context(route.split(' ')[1], user, data));
+  const call = (route: string, user: string | null, data: Record<string, unknown> = {}, query = '') =>
+    subscriptionAccessRoutes[route](context(route.split(' ')[1] + query, user, data));
   const view = async (user = 'alice') => (await (await call('GET /api/my/subscription', user)).json() as any).subscription;
   const request = (user = 'alice', note = '') => call('POST /api/my/subscription/request', user, { note });
   const review = (action: string, userId = 'alice', note = '') =>
@@ -223,6 +237,88 @@ test('rejected users can reapply with a cleared decision while pending users can
   assert.equal(pending.created, rejected.created);
   assert.equal('token' in pending, false);
   assert.equal((await download('uk-' + 'a'.repeat(48))).status, 403);
+});
+
+test('lifecycle ledger captures only successful transitions with no notes or tokens', async t => {
+  const { request, review, call, approve, db } = fixture(t);
+  await request('alice', 'PRIVATE_REQUEST_NOTE');
+  await review('reject', 'alice', 'PRIVATE_REVIEW_NOTE');
+  await request('alice', 'PRIVATE_REAPPLICATION_NOTE');
+  await review('approve');
+  const token = await approve('bob');
+  const userContext = (path: string, user: string, data: Record<string, unknown> = {}) => ({
+    env: { DB: db } as unknown as Env, data, url: new URL(path, 'https://subscription.example.invalid'),
+    request: new Request('https://subscription.example.invalid' + path),
+    session: { id: user, username: user, role: 'user', version: '' } as Session,
+  });
+  const { userPortalRoutes } = await import('../src/user-portal.ts');
+  const rotate = await userPortalRoutes['POST /api/my/subscription/rotate'](userContext('/api/my/subscription/rotate', 'bob', { expected_token: token }));
+  assert.equal(rotate.status, 200);
+  const history = await call('GET /api/subscription-requests/history', 'admin');
+  assert.equal(history.status, 200);
+  const body = await history.text();
+  assert.doesNotMatch(body, /PRIVATE_|uk-[a-f0-9]{48}/);
+  const events = JSON.parse(body).entries;
+  assert.deepEqual(events.map((event: any) => [event.userId, event.event, event.previousStatus, event.status]), [
+    ['bob', 'rotated', 'approved', 'approved'], ['bob', 'approved', 'pending', 'approved'], ['bob', 'requested', null, 'pending'],
+    ['alice', 'approved', 'pending', 'approved'], ['alice', 'reapplied', 'rejected', 'pending'], ['alice', 'rejected', 'pending', 'rejected'],
+    ['alice', 'requested', null, 'pending'],
+  ]);
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM user_subscription_access_events').get()!.count, 7);
+});
+
+test('lifecycle history pagination, filters, fixed CSV/NDJSON, and cursor conflicts are bounded', async t => {
+  const { request, review, call } = fixture(t);
+  await request('alice'); await review('reject'); await request('alice'); await review('approve');
+  const first = await call('GET /api/subscription-requests/history', 'admin', {}, '?userId=alice&limit=2');
+  assert.equal(first.status, 200);
+  const firstBody = await first.json() as any;
+  assert.equal(firstBody.total, 4);
+  assert.equal(firstBody.entries.length, 2);
+  assert.ok(firstBody.nextBeforeRevision);
+  const second = await call('GET /api/subscription-requests/history', 'admin', {}, `?userId=alice&limit=2&beforeRevision=${firstBody.nextBeforeRevision}`);
+  assert.equal((await second.json() as any).entries.length, 2);
+  assert.equal((await call('GET /api/subscription-requests/history', 'admin', {}, `?userId=bob&beforeRevision=${firstBody.nextBeforeRevision}`)).status, 409);
+  const ndjson = await call('GET /api/subscription-requests/history', 'admin', {}, '?event=approved&format=ndjson');
+  assert.equal(ndjson.headers.get('Content-Type'), 'application/x-ndjson; charset=utf-8');
+  assert.equal((await ndjson.text()).trim().split('\n').length, 2);
+  const csv = await call('GET /api/subscription-requests/history', 'admin', {}, '?format=csv&limit=1');
+  const csvText = await csv.text();
+  assert.match(csvText, /record_type,version,scope/);
+  assert.match(csvText, /\r\n/);
+  assert.equal(csv.headers.get('Content-Disposition'), 'attachment; filename="subscription-access-history.csv"');
+  for (const query of ['?unknown=1', '?event=requested&event=approved', '?limit=101', '?beforeRevision=0', '?format=xml']) {
+    assert.equal((await call('GET /api/subscription-requests/history', 'admin', {}, query)).status, 400, query);
+  }
+});
+
+test('lifecycle event rows roll back with failed transitions, idempotent review, and damaged state fails closed', async t => {
+  const { request, review, call, db } = fixture(t);
+  await request();
+  await review('approve');
+  await review('approve');
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM user_subscription_access_events').get()!.count, 2);
+  db.db.prepare("UPDATE user_subscription_access_events SET actor_id='bad actor' WHERE revision=1").run();
+  assert.equal((await call('GET /api/subscription-requests/history', 'admin')).status, 503);
+  const before = db.db.prepare("SELECT status FROM user_subscriptions WHERE user_id='alice'").get()!.status;
+  assert.equal((await review('disable')).status, 503);
+  assert.equal(db.db.prepare("SELECT status FROM user_subscriptions WHERE user_id='alice'").get()!.status, before);
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM user_subscription_access_events').get()!.count, 2);
+});
+
+test('ledger reader enforces exact versioned contiguous state and byte/count bounds', () => {
+  const rows = Array.from({ length: SUBSCRIPTION_ACCESS_LEDGER_LIMITS.entries }, (_, index) => ({ revision: index + 1,
+    user_id: 'u'.repeat(128), event_code: 'rotated', previous_status: 'approved', status: 'approved',
+    actor_id: 'a'.repeat(128), actor_role: 'user', occurred_at: '2026-12-21 12:34:56' }));
+  const read = readSubscriptionAccessLedger({ sequence: rows.length, retainedCount: rows.length }, rows);
+  assert.equal(read.degraded, false);
+  assert.equal(read.events.length, 256);
+  assert.equal(read.partial, false);
+  const tooMany = readSubscriptionAccessLedger({ sequence: rows.length + 1, retainedCount: rows.length + 1 }, [...rows,
+    { ...rows[0], revision: rows.length + 1 }]);
+  assert.equal(tooMany.degraded, true);
+  const invalidSequence = readSubscriptionAccessLedger({ sequence: rows.length + 1, retainedCount: rows.length }, rows);
+  assert.equal(invalidSequence.degraded, true);
 });
 
 test('approved personal subscriptions export Clash, sing-box and URI formats from the same inventory', async t => {

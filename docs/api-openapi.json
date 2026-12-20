@@ -11254,6 +11254,196 @@
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },
+    "/api/subscription-requests/history": {
+      "get": {
+        "operationId": "getApiSubscriptionRequestsHistory",
+        "summary": "分页查询或导出个人订阅授权生命周期账本",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "409": {
+            "description": "History cursor is expired or does not match the selected user/event filters."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "The retained subscription access ledger is corrupt or over capacity; it is not overwritten."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/subscription-requests/history"
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[\\w-]{1,128}$"
+            }
+          },
+          {
+            "name": "event",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "requested",
+                "reapplied",
+                "approved",
+                "rejected",
+                "disabled",
+                "rotated"
+              ]
+            }
+          },
+          {
+            "name": "beforeRevision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Exclusive descending cursor from the previous page; expired or filter-mismatched cursors return 409."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "ndjson",
+                "csv"
+              ],
+              "default": "json"
+            }
+          }
+        ],
+        "x-subhub-access-history-contract": {
+          "fields": [
+            "version",
+            "scope",
+            "generatedAt",
+            "sequence",
+            "partial",
+            "coverage",
+            "total",
+            "filters",
+            "entries",
+            "nextBeforeRevision"
+          ],
+          "entryFields": [
+            "revision",
+            "userId",
+            "event",
+            "previousStatus",
+            "status",
+            "actorId",
+            "actorRole",
+            "at"
+          ],
+          "eventCodes": [
+            "requested",
+            "reapplied",
+            "approved",
+            "rejected",
+            "disabled",
+            "rotated"
+          ],
+          "formats": [
+            "json",
+            "ndjson",
+            "csv"
+          ],
+          "ndjsonRecordTypes": [
+            "summary",
+            "event"
+          ],
+          "csv": {
+            "encoding": "UTF-8",
+            "lineEnding": "CRLF",
+            "fixedColumns": true
+          },
+          "integrityHeaders": [
+            "X-Subhub-Subscription-Access-History-SHA256",
+            "X-Subhub-Subscription-Access-History-Bytes",
+            "X-Subhub-Subscription-Access-History-Sequence",
+            "X-Subhub-Subscription-Access-History-Partial"
+          ],
+          "maxRetainedEvents": 256,
+          "maxBytes": 131072,
+          "maxPage": 100,
+          "coverage": "since_ledger_migration",
+          "redaction": "opaque IDs and fixed transition metadata only; excludes notes, usernames, and subscription tokens",
+          "atomicTransitions": [
+            "request",
+            "reapply",
+            "approve",
+            "reject",
+            "disable",
+            "rotate"
+          ],
+          "quota": {
+            "category": "heavy",
+            "windowMs": 60000,
+            "perOwnerRequests": 20,
+            "globalRequests": 100,
+            "aliasesShareBucket": true
+          },
+          "audit": {
+            "action": "GET /api/subscription-requests/history",
+            "fields": [
+              "action",
+              "status"
+            ],
+            "includesAdmissionRateLimit": true,
+            "excludes": [
+              "query",
+              "responseBody",
+              "notes",
+              "tokens"
+            ]
+          }
+        },
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
     "/api/subscription-requests/review": {
       "post": {
         "operationId": "postApiSubscriptionRequestsReview",

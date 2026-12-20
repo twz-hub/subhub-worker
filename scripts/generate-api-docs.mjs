@@ -56,6 +56,9 @@ export function buildOpenApi(markdown) {
           ? { '409': { description: 'Staged sync history cursor is no longer retained; restart at the newest page.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/subs/sync/staged/history/export'
           ? { '409': { description: 'Staged sync history cursor is no longer retained or is outside the selected source; restart at the newest page.' } } : {}),
+        ...(route.method === 'get' && route.path === '/api/subscription-requests/history'
+          ? { '409': { description: 'History cursor is expired or does not match the selected user/event filters.' },
+            '503': { description: 'The retained subscription access ledger is corrupt or over capacity; it is not overwritten.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/backups/recovery-drill/events'
           ? { '404': { description: 'Requested recovery drill does not exist.' },
             '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt.' } } : {}),
@@ -181,6 +184,37 @@ export function buildOpenApi(markdown) {
           quota: { category: 'recovery', windowMs: 60000, perOwnerRequests: 30, globalRequests: 120, aliasesShareBucket: true },
           audit: { action: 'GET /api/subs/sync/staged/history/export', fields: ['action', 'status'],
             includesAdmissionRateLimit: true, excludes: ['query', 'responseBody', 'credentials'] },
+        },
+      } : {}),
+      ...(route.method === 'get' && route.path === '/api/subscription-requests/history' ? {
+        parameters: [
+          { name: 'userId', in: 'query', required: false, schema: { type: 'string', pattern: '^[\\w-]{1,128}$' } },
+          { name: 'event', in: 'query', required: false,
+            schema: { type: 'string', enum: ['requested', 'reapplied', 'approved', 'rejected', 'disabled', 'rotated'] } },
+          { name: 'beforeRevision', in: 'query', required: false, schema: { type: 'integer', minimum: 1 },
+            description: 'Exclusive descending cursor from the previous page; expired or filter-mismatched cursors return 409.' },
+          { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } },
+          { name: 'format', in: 'query', required: false,
+            schema: { type: 'string', enum: ['json', 'ndjson', 'csv'], default: 'json' } },
+        ],
+        'x-subhub-access-history-contract': {
+          fields: ['version', 'scope', 'generatedAt', 'sequence', 'partial', 'coverage', 'total', 'filters', 'entries', 'nextBeforeRevision'],
+          entryFields: ['revision', 'userId', 'event', 'previousStatus', 'status', 'actorId', 'actorRole', 'at'],
+          eventCodes: ['requested', 'reapplied', 'approved', 'rejected', 'disabled', 'rotated'],
+          formats: ['json', 'ndjson', 'csv'],
+          ndjsonRecordTypes: ['summary', 'event'],
+          csv: { encoding: 'UTF-8', lineEnding: 'CRLF', fixedColumns: true },
+          integrityHeaders: ['X-Subhub-Subscription-Access-History-SHA256', 'X-Subhub-Subscription-Access-History-Bytes',
+            'X-Subhub-Subscription-Access-History-Sequence', 'X-Subhub-Subscription-Access-History-Partial'],
+          maxRetainedEvents: 256,
+          maxBytes: 131072,
+          maxPage: 100,
+          coverage: 'since_ledger_migration',
+          redaction: 'opaque IDs and fixed transition metadata only; excludes notes, usernames, and subscription tokens',
+          atomicTransitions: ['request', 'reapply', 'approve', 'reject', 'disable', 'rotate'],
+          quota: { category: 'heavy', windowMs: 60000, perOwnerRequests: 20, globalRequests: 100, aliasesShareBucket: true },
+          audit: { action: 'GET /api/subscription-requests/history', fields: ['action', 'status'],
+            includesAdmissionRateLimit: true, excludes: ['query', 'responseBody', 'notes', 'tokens'] },
         },
       } : {}),
       ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export' ? {

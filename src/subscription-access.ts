@@ -1,5 +1,9 @@
 import type { Context, Handler } from './types';
-import { fail, now, ok, randomHex } from './util';
+import { fail, now, ok, PublicError, randomHex, sha256, textEncoder } from './util';
+import { parseSubscriptionAccessHistoryQuery, querySubscriptionAccessLedger, readSubscriptionAccessLedger,
+  serializeSubscriptionAccessHistory, SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID, subscriptionAccessLedgerGuardIsValid, subscriptionAccessLedgerGuardStatement,
+  subscriptionAccessLedgerInsertStatement, subscriptionAccessLedgerPruneStatement,
+  subscriptionAccessLedgerReturnedRow, SubscriptionAccessHistoryCursorError } from './subscription-access-ledger';
 
 interface SubscriptionAccess {
   user_id: string;
@@ -61,16 +65,24 @@ export const subscriptionAccessRoutes: Record<string, Handler> = {
     if (throttled) return throttled;
     if (!await userExists(ctx, userId)) return fail('账号不可用', 403);
     const at = now();
-    // Check the conditional write result so concurrent duplicates cannot report a discarded note as saved.
-    const result = await ctx.env.DB.prepare(`INSERT INTO user_subscriptions(user_id,status,request_note,created,updated)
-      SELECT id,'pending',?,?,? FROM users WHERE id=? AND role='user'
+    const previous = await subscriptionFor(ctx, userId);
+    const reapplication = previous?.status === 'rejected' || previous?.status === 'disabled';
+    const results = await ctx.env.DB.batch([
+      subscriptionAccessLedgerGuardStatement(ctx.env.DB),
+      ctx.env.DB.prepare(`INSERT INTO user_subscriptions(user_id,status,request_note,created,updated)
+      SELECT id,'pending',?,?,? FROM users WHERE id=? AND role='user' AND ${SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID}
       ON CONFLICT(user_id) DO UPDATE SET status='pending',token=NULL,request_note=excluded.request_note,
         review_note='',updated=excluded.updated,reviewed_at=NULL
-      WHERE user_subscriptions.status IN ('rejected','disabled')`)
-      .bind((ctx.data.note || '').trim(), at, at, userId).run();
+      WHERE ?=1 AND user_subscriptions.status=? AND ${SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID} RETURNING user_id,status`)
+        .bind((ctx.data.note || '').trim(), at, at, userId, reapplication ? 1 : 0, previous?.status ?? 'pending'),
+      subscriptionAccessLedgerInsertStatement(ctx.env.DB, { userId, event: reapplication ? 'reapplied' : 'requested',
+        previousStatus: previous?.status ?? null, status: 'pending', actorId: userId, actorRole: 'user', at }),
+      subscriptionAccessLedgerPruneStatement(ctx.env.DB),
+    ]);
+    if (!subscriptionAccessLedgerGuardIsValid(results[0])) return fail('订阅授权历史账本损坏，拒绝更改', 503);
     const current = await subscriptionFor(ctx, userId);
     if (!current) return fail('账号不可用', 403);
-    if (!result.meta.changes) {
+    if (!subscriptionAccessLedgerReturnedRow(results[1])) {
       return fail(current.status === 'pending' ? '申请正在审核中，无法重复提交' :
         current.status === 'approved' ? '订阅已开通，无需重复申请' : '申请状态已变化，请刷新后重试', 409);
     }
@@ -100,15 +112,60 @@ export const subscriptionAccessRoutes: Record<string, Handler> = {
     if (current.status !== expected) return fail('申请状态已变化，请刷新后重试', 409);
     const status = action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'disabled';
     const at = now();
-    const updated = await ctx.env.DB.prepare(`UPDATE user_subscriptions SET status=?,token=?,review_note=?,updated=?,reviewed_at=?
-      WHERE user_id=? AND status=? AND EXISTS(SELECT 1 FROM users WHERE id=? AND role='user') RETURNING *`)
-      .bind(status, action === 'approve' ? 'uk-' + randomHex(24) : null, (note || '').trim(), at, at, userId, expected, userId)
-      .first<SubscriptionAccess>();
+    const results = await ctx.env.DB.batch([
+      subscriptionAccessLedgerGuardStatement(ctx.env.DB),
+      ctx.env.DB.prepare(`UPDATE user_subscriptions SET status=?,token=?,review_note=?,updated=?,reviewed_at=?
+        WHERE user_id=? AND status=? AND EXISTS(SELECT 1 FROM users WHERE id=? AND role='user')
+          AND ${SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID} RETURNING *`)
+        .bind(status, action === 'approve' ? 'uk-' + randomHex(24) : null, (note || '').trim(), at, at, userId, expected, userId),
+      subscriptionAccessLedgerInsertStatement(ctx.env.DB, { userId, event: action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'disabled',
+        previousStatus: expected, status, actorId: ctx.session!.id, actorRole: 'admin', at }),
+      subscriptionAccessLedgerPruneStatement(ctx.env.DB),
+    ]);
+    if (!subscriptionAccessLedgerGuardIsValid(results[0])) return fail('订阅授权历史账本损坏，拒绝更改', 503);
+    const updated = subscriptionAccessLedgerReturnedRow(results[1]) as unknown as SubscriptionAccess | null;
     if (updated) return ok({ subscription: { user_id: userId, ...subscriptionView(updated, false) } });
     const latest = await subscriptionFor(ctx, userId);
     if (action === 'approve' && latest?.status === 'approved') {
       return ok({ subscription: { user_id: userId, ...subscriptionView(latest, false) } });
     }
     return fail('申请状态已变化，请刷新后重试', 409);
+  },
+  'GET /api/subscription-requests/history': async ctx => {
+    const denied = requireRole(ctx, 'admin');
+    if (denied) return denied;
+    let query;
+    try { query = parseSubscriptionAccessHistoryQuery(ctx.url.searchParams); }
+    catch (error) {
+      if (error instanceof PublicError) return fail(error.message, 400);
+      throw error;
+    }
+    const results = await ctx.env.DB.batch([
+      ctx.env.DB.prepare(`SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='user_subscription_access_events'),0) AS sequence,
+        (SELECT COUNT(*) FROM user_subscription_access_events) AS retainedCount`),
+      ctx.env.DB.prepare(`SELECT revision,user_id,event_code,previous_status,status,actor_id,actor_role,occurred_at
+        FROM user_subscription_access_events ORDER BY revision LIMIT 4097`),
+    ]);
+    const metaRows = (results[0] as { results?: unknown[] })?.results;
+    const rows = (results[1] as { results?: unknown[] })?.results;
+    const read = readSubscriptionAccessLedger(metaRows?.[0], rows ?? []);
+    if (read.degraded) return fail('订阅授权历史账本损坏，拒绝读取', 503);
+    let history;
+    try { history = querySubscriptionAccessLedger(read, query); }
+    catch (error) {
+      if (error instanceof SubscriptionAccessHistoryCursorError) return fail(error.message, 409);
+      throw error;
+    }
+    const generatedAt = now();
+    const output = serializeSubscriptionAccessHistory(history, query.format, generatedAt);
+    if (textEncoder.encode(output.body).byteLength > 131072) return fail('订阅授权历史导出超过大小上限', 503);
+    const digest = await sha256(output.body);
+    const headers = new Headers({ 'Content-Type': output.contentType, 'Cache-Control': 'no-store, private',
+      'X-Subhub-Subscription-Access-History-SHA256': digest,
+      'X-Subhub-Subscription-Access-History-Bytes': String(textEncoder.encode(output.body).byteLength),
+      'X-Subhub-Subscription-Access-History-Sequence': String(history.sequence),
+      'X-Subhub-Subscription-Access-History-Partial': String(history.partial) });
+    if (query.format !== 'json') headers.set('Content-Disposition', `attachment; filename="${output.filename}"`);
+    return new Response(output.body, { headers });
   },
 };

@@ -294,6 +294,7 @@
 | POST | /api/users/wipe | admin | 固定 409，禁止关闭登录保护 |
 | GET | /api/subscription-requests | admin | 订阅申请列表 |
 | POST | /api/subscription-requests/review | admin | 审批或停用个人订阅 |
+| GET | /api/subscription-requests/history | admin | 分页查询或导出个人订阅授权生命周期账本 |
 | GET | /api/security/summary | admin | 安全汇总 |
 | POST | /api/security/revoke-sessions | admin | 撤销账号会话 |
 | GET | /api/summary | admin | 库存/流量/运行汇总 |
@@ -454,6 +455,12 @@
 管理员 `POST /api/nodes/import/statistics/prune` 以 `{action:"preview",throughId}` 生成保留前缀清理计划，再以 `{action:"apply",throughId,expectedSequence,fingerprint,confirmed:true}` 确认。预览指纹覆盖完整状态；新增批次、过期清理、状态内容变化、损坏账本、空范围或序号冲突都会拒绝应用。单次 DO 事务校验并提交，sequence 不重置，避免旧 ID 重用；每次尝试进入管理员审计日志。
 
 ## 同步变更通知
+
+## 个人订阅授权生命周期
+
+管理员 `GET /api/subscription-requests/history?userId=<id>&event=requested|reapplied|approved|rejected|disabled|rotated&beforeRevision=<n>&limit=50&format=json|ndjson|csv` 读取或导出个人订阅授权变化。所有筛选均可选；重复、未知或非法参数返回 400，`limit` 范围为 1–100，缺省 50。事件 revision 是全局递增且不可重用的游标，按 revision 倒序返回；`beforeRevision` 必须是上一页返回且命中当前筛选的 revision，否则返回 409。JSON 响应含 `version/scope/generatedAt/sequence/partial/coverage/total/filters/entries/nextBeforeRevision`；NDJSON 首行是 `type=summary`，后续为 `type=event`；CSV 使用 UTF-8、CRLF 和固定列。响应附 `X-Subhub-Subscription-Access-History-SHA256`、`-Bytes`、`-Sequence` 与 `-Partial`。API 默认重型请求限流，`/api` 与 `/api/v1` 共用配额，限流响应带 `Retry-After`。
+
+账本最多保留 256 个成功的申请、重申、批准、拒绝、停用和链接轮换事件，序列化状态硬限为 128 KiB；淘汰旧前缀后 `partial=true`，`coverage=since_ledger_migration` 说明旧表时期无法还原的变化不在账本内。记录只包含 revision、用户/操作者 opaque ID、固定事件码、前后状态、角色和时间，不含申请/审核说明、订阅 token、用户名或个人订阅正文。每条事件以 schema version 1 持久化；读取会检查容量、revision 连续性、尾序号及事件转移约束。损坏或超限账本返回 503，不会被读、写或清理操作覆盖。请求/重申、审核状态变更和链接轮换仅在底层条件更新实际成功时与账本行在同一 D1 batch 原子提交；重复申请、幂等重复批准和旧 token 冲突不会伪造事件。管理员历史请求自身进入固定动作审计，参数与导出正文不写入 API 审计。
 
 分片同步任务以版本化持久状态保留，新任务在接收时固定正文哈希，解析页和指纹检查点在继续处理与最终提交前复核。读取到损坏任务头时，状态、入队和取消接口返回 `503`；后台若发现正文分片或检查点与其摘要不符，会保留原任务并中止该步，不发布任何部分节点。现存 v1 任务可继续处理；新任务使用 v2 完整性字段。
 

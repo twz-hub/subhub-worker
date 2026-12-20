@@ -28,7 +28,7 @@ class MemoryD1 {
   beforeQuery?: (sql: string) => Promise<void>;
   constructor() {
     this.sqlite.exec('PRAGMA foreign_keys=ON');
-    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0008_health_probe_order']) {
+    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0008_health_probe_order', '0013_subscription_access_ledger']) {
       this.sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
     }
   }

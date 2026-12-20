@@ -25,7 +25,7 @@ class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');
   readonly statements: string[] = [];
   constructor() {
-    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access']) {
+    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0013_subscription_access_ledger']) {
       this.sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
     }
   }
