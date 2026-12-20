@@ -27,7 +27,10 @@ export const isApplicationRoute = (path: string) => methods.has(path);
 
 const preparedBodies = new WeakMap<Request, Record<string, any>>();
 const admittedRequests = new WeakMap<Request, { env: Env; owner: string }>();
-const stagedHistoryExportAction = 'GET /api/subs/sync/staged/history/export';
+const rateLimitedAdminAuditActions = new Set([
+  'GET /api/subs/sync/staged/history/export',
+  'POST /api/subs/sync/circuit/repair',
+]);
 
 function recordAdminAudit(env: Env, action: string, status: number) {
   try {
@@ -60,7 +63,7 @@ async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Co
       const retry = env.CLOUD.admitApiRequest(request.method, url.pathname, owner);
       if (retry > 0) {
         const action = request.method + ' ' + url.pathname;
-        if (ctx.session?.role === 'admin' && action === stagedHistoryExportAction && isAuditedAction(action)) {
+        if (ctx.session?.role === 'admin' && rateLimitedAdminAuditActions.has(action) && isAuditedAction(action)) {
           recordAdminAudit(env, action, 429);
         }
         const response = fail('接口请求过于频繁，请稍后重试', 429, { retry_after: retry });

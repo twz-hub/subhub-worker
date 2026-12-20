@@ -737,6 +737,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
             ['fetching', 'committing'].includes(String(job.phase)) ? job.sourceId : null;
         },
         syncSubscriptionResumable: (env, sub) => this.resumableSync.advance(env, sub),
+        resumableSyncCircuitRepairPreview: sourceId => this.resumableSync.circuitRepairPreview(sourceId),
+        repairResumableSyncCircuit: (sourceId, expectedStateSha256) => this.resumableSync.repairCircuit(sourceId, expectedStateSha256),
         discardResumableSyncSource: sourceId => this.resumableSync.discardSource(sourceId),
         enqueueStagedSync: async (sub, value, userinfo) => {
           const result = await this.staged.enqueue(sub, value, userinfo);

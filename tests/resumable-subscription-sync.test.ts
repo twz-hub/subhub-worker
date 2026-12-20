@@ -73,12 +73,14 @@ test('remote body ranges persist across engine restart and atomically commit onl
   assert.equal(view.ranges.length, 2);
   assert.equal((view.storage.values.get('remote-sync:job') as any).phase, 'committing');
 
+  view.storage.values.set('remote-sync:circuit:source', { version: 99, failures: 3, openUntil: 0, probeUntil: 0 });
   const committed = await new ResumableSubscriptionSync(view.storage, () => Date.parse('2026-12-12T12:02:00Z')).advance(view.env, sub);
   assert.equal(committed.added, 1800);
   assert.equal(view.source().content_hash, await sha256(body));
   assert.deepEqual(JSON.parse(view.source().traffic), { upload: 10, download: 20, total: 1000 });
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM nodes').get()!.count, 1800);
-  assert.deepEqual([...view.storage.values.keys()], []);
+  assert.deepEqual([...view.storage.values.keys()], ['remote-sync:circuit:source']);
+  assert.equal(view.ranges.length, 2, 'a committing job finishes without making another upstream request');
   assert.ok(view.ranges[1].startsWith('bytes=98304-'));
 });
 
@@ -291,6 +293,54 @@ test('a failed half-open probe persists its result and reopens the source circui
   assert.equal(result.openUntil, nowMs + 5 * 60_000);
   assert.equal(result.lastProbeAt, nowMs);
   assert.equal(result.lastProbeResult, 'failure');
+});
+
+test('malformed persisted circuit state fails closed before fetching or replacing resumable data', async context => {
+  const invalidStates = [
+    { version: 2, failures: 0, openUntil: 0, probeUntil: 0 },
+    { version: 1, failures: 4, openUntil: 0, probeUntil: 0 },
+    { version: 1, failures: 1, openUntil: Date.parse('2026-12-12T12:05:00Z'), probeUntil: 0 },
+    { version: 1, failures: 3, openUntil: 0, probeUntil: 0 },
+    { version: 1, failures: 0, openUntil: 0, probeUntil: 0, unexpected: 'private' },
+    { version: 1, failures: 0, openUntil: 0, probeUntil: 0, lastProbeAt: Date.parse('2026-12-12T12:00:00Z') },
+  ];
+  for (const invalid of invalidStates) {
+    const view = fixture(context, body);
+    view.storage.values.set('remote-sync:circuit:source', invalid);
+    view.storage.values.set('remote-sync:job', { version: 99, raw: 'must remain untouched' });
+    const before = structuredClone([...view.storage.values]);
+    const mutations = view.mutations();
+    await assert.rejects(() => new ResumableSubscriptionSync(view.storage).advance(view.env, view.source()), /熔断状态损坏/);
+    assert.equal(view.ranges.length, 0, 'a corrupt breaker must not reach the upstream');
+    assert.equal(view.mutations(), mutations, 'a corrupt breaker must not reach D1');
+    assert.deepEqual([...view.storage.values], before, 'the corrupt circuit and interrupted checkpoint remain available for review');
+  }
+});
+
+test('circuit repair is a preview-bound explicit reset and refuses stale or healthy state', async context => {
+  const view = fixture(context, body), engine = new ResumableSubscriptionSync(view.storage);
+  const key = 'remote-sync:circuit:source';
+  view.storage.values.set(key, { version: 4, failures: 3, openUntil: 0, probeUntil: 0 });
+  view.storage.values.set('remote-sync:circuit:other', { version: 4, failures: 3, openUntil: 0, probeUntil: 0 });
+  const preview = await engine.circuitRepairPreview('source');
+  assert.equal(preview.state, 'corrupt');
+  assert.equal(preview.canRepair, true);
+  assert.match(preview.expectedStateSha256!, /^[a-f0-9]{64}$/);
+  const before = structuredClone(view.storage.values.get(key));
+  const otherBefore = structuredClone(view.storage.values.get('remote-sync:circuit:other'));
+  await assert.rejects(() => engine.repairCircuit('other', preview.expectedStateSha256!), /预览已过期/);
+  assert.deepEqual(view.storage.values.get('remote-sync:circuit:other'), otherBefore);
+  await assert.rejects(() => engine.repairCircuit('source', '0'.repeat(64)), /预览已过期/);
+  assert.deepEqual(view.storage.values.get(key), before);
+  assert.deepEqual(await engine.repairCircuit('source', preview.expectedStateSha256!),
+    { repaired: true, sourceId: 'source', state: 'closed' });
+  assert.deepEqual(view.storage.values.get(key), { version: 1, failures: 0, openUntil: 0, probeUntil: 0 });
+  await assert.rejects(() => engine.repairCircuit('source', preview.expectedStateSha256!), /已恢复或变化/);
+  const healthyBefore = structuredClone(view.storage.values.get(key));
+  await assert.rejects(() => engine.repairCircuit('source', '0'.repeat(64)), /已恢复或变化/);
+  assert.deepEqual(view.storage.values.get(key), healthyBefore);
+  assert.equal((await engine.circuitRepairPreview('source')).state, 'closed');
+  assert.equal(view.ranges.length, 0);
 });
 
 test('stored chunk corruption is detected before any D1 mutation and clears the checkpoint', async context => {

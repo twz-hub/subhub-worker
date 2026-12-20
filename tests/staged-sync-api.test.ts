@@ -168,6 +168,52 @@ test('D1 source changes left before coordinator delivery are replayed on alarm a
   assert.deepEqual((await (await view.call(path)).json() as any).deliveries, []);
 });
 
+test('resumable sync circuit repair previews a corrupt state and applies only its current fingerprint', async context => {
+  const view = fixture(context), key = 'remote-sync:circuit:source';
+  view.stored.set(key, { version: 7, failures: 3, openUntil: 0, probeUntil: 0, privateValue: 'PRIVATE_CIRCUIT_DATA' });
+  const route = '/api/subs/sync/circuit/repair';
+  assert.equal((await view.call(route, { action: 'preview', sourceId: 'source' }, 'reader')).status, 403);
+
+  const previewResponse = await view.call(route, { action: 'preview', sourceId: 'source' });
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.state, 'corrupt');
+  assert.equal(preview.canRepair, true);
+  assert.match(preview.expectedStateSha256, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE_CIRCUIT_DATA/);
+
+  const stale = await view.call(route, { action: 'apply', sourceId: 'source', confirmed: true,
+    expectedStateSha256: '0'.repeat(64) });
+  assert.equal(stale.status, 409);
+  assert.equal((view.stored.get(key) as any).version, 7);
+  const applied = await view.call(route, { action: 'apply', sourceId: 'source', confirmed: true,
+    expectedStateSha256: preview.expectedStateSha256 });
+  assert.equal(applied.status, 200);
+  assert.deepEqual(view.stored.get(key), { version: 1, failures: 0, openUntil: 0, probeUntil: 0 });
+  const repeated = await view.call(route, { action: 'apply', sourceId: 'source', confirmed: true,
+    expectedStateSha256: preview.expectedStateSha256 });
+  assert.equal(repeated.status, 409);
+  assert.equal((await (await view.call(route, { action: 'preview', sourceId: 'source' })).json() as any).state, 'closed');
+  await view.waitForAudit();
+});
+
+test('circuit repair quota denials are audited without recording source identifiers', async context => {
+  const view = fixture(context), path = '/api/subs/sync/circuit/repair';
+  for (let index = 0; index < 30; index++) {
+    const prefix = index % 2 ? '/api' : '/api/v1';
+    assert.equal((await view.call(`${prefix}/subs/sync/circuit/repair`, { action: 'preview', sourceId: 'source' })).status, 200);
+  }
+  const denied = await view.call('/api/v1/subs/sync/circuit/repair', { action: 'preview', sourceId: 'PRIVATE_SOURCE' });
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get('Retry-After'), '60');
+  await view.waitForAudit();
+  const entries = (view.stored.get('audit-log') as any).entries.filter((item: any) => item.action === `POST ${path}`);
+  assert.equal(entries.length, 31);
+  assert.equal(entries.at(-1).status, 429);
+  assert.equal(entries.at(-1).outcome, 'rejected');
+  assert.doesNotMatch(JSON.stringify(entries), /PRIVATE_SOURCE|sourceId|expectedStateSha256/);
+});
+
 test('inbox write failure retries in order, persists backoff and does not duplicate equal bodies', async context => {
   const view = fixture(context), path = '/api/subs/changes/delivery';
   view.failInboxOnce();

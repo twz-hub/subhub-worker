@@ -403,6 +403,7 @@
 | GET | /api/subs/sync/staged | admin | 分片正文同步状态 |
 | GET | /api/subs/sync/staged/history | admin | 查询脱敏分片同步终态历史 |
 | GET | /api/subs/sync/staged/history/export | admin | 导出脱敏分片同步终态历史 |
+| POST | /api/subs/sync/circuit/repair | admin | 预览或确认修复损坏的同步熔断状态 |
 | POST | /api/subs/sync/staged | admin | 创建分片正文同步任务 |
 | POST | /api/subs/sync/staged/cancel | admin | 取消分片正文同步 |
 | POST | /api/subs/update | admin | 更新来源名称/URL |
@@ -458,6 +459,8 @@
 `GET /api/subs/sync/staged/history/export?format=json|ndjson|csv&limit=32&beforeId=<job-id>&sourceId=<source-id>` 导出同一筛选和游标语义的脱敏历史页，默认 `format=json`、`limit=20`。JSON 含 `version/scope/generatedAt/partial/total/filters/entries/nextBeforeId`；NDJSON 首行为 `type=summary`，后续为 `type=history`；CSV 使用 UTF-8、CRLF 和固定列。导出最多 32 条、最多 128 KiB；端点受 recovery 类 60 秒固定窗口限制，每个管理员 30 次、全局 120 次。`/api` 与 `/api/v1` 别名共享配额，限流响应带 `Retry-After`。响应附 `X-Subhub-Staged-Sync-History-SHA256`、`X-Subhub-Staged-Sync-History-Bytes`、`X-Subhub-Staged-Sync-History-Partial` 和 `X-Subhub-Staged-Sync-History-Total`，只读不改变任务或历史。管理员请求将固定动作 `GET /api/subs/sync/staged/history/export` 与 HTTP 状态写入审计；包括 admission 阶段的 429，但不记录查询参数、导出正文或密钥。所有格式仅含固定终态摘要，不含正文、节点、订阅 URL、流量头、密钥或检查点哈希；损坏状态返回 503，失效游标返回 409。
 
 `POST /api/subs/sync` 接受新正文后返回 `change.counts` 和 `change.delta`。新增、删除、重命名、原样保留、关联已有节点、仅解除关联分别为 `added`、`removed`、`renamed`、`retained`、`linked`、`unlinked`。每类最多返回 100 个节点 ID，`truncated` 表示省略个数。相同指纹且配置相同的重复项采用首个名称，`conflicts` 给出从 1 开始的选中和忽略位置，最多 100 对。配置冲突时整批拒绝。已有手工节点和共享节点仍受合并策略保护。
+
+管理员 `POST /api/subs/sync/circuit/repair` 接受 `{ "action":"preview", "sourceId":"source-id" }`，查询续抓同步的来源熔断状态。熔断记录只有版本、失败次数、冷却/探测时间及固定探测结果；损坏时预览仅返回 `state:"corrupt"` 和绑定来源编号及状态序列化的 SHA-256，不返回原始持久值。显式应用须提交 `{ "action":"apply", "sourceId":"source-id", "confirmed":true, "expectedStateSha256":"<preview hash>" }`。应用在同一协调器串行队列中重新比对摘要，仅将仍然损坏且未变化的记录重置为关闭；状态缺失、已自行恢复或预览过期均返回 409。`fetching` 阶段遇到无效/超字段熔断记录时，在任何网络请求或检查点更改前终止当前调度步并保留记录；已有 `committing` 阶段可从已校验的持久分片完成提交，因为不会再请求上游。熔断记录不会在普通请求中自动修复。端点只对已存在来源开放，尝试以固定动作和 HTTP 状态写入管理员审计，并使用 recovery 限流。
 
 `GET /api/subs/changes` 按新到旧返回最近 100 条站内通知。可选 `sourceId` 只筛选已保留的通知。直接、定时、续抓和分片同步共用提交逻辑，仅在新正文成功写入后记录时间、来源 ID、差异计数和名称冲突数。仅空白变化也可能产生通知。哈希命中、预检保留或提交失败不发通知。删除来源同步清除其记录。变更计数和业务提交写入同一 D1 outbox，协调器按投递编号依次处理，持久化站内通知和游标后再写 D1 回执。重启从持久游标续投。`GET /api/subs/changes/delivery` 返回每个来源待投递、失败和最近回执的脱敏状态，不触发外发请求。
 

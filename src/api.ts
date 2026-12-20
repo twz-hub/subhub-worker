@@ -2211,6 +2211,32 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'POST /api/subs/sync/circuit/repair': async ctx => {
+    if (ctx.url.search) throw new PublicError('同步熔断修复不接受查询参数');
+    const action = ctx.data.action, sourceId = ctx.data.sourceId;
+    if (typeof sourceId !== 'string' || !/^[\w-]{1,128}$/.test(sourceId)) throw new PublicError('订阅来源编号无效');
+    if (!ctx.env.CLOUD?.resumableSyncCircuitRepairPreview || !ctx.env.CLOUD.repairResumableSyncCircuit) {
+      return fail('同步熔断修复需要云端协调器', 503);
+    }
+    const source = await ctx.env.DB.prepare('SELECT id FROM subscriptions WHERE id=?').bind(sourceId).first<{ id: string }>();
+    if (!source) return fail('订阅来源不存在', 404);
+    try {
+      if (action === 'preview' && Object.keys(ctx.data).length === 2) {
+        return ok({ ...await ctx.env.CLOUD.resumableSyncCircuitRepairPreview(sourceId) });
+      }
+      if (action === 'apply' && Object.keys(ctx.data).length === 4 && ctx.data.confirmed === true &&
+          typeof ctx.data.expectedStateSha256 === 'string' && /^[a-f0-9]{64}$/.test(ctx.data.expectedStateSha256)) {
+        return ok(await ctx.env.CLOUD.repairResumableSyncCircuit(sourceId, ctx.data.expectedStateSha256));
+      }
+      throw new PublicError('同步熔断修复必须先预览再明确确认');
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      if (error instanceof PublicError && (error.message.includes('预览已过期') || error.message.includes('已恢复或变化'))) {
+        return fail(error.message, 409);
+      }
+      throw error;
+    }
+  },
   'GET /api/distribution/order': async ctx => {
     if (!ctx.env.CLOUD?.distributionOrder) return fail('分发排序需要云端协调器', 503);
     return ok({ policy: ctx.env.CLOUD.distributionOrder() });
@@ -3709,6 +3735,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
+  'POST /api/subs/sync/circuit/repair',
   'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'POST /api/audit/retention-policy',
   'POST /api/audit/retention-policy/audit/repair', 'POST /api/audit/export/verify/batch',
   'POST /api/audit/export/signature/verify', 'POST /api/rate-limits/report',

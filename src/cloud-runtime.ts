@@ -459,6 +459,8 @@ export interface CloudRuntime {
   stagedSyncHistoryExport?(query: StagedSyncHistoryExportQuery): ReturnType<StagedSync['historyExport']>;
   resumableSyncSourceId?(): Promise<string | null>;
   syncSubscriptionResumable?(env: import('./types').Env, sub: Record<string, any>): ReturnType<ResumableSubscriptionSync['advance']>;
+  resumableSyncCircuitRepairPreview?(sourceId: string): ReturnType<ResumableSubscriptionSync['circuitRepairPreview']>;
+  repairResumableSyncCircuit?(sourceId: string, expectedStateSha256: string): ReturnType<ResumableSubscriptionSync['repairCircuit']>;
   discardResumableSyncSource?(sourceId: string): Promise<boolean>;
   enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
   cancelStagedSync?(): ReturnType<StagedSync['cancel']>;

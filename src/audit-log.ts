@@ -38,7 +38,7 @@ const actions = new Set([
   'GET /api/health/alert-subscriptions/audit/export', 'GET /api/audit/retention-policy/audit/export',
   'GET /api/audit/export-templates/audit/export', 'GET /api/rate-limits/report/export',
   'POST /api/distribution/order', 'POST /api/retention',
-  'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel',
+  'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/subs/sync/circuit/repair',
   'GET /api/subs/sync/staged/history/export', 'GET /api/audit/export',
   'POST /api/audit/filter-presets/shares', 'POST /api/audit/filter-presets/shares/revoke',
   'POST /api/audit/filter-presets/shares/update', 'POST /api/audit/filter-presets/shares/redeem',

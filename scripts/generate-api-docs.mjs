@@ -71,6 +71,10 @@ export function buildOpenApi(markdown) {
         ...(route.method === 'post' && route.path === '/api/backups/recovery-drill'
           ? { '409': { description: 'Expected recovery drill next-step cursor is stale or ahead; no additional step is run.' },
             '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written.' } } : {}),
+        ...(route.method === 'post' && route.path === '/api/subs/sync/circuit/repair'
+          ? { '404': { description: 'The subscription source does not exist.' },
+            '409': { description: 'The repair preview is stale, the circuit is already healthy, or the state changed; no reset is applied.' },
+            '503': { description: 'The circuit value is too damaged to safely fingerprint, or the coordinator is unavailable.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
           ? { '409': { description: 'Stored backup target changed since preview; no restore writes were applied.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/compare/evidence/apply'
@@ -83,6 +87,25 @@ export function buildOpenApi(markdown) {
         '429': { description: 'Rate limited where applicable; may include Retry-After.' },
         '500': { description: 'Service error; public response does not expose internal error codes consistently.' },
       },
+      ...(route.method === 'post' && route.path === '/api/subs/sync/circuit/repair' ? {
+        requestBody: { required: true, content: { 'application/json': { schema: { oneOf: [
+          { type: 'object', additionalProperties: false, required: ['action', 'sourceId'],
+            properties: { action: { const: 'preview' }, sourceId: { type: 'string', pattern: '^[\\w-]{1,128}$' } } },
+          { type: 'object', additionalProperties: false, required: ['action', 'sourceId', 'confirmed', 'expectedStateSha256'],
+            properties: { action: { const: 'apply' }, sourceId: { type: 'string', pattern: '^[\\w-]{1,128}$' },
+              confirmed: { const: true }, expectedStateSha256: { type: 'string', pattern: '^[a-f0-9]{64}$' } } },
+        ] } } } },
+        'x-subhub-circuit-repair-contract': {
+          previewStates: ['missing', 'closed', 'open', 'half_open', 'half_open_ready', 'corrupt'],
+          resetOnlyWhen: 'current value is corrupt and its SHA-256 still matches the preview',
+          corruptionBehavior: 'no remote request, checkpoint mutation, or implicit reset',
+          successStatus: ['missing', 'closed', 'open', 'half_open', 'half_open_ready', 'corrupt'],
+          maximumFingerprintBytes: 131072,
+          fingerprintBinding: 'sourceId + serialized persisted state',
+          audit: { action: 'POST /api/subs/sync/circuit/repair', fields: ['action', 'status'] },
+          redaction: 'preview returns no raw persisted circuit fields beyond valid fixed counters and times',
+        },
+      } : {}),
       'x-subhub-access-class': route.access,
       'x-subhub-api-aliases': ['/api/v1' + route.path.slice(4)],
       ...(route.method === 'get' && route.path === '/api/backups/recovery-drill/events' ? {

@@ -103,3 +103,26 @@ phases fairly, invalidates data/inventory caches after a changed commit, and
 resumes the persisted job on startup. Ordinary source mutations remain
 protected by the data lock. No deployment, production migration or outbound
 policy change is part of this feature.
+
+## Remote source circuit integrity
+
+Scheduled resumable source fetches keep a versioned circuit per source. A
+missing value means the circuit has never recorded a failure. A present value
+must match the complete v1 shape and its counter, cooldown, probe lease and
+last-result fields must agree. Invalid or extended values fail closed before
+the engine clears or creates a resumable checkpoint and before it calls the
+remote source. The invalid value is preserved for review. A checkpoint already
+in the `committing` phase can still finish because it does not make another
+remote request.
+
+An administrator can call `POST /api/subs/sync/circuit/repair` with
+`{ "action":"preview", "sourceId":"source-id" }`. For a corrupt record,
+the response returns only a SHA-256 bound to the source ID and current
+persisted value. A second
+request with `action:"apply"`, `confirmed:true` and that
+`expectedStateSha256` resets the circuit only if the record remains corrupt
+and its digest is unchanged. The repair and scheduled advance share one
+coordinator queue, so a repair cannot race a half-open probe. Missing and
+valid circuits cannot be reset through this endpoint; a stale or already
+repaired preview returns 409. Repair records only its fixed action and HTTP
+status in the admin audit log.
