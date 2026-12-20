@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/health-analytics.js', import.meta.url), 'utf8');
 const scoring = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
+const styles = readFileSync(new URL('../static/health-analytics.css', import.meta.url), 'utf8');
 class ElementStub {
   children: ElementStub[] = [];
   parentNode: ElementStub | null = null;
@@ -383,4 +384,120 @@ test('failure drilldown bounds keyboard actions to fifty nodes and reports the r
   assert.doesNotMatch(list!.textContent, /Failed node 51|private-overflow/);
   actions[0].click(); actions.at(-1)!.click();
   assert.deepEqual(opened, ['private-overflow-0', 'private-overflow-49']);
+});
+
+test('health report export is explicit, aggregate-only, and keeps a fixed JSON and CSV contract', () => {
+  const now = Date.parse('2026-12-20T12:00:00.000Z');
+  class ClockDate extends Date { static now() { return now; } }
+  const downloads: any[] = [];
+  let networkCalls = 0;
+  const { analytics, root } = fixture({ ClockDate, downloadFile: (payload: unknown) => downloads.push(payload), api: () => networkCalls++ });
+  const privateNode = { ...healthy, id: 'private-node-id', name: 'Private display label', type: 'vless',
+    source: 'https://private.invalid/secret-token', server: 'edge.private.invalid', password: 'private-credential',
+    status: 'alive', latency_ms: 22, last_check: '2026-12-20T11:00:00.000Z',
+    history: [{ t: '2026-12-20T09:00:00.000Z', ok: 1 }, { t: '2026-12-20T10:00:00.000Z', ok: 0 },
+      { t: '2026-12-20T11:00:00.000Z', ok: 1 }] };
+  analytics.updateNodes([privateNode]);
+  const disclosure = find(root, node => node.tagName === 'details' && node.className === 'health-analytics-export');
+  const jsonButton = find(root, node => node.attributes.get('aria-label') === '下载匿名健康分析 JSON 汇总');
+  const csvButton = find(root, node => node.attributes.get('aria-label') === '下载匿名健康分析 CSV 汇总');
+  const status = find(root, node => node.className === 'health-analytics-export-status');
+  assert.ok(disclosure); assert.equal(disclosure.children[0].tagName, 'summary');
+  assert.equal(jsonButton?.tagName, 'button'); assert.equal(csvButton?.tagName, 'button');
+  assert.equal(jsonButton?.disabled, false); assert.equal(csvButton?.disabled, false);
+  assert.equal(status?.attributes.get('role'), 'status'); assert.equal(status?.attributes.get('aria-live'), 'polite');
+  assert.match(status?.textContent || '', /UTC\+08:00/);
+  assert.equal(downloads.length, 0);
+  jsonButton?.click(); csvButton?.click();
+  assert.equal(downloads.length, 2); assert.equal(networkCalls, 0);
+  const json = downloads[0]; const report = JSON.parse(json.content);
+  assert.equal(json.filename, 'health-analysis-2026-12-20.json');
+  assert.equal(report.schema, 'subhub.health-analysis.aggregate.v1');
+  assert.deepEqual(Object.keys(report), ['schema', 'generated_at_utc', 'scope', 'window', 'summary', 'daily']);
+  assert.deepEqual(report.scope, { kind: 'current_loaded_node_list', node_count: 1 });
+  assert.deepEqual(report.window, { days: 14, day_timezone: 'UTC+08:00', per_node_history_limit: 14 });
+  assert.equal(report.summary.checked_nodes, 1); assert.equal(report.summary.alive_nodes, 1);
+  assert.equal(report.summary.average_tcp_latency_ms, 22);
+  assert.equal(report.summary.history_samples, 3); assert.equal(report.summary.history_failures, 1);
+  assert.equal(report.summary.history_failure_rate_percent, 33.3);
+  assert.deepEqual(Object.keys(report.summary.quality_counts), ['excellent', 'good', 'fair', 'poor', 'unknown']);
+  assert.deepEqual(Object.keys(report.daily[0]), ['day', 'samples', 'failures', 'failure_rate_percent']);
+  assert.equal(report.daily.find((point: any) => point.day === '2026-12-20').failure_rate_percent, 33.3);
+  for (const secret of ['private-node-id', 'Private display label', 'private.invalid', 'secret-token', 'private-credential', 'edge.private.invalid']) {
+    assert.equal(json.content.includes(secret), false);
+    assert.equal(downloads[1].content.includes(secret), false);
+  }
+  assert.equal(downloads[1].filename, 'health-analysis-2026-12-20.csv');
+  const csvLines = downloads[1].content.split('\r\n');
+  assert.equal(csvLines[0], 'record_type,generated_at_utc,window_days,loaded_nodes,checked_nodes,alive_nodes,alive_rate_percent,average_tcp_latency_ms,quality_excellent,quality_good,quality_fair,quality_poor,quality_unknown,history_samples,history_failures,history_failure_rate_percent,daily_date,daily_samples,daily_failures,daily_failure_rate_percent');
+  assert.equal(csvLines.length, 16);
+  assert.match(csvLines[1], /^summary,2026-12-20T12:00:00\.000Z,14,1,1,1,100,22,/);
+  assert.ok(csvLines.some(line => line.endsWith('2026-12-20,3,1,33.3')));
+  assert.match(status?.textContent || '', /CSV 汇总已交给浏览器下载/);
+});
+
+test('health report export preserves unknown values and permits a quality-only report without history', () => {
+  const now = Date.parse('2026-12-20T12:00:00.000Z');
+  class ClockDate extends Date { static now() { return now; } }
+  const downloads: any[] = [];
+  const { analytics, root } = fixture({ ClockDate, downloadFile: (payload: unknown) => downloads.push(payload) });
+  analytics.updateNodes([{ type: 'vless', source: 'manual', status: 'unknown', latency_ms: null, last_check: null, history: [] }]);
+  const jsonButton = find(root, node => node.attributes.get('aria-label') === '下载匿名健康分析 JSON 汇总');
+  const status = find(root, node => node.className === 'health-analytics-export-status');
+  assert.equal(jsonButton?.disabled, false);
+  assert.match(status?.textContent || '', /无有效测活历史/);
+  jsonButton?.click();
+  const report = JSON.parse(downloads[0].content);
+  assert.equal(report.summary.alive_rate_percent, null);
+  assert.equal(report.summary.average_tcp_latency_ms, null);
+  assert.equal(report.summary.history_samples, 0);
+  assert.equal(report.summary.history_failures, 0);
+  assert.equal(report.summary.history_failure_rate_percent, null);
+  assert.deepEqual(report.daily, []);
+});
+
+test('health report export stays disabled for empty or failed reads and clears stale account snapshots', () => {
+  let allowed = true, epoch = 1, throwOnRead = false;
+  const downloads: any[] = [];
+  const { analytics, root } = fixture({ authorized: () => allowed, epoch: () => epoch,
+    getNodes: () => { if (throwOnRead) throw new Error('private endpoint token'); return []; },
+    downloadFile: (payload: unknown) => downloads.push(payload) });
+  const jsonButton = find(root, node => node.attributes.get('aria-label') === '下载匿名健康分析 JSON 汇总');
+  const csvButton = find(root, node => node.attributes.get('aria-label') === '下载匿名健康分析 CSV 汇总');
+  const status = find(root, node => node.className === 'health-analytics-export-status');
+  assert.equal(jsonButton?.disabled, true); assert.equal(csvButton?.disabled, true);
+  assert.match(status?.textContent || '', /没有节点/);
+  throwOnRead = true; analytics.refresh();
+  assert.equal(jsonButton?.disabled, true); assert.equal(csvButton?.disabled, true);
+  assert.match(status?.textContent || '', /读取失败/);
+  assert.doesNotMatch(root.textContent, /private endpoint token/);
+
+  throwOnRead = false;
+  let currentNodes = [{ ...healthy, id: 'account-a-private-id', name: 'Account A private node' }];
+  const guarded = fixture({ authorized: () => allowed, epoch: () => epoch, getNodes: () => currentNodes,
+    downloadFile: (payload: unknown) => downloads.push(payload) });
+  const staleButton = find(guarded.root, node => node.attributes.get('aria-label') === '下载匿名健康分析 JSON 汇总');
+  assert.equal(staleButton?.disabled, false);
+  epoch++;
+  staleButton?.click();
+  assert.equal(downloads.length, 0);
+  assert.equal(staleButton?.disabled, true);
+  assert.doesNotMatch(guarded.root.textContent, /Account A private node|account-a-private-id/);
+  allowed = false; analytics.refresh();
+  assert.equal(jsonButton?.disabled, true); assert.equal(csvButton?.disabled, true);
+});
+
+test('health export CSV quotes and neutralizes formula-like report dates and controls have visible keyboard focus', () => {
+  const { analytics, root } = fixture();
+  const report = { total: 1, checked: 0, alive: 0, average: null,
+    quality: { excellent: 0, good: 0, fair: 0, poor: 0, unknown: 1 },
+    trend: [{ day: '=SUM("1,2")', checks: 1, failures: 1 }] };
+  const csv = analytics.createExportPayload(report, 7, Date.parse('2026-12-20T12:00:00.000Z'), 'csv');
+  assert.ok(csv);
+  assert.match(csv.content, /"'=SUM\(""1,2""\)"/);
+  const disclosure = find(root, node => node.className === 'health-analytics-export');
+  assert.ok(disclosure?.children.some(node => node.tagName === 'summary'));
+  assert.match(styles, /health-analytics-export > summary:focus-visible/);
+  assert.match(styles, /health-analytics-export-actions button:focus-visible/);
+  assert.match(styles, /health-analytics-export-actions button \{ min-height: 44px;/);
 });

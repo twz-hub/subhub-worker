@@ -11,7 +11,7 @@
     return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(valueText) ? valueText : valueText + '+08:00');
   };
   const dayLabel = stamp => new Date(stamp + 8 * 3600000).toISOString().slice(0, 10);
-  let root = null, controls = null, nodes = [], deps = {}, owner = null, days = 14, generation = 0;
+  let root = null, controls = null, nodes = [], deps = {}, owner = null, days = 14, generation = 0, exportSnapshot = null;
   const allowed = () => typeof deps.authorized === 'function' && deps.authorized();
   const epoch = () => typeof deps.epoch === 'function' ? deps.epoch() : 0;
 
@@ -91,6 +91,110 @@
       slow: slow.sort((left, right) => right.ms - left.ms).slice(0, 5), trend: points };
   }
 
+  function failureRate(failures, samples) {
+    return samples ? Math.round(failures * 1000 / samples) / 10 : null;
+  }
+
+  function createExportPayload(report, period, generatedAt, format) {
+    if (!report || report.total < 1 || ![7, 14, 30].includes(period) || !Number.isFinite(generatedAt) ||
+        !['json', 'csv'].includes(format)) return null;
+    const trend = Array.isArray(report.trend) ? report.trend : [];
+    const samples = trend.reduce((sum, point) => sum + point.checks, 0);
+    const failures = trend.reduce((sum, point) => sum + point.failures, 0);
+    const quality = Object.fromEntries(Object.keys(grades).map(grade => [grade, report.quality[grade]]));
+    const data = {
+      schema: 'subhub.health-analysis.aggregate.v1',
+      generated_at_utc: new Date(generatedAt).toISOString(),
+      scope: { kind: 'current_loaded_node_list', node_count: report.total },
+      window: { days: period, day_timezone: 'UTC+08:00', per_node_history_limit: 14 },
+      summary: {
+        checked_nodes: report.checked,
+        alive_nodes: report.alive,
+        alive_rate_percent: report.checked ? Math.round(report.alive * 1000 / report.checked) / 10 : null,
+        average_tcp_latency_ms: report.average,
+        quality_counts: quality,
+        history_samples: samples,
+        history_failures: failures,
+        history_failure_rate_percent: failureRate(failures, samples),
+      },
+      daily: trend.map(point => ({ day: point.day, samples: point.checks, failures: point.failures,
+        failure_rate_percent: failureRate(point.failures, point.checks) })),
+    };
+    const day = data.generated_at_utc.slice(0, 10);
+    const extension = format === 'json' ? 'json' : 'csv';
+    const filename = 'health-analysis-' + day + '.' + extension;
+    if (format === 'json') return { filename, mime: 'application/json;charset=utf-8', content: JSON.stringify(data, null, 2) };
+    const fields = ['record_type', 'generated_at_utc', 'window_days', 'loaded_nodes', 'checked_nodes', 'alive_nodes',
+      'alive_rate_percent', 'average_tcp_latency_ms', 'quality_excellent', 'quality_good', 'quality_fair', 'quality_poor',
+      'quality_unknown', 'history_samples', 'history_failures', 'history_failure_rate_percent', 'daily_date',
+      'daily_samples', 'daily_failures', 'daily_failure_rate_percent'];
+    const summary = data.summary;
+    const rows = [['summary', data.generated_at_utc, period, report.total, summary.checked_nodes, summary.alive_nodes,
+      summary.alive_rate_percent, summary.average_tcp_latency_ms, ...Object.keys(grades).map(grade => quality[grade]),
+      samples, failures, summary.history_failure_rate_percent, null, null, null, null]];
+    for (const point of data.daily) rows.push(['daily', data.generated_at_utc, period, report.total, null, null, null, null,
+      null, null, null, null, null, null, null, null, point.day, point.samples, point.failures, point.failure_rate_percent]);
+    const csvCell = value => {
+      if (value === null || value === undefined) return 'null';
+      if (typeof value === 'number') return String(value);
+      const text = String(value);
+      const protectedText = /^[\s]*[=+@-]/.test(text) ? "'" + text : text;
+      return /[",\r\n]/.test(protectedText) ? '"' + protectedText.replace(/"/g, '""') + '"' : protectedText;
+    };
+    return { filename, mime: 'text/csv;charset=utf-8', content: [fields, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n') };
+  }
+
+  function clearExport(message) {
+    exportSnapshot = null;
+    if (!controls) return;
+    controls.exportJson.disabled = true;
+    controls.exportCsv.disabled = true;
+    controls.exportStatus.textContent = message;
+  }
+
+  function downloadPayload(payload) {
+    if (typeof deps.downloadFile === 'function') return deps.downloadFile(payload);
+    if (typeof Blob !== 'function' || typeof URL?.createObjectURL !== 'function' || typeof document.body?.appendChild !== 'function') throw new Error('download_unavailable');
+    const url = URL.createObjectURL(new Blob([payload.content], { type: payload.mime }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = payload.filename;
+    anchor.hidden = true;
+    document.body.appendChild(anchor);
+    try { anchor.click(); }
+    finally {
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+  }
+
+  function exportReport(format) {
+    const snapshot = exportSnapshot;
+    if (!allowed()) { clear(); return false; }
+    if (!snapshot || snapshot.owner !== epoch() || snapshot.generation !== generation) {
+      clear();
+      if (allowed()) {
+        controls.status.textContent = '会话或分析快照已变化；已清除旧分析，请重算当前列表。';
+        controls.button.disabled = false;
+      }
+      return false;
+    }
+    const payload = createExportPayload(snapshot.report, snapshot.days, snapshot.generatedAt, format);
+    if (!payload) { clearExport('当前分析没有可导出的汇总数据。'); return false; }
+    try {
+      downloadPayload(payload);
+      if (exportSnapshot === snapshot && allowed() && snapshot.owner === epoch() && snapshot.generation === generation) {
+        controls.exportStatus.textContent = format === 'json' ? '匿名 JSON 汇总已交给浏览器下载。' : '匿名 CSV 汇总已交给浏览器下载。';
+      }
+      return true;
+    } catch {
+      if (exportSnapshot === snapshot && allowed() && snapshot.owner === epoch() && snapshot.generation === generation) {
+        controls.exportStatus.textContent = '本地下载未完成；分析数据仍在当前面板，可重试。';
+      }
+      return false;
+    }
+  }
+
   function mount(parent) {
     if (!parent || typeof parent.appendChild !== 'function') return null;
     if (root?.parentNode) root.parentNode.removeChild(root);
@@ -104,13 +208,28 @@
     const button = element('button', 'btn btn-ghost btn-sm', '重算当前列表'); button.type = 'button'; button.addEventListener('click', refresh);
     actions.append(label, button); header.append(heading, actions);
     const status = element('p', 'health-analytics-status', '等待节点列表'); status.setAttribute('role', 'status');
-    const content = element('div', 'health-analytics-content'); root.append(header, status, content); parent.appendChild(root);
-    controls = { status, content, select, button }; refresh(); return root;
+    const exportDetails = element('details', 'health-analytics-export');
+    exportDetails.appendChild(element('summary', '', '匿名导出当前分析'));
+    const exportNote = element('p', 'health-analytics-note', '仅导出当前已加载列表的聚合计数与逐日 TCP 样本；不含节点、来源、账号或连接信息。它不是全库报告、实时状态或 SLA。');
+    const exportActions = element('div', 'health-analytics-export-actions');
+    const exportJson = element('button', 'btn btn-ghost btn-sm', '下载 JSON'); exportJson.type = 'button'; exportJson.disabled = true;
+    const exportCsv = element('button', 'btn btn-ghost btn-sm', '下载 CSV'); exportCsv.type = 'button'; exportCsv.disabled = true;
+    exportJson.setAttribute('aria-label', '下载匿名健康分析 JSON 汇总');
+    exportCsv.setAttribute('aria-label', '下载匿名健康分析 CSV 汇总');
+    exportJson.addEventListener('click', () => exportReport('json'));
+    exportCsv.addEventListener('click', () => exportReport('csv'));
+    exportActions.append(exportJson, exportCsv);
+    const exportStatus = element('p', 'health-analytics-export-status');
+    exportStatus.setAttribute('role', 'status'); exportStatus.setAttribute('aria-live', 'polite'); exportStatus.setAttribute('aria-atomic', 'true');
+    exportDetails.append(exportNote, exportActions, exportStatus);
+    const content = element('div', 'health-analytics-content'); root.append(header, status, exportDetails, content); parent.appendChild(root);
+    controls = { status, content, select, button, exportJson, exportCsv, exportStatus }; refresh(); return root;
   }
 
   function clear() {
     generation++; nodes = []; owner = null;
     if (!controls) return;
+    clearExport('当前会话没有可导出的分析数据。');
     controls.content.replaceChildren(); controls.status.textContent = '分析暂不可用'; controls.button.disabled = controls.select.disabled = true;
   }
 
@@ -120,6 +239,7 @@
     controls.content.replaceChildren(element('p', 'health-analytics-error', '无法读取当前节点列表。修复或刷新列表后可重算。'));
     controls.status.textContent = '健康分析读取失败；未保留旧账号分析结果。';
     controls.button.disabled = controls.select.disabled = !allowed();
+    clearExport('读取失败；修复或刷新节点列表后才能导出。');
   }
 
   function section(title) { const result = element('section', 'health-analytics-section'); result.appendChild(element('h3', '', title)); return result; }
@@ -262,12 +382,23 @@
     if (!allowed() || owner !== epoch()) { clear(); return; }
     if (!controls) return;
     const renderOwner = owner, renderGeneration = ++generation;
+    clearExport('正在计算当前列表摘要…');
     let report;
-    try { report = analyze(Array.isArray(input) ? input : input?.nodes || nodes, Date.now(), days); }
+    const now = Date.now();
+    try { report = analyze(Array.isArray(input) ? input : input?.nodes || nodes, now, days); }
     catch { showReadError(); return; }
     controls.content.replaceChildren(); controls.button.disabled = controls.select.disabled = false;
     controls.status.textContent = `当前已加载列表 ${report.total} 个节点；历史窗口 ${days} 天、每节点最多 14 条有效 TCP 测活记录。评分与列表一致，不代表长期可用率或实际网速。`;
-    if (!report.total) { controls.content.appendChild(element('p', 'health-analytics-empty', '当前列表没有节点。导入节点或调整节点筛选后，分析会随列表更新。')); return; }
+    if (!report.total) {
+      clearExport('当前列表没有节点；没有可导出的分析摘要。');
+      controls.content.appendChild(element('p', 'health-analytics-empty', '当前列表没有节点。导入节点或调整节点筛选后，分析会随列表更新。'));
+      return;
+    }
+    exportSnapshot = { report, days, generatedAt: now, owner: renderOwner, generation: renderGeneration };
+    controls.exportJson.disabled = controls.exportCsv.disabled = false;
+    controls.exportStatus.textContent = report.trend.length
+      ? '当前范围可导出；逐日日期按 UTC+08:00 统计，缺样本日的比例保留为未知。'
+      : '当前范围无有效测活历史；仍可导出节点质量摘要，历史指标保留为未知。';
     const metrics = element('div', 'health-analytics-metrics');
     for (const [name, value, detail] of [['当前列表', String(report.total), '沿用当前搜索、状态及地区结果'], ['已检测存活率', report.checked ? Math.round(report.alive / report.checked * 100) + '%' : '—', report.checked + ' 个已检测'], ['平均 TCP 延迟', report.average === null ? '—' : report.average + ' ms', '仅当前存活节点有效延迟'], ['待评估', String(report.quality.unknown), '缺少有效测活证据']]) {
       const metric = element('div', 'health-analytics-metric'); metric.append(element('span', 'health-analytics-metric-label', name), element('strong', 'health-analytics-metric-value', value), element('span', 'health-analytics-metric-detail', detail)); metrics.appendChild(metric);
@@ -317,5 +448,5 @@
     } catch { showReadError(); }
   }
   function bind(options) { clear(); deps = options || {}; }
-  window.SubHubHealthAnalytics = Object.freeze({ bind, mount, refresh, render, clear, updateNodes, analyze });
+  window.SubHubHealthAnalytics = Object.freeze({ bind, mount, refresh, render, clear, updateNodes, analyze, createExportPayload });
 })();
