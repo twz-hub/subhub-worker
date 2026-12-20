@@ -122,6 +122,7 @@ import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
 import { ALERT_CHANNEL_CODES, readConfiguredAlertChannelPolicy, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
+import { auditActionCoverage } from './audit-log';
 import type { SchedulerState } from './scheduler';
 import { buildRecoveryPlan, parseRecoveryDrillListQuery, parseRecoveryDrillTimelineQuery } from './recovery-plan';
 import { simulatePoolFairness } from './pool-fairness';
@@ -2574,6 +2575,11 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
     ? ok(await ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
+  'GET /api/audit/coverage': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计覆盖矩阵查询不接受查询参数');
+    return ok(auditActionCoverage(Date.now()));
+  },
   'GET /api/audit/retention-policy': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const allowed = new Set(['maxAgeDays', 'horizonDays', 'format']);

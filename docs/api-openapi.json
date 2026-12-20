@@ -400,6 +400,75 @@
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },
+    "/api/audit/coverage": {
+      "get": {
+        "operationId": "getApiAuditCoverage",
+        "summary": "查询固定管理员审计覆盖矩阵",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/audit/coverage"
+        ],
+        "x-subhub-audit-coverage-contract": {
+          "fields": [
+            "version",
+            "scope",
+            "generatedAt",
+            "totalActions",
+            "mutationActions",
+            "readActions",
+            "guarantees",
+            "actions"
+          ],
+          "actionFields": [
+            "action",
+            "method",
+            "kind",
+            "records",
+            "payload"
+          ],
+          "kinds": [
+            "read",
+            "mutation"
+          ],
+          "records": "admin_session_only",
+          "payload": "fixed_action_status_only",
+          "guarantees": [
+            "statusRecordedOnSuccessAndFailure",
+            "queryAndRequestBodyExcluded",
+            "aliasesShareCanonicalAction",
+            "rateLimitDenialsCanBeRecorded"
+          ],
+          "maxEntries": 200,
+          "redaction": "fixed route metadata only; no query, body, account, credential, or response content"
+        },
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
     "/api/audit/export": {
       "get": {
         "operationId": "getApiAuditExport",

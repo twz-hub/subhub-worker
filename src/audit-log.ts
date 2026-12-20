@@ -52,6 +52,11 @@ const actions = new Set([
   'POST /api/export/plans/history/retention-profiles/rollback',
   'GET /api/export/plans/history/retention-profiles/export',
   'POST /api/export/plans/history/retention-profiles/import',
+  'POST /api/export/plans/history/retention-alerts/batch',
+  'POST /api/export/plans/history/retention-alert-strategies',
+  'POST /api/export/plans/history/retention-alert-strategies/apply',
+  'POST /api/export/plans/history/retention-integrity/scheduler',
+  'POST /api/export/plans/history/retention-integrity/run',
   'GET /api/export/plans/history/retention-integrity/history/download',
   'POST /api/export/plans/history/retention-integrity/recover',
   'POST /api/export/plans/history/retention-evaluations/run',
@@ -63,6 +68,8 @@ const actions = new Set([
   'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'GET /api/audit/export-templates/execute',
   'GET /api/audit/export/integrity-report', 'POST /api/audit/export/signature/rotation-notices/ack',
   'POST /api/rate-limits/alerts/report-groups/permissions',
+  'POST /api/rate-limits/alerts/report-subscriptions/retry-policy',
+  'POST /api/rate-limits/alerts/report-subscriptions',
   'POST /api/rate-limits/alerts/report-subscriptions/dead-letters/retry',
   'POST /api/rate-limits/alerts/report-subscriptions/dead-letters/discard',
   'POST /api/audit/retention-policy/audit/repair', 'POST /api/rate-limits/report',
@@ -72,7 +79,9 @@ const actions = new Set([
   'POST /api/subs/changes/redrive-budget/subscriptions',
   'GET /api/export/profiles/audit/archive/export',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard',
+  'POST /api/audit/filter-presets/restore',
 ]);
+const readOnlyPostActions = new Set(['POST /api/backups/compare/evidence/attestation/verify']);
 
 export interface AdminAuditEvent { action: string; status: number }
 export interface AuditEntry extends AdminAuditEvent {
@@ -82,6 +91,35 @@ export interface AuditLogState { version: 1; sequence: number; entries: AuditEnt
 export function isAuditedAction(action: string): boolean { return actions.has(action); }
 export function isAuditedActionPrefix(prefix: string): boolean {
   return [...actions].some(action => action.startsWith(prefix));
+}
+
+export const AUDIT_COVERAGE_VERSION = 1 as const;
+
+export function auditActionCoverage(nowMs = Date.now()) {
+  const entries = [...actions].sort().map(action => {
+    const method = action.slice(0, action.indexOf(' '));
+    const kind = method === 'POST' && !readOnlyPostActions.has(action) || method === 'ALARM'
+      ? 'mutation' as const : 'read' as const;
+    return { action, method, kind, records: 'admin_session_only' as const,
+      payload: 'fixed_action_status_only' as const };
+  });
+  const mutationActions = entries.filter(entry => entry.kind === 'mutation');
+  return {
+    version: AUDIT_COVERAGE_VERSION,
+    scope: 'admin_audit_action_coverage' as const,
+    generatedAt: new Date(nowMs).toISOString(),
+    totalActions: entries.length,
+    mutationActions: mutationActions.length,
+    readActions: entries.length - mutationActions.length,
+    guarantees: {
+      statusRecordedOnSuccessAndFailure: true,
+      queryAndRequestBodyExcluded: true,
+      aliasesShareCanonicalAction: true,
+      rateLimitDenialsCanBeRecorded: true,
+      retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: AUDIT_RETENTION_MS / 86_400_000 },
+    },
+    actions: entries,
+  };
 }
 const validStatus = (status: unknown): status is number => Number.isInteger(status) && Number(status) >= 100 && Number(status) <= 599;
 const outcome = (status: number) => status < 400 ? 'success' as const : status < 500 ? 'rejected' as const : 'failed' as const;

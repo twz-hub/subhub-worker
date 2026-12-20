@@ -217,6 +217,19 @@ export function buildOpenApi(markdown) {
             includesAdmissionRateLimit: true, excludes: ['query', 'responseBody', 'notes', 'tokens'] },
         },
       } : {}),
+      ...(route.method === 'get' && route.path === '/api/audit/coverage' ? {
+        'x-subhub-audit-coverage-contract': {
+          fields: ['version', 'scope', 'generatedAt', 'totalActions', 'mutationActions', 'readActions', 'guarantees', 'actions'],
+          actionFields: ['action', 'method', 'kind', 'records', 'payload'],
+          kinds: ['read', 'mutation'],
+          records: 'admin_session_only',
+          payload: 'fixed_action_status_only',
+          guarantees: ['statusRecordedOnSuccessAndFailure', 'queryAndRequestBodyExcluded', 'aliasesShareCanonicalAction',
+            'rateLimitDenialsCanBeRecorded'],
+          maxEntries: 200,
+          redaction: 'fixed route metadata only; no query, body, account, credential, or response content',
+        },
+      } : {}),
       ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export' ? {
         parameters: [
           { name: 'format', in: 'query', required: false, schema: { type: 'string', enum: ['json', 'ndjson', 'csv'], default: 'json' } },

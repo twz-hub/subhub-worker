@@ -34,6 +34,17 @@ const rateLimitedAdminAuditActions = new Set([
   'POST /api/backups/protections',
   'GET /api/subs/sync/staged/history/export',
   'POST /api/subs/sync/circuit/repair',
+  'POST /api/rate-limits/alerts/report-subscriptions/retry-policy',
+  'POST /api/rate-limits/alerts/report-subscriptions',
+  'POST /api/export/plans/history/retention-alerts/batch',
+  'POST /api/export/plans/history/retention-profiles',
+  'POST /api/export/plans/history/retention-profiles/import',
+  'POST /api/export/plans/history/retention-alert-strategies',
+  'POST /api/export/plans/history/retention-alert-strategies/apply',
+  'POST /api/export/plans/history/retention-integrity/scheduler',
+  'POST /api/export/plans/history/retention-integrity/run',
+  'POST /api/export/plans/history/retention-integrity/recover',
+  'POST /api/audit/filter-presets/restore',
 ]);
 
 function recordAdminAudit(env: Env, action: string, status: number) {
