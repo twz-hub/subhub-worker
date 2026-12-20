@@ -55,6 +55,34 @@ test('quality ordering keeps pin tiers and puts unmeasured nodes last without ch
   assert.deepEqual(ids(), []);
 });
 
+test('quality evidence reasons filter by every matching deduction without collapsing healthy and unrated nodes', () => {
+  const checked = new Date().toISOString();
+  const nodes = [
+    { id: 'failed', status: 'dead', latency_ms: 4000, fail_streak: 2, last_check: checked, history: [] },
+    { id: 'unstable', status: 'alive', latency_ms: 150, last_check: checked,
+      history: [{ t: checked, ok: 0 }, { t: checked, ok: 1 }, { t: checked, ok: 1 }] },
+    { id: 'healthy', status: 'alive', latency_ms: 20, last_check: checked,
+      history: Array.from({ length: 3 }, () => ({ t: checked, ok: 1 })) },
+    { id: 'unrated', status: 'unknown', latency_ms: null, history: [] },
+  ];
+  const state = { nodes, sortMode: 'default', qualityFilter: '', qualityReasonFilter: '', protocolFilter: '', sourceFilter: '' };
+  const sorted = runInNewContext(quality + '\n' + sorting + ';sortedNodes', { state });
+  const ids = () => Array.from(sorted(), (node: any) => node.id);
+  assert.deepEqual(ids(), ['failed', 'unstable', 'healthy', 'unrated']);
+  state.qualityReasonFilter = 'latency';
+  assert.deepEqual(ids(), ['failed']);
+  state.qualityReasonFilter = 'stability';
+  assert.deepEqual(ids(), ['unstable']);
+  state.qualityReasonFilter = 'no-deductions';
+  assert.deepEqual(ids(), ['healthy']);
+  state.qualityReasonFilter = 'unrated';
+  assert.deepEqual(ids(), ['unrated']);
+  state.qualityReasonFilter = 'error';
+  assert.deepEqual(ids(), []);
+  state.qualityReasonFilter = 'unknown-code';
+  assert.deepEqual(ids(), []);
+});
+
 test('quality filters and ordering refresh cached scores after evidence ages', () => {
   let now = 1000, calls = 0;
   class TestDate extends Date { static now() { return now; } }
@@ -63,7 +91,7 @@ test('quality filters and ordering refresh cached scores after evidence ages', (
   const context = {
     Date: TestDate,
     state,
-    SubHubNodeQuality: { scoreNodeQuality() {
+    SubHubNodeQuality: { safeScoreNodeQuality() {
       calls++;
       return now < 61000 ? { grade: 'excellent', score: 100 } : { grade: 'good', score: 80 };
     } },
@@ -94,7 +122,8 @@ test('quality changes reuse loaded inventory, clear selection and reset paginati
   const context = {
     state, api() { requests++; }, loadNodes() { requests++; },
     $: (selector: string) => selector === '#qualityFilter'
-      ? { addEventListener(_event: string, handler: typeof change) { change = handler; } } : reset,
+      ? { addEventListener(_event: string, handler: typeof change) { change = handler; } }
+      : selector === '#qualityReasonFilter' ? { addEventListener() {} } : reset,
     renderNodes() {},
   };
   runInNewContext(code + '\nrenderNodes = () => record(sortedNodes().map(node => node.id));', {
@@ -119,14 +148,140 @@ test('quality changes preserve a pending or failed list instead of rendering sta
   let change!: (event: { target: { value: string } }) => void;
   let renders = 0;
   runInNewContext(section("$('#qualityFilter').addEventListener", '/* 批量操作 */'), {
-    state, renderNodes() { renders++; },
+    state, hasLocalNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter), renderNodes() { renders++; },
     $: (selector: string) => selector === '#qualityFilter'
-      ? { addEventListener(_event: string, handler: typeof change) { change = handler; } } : {},
+      ? { addEventListener(_event: string, handler: typeof change) { change = handler; } }
+      : selector === '#qualityReasonFilter' ? { addEventListener() {} } : {},
   });
   change({ target: { value: 'good' } });
   assert.equal(state.qualityFilter, 'good');
   assert.equal(state.selected.size, 0);
   assert.equal(renders, 0);
+});
+
+test('evidence filter changes clear stale selection and keep pending or failed lists intact', () => {
+  for (const nodeQueryKey of ['', null]) {
+    const state = { qualityReasonFilter: '', renderLimit: 500, nodeQueryKey,
+      selected: new Set(['stale']), filters: { q: '', status: '', country: '' } };
+    let change!: (event: { target: { value: string } }) => void;
+    let renders = 0;
+    const reset = { hidden: true };
+    runInNewContext(section("$('#qualityReasonFilter').addEventListener", '/* 批量操作 */'), {
+      state,
+      SubHubNodeQuality: { isFilterReason: (value: string) => ['', 'freshness', 'unrated'].includes(value) },
+      hasLocalNodeFilters: () => !!state.qualityReasonFilter,
+      applyLocalNodeFacet(field: string, value: string) {
+        if (!['', 'freshness', 'unrated'].includes(value)) return;
+        state[field] = value; state.renderLimit = 200; state.nodeOffset = 0; state.selected.clear();
+        reset.hidden = !(state.qualityReasonFilter || state.filters.q || state.filters.status || state.filters.country);
+        if (state.nodeQueryKey !== null) renders++;
+      },
+      renderNodes() { renders++; },
+      $: (selector: string) => selector === '#qualityReasonFilter'
+        ? { addEventListener(_event: string, handler: typeof change) { change = handler; } } : reset,
+    });
+    change({ target: { value: 'freshness' } });
+    assert.equal(state.qualityReasonFilter, 'freshness');
+    assert.equal(state.selected.size, 0);
+    assert.equal(state.renderLimit, 200);
+    assert.equal(reset.hidden, false);
+    assert.equal(renders, nodeQueryKey === null ? 0 : 1);
+    change({ target: { value: 'unknown-code' } });
+    assert.equal(state.qualityReasonFilter, 'freshness');
+  }
+});
+
+test('clearing node filters removes the evidence reason and returns focus to search', () => {
+  const state = { qualityFilter: 'poor', qualityReasonFilter: 'freshness', protocolFilter: 'ss', sourceFilter: 'text',
+    selected: new Set(['one']), renderLimit: 700, nodeOffset: 50, nodeQueryKey: '' };
+  const elements = new Map<string, any>();
+  for (const id of ['qualityFilter', 'qualityReasonFilter', 'protocolFilter', 'sourceFilter']) elements.set(id, { value: 'active' });
+  elements.set('nodeReset', { hidden: false, addEventListener(_type: string, handler: () => void) { elements.set('resetHandler', handler); } });
+  let focused = false;
+  elements.set('nodeSearch', { focus() { focused = true; } });
+  let renders = 0, patches = 0;
+  const code = section("$('#nodeReset').addEventListener", "$('#btnRefreshNodes').addEventListener");
+  runInNewContext(code, {
+    state,
+    $: (selector: string) => elements.get(selector.slice(1)),
+    applyNodeFilters(patch: unknown) { patches++; assert.deepEqual(JSON.parse(JSON.stringify(patch)), { q: '', status: '', country: '' }); },
+    renderNodes() { renders++; },
+  });
+  elements.get('resetHandler')();
+  assert.equal(state.qualityFilter, '');
+  assert.equal(state.qualityReasonFilter, '');
+  assert.equal(state.protocolFilter, '');
+  assert.equal(state.sourceFilter, '');
+  assert.equal(elements.get('qualityReasonFilter').value, '');
+  assert.equal(elements.get('nodeReset').hidden, true);
+  assert.equal(state.selected.size, 0);
+  assert.equal(state.renderLimit, 200);
+  assert.equal(state.nodeOffset, 0);
+  assert.equal(focused, true);
+  assert.equal(patches, 1);
+  assert.equal(renders, 1);
+});
+
+test('reason picker exposes localized current-snapshot counts and preserves a zero-result selection', () => {
+  const checked = new Date(Date.now() - 8 * 24 * 3600000).toISOString();
+  const state = { nodes: [
+    { type: 'ss', source: 'text', status: 'alive', latency_ms: 20, last_check: checked },
+    { type: 'vless', source: 'subscription', status: 'unknown', latency_ms: null, history: [] },
+  ], qualityReasonFilter: 'stability' };
+  const elements = new Map<string, any>(['protocolFilter', 'sourceFilter', 'qualityReasonFilter'].map(id => [id, {
+    value: '', children: id === 'qualityReasonFilter' ? [{ value: '', textContent: '全部评分依据' }] : [],
+    replaceChildren(...children: any[]) { this.children = children; },
+  }]));
+  let language = 'zh-CN';
+  const text = (key: string, params: any = {}) => {
+    if (key === 'nodes.allQualityReasons') return language === 'en' ? 'All scoring evidence' : '全部评分依据';
+    if (key === 'nodes.reasonCount') return `${params.label} · ${params.count}`;
+    return key;
+  };
+  const code = [quality, readFileSync(new URL('../static/node-workspace.js', import.meta.url), 'utf8'),
+    section('function refreshNodeFacets()', 'function applyLocalNodeFacet('), 'refreshNodeFacets'].join('\n');
+  const refresh = runInNewContext(code, {
+    state,
+    document: { createElement: () => ({ value: '', textContent: '' }) },
+    $: (selector: string) => elements.get(selector.slice(1)),
+    SubHubI18n: { getLang: () => language, t: (key: string, params: any) => text(key, params) },
+  }) as () => void;
+  refresh();
+  const options = elements.get('qualityReasonFilter').children;
+  assert.equal(elements.get('qualityReasonFilter').value, 'stability');
+  assert.ok(options.some((option: any) => option.value === 'freshness' && option.textContent === '测活证据已超过新鲜度阈值 · 1'));
+  assert.ok(options.some((option: any) => option.value === 'unrated' && option.textContent === '待评估（证据不足） · 1'));
+  assert.ok(options.some((option: any) => option.value === 'stability' && option.textContent === '近期有效历史中存在测活失败 · 0'));
+  language = 'en';
+  refresh();
+  assert.ok(elements.get('qualityReasonFilter').children.some((option: any) => option.value === 'freshness' && option.textContent === 'Probe evidence exceeded a freshness threshold · 1'),
+    JSON.stringify(elements.get('qualityReasonFilter').children));
+  assert.equal(elements.get('qualityReasonFilter').value, 'stability');
+});
+
+test('quality score failures stay visible as a distinct filterable and explained empty-state category', () => {
+  const code = [
+    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗'),
+    section('function renderNodeRow(n)', 'function renderNodeRows(nodes)'),
+    '({ nodeQuality, renderNodeRow })',
+  ].join('\n');
+  const result = runInNewContext(code, {
+    state: { nodes: [], sortMode: 'default', qualityFilter: '', qualityReasonFilter: '', protocolFilter: '', sourceFilter: '', selected: new Set() },
+    SubHubNodeQuality: {
+      safeScoreNodeQuality() { return { score: null, grade: 'unknown', label: 'Unrated', reasons: [], deductions: [], error: true }; },
+      matchesFilterReason(result: any, reason: string) { return reason === 'error' && result.error === true; },
+      presentQuality() { return { label: 'Scoring unavailable', details: 'Scoring evidence could not be read.' }; },
+    },
+    SubHubI18n: { translateQuality: (value: unknown) => value, getLang: () => 'en', t: (key: string) => key },
+    esc: String, flagSVG: () => '', countryLabel: () => '', statusBadge: () => '', trendBars: () => '', iconHTML: () => '',
+    isAdmin: () => false,
+  }) as { nodeQuality: (node: unknown) => any; renderNodeRow: (node: any) => string };
+  const score = result.nodeQuality({ id: 'broken-score' });
+  assert.equal(score.error, true);
+  const html = result.renderNodeRow({ id: 'broken-score', name: 'Broken score', status: 'unknown', server: 'node.invalid', port: 443 });
+  assert.match(html, /Scoring unavailable/);
+  assert.match(html, /Scoring evidence could not be read/);
+  assert.doesNotMatch(html, /private score exception/);
 });
 
 test('select all and current-list checks only target the visible quality grade', async () => {
@@ -183,7 +338,8 @@ test('quality explanations expose bilingual, bounded TCP evidence and preserve s
   assert.ok(english.reasons.some((reason: any) => reason.code === 'stability' && reason.points === 8));
   assert.ok(english.reasons.every((reason: any) => typeof reason.nextStep === 'string' && reason.nextStep.length > 0));
   assert.ok(english.reasons.every((reason: any) => reason.detail.includes(reason.nextStep) && reason.detail.length < 400));
-  assert.match(app, /qualityExplanation\.reasons\.map\(reason =>[\s\S]*reason\.detail/);
+  assert.match(app, /qualityPresentation = globalThis\.SubHubNodeQuality\.presentQuality/);
+  assert.match(quality, /reason\.detail\)\.join/);
   assert.ok(chinese.reasons.every((reason: any) => typeof reason.title === 'string' && reason.title.length > 0));
   assert.deepEqual(Object.keys(result).sort(), ['deductions', 'grade', 'label', 'reasons', 'samples', 'score']);
 });

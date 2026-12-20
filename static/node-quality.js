@@ -3,6 +3,9 @@
 (() => {
   const HOUR = 3600000;
   const labels = { excellent: '优秀', good: '良好', fair: '一般', poor: '较差', unknown: '待评估' };
+  const filterReasons = Object.freeze(['unavailable', 'status', 'latency_missing', 'latency', 'samples', 'stability',
+    'fail_streak', 'freshness_missing', 'freshness', 'unrated', 'no-deductions', 'error']);
+  const filterReasonSet = new Set(['', ...filterReasons]);
   const finite = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
   const time = value => {
     if (typeof value !== 'string' || !value.trim() || value.length > 64) return NaN;
@@ -169,5 +172,47 @@
       reasons };
   }
 
-  globalThis.SubHubNodeQuality = Object.freeze({ scoreNodeQuality, explainQuality });
+  function isFilterReason(value) { return typeof value === 'string' && filterReasonSet.has(value); }
+
+  function filterReasonLabel(reason, language = 'zh-CN') {
+    if (reason === 'unrated') return language === 'en' || language === 'en-US' ? 'Unrated (insufficient evidence)' : '待评估（证据不足）';
+    if (reason === 'no-deductions') return language === 'en' || language === 'en-US' ? 'No deductions' : '无扣分项';
+    if (reason === 'error') return language === 'en' || language === 'en-US' ? 'Scoring unavailable' : '评分暂不可用';
+    return explanationText.reasons[reason] ? (language === 'en' || language === 'en-US' ? explanationText.reasons[reason][1] : explanationText.reasons[reason][0]) : '';
+  }
+
+  function filterFailureDetail(language = 'zh-CN') {
+    return language === 'en' || language === 'en-US'
+      ? 'Scoring evidence could not be read. Refresh nodes to retry.'
+      : '评分依据暂时无法读取；刷新节点后可重试。';
+  }
+
+  function safeScoreNodeQuality(node) {
+    try { return scoreNodeQuality(node); }
+    catch { return { score: null, grade: 'unknown', label: labels.unknown, reasons: [], deductions: [], error: true }; }
+  }
+
+  function presentQuality(result, language = 'zh-CN') {
+    const english = language === 'en' || language === 'en-US';
+    if (result?.error) return { label: filterReasonLabel('error', language), details: filterFailureDetail(language) };
+    const explanation = explainQuality(result, language);
+    return { label: explanation.gradeLabel,
+      details: explanation.reasons.map(reason => reason.title + (!reason.points ? '' : (english ? ' (−' + reason.points + ')' : '（−' + reason.points + '）')) +
+        (english ? ': ' : '：') + reason.detail).join(english ? '; ' : '；') + ' · ' + (explanation.calculation?.note || '') + ' ' +
+        (explanation.evidence.samples === null ? (english ? 'Samples unknown' : '样本未知') : explanation.evidence.samples + ' / ' + explanation.evidence.maximumSamples +
+          (english ? ' valid TCP samples' : ' 个有效TCP样本')) + ' · ' + explanation.evidence.skipped };
+  }
+
+  function matchesFilterReason(result, reason) {
+    if (!isFilterReason(reason)) return false;
+    if (!reason) return true;
+    if (reason === 'error') return result?.error === true;
+    if (!result || result.error === true) return false;
+    if (reason === 'unrated') return result.score === null;
+    if (reason === 'no-deductions') return typeof result.score === 'number' && Array.isArray(result.deductions) && result.deductions.length === 0;
+    return Array.isArray(result.deductions) && result.deductions.some(item => item && item.code === reason);
+  }
+
+  globalThis.SubHubNodeQuality = Object.freeze({ scoreNodeQuality, explainQuality, filterReasons, isFilterReason, matchesFilterReason,
+    filterReasonLabel, filterFailureDetail, safeScoreNodeQuality, presentQuality });
 })();

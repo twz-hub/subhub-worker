@@ -50,17 +50,19 @@ test('quality explanation is produced from the pure scorer and escaped before HT
   const end = app.indexOf('function renderNodeRows(nodes) {', start);
   assert.notEqual(start, -1); assert.notEqual(end, -1);
   const renderer = app.slice(start, end);
-  assert.match(renderer, /SubHubNodeQuality\?\.explainQuality\?\.\(rawQuality/);
+  const quality = read('node-quality.js');
+  assert.match(renderer, /SubHubNodeQuality\.presentQuality\(rawQuality, qualityLanguage\)/);
   assert.match(renderer, /qualityDetails/);
   assert.match(renderer, /esc\(qualityDetails\)/);
   assert.match(renderer, /Recent TCP evidence only/);
   assert.match(renderer, /基于近期 TCP 测活/);
-  assert.match(renderer, /evidence\.maximumSamples/);
-  assert.match(renderer, /qualityExplanation\.calculation\?\.note/);
-  assert.match(renderer, /evidence\.skipped/);
-  assert.match(renderer, /qualityEnglish \? 'Samples unknown'/);
-  assert.match(renderer, /qualityEnglish \? ' valid TCP samples'/);
-  assert.match(renderer, /qualityEnglish \? ': '/);
+  assert.match(quality, /const explanation = explainQuality\(result, language\)/);
+  assert.match(quality, /explanation\.evidence\.maximumSamples/);
+  assert.match(quality, /explanation\.calculation\?\.note/);
+  assert.match(quality, /explanation\.evidence\.skipped/);
+  assert.match(quality, /'Samples unknown'/);
+  assert.match(quality, /' valid TCP samples'/);
+  assert.match(quality, /english \? ': '/);
 });
 
 test('layout preset and shortcut recording remain local settings, without a new global recorder route', () => {

@@ -13,6 +13,7 @@ const state = {
   filters: { q: '', status: '', country: '' },
   sortMode: 'default',
   qualityFilter: '',
+  qualityReasonFilter: '',
   protocolFilter: '',
   sourceFilter: '',
   renderLimit: 200,
@@ -1046,7 +1047,7 @@ function renderRuntime(rt) {
   const empty = !state.summary || !state.summary.total;
   $('#btnQuickTest').disabled = rt.checking || empty;
   $('#btnTestAll').disabled = rt.checking || empty;
-  $('#btnTestVisible').disabled = rt.checking || !(state.qualityFilter || state.protocolFilter || state.sourceFilter ? sortedNodes() : state.nodes).length;
+  $('#btnTestVisible').disabled = rt.checking || !(hasLocalNodeFilters() ? sortedNodes() : state.nodes).length;
   updateBatchBar();
 }
 
@@ -1079,11 +1080,11 @@ $('#distList').addEventListener('click', e => {
 
 function setNodeFilters(next) {
   state.filters = next;
-  state.qualityFilter = '';
+  state.qualityFilter = state.qualityReasonFilter = state.protocolFilter = state.sourceFilter = '';
   $('#qualityFilter').value = '';
-  state.protocolFilter = state.sourceFilter = '';
-  if ($('#protocolFilter')) $('#protocolFilter').value = '';
-  if ($('#sourceFilter')) $('#sourceFilter').value = '';
+  $('#qualityReasonFilter').value = '';
+  if ($('#protocolFilter')) $('#protocolFilter').value = state.protocolFilter;
+  if ($('#sourceFilter')) $('#sourceFilter').value = state.sourceFilter;
   state.renderLimit = 200;
   state.nodeOffset = 0;
   state.selected.clear();
@@ -1099,15 +1100,14 @@ function setNodeFilters(next) {
 
 function applyNodeFilters(patch) {
   if (Object.entries(patch).every(([key, value]) => state.filters[key] === value)) return;
-  const quality = state.qualityFilter;
-  const protocol = state.protocolFilter, source = state.sourceFilter;
+  const local = [state.qualityFilter, state.qualityReasonFilter, state.protocolFilter, state.sourceFilter];
   setNodeFilters({ ...state.filters, ...patch });
-  state.qualityFilter = quality;
-  state.protocolFilter = protocol; state.sourceFilter = source;
-  $('#qualityFilter').value = quality || '';
-  if ($('#protocolFilter')) $('#protocolFilter').value = protocol || '';
-  if ($('#sourceFilter')) $('#sourceFilter').value = source || '';
-  $('#nodeReset').hidden = !(quality || protocol || source || state.filters.q || state.filters.status || state.filters.country);
+  [state.qualityFilter, state.qualityReasonFilter, state.protocolFilter, state.sourceFilter] = local;
+  $('#qualityFilter').value = local[0] || '';
+  $('#qualityReasonFilter').value = local[1] || '';
+  if ($('#protocolFilter')) $('#protocolFilter').value = local[2] || '';
+  if ($('#sourceFilter')) $('#sourceFilter').value = local[3] || '';
+  $('#nodeReset').hidden = !(hasLocalNodeFilters() || state.filters.q || state.filters.status || state.filters.country);
   loadNodes(true);
 }
 
@@ -1207,6 +1207,7 @@ async function loadNodes(showLoading) {
       state.nodes = []; state.selected.clear();
       clearSortedNodeCache();
       resetNodeVirtualMetrics();
+      refreshNodeFacets();
       globalThis.SubHubCommandPalette?.sync();
       globalThis.SubHubHealthAnalytics?.updateNodes([]);
       if (state.page === 'dashboard') globalThis.SubHubPanelDashboardV2?.update();
@@ -1235,7 +1236,7 @@ async function loadNodes(showLoading) {
     globalThis.SubHubPanelHealthCalendar?.update();
     globalThis.SubHubPanelWeeklyReport?.update();
     globalThis.SubHubPanelOnboarding?.update();
-    const visibleIds = new Set((state.qualityFilter || state.protocolFilter || state.sourceFilter ? sortedNodes() : state.nodes).map(n => n.id));
+    const visibleIds = new Set((hasLocalNodeFilters() ? sortedNodes() : state.nodes).map(n => n.id));
     state.selected = new Set(Array.from(state.selected).filter(id => visibleIds.has(id)));
     state.runtime = d.runtime;
     renderNodes();
@@ -1287,28 +1288,33 @@ function statusBadge(n) {
   return '<span class="status-badge ' + cls + '"><span class="status-dot"></span>' + (globalThis.SubHubI18n?.business(label) ?? label) + '</span>' + lat + clash;
 }
 
-let sortedNodeCache = { source: null, mode: null, quality: null, nodes: [] };
+let sortedNodeCache = { source: null, mode: null, quality: null, qualityReason: null, nodes: [] };
 let nodeQualityCache = new WeakMap();
 function clearSortedNodeCache() {
   state.nodeOffset = 0;
-  sortedNodeCache = { source: null, mode: null, quality: null, nodes: [] };
+  sortedNodeCache = { source: null, mode: null, quality: null, qualityReason: null, nodes: [] };
   nodeQualityCache = new WeakMap();
 }
 
 function nodeQuality(node) {
   const cached = nodeQualityCache.get(node);
   if (!cached || cached.expiresAt <= Date.now()) {
-    nodeQualityCache.set(node, { score: globalThis.SubHubNodeQuality.scoreNodeQuality(node), expiresAt: Date.now() + 60000 });
+    nodeQualityCache.set(node, { score: globalThis.SubHubNodeQuality.safeScoreNodeQuality(node), expiresAt: Date.now() + 60000 });
   }
   return nodeQualityCache.get(node).score;
 }
 
+function hasLocalNodeFilters() {
+  return !!(state.qualityFilter || state.qualityReasonFilter || state.protocolFilter || state.sourceFilter);
+}
+
 function sortedNodes() {
-  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode && sortedNodeCache.quality === state.qualityFilter && sortedNodeCache.protocol === state.protocolFilter && sortedNodeCache.origin === state.sourceFilter && sortedNodeCache.expiresAt > Date.now()) {
+  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode && sortedNodeCache.quality === state.qualityFilter && sortedNodeCache.qualityReason === state.qualityReasonFilter && sortedNodeCache.protocol === state.protocolFilter && sortedNodeCache.origin === state.sourceFilter && sortedNodeCache.expiresAt > Date.now()) {
     return sortedNodeCache.nodes;
   }
   const latency = n => n.status === 'alive' && n.latency_ms != null ? n.latency_ms : Infinity;
   const nodes = state.nodes.filter(n => (!state.qualityFilter || nodeQuality(n).grade === state.qualityFilter) &&
+    (!state.qualityReasonFilter || globalThis.SubHubNodeQuality.matchesFilterReason(nodeQuality(n), state.qualityReasonFilter)) &&
     (!state.protocolFilter || n.type === state.protocolFilter) && (!state.sourceFilter || n.source === state.sourceFilter)).sort((a, b) => {
     const pinOrder = Number(!!b.pinned) - Number(!!a.pinned);
     if (pinOrder) return pinOrder;
@@ -1317,7 +1323,7 @@ function sortedNodes() {
     if (state.sortMode === 'quality') return (nodeQuality(b).score ?? -1) - (nodeQuality(a).score ?? -1);
     return 0;
   });
-  sortedNodeCache = { source: state.nodes, mode: state.sortMode, quality: state.qualityFilter, protocol: state.protocolFilter, origin: state.sourceFilter, nodes, expiresAt: Date.now() + 60000 };
+  sortedNodeCache = { source: state.nodes, mode: state.sortMode, quality: state.qualityFilter, qualityReason: state.qualityReasonFilter, protocol: state.protocolFilter, origin: state.sourceFilter, nodes, expiresAt: Date.now() + 60000 };
   return nodes;
 }
 
@@ -1439,18 +1445,11 @@ function trendBars(node) {
 
 function renderNodeRow(n) {
   const rawQuality = nodeQuality(n);
-  const quality = globalThis.SubHubI18n?.translateQuality(rawQuality) || rawQuality;
-  const qualityLabel = globalThis.SubHubI18n?.t('quality.' + quality.grade) || quality.label;
-  const qualitySummary = quality.score == null ? qualityLabel : quality.score + ' ' + qualityLabel;
-  const qualityEnglish = globalThis.SubHubI18n?.getLang?.() === 'en';
-  const qualityExplanation = globalThis.SubHubNodeQuality?.explainQuality?.(rawQuality, globalThis.SubHubI18n?.getLang?.()) || null;
-  const qualityDetails = qualityExplanation
-    ? qualityExplanation.reasons.map(reason => reason.title + (!reason.points ? '' : (qualityEnglish ? ' (−' + reason.points + ')' : '（−' + reason.points + '）')) +
-      (qualityEnglish ? ': ' : '：') + reason.detail).join(qualityEnglish ? '; ' : '；') + ' · ' +
-      (qualityExplanation.calculation?.note || '') + ' ' +
-      (qualityExplanation.evidence.samples === null ? (qualityEnglish ? 'Samples unknown' : '样本未知') : qualityExplanation.evidence.samples + ' / ' + qualityExplanation.evidence.maximumSamples +
-      (qualityEnglish ? ' valid TCP samples' : ' 个有效TCP样本')) + ' · ' + qualityExplanation.evidence.skipped
-    : (quality.reasons.join('；') || '当前未扣分');
+  const qualityLanguage = globalThis.SubHubI18n?.getLang?.();
+  const qualityPresentation = globalThis.SubHubNodeQuality.presentQuality(rawQuality, qualityLanguage);
+  const qualityLabel = qualityPresentation.label;
+  const qualitySummary = rawQuality.score == null ? qualityLabel : rawQuality.score + ' ' + qualityLabel;
+  const qualityDetails = qualityPresentation.details;
   return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + n.id + '">' +
     '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + n.id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
     '<button class="node-name" type="button" aria-label="' + esc(globalThis.SubHubI18n?.t('nodes.details', { name: n.name }) || '查看节点详情：' + n.name) + '">' + flagSVG(n.country || 'OTHER') + '<span title="' + esc(n.name) + '">' + esc(n.name) + '</span>' +
@@ -1461,7 +1460,7 @@ function renderNodeRow(n) {
     '<div class="node-country-cell"><button class="country-chip" type="button" data-country="' + esc(n.group ? 'group:' + n.group : (n.country || 'OTHER')) + '" aria-label="' + esc(n.group ? '筛选分组：' + n.group : '筛选地区：' + countryLabel(n.country || 'OTHER')) + '">' +
     (n.group ? iconHTML('tag') + ' ' + esc(n.group) : flagSVG(n.country || 'OTHER') + ' ' + esc(countryLabel(n.country || 'OTHER'))) + '</button></div>' +
     '<div class="node-status-cell">' + statusBadge(n) + '</div>' +
-    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="' + esc(qualityEnglish ? 'Quality: ' + qualitySummary + ', scoring evidence' : '质量评分：' + qualitySummary + '，评分依据') + '">' + (quality.score == null ? '— ' : '') + esc(qualitySummary) + '</summary><div class="quality-tooltip">' + esc(qualityDetails) + '<br>' + (qualityEnglish ? 'Recent TCP evidence only, not proxy connectivity or throughput.' : '基于近期 TCP 测活，不代表代理连通或实际网速。') + '</div></details></div>' +
+    '<div class="node-quality-cell"><details class="quality-badge quality-' + rawQuality.grade + '"><summary aria-label="' + esc(qualityLanguage === 'en' ? 'Quality: ' + qualitySummary + ', scoring evidence' : '质量评分：' + qualitySummary + '，评分依据') + '">' + (rawQuality.score == null ? '— ' : '') + esc(qualitySummary) + '</summary><div class="quality-tooltip">' + esc(qualityDetails) + '<br>' + (qualityLanguage === 'en' ? 'Recent TCP evidence only, not proxy connectivity or throughput.' : '基于近期 TCP 测活，不代表代理连通或实际网速。') + '</div></details></div>' +
     '<div class="node-trend-cell">' + trendBars(n) + '</div>' +
     '<div class="node-actions">' +
     '<button class="icon-btn" data-test="' + n.id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +
@@ -1555,7 +1554,7 @@ function renderNodes() {
   globalThis.SubHubNodeWindow?.clear?.($('#nodeWindowControls'));
   const nodes = sortedNodes();
   if (!nodes.length) {
-    const filtered = !!(state.filters.q || state.filters.status || state.filters.country || state.qualityFilter || state.protocolFilter || state.sourceFilter);
+    const filtered = !!(state.filters.q || state.filters.status || state.filters.country || hasLocalNodeFilters());
     list.innerHTML = '<div class="empty">' +
       '<div class="empty-emoji">' + iconHTML('layers', 'ic-xl') + '</div>' +
       '<div class="empty-title">' + (filtered ? '没有符合筛选条件的节点' : '还没有节点') + '</div>' +
@@ -1615,7 +1614,8 @@ function hasAnyNode() {
 }
 
 function renderNodeSummary(resultNodes) {
-  globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), resultNodes);
+  globalThis.SubHubNodeWorkspace?.renderQualityReasons($('#qualityReasonFilter'), state.nodes, state.qualityReasonFilter);
+  globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), resultNodes, state.qualityReasonFilter);
   $('#nodeResultCount').textContent = globalThis.SubHubI18n?.t('overview.count', { count: resultNodes.length }) ?? ('当前结果 ' + resultNodes.length + ' 个');
 }
 
@@ -1770,24 +1770,30 @@ document.addEventListener('subhub:apply-node-view', e => {
   const statuses = new Set(['', 'alive', 'dead', 'unknown']);
   const sorts = new Set(['default', 'latency', 'name', 'quality']);
   const quality = view?.quality ?? '';
+  const qualityReason = view?.qualityReason ?? '';
   const protocol = view?.protocol ?? '', source = view?.source ?? '';
-  if (!view || !statuses.has(view.status) || !sorts.has(view.sort) || typeof view.country !== 'string' || view.country.length > 128 || !['', 'excellent', 'good', 'fair', 'poor', 'unknown'].includes(quality) ||
+  const validQualityReason = globalThis.SubHubNodeQuality?.isFilterReason?.(qualityReason) ?? qualityReason === '';
+  if (!view || !statuses.has(view.status) || !sorts.has(view.sort) || typeof view.country !== 'string' || view.country.length > 128 || !['', 'excellent', 'good', 'fair', 'poor', 'unknown'].includes(quality) || !validQualityReason ||
     typeof protocol !== 'string' || protocol.length > 128 || /[^a-zA-Z0-9:_-]/.test(protocol) || typeof source !== 'string' || source.length > 128 || /[^a-zA-Z0-9:_-]/.test(source)) return;
   const country = state.countries.some(item => item[0] === view.country) ? view.country : '';
   state.sortMode = view.sort;
   $('#sortMode').value = view.sort;
   setNodeFilters({ q: '', status: view.status, country });
   state.qualityFilter = quality;
+  state.qualityReasonFilter = qualityReason;
   state.protocolFilter = protocol; state.sourceFilter = source;
   if ($('#protocolFilter')) $('#protocolFilter').value = protocol;
   if ($('#sourceFilter')) $('#sourceFilter').value = source;
   $('#qualityFilter').value = quality;
-  $('#nodeReset').hidden = !(quality || protocol || source || country || view.status);
+  $('#qualityReasonFilter').value = qualityReason;
+  $('#nodeReset').hidden = !(quality || qualityReason || protocol || source || country || view.status);
   loadNodes(true);
 });
 $('#nodeReset').addEventListener('click', () => {
   state.qualityFilter = '';
+  state.qualityReasonFilter = '';
   $('#qualityFilter').value = '';
+  $('#qualityReasonFilter').value = '';
   state.protocolFilter = state.sourceFilter = '';
   $('#protocolFilter').value = $('#sourceFilter').value = '';
   state.selected.clear();
@@ -1821,14 +1827,15 @@ function refreshNodeFacets() {
     select.replaceChildren(option, ...options);
     select.value = state[field] || '';
   }
+  globalThis.SubHubNodeWorkspace?.renderQualityReasons($('#qualityReasonFilter'), state.nodes, state.qualityReasonFilter);
 }
 function applyLocalNodeFacet(field, value) {
-  if (!['protocolFilter', 'sourceFilter'].includes(field) || typeof value !== 'string' || value.length > 128 || /[^a-zA-Z0-9:_-]/.test(value)) return;
+  if (!globalThis.SubHubNodeWorkspace?.validFacet(field, value)) return;
   state[field] = value;
   state.renderLimit = 200;
   state.nodeOffset = 0;
   state.selected.clear();
-  $('#nodeReset').hidden = !(state.qualityFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country);
+  $('#nodeReset').hidden = !(state.qualityFilter || state.qualityReasonFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country);
   if (state.nodeQueryKey !== null) renderNodes();
 }
 $('#protocolFilter').addEventListener('change', e => applyLocalNodeFacet('protocolFilter', e.target.value));
@@ -1838,8 +1845,11 @@ $('#qualityFilter').addEventListener('change', e => {
   state.renderLimit = 200;
   state.nodeOffset = 0;
   state.selected.clear();
-  $('#nodeReset').hidden = !(state.qualityFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country);
+  $('#nodeReset').hidden = !(hasLocalNodeFilters() || state.filters.q || state.filters.status || state.filters.country);
   if (state.nodeQueryKey !== null) renderNodes();
+});
+$('#qualityReasonFilter').addEventListener('change', e => {
+  applyLocalNodeFacet('qualityReasonFilter', e.target.value);
 });
 
 /* 批量操作 */
@@ -3555,7 +3565,7 @@ globalThis.SubHubPanelOnboarding?.bind({
     totalNodes: state.summary?.total ?? state.nodeTotal,
     loadedNodes: state.nodes.length,
     visibleNodes: sortedNodes().length,
-    hasFilters: !!(state.filters.q || state.filters.status || state.filters.country || state.qualityFilter || state.protocolFilter || state.sourceFilter),
+    hasFilters: !!(state.filters.q || state.filters.status || state.filters.country || hasLocalNodeFilters()),
     subsCount: state.subs.length,
   }),
 });
@@ -3762,6 +3772,7 @@ globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
   globalThis.SubHubPanelChartPng?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
+  globalThis.SubHubNodeWorkspace?.renderQualityReasons($('#qualityReasonFilter'), state.nodes, state.qualityReasonFilter);
   globalThis.SubHubPanelSharePage?.update();
   globalThis.SubHubPanelSharePageV2?.update();
   globalThis.SubHubPanelDashboardV2?.update();

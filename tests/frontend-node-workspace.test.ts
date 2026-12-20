@@ -42,7 +42,7 @@ test('changing queries removes obsolete rows and selection even if the new reque
   const state = { nodeQueryKey:'status=alive', nodes:[{id:'old'}], selected:new Set(['old']), filters:{status:'dead'} };
   const load = runInNewContext(section('let nodeLoadFailNotified', 'const FAIL_REASON_LABELS') + ';loadNodes', {
     state, URLSearchParams, $:(s:string) => s === '#nodeList' ? list : s === '#retryNodes' ? retry : button,
-    clearSortedNodeCache() {}, updateBatchBar() {}, toast() {}, api:async () => { throw Error('Offline'); },
+    clearSortedNodeCache() {}, refreshNodeFacets() {}, updateBatchBar() {}, toast() {}, api:async () => { throw Error('Offline'); },
   });
   await load(true);
   assert.equal(state.selected.size, 0); assert.equal(state.nodes.length, 0); assert.equal(button.disabled, true);
@@ -50,10 +50,11 @@ test('changing queries removes obsolete rows and selection even if the new reque
 });
 
 test('reselecting the active status preserves the selection and the number of displayed rows', () => {
-  const state = { filters: {q:'', status:'alive', country:'JP'}, selected:new Set(['one']), renderLimit:500 };
+  const state = { filters: {q:'', status:'alive', country:'JP'}, qualityFilter:'excellent', qualityReasonFilter:'freshness',
+    protocolFilter:'ss', sourceFilter:'text', selected:new Set(['one']), renderLimit:500 };
   let requests = 0;
   const apply = runInNewContext(section('function setNodeFilters(next)', 'function showNodeResults(') + ';applyNodeFilters', {
-    state, $:() => ({value:''}), $$:() => [], loadNodes:() => { requests++; },
+    state, hasLocalNodeFilters:() => true, $:() => ({value:''}), $$:() => [], loadNodes:() => { requests++; },
   });
   apply({status:'alive', q:''});
   assert.deepEqual([...state.selected], ['one']);
@@ -61,7 +62,33 @@ test('reselecting the active status preserves the selection and the number of di
   assert.equal(requests, 0);
   apply({status:'dead', q:''});
   assert.equal(state.selected.size, 0);
+  assert.equal(state.qualityFilter, 'excellent');
+  assert.equal(state.qualityReasonFilter, 'freshness');
+  assert.equal(state.protocolFilter, 'ss');
+  assert.equal(state.sourceFilter, 'text');
   assert.equal(requests, 1);
+});
+
+test('rendering node summaries refreshes loaded quality reason counts in place', () => {
+  const nodes = [{ id: 'loaded' }];
+  const state = { nodes, qualityReasonFilter: 'freshness' };
+  const calls: unknown[][] = [];
+  const elements = new Map<string, any>([
+    ['#qualityReasonFilter', { value: 'freshness' }], ['#nodeWorkspaceSummary', {}], ['#nodeResultCount', {}],
+  ]);
+  const render = runInNewContext(section('function renderNodeSummary(', 'function updateBatchBar(') + ';renderNodeSummary', {
+    state,
+    $: (selector: string) => elements.get(selector),
+    SubHubNodeWorkspace: {
+      renderQualityReasons: (...args: unknown[]) => { calls.push(args); },
+      renderSummary() {},
+    },
+    SubHubI18n: { t: (_key: string, values: { count: number }) => `nodes ${values.count}` },
+  }) as (results: unknown[]) => void;
+  const results = [{ id: 'matched' }];
+  render(results);
+  assert.deepEqual(calls[0], [elements.get('#qualityReasonFilter'), nodes, 'freshness']);
+  assert.equal(elements.get('#nodeResultCount').textContent, 'nodes 1');
 });
 
 test('sort changes preserve loading and retry states and take effect when the request recovers', async () => {
@@ -142,7 +169,8 @@ test('5000 node inventory renders in bounded batches and reuses the sorted snaps
     section('function trendBars(node)', 'function hasAnyNode()'),
     ';renderNodes',
   ].join('\n'),
-    { state, document, nodeVirtualScrollOnly: false, SubHubNodeQuality: { scoreNodeQuality }, updateBatchBar() {}, isAdmin:() => false,
+    { state, document, nodeVirtualScrollOnly: false, SubHubNodeQuality: { scoreNodeQuality,
+      safeScoreNodeQuality: scoreNodeQuality, presentQuality: quality => ({ label: quality.label || 'Good', details: 'Scoring evidence' }) }, updateBatchBar() {}, isAdmin:() => false,
       window: { requestAnimationFrame(callback: () => void) { frames.push(callback); } },
       esc:String, flagSVG:() => '', iconHTML:() => '', countryLabel:() => 'US',
       statusBadge:() => '', trendBars:() => '', $:element });

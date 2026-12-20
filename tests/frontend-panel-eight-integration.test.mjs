@@ -74,7 +74,8 @@ test('five thousand rows use bounded scroll windows and retain selections', () =
 test('changing a local facet returns to the first window without a server request', () => {
   const state = { nodeOffset: 4900, renderLimit: 200, selected: new Set(['4999']), filters: {}, nodeQueryKey: 'loaded' };
   let rendered = 0;
-  const context = { state, $: () => ({}), renderNodes() { rendered++; } };
+  const context = { state, $: () => ({}), renderNodes() { rendered++; },
+    SubHubNodeWorkspace: { validFacet: (field, value) => field === 'protocolFilter' && value === 'vless' } };
   const facet = app.slice(app.indexOf('function applyLocalNodeFacet('), app.indexOf("$('#protocolFilter').addEventListener"));
   runInNewContext(facet + ';applyLocalNodeFacet("protocolFilter", "vless")', context);
   assert.equal(state.nodeOffset, 0);

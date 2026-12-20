@@ -113,5 +113,5 @@ test('new modules are cleared on authentication loss and read-only trends are ne
   assert.ok(!app.includes('SubHubHealthTrends?.refresh('));
   assert.ok(app.includes('SubHubCommandPalette?.isOpen()'));
   assert.ok(app.includes('SubHubNodeCompare?.update()'));
-  assert.ok(app.includes('SubHubI18n?.translateQuality(rawQuality)'));
+  assert.ok(app.includes('SubHubNodeQuality.presentQuality(rawQuality, qualityLanguage)'));
 });

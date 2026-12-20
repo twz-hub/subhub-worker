@@ -48,14 +48,16 @@ test('protocol, source and quality are intersected and each facet invalidates th
 });
 
 test('local facet changes reset selection and pagination without loading or changing the inventory', () => {
-  const state = { nodes: inventory(), sortMode: 'default', qualityFilter: 'excellent', protocolFilter: '', sourceFilter: '',
+  const state = { nodes: inventory(), sortMode: 'default', qualityFilter: 'excellent', qualityReasonFilter: '', protocolFilter: '', sourceFilter: '',
     nodeQueryKey: '', filters: { q: '', status: '', country: '' }, selected: new Set(['vless-sub']), renderLimit: 800 };
   const reset = { hidden: true };
   let requests = 0;
   const renders: string[][] = [];
   const original = state.nodes;
   const apply = runInNewContext([quality, sorting, facets, ';applyLocalNodeFacet'].join('\n'), {
-    state, $: () => reset,
+    state, SubHubNodeQuality: { isFilterReason: (value: string) => ['', 'freshness'].includes(value) }, $: () => reset,
+    SubHubNodeWorkspace: { validFacet: (field: string, value: string) => field === 'qualityReasonFilter'
+      ? ['', 'freshness'].includes(value) : ['protocolFilter', 'sourceFilter'].includes(field) && typeof value === 'string' && !/[^a-zA-Z0-9:_-]/.test(value) },
     api() { requests++; }, loadNodes() { requests++; },
     renderNodes() { renders.push(state.nodes.filter(node => !state.protocolFilter || node.type === state.protocolFilter).map(node => node.id)); },
   });
@@ -73,8 +75,15 @@ test('local facet changes reset selection and pagination without loading or chan
   assert.equal(state.selected.size, 0);
   assert.equal(state.renderLimit, 200);
   assert.equal(requests, 0);
+  apply('qualityReasonFilter', 'freshness');
+  assert.equal(state.qualityReasonFilter, 'freshness');
+  assert.equal(state.selected.size, 0);
+  assert.equal(state.renderLimit, 200);
+  apply('qualityReasonFilter', 'not-a-reason');
+  assert.equal(state.qualityReasonFilter, 'freshness');
   apply('sourceFilter', ''); apply('protocolFilter', '');
   assert.equal(state.qualityFilter, 'excellent');
+  assert.equal(state.qualityReasonFilter, 'freshness');
   assert.equal(reset.hidden, false);
 });
 
@@ -83,7 +92,11 @@ test('pending and failed inventory keeps its loading state while local filters c
     nodeQueryKey: null, filters: { q: '', status: '', country: '' } };
   let renders = 0;
   const apply = runInNewContext(facets + ';applyLocalNodeFacet', {
-    state, $: () => ({}), renderNodes() { renders++; },
+    state, SubHubNodeQuality: { isFilterReason: (value: string) => ['', 'text'].includes(value) },
+    SubHubNodeWorkspace: { validFacet: (field: string, value: string) => field === 'qualityReasonFilter'
+      ? ['', 'text'].includes(value) : ['protocolFilter', 'sourceFilter'].includes(field) && typeof value === 'string' && !/[^a-zA-Z0-9:_-]/.test(value) },
+    hasLocalNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.protocolFilter || state.sourceFilter),
+    $: () => ({}), renderNodes() { renders++; },
   });
   apply('sourceFilter', 'text');
   assert.equal(state.sourceFilter, 'text');
