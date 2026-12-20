@@ -2,10 +2,40 @@
 .panel-observations h2 { margin: 0 0 12px; }
 .panel-observations-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
 .panel-observations-controls label { display: grid; gap: 6px; }
-.panel-observations :is(button, select) { min-height: 44px; }
-.panel-observations :is(button, select):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.panel-observations :is(button, select, input) { min-height: 44px; }
+.panel-observations :is(button, select, input):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.panel-observations-controls .panel-observations-load { min-width: 12rem; }
 .panel-observations p { margin: 12px 0; line-height: 1.6; }
+.panel-observations-filter { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 16px 0 10px; padding: 12px; border: 1px solid color-mix(in srgb, var(--border) 75%, var(--accent)); border-radius: 10px; background: color-mix(in srgb, var(--panel) 92%, var(--accent)); }
+.panel-observations-filter label { display: grid; min-width: 9rem; gap: 5px; font-size: .88rem; font-weight: 600; }
+.panel-observations-filter input, .panel-observations-filter select { width: 100%; min-width: 9rem; padding: 8px 10px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 7px; }
+.panel-observations-filter [data-observation-control="query"] { min-width: 15rem; }
+.panel-observations-filter-count { align-self: center; margin-inline-start: auto; color: var(--text-dim); font-size: .86rem; white-space: nowrap; }
+.panel-observations-export { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.panel-observations-export .btn { min-width: 7rem; }
+.panel-observations-export-status, .panel-observations-filter-status { flex-basis: 100%; margin: 4px 0 0 !important; color: var(--text-dim); font-size: .88rem; }
+.panel-observations-export-status:empty { display: none; }
+.panel-observations-filter-status { padding-inline-start: 2px; }
+.panel-observations-export-limit { padding: 8px 10px; border-inline-start: 3px solid var(--accent); color: var(--text-dim); font-size: .86rem; }
+.panel-observations button[disabled] { cursor: not-allowed; opacity: .58; }
 .panel-observations-table { overflow-x: auto; }
-.panel-observations table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+.panel-observations table { border-collapse: collapse; width: 100%; min-width: 38rem; font-size: .85rem; }
+.panel-observations caption { margin-bottom: 6px; color: var(--text-dim); text-align: start; font-size: .86rem; }
+.panel-observations th { position: sticky; top: 0; z-index: 1; background: var(--panel); font-weight: 700; }
 .panel-observations caption, .panel-observations th, .panel-observations td { text-align: start; padding: 8px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
-@media (max-width: 480px) { .panel-observations { padding: 12px; } .panel-observations-controls { align-items: stretch; flex-direction: column; } }
+.panel-observations tbody tr:nth-child(even) { background: color-mix(in srgb, var(--panel) 93%, var(--border)); }
+.panel-observations tbody tr:hover { background: color-mix(in srgb, var(--panel) 86%, var(--accent)); }
+@media (max-width: 640px) {
+  .panel-observations { padding: 12px; }
+  .panel-observations-controls { align-items: stretch; flex-direction: column; }
+  .panel-observations-controls .panel-observations-load { width: 100%; }
+  .panel-observations-filter { align-items: stretch; flex-direction: column; }
+  .panel-observations-filter label, .panel-observations-filter [data-observation-control="query"] { min-width: 0; }
+  .panel-observations-filter-count { align-self: flex-start; margin-inline-start: 0; }
+  .panel-observations-export { align-items: stretch; }
+  .panel-observations-export .btn { flex: 1 1 8rem; }
+  .panel-observations table { min-width: 34rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .panel-observations * { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+}
