@@ -126,6 +126,78 @@
     trendIssue = '';
     return { ok: true, sample };
   }
+  function compareTrendSamples(samples, baselineIndex, laterIndex) {
+    if (!Array.isArray(samples) || samples.length > TREND_SAMPLE_LIMIT || !Number.isSafeInteger(baselineIndex) ||
+      !Number.isSafeInteger(laterIndex) || baselineIndex < 0 || laterIndex < 0 || baselineIndex >= samples.length ||
+      laterIndex >= samples.length || baselineIndex >= laterIndex) return { ok: false, reason: 'selection' };
+    const baseline = samples[baselineIndex], later = samples[laterIndex];
+    if (!record(baseline) || !record(later) || !integer(baseline.at) || !integer(later.at) || later.at <= baseline.at ||
+      !(baseline.score === null || integer(baseline.score) && baseline.score <= 100) ||
+      !(later.score === null || integer(later.score) && later.score <= 100) ||
+      !integer(baseline.rated) || !integer(later.rated) || !integer(baseline.total) || !integer(later.total) ||
+      baseline.rated > baseline.total || later.rated > later.total || (baseline.score === null) !== (baseline.rated === 0) ||
+      (later.score === null) !== (later.rated === 0)) return { ok: false, reason: 'sample' };
+    const baselineCoverage = baseline.total ? baseline.rated / baseline.total * 100 : null;
+    const laterCoverage = later.total ? later.rated / later.total * 100 : null;
+    return { ok: true, baselineIndex, laterIndex, scoreDelta: baseline.score === null || later.score === null ? null : later.score - baseline.score,
+      ratedDelta: later.rated - baseline.rated, totalDelta: later.total - baseline.total,
+      baselineCoverage, laterCoverage, coverageDelta: baselineCoverage === null || laterCoverage === null ? null : laterCoverage - baselineCoverage,
+      elapsedMs: later.at - baseline.at };
+  }
+  function prepareTrendExport(format) {
+    if (format !== 'json' && format !== 'csv') return { ok: false, reason: 'format' };
+    if (dependencies.authorized?.() !== true) return { ok: false, reason: 'owner' };
+    const owner = currentTrendOwner();
+    if (!owner) return { ok: false, reason: 'owner' };
+    if (!trendLoaded || trendOwner !== owner || trendEpoch !== dependencies.epoch?.()) {
+      if (!loadTrendArchive()) return { ok: false, reason: trendIssue || 'unavailable' };
+    }
+    if (trendIssue) return { ok: false, reason: trendIssue };
+    const storage = trendStorage();
+    if (!storage) return { ok: false, reason: 'unavailable' };
+    let raw;
+    try { raw = storage.getItem(TREND_STORAGE_PREFIX + encodeURIComponent(owner)); }
+    catch { return { ok: false, reason: 'unavailable' }; }
+    if (raw !== trendRaw) {
+      loadTrendArchive();
+      return { ok: false, reason: 'conflict' };
+    }
+    const samples = trendSamples.map(sample => ({ at: sample.at, score: sample.score, rated: sample.rated, total: sample.total }));
+    if (!samples.length) return { ok: false, reason: 'empty' };
+    const rows = samples.map(sample => ({ timestamp_utc: new Date(sample.at).toISOString(), score: sample.score,
+      rated: sample.rated, total: sample.total }));
+    if (format === 'json') return { ok: true, filename: 'subscription-health-samples.json', mime: 'application/json;charset=utf-8',
+      content: JSON.stringify({ version: 1, kind: 'manual-local-subscription-health-samples', samples: rows }, null, 2) };
+    const fields = ['timestamp_utc', 'score', 'rated', 'total'];
+    const csv = [fields.join(','), ...rows.map(row => fields.map(field => row[field] === null ? 'unrated' : String(row[field])).join(','))].join('\r\n');
+    return { ok: true, filename: 'subscription-health-samples.csv', mime: 'text/csv;charset=utf-8', content: csv };
+  }
+  function downloadTrendExport(format) {
+    const payload = prepareTrendExport(format);
+    if (!payload.ok) return payload;
+    const urlApi = globalThis.URL;
+    if (typeof globalThis.Blob !== 'function' || typeof urlApi?.createObjectURL !== 'function' || typeof document?.createElement !== 'function' ||
+      typeof document.body?.appendChild !== 'function') {
+      return { ok: false, reason: 'download' };
+    }
+    let objectUrl;
+    try {
+      objectUrl = urlApi.createObjectURL(new globalThis.Blob([payload.content], { type: payload.mime }));
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = payload.filename;
+      link.hidden = true;
+      document.body?.appendChild(link);
+      link.click();
+      link.remove();
+      if (typeof globalThis.setTimeout === 'function') globalThis.setTimeout(() => urlApi.revokeObjectURL?.(objectUrl), 1000);
+      else urlApi.revokeObjectURL?.(objectUrl);
+      return { ok: true };
+    } catch {
+      if (objectUrl) urlApi.revokeObjectURL?.(objectUrl);
+      return { ok: false, reason: 'download' };
+    }
+  }
   function timestamp(value, clock) {
     if (typeof value !== 'string' || !value.trim() || value.length > 64) return null;
     const normalized = value.trim().replace(' ', 'T');
@@ -200,6 +272,46 @@
     const capture = create('button', text('记录当前证据点', 'Record current evidence sample'), 'btn btn-ghost panel-sub-health-trend-capture'); capture.type = 'button'; capture.setAttribute('aria-describedby', detail.id);
     const formatTime = value => new Date(value).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
     const canCapture = () => dependencies.authorized?.() === true && !!currentTrendOwner() && trendIssue === '';
+    const compareSection = create('section', undefined, 'panel-sub-health-trend-compare');
+    const compareHeading = create('h4', text('任意时间点对比', 'Compare any two samples')); compareHeading.id = 'subHealthTrendCompareTitle';
+    compareSection.setAttribute('aria-labelledby', compareHeading.id); compareSection.appendChild(compareHeading);
+    compareSection.appendChild(create('p', text('选择较早基线与较晚采样；没有评分或总来源数为零时保持不可比较。', 'Choose an earlier baseline and a later sample. Missing scores and zero-source coverage remain unavailable.')));
+    const compareControls = create('div', undefined, 'panel-sub-health-trend-compare-controls');
+    const baselineLabel = create('label', text('基线采样', 'Baseline sample'), 'panel-sub-health-trend-compare-field');
+    const baselineSelect = create('select'); baselineSelect.setAttribute('aria-label', text('选择较早的基线采样', 'Choose the earlier baseline sample')); baselineLabel.appendChild(baselineSelect);
+    const laterLabel = create('label', text('后续采样', 'Later sample'), 'panel-sub-health-trend-compare-field');
+    const laterSelect = create('select'); laterSelect.setAttribute('aria-label', text('选择较晚的后续采样', 'Choose the later sample')); laterLabel.appendChild(laterSelect);
+    compareControls.appendChild(baselineLabel); compareControls.appendChild(laterLabel); compareSection.appendChild(compareControls);
+    const comparison = create('p', '', 'panel-sub-health-trend-comparison'); comparison.setAttribute('role', 'status'); comparison.setAttribute('aria-live', 'polite'); comparison.setAttribute('aria-atomic', 'true');
+    compareSection.appendChild(comparison);
+    const exportSection = create('div', undefined, 'panel-sub-health-trend-export');
+    const exportTitle = create('span', text('导出本机汇总', 'Export local summary')); exportTitle.id = 'subHealthTrendExportTitle';
+    exportSection.setAttribute('role', 'group'); exportSection.setAttribute('aria-labelledby', exportTitle.id); exportSection.appendChild(exportTitle);
+    const exportCsv = create('button', text('下载 CSV', 'Download CSV'), 'btn btn-ghost'); exportCsv.type = 'button';
+    const exportJson = create('button', text('下载 JSON', 'Download JSON'), 'btn btn-ghost'); exportJson.type = 'button';
+    exportCsv.setAttribute('aria-describedby', feedback.id); exportJson.setAttribute('aria-describedby', feedback.id);
+    function renderComparison() {
+      const selectedComparison = !trendIssue && trendSamples.length > 1
+        ? compareTrendSamples(trendSamples, Number(baselineSelect.value), Number(laterSelect.value)) : null;
+      if (trendIssue) comparison.textContent = text('存档只读；无法比较或导出。', 'The archive is read-only; comparison and export are unavailable.');
+      else if (trendSamples.length < 2) comparison.textContent = text('至少需要两个真实采样点才能比较。', 'At least two real samples are needed for comparison.');
+      else if (!selectedComparison?.ok) comparison.textContent = text('请选择较早的基线和较晚的采样。', 'Choose an earlier baseline and a later sample.');
+      else {
+        const signed = value => (value > 0 ? '+' : '') + value;
+        const scoreChange = selectedComparison.scoreDelta === null ? text('不可比较（至少一点无评分）', 'unavailable (at least one point is unrated)')
+          : signed(selectedComparison.scoreDelta) + text(' 分', ' points');
+        const baselineCoverage = selectedComparison.baselineCoverage === null ? text('未知', 'unknown') : selectedComparison.baselineCoverage.toFixed(1) + '%';
+        const laterCoverage = selectedComparison.laterCoverage === null ? text('未知', 'unknown') : selectedComparison.laterCoverage.toFixed(1) + '%';
+        const coverageChange = selectedComparison.coverageDelta === null ? text('不可比较（总来源数为零）', 'unavailable (zero sources in a sample)')
+          : signed(Math.round(selectedComparison.coverageDelta * 10) / 10) + text(' 个百分点', ' pp');
+        const elapsedText = selectedComparison.elapsedMs < DAY
+          ? Math.max(1, Math.round(selectedComparison.elapsedMs / 60000)) + text(' 分钟', ' minutes')
+          : Math.round(selectedComparison.elapsedMs / DAY * 10) / 10 + text(' 天', ' days');
+        comparison.textContent = text(
+          `平均评分变化 ${scoreChange}；覆盖率 ${baselineCoverage} → ${laterCoverage}（${coverageChange}）；已评分来源变化 ${signed(selectedComparison.ratedDelta)}，来源总数变化 ${signed(selectedComparison.totalDelta)}；间隔 ${elapsedText}。`,
+          `Average score change ${scoreChange}; coverage ${baselineCoverage} → ${laterCoverage} (${coverageChange}); rated sources ${signed(selectedComparison.ratedDelta)}, total sources ${signed(selectedComparison.totalDelta)}; ${elapsedText} apart.`);
+      }
+    }
     function drawSamples() {
       chart.replaceChildren();
       if (trendIssue) {
@@ -236,6 +348,21 @@
         ? text('没有可展示的有效本机趋势点。', 'No valid local trend points are available.')
         : text('选择“记录当前证据点”保存一个本机基线。', 'Choose “Record current evidence sample” to save a local baseline.');
       capture.disabled = !canCapture();
+      baselineSelect.replaceChildren(); laterSelect.replaceChildren();
+      trendSamples.forEach((sample, index) => {
+        const optionText = formatTime(sample.at) + ' · ' + (sample.score === null ? text('无评分', 'unrated') : sample.score + text(' 分', ' points'));
+        const baselineOption = create('option', optionText); baselineOption.value = String(index); baselineSelect.appendChild(baselineOption);
+        const laterOption = create('option', optionText); laterOption.value = String(index); laterSelect.appendChild(laterOption);
+      });
+      const canCompare = !trendIssue && trendSamples.length > 1;
+      baselineSelect.disabled = !canCompare; laterSelect.disabled = !canCompare;
+      if (trendSamples.length) {
+        baselineSelect.value = '0';
+        laterSelect.value = String(trendSamples.length - 1);
+      }
+      renderComparison();
+      const canExport = !trendIssue && trendSamples.length > 0;
+      exportCsv.disabled = !canExport; exportJson.disabled = !canExport;
     }
     capture.addEventListener('click', () => {
       const result = saveTrendSample(dependencies.getSubs?.(), Date.now());
@@ -253,8 +380,31 @@
       drawSamples();
       capture.focus?.({ preventScroll: true });
     });
+    const refreshComparison = () => {
+      if (baselineSelect.disabled || laterSelect.disabled) return;
+      renderComparison();
+    };
+    baselineSelect.addEventListener('change', refreshComparison);
+    laterSelect.addEventListener('change', refreshComparison);
+    function exportSamples(format) {
+      const result = downloadTrendExport(format);
+      const messages = {
+        owner: text('账号或授权状态已变化；未导出。', 'Account or authorization changed; nothing was exported.'),
+        unavailable: text('本机存储不可用；未导出。', 'Local storage is unavailable; nothing was exported.'),
+        damaged: text('存档无法验证，已保留原内容；未导出。', 'The archive could not be validated and was preserved; nothing was exported.'),
+        conflict: text('其他标签页更新了本机存档；已载入新内容，请检查后重新导出。', 'Another tab changed the local archive. The latest data is loaded; review it before exporting again.'),
+        empty: text('没有可导出的采样。', 'There are no samples to export.'),
+        download: text('浏览器未能创建下载；本机记录未改变。', 'The browser could not create the download; local records were unchanged.'),
+      };
+      feedback.textContent = result.ok ? text('已开始下载匿名本机汇总；未包含账号或来源明细。', 'Download started with an anonymous local summary; no account or source details are included.')
+        : messages[result.reason] || text('未能导出本机汇总。', 'The local summary could not be exported.');
+      if (result.reason === 'conflict') drawSamples();
+    }
+    exportCsv.addEventListener('click', () => exportSamples('csv'));
+    exportJson.addEventListener('click', () => exportSamples('json'));
     drawSamples();
     section.appendChild(chart); section.appendChild(detail); section.appendChild(capture); section.appendChild(feedback);
+    section.appendChild(compareSection); exportSection.appendChild(exportCsv); exportSection.appendChild(exportJson); section.appendChild(exportSection);
     const anomalies = subscriptions.filter(item => item?.last_attempt && item?.last_sync && timestamp(item.last_attempt, Date.now()) > timestamp(item.last_sync, Date.now()));
     if (anomalies.length) {
       const drill = create('details', undefined, 'panel-sub-health-anomalies'); const summary = create('summary', text('异常下钻（' + anomalies.length + '）', 'Drill into anomalies (' + anomalies.length + ')')); drill.appendChild(summary);
@@ -408,5 +558,6 @@
     root.setAttribute('aria-label', text('订阅证据评分', 'Subscription evidence scores'));
     body = create('div'); root.appendChild(body); parent.appendChild(root); update(); return root;
   }
-  window.SubHubPanelSubHealth = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, aggregate, normalizeTrendArchive, saveTrendSample, mount, update, clear });
+  window.SubHubPanelSubHealth = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, aggregate, normalizeTrendArchive,
+    compareTrendSamples, prepareTrendExport, saveTrendSample, mount, update, clear });
 })();

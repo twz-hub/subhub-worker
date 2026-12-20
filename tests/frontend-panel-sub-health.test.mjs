@@ -15,11 +15,19 @@ class Element {
   setAttribute(key, value) { this.attributes[key] = value; }
   addEventListener(type, callback) { this.handlers[type] = callback; }
   focus() { this.focused = true; }
+  click() { this.clicked = true; }
   remove() {}
 }
 function fixture(subs = [], updateSource, options = {}) {
-  const window = {}, context = { window, document: { createElement: tag => new Element(tag) },
+  const createdElements = [], downloads = [], document = { body: new Element('body'), createElement(tag) {
+    const element = new Element(tag); createdElements.push(element); return element;
+  } };
+  const window = {}, context = { window, document,
     fetch() { assert.fail('no network'); }, localStorage: { getItem() { assert.fail('no storage'); }, setItem() { assert.fail('no storage'); } } };
+  context.Blob = class { constructor(parts, blobOptions) { this.parts = parts; this.type = blobOptions.type; } };
+  context.URL = { createObjectURL(blob) { downloads.push({ blob, revoked: false }); return 'blob:sample-export-' + downloads.length; },
+    revokeObjectURL(value) { const index = Number(String(value).replace('blob:sample-export-', '')) - 1; if (downloads[index]) downloads[index].revoked = true; } };
+  context.setTimeout = callback => callback();
   runInNewContext(script, context);
   const api = window.SubHubPanelSubHealth;
   const stored = new Map();
@@ -31,7 +39,7 @@ function fixture(subs = [], updateSource, options = {}) {
   context.localStorage = localStorage;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => user, getSubs: () => subs, updateSource });
   const root = api.mount(new Element('main'));
-  return { api, root, context, storage: stored, localStorage, logout() { authorized = false; epoch++; api.update(); },
+  return { api, root, context, storage: stored, localStorage, createdElements, downloads, logout() { authorized = false; epoch++; api.update(); },
     setUser(value) { user = value; epoch++; api.update(); }, setSubs(value) { subs = value; api.update(); } };
 }
 const DAY = 86400000, clock = Date.parse('2026-12-12T00:00:00Z');
@@ -180,6 +188,112 @@ test('health trend keeps missing scores unknown and bounds retained samples', ()
   assert.equal(view.api.normalizeTrendArchive({ version: 1, samples: [{ at: firstAt, score: 0, rated: 0, total: 1 }] }), null);
   assert.equal(view.api.normalizeTrendArchive({ version: 1, samples: Array(13).fill({ at: firstAt, score: 100, rated: 1, total: 1 }) }), null);
   assert.equal(view.api.saveTrendSample([complete], Date.now() + 120000).reason, 'clock');
+});
+
+test('sample comparison uses an ordered pair and preserves unknown scores and zero denominators', () => {
+  const api = fixture().api;
+  const firstAt = Date.parse('2026-12-12T00:00:00Z');
+  const samples = [
+    { at: firstAt, score: 25, rated: 1, total: 2 },
+    { at: firstAt + DAY, score: 0, rated: 1, total: 1 },
+    { at: firstAt + 2 * DAY, score: null, rated: 0, total: 0 },
+  ];
+  const comparison = api.compareTrendSamples(samples, 0, 1);
+  assert.equal(comparison.ok, true);
+  assert.equal(comparison.scoreDelta, -25);
+  assert.equal(comparison.baselineCoverage, 50);
+  assert.equal(comparison.laterCoverage, 100);
+  assert.equal(comparison.coverageDelta, 50);
+  assert.equal(comparison.ratedDelta, 0);
+  assert.equal(comparison.totalDelta, -1);
+  assert.equal(api.compareTrendSamples(samples, 0, 2).scoreDelta, null);
+  assert.equal(api.compareTrendSamples(samples, 1, 2).baselineCoverage, 100);
+  assert.equal(api.compareTrendSamples(samples, 1, 2).laterCoverage, null);
+  assert.equal(api.compareTrendSamples(samples, 1, 2).coverageDelta, null);
+  assert.equal(api.compareTrendSamples(samples, 1, 1).reason, 'selection');
+  assert.equal(api.compareTrendSamples(samples, 2, 0).reason, 'selection');
+  assert.equal(api.compareTrendSamples([samples[0], { ...samples[1], score: null, rated: 1 }], 0, 1).reason, 'sample');
+});
+
+test('trend panel compares selected points with native controls and polite results', () => {
+  const view = fixture([complete]);
+  const firstAt = Date.parse('2026-12-12T00:00:00Z');
+  const stale = { ...complete, last_sync: new Date(firstAt + DAY - 8 * DAY).toISOString(), traffic_updated: new Date(firstAt + DAY).toISOString() };
+  view.api.saveTrendSample([complete], firstAt);
+  view.api.saveTrendSample([stale], firstAt + DAY);
+  view.api.saveTrendSample([complete], firstAt + 2 * DAY);
+  view.api.update();
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const nodes = descendants(view.root);
+  const baseline = nodes.find(item => item.attributes['aria-label'] === '选择较早的基线采样');
+  const later = nodes.find(item => item.attributes['aria-label'] === '选择较晚的后续采样');
+  const result = nodes.find(item => item.className === 'panel-sub-health-trend-comparison');
+  assert.equal(baseline.tag, 'select');
+  assert.equal(later.tag, 'select');
+  assert.equal(baseline.children.length, 3);
+  assert.equal(later.children.length, 3);
+  assert.equal(baseline.children[0].value, '0');
+  assert.equal(later.value, '2');
+  assert.equal(result.attributes['aria-live'], 'polite');
+  later.value = '1';
+  later.handlers.change();
+  assert.match(result.textContent, /平均评分变化 -35 分/);
+  assert.match(result.textContent, /覆盖率 100.0% → 100.0%（0 个百分点）/);
+  baseline.value = '1'; later.value = '1'; baseline.handlers.change();
+  assert.match(result.textContent, /请选择较早的基线和较晚的采样/);
+});
+
+test('trend export has a fixed anonymous schema and triggers explicit local downloads', () => {
+  const view = fixture([complete]);
+  const firstAt = Date.parse('2026-12-12T00:00:00Z');
+  view.api.saveTrendSample([{ ...complete, id: 'SECRET_ID', name: 'SECRET_NAME' }], firstAt);
+  view.api.saveTrendSample([{ ...complete, id: 'OTHER_ID', name: 'OTHER_NAME' }], firstAt + DAY);
+  view.api.saveTrendSample([{ created_at: iso(0), id: 'UNRATED_ID' }], firstAt + 2 * DAY);
+  view.api.update();
+  const json = view.api.prepareTrendExport('json');
+  const parsed = JSON.parse(json.content);
+  assert.equal(json.ok, true);
+  assert.deepEqual(Object.keys(parsed).sort(), ['kind', 'samples', 'version']);
+  assert.deepEqual(Object.keys(parsed.samples[0]).sort(), ['rated', 'score', 'timestamp_utc', 'total']);
+  assert.equal(parsed.samples[0].timestamp_utc, '2026-12-12T00:00:00.000Z');
+  assert.equal(parsed.samples[2].score, null);
+  assert.doesNotMatch(json.content, /admin-1|SECRET|OTHER|account|source_id|name|url/i);
+  const csv = view.api.prepareTrendExport('csv');
+  assert.match(csv.content, /^timestamp_utc,score,rated,total\r\n/);
+  assert.match(csv.content, /,unrated,0,1/);
+  assert.doesNotMatch(csv.content, /admin-1|SECRET|OTHER|https?:/);
+  assert.equal(view.api.prepareTrendExport('xml').reason, 'format');
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const buttons = descendants(view.root).filter(item => item.className === 'btn btn-ghost');
+  const csvButton = buttons.find(item => item.textContent === '下载 CSV');
+  const jsonButton = buttons.find(item => item.textContent === '下载 JSON');
+  assert.ok(csvButton && jsonButton);
+  csvButton.handlers.click(); jsonButton.handlers.click();
+  assert.deepEqual(view.downloads.map(item => item.blob.type), ['text/csv;charset=utf-8', 'application/json;charset=utf-8']);
+  assert.equal(view.downloads.every(item => item.revoked), true);
+  const anchors = view.createdElements.filter(item => item.tag === 'a' && item.download);
+  assert.deepEqual(anchors.map(item => item.download), ['subscription-health-samples.csv', 'subscription-health-samples.json']);
+  assert.equal(anchors.every(item => item.clicked), true);
+  assert.match(descendants(view.root).find(item => item.className === 'panel-sub-health-trend-feedback').textContent, /未包含账号或来源明细/);
+});
+
+test('trend export refuses damaged and cross-tab stale archives before download', () => {
+  const view = fixture([complete]);
+  const key = 'subhub_panel_sub_health_trend_v1:admin-1';
+  const firstAt = Date.parse('2026-12-12T00:00:00Z');
+  assert.equal(view.api.prepareTrendExport('json').reason, 'empty');
+  const damaged = '{"version":1,"samples":[{"at":1,"score":101,"rated":1,"total":1}]}';
+  view.localStorage.setItem(key, damaged);
+  view.api.update();
+  assert.equal(view.api.prepareTrendExport('csv').reason, 'damaged');
+  assert.equal(view.storage.get(key), damaged);
+  view.storage.delete(key); view.api.update();
+  view.api.saveTrendSample([complete], firstAt); view.api.update();
+  const replacement = JSON.stringify({ version: 1, samples: [{ at: firstAt + DAY, score: 60, rated: 1, total: 1 }] });
+  view.localStorage.setItem(key, replacement);
+  assert.equal(view.api.prepareTrendExport('json').reason, 'conflict');
+  assert.equal(view.api.prepareTrendExport('json').ok, true);
+  assert.equal(view.downloads.length, 0);
 });
 
 test('damaged or concurrently changed trend archives are never overwritten', () => {

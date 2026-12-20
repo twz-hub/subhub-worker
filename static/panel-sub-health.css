@@ -24,6 +24,17 @@
 .panel-sub-health-trend-sample:focus-visible, .panel-sub-health-trend-capture:focus-visible { outline: 3px solid var(--accent, #2563eb); outline-offset: 3px; }
 .panel-sub-health-trend-detail, .panel-sub-health-trend-feedback { min-height: 1.5em; overflow-wrap: anywhere; }
 .panel-sub-health-trend-capture { min-height: 44px; }
+.panel-sub-health-trend-compare { margin-block: 1rem; padding-block-start: .75rem; border-block-start: 1px solid var(--border, #94a3b8); }
+.panel-sub-health-trend-compare h4 { margin-block: 0 .4rem; }
+.panel-sub-health-trend-compare-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: .75rem; max-width: 42rem; }
+.panel-sub-health-trend-compare-field { display: grid; gap: .3rem; min-width: 0; color: var(--text-dim); }
+.panel-sub-health-trend-compare-field select { width: 100%; min-width: 0; min-height: 44px; padding: .4rem .55rem; border: 1px solid var(--border, #94a3b8); border-radius: .4rem; background: var(--surface, transparent); color: inherit; }
+.panel-sub-health-trend-compare-field select:focus-visible, .panel-sub-health-trend-export button:focus-visible { outline: 3px solid var(--accent, #2563eb); outline-offset: 2px; }
+.panel-sub-health-trend-comparison { min-height: 3em; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.panel-sub-health-trend-export { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; padding-block-start: .5rem; }
+.panel-sub-health-trend-export > span { margin-inline-end: .25rem; font-weight: 600; }
+.panel-sub-health-trend-export button { min-height: 44px; }
+.panel-sub-health-trend-export button:disabled { cursor: not-allowed; opacity: .6; }
 .panel-sub-health-calendar { margin-block: 1rem; padding: .75rem; border: 1px solid var(--border, #94a3b8); border-radius: .75rem; }
 .panel-sub-health-calendar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(3.25rem, 1fr)); gap: .35rem; }
 .panel-sub-health-calendar-day { min-height: 44px; border: 1px solid var(--border, #94a3b8); border-radius: .4rem; background: var(--surface, transparent); color: inherit; cursor: pointer; }
