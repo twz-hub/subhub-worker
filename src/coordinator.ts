@@ -726,7 +726,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         getRecoveryDrill: id => getRecoveryDrill(recoveryDrillStore, id),
         listRecoveryDrills: query => listRecoveryDrills(recoveryDrillStore, query),
         exportRecoveryDrillTimeline: query => exportRecoveryDrillTimeline(recoveryDrillStore, query),
-        advanceRecoveryDrill: id => advanceRecoveryDrill(recoveryDrillStore, id),
+        advanceRecoveryDrill: (id, expectedNextStep) => advanceRecoveryDrill(recoveryDrillStore, id, Date.now(), expectedNextStep),
         stagedSyncStatus: () => this.staged.status(),
         resumableSyncSourceId: async () => {
           await this.resumableSync.discardExpired();

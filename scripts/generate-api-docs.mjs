@@ -63,7 +63,8 @@ export function buildOpenApi(markdown) {
         ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/integrity'
           ? { '503': { description: 'Health alert inbox integrity is invalid or the coordinator/state is unavailable; no state is repaired.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/recovery-drill'
-          ? { '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written.' } } : {}),
+          ? { '409': { description: 'Expected recovery drill next-step cursor is stale or ahead; no additional step is run.' },
+            '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
           ? { '409': { description: 'Stored backup target changed since preview; no restore writes were applied.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/compare/evidence/apply'

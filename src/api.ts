@@ -354,10 +354,14 @@ const routes: Record<string, Handler> = {
         throw error;
       }
     }
-    if (ctx.data.action === 'advance' && Object.keys(ctx.data).length === 2 && typeof ctx.data.id === 'string') {
-      try { return ok({ ...await cloud.advanceRecoveryDrill(ctx.data.id) }); }
+    if (ctx.data.action === 'advance' && Object.keys(ctx.data).every(key => ['action', 'id', 'expectedNextStep'].includes(key)) &&
+        typeof ctx.data.id === 'string' && (Object.keys(ctx.data).length === 2 ||
+          Object.keys(ctx.data).length === 3 && typeof ctx.data.expectedNextStep === 'number')) {
+      try { return ok({ ...await cloud.advanceRecoveryDrill(ctx.data.id,
+        typeof ctx.data.expectedNextStep === 'number' ? ctx.data.expectedNextStep : undefined) }); }
       catch (error) {
         if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        if (error instanceof PublicError && error.message.includes('步骤游标冲突')) return fail(error.message, 409);
         throw error;
       }
     }

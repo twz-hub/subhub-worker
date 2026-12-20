@@ -23,6 +23,11 @@ test('OpenAPI generation reflects each canonical route without inventing schemas
   assert.deepEqual(timeline.responses['503'], { description: 'Recovery drill coordinator is unavailable or retained state is corrupt.' });
   assert.deepEqual(timeline['x-subhub-export-contract'].formats, ['json', 'ndjson', 'csv']);
   assert.ok(timeline['x-subhub-export-contract'].integrityHeaders.includes('X-Subhub-Recovery-Drill-Timeline-SHA256'));
+  const recoveryDrill = document.paths['/api/backups/recovery-drill'].post;
+  assert.match(reference, /expectedNextStep:<当前 nextStep>/);
+  assert.deepEqual(recoveryDrill.responses['409'], {
+    description: 'Expected recovery drill next-step cursor is stale or ahead; no additional step is run.',
+  });
 });
 
 test('generation is deterministic and generated summary discloses contract limitations', () => {

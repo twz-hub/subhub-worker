@@ -465,7 +465,7 @@ export interface CloudRuntime {
   getRecoveryDrill?(id: string): ReturnType<typeof getRecoveryDrill>;
   listRecoveryDrills?(query: RecoveryDrillListQuery): ReturnType<typeof listRecoveryDrills>;
   exportRecoveryDrillTimeline?(query: RecoveryDrillTimelineQuery): ReturnType<typeof exportRecoveryDrillTimeline>;
-  advanceRecoveryDrill?(id: string): ReturnType<typeof advanceRecoveryDrill>;
+  advanceRecoveryDrill?(id: string, expectedNextStep?: number): ReturnType<typeof advanceRecoveryDrill>;
   distributionOrder?(): DistributionOrderPolicy;
   setDistributionOrder?(policy: DistributionOrderPolicy): void;
   retentionPolicy?(): RetentionPolicy;

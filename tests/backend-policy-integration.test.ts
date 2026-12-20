@@ -2461,6 +2461,41 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   assert.equal((await view.call(queryPath + '&extra=1', 'admin')).status, 400);
 });
 
+test('recovery drill API replays the expected step cursor without advancing twice', async context => {
+  const view = fixture(context);
+  const created = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, checks: ['backup_integrity'] },
+  })).json() as any;
+  assert.equal((await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'confirm', id: created.id, confirmed: true,
+  })).status, 200);
+
+  const firstResponse = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 0,
+  });
+  assert.equal(firstResponse.status, 200);
+  const first = await firstResponse.json() as any;
+  const retryResponse = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 0,
+  });
+  assert.equal(retryResponse.status, 200);
+  assert.deepEqual(await retryResponse.json(), first);
+
+  const future = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 2,
+  });
+  assert.equal(future.status, 409);
+  const next = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 1,
+  });
+  assert.equal(next.status, 200);
+  assert.equal((await next.json() as any).phase, 'completed');
+  const stale = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 0,
+  });
+  assert.equal(stale.status, 409);
+});
+
 test('recovery drill timeline export enforces admin access, stable projections and integrity headers', async context => {
   const view = fixture(context);
   const id = '00000000-0000-4000-8000-000000000099';

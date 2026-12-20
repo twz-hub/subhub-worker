@@ -2598,6 +2598,9 @@
           "403": {
             "description": "Insufficient role or request rejected where applicable."
           },
+          "409": {
+            "description": "Expected recovery drill next-step cursor is stale or ahead; no additional step is run."
+          },
           "429": {
             "description": "Rate limited where applicable; may include Retry-After."
           },

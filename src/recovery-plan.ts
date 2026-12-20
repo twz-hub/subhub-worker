@@ -383,12 +383,26 @@ export async function confirmRecoveryDrill(store: RecoveryDrillStore, id: string
   return store.transaction ? store.transaction(confirm) : confirm(store);
 }
 
-export async function advanceRecoveryDrill(store: RecoveryDrillStore, id: string, now = Date.now()) {
+export async function advanceRecoveryDrill(store: RecoveryDrillStore, id: string, now = Date.now(), expectedNextStep?: number) {
   if (!uuidPattern.test(id) || !isInteger(now)) throw new PublicError('恢复演练推进参数无效');
+  if (expectedNextStep !== undefined && !isInteger(expectedNextStep, 0, 6)) {
+    throw new PublicError('恢复演练步骤游标无效');
+  }
   const advance = async (transactionStore: RecoveryDrillStore) => {
     const { drills } = await readDrillIndex(transactionStore);
     const state = drills.find(drill => drill.id === id);
     if (!state) throw new PublicError('恢复演练不存在');
+    if (expectedNextStep !== undefined) {
+      const expectedStep = state.plan.steps[expectedNextStep];
+      const lastEvent = state.timeline?.events.at(-1);
+      const alreadyApplied = expectedStep !== undefined && lastEvent?.stepId === expectedStep.id &&
+        (lastEvent.action === 'step_succeeded' && state.nextStep === expectedNextStep + 1 ||
+          lastEvent.action === 'step_failed' && state.nextStep === expectedNextStep && state.phase === 'failed');
+      if (alreadyApplied) return state;
+      if (expectedNextStep !== state.nextStep) {
+        throw new PublicError('恢复演练步骤游标冲突，请读取当前 nextStep 后重试');
+      }
+    }
     if (state.phase !== 'ready' && state.phase !== 'running') throw new PublicError('恢复演练尚未确认或已结束');
     if (now < state.updatedAt) throw new PublicError('恢复演练推进时间无效');
     const steps = state.plan.steps;

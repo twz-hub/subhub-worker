@@ -7,6 +7,7 @@ import { advanceRecoveryDrill, buildRecoveryPlan, confirmRecoveryDrill, createRe
 function memoryStore() {
   const entries = new Map<string, unknown>();
   let failNextPut = false;
+  let transactionTail = Promise.resolve();
   return { entries,
     async get<T>(key: string) { return entries.get(key) as T | undefined; },
     async list({ prefix, limit }: { prefix: string; limit: number }) {
@@ -15,22 +16,30 @@ function memoryStore() {
     async put(values: Record<string, unknown>) { for (const [key, value] of Object.entries(values)) entries.set(key, value); },
     async delete(keys: string[]) { for (const key of keys) entries.delete(key); },
     transaction: async <Value>(work: (store: any) => Promise<Value>) => {
-      const pending = new Map(entries);
-      const transactionStore = {
-        async get<T>(key: string) { return pending.get(key) as T | undefined; },
-        async list({ prefix, limit }: { prefix: string; limit: number }) {
-          return new Map([...pending.entries()].filter(([key]) => key.startsWith(prefix)).sort(([left], [right]) => left.localeCompare(right)).slice(0, limit));
-        },
-        async put(values: Record<string, unknown>) {
-          if (failNextPut) { failNextPut = false; throw new Error('RECOVERY_STORE_WRITE_FAILED'); }
-          for (const [key, value] of Object.entries(values)) pending.set(key, structuredClone(value));
-        },
-        async delete(keys: string[]) { for (const key of keys) pending.delete(key); },
-      };
-      const result = await work(transactionStore);
-      entries.clear();
-      for (const [key, value] of pending) entries.set(key, value);
-      return result;
+      const previous = transactionTail;
+      let release!: () => void;
+      transactionTail = new Promise<void>(resolve => { release = resolve; });
+      await previous;
+      try {
+        const pending = new Map(entries);
+        const transactionStore = {
+          async get<T>(key: string) { return pending.get(key) as T | undefined; },
+          async list({ prefix, limit }: { prefix: string; limit: number }) {
+            return new Map([...pending.entries()].filter(([key]) => key.startsWith(prefix)).sort(([left], [right]) => left.localeCompare(right)).slice(0, limit));
+          },
+          async put(values: Record<string, unknown>) {
+            if (failNextPut) { failNextPut = false; throw new Error('RECOVERY_STORE_WRITE_FAILED'); }
+            for (const [key, value] of Object.entries(values)) pending.set(key, structuredClone(value));
+          },
+          async delete(keys: string[]) { for (const key of keys) pending.delete(key); },
+        };
+        const result = await work(transactionStore);
+        entries.clear();
+        for (const [key, value] of pending) entries.set(key, value);
+        return result;
+      } finally {
+        release();
+      }
     },
     failNextPut() { failNextPut = true; } };
 }
@@ -130,6 +139,48 @@ test('recovery drill requires confirmation and advances one persisted synthetic 
   assert.equal(second.phase, 'completed');
   assert.deepEqual(second.completedSteps, ['archive_authentication', 'backup_integrity']);
   await assert.rejects(advanceRecoveryDrill(store, dryRun.id), /恢复演练尚未确认或已结束/);
+});
+
+test('expected next-step cursor makes retry and concurrent advances idempotent', async () => {
+  const store = memoryStore();
+  const created = await createRecoveryDrill(store, { version: 1, checks: ['backup_integrity'] }, 100);
+  await confirmRecoveryDrill(store, created.id, true, 101);
+
+  const [first, duplicate] = await Promise.all([
+    advanceRecoveryDrill(store, created.id, 102, 0),
+    advanceRecoveryDrill(store, created.id, 103, 0),
+  ]);
+  assert.equal(first.nextStep, 1);
+  assert.equal(duplicate.nextStep, 1);
+  assert.deepEqual(duplicate, first);
+  assert.equal(first.timeline?.events.filter(event => event.action === 'step_succeeded').length, 1);
+
+  await assert.rejects(advanceRecoveryDrill(store, created.id, 104, 3), /步骤游标冲突/);
+  const completed = await advanceRecoveryDrill(store, created.id, 104, 1);
+  assert.equal(completed.phase, 'completed');
+  assert.deepEqual(await advanceRecoveryDrill(store, created.id, 105, 1), completed);
+  await assert.rejects(advanceRecoveryDrill(store, created.id, 106, 0), /步骤游标冲突/);
+  assert.deepEqual((await getRecoveryDrill(store, created.id))?.timeline?.events
+    .filter(event => event.action === 'step_succeeded').map(event => event.stepId), ['archive_authentication', 'backup_integrity']);
+});
+
+test('failed-step retry returns its persisted failure and a failed storage write remains retryable', async () => {
+  const store = memoryStore();
+  const failedDrill = await createRecoveryDrill(store,
+    { version: 1, checks: ['archive_authentication'], failAt: 'archive_authentication' }, 100);
+  await confirmRecoveryDrill(store, failedDrill.id, true, 101);
+  const failure = await advanceRecoveryDrill(store, failedDrill.id, 102, 0);
+  assert.equal(failure.phase, 'failed');
+  assert.deepEqual(await advanceRecoveryDrill(store, failedDrill.id, 103, 0), failure);
+  assert.equal(failure.timeline?.events.filter(event => event.action === 'step_failed').length, 1);
+
+  const retryDrill = await createRecoveryDrill(store, { version: 1, checks: ['archive_authentication'] }, 104);
+  await confirmRecoveryDrill(store, retryDrill.id, true, 105);
+  store.failNextPut();
+  await assert.rejects(advanceRecoveryDrill(store, retryDrill.id, 106, 0), /RECOVERY_STORE_WRITE_FAILED/);
+  const retried = await advanceRecoveryDrill(store, retryDrill.id, 107, 0);
+  assert.equal(retried.phase, 'completed');
+  assert.equal(retried.timeline?.events.filter(event => event.action === 'step_succeeded').length, 1);
 });
 
 test('failed recovery step stops execution and records the modeled rollback point', async () => {
