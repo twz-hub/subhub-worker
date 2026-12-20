@@ -12,7 +12,7 @@ routes and include a conservative default for future routes.
 | Class | Per account/minute | Coordinator/minute | Routes |
 | --- | --- | --- | --- |
 | public_read | — | 600 | GET `/api/me`, `/api/panel/status` |
-| read | 240 | 1200 | Remaining GET APIs, including staged-sync status |
+| read | 240 | 1200 | Remaining GET APIs, including staged-sync status and history |
 | write | 60 | 300 | Remaining POST APIs |
 | heavy | 20 | 100 | Import/preview-import, sync/staged sync/preflight, personal subscription compatibility check, test/advance/snapshot, health trends/alerts/report, restore, backup/download, preview/export, sample load, Clash sync |
 | recovery | 30 | 120 | Logout, device list/revoke/revoke-all, security summary/revoke-sessions, token deletion, staged-sync cancellation |

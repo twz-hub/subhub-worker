@@ -82,7 +82,7 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import type { AuditAlertCode } from './audit-alerts';
-import { StagedSyncStorageCorruptionError } from './staged-sync';
+import { StagedSyncHistoryCursorError, StagedSyncStorageCorruptionError } from './staged-sync';
 import { parseAuditRetentionHistoryExportQuery, parseAuditRetentionHistoryQuery } from './audit-retention-history';
 import { parseAuditExportTemplateAuditQuery } from './audit-export-template-audit';
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
@@ -2155,6 +2155,24 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.stagedSyncStatus) return fail('分片同步需要云端协调器', 503);
     try { return ok(await ctx.env.CLOUD.stagedSyncStatus()); }
     catch (error) {
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/subs/sync/staged/history': async ctx => {
+    if (!ctx.env.CLOUD?.stagedSyncHistory) return fail('分片同步历史需要云端协调器', 503);
+    const params = ctx.url.searchParams, allowed = new Set(['beforeId', 'limit']);
+    const beforeValues = params.getAll('beforeId'), limitValues = params.getAll('limit');
+    const beforeText = beforeValues[0] ?? null, limitText = limitValues[0] ?? '20';
+    const beforeId = beforeText === null || /^[a-f0-9]{16}$/.test(beforeText) ? beforeText : undefined;
+    const limit = /^[1-9]\d{0,1}$/.test(limitText) && Number(limitText) <= 32 ? Number(limitText) : undefined;
+    let unknownParameter = false;
+    params.forEach((_value, key) => { if (!allowed.has(key)) unknownParameter = true; });
+    if (unknownParameter || beforeValues.length > 1 || limitValues.length > 1 ||
+        beforeId === undefined || limit === undefined) return fail('分片同步历史查询参数无效', 400);
+    try { return ok(await ctx.env.CLOUD.stagedSyncHistory({ beforeId, limit })); }
+    catch (error) {
+      if (error instanceof StagedSyncHistoryCursorError) return fail(error.message, 409);
       if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
       throw error;
     }

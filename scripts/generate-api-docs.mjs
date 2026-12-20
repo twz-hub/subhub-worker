@@ -52,11 +52,13 @@ export function buildOpenApi(markdown) {
           ? { '404': { description: 'Requested recovery drill does not exist.' },
             '409': { description: 'Recovery drill history cursor has expired.' },
             '503': { description: 'Recovery drill index or retained state is corrupt; no partial list is returned.' } } : {}),
+        ...(route.method === 'get' && route.path === '/api/subs/sync/staged/history'
+          ? { '409': { description: 'Staged sync history cursor is no longer retained; restart at the newest page.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/backups/recovery-drill/events'
           ? { '404': { description: 'Requested recovery drill does not exist.' },
             '503': { description: 'Recovery drill coordinator is unavailable or retained state is corrupt.' } } : {}),
         ...(route.path.startsWith('/api/subs/sync/staged')
-          ? { '503': { description: 'Staged sync job header is corrupt; it is preserved and not overwritten.' } } : {}),
+          ? { '503': { description: 'Staged sync job or history state is corrupt; it is preserved and not overwritten.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export'
           ? { '503': { description: 'Health alert inbox coordinator is unavailable or retained state is corrupt; no partial export is returned.' } } : {}),
         ...(route.method === 'get' && (route.path === '/api/health/alerts/inbox/audit' || route.path === '/api/health/alerts/inbox/audit/export')
@@ -93,6 +95,20 @@ export function buildOpenApi(markdown) {
           completeness: ['complete', 'partial'],
           integrityHeaders: ['X-Subhub-Recovery-Drill-Timeline-SHA256', 'X-Subhub-Recovery-Drill-Timeline-Bytes'],
           contentDisposition: 'attachment',
+        },
+      } : {}),
+      ...(route.method === 'get' && route.path === '/api/subs/sync/staged/history' ? {
+        parameters: [
+          { name: 'beforeId', in: 'query', required: false, schema: { type: 'string', pattern: '^[a-f0-9]{16}$' },
+            description: 'Optional descending cursor from the previous page; an evicted cursor returns 409.' },
+          { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 32, default: 20 } },
+        ],
+        'x-subhub-history-contract': {
+          fields: ['version', 'partial', 'entries', 'nextBeforeId'],
+          entryFields: ['id', 'sourceId', 'phase', 'createdAt', 'finishedAt', 'expiresAt', 'processed', 'total', 'error', 'result'],
+          terminalPhases: ['complete', 'failed', 'cancelled'],
+          maxRetainedEntries: 32,
+          redaction: 'no source URL, body, node data, traffic header, or credentials',
         },
       } : {}),
       ...(route.method === 'get' && route.path === '/api/health/alerts/inbox/export' ? {

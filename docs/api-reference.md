@@ -401,6 +401,7 @@
 | POST | /api/subs/sync | admin | 正文/受开关保护的远程同步 |
 | GET | /api/subs/changes | admin | 查询协调器保留的来源正文变更通知 |
 | GET | /api/subs/sync/staged | admin | 分片正文同步状态 |
+| GET | /api/subs/sync/staged/history | admin | 查询脱敏分片同步终态历史 |
 | POST | /api/subs/sync/staged | admin | 创建分片正文同步任务 |
 | POST | /api/subs/sync/staged/cancel | admin | 取消分片正文同步 |
 | POST | /api/subs/update | admin | 更新来源名称/URL |
@@ -450,6 +451,8 @@
 ## 同步变更通知
 
 分片同步任务以版本化持久状态保留，新任务在接收时固定正文哈希，解析页和指纹检查点在继续处理与最终提交前复核。读取到损坏任务头时，状态、入队和取消接口返回 `503`；后台若发现正文分片或检查点与其摘要不符，会保留原任务并中止该步，不发布任何部分节点。现存 v1 任务可继续处理；新任务使用 v2 完整性字段。
+
+`GET /api/subs/sync/staged/history?limit=20&beforeId=<job-id>` 按终态写入顺序倒序分页，`limit` 为 1–32，默认 20；`nextBeforeId` 可用于下一页。最近 32 条完成、失败、取消或过期任务以版本化摘要保留；淘汰旧记录后 `partial` 为 `true`，被淘汰的游标返回 409。摘要仅含任务/来源 ID、终态、时间、已处理/总数、固定失败码和结果计数，不含正文、节点、订阅 URL、流量头或凭证。缺失历史状态表示空历史；历史结构损坏时返回 503，不会在查询或新任务入队时覆盖。
 
 `POST /api/subs/sync` 接受新正文后返回 `change.counts` 和 `change.delta`。新增、删除、重命名、原样保留、关联已有节点、仅解除关联分别为 `added`、`removed`、`renamed`、`retained`、`linked`、`unlinked`。每类最多返回 100 个节点 ID，`truncated` 表示省略个数。相同指纹且配置相同的重复项采用首个名称，`conflicts` 给出从 1 开始的选中和忽略位置，最多 100 对。配置冲突时整批拒绝。已有手工节点和共享节点仍受合并策略保护。
 

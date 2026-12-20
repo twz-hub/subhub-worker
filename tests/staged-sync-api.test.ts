@@ -1339,13 +1339,15 @@ test('staged sync API rejects anonymous and ordinary users before reading source
   const view = fixture(context), before = view.changes();
   for (const account of [null, 'reader']) {
     for (const [path, body] of [['/api/subs/sync/staged', undefined], ['/api/subs/sync/staged', { id: 'source', value: links(1) }],
-      ['/api/subs/sync/staged/cancel', {}]] as const) {
+      ['/api/subs/sync/staged/history', undefined], ['/api/subs/sync/staged/cancel', {}]] as const) {
       assert.equal((await view.call(path, body, account)).status, account ? 403 : 401);
     }
   }
   assert.equal(view.changes(), before);
   assert.ok(view.queries.every(sql => !sql.includes('FROM subscriptions')));
   assert.ok([...view.stored.keys()].every(key => !key.startsWith('staged-sync:')));
+  assert.equal((await view.call('/api/v1/subs/sync/staged/history?limit=0')).status, 400);
+  assert.equal((await view.call('/api/subs/sync/staged/history?unknown=1')).status, 400);
 });
 
 test('manual staged API resumes multi-alarm work after coordinator restart and publishes only complete membership', async context => {
@@ -1377,7 +1379,15 @@ test('manual staged API resumes multi-alarm work after coordinator restart and p
   assert.equal(JSON.parse(view.source().node_ids as string).length, 251);
   assert.equal(view.source().content_hash, await sha256(body));
   assert.deepEqual(JSON.parse(view.source().traffic as string), { upload: 10, download: 20, total: 1000 });
-  assert.deepEqual([...view.stored.keys()].filter(key => key.startsWith('staged-sync:')), ['staged-sync:job']);
+  assert.deepEqual([...view.stored.keys()].filter(key => key.startsWith('staged-sync:')).sort(),
+    ['staged-sync:history', 'staged-sync:job']);
+  view.restart();
+  const history = await (await view.call('/api/subs/sync/staged/history?limit=1')).json() as any;
+  assert.equal(history.entries.length, 1);
+  assert.equal(history.entries[0].phase, 'complete');
+  assert.equal(history.entries[0].result.added, 251);
+  assert.equal(history.partial, false);
+  assert.doesNotMatch(JSON.stringify(history), /PRIVATE_PASSWORD|PRIVATE_NAME|PRIVATE_URL|TOKEN|upload=10|node-0\.example/);
   const committedChanges = view.changes();
   assert.ok(committedChanges > before);
   assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: body })).status, 200);
@@ -1406,7 +1416,8 @@ test('staged API validates input, rejects concurrent submissions and cancellatio
   assert.equal((await view.status()).job.phase, 'cancelled');
   assert.equal(view.source().node_ids, '[]');
   assert.equal(view.changes(), before);
-  assert.deepEqual([...view.stored.keys()].filter(key => key.startsWith('staged-sync:')), ['staged-sync:job']);
+  assert.deepEqual([...view.stored.keys()].filter(key => key.startsWith('staged-sync:')).sort(),
+    ['staged-sync:history', 'staged-sync:job']);
 });
 
 test('staged API returns 503 for a corrupt job and preserves it across reads and mutations', async context => {
@@ -1428,4 +1439,16 @@ test('staged API returns 503 for a corrupt job and preserves it across reads and
     assert.deepEqual(view.stored.get('staged-sync:job'), corrupted);
   }
   assert.equal(view.source().node_ids, '[]');
+});
+
+test('staged history returns 503 and blocks enqueue when the persisted history is corrupt', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: links(1) })).status, 200);
+  view.stored.set('staged-sync:history', { version: 1, truncated: false, entries: [{ id: 'bad' }] });
+  const before = structuredClone([...view.stored.entries()].filter(([key]) => key.startsWith('staged-sync:')));
+  const response = await view.call('/api/subs/sync/staged/history');
+  assert.equal(response.status, 503);
+  assert.equal((await response.json() as any).error, '分片同步存储损坏，拒绝操作');
+  assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: links(2) })).status, 503);
+  assert.deepEqual([...view.stored.entries()].filter(([key]) => key.startsWith('staged-sync:')), before);
 });

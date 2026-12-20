@@ -7,11 +7,19 @@ semantics or publish partial source memberships.
 
 The coordinator owns one job globally. The optional API is
 `POST /api/subs/sync/staged` with `{id,value,subscription_userinfo?}` and
-`GET /api/subs/sync/staged` for the current/last job. Cancellation is exposed by
+`GET /api/subs/sync/staged` for the current/last job. `GET
+/api/subs/sync/staged/history?limit=20&beforeId=<job-id>` pages recent terminal
+jobs. Cancellation is exposed by
 `POST /api/subs/sync/staged/cancel` with an empty object. These routes require an
 administrator and the coordinator. The stage engine accepts a source already
 loaded and checked by the API. Duplicate submissions while any job is active
 are rejected; clients should poll the existing job instead of resubmitting.
+
+The engine serializes status, enqueue, cancel, history reads and alarm advances
+on its coordinator instance. A concurrent second enqueue therefore observes the
+first active job and is rejected; a cancel cannot race an alarm into publishing
+partial staged data. This lock is local to the Durable Object, which owns the
+staged job storage.
 
 The status contains only `active` and a `job` projection: `id`, `sourceId`,
 `phase`, `processed`, `total`, `createdAt`, `expiresAt`, `nextAt`, optional fixed
@@ -66,14 +74,22 @@ authoritative. Quota errors defer without dropping prepared pages.
 
 On success, failure, cancellation or expiry, raw pieces and prepared pages are
 deleted in bounded storage batches. The last projected result is retained as a
-small header; it is replaced by the next job and is excluded from backups.
-DO storage failures propagate and terminal cleanup is retried on subsequent
-alarms. D1 and DO storage do not share a transaction, so consumers must check
-status after interruption. There are no new D1 writes before final commit,
-and no partial nodes or references are visible between fingerprinting alarms.
+small header; it is replaced by the next job. A versioned terminal history
+keeps the newest 32 redacted results, so later jobs do not erase recent
+completion, failure or cancellation evidence. `partial` indicates an older
+entry was evicted. A page cursor is the last returned job ID; if that ID has
+since been evicted, the API returns 409 and the client must restart at the
+newest retained page. The history contains no source URL, body, node data,
+traffic header or credentials. Missing pre-feature history reads as empty;
+invalid or over-capacity history fails closed and blocks writes that would
+replace it. DO storage failures propagate and terminal cleanup is retried on
+subsequent alarms. D1 and DO storage do not share a transaction, so consumers
+must check status after interruption. There are no new D1 writes before final
+commit, and no partial nodes or references are visible between fingerprinting
+alarms.
 
-The coordinator must serialize submissions, cancellation, alarms and ordinary
-source mutations, schedule the next stage opportunity, run ordinary scheduler
-phases fairly, invalidate data/inventory caches after a changed commit, and
-resume the persisted job on startup. No deployment, production migration or
-outbound policy change is part of this feature.
+The coordinator schedules the next stage opportunity, runs ordinary scheduler
+phases fairly, invalidates data/inventory caches after a changed commit, and
+resumes the persisted job on startup. Ordinary source mutations remain
+protected by the data lock. No deployment, production migration or outbound
+policy change is part of this feature.

@@ -110,7 +110,7 @@ test('single source fingerprints across alarms/restarts and publishes membership
   assert.equal(JSON.parse(view.sub().node_ids as string).length, 251);
   assert.equal(view.sub().content_hash, await sha256(body));
   assert.deepEqual(JSON.parse(view.sub().traffic as string), { upload: 10, download: 20, total: 1000 });
-  assert.deepEqual([...view.storage.values.keys()], ['staged-sync:job']);
+  assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
   assert.doesNotMatch(JSON.stringify(await view.engine().status()), /private-password|private.invalid|SECRET_TOKEN|node-0.example/);
   const written = view.mutations();
   assert.equal((await view.advance()).changed, false);
@@ -145,7 +145,7 @@ test('invalid partial content, concurrent source updates and expired jobs retain
   view.setTime(view.clock() + STAGED_SYNC_LIMITS.lifetimeMs);
   await view.advance();
   assert.equal((await view.engine().status()).job?.error, 'STAGED_SYNC_EXPIRED');
-  assert.deepEqual([...view.storage.values.keys()], ['staged-sync:job']);
+  assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
 });
 
 test('staged commit defers at budget boundary, resumes after reset and cannot overwrite a newer version', async context => {
@@ -168,7 +168,7 @@ test('duplicate enqueue, cancel, oversized input and interrupted receiving fail 
   await view.engine().enqueue(view.sub(), links(1));
   await assert.rejects(() => view.engine().enqueue(view.sub(), links(2)), /已有分片同步/);
   assert.equal((await view.engine().cancel()).job?.phase, 'cancelled');
-  assert.deepEqual([...view.storage.values.keys()], ['staged-sync:job']);
+  assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
   await view.engine().enqueue(view.sub(), links(1));
   const header = view.storage.values.get('staged-sync:job') as any;
   header.phase = 'receiving';
@@ -340,7 +340,7 @@ test('UTF-8 bodies are chunked below the DO value limit and oversize node pages 
   assert.ok(view.storage.values.size > 128);
   assert.ok(view.storage.maxValueBytes < 128 * 1024);
   await view.engine().cancel();
-  assert.deepEqual([...view.storage.values.keys()], ['staged-sync:job']);
+  assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
   await view.engine().enqueue(view.sub(), JSON.stringify({ proxies: [{ type: 'trojan', name: 'oversized',
     server: 'oversized.example.com', port: 443, password: 'private-password', extension: '中'.repeat(40_000) }] }));
   await view.advance();
@@ -358,4 +358,82 @@ test('failed final D1 batch rolls back source hash, membership and nodes togethe
   assert.equal(view.sub().content_hash, null);
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM nodes').get()!.count, 0);
   assert.doesNotMatch(JSON.stringify(await view.engine().status()), /PRIVATE_DATABASE_ERROR/);
+});
+
+test('terminal history is redacted, durable across replacement, and cursor pages remain stable', async context => {
+  const view = fixture(context), engine = view.engine();
+  await engine.enqueue(view.sub(), links(1), 'upload=10; download=20; total=1000');
+  for (let step = 0; step < 3; step++) {
+    view.setTime(view.clock() + 1000);
+    const progress = await engine.advance(view.env);
+    if (!progress.active) break;
+  }
+  const completed = await engine.status();
+  assert.equal(completed.job?.phase, 'complete');
+
+  await engine.enqueue(view.sub(), links(2));
+  await engine.cancel();
+  await engine.enqueue(view.sub(), links(1) + '\ntrojan://bad@invalid.example:bad#bad');
+  view.setTime(view.clock() + 1000);
+  await engine.advance(view.env);
+
+  const first = await engine.history({ beforeId: null, limit: 2 });
+  assert.deepEqual(first.entries.map(entry => entry.phase), ['failed', 'cancelled']);
+  assert.ok(first.nextBeforeId);
+  assert.equal(first.partial, false);
+  const second = await engine.history({ beforeId: first.nextBeforeId, limit: 2 });
+  assert.deepEqual(second.entries.map(entry => entry.phase), ['complete']);
+  assert.equal(second.nextBeforeId, null);
+  assert.equal(second.entries[0].result?.added, 1);
+  assert.doesNotMatch(JSON.stringify([first, second]), /PRIVATE_PASSWORD|PRIVATE_SOURCE|PRIVATE_URL|TOKEN|upload=10|node-0\.example/);
+
+  const restarted = new StagedSync(view.storage, view.clock);
+  assert.deepEqual(await restarted.history({ beforeId: null, limit: 32 }), await engine.history({ beforeId: null, limit: 32 }));
+});
+
+test('concurrent enqueue calls serialize and preserve a single staged job', async context => {
+  const view = fixture(context), engine = view.engine();
+  const outcomes = await Promise.allSettled([
+    engine.enqueue(view.sub(), links(2)),
+    engine.enqueue(view.sub(), links(3)),
+  ]);
+  assert.equal(outcomes.filter(outcome => outcome.status === 'fulfilled').length, 1);
+  assert.equal(outcomes.filter(outcome => outcome.status === 'rejected').length, 1);
+  const job = view.storage.values.get('staged-sync:job') as any;
+  assert.equal(job.phase, 'parsing');
+  const rawParts = [...view.storage.values.keys()].filter(key => key.startsWith(`staged-sync:${job.id}:raw:`));
+  assert.equal(rawParts.length, job.rawCount);
+  assert.equal([...view.storage.values.keys()].filter(key => key.startsWith('staged-sync:') && key.includes(':raw:') &&
+    !key.startsWith(`staged-sync:${job.id}:`)).length, 0);
+  await engine.cancel();
+  const history = await engine.history({ beforeId: null, limit: 32 });
+  assert.equal(history.entries.length, 1);
+  assert.equal(history.entries[0].phase, 'cancelled');
+});
+
+test('history evicts only the oldest terminal jobs and rejects an evicted cursor', async context => {
+  const view = fixture(context), engine = view.engine();
+  let firstId = '';
+  for (let index = 0; index < STAGED_SYNC_LIMITS.historyEntries + 1; index++) {
+    await engine.enqueue(view.sub(), links(1));
+    await engine.cancel();
+    if (index === 0) firstId = (view.storage.values.get('staged-sync:job') as any).id;
+  }
+  const history = await engine.history({ beforeId: null, limit: STAGED_SYNC_LIMITS.historyEntries });
+  assert.equal(history.entries.length, STAGED_SYNC_LIMITS.historyEntries);
+  assert.equal(history.partial, true);
+  assert.equal(history.nextBeforeId, null);
+  await assert.rejects(() => engine.history({ beforeId: firstId, limit: 1 }), /游标已失效/);
+});
+
+test('damaged history fails closed and prevents a new staged job from replacing existing state', async context => {
+  const view = fixture(context), engine = view.engine();
+  await engine.enqueue(view.sub(), links(1));
+  const job = view.storage.values.get('staged-sync:job');
+  view.storage.values.set('staged-sync:history', { version: 1, truncated: false, entries: [{ id: 'private' }] });
+  const before = structuredClone([...view.storage.values.entries()]);
+  await assert.rejects(() => engine.history({ beforeId: null, limit: 20 }), StagedSyncStorageCorruptionError);
+  await assert.rejects(() => engine.enqueue(view.sub(), links(2)), StagedSyncStorageCorruptionError);
+  assert.deepEqual([...view.storage.values.entries()], before);
+  assert.deepEqual(view.storage.values.get('staged-sync:job'), job);
 });

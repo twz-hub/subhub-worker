@@ -10522,7 +10522,7 @@
             "description": "Service error; public response does not expose internal error codes consistently."
           },
           "503": {
-            "description": "Staged sync job header is corrupt; it is preserved and not overwritten."
+            "description": "Staged sync job or history state is corrupt; it is preserved and not overwritten."
           }
         },
         "x-subhub-access-class": "admin",
@@ -10559,7 +10559,7 @@
             "description": "Service error; public response does not expose internal error codes consistently."
           },
           "503": {
-            "description": "Staged sync job header is corrupt; it is preserved and not overwritten."
+            "description": "Staged sync job or history state is corrupt; it is preserved and not overwritten."
           }
         },
         "x-subhub-access-class": "admin",
@@ -10598,13 +10598,105 @@
             "description": "Service error; public response does not expose internal error codes consistently."
           },
           "503": {
-            "description": "Staged sync job header is corrupt; it is preserved and not overwritten."
+            "description": "Staged sync job or history state is corrupt; it is preserved and not overwritten."
           }
         },
         "x-subhub-access-class": "admin",
         "x-subhub-api-aliases": [
           "/api/v1/subs/sync/staged/cancel"
         ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/subs/sync/staged/history": {
+      "get": {
+        "operationId": "getApiSubsSyncStagedHistory",
+        "summary": "查询脱敏分片同步终态历史",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "409": {
+            "description": "Staged sync history cursor is no longer retained; restart at the newest page."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Staged sync job or history state is corrupt; it is preserved and not overwritten."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/subs/sync/staged/history"
+        ],
+        "parameters": [
+          {
+            "name": "beforeId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{16}$"
+            },
+            "description": "Optional descending cursor from the previous page; an evicted cursor returns 409."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32,
+              "default": 20
+            }
+          }
+        ],
+        "x-subhub-history-contract": {
+          "fields": [
+            "version",
+            "partial",
+            "entries",
+            "nextBeforeId"
+          ],
+          "entryFields": [
+            "id",
+            "sourceId",
+            "phase",
+            "createdAt",
+            "finishedAt",
+            "expiresAt",
+            "processed",
+            "total",
+            "error",
+            "result"
+          ],
+          "terminalPhases": [
+            "complete",
+            "failed",
+            "cancelled"
+          ],
+          "maxRetainedEntries": 32,
+          "redaction": "no source URL, body, node data, traffic header, or credentials"
+        },
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },

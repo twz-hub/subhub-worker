@@ -11,8 +11,9 @@ export interface StagedSyncStorage {
   delete(keys: string[]): Promise<unknown>;
 }
 export const STAGED_SYNC_LIMITS = Object.freeze({ bodyBytes: 8 * 1024 * 1024, pageBytes: 96 * 1024,
-  pageNodes: 100, maxNodes: 5000, lifetimeMs: 48 * 3600_000, chunkCharacters: 16_000 });
+  pageNodes: 100, maxNodes: 5000, historyEntries: 32, lifetimeMs: 48 * 3600_000, chunkCharacters: 16_000 });
 type Phase = 'receiving' | 'parsing' | 'fingerprinting' | 'committing' | 'complete' | 'failed' | 'cancelled';
+type TerminalPhase = Extract<Phase, 'complete' | 'failed' | 'cancelled'>;
 interface Job {
   version: 1 | 2;
   id: string;
@@ -37,6 +38,7 @@ interface Job {
 }
 interface Page { nodes: ParsedNode[]; fingerprints?: string[]; nodesHash?: string; fingerprintsHash?: string }
 const JOB_KEY = 'staged-sync:job';
+const HISTORY_KEY = 'staged-sync:history';
 const phases: readonly Phase[] = ['receiving', 'parsing', 'fingerprinting', 'committing', 'complete', 'failed', 'cancelled'];
 const failureCodes = ['STAGED_SYNC_EXPIRED', 'STAGED_SYNC_SOURCE_MISSING', 'STAGED_SYNC_OVERSIZED',
   'STAGED_SYNC_SOURCE_CHANGED', 'STAGED_SYNC_INVALID_CONTENT', 'STAGED_SYNC_FAILED'] as const;
@@ -51,8 +53,85 @@ const sourceVersion = (sub: Record<string, any>) => sha256(JSON.stringify([str(s
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const safeInteger = (value: unknown, min: number, max: number) => Number.isSafeInteger(value) && Number(value) >= min && Number(value) <= max;
 
+export interface StagedSyncHistoryEntry {
+  id: string;
+  sourceId: string;
+  phase: TerminalPhase;
+  createdAt: number;
+  finishedAt: number;
+  expiresAt: number;
+  processed: number;
+  total: number;
+  error?: typeof failureCodes[number];
+  result?: { added: number; removed: number; skipped: number; unchanged?: boolean; retained?: boolean };
+}
+
+interface StagedSyncHistoryState {
+  version: 1;
+  truncated: boolean;
+  entries: StagedSyncHistoryEntry[];
+}
+
+export interface StagedSyncHistoryQuery {
+  beforeId: string | null;
+  limit: number;
+}
+
+export class StagedSyncHistoryCursorError extends PublicError {
+  constructor() { super('分片同步历史游标已失效'); }
+}
+
 export class StagedSyncStorageCorruptionError extends PublicError {
   constructor() { super('分片同步存储损坏，拒绝操作'); }
+}
+
+function validHistoryEntry(value: unknown): value is StagedSyncHistoryEntry {
+  if (!isRecord(value) || Object.keys(value).some(key => !['id', 'sourceId', 'phase', 'createdAt', 'finishedAt', 'expiresAt',
+    'processed', 'total', 'error', 'result'].includes(key)) ||
+      typeof value.id !== 'string' || !/^[\w-]{1,128}$/.test(value.id) ||
+      typeof value.sourceId !== 'string' || !/^[\w-]{1,128}$/.test(value.sourceId) ||
+      !['complete', 'failed', 'cancelled'].includes(String(value.phase)) ||
+      !safeInteger(value.createdAt, 0, 8_640_000_000_000_000) ||
+      !safeInteger(value.finishedAt, Number(value.createdAt), 8_640_000_000_000_000) ||
+      !safeInteger(value.expiresAt, Number(value.createdAt), 8_640_000_000_000_000) ||
+      Number(value.expiresAt) - Number(value.createdAt) !== STAGED_SYNC_LIMITS.lifetimeMs ||
+      !safeInteger(value.processed, 0, STAGED_SYNC_LIMITS.maxNodes) ||
+      !safeInteger(value.total, 0, STAGED_SYNC_LIMITS.maxNodes) || Number(value.processed) > Number(value.total) ||
+      value.error !== undefined && !failureCodes.includes(value.error as typeof failureCodes[number]) ||
+      value.result !== undefined && !validResult(value.result)) return false;
+  if (value.phase === 'complete' && (value.result === undefined || value.error !== undefined) ||
+      value.phase === 'failed' && value.error === undefined ||
+      value.phase !== 'failed' && value.error !== undefined ||
+      value.phase === 'cancelled' && value.result !== undefined) return false;
+  return true;
+}
+
+function readHistory(value: unknown): StagedSyncHistoryState {
+  if (value === undefined) return { version: 1, truncated: false, entries: [] };
+  if (!isRecord(value) || Object.keys(value).some(key => !['version', 'truncated', 'entries'].includes(key)) ||
+      value.version !== 1 || typeof value.truncated !== 'boolean' || !Array.isArray(value.entries) ||
+      value.entries.length > STAGED_SYNC_LIMITS.historyEntries || Object.keys(value.entries).length !== value.entries.length ||
+      Array.from(value.entries).some(entry => !validHistoryEntry(entry)) ||
+      new Set(value.entries.map(entry => (entry as StagedSyncHistoryEntry).id)).size !== value.entries.length) {
+    throw new StagedSyncStorageCorruptionError();
+  }
+  return value as unknown as StagedSyncHistoryState;
+}
+
+function historyEntry(job: Job, finishedAt: number): StagedSyncHistoryEntry {
+  return { id: job.id, sourceId: job.sourceId, phase: job.phase as TerminalPhase, createdAt: job.createdAt,
+    finishedAt, expiresAt: job.expiresAt, processed: job.processed, total: job.total,
+    ...(job.error ? { error: job.error as typeof failureCodes[number] } : {}),
+    ...(job.result ? { result: { added: job.result.added, removed: job.result.removed, skipped: job.result.skipped,
+      ...(job.result.unchanged !== undefined ? { unchanged: job.result.unchanged } : {}),
+      ...(job.result.retained !== undefined ? { retained: job.result.retained } : {}) } } : {}) };
+}
+
+function appendHistory(state: StagedSyncHistoryState, entry: StagedSyncHistoryEntry): StagedSyncHistoryState {
+  if (state.entries.some(existing => existing.id === entry.id)) return state;
+  const entries = [entry, ...state.entries];
+  return { version: 1, truncated: state.truncated || entries.length > STAGED_SYNC_LIMITS.historyEntries,
+    entries: entries.slice(0, STAGED_SYNC_LIMITS.historyEntries) };
 }
 
 function validResult(value: unknown): boolean {
@@ -148,7 +227,15 @@ function pagesFor(nodes: ParsedNode[]): Page[] {
 }
 
 export class StagedSync {
+  private operationTail: Promise<void> = Promise.resolve();
+
   constructor(private storage: StagedSyncStorage, private clock: () => number = Date.now) {}
+
+  private serialize<Result>(operation: () => Promise<Result>): Promise<Result> {
+    const result = this.operationTail.then(operation, operation);
+    this.operationTail = result.then(() => undefined, () => undefined);
+    return result;
+  }
 
   private async load(): Promise<Job | undefined> {
     const job: unknown = await this.storage.get<unknown>(JOB_KEY);
@@ -157,7 +244,11 @@ export class StagedSync {
     return job;
   }
 
-  async status() {
+  status() {
+    return this.serialize(() => this.statusUnlocked());
+  }
+
+  private async statusUnlocked() {
     const job = await this.load();
     const publicPhase = job?.phase === 'fingerprinting' ? 'processing' : job?.phase;
     return { active: Boolean(job && !terminal(job)), job: job ? { id: job.id, sourceId: job.sourceId,
@@ -166,12 +257,37 @@ export class StagedSync {
       ...(job.error ? { error: job.error } : {}), ...(job.result ? { result: job.result } : {}) } : null };
   }
 
-  async enqueue(sub: Record<string, any>, value: string, userinfo: string | null = null) {
+  history(query: StagedSyncHistoryQuery) {
+    return this.serialize(() => this.historyUnlocked(query));
+  }
+
+  private async historyUnlocked(query: StagedSyncHistoryQuery) {
+    if (!isRecord(query) || Object.keys(query).some(key => !['beforeId', 'limit'].includes(key)) ||
+        query.beforeId !== null && (typeof query.beforeId !== 'string' || !/^[a-f0-9]{16}$/.test(query.beforeId)) ||
+        !safeInteger(query.limit, 1, STAGED_SYNC_LIMITS.historyEntries)) throw new PublicError('分片同步历史查询参数无效');
+    const state = readHistory(await this.storage.get<unknown>(HISTORY_KEY));
+    const cursorIndex = query.beforeId === null ? -1 : state.entries.findIndex(entry => entry.id === query.beforeId);
+    if (query.beforeId !== null && cursorIndex < 0) throw new StagedSyncHistoryCursorError();
+    const start = cursorIndex + 1;
+    const entries = state.entries.slice(start, start + query.limit);
+    const hasMore = start + entries.length < state.entries.length;
+    return { version: state.version, partial: state.truncated, entries,
+      nextBeforeId: hasMore && entries.length ? entries[entries.length - 1].id : null };
+  }
+
+  enqueue(sub: Record<string, any>, value: string, userinfo: string | null = null) {
+    return this.serialize(() => this.enqueueUnlocked(sub, value, userinfo));
+  }
+
+  private async enqueueUnlocked(sub: Record<string, any>, value: string, userinfo: string | null) {
     if (!/^[\w-]{1,128}$/.test(str(sub.id)) || typeof value !== 'string' || !value.trim() ||
         textEncoder.encode(value).byteLength > STAGED_SYNC_LIMITS.bodyBytes ||
         userinfo !== null && (typeof userinfo !== 'string' || userinfo.length > 4096)) throw new PublicError('分片同步输入无效或超过限制');
     const previous = await this.load();
+    readHistory(await this.storage.get<unknown>(HISTORY_KEY));
     if (previous && !terminal(previous) && previous.expiresAt > this.clock()) throw new PublicError('已有分片同步任务，请等待完成或取消');
+    if (previous && !terminal(previous)) await this.finish(previous, 'failed', 'STAGED_SYNC_EXPIRED');
+    else if (previous) await this.recordHistory(previous);
     if (previous) await this.cleanup(previous);
     const createdAt = this.clock(), contentHash = await sha256(value);
     const job: Job = { version: 2, id: id(), sourceId: str(sub.id), baselineVersion: await sourceVersion(sub), phase: 'receiving', createdAt,
@@ -187,7 +303,14 @@ export class StagedSync {
     }
     job.phase = 'parsing';
     await this.storage.put({ [JOB_KEY]: job });
-    return this.status();
+    return this.statusUnlocked();
+  }
+
+  private async recordHistory(job: Job) {
+    if (!terminal(job)) throw new StagedSyncStorageCorruptionError();
+    const current = readHistory(await this.storage.get<unknown>(HISTORY_KEY));
+    const next = appendHistory(current, historyEntry(job, this.clock()));
+    if (next !== current) await this.storage.put({ [HISTORY_KEY]: next });
   }
 
   private async cleanup(job: Job) {
@@ -198,22 +321,33 @@ export class StagedSync {
 
   private async finish(job: Job, phase: 'complete' | 'failed' | 'cancelled', error?: string) {
     job.phase = phase; job.error = error; job.cleanupPending = true; job.userinfo = null;
-    await this.storage.put({ [JOB_KEY]: job });
+    const current = readHistory(await this.storage.get<unknown>(HISTORY_KEY));
+    const history = appendHistory(current, historyEntry(job, this.clock()));
+    await this.storage.put({ [JOB_KEY]: job, [HISTORY_KEY]: history });
     await this.cleanup(job);
     job.cleanupPending = false;
     await this.storage.put({ [JOB_KEY]: job });
   }
 
-  async cancel() {
-    const job = await this.load();
-    if (job && !terminal(job)) await this.finish(job, 'cancelled');
-    return this.status();
+  cancel() {
+    return this.serialize(() => this.cancelUnlocked());
   }
 
-  async advance(env: Env): Promise<{ active: boolean; nextAt: number | null; changed: boolean }> {
+  private async cancelUnlocked() {
+    const job = await this.load();
+    if (job && !terminal(job)) await this.finish(job, 'cancelled');
+    return this.statusUnlocked();
+  }
+
+  advance(env: Env): Promise<{ active: boolean; nextAt: number | null; changed: boolean }> {
+    return this.serialize(() => this.advanceUnlocked(env));
+  }
+
+  private async advanceUnlocked(env: Env): Promise<{ active: boolean; nextAt: number | null; changed: boolean }> {
     const job = await this.load(), nowMs = this.clock();
     if (!job) return { active: false, nextAt: null, changed: false };
     if (terminal(job)) {
+      await this.recordHistory(job);
       if (job.cleanupPending) { await this.cleanup(job); job.cleanupPending = false; await this.storage.put({ [JOB_KEY]: job }); }
       return { active: false, nextAt: null, changed: false };
     }
