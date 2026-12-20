@@ -97,7 +97,7 @@ function showAuthMask(setup = false) {
   globalThis.SubHubPanelAccessibility?.clear();
   globalThis.SubHubMobileUX?.cancel();
   const authOrigin = typeof document === 'undefined' ? null : document.activeElement;
-  // Invalidate in-flight responses before clearing the previous account's data.
+  // Invalidate requests before clearing account data.
   authEpoch++;
   globalThis.SubHubImportTemplates?.clear();
   globalThis.SubHubSettingsBrowser?.clear();
@@ -3637,7 +3637,7 @@ globalThis.SubHubPanelDeferredAssets?.register('performanceBudget', parent => {
   globalThis.SubHubPanelPerformanceBudget?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('subHealth', parent => {
-  globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs,
+  globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getUser: () => state.me.id, getSubs: () => state.subs,
     updateSource: (id, patch) => post('/api/subs/update', { id, ...patch }),
     onBatchUpdated: async () => { await loadSubs(true); await refreshSummary(); } });
   globalThis.SubHubPanelSubHealth?.mount(parent);

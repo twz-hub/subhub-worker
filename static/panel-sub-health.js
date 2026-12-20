@@ -3,7 +3,11 @@
 (() => {
   const DAY = 86400000;
   const MAX_DATE = 8640000000000000;
+  const TREND_STORAGE_PREFIX = 'subhub_panel_sub_health_trend_v1:';
+  const TREND_SAMPLE_LIMIT = 12;
+  const TREND_ARCHIVE_LIMIT = 2048;
   let dependencies = {}, root = null, body = null, selectedSources = new Set(), batchBusy = false, batchMessage = '';
+  let trendOwner = null, trendEpoch = null, trendRaw = null, trendSamples = [], trendLoaded = false, trendIssue = '';
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
@@ -14,6 +18,114 @@
     if (className) element.className = className;
     return element;
   };
+  function currentTrendOwner() {
+    const value = dependencies.getUser?.();
+    if (typeof value === 'string' && value.length > 0 && value.length <= 128 && value.trim() === value && !/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+      try { encodeURIComponent(value); return value; } catch { return null; }
+    }
+    if (Number.isSafeInteger(value) && value > 0) return String(value);
+    return null;
+  }
+  function trendStorage() {
+    try {
+      const storage = globalThis.localStorage;
+      return storage && typeof storage.getItem === 'function' && typeof storage.setItem === 'function' ? storage : null;
+    } catch { return null; }
+  }
+  function normalizeTrendArchive(value) {
+    if (!record(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, 'version') || !Object.hasOwn(value, 'samples') ||
+      value.version !== 1 || !Array.isArray(value.samples) || value.samples.length > TREND_SAMPLE_LIMIT) return null;
+    let previousAt = -1;
+    const samples = [];
+    for (const sample of value.samples) {
+      if (!record(sample) || Object.keys(sample).length !== 4 || !Object.hasOwn(sample, 'at') || !Object.hasOwn(sample, 'score') ||
+        !Object.hasOwn(sample, 'rated') || !Object.hasOwn(sample, 'total') || !integer(sample.at) || sample.at > Date.now() + 60000 || sample.at > MAX_DATE ||
+        sample.at <= previousAt || !integer(sample.rated) || sample.rated > 100 || !integer(sample.total) || sample.total > 100 || sample.rated > sample.total ||
+        !(sample.score === null || integer(sample.score) && sample.score <= 100) || (sample.score === null) !== (sample.rated === 0)) return null;
+      previousAt = sample.at;
+      samples.push({ at: sample.at, score: sample.score, rated: sample.rated, total: sample.total });
+    }
+    return { version: 1, samples };
+  }
+  function resetTrendArchive() {
+    trendOwner = trendEpoch = trendRaw = null;
+    trendSamples = [];
+    trendLoaded = false;
+    trendIssue = '';
+  }
+  function loadTrendArchive() {
+    if (dependencies.authorized?.() !== true) { resetTrendArchive(); return false; }
+    const nextOwner = currentTrendOwner();
+    if (!nextOwner) { resetTrendArchive(); trendIssue = 'owner'; return false; }
+    const nextEpoch = dependencies.epoch?.();
+    if (trendOwner !== nextOwner || trendEpoch !== nextEpoch) {
+      resetTrendArchive();
+      trendOwner = nextOwner;
+      trendEpoch = nextEpoch;
+    }
+    const storage = trendStorage();
+    if (!storage) { trendIssue = 'unavailable'; return false; }
+    let raw;
+    try { raw = storage.getItem(TREND_STORAGE_PREFIX + encodeURIComponent(trendOwner)); }
+    catch { trendIssue = 'unavailable'; return false; }
+    if (trendLoaded && raw === trendRaw) return trendIssue === '';
+    trendRaw = raw;
+    trendLoaded = true;
+    trendSamples = [];
+    trendIssue = '';
+    if (raw === null) return true;
+    if (typeof raw !== 'string' || raw.length > TREND_ARCHIVE_LIMIT) { trendIssue = 'damaged'; return false; }
+    try {
+      const normalized = normalizeTrendArchive(JSON.parse(raw));
+      if (!normalized) { trendIssue = 'damaged'; return false; }
+      trendSamples = normalized.samples;
+      return true;
+    } catch { trendIssue = 'damaged'; return false; }
+  }
+  function saveTrendSample(subscriptions, now = Date.now()) {
+    if (dependencies.authorized?.() !== true || !currentTrendOwner()) return { ok: false, reason: 'owner' };
+    const nextOwner = currentTrendOwner(), nextEpoch = dependencies.epoch?.();
+    if (trendLoaded && trendOwner === nextOwner && trendEpoch === nextEpoch) {
+      const existingStorage = trendStorage();
+      try {
+        if (existingStorage?.getItem(TREND_STORAGE_PREFIX + encodeURIComponent(nextOwner)) !== trendRaw) {
+          loadTrendArchive();
+          return { ok: false, reason: 'conflict' };
+        }
+      } catch { trendIssue = 'unavailable'; return { ok: false, reason: 'unavailable' }; }
+    }
+    if (!loadTrendArchive()) return { ok: false, reason: trendIssue || 'unavailable' };
+    const storage = trendStorage();
+    if (!storage) { trendIssue = 'unavailable'; return { ok: false, reason: 'unavailable' }; }
+    const key = TREND_STORAGE_PREFIX + encodeURIComponent(trendOwner);
+    let currentRaw;
+    try { currentRaw = storage.getItem(key); }
+    catch { trendIssue = 'unavailable'; return { ok: false, reason: 'unavailable' }; }
+    if (currentRaw !== trendRaw) {
+      loadTrendArchive();
+      return { ok: false, reason: 'conflict' };
+    }
+    if (!integer(now) || now > Date.now() + 60000 || now > MAX_DATE) return { ok: false, reason: 'clock' };
+    const previous = trendSamples.at(-1);
+    if (previous && now <= previous.at) return { ok: false, reason: 'clock' };
+    const data = aggregate(Array.isArray(subscriptions) ? subscriptions : [], now);
+    const sample = { at: now, score: data.average, rated: data.rated, total: data.total };
+    const samples = [...trendSamples, sample].slice(-TREND_SAMPLE_LIMIT);
+    const serialized = JSON.stringify({ version: 1, samples });
+    if (serialized.length > TREND_ARCHIVE_LIMIT) return { ok: false, reason: 'size' };
+    try {
+      storage.setItem(key, serialized);
+      if (storage.getItem(key) !== serialized) {
+        loadTrendArchive();
+        return { ok: false, reason: 'conflict' };
+      }
+    } catch { trendIssue = 'unavailable'; return { ok: false, reason: 'unavailable' }; }
+    trendRaw = serialized;
+    trendSamples = samples;
+    trendLoaded = true;
+    trendIssue = '';
+    return { ok: true, sample };
+  }
   function timestamp(value, clock) {
     if (typeof value !== 'string' || !value.trim() || value.length > 64) return null;
     const normalized = value.trim().replace(' ', 'T');
@@ -58,6 +170,7 @@
   };
   function clear() {
     selectedSources.clear(); batchBusy = false; batchMessage = '';
+    resetTrendArchive();
     body?.replaceChildren();
     if (root) root.hidden = true;
   }
@@ -80,23 +193,68 @@
   function renderTrend(subscriptions, parent) {
     const section = create('section', undefined, 'panel-sub-health-trend');
     const heading = create('h3', text('健康趋势与异常', 'Health trend and anomalies')); heading.id = 'subHealthTrendTitle'; section.setAttribute('aria-labelledby', heading.id); section.appendChild(heading);
-    const chart = create('div', undefined, 'panel-sub-health-trend-chart'); chart.setAttribute('role', 'img'); chart.setAttribute('aria-label', text('近 7 天来源健康证据变化', 'Seven-day evidence trend'));
-    const points = [];
-    for (let day = 6; day >= 0; day--) {
-      const values = subscriptions.map(item => {
-        const stamp = timestamp(item?.last_sync, Date.now()); if (stamp === null) return null;
-        const age = Math.max(0, (Date.now() - stamp) / DAY); return Math.max(0, 100 - Math.round(age * 12));
-      }).filter(value => value !== null);
-      points.push(values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null);
+    section.appendChild(create('p', text('趋势只来自你手动保存的本机评分快照，不是连续监控；不会回填过去。每个账号最多保留 12 个时间点。', 'Trend points come only from health-score snapshots you manually save on this device. This is not continuous monitoring and never backfills the past. Up to 12 samples per account.')));
+    const chart = create('div', undefined, 'panel-sub-health-trend-chart'); chart.setAttribute('role', 'group'); chart.setAttribute('aria-label', text('本机手动健康证据采样', 'Manual local evidence samples'));
+    const detail = create('p', '', 'panel-sub-health-trend-detail'); detail.id = 'subHealthTrendDetail'; detail.setAttribute('role', 'status'); detail.setAttribute('aria-live', 'polite'); detail.setAttribute('aria-atomic', 'true');
+    const feedback = create('p', '', 'panel-sub-health-trend-feedback'); feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite'); feedback.setAttribute('aria-atomic', 'true');
+    const capture = create('button', text('记录当前证据点', 'Record current evidence sample'), 'btn btn-ghost panel-sub-health-trend-capture'); capture.type = 'button'; capture.setAttribute('aria-describedby', detail.id);
+    const formatTime = value => new Date(value).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+    const canCapture = () => dependencies.authorized?.() === true && !!currentTrendOwner() && trendIssue === '';
+    function drawSamples() {
+      chart.replaceChildren();
+      if (trendIssue) {
+        const message = trendIssue === 'damaged'
+          ? text('存档无法验证；为保护原内容，趋势只读且不接受新采样。', 'The archive could not be validated. The trend is read-only and no samples can be added to protect the original data.')
+          : trendIssue === 'unavailable' ? text('本机存储当前不可用，无法读取或保存采样。', 'Local storage is unavailable; samples cannot be read or saved.')
+            : text('当前账号不可用，未读取其他账号趋势。', 'The current account is unavailable; no other account trend was read.');
+        chart.appendChild(create('p', message));
+      } else if (!trendSamples.length) {
+        chart.appendChild(create('p', text('尚无本机手动采样记录。记录第一个点作为基线；系统不会倒推或补造过去数据。', 'No manual local samples yet. Record the first point as a baseline; past data is never backfilled or invented.')));
+      } else if (trendSamples.length === 1) {
+        chart.appendChild(create('p', text('当前只有一个真实采样点，作为基线；之后再次记录才可比较变化。', 'There is one real sample, shown as a baseline. Record again later to compare change.')));
+      }
+      trendSamples.forEach((sample, index) => {
+        const previous = trendSamples[index - 1];
+        const delta = previous && sample.score !== null && previous.score !== null ? sample.score - previous.score : null;
+        const value = sample.score === null ? text('无评分', 'unrated') : sample.score + text(' 分', ' points');
+        const button = create('button', formatTime(sample.at) + ' · ' + value, 'panel-sub-health-trend-sample'); button.type = 'button';
+        button.setAttribute('data-sample-index', String(index)); button.setAttribute('aria-pressed', 'false');
+        const change = delta === null ? '' : text(`，较前次 ${delta > 0 ? '+' : ''}${delta} 分`, `, ${delta > 0 ? '+' : ''}${delta} points from previous`);
+        button.setAttribute('aria-label', formatTime(sample.at) + ' · ' + value + change);
+        button.addEventListener('click', () => {
+          chart.querySelectorAll?.('[aria-pressed="true"]')?.forEach(item => item.setAttribute('aria-pressed', 'false'));
+          button.setAttribute('aria-pressed', 'true');
+          const comparison = previous && delta !== null
+            ? text(`较前次 ${delta > 0 ? '+' : ''}${delta} 分。`, `${delta > 0 ? '+' : ''}${delta} points from the previous sample.`)
+            : previous ? text('与前次不可比较：至少一个采样点缺少有效评分。', 'Not comparable with the previous sample: at least one point has no valid score.')
+              : text('这是基线采样，没有更早记录可比较。', 'This is the baseline sample; there is no earlier point to compare.');
+          detail.textContent = text(`${formatTime(sample.at)} · 平均 ${value} · 已评分 ${sample.rated}/${sample.total} 个来源。${comparison}`, `${formatTime(sample.at)} · Average ${value} · ${sample.rated}/${sample.total} sources rated. ${comparison}`);
+        });
+        chart.appendChild(button);
+      });
+      if (!trendSamples.length) detail.textContent = trendIssue
+        ? text('没有可展示的有效本机趋势点。', 'No valid local trend points are available.')
+        : text('选择“记录当前证据点”保存一个本机基线。', 'Choose “Record current evidence sample” to save a local baseline.');
+      capture.disabled = !canCapture();
     }
-    points.forEach((value, index) => {
-      const bar = create('button', undefined, 'panel-sub-health-trend-bar'); bar.type = 'button'; bar.style = {}; bar.style.height = (value === null ? 4 : Math.max(4, value)) + '%';
-      if (bar.dataset) bar.dataset.day = String(index); bar.setAttribute('aria-label', text('第 ' + (index + 1) + ' 天：' + (value === null ? '无数据' : value + ' 分'), 'Day ' + (index + 1) + ': ' + (value === null ? 'no data' : value + ' points')));
-      bar.addEventListener('click', () => { section.querySelectorAll?.('[aria-pressed="true"]')?.forEach(item => item.setAttribute('aria-pressed', 'false')); bar.setAttribute('aria-pressed', 'true'); detail.textContent = value === null ? text('该日没有有效证据。', 'No valid evidence for this day.') : text('该日平均证据分为 ' + value + '。', 'Average evidence score for this day: ' + value + '.'); });
-      chart.appendChild(bar);
+    capture.addEventListener('click', () => {
+      const result = saveTrendSample(dependencies.getSubs?.(), Date.now());
+      const messages = {
+        owner: text('当前账号不可用；未保存采样。', 'Current account is unavailable; no sample was saved.'),
+        unavailable: text('本机存储不可用；未保存采样。', 'Local storage is unavailable; no sample was saved.'),
+        damaged: text('本机趋势存档损坏或超限，已保留原内容并禁用写入。', 'The local trend archive is damaged or over its limit. It was preserved and writes are disabled.'),
+        conflict: text('本机趋势存档已在其他标签页更改；已载入新版本，本次未覆盖。请再次确认后记录。', 'The local trend archive changed in another tab. The latest version is loaded and was not overwritten; review it before recording again.'),
+        clock: text('采样时钟没有晚于上一个记录；请稍后重试。', 'The sample clock is not later than the previous record; try again later.'),
+        size: text('本机存档已达到安全容量；未覆盖旧记录。', 'The local archive reached its safety limit; older records were not overwritten.'),
+      };
+      feedback.textContent = result.ok
+        ? text('已保存本机采样点（', 'Saved local sample (') + formatTime(result.sample.at) + text('）。不代表连续监控。', '). This is not continuous monitoring.')
+        : messages[result.reason] || text('未能保存采样。', 'The sample could not be saved.');
+      drawSamples();
+      capture.focus?.({ preventScroll: true });
     });
-    section.appendChild(chart);
-    const detail = create('p', text('选择柱状图查看某日摘要。', 'Select a bar for a daily summary.'), 'panel-sub-health-trend-detail'); detail.setAttribute('role', 'status'); detail.setAttribute('aria-live', 'polite'); section.appendChild(detail);
+    drawSamples();
+    section.appendChild(chart); section.appendChild(detail); section.appendChild(capture); section.appendChild(feedback);
     const anomalies = subscriptions.filter(item => item?.last_attempt && item?.last_sync && timestamp(item.last_attempt, Date.now()) > timestamp(item.last_sync, Date.now()));
     if (anomalies.length) {
       const drill = create('details', undefined, 'panel-sub-health-anomalies'); const summary = create('summary', text('异常下钻（' + anomalies.length + '）', 'Drill into anomalies (' + anomalies.length + ')')); drill.appendChild(summary);
@@ -234,6 +392,7 @@
     body.appendChild(cards);
     body.appendChild(renderScoreDrilldown(data.sources, cards));
     renderExpiryCalendar(data.sources, body);
+    loadTrendArchive();
     renderTrend(subscriptions, body);
     const trend = create('a', text('查看健康趋势', 'View health trends'), 'btn btn-ghost panel-sub-health-trend-link');
     trend.href = '#healthTrendsMount';
@@ -249,5 +408,5 @@
     root.setAttribute('aria-label', text('订阅证据评分', 'Subscription evidence scores'));
     body = create('div'); root.appendChild(body); parent.appendChild(root); update(); return root;
   }
-  window.SubHubPanelSubHealth = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, aggregate, mount, update, clear });
+  window.SubHubPanelSubHealth = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, aggregate, normalizeTrendArchive, saveTrendSample, mount, update, clear });
 })();

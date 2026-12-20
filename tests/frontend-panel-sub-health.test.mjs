@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-sub-health.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../static/panel-sub-health.css', import.meta.url), 'utf8');
 class Element {
   children = []; attributes = {}; handlers = {}; hidden = false; content = ''; checked = false; disabled = false;
   constructor(tag) { this.tag = tag; }
@@ -16,15 +17,22 @@ class Element {
   focus() { this.focused = true; }
   remove() {}
 }
-function fixture(subs = [], updateSource) {
+function fixture(subs = [], updateSource, options = {}) {
   const window = {}, context = { window, document: { createElement: tag => new Element(tag) },
     fetch() { assert.fail('no network'); }, localStorage: { getItem() { assert.fail('no storage'); }, setItem() { assert.fail('no storage'); } } };
   runInNewContext(script, context);
   const api = window.SubHubPanelSubHealth;
-  let authorized = true;
-  api.bind({ authorized: () => authorized, epoch: () => 1, getSubs: () => subs, updateSource });
+  const stored = new Map();
+  let authorized = true, epoch = 1, user = options.user || 'admin-1';
+  const localStorage = {
+    getItem(key) { if (options.blocked) throw new Error('blocked'); return stored.get(key) ?? null; },
+    setItem(key, value) { if (options.blocked) throw new Error('blocked'); stored.set(key, String(value)); },
+  };
+  context.localStorage = localStorage;
+  api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => user, getSubs: () => subs, updateSource });
   const root = api.mount(new Element('main'));
-  return { api, root, context, logout() { authorized = false; api.update(); } };
+  return { api, root, context, storage: stored, localStorage, logout() { authorized = false; epoch++; api.update(); },
+    setUser(value) { user = value; epoch++; api.update(); }, setSubs(value) { subs = value; api.update(); } };
 }
 const DAY = 86400000, clock = Date.parse('2026-12-12T00:00:00Z');
 const iso = offset => new Date(clock - offset).toISOString();
@@ -122,4 +130,102 @@ test('render supports English, native disclosures and clears private snapshots o
   view.logout();
   assert.equal(view.root.hidden, true);
   assert.equal(view.root.textContent, '');
+});
+
+test('health trend stores only explicit account-scoped samples and compares real points', () => {
+  const view = fixture([complete]);
+  const key = 'subhub_panel_sub_health_trend_v1:admin-1';
+  assert.equal(view.storage.has(key), false);
+  const firstAt = Date.parse('2026-12-12T00:00:00Z');
+  const first = view.api.saveTrendSample([complete], firstAt);
+  assert.deepEqual(JSON.parse(JSON.stringify(first)), { ok: true, sample: { at: firstAt, score: 100, rated: 1, total: 1 } });
+  view.api.update();
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const points = () => descendants(view.root).filter(item => item.attributes['data-sample-index'] !== undefined);
+  assert.equal(points().length, 1);
+  assert.match(view.root.textContent, /只有一个真实采样点/);
+  const secondAt = firstAt + DAY;
+  const stale = { ...complete, last_sync: new Date(secondAt - 8 * DAY).toISOString(), traffic_updated: new Date(secondAt).toISOString() };
+  view.api.saveTrendSample([stale], secondAt);
+  view.api.update();
+  assert.equal(points().length, 2);
+  assert.match(points()[1].attributes['aria-label'], /较前次 -35 分/);
+  points()[1].handlers.click();
+  assert.match(descendants(view.root).find(item => item.className === 'panel-sub-health-trend-detail').textContent, /较前次 -35 分/);
+  assert.deepEqual(Object.keys(JSON.parse(view.storage.get(key))).sort(), ['samples', 'version']);
+  assert.doesNotMatch(view.storage.get(key), /admin-1|SECRET|Alpha|https?:/);
+  assert.equal(view.api.saveTrendSample([complete], secondAt).reason, 'clock');
+  view.setUser('admin-2');
+  assert.doesNotMatch(view.root.textContent, /2026-12-12/);
+  assert.equal(view.api.saveTrendSample([complete], secondAt + DAY).ok, true);
+  assert.ok(view.storage.has('subhub_panel_sub_health_trend_v1:admin-1'));
+  assert.ok(view.storage.has('subhub_panel_sub_health_trend_v1:admin-2'));
+  view.setUser('admin-1');
+  assert.equal(points().length, 2);
+  view.logout();
+  assert.equal(view.root.hidden, true);
+  assert.equal(view.root.textContent, '');
+});
+
+test('health trend keeps missing scores unknown and bounds retained samples', () => {
+  const view = fixture();
+  const firstAt = Date.parse('2026-12-12T00:00:00Z');
+  assert.equal(view.api.saveTrendSample([{ created_at: iso(0) }], firstAt).sample.score, null);
+  assert.equal(view.api.saveTrendSample([complete], firstAt + 1).sample.score, 100);
+  for (let index = 2; index < 15; index++) view.api.saveTrendSample([complete], firstAt + index * 1000);
+  const archive = JSON.parse(view.storage.get('subhub_panel_sub_health_trend_v1:admin-1'));
+  assert.equal(archive.samples.length, 12);
+  assert.equal(archive.samples[0].at, firstAt + 3000);
+  assert.equal(archive.samples.some(item => item.score === null), false);
+  assert.equal(view.api.normalizeTrendArchive({ version: 1, samples: [{ at: firstAt, score: 0, rated: 0, total: 1 }] }), null);
+  assert.equal(view.api.normalizeTrendArchive({ version: 1, samples: Array(13).fill({ at: firstAt, score: 100, rated: 1, total: 1 }) }), null);
+  assert.equal(view.api.saveTrendSample([complete], Date.now() + 120000).reason, 'clock');
+});
+
+test('damaged or concurrently changed trend archives are never overwritten', () => {
+  const view = fixture([complete]);
+  const key = 'subhub_panel_sub_health_trend_v1:admin-1';
+  const corrupted = '{"version":1,"samples":[{"at":1,"score":101,"rated":1,"total":1}]}';
+  view.localStorage.setItem(key, corrupted);
+  view.api.update();
+  assert.equal(view.api.saveTrendSample([complete], Date.parse('2026-12-12T00:00:00Z')).reason, 'damaged');
+  assert.equal(view.storage.get(key), corrupted);
+  const oversized = 'x'.repeat(2049);
+  view.localStorage.setItem(key, oversized);
+  view.api.update();
+  assert.equal(view.api.saveTrendSample([complete], Date.parse('2026-12-12T00:01:00Z')).reason, 'damaged');
+  assert.equal(view.storage.get(key), oversized);
+  view.storage.delete(key);
+  view.api.update();
+  view.api.saveTrendSample([complete], Date.parse('2026-12-12T00:00:00Z'));
+  const external = JSON.stringify({ version: 1, samples: [{ at: Date.parse('2026-12-11T00:00:00Z'), score: 50, rated: 1, total: 1 }] });
+  view.localStorage.setItem(key, external);
+  assert.equal(view.api.saveTrendSample([complete], Date.parse('2026-12-13T00:00:00Z')).reason, 'conflict');
+  assert.equal(view.storage.get(key), external);
+});
+
+test('trend capture is an explicit keyboard reachable action with polite state', () => {
+  const view = fixture([complete]);
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const capture = descendants(view.root).find(item => item.className === 'btn btn-ghost panel-sub-health-trend-capture');
+  assert.ok(capture);
+  assert.equal(capture.disabled, false);
+  assert.equal(capture.attributes['aria-describedby'], 'subHealthTrendDetail');
+  capture.handlers.click();
+  assert.equal(view.storage.has('subhub_panel_sub_health_trend_v1:admin-1'), true);
+  assert.equal(capture.focused, true);
+  assert.match(descendants(view.root).find(item => item.className === 'panel-sub-health-trend-feedback').textContent, /不代表连续监控/);
+  assert.match(view.root.textContent, /UTC ·/);
+});
+
+test('trend storage failures fail closed and sample controls stay usable on narrow screens', () => {
+  const blocked = fixture([complete], undefined, { blocked: true });
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const button = descendants(blocked.root).find(item => item.className === 'btn btn-ghost panel-sub-health-trend-capture');
+  assert.equal(button.disabled, true);
+  assert.equal(blocked.api.saveTrendSample([complete], Date.now()).reason, 'unavailable');
+  assert.match(blocked.root.textContent, /本机存储当前不可用/);
+  assert.match(css, /overflow-x: auto/);
+  assert.match(css, /min-height: 44px/);
+  assert.match(css, /:focus-visible/);
 });
