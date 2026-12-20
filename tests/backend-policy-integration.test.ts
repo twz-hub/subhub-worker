@@ -13,7 +13,7 @@ import { DAY_MS } from '../src/free-policy';
 import { allocateProbes, normalizeProbeFairness, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
 import { createSchedulerState } from '../src/scheduler';
 import { recordHealthAlertInboxEvaluation } from '../src/health-alert-inbox';
-import type { Env } from '../src/types';
+import type { Context, Env } from '../src/types';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -78,6 +78,9 @@ function fixture(context: TestContext) {
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) :
       new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
+    list: async ({ prefix, limit }: { prefix?: string; limit?: number } = {}) => new Map([...stored.entries()]
+      .filter(([key]) => !prefix || key.startsWith(prefix)).sort(([left], [right]) => left.localeCompare(right))
+      .slice(0, limit).map(([key, value]) => [key, structuredClone(value)])),
     put: async (values: Record<string, unknown>) => {
       if (rejectRollbackAuditWrite && values['config-rollback-audit']) {
         rejectRollbackAuditWrite = false;
@@ -115,6 +118,9 @@ function fixture(context: TestContext) {
       const writes = new Map<string, unknown>(), removals = new Set<string>();
       const result = await work({
         get: async (key: string) => structuredClone(stored.get(key)),
+        list: async ({ prefix, limit }: { prefix?: string; limit?: number } = {}) => new Map([...stored.entries()]
+          .filter(([key]) => !prefix || key.startsWith(prefix)).sort(([left], [right]) => left.localeCompare(right))
+          .slice(0, limit).map(([key, value]) => [key, structuredClone(value)])),
         delete: async (keys: string[]) => { for (const key of keys) removals.add(key); },
         put: async (values: Record<string, unknown>) => {
           for (const [key, value] of Object.entries(values)) writes.set(key, structuredClone(value));
@@ -2409,6 +2415,9 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   const view = fixture(context);
   assert.equal((await view.call('/api/backups/recovery-drill', undefined, { action: 'create', plan: { version: 1 } })).status, 401);
   assert.equal((await view.call('/api/backups/recovery-drill', 'reader', { action: 'create', plan: { version: 1 } })).status, 403);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId: 123, plan: { version: 1 },
+  })).status, 400);
   const created = await (await view.call('/api/v1/backups/recovery-drill', 'admin', {
     action: 'create', requestId: '11111111-1111-4111-8111-111111111111', plan: { version: 1, failAt: 'business_restore' },
   })).json() as any;
@@ -2446,7 +2455,213 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   const afterRestart = await (await view.call(queryPath, 'admin')).json() as any;
   assert.equal(afterRestart.phase, 'failed');
   assert.equal(afterRestart.errorCode, 'STEP_FAILED');
+  assert.deepEqual(afterRestart.timeline.events.map((event: any) => event.action), [
+    'created', 'confirmed', 'step_succeeded', 'step_succeeded', 'step_succeeded', 'step_failed',
+  ]);
   assert.equal((await view.call(queryPath + '&extra=1', 'admin')).status, 400);
+});
+
+test('recovery drill API replays the expected step cursor without advancing twice', async context => {
+  const view = fixture(context);
+  const created = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, checks: ['backup_integrity'] },
+  })).json() as any;
+  assert.equal((await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'confirm', id: created.id, confirmed: true,
+  })).status, 200);
+
+  const firstResponse = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 0,
+  });
+  assert.equal(firstResponse.status, 200);
+  const first = await firstResponse.json() as any;
+  const retryResponse = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 0,
+  });
+  assert.equal(retryResponse.status, 200);
+  assert.deepEqual(await retryResponse.json(), first);
+
+  const future = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 2,
+  });
+  assert.equal(future.status, 409);
+  const next = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 1,
+  });
+  assert.equal(next.status, 200);
+  assert.equal((await next.json() as any).phase, 'completed');
+  const stale = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: created.id, expectedNextStep: 0,
+  });
+  assert.equal(stale.status, 409);
+});
+
+test('recovery drill timeline export enforces admin access, stable projections and integrity headers', async context => {
+  const view = fixture(context);
+  const id = '00000000-0000-4000-8000-000000000099';
+  assert.equal((await view.call(`/api/backups/recovery-drill/events?id=${id}`)).status, 401);
+  assert.equal((await view.call(`/api/backups/recovery-drill/events?id=${id}`, 'reader')).status, 403);
+  for (const query of [`id=${id}&id=${id}`, `id=${id}&format=xml`, `id=${id}&private=1`, 'format=json']) {
+    assert.equal((await view.call(`/api/backups/recovery-drill/events?${query}`, 'admin')).status, 400, query);
+  }
+
+  const created = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, checks: ['archive_authentication'] },
+  })).json() as any;
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'confirm', id: created.id, confirmed: true });
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id });
+
+  const jsonResponse = await view.call(`/api/backups/recovery-drill/events?id=${created.id}`, 'admin');
+  assert.equal(jsonResponse.status, 200);
+  assert.match(jsonResponse.headers.get('Content-Type') ?? '', /^application\/json; charset=utf-8/);
+  assert.match(jsonResponse.headers.get('Content-Disposition') ?? '', /^attachment; filename="recovery-drill-/);
+  const jsonText = await jsonResponse.text();
+  const report = JSON.parse(jsonText);
+  assert.equal(report.completeness, 'complete');
+  assert.equal(report.eventCount, 3);
+  assert.deepEqual(report.events.map((event: any) => event.action), ['created', 'confirmed', 'step_succeeded']);
+  assert.equal(jsonResponse.headers.get('X-Subhub-Recovery-Drill-Timeline-SHA256'),
+    createHash('sha256').update(jsonText, 'utf8').digest('hex'));
+  assert.equal(jsonResponse.headers.get('X-Subhub-Recovery-Drill-Timeline-Bytes'), String(Buffer.byteLength(jsonText, 'utf8')));
+  assert.doesNotMatch(jsonText, /PRIVATE_SOURCE_NAME|PRIVATE_PASSWORD|source\.private\.invalid/);
+
+  const ndjsonResponse = await view.call(`/api/v1/backups/recovery-drill/events?id=${created.id}&format=ndjson`, 'admin');
+  assert.equal(ndjsonResponse.status, 200);
+  assert.match(ndjsonResponse.headers.get('Content-Type') ?? '', /^application\/x-ndjson; charset=utf-8/);
+  const ndjsonRows = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjsonRows[0].type, 'summary');
+  assert.equal(ndjsonRows[0].eventCount, report.eventCount);
+  assert.deepEqual(ndjsonRows.slice(1).map((event: any) => [event.sequence, event.action]),
+    report.events.map((event: any) => [event.sequence, event.action]));
+
+  const csvResponse = await view.call(`/api/backups/recovery-drill/events?id=${created.id}&format=csv`, 'admin');
+  assert.equal(csvResponse.status, 200);
+  assert.match(csvResponse.headers.get('Content-Type') ?? '', /^text\/csv; charset=utf-8/);
+  const csvRows = (await csvResponse.text()).trimEnd().split('\r\n');
+  assert.equal(csvRows[0], '"recordType","version","scope","drillId","currentPhase","completeness","eventCount","sequence","at","action","phase","stepId","rollbackPoint"');
+  assert.equal(csvRows.length, report.eventCount + 2);
+  assert.equal(csvRows[1].split(',')[6], '"3"');
+  assert.ok(csvRows.slice(2).every(row => row.split(',')[6] === '"3"'));
+  assert.equal((await view.call(`/api/backups/recovery-drill/events?id=${id}&format=json`, 'admin')).status, 404);
+  await view.waitForAudit();
+  const audit = await (await view.call('/api/audit?action=GET%20%2Fapi%2Fbackups%2Frecovery-drill%2Fevents', 'admin')).json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.status === 200));
+  assert.ok(audit.entries.some((entry: any) => entry.status === 404));
+
+  const key = `recovery-drill:${created.id}`;
+  const corrupt = structuredClone(view.stored.get(key)) as any;
+  corrupt.timeline.events[0].sequence = 2;
+  view.stored.set(key, corrupt);
+  view.restart();
+  const before = structuredClone(view.stored.get(key));
+  const damaged = await view.call(`/api/backups/recovery-drill/events?id=${created.id}`, 'admin');
+  assert.equal(damaged.status, 503, await damaged.clone().text());
+  assert.deepEqual(view.stored.get(key), before);
+});
+
+test('recovery drill timeline downloads keep legacy history partial after restart and first mutation', async context => {
+  const view = fixture(context);
+  const created = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, checks: ['archive_authentication'] },
+  })).json() as any;
+  const key = `recovery-drill:${created.id}`;
+  const legacy = structuredClone(view.stored.get(key)) as any;
+  delete legacy.timeline;
+  view.stored.set(key, legacy);
+  view.restart();
+  const eventsPath = `/api/backups/recovery-drill/events?id=${created.id}`;
+  const original = await (await view.call(eventsPath, 'admin')).json() as any;
+  assert.equal(original.completeness, 'partial');
+  assert.equal(original.eventCount, 0);
+  assert.deepEqual(original.events, []);
+  assert.deepEqual(view.stored.get(key), legacy);
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'confirm', id: created.id, confirmed: true });
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id });
+  view.restart();
+  const resumed = await (await view.call(eventsPath, 'admin')).json() as any;
+  assert.equal(resumed.completeness, 'partial');
+  assert.deepEqual(resumed.events.map((event: any) => event.action), ['confirmed', 'step_succeeded']);
+});
+
+test('recovery drill timeline download fails closed when the coordinator capability is unavailable', async () => {
+  const { apiRoutes } = await import('../src/api');
+  const url = new URL('https://backend-policy.example.invalid/api/backups/recovery-drill/events?id=00000000-0000-4000-8000-000000000099');
+  for (const cloud of [undefined, {}]) {
+    const ctx = { request: new Request(url), url, data: {},
+      env: { CLOUD: cloud, DB: { prepare() { throw new Error('UNEXPECTED_DATABASE_ACCESS'); } } },
+      session: { id: 'admin', username: 'admin', role: 'admin', version: 'v1' } } as unknown as Context;
+    const response = await apiRoutes['GET /api/backups/recovery-drill/events'](ctx);
+    assert.equal(response.status, 503);
+  }
+});
+
+test('recovery drill API lists retained runs after restart with phase filters and stable cursors', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/backups/recovery-drill')).status, 401);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'reader')).status, 403);
+  const create = async (checks: string[]) => await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, checks },
+  })).json() as any;
+  const first = await create(['archive_authentication']);
+  const second = await create(['backup_integrity']);
+  await view.call('/api/backups/recovery-drill', 'admin', { action: 'confirm', id: second.id, confirmed: true });
+  const third = await create(['account_retention']);
+
+  const firstPageResponse = await view.call('/api/v1/backups/recovery-drill?limit=2', 'admin');
+  assert.equal(firstPageResponse.status, 200, await firstPageResponse.clone().text());
+  const firstPage = await firstPageResponse.json() as any;
+  assert.equal(firstPage.scope, 'retained_backup_recovery_drills');
+  assert.deepEqual(firstPage.entries.map((entry: any) => entry.id), [third.id, second.id]);
+  assert.equal(firstPage.total, 3);
+  assert.equal(firstPage.nextBefore, second.id);
+  const older = await (await view.call(`/api/backups/recovery-drill?before=${second.id}&limit=2`, 'admin')).json() as any;
+  assert.deepEqual(older.entries.map((entry: any) => entry.id), [first.id]);
+  assert.equal(older.nextBefore, null);
+  const ready = await (await view.call('/api/backups/recovery-drill?phase=ready', 'admin')).json() as any;
+  assert.deepEqual(ready.entries.map((entry: any) => entry.id), [second.id]);
+  const expiredCursor = await view.call('/api/backups/recovery-drill?before=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'admin');
+  assert.equal(expiredCursor.status, 409, await expiredCursor.clone().text());
+  for (const query of ['limit=0', 'limit=17', 'phase=private', 'limit=1&limit=2', `before=${first.id}&phase=ready&phase=failed`]) {
+    assert.equal((await view.call(`/api/backups/recovery-drill?${query}`, 'admin')).status, 400, query);
+  }
+  view.restart();
+  const afterRestart = await (await view.call('/api/backups/recovery-drill', 'admin')).json() as any;
+  assert.deepEqual(afterRestart.entries.map((entry: any) => entry.id), [third.id, second.id, first.id]);
+  assert.equal((await view.call('/api/backups/recovery-drill?id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'admin')).status, 404);
+
+  view.stored.set('recovery-drill:index', [first.id, first.id]);
+  view.restart();
+  const corruptIndex = await view.call('/api/backups/recovery-drill', 'admin');
+  assert.equal(corruptIndex.status, 503, await corruptIndex.clone().text());
+  view.stored.set('recovery-drill:index', [first.id, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb']);
+  view.restart();
+  const missingRecord = await view.call('/api/backups/recovery-drill', 'admin');
+  assert.equal(missingRecord.status, 503, await missingRecord.clone().text());
+
+  view.stored.set('recovery-drill:index', [first.id, second.id, third.id]);
+  view.restart();
+  const requestId = '00000000-0000-4000-8000-000000000099';
+  const idempotentRun = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId, plan: { version: 1, checks: ['archive_authentication'] },
+  })).json() as any;
+  view.stored.delete('recovery-drill:index');
+  view.restart();
+  const missingIndex = await view.call('/api/backups/recovery-drill', 'admin');
+  assert.equal(missingIndex.status, 503, await missingIndex.clone().text());
+  const damagedReplay = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId, plan: { version: 1, checks: ['archive_authentication'] },
+  });
+  assert.equal(damagedReplay.status, 503, await damagedReplay.clone().text());
+  const damagedConfirm = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'confirm', id: idempotentRun.id, confirmed: true,
+  });
+  assert.equal(damagedConfirm.status, 503, await damagedConfirm.clone().text());
+  const damagedAdvance = await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'advance', id: idempotentRun.id,
+  });
+  assert.equal(damagedAdvance.status, 503, await damagedAdvance.clone().text());
+  assert.equal(view.stored.has('recovery-drill:index'), false);
+  assert.ok(view.stored.has(`recovery-drill:${idempotentRun.id}`));
 });
 
 test('audit correlates pool evidence with scheduler and source observations without triggering a drill', async context => {
@@ -2501,6 +2716,138 @@ test('coordinator persists health alert inbox acknowledgements atomically across
     expectedStateRevision: stored.revision, expectedRevision: stored.entries[0].revision });
   assert.equal(corruptAction.status, 503);
   assert.equal((view.stored.get('health-alert-inbox') as any).entries[0].occurrences, -1);
+});
+
+test('health alert inbox export is admin-only, redacted, cursor-compatible and integrity-addressed', async context => {
+  const view = fixture(context);
+  const at = Date.now() - 2_000;
+  const state = recordHealthAlertInboxEvaluation(undefined, {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 2, ruleId: 'private-rule-id', nodeIds: ['PRIVATE_NODE'],
+      evidence: { password: 'PRIVATE_PASSWORD' } }], notifications: ['HEALTH_SUCCESS_RATE_LOW'],
+    evaluations: [{ ruleId: 'private-rule-id', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'opened' }],
+  }, at).state;
+  view.stored.set('health-alert-inbox', state);
+  view.restart();
+  const path = '/api/health/alerts/inbox/export';
+  assert.equal((await view.call(path)).status, 401);
+  assert.equal((await view.call(path, 'reader')).status, 403);
+  for (const query of ['format=xml', 'format=json&format=csv', 'private=1', 'limit=0', 'limit=101']) {
+    assert.equal((await view.call(`${path}?${query}`, 'admin')).status, 400, query);
+  }
+  const jsonResponse = await view.call(`${path}?format=json&limit=1`, 'admin');
+  assert.equal(jsonResponse.status, 200, await jsonResponse.clone().text());
+  assert.match(jsonResponse.headers.get('Content-Disposition') ?? '', /attachment; filename="health-alert-inbox\.json"/);
+  const jsonText = await jsonResponse.text();
+  const json = JSON.parse(jsonText);
+  assert.equal(json.scope, 'retained_health_alert_inbox_export');
+  assert.equal(json.entries.length, 1);
+  assert.equal(json.entries[0].matchedNodes, 2);
+  assert.equal(json.entries[0].audit[0].action, 'opened');
+  assert.equal(json.nextBefore, null);
+  assert.doesNotMatch(jsonText, /PRIVATE|private-rule-id|private\.invalid|password|nodeIds|evidence/);
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-SHA256'),
+    createHash('sha256').update(jsonText, 'utf8').digest('hex'));
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-Bytes'), String(Buffer.byteLength(jsonText, 'utf8')));
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-Sequence'), String(state.sequence));
+  const ndjsonResponse = await view.call(`${path}?format=ndjson`, 'admin');
+  assert.equal(ndjsonResponse.status, 200);
+  const records = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(records[0].type, 'summary');
+  assert.equal(records[1].type, 'incident');
+  const csvResponse = await view.call(`${path}?format=csv&code=HEALTH_SUCCESS_RATE_LOW`, 'admin');
+  assert.equal(csvResponse.status, 200);
+  const csvRows = (await csvResponse.text()).trimEnd().split('\r\n');
+  assert.match(csvRows[0], /^"recordType","version","scope"/);
+  assert.equal(csvRows.length, 3);
+  assert.match(csvRows[2], /HEALTH_SUCCESS_RATE_LOW/);
+  assert.doesNotMatch(csvRows[2], /private-rule-id|PRIVATE_PASSWORD/);
+  await view.waitForAudit();
+  const audit = await (await view.call('/api/audit?action=GET%20%2Fapi%2Fhealth%2Falerts%2Finbox%2Fexport', 'admin')).json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.status === 200));
+  view.stored.set('health-alert-inbox', { ...state, entries: [{ ...state.entries[0], occurrences: -1 }] });
+  view.restart();
+  const before = structuredClone(view.stored.get('health-alert-inbox'));
+  const damaged = await view.call(path, 'admin');
+  assert.equal(damaged.status, 503, await damaged.clone().text());
+  assert.deepEqual(view.stored.get('health-alert-inbox'), before);
+});
+
+test('health alert inbox audit query and export are admin-only, paged and corruption-safe', async context => {
+  const view = fixture(context);
+  const at = Date.now() - 2_000;
+  let state = recordHealthAlertInboxEvaluation(undefined, {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 2 }, { code: 'HEALTH_LATENCY_HIGH', matchedNodes: 1 }],
+    notifications: ['HEALTH_SUCCESS_RATE_LOW'],
+    evaluations: [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'opened' },
+      { ruleId: 'latency', code: 'HEALTH_LATENCY_HIGH', incidentStatus: 'opened' }],
+  }, at).state;
+  const action = state.entries[0];
+  state = recordHealthAlertInboxEvaluation(state, {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 2 }],
+    notifications: ['HEALTH_LATENCY_RECOVERED'],
+    evaluations: [{ ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'ongoing' },
+      { ruleId: 'latency', code: 'HEALTH_LATENCY_HIGH', incidentStatus: 'recovered' }],
+  }, at + 1).state;
+  view.stored.set('health-alert-inbox', state);
+  view.restart();
+  const ack = await view.call('/api/health/alerts/inbox/actions', 'admin', { action: 'acknowledge', id: action.id,
+    expectedStateRevision: state.revision, expectedRevision: state.entries[0].revision });
+  assert.equal(ack.status, 200, await ack.clone().text());
+  assert.equal((view.stored.get('health-alert-inbox') as any).entries[0].status, 'acknowledged');
+  assert.equal((await view.call('/api/health/alerts/inbox/audit?limit=1')).status, 401);
+  assert.equal((await view.call('/api/health/alerts/inbox/audit?limit=1', 'reader')).status, 403);
+  for (const query of ['limit=0', 'limit=101', 'actor=admin&actor=system', 'before=bad', 'private=1']) {
+    assert.equal((await view.call(`/api/health/alerts/inbox/audit?${query}`, 'admin')).status, 400, query);
+  }
+  const page = await view.call('/api/health/alerts/inbox/audit?limit=1', 'admin');
+  assert.equal(page.status, 200, await page.clone().text());
+  const pageJson = await page.json() as any;
+  assert.equal(pageJson.scope, 'retained_health_alert_inbox_audit');
+  assert.equal(pageJson.rows.length, 1);
+  assert.equal(pageJson.rows[0].action, 'acknowledged');
+  assert.equal(pageJson.rows[0].actor, 'admin');
+  assert.equal(pageJson.rows[0].status, 'acknowledged');
+  assert.ok(pageJson.nextBefore);
+  const next = await (await view.call(`/api/health/alerts/inbox/audit?before=${encodeURIComponent(pageJson.nextBefore)}&limit=10`, 'admin')).json() as any;
+  assert.ok(next.rows.some((row: any) => row.action === 'opened' && row.actor === 'system'));
+  const changedAt = Date.now() + 1;
+  const changedState = recordHealthAlertInboxEvaluation(view.stored.get('health-alert-inbox'), {
+    active: [{ code: 'HEALTH_SUCCESS_RATE_LOW', matchedNodes: 3 }], notifications: [], evaluations: [
+      { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', incidentStatus: 'ongoing' },
+    ],
+  }, changedAt).state;
+  view.stored.set('health-alert-inbox', changedState);
+  view.restart();
+  const stale = await view.call(`/api/health/alerts/inbox/audit?before=${encodeURIComponent(pageJson.nextBefore)}&limit=10`, 'admin');
+  assert.equal(stale.status, 409, await stale.clone().text());
+  const exportPath = '/api/health/alerts/inbox/audit/export';
+  const staleExport = await view.call(`${exportPath}?before=${encodeURIComponent(pageJson.nextBefore)}`, 'admin');
+  assert.equal(staleExport.status, 409, await staleExport.clone().text());
+  const jsonResponse = await view.call(`${exportPath}?format=json&actor=admin`, 'admin');
+  assert.equal(jsonResponse.status, 200, await jsonResponse.clone().text());
+  assert.match(jsonResponse.headers.get('Content-Disposition') ?? '', /attachment; filename="health-alert-inbox-audit\.json"/);
+  const jsonText = await jsonResponse.text();
+  const exported = JSON.parse(jsonText);
+  assert.equal(exported.rows.length, 1);
+  assert.equal(exported.rows[0].action, 'acknowledged');
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-Audit-SHA256'),
+    createHash('sha256').update(jsonText, 'utf8').digest('hex'));
+  assert.equal(jsonResponse.headers.get('X-Subhub-Health-Alert-Inbox-Audit-Bytes'), String(Buffer.byteLength(jsonText, 'utf8')));
+  const ndjsonResponse = await view.call(`${exportPath}?format=ndjson&action=opened`, 'admin');
+  assert.equal(ndjsonResponse.status, 200);
+  const records = (await ndjsonResponse.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(records[0].type, 'summary');
+  assert.ok(records.slice(1).every((record: any) => record.type === 'audit' && record.action === 'opened'));
+  const csvResponse = await view.call(`${exportPath}?format=csv`, 'admin');
+  assert.equal(csvResponse.status, 200);
+  assert.match((await csvResponse.text()).split('\r\n')[0], /^"recordType","version","scope"/);
+  await view.waitForAudit();
+  const audit = await (await view.call('/api/audit?action=GET%20%2Fapi%2Fhealth%2Falerts%2Finbox%2Faudit%2Fexport', 'admin')).json() as any;
+  assert.ok(audit.entries?.some((entry: any) => entry.status === 200), JSON.stringify(audit));
+  view.stored.set('health-alert-inbox', { ...state, entries: [{ ...state.entries[0], occurrences: -1 }] });
+  view.restart();
+  assert.equal((await view.call('/api/health/alerts/inbox/audit', 'admin')).status, 503);
+  assert.equal((await view.call(exportPath, 'admin')).status, 503);
 });
 
 test('health alert recovery remains retryable when its atomic state and inbox transaction rolls back', async context => {

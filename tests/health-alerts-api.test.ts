@@ -7,6 +7,7 @@ import { FINGERPRINT_VERSION } from '../src/parser.ts';
 import { evaluateHealthAlerts, previewHealthAlerts, type HealthAlertState } from '../src/health-alerts.ts';
 import { parseHealthAlertInboxQuery, queryHealthAlertInbox, readHealthAlertInbox,
   recordHealthAlertInboxEvaluation, updateHealthAlertInbox } from '../src/health-alert-inbox.ts';
+import { buildHealthAlertInboxIntegrityReport } from '../src/health-alert-inbox-integrity.ts';
 import { matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from '../src/alert-subscriptions.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -67,6 +68,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
       return result.report;
     },
     healthAlertInbox: query => queryHealthAlertInbox(inboxState, query),
+    healthAlertInboxIntegrity: () => buildHealthAlertInboxIntegrityReport(inboxState),
     updateHealthAlertInbox: async command => {
       const update = updateHealthAlertInbox(inboxState, command);
       if (update?.changed) inboxState = structuredClone(update.state);
@@ -260,6 +262,46 @@ test('health alert inbox is admin-only, records only real evaluations and applie
   body = await (await view.requestPath(path)).json() as any;
   assert.equal(body.entries[0].status, 'recovered');
   assert.equal(body.entries[0].audit.at(-1).action, 'recovered');
+});
+
+test('health alert inbox integrity is admin-only, read-only, downloadable and fails closed', async () => {
+  const view = fixture('admin');
+  const path = '/api/health/alerts/inbox/integrity';
+  assert.equal((await view.requestPath(path, false)).status, 401);
+  assert.equal((await fixture('user').requestPath(path)).status, 403);
+  let response = await view.requestPath(path);
+  assert.equal(response.status, 200, await response.clone().text());
+  let body = await response.json() as any;
+  assert.equal(body.ok, true);
+  assert.equal(body.integrity, 'verified');
+  assert.equal(body.retainedIncidents, 0);
+  assert.equal(view.inboxState(), undefined);
+
+  await view.request(true, '?preview=0');
+  response = await view.requestPath(path);
+  body = await response.json() as any;
+  assert.equal(body.integrity, 'verified');
+  assert.equal(body.retainedIncidents, 1);
+  assert.equal(body.checks.audit.statusAligned, true);
+  assert.doesNotMatch(JSON.stringify(body), /PRIVATE|password|server|ruleId|nodeIds/);
+  for (const format of ['json', 'ndjson', 'csv']) {
+    const download = await view.requestPath(`${path}?format=${format}`);
+    assert.equal(download.status, 200, await download.clone().text());
+    assert.match(download.headers.get('Content-Disposition') || '', /health-alert-inbox-integrity/);
+    assert.ok(download.headers.get('X-Subhub-Health-Alert-Inbox-Integrity-SHA256'));
+    assert.ok(download.headers.get('X-Subhub-Health-Alert-Inbox-Integrity-Bytes'));
+    assert.equal(download.headers.get('X-Subhub-Health-Alert-Inbox-Integrity'), 'verified');
+  }
+  assert.equal((await view.requestPath(`${path}?format=xml`)).status, 400);
+  view.setInboxState({ version: 2, revision: 1, sequence: 1,
+    entries: [{ ...(view.inboxState() as any).entries[0], status: 'acknowledged' }] });
+  response = await view.requestPath(path);
+  assert.equal(response.status, 503);
+  body = await response.json() as any;
+  assert.equal(body.ok, false);
+  assert.equal(body.report.integrity, 'invalid');
+  assert.ok(body.report.reasons.includes('AUDIT_STATUS_MISMATCH'));
+  assert.equal((await view.requestPath(`${path}?format=csv`)).status, 503);
 });
 
 test('health alert inbox batches mixed actions atomically with one revision increment', async () => {

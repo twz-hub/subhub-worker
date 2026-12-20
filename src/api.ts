@@ -26,7 +26,9 @@ import { advanceChecks, queueChecks, runtime } from './health';
 import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
-import { parseHealthAlertInboxQuery } from './health-alert-inbox';
+import { parseHealthAlertInboxAuditExportQuery, parseHealthAlertInboxAuditQuery, parseHealthAlertInboxExportQuery,
+  parseHealthAlertInboxQuery } from './health-alert-inbox';
+import { exportHealthAlertInboxIntegrityReport, parseHealthAlertInboxIntegrityQuery } from './health-alert-inbox-integrity';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
@@ -117,7 +119,7 @@ import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-e
 import { ALERT_CHANNEL_CODES, readConfiguredAlertChannelPolicy, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
-import { buildRecoveryPlan } from './recovery-plan';
+import { buildRecoveryPlan, parseRecoveryDrillListQuery, parseRecoveryDrillTimelineQuery } from './recovery-plan';
 import { simulatePoolFairness } from './pool-fairness';
 import { planAlertDedup } from './alert-dedup';
 import { applyConsistencyRepairPlan, createConsistencyRepairPlan, createConsistencyRollbackToken,
@@ -293,11 +295,42 @@ const routes: Record<string, Handler> = {
   'POST /api/nodes/pool-fairness': previewRequest(simulatePoolFairness),
   'POST /api/alerts/dedup/preview': previewRequest(planAlertDedup),
   'GET /api/backups/recovery-drill': async ctx => {
-    if (ctx.url.searchParams.size !== 1 || !ctx.url.searchParams.has('id')) throw new PublicError('恢复演练查询参数无效');
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (!ctx.env.CLOUD?.getRecoveryDrill) return fail('恢复演练需要可用协调器', 503);
-    const state = await ctx.env.CLOUD.getRecoveryDrill(ctx.url.searchParams.get('id') || '');
-    return state ? ok({ ...state }) : fail('恢复演练不存在', 404);
+    const cloud = ctx.env.CLOUD;
+    if (ctx.url.searchParams.has('id')) {
+      if (ctx.url.searchParams.size !== 1) throw new PublicError('恢复演练查询参数无效');
+      if (!cloud?.getRecoveryDrill) return fail('恢复演练需要可用协调器', 503);
+      try {
+        const state = await cloud.getRecoveryDrill(ctx.url.searchParams.get('id') || '');
+        return state ? ok({ ...state }) : fail('恢复演练不存在', 404);
+      } catch (error) {
+        if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    if (!cloud?.listRecoveryDrills) return fail('恢复演练需要可用协调器', 503);
+    try { return ok(await cloud.listRecoveryDrills(parseRecoveryDrillListQuery(ctx.url.searchParams))); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      if (error instanceof PublicError && error.message.includes('游标已过期')) return fail(error.message, 409);
+      throw error;
+    }
+  },
+  'GET /api/backups/recovery-drill/events': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = parseRecoveryDrillTimelineQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportRecoveryDrillTimeline) return fail('恢复演练时间线需要可用协调器', 503);
+    try {
+      const result = await ctx.env.CLOUD.exportRecoveryDrillTimeline(query);
+      if (!result) return fail('恢复演练不存在', 404);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Recovery-Drill-Timeline-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Recovery-Drill-Timeline-Bytes', String(textEncoder.encode(result.text).byteLength));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
   },
   'POST /api/backups/recovery-drill': async ctx => {
     if (ctx.url.search) throw new PublicError('恢复演练不接受查询参数');
@@ -307,13 +340,30 @@ const routes: Record<string, Handler> = {
       return fail('恢复演练需要可用协调器', 503);
     }
     if (ctx.data.action === 'create' && Object.keys(ctx.data).every(key => ['action', 'plan', 'requestId'].includes(key)) && ctx.data.plan !== undefined) {
-      return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan, ctx.data.requestId) });
+      if (ctx.data.requestId !== undefined && typeof ctx.data.requestId !== 'string') throw new PublicError('恢复演练请求编号无效');
+      try { return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan, ctx.data.requestId) }); }
+      catch (error) {
+        if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        throw error;
+      }
     }
     if (ctx.data.action === 'confirm' && Object.keys(ctx.data).every(key => ['action', 'id', 'confirmed'].includes(key)) && typeof ctx.data.id === 'string') {
-      return ok({ ...await cloud.confirmRecoveryDrill(ctx.data.id, ctx.data.confirmed) });
+      try { return ok({ ...await cloud.confirmRecoveryDrill(ctx.data.id, ctx.data.confirmed) }); }
+      catch (error) {
+        if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        throw error;
+      }
     }
-    if (ctx.data.action === 'advance' && Object.keys(ctx.data).length === 2 && typeof ctx.data.id === 'string') {
-      return ok({ ...await cloud.advanceRecoveryDrill(ctx.data.id) });
+    if (ctx.data.action === 'advance' && Object.keys(ctx.data).every(key => ['action', 'id', 'expectedNextStep'].includes(key)) &&
+        typeof ctx.data.id === 'string' && (Object.keys(ctx.data).length === 2 ||
+          Object.keys(ctx.data).length === 3 && typeof ctx.data.expectedNextStep === 'number')) {
+      try { return ok({ ...await cloud.advanceRecoveryDrill(ctx.data.id,
+        typeof ctx.data.expectedNextStep === 'number' ? ctx.data.expectedNextStep : undefined) }); }
+      catch (error) {
+        if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+        if (error instanceof PublicError && error.message.includes('步骤游标冲突')) return fail(error.message, 409);
+        throw error;
+      }
     }
     throw new PublicError('恢复演练请求无效');
   },
@@ -2725,6 +2775,69 @@ const routes: Record<string, Handler> = {
     try { return ok(await ctx.env.CLOUD.healthAlertInbox(parseHealthAlertInboxQuery(ctx.url.searchParams))); }
     catch (error) {
       if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/health/alerts/inbox/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.exportHealthAlertInbox) return fail('健康告警收件箱导出需要云端协调器', 503);
+    const parsed = parseHealthAlertInboxExportQuery(ctx.url.searchParams);
+    try {
+      const result = await ctx.env.CLOUD.exportHealthAlertInbox(parsed.query, parsed.format);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Health-Alert-Inbox-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Bytes', String(textEncoder.encode(result.text).byteLength));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Sequence', String(result.sequence));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Revision', String(result.revision));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/health/alerts/inbox/audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.healthAlertInboxAudit) return fail('健康告警收件箱审计需要云端协调器', 503);
+    try { return ok(await ctx.env.CLOUD.healthAlertInboxAudit(parseHealthAlertInboxAuditQuery(ctx.url.searchParams))); }
+    catch (error) {
+      if (error instanceof PublicError && error.message.includes('审计游标已失效')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/health/alerts/inbox/audit/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.exportHealthAlertInboxAudit) return fail('健康告警收件箱审计导出需要云端协调器', 503);
+    const parsed = parseHealthAlertInboxAuditExportQuery(ctx.url.searchParams);
+    try {
+      const result = await ctx.env.CLOUD.exportHealthAlertInboxAudit(parsed.query, parsed.format);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Audit-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Audit-Bytes', String(textEncoder.encode(result.text).byteLength));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Audit-Sequence', String(result.sequence));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Audit-Revision', String(result.revision));
+      return response;
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('审计游标已失效')) return fail(error.message, 409);
+      if (error instanceof PublicError && error.message.includes('收件箱存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/health/alerts/inbox/integrity': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.healthAlertInboxIntegrity) return fail('健康告警收件箱完整性报表需要云端协调器', 503);
+    const parsed = parseHealthAlertInboxIntegrityQuery(ctx.url.searchParams);
+    try {
+      const report = await ctx.env.CLOUD.healthAlertInboxIntegrity();
+      if (report.integrity === 'invalid') return fail('健康告警收件箱完整性校验失败', 503, { report });
+      if (parsed.format === null) return ok({ ...report });
+      const result = exportHealthAlertInboxIntegrityReport(report, parsed.format);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Integrity-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Integrity-Bytes', String(result.bytes));
+      response.headers.set('X-Subhub-Health-Alert-Inbox-Integrity', report.integrity);
+      return response;
+    } catch (error) {
       throw error;
     }
   },

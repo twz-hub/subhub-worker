@@ -2536,7 +2536,7 @@
     "/api/backups/recovery-drill": {
       "get": {
         "operationId": "getApiBackupsRecoveryDrill",
-        "summary": "查询恢复演练状态",
+        "summary": "查询单次演练或列出保留的恢复演练",
         "security": [
           {
             "PanelSession": []
@@ -2555,11 +2555,20 @@
           "403": {
             "description": "Insufficient role or request rejected where applicable."
           },
+          "404": {
+            "description": "Requested recovery drill does not exist."
+          },
+          "409": {
+            "description": "Recovery drill history cursor has expired."
+          },
           "429": {
             "description": "Rate limited where applicable; may include Retry-After."
           },
           "500": {
             "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Recovery drill index or retained state is corrupt; no partial list is returned."
           }
         },
         "x-subhub-access-class": "admin",
@@ -2589,17 +2598,123 @@
           "403": {
             "description": "Insufficient role or request rejected where applicable."
           },
+          "409": {
+            "description": "Expected recovery drill next-step cursor is stale or ahead; no additional step is run."
+          },
           "429": {
             "description": "Rate limited where applicable; may include Retry-After."
           },
           "500": {
             "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Recovery drill coordinator is unavailable or retained state is corrupt; no partial state is written."
           }
         },
         "x-subhub-access-class": "admin",
         "x-subhub-api-aliases": [
           "/api/v1/backups/recovery-drill"
         ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/backups/recovery-drill/events": {
+      "get": {
+        "operationId": "getApiBackupsRecoveryDrillEvents",
+        "summary": "导出演练步骤时间线 JSON、NDJSON 或 CSV",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "404": {
+            "description": "Requested recovery drill does not exist."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Recovery drill coordinator is unavailable or retained state is corrupt."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/backups/recovery-drill/events"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Retained recovery drill identifier."
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "ndjson",
+                "csv"
+              ],
+              "default": "json"
+            }
+          }
+        ],
+        "x-subhub-export-contract": {
+          "summaryFields": [
+            "version",
+            "scope",
+            "drillId",
+            "currentPhase",
+            "completeness",
+            "eventCount"
+          ],
+          "eventFields": [
+            "sequence",
+            "at",
+            "action",
+            "phase",
+            "stepId",
+            "rollbackPoint"
+          ],
+          "formats": [
+            "json",
+            "ndjson",
+            "csv"
+          ],
+          "completeness": [
+            "complete",
+            "partial"
+          ],
+          "integrityHeaders": [
+            "X-Subhub-Recovery-Drill-Timeline-SHA256",
+            "X-Subhub-Recovery-Drill-Timeline-Bytes"
+          ],
+          "contentDisposition": "attachment"
+        },
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },
@@ -5077,6 +5192,608 @@
         "x-subhub-api-aliases": [
           "/api/v1/health/alerts/inbox/actions"
         ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/health/alerts/inbox/audit": {
+      "get": {
+        "operationId": "getApiHealthAlertsInboxAudit",
+        "summary": "分页查询健康告警收件箱扁平审计历史",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "409": {
+            "description": "Health alert inbox audit cursor belongs to an older revision; no partial result is returned."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Health alert inbox audit coordinator is unavailable or retained state is corrupt; no partial result is returned."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/health/alerts/inbox/audit"
+        ],
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9]\\d{0,15}):(?:0|[1-9]\\d{0,15}):[1-9]\\d{0,15}:(?:[1-9]|1[0-2])$"
+            },
+            "description": "Optional descending revision-bound audit cursor (revision:at:id:auditIndex); stale revisions return 409."
+          },
+          {
+            "name": "incidentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "opened",
+                "acknowledged",
+                "snoozed",
+                "recovered",
+                "resolved",
+                "reopened",
+                "policy_changed"
+              ]
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "admin",
+                "system"
+              ]
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive audit UTC millisecond timestamp."
+          },
+          {
+            "name": "through",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive audit UTC millisecond timestamp."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          }
+        ],
+        "x-subhub-export-contract": {
+          "summaryFields": [
+            "version",
+            "scope",
+            "generatedAt",
+            "revision",
+            "sequence",
+            "partial",
+            "total",
+            "filters",
+            "nextBefore"
+          ],
+          "auditFields": [
+            "cursor",
+            "id",
+            "code",
+            "action",
+            "actor",
+            "at",
+            "status",
+            "revision",
+            "auditIndex"
+          ],
+          "formats": [
+            "json"
+          ],
+          "integrityHeaders": [],
+          "redaction": "fixed incident code/status/action/actor/timestamps and bounded revisions; no rule IDs or private payloads"
+        },
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/health/alerts/inbox/audit/export": {
+      "get": {
+        "operationId": "getApiHealthAlertsInboxAuditExport",
+        "summary": "导出健康告警收件箱扁平审计历史",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "409": {
+            "description": "Health alert inbox audit cursor belongs to an older revision; no partial result is returned."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Health alert inbox audit coordinator is unavailable or retained state is corrupt; no partial result is returned."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/health/alerts/inbox/audit/export"
+        ],
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "ndjson",
+                "csv"
+              ],
+              "default": "json"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9]\\d{0,15}):(?:0|[1-9]\\d{0,15}):[1-9]\\d{0,15}:(?:[1-9]|1[0-2])$"
+            },
+            "description": "Optional descending revision-bound audit cursor (revision:at:id:auditIndex); stale revisions return 409."
+          },
+          {
+            "name": "incidentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "opened",
+                "acknowledged",
+                "snoozed",
+                "recovered",
+                "resolved",
+                "reopened",
+                "policy_changed"
+              ]
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "admin",
+                "system"
+              ]
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive audit UTC millisecond timestamp."
+          },
+          {
+            "name": "through",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive audit UTC millisecond timestamp."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 100
+            }
+          }
+        ],
+        "x-subhub-export-contract": {
+          "summaryFields": [
+            "version",
+            "scope",
+            "generatedAt",
+            "revision",
+            "sequence",
+            "partial",
+            "total",
+            "filters",
+            "nextBefore"
+          ],
+          "auditFields": [
+            "cursor",
+            "id",
+            "code",
+            "action",
+            "actor",
+            "at",
+            "status",
+            "revision",
+            "auditIndex"
+          ],
+          "formats": [
+            "json",
+            "ndjson",
+            "csv"
+          ],
+          "integrityHeaders": [
+            "X-Subhub-Health-Alert-Inbox-Audit-SHA256",
+            "X-Subhub-Health-Alert-Inbox-Audit-Bytes",
+            "X-Subhub-Health-Alert-Inbox-Audit-Sequence",
+            "X-Subhub-Health-Alert-Inbox-Audit-Revision"
+          ],
+          "redaction": "fixed incident code/status/action/actor/timestamps and bounded revisions; no rule IDs or private payloads"
+        },
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/health/alerts/inbox/export": {
+      "get": {
+        "operationId": "getApiHealthAlertsInboxExport",
+        "summary": "导出脱敏健康告警收件箱快照",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Health alert inbox coordinator is unavailable or retained state is corrupt; no partial export is returned."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/health/alerts/inbox/export"
+        ],
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "ndjson",
+                "csv"
+              ],
+              "default": "json"
+            }
+          },
+          {
+            "name": "beforeId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Optional descending incident cursor."
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "HEALTH_SUCCESS_RATE_LOW",
+                "HEALTH_LATENCY_HIGH",
+                "HEALTH_SUCCESS_RATE_DECLINING"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "open",
+                "acknowledged",
+                "snoozed",
+                "recovered",
+                "resolved",
+                "policy_changed"
+              ]
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive firstSeenAt UTC millisecond timestamp."
+          },
+          {
+            "name": "through",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive firstSeenAt UTC millisecond timestamp."
+          },
+          {
+            "name": "lastSeenFrom",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive lastSeenAt UTC millisecond timestamp."
+          },
+          {
+            "name": "lastSeenThrough",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive lastSeenAt UTC millisecond timestamp."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 100
+            }
+          }
+        ],
+        "x-subhub-export-contract": {
+          "summaryFields": [
+            "version",
+            "scope",
+            "generatedAt",
+            "revision",
+            "sequence",
+            "partial",
+            "total",
+            "filters",
+            "nextBefore"
+          ],
+          "incidentFields": [
+            "id",
+            "revision",
+            "code",
+            "severity",
+            "status",
+            "firstSeenAt",
+            "lastSeenAt",
+            "occurrences",
+            "matchedNodes",
+            "acknowledgedAt",
+            "snoozedUntil",
+            "recoveredAt",
+            "resolvedAt",
+            "policyChangedAt",
+            "policyChangeCount",
+            "policyChangeReasons",
+            "audit"
+          ],
+          "formats": [
+            "json",
+            "ndjson",
+            "csv"
+          ],
+          "auditFields": [
+            "action",
+            "at",
+            "actor"
+          ],
+          "integrityHeaders": [
+            "X-Subhub-Health-Alert-Inbox-SHA256",
+            "X-Subhub-Health-Alert-Inbox-Bytes",
+            "X-Subhub-Health-Alert-Inbox-Sequence",
+            "X-Subhub-Health-Alert-Inbox-Revision"
+          ],
+          "contentDisposition": "attachment",
+          "redaction": "fixed alert code/status/timestamps/counts and bounded audit actions; no rule IDs or private payloads"
+        },
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/health/alerts/inbox/integrity": {
+      "get": {
+        "operationId": "getApiHealthAlertsInboxIntegrity",
+        "summary": "校验健康告警收件箱持久状态完整性",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Health alert inbox integrity is invalid or the coordinator/state is unavailable; no state is repaired."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/health/alerts/inbox/integrity"
+        ],
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "ndjson",
+                "csv"
+              ],
+              "default": "json"
+            }
+          }
+        ],
+        "x-subhub-export-contract": {
+          "summaryFields": [
+            "version",
+            "scope",
+            "generatedAt",
+            "integrity",
+            "partial",
+            "revision",
+            "sequence",
+            "retainedIncidents",
+            "retainedAuditEvents",
+            "reasons",
+            "checks"
+          ],
+          "formats": [
+            "json",
+            "ndjson",
+            "csv"
+          ],
+          "integrityHeaders": [
+            "X-Subhub-Health-Alert-Inbox-Integrity-SHA256",
+            "X-Subhub-Health-Alert-Inbox-Integrity-Bytes",
+            "X-Subhub-Health-Alert-Inbox-Integrity"
+          ],
+          "contentDisposition": "attachment",
+          "redaction": "fixed integrity reasons, counts, sequence and boolean checks; no rule IDs or private payloads"
+        },
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },

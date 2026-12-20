@@ -12,6 +12,10 @@ test('backup comparison attestation exports and checks are auditable actions', (
   assert.equal(isAuditedAction('POST /api/backups/compare/evidence/attestation/verify'), true);
 });
 
+test('recovery drill timeline downloads are auditable', () => {
+  assert.equal(isAuditedAction('GET /api/backups/recovery-drill/events'), true);
+});
+
 test('audit retention is bounded, ordered, paginated and expiry removes old entries', () => {
   let state = normalizeAuditLog(undefined, now);
   for (let index = 0; index < 205; index++) state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now + index);

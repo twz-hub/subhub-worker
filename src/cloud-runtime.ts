@@ -40,8 +40,9 @@ import type { AuditRetentionHistoryExportFormat, AuditRetentionHistoryQuery, que
   exportAuditRetentionHistory } from './audit-retention-history';
 import type { previewAuditRetentionLedgerRepair, applyAuditRetentionLedgerRepair } from './audit-retention-repair';
 import type { AlertSubscriptionEvent, matchAlertSubscriptions, readAlertSubscriptions, updateAlertSubscriptions } from './alert-subscriptions';
-import type { HealthAlertInboxQuery, queryHealthAlertInbox,
-  updateHealthAlertInbox } from './health-alert-inbox';
+import type { HealthAlertInboxAuditFormat, HealthAlertInboxAuditQuery, HealthAlertInboxExportFormat, HealthAlertInboxQuery,
+  exportHealthAlertInbox, exportHealthAlertInboxAudit, queryHealthAlertInbox, queryHealthAlertInboxAudit, updateHealthAlertInbox } from './health-alert-inbox';
+import type { buildHealthAlertInboxIntegrityReport } from './health-alert-inbox-integrity';
 import type { AlertChannelEvent, AlertChannelPolicy, routeAlertChannels } from './alert-channels-v2';
 import type { AlertSubscriptionAuditFormat, AlertSubscriptionAuditQuery, exportAlertSubscriptionMatchAudit,
   queryAlertSubscriptionMatchAudit } from './alert-subscription-audit';
@@ -97,7 +98,8 @@ import type { NodeTagPolicy } from './node-tag-rules';
 import type { AuditAlertPolicy } from './audit-alerts';
 import type { evaluateAuditAlerts } from './audit-alerts';
 import type { compareConfigSnapshots } from './config-snapshot-diff';
-import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
+import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill,
+  exportRecoveryDrillTimeline, listRecoveryDrills, RecoveryDrillListQuery, RecoveryDrillTimelineQuery } from './recovery-plan';
 import type { ResumableSubscriptionSync } from './resumable-subscription-sync';
 import type { CapacityAction } from './capacity-alerts';
 import type { capacityCleanupView, CapacityReport, CapacityRetryIdentity } from './capacity-retries';
@@ -461,7 +463,9 @@ export interface CloudRuntime {
   createRecoveryDrill?(input: unknown, requestId?: unknown): ReturnType<typeof createRecoveryDrill>;
   confirmRecoveryDrill?(id: string, confirmed: unknown): ReturnType<typeof confirmRecoveryDrill>;
   getRecoveryDrill?(id: string): ReturnType<typeof getRecoveryDrill>;
-  advanceRecoveryDrill?(id: string): ReturnType<typeof advanceRecoveryDrill>;
+  listRecoveryDrills?(query: RecoveryDrillListQuery): ReturnType<typeof listRecoveryDrills>;
+  exportRecoveryDrillTimeline?(query: RecoveryDrillTimelineQuery): ReturnType<typeof exportRecoveryDrillTimeline>;
+  advanceRecoveryDrill?(id: string, expectedNextStep?: number): ReturnType<typeof advanceRecoveryDrill>;
   distributionOrder?(): DistributionOrderPolicy;
   setDistributionOrder?(policy: DistributionOrderPolicy): void;
   retentionPolicy?(): RetentionPolicy;
@@ -575,6 +579,12 @@ export interface CloudRuntime {
   evaluateHealthAlertsWithInbox?(config: unknown, trends: ReturnType<typeof buildHealthTrends>): Promise<ReturnType<typeof evaluateHealthAlerts>['report']>;
   previewHealthAlerts?(config: unknown, trends: ReturnType<typeof buildHealthTrends>): ReturnType<typeof previewHealthAlerts>;
   healthAlertInbox?(query: HealthAlertInboxQuery): Promise<ReturnType<typeof queryHealthAlertInbox>>;
+  exportHealthAlertInbox?(query: HealthAlertInboxQuery, format: HealthAlertInboxExportFormat):
+    Promise<ReturnType<typeof exportHealthAlertInbox>>;
+  healthAlertInboxAudit?(query: HealthAlertInboxAuditQuery): Promise<ReturnType<typeof queryHealthAlertInboxAudit>>;
+  exportHealthAlertInboxAudit?(query: HealthAlertInboxAuditQuery, format: HealthAlertInboxAuditFormat):
+    Promise<ReturnType<typeof exportHealthAlertInboxAudit>>;
+  healthAlertInboxIntegrity?(): Promise<ReturnType<typeof buildHealthAlertInboxIntegrityReport>>;
   updateHealthAlertInbox?(command: unknown): Promise<Awaited<ReturnType<typeof updateHealthAlertInbox>> | null>;
   dataWriteSerialized?: true;
   memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;

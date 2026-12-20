@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { HEALTH_ALERT_INBOX_LIMITS, parseHealthAlertInboxQuery, queryHealthAlertInbox, readHealthAlertInbox,
-  recordHealthAlertInboxEvaluation, updateHealthAlertInbox } from '../src/health-alert-inbox';
+import { buildHealthAlertInboxIntegrityReport, exportHealthAlertInboxIntegrityReport,
+  parseHealthAlertInboxIntegrityQuery } from '../src/health-alert-inbox-integrity';
+import { exportHealthAlertInbox, exportHealthAlertInboxAudit, HEALTH_ALERT_INBOX_LIMITS, parseHealthAlertInboxAuditExportQuery,
+  parseHealthAlertInboxAuditQuery, parseHealthAlertInboxExportQuery, parseHealthAlertInboxQuery, queryHealthAlertInbox,
+  queryHealthAlertInboxAudit, readHealthAlertInbox, recordHealthAlertInboxEvaluation, updateHealthAlertInbox } from '../src/health-alert-inbox';
 
 const now = Date.parse('2026-12-18T12:00:00.000Z');
 const ruleIdForCode = (code: string) => code === 'HEALTH_SUCCESS_RATE_LOW' ? 'low-rate' :
@@ -320,6 +323,111 @@ test('inbox query parser validates latest-occurrence windows and duplicate times
   assert.throws(() => parseHealthAlertInboxQuery(new URLSearchParams('lastSeenFrom=2026-12-18')), /查询参数无效/);
 });
 
+test('inbox export parses bounded filters and emits equivalent redacted JSON, NDJSON and CSV', () => {
+  const opened = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const changed = recordHealthAlertInboxEvaluation(opened, report([], [], [], [
+    { ruleId: 'private-rule-id', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_changed' },
+  ]), now + 1).state;
+  const query = parseHealthAlertInboxExportQuery(new URLSearchParams('format=json&status=policy_changed&limit=1'));
+  assert.equal(query.format, 'json');
+  assert.equal(query.query.limit, 1);
+  const json = exportHealthAlertInbox(changed, query.query, query.format, now + 2);
+  const reportJson = JSON.parse(json.text);
+  assert.equal(reportJson.scope, 'retained_health_alert_inbox_export');
+  assert.equal(reportJson.entries.length, 1);
+  assert.equal(reportJson.entries[0].policyChangeCount, 1);
+  assert.deepEqual(reportJson.entries[0].policyChangeReasons, ['rule_changed']);
+  assert.deepEqual(reportJson.entries[0].audit.map((event: any) => event.action), ['opened', 'policy_changed']);
+  assert.doesNotMatch(json.text, /private-rule-id|PRIVATE_NODE|PRIVATE_DIAGNOSTIC|private\.invalid/);
+  const ndjson = exportHealthAlertInbox(changed, query.query, 'ndjson', now + 2);
+  const records = ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(records[0].type, 'summary');
+  assert.equal(records[1].type, 'incident');
+  assert.equal(records[1].id, reportJson.entries[0].id);
+  const csv = exportHealthAlertInbox(changed, query.query, 'csv', now + 2);
+  const csvRows = csv.text.trimEnd().split('\r\n');
+  assert.match(csvRows[0], /^"recordType","version","scope"/);
+  assert.equal(csvRows.length, 3);
+  assert.match(csvRows[2], /HEALTH_SUCCESS_RATE_LOW/);
+  assert.doesNotMatch(csvRows[2], /private-rule-id/);
+  assert.throws(() => parseHealthAlertInboxExportQuery(new URLSearchParams('format=xml')), /导出参数无效/);
+  assert.throws(() => parseHealthAlertInboxExportQuery(new URLSearchParams('format=json&format=csv')), /导出参数无效/);
+  assert.throws(() => parseHealthAlertInboxExportQuery(new URLSearchParams('private=1')), /导出参数无效/);
+});
+
+test('inbox audit query flattens actions, filters by actor and pages with a stable cursor', () => {
+  let state = recordHealthAlertInboxEvaluation(undefined,
+    report([active(), active('HEALTH_LATENCY_HIGH')]), now).state;
+  const acknowledged = updateHealthAlertInbox(state, { action: 'acknowledge', id: 1,
+    expectedStateRevision: state.revision, expectedRevision: state.entries[0].revision }, now + 1)!;
+  state = acknowledged.state;
+  state = recordHealthAlertInboxEvaluation(state, report([active()], ['HEALTH_LATENCY_RECOVERED']), now + 2).state;
+  const base = { before: null, incidentId: null, action: null, actor: null, fromAt: null, throughAt: null, limit: 1 } as const;
+  const first = queryHealthAlertInboxAudit(state, base, now + 3);
+  assert.equal(first.rows.length, 1);
+  assert.equal(first.rows[0].action, 'recovered');
+  assert.equal(first.rows[0].status, 'recovered');
+  assert.equal(first.rows[0].id, 2);
+  assert.equal(first.rows[0].auditIndex, 2);
+  assert.equal(first.rows[0].cursor, `${state.revision}:${now + 2}:2:2`);
+  assert.ok(first.nextBefore);
+  const second = queryHealthAlertInboxAudit(state, { ...base, before: first.nextBefore }, now + 3);
+  assert.equal(second.rows.length, 1);
+  assert.equal(second.rows[0].action, 'acknowledged');
+  const admins = queryHealthAlertInboxAudit(state, { ...base, actor: 'admin', limit: 10 }, now + 3);
+  assert.deepEqual(admins.rows.map(row => [row.id, row.action, row.actor]), [[1, 'acknowledged', 'admin']]);
+  const recovered = queryHealthAlertInboxAudit(state, { ...base, action: 'recovered', limit: 10 }, now + 3);
+  assert.deepEqual(recovered.rows.map(row => row.id), [2]);
+  assert.throws(() => queryHealthAlertInboxAudit(state, { ...base, before: 'bad' }, now + 3), /查询参数无效/);
+});
+
+test('inbox audit parser and exports share filters across JSON, NDJSON and CSV without private data', () => {
+  let state = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  state = updateHealthAlertInbox(state, { action: 'acknowledge', id: 1,
+    expectedStateRevision: state.revision, expectedRevision: state.entries[0].revision }, now + 1)!.state;
+  const parsed = parseHealthAlertInboxAuditExportQuery(new URLSearchParams('format=json&actor=admin&limit=10'));
+  assert.equal(parsed.format, 'json');
+  const json = exportHealthAlertInboxAudit(state, parsed.query, parsed.format, now + 2);
+  const reportJson = JSON.parse(json.text);
+  assert.equal(reportJson.scope, 'retained_health_alert_inbox_audit');
+  assert.deepEqual(reportJson.rows.map((row: any) => row.action), ['acknowledged']);
+  assert.equal(reportJson.rows[0].status, 'acknowledged');
+  const ndjson = exportHealthAlertInboxAudit(state, parsed.query, 'ndjson', now + 2);
+  const records = ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(records[0].type, 'summary');
+  assert.equal(records[1].type, 'audit');
+  assert.equal(records[1].actor, 'admin');
+  const csv = exportHealthAlertInboxAudit(state, parsed.query, 'csv', now + 2);
+  const csvRows = csv.text.trimEnd().split('\r\n');
+  assert.match(csvRows[0], /^"recordType","version","scope"/);
+  assert.equal(csvRows.length, 3);
+  assert.match(csvRows[2], /acknowledged/);
+  assert.doesNotMatch(csv.text, /private-rule-id|PRIVATE_NODE|PRIVATE_DIAGNOSTIC|private\.invalid/);
+  const query = parseHealthAlertInboxAuditQuery(new URLSearchParams('action=opened&from=2026-12-18T12:00:00.000Z'));
+  assert.equal(query.action, 'opened');
+  assert.equal(query.fromAt, now);
+  assert.throws(() => parseHealthAlertInboxAuditQuery(new URLSearchParams('actor=admin&actor=system')), /查询参数无效/);
+  assert.throws(() => parseHealthAlertInboxAuditExportQuery(new URLSearchParams('format=xml')), /导出参数无效/);
+});
+
+test('revision-bound audit cursors fail closed after the bounded audit ring advances', () => {
+  let state = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  for (let cycle = 0; cycle < 6; cycle++) {
+    state = recordHealthAlertInboxEvaluation(state, report([], ['HEALTH_SUCCESS_RATE_RECOVERED']), now + cycle * 2 + 1).state;
+    state = recordHealthAlertInboxEvaluation(state, report([active()], []), now + cycle * 2 + 2).state;
+  }
+  assert.equal(state.entries[0].audit.length, HEALTH_ALERT_INBOX_LIMITS.auditEvents);
+  const full = queryHealthAlertInboxAudit(state, { before: null, incidentId: null, action: null, actor: null,
+    fromAt: null, throughAt: null, limit: 100 }, now + 20);
+  assert.equal(full.partial, true);
+  assert.equal(full.rows.length, HEALTH_ALERT_INBOX_LIMITS.auditEvents);
+  const oldCursor = full.rows[0].cursor;
+  state = recordHealthAlertInboxEvaluation(state, report([], ['HEALTH_SUCCESS_RATE_RECOVERED']), now + 20).state;
+  assert.equal(state.entries[0].audit.length, HEALTH_ALERT_INBOX_LIMITS.auditEvents);
+  assert.throws(() => queryHealthAlertInboxAudit(state, { before: oldCursor, incidentId: null, action: null, actor: null,
+    fromAt: null, throughAt: null, limit: 10 }, now + 20), /审计游标已失效/);
+});
+
 test('corrupt or oversized inbox state is never repaired by an evaluation or an action', () => {
   const valid = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
   const corrupt = { ...valid, entries: [{ ...valid.entries[0], occurrences: -1 }] };
@@ -334,5 +442,70 @@ test('corrupt or oversized inbox state is never repaired by an evaluation or an 
     { ruleId: 'low-rate', code: 'HEALTH_SUCCESS_RATE_LOW', reason: 'rule_removed' },
   ]), now + 1).state;
   assert.equal(readHealthAlertInbox({ ...policyChanged, entries: [{ ...policyChanged.entries[0], policyChanges: [] }] }, now + 1).degraded, true);
+  assert.throws(() => queryHealthAlertInboxAudit(corrupt, { before: null, incidentId: null, action: null, actor: null,
+    fromAt: null, throughAt: null, limit: 10 }, now), /存储损坏/);
+  assert.throws(() => exportHealthAlertInboxAudit(corrupt, { before: null, incidentId: null, action: null, actor: null,
+    fromAt: null, throughAt: null, limit: 10 }, 'json', now), /存储损坏/);
   assert.equal(HEALTH_ALERT_INBOX_LIMITS.incidents, 64);
+});
+
+test('health alert inbox integrity reports distinguish verified, truncated and corrupt state', () => {
+  const valid = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const verified = buildHealthAlertInboxIntegrityReport(valid, now + 1);
+  assert.equal(verified.integrity, 'verified');
+  assert.equal(verified.partial, false);
+  assert.deepEqual(verified.reasons, []);
+  assert.equal(verified.checks.audit.statusAligned, true);
+  const partial = buildHealthAlertInboxIntegrityReport({ ...valid, sequence: 2,
+    entries: [{ ...valid.entries[0], id: 2 }] }, now + 1);
+  assert.equal(partial.integrity, 'partial');
+  assert.equal(partial.partial, true);
+  assert.deepEqual(partial.reasons, ['INCIDENT_HISTORY_TRUNCATED']);
+  assert.equal(partial.checks.sequence.truncated, true);
+  const corrupt = buildHealthAlertInboxIntegrityReport({ ...valid,
+    entries: [{ ...valid.entries[0], status: 'acknowledged' }] }, now + 1);
+  assert.equal(corrupt.integrity, 'invalid');
+  assert.equal(corrupt.partial, false);
+  assert.ok(corrupt.reasons.includes('AUDIT_STATUS_MISMATCH'));
+  assert.doesNotMatch(JSON.stringify(corrupt), /PRIVATE|private-rule|nodeIds|evidence/);
+});
+
+test('health alert inbox integrity exports bounded equivalent JSON, NDJSON and CSV reports', () => {
+  const state = recordHealthAlertInboxEvaluation(undefined, report(), now).state;
+  const parsed = parseHealthAlertInboxIntegrityQuery(new URLSearchParams());
+  assert.equal(parsed.format, null);
+  for (const format of ['json', 'ndjson', 'csv'] as const) {
+    const attachment = exportHealthAlertInboxIntegrityReport(buildHealthAlertInboxIntegrityReport(state, now + 1), format);
+    assert.equal(attachment.filename, `health-alert-inbox-integrity.${format}`);
+    assert.ok(attachment.bytes > 0);
+    if (format === 'json') {
+      assert.equal(JSON.parse(attachment.text).integrity, 'verified');
+    } else if (format === 'ndjson') {
+      const lines = attachment.text.trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(lines[0].recordType, 'manifest');
+      assert.equal(lines[1].recordType, 'state');
+    } else {
+      const rows = attachment.text.trimEnd().split('\r\n');
+      assert.match(rows[0], /^"record_type","version","scope"/);
+      assert.match(rows[1], /verified/);
+      assert.match(rows[2], /state/);
+    }
+    assert.doesNotMatch(attachment.text, /PRIVATE|private-rule|nodeIds|evidence/);
+  }
+  assert.equal(parseHealthAlertInboxIntegrityQuery(new URLSearchParams('format=csv')).format, 'csv');
+  assert.throws(() => parseHealthAlertInboxIntegrityQuery(new URLSearchParams('format=xml')), /格式无效/);
+  assert.throws(() => parseHealthAlertInboxIntegrityQuery(new URLSearchParams('format=json&format=csv')), /格式无效/);
+  assert.throws(() => parseHealthAlertInboxIntegrityQuery(new URLSearchParams('unexpected=1')), /格式无效/);
+});
+
+test('health alert inbox integrity bounds scans of sparse oversized state', () => {
+  const entries: unknown[] = [];
+  entries.length = 1_000_000_000;
+  const report = buildHealthAlertInboxIntegrityReport({ version: 2, revision: 1, sequence: 1_000_000_000, entries }, now + 1);
+  assert.equal(report.integrity, 'invalid');
+  assert.ok(report.reasons.includes('STATE_CAPACITY_EXCEEDED'));
+  assert.equal(report.retainedIncidents, HEALTH_ALERT_INBOX_LIMITS.incidents + 1);
+  assert.equal(report.retainedAuditEvents, 0);
+  assert.equal(report.checks.sequence.retained, HEALTH_ALERT_INBOX_LIMITS.incidents + 1);
+  assert.equal(report.checks.revisions.checked, HEALTH_ALERT_INBOX_LIMITS.incidents + 1);
 });

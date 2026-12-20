@@ -31,8 +31,9 @@ import { auditExportTemplateExecutionUrl, diffAuditExportTemplateRevisions, read
   planAuditExportTemplateRollback, resolveAuditExportTemplate, updateAuditExportTemplates } from './audit-export-templates';
 import { appendAuditAlertHistory, queryAuditAlertHistory, readAuditAlertHistory, type AuditAlertHistoryQuery,
   type AuditAlertHistoryState } from './audit-alert-history';
-import { queryHealthAlertInbox, readHealthAlertInbox, recordHealthAlertInboxEvaluation, updateHealthAlertInbox,
-  type HealthAlertInboxQuery } from './health-alert-inbox';
+import { exportHealthAlertInbox, exportHealthAlertInboxAudit, queryHealthAlertInbox, queryHealthAlertInboxAudit,
+  readHealthAlertInbox, recordHealthAlertInboxEvaluation, updateHealthAlertInbox, type HealthAlertInboxQuery } from './health-alert-inbox';
+import { buildHealthAlertInboxIntegrityReport } from './health-alert-inbox-integrity';
 import { auditAlertHistoryDownload, type AuditAlertHistoryExportFilters } from './audit-alert-history-export';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
@@ -78,7 +79,8 @@ import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppr
 import { compareConfigSnapshots } from './config-snapshot-diff';
 import { StagedSync } from './staged-sync';
 import { ResumableSubscriptionSync } from './resumable-subscription-sync';
-import { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
+import { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill,
+  exportRecoveryDrillTimeline, listRecoveryDrills, type RecoveryDrillStore } from './recovery-plan';
 import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
 import { applyRetentionHistoryPlan, createRetentionHistoryPlan, normalizeRetentionPolicy, pruneRetainedMetadata,
   retentionPlanView, RETENTION_BATCH_SIZE, RETENTION_SCAN_INTERVAL_MS, rollbackRetentionHistoryPlan,
@@ -609,6 +611,18 @@ export class SubHubCoordinator extends DurableObject<Env> {
         if (alarm === null || alarm > nextStartupAlarm) await ctx.storage.setAlarm(safeAlarmTimestamp(nextStartupAlarm));
       }
       const database = meteredDatabase(env.DB, this.guard);
+      const recoveryDrillStore: RecoveryDrillStore = {
+        get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
+        list: options => ctx.storage.list<unknown>(options),
+        put: values => ctx.storage.put(values),
+        delete: keys => ctx.storage.delete(keys),
+        transaction: work => ctx.storage.transaction(transaction => work({
+          get: async <Value>(key: string) => await transaction.get<Value>(key),
+          list: options => transaction.list<unknown>(options),
+          put: values => transaction.put(values),
+          delete: keys => transaction.delete(keys),
+        })),
+      };
       this.downloads = new SubscriptionDownloads(async (id, count, at) => {
         await database.prepare('UPDATE tokens SET hits=hits+?,last_hit=? WHERE id=?').bind(count, at, id).run();
       }, () => this.guard.view().rows_written < capacityLimits(this.capacityState).rows_written - 5_000,
@@ -707,22 +721,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
             marker: stored.get(BACKUP_COMPARISON_EVIDENCE_CHAIN_MARKER),
           });
         },
-        createRecoveryDrill: (input, requestId) => createRecoveryDrill({
-          get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
-          put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
-        }, input, requestId),
-        confirmRecoveryDrill: (id, confirmed) => confirmRecoveryDrill({
-          get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
-          put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
-        }, id, confirmed),
-        getRecoveryDrill: id => getRecoveryDrill({
-          get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
-          put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
-        }, id),
-        advanceRecoveryDrill: id => advanceRecoveryDrill({
-          get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
-          put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
-        }, id),
+        createRecoveryDrill: (input, requestId) => createRecoveryDrill(recoveryDrillStore, input, requestId),
+        confirmRecoveryDrill: (id, confirmed) => confirmRecoveryDrill(recoveryDrillStore, id, confirmed),
+        getRecoveryDrill: id => getRecoveryDrill(recoveryDrillStore, id),
+        listRecoveryDrills: query => listRecoveryDrills(recoveryDrillStore, query),
+        exportRecoveryDrillTimeline: query => exportRecoveryDrillTimeline(recoveryDrillStore, query),
+        advanceRecoveryDrill: (id, expectedNextStep) => advanceRecoveryDrill(recoveryDrillStore, id, Date.now(), expectedNextStep),
         stagedSyncStatus: () => this.staged.status(),
         resumableSyncSourceId: async () => {
           await this.resumableSync.discardExpired();
@@ -2077,6 +2081,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
         healthAlertInbox: async (query: HealthAlertInboxQuery) => {
           const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
           return queryHealthAlertInbox(storedInbox, query);
+        },
+        exportHealthAlertInbox: async (query, format) => {
+          const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
+          return exportHealthAlertInbox(storedInbox, query, format);
+        },
+        healthAlertInboxAudit: async query => {
+          const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
+          return queryHealthAlertInboxAudit(storedInbox, query);
+        },
+        exportHealthAlertInboxAudit: async (query, format) => {
+          const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
+          return exportHealthAlertInboxAudit(storedInbox, query, format);
+        },
+        healthAlertInboxIntegrity: async () => {
+          const storedInbox = await ctx.storage.get<unknown>(HEALTH_ALERT_INBOX);
+          return buildHealthAlertInboxIntegrityReport(storedInbox);
         },
         updateHealthAlertInbox: async command => ctx.storage.transaction(async transaction => {
           const current = await transaction.get(HEALTH_ALERT_INBOX);
