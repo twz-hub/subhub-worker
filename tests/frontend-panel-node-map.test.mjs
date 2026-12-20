@@ -434,3 +434,102 @@ test('map focus follows an omitted point to its table row, then falls back when 
   api.update();
   assert.equal(activeElement, outside);
 });
+
+test('region comparison helpers keep per-region denominators and escape CSV cells', () => {
+  const api = fixture();
+  const rows = api.aggregate([
+    { country: 'JP', status: 'alive', score: 90 },
+    { country: 'JP', status: 'dead', score: 40 },
+    { country: 'US', status: 'alive', score: null },
+  ]).regions;
+  const selected = api.compareRegionRows(rows, new Set(rows.slice(0, 2).map(row => row.code)));
+  assert.equal(selected.length, 2);
+  const metrics = api.compareMetricRows(selected);
+  assert.deepEqual(Array.from(metrics, metric => metric.key), ['nodes', 'alive-rate', 'quality', 'coverage']);
+  assert.deepEqual(Array.from(metrics[1].values), [50, 100]);
+  assert.equal(metrics[1].best, 100);
+  assert.equal(metrics[1].spread, 50);
+  const csv = api.compareText([{ ...selected[0], code: 'OTHER' }]);
+  assert.match(csv, /地区|Region/);
+  assert.match(csv, /Unknown region|未知地区/);
+  assert.match(csv, /"/);
+});
+
+test('region comparison summary identifies winners, ranges and empty state', () => {
+  const api = fixture();
+  const rows = api.aggregate([
+    { country: 'JP', status: 'alive', score: 90 },
+    { country: 'JP', status: 'dead', score: 40 },
+    { country: 'US', status: 'alive', score: 80 },
+  ]).regions;
+  const summary = api.compareSummary(rows);
+  assert.match(summary, /节点数.*日本/);
+  assert.match(summary, /范围/);
+  assert.match(api.compareSummary([]), /选择地区/);
+});
+
+test('region comparison selects three groups, rejects a fourth and supports removal and clear', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [
+    { country: 'JP', status: 'alive', score: 90 }, { country: 'US', status: 'dead', score: 60 },
+    { country: 'FR', status: 'alive', score: 80 }, { country: 'DE', status: 'alive', score: 70 },
+  ] });
+  const root = api.mount(new Element('main'));
+  const find = predicate => descendants(root).find(predicate);
+  const toggles = () => descendants(root).filter(element => element.attributes['data-map-compare-action'] === 'toggle');
+  assert.equal(toggles().length, 4);
+  for (const code of ['JP', 'US', 'FR']) {
+    const toggle = find(element => element.attributes['data-map-compare'] === code && element.attributes['data-map-compare-action'] === 'toggle');
+    toggle.checked = true; toggle.events.change();
+  }
+  assert.match(root.textContent, /已选择 3 \/ 3 个地区/);
+  assert.match(root.textContent, /健康指标对比/);
+  const fourth = find(element => element.attributes['data-map-compare'] === 'DE' && element.attributes['data-map-compare-action'] === 'toggle');
+  fourth.checked = true; fourth.events.change();
+  assert.match(root.textContent, /最多比较 3 个地区/);
+  assert.equal(fourth.checked, false);
+  const remove = find(element => element.attributes['data-map-compare'] === 'US' && element.attributes['data-map-compare-action'] === 'remove');
+  remove.events.click();
+  assert.match(root.textContent, /已选择 2 \/ 3 个地区/);
+  assert.equal(activeElement.attributes['data-map-compare-action'], 'toggle');
+  const clear = find(element => element.attributes['data-map-compare-action'] === 'clear');
+  clear.events.click();
+  assert.match(root.textContent, /已选择 0 \/ 3 个地区/);
+  assert.equal(find(element => element.attributes['data-map-compare-action'] === 'clear').disabled, true);
+});
+
+test('comparison picker supports Home and End keyboard jumps and exposes status description', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [{ country: 'JP' }, { country: 'US' }, { country: 'FR' }] });
+  const root = api.mount(new Element('main'));
+  const find = predicate => descendants(root).find(predicate);
+  const picker = find(element => element.className === 'panel-node-map-compare-picker');
+  const choices = descendants(picker).filter(element => element.attributes['data-map-compare-action'] === 'toggle');
+  assert.equal(picker.attributes['aria-describedby'], 'panel-node-map-compare-status');
+  picker.events.keydown({ key: 'End', preventDefault() {} });
+  assert.equal(activeElement, choices.at(-1));
+  picker.events.keydown({ key: 'Home', preventDefault() {} });
+  assert.equal(activeElement, choices[0]);
+});
+
+test('region comparison survives local filtering, clears on authorization loss and blocks stale toggles', () => {
+  let allowed = true, owner = 1;
+  const api = fixture(), nodes = [{ country: 'JP' }, { country: 'US' }, { country: 'FR' }];
+  api.bind({ authorized: () => allowed, epoch: () => owner, getNodes: () => nodes });
+  const root = api.mount(new Element('main'));
+  const find = predicate => descendants(root).find(predicate);
+  let toggle = find(element => element.attributes['data-map-compare'] === 'JP' && element.attributes['data-map-compare-action'] === 'toggle');
+  toggle.checked = true; toggle.events.change();
+  const stale = find(element => element.attributes['data-map-compare'] === 'US' && element.attributes['data-map-compare-action'] === 'toggle');
+  owner++; stale.checked = true; stale.events.change(); api.update();
+  assert.match(root.textContent, /已选择 1 \/ 3 个地区/);
+  let search = descendants(root).find(element => element.tag === 'input' && element.type === 'search');
+  search.value = '日本'; search.events.input();
+  assert.match(root.textContent, /日本/);
+  assert.doesNotMatch(root.textContent, /美国 \(US\)/);
+  allowed = false; api.update();
+  assert.equal(root.hidden, true);
+  assert.equal(root.children[1].children.length, 0);
+  toggle.events.change();
+  assert.equal(root.children[1].children.length, 0);
+});

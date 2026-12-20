@@ -66,30 +66,36 @@ globalThis.SubHubMobileGesture = Object.freeze({ direction: mobileSwipeDirection
   if (nav) {
     nav.classList?.add?.('mobile-bottom-nav');
     nav.setAttribute?.('aria-orientation', 'horizontal');
-    for (const item of nav.querySelectorAll?.('.nav-item') || []) {
-      item.setAttribute?.('tabindex', item.classList?.contains?.('active') ? '0' : '-1');
-    }
   }
+  const allNavItems = () => [...(nav?.querySelectorAll?.('.nav-item') || [])];
   const navButtons = () => [...(nav?.querySelectorAll?.('.nav-item:not([hidden]):not(:disabled)') || [])].filter(button =>
     button.isConnected !== false && !button.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
     (typeof button.getClientRects !== 'function' || button.getClientRects().length > 0));
   const focusNavButton = (button) => {
     const buttons = navButtons(); if (!button || !buttons.includes(button)) return;
-    buttons.forEach(item => item.setAttribute('tabindex', item === button ? '0' : '-1'));
+    if (window.innerWidth <= 760) buttons.forEach(item => item.setAttribute('tabindex', item === button ? '0' : '-1'));
     button.focus({ preventScroll: true });
   };
   const syncNavTabs = () => {
+    const items = allNavItems();
+    if (window.innerWidth > 760) {
+      items.forEach(item => item.removeAttribute?.('tabindex'));
+      return;
+    }
     const buttons = navButtons();
+    for (const item of items) if (!buttons.includes(item)) item.removeAttribute?.('tabindex');
     if (!buttons.length) return;
     const active = buttons.find(item => item.classList?.contains?.('active')) || buttons[0];
     buttons.forEach(item => item.setAttribute('tabindex', item === active ? '0' : '-1'));
   };
+  syncNavTabs();
+  window.addEventListener('resize', syncNavTabs);
   if (nav && typeof MutationObserver === 'function') {
     new MutationObserver(syncNavTabs).observe(nav, { subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'disabled'] });
   }
   nav?.addEventListener('click', event => {
     const button = event.target?.closest?.('.nav-item');
-    if (button) focusNavButton(button);
+    if (button && window.innerWidth <= 760) focusNavButton(button);
   });
   nav?.addEventListener('keydown', event => {
     if (window.innerWidth > 760 || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;

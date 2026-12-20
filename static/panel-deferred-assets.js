@@ -6,9 +6,9 @@
     authRecovery: { script: 'auth-recovery', style: 'auth-recovery' },
     personalDownload: { mount: '', button: '', label: '个人订阅下载', script: 'personal-download', style: 'user-workspace' },
     healthAnalytics: { mount: '', button: '', label: '节点健康分析', script: 'health-analytics', style: 'health-analytics' },
-    sourceCards: { script: 'source-cards', style: 'source-cards' },
-    importTemplates: { script: 'import-templates', style: 'import-templates' },
-    settingsBrowser: { script: 'settings-browser', style: 'settings-browser' },
+    sourceCards: { script: 'source-cards', style: 'source-cards', failureStatus: 'sourceCardsLoadStatus', retryButton: 'retrySourceCards', successFocus: 'subSourceList', retryingStatus: '正在重试加载订阅源卡片增强…', successStatus: '订阅源卡片增强已加载。', failureStatusText: '订阅源卡片增强加载失败；订阅源列表仍可使用，可在此重试。' },
+    importTemplates: { script: 'import-templates', style: 'import-templates', failureStatus: 'importTemplatesLoadStatus', retryButton: 'retryImportTemplates', successFocus: 'importTemplatesSummary', retryingStatus: '正在重试加载导入模板库…', successStatus: '导入模板库已加载；可展开使用。', failureStatusText: '导入模板库加载失败；可在此重试，未发出 API 请求。' },
+    settingsBrowser: { script: 'settings-browser', style: 'settings-browser', failureStatus: 'settingsBrowserLoadStatus', retryButton: 'retrySettingsBrowser', successFocus: 'settingsSearch', retryingStatus: '正在重试加载设置搜索与分组…', successStatus: '设置搜索与分组已加载。', failureStatusText: '设置搜索与分组加载失败；全部设置仍可使用，可在此重试。' },
     nodeBatchEdit: { mount: 'nodeBatchEditMount', button: 'nodeBatchEditLoad', label: '批量编辑节点', script: 'node-batch-edit', style: 'node-batch-edit' },
     panelLayout: { mount: 'panelLayoutMount', button: 'panelLayoutLoad', label: '加载布局设置', script: 'panel-layout', style: 'panel-layout' },
     sharePage: { mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '订阅分享页二期', script: 'panel-share-page-v2', style: 'panel-share-page-v2' },
@@ -200,6 +200,42 @@
     }
   }
 
+  async function loadPageModule(name, ready, restoreFocus = false) {
+    const definition = definitions[name];
+    const existing = records.get(name);
+    const showFailure = () => {
+      if (definition.failureStatus) {
+        const status = document.getElementById(definition.failureStatus);
+        const button = definition.retryButton && document.getElementById(definition.retryButton);
+        if (status) status.textContent = definition.failureStatusText || '筛选视图加载失败；可在此重试，未发出 API 请求。';
+        if (button) button.hidden = false;
+      }
+    };
+    if (existing?.failed) {
+      showFailure();
+      return false;
+    }
+    if (await loadAsset(name)) {
+      const record = records.get(name);
+      if (record) record.failed = false;
+      const button = definition.retryButton && document.getElementById(definition.retryButton);
+      const active = document.activeElement;
+      const focusReleased = !active || active === document.body || active === document.documentElement;
+      const focusTarget = button && (active === button || (restoreFocus && focusReleased)) && definition.successFocus
+        ? document.getElementById(definition.successFocus) : null;
+      if (button) button.hidden = true;
+      const status = definition.failureStatus && document.getElementById(definition.failureStatus);
+      if (status) status.textContent = definition.successStatus || '筛选视图已加载。';
+      ready(name);
+      focusTarget?.focus?.({ preventScroll: true });
+      return true;
+    }
+    const record = records.get(name);
+    if (record) record.failed = true;
+    showFailure();
+    return false;
+  }
+
   async function loadPage(page, ready) {
     const modules = page === 'nodes' ? ['nodeSavedViews'] : page === 'import' ? ['importTemplates', 'sourceCards'] : page === 'settings' ? ['settingsBrowser'] : [];
     for (const name of modules) {
@@ -208,35 +244,21 @@
       const button = document.getElementById(definition.retryButton);
       if (!button) continue;
       button.onclick = () => {
-        if (button.disabled) return;
+        if (button.disabled || button.hidden) return;
+        const restoreFocus = document.activeElement === button;
         button.disabled = true;
         button.setAttribute('aria-busy', 'true');
         const status = document.getElementById(definition.failureStatus);
-        if (status) status.textContent = '正在重试加载保存视图…';
-        return loadPage(page, ready).finally(() => {
+        if (status) status.textContent = definition.retryingStatus || '正在重试加载保存视图…';
+        const record = records.get(name);
+        if (record) record.failed = false;
+        return loadPageModule(name, ready, restoreFocus).finally(() => {
           button.disabled = false;
           button.removeAttribute('aria-busy');
         });
       };
     }
-    await Promise.all(modules.map(async name => {
-      const definition = definitions[name];
-      if (await loadAsset(name)) {
-        const button = definition.retryButton && document.getElementById(definition.retryButton);
-        const focusTarget = button && document.activeElement === button && definition.successFocus
-          ? document.getElementById(definition.successFocus) : null;
-        if (button) button.hidden = true;
-        const status = definition.failureStatus && document.getElementById(definition.failureStatus);
-        if (status) status.textContent = '筛选视图已加载。';
-        ready(name);
-        focusTarget?.focus?.({ preventScroll: true });
-      } else if (definition.failureStatus) {
-        const status = document.getElementById(definition.failureStatus);
-        const button = definition.retryButton && document.getElementById(definition.retryButton);
-        if (status) status.textContent = '筛选视图加载失败；可在此重试，未发出 API 请求。';
-        if (button) button.hidden = false;
-      }
-    }));
+    await Promise.all(modules.map(name => loadPageModule(name, ready)));
   }
 
   window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, loadAsset, loadPage, snapshot, names: Object.freeze(Object.keys(definitions)) });

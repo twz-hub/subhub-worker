@@ -3528,7 +3528,7 @@ globalThis.SubHubPanelAccountSwitch?.bind({
   getAccount: () => state.me,
   onSwitch: () => { $('#authUsername').value = ''; $('#topLogout').click(); return true; },
 });
-globalThis.SubHubPanelLayout?.bind({ authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelLayout?.bind({ authorized: isAdmin, epoch: () => authEpoch, getUser: () => state.me.id });
 globalThis.SubHubPanelKeyboardMacros?.bind({ authorized: isAdmin, epoch: () => authEpoch, runAction: action => {
   const pages = { overview: 'dashboard', nodes: 'nodes', search: 'nodes', subscriptions: 'sub', settings: 'settings' };
   if (!isAdmin() || !Object.hasOwn(pages, action)) return;
@@ -3754,7 +3754,7 @@ globalThis.SubHubPanelDeferredAssets?.register('panelKeyboardMacros', parent => 
   globalThis.SubHubPanelKeyboardMacros?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('panelLayout', parent => {
-  globalThis.SubHubPanelLayout?.bind({ authorized: isAdmin, epoch: () => authEpoch });
+  globalThis.SubHubPanelLayout?.bind({ authorized: isAdmin, epoch: () => authEpoch, getUser: () => state.me.id });
   globalThis.SubHubPanelLayout?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
