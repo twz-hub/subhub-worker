@@ -2533,6 +2533,167 @@
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },
+    "/api/backups/protections": {
+      "get": {
+        "operationId": "getApiBackupsProtections",
+        "summary": "查询绑定内容摘要的到期恢复点保护",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Protection state is corrupt, or an active protection no longer matches its verified backup."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/backups/protections"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      },
+      "post": {
+        "operationId": "postApiBackupsProtections",
+        "summary": "明确确认保护或释放恢复点",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "404": {
+            "description": "The selected stored backup does not exist."
+          },
+          "409": {
+            "description": "The protection revision is stale, the active protection limit is reached, or the backup is legacy without a stored content digest."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          },
+          "503": {
+            "description": "Protection state is corrupt or backup integrity cannot be verified; no protection is applied."
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "action",
+                      "confirmed",
+                      "expectedStateRevision",
+                      "expectedRevision",
+                      "name",
+                      "expiresInDays"
+                    ],
+                    "properties": {
+                      "action": {
+                        "const": "protect"
+                      },
+                      "confirmed": {
+                        "const": true
+                      },
+                      "expectedStateRevision": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "expectedRevision": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "name": {
+                        "type": "string",
+                        "pattern": "^subhub-[\\w-]{1,128}\\.json$"
+                      },
+                      "expiresInDays": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 90
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "action",
+                      "confirmed",
+                      "expectedStateRevision",
+                      "expectedRevision",
+                      "name"
+                    ],
+                    "properties": {
+                      "action": {
+                        "const": "release"
+                      },
+                      "confirmed": {
+                        "const": true
+                      },
+                      "expectedStateRevision": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "expectedRevision": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "name": {
+                        "type": "string",
+                        "pattern": "^subhub-[\\w-]{1,128}\\.json$"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/backups/protections"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
     "/api/backups/recovery-drill": {
       "get": {
         "operationId": "getApiBackupsRecoveryDrill",

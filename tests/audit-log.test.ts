@@ -16,6 +16,16 @@ test('recovery drill timeline downloads are auditable', () => {
   assert.equal(isAuditedAction('GET /api/backups/recovery-drill/events'), true);
 });
 
+test('backup protection reads and changes are fixed-path audit actions', () => {
+  const read = 'GET /api/backups/protections';
+  const change = 'POST /api/backups/protections';
+  assert.equal(isAuditedAction(read), true);
+  assert.equal(isAuditedAction(change), true);
+  const state = appendAuditLog(null, { action: change, status: 409 }, now);
+  assert.deepEqual(state.entries.map(({ action, status, outcome }) => ({ action, status, outcome })),
+    [{ action: change, status: 409, outcome: 'rejected' }]);
+});
+
 test('staged sync history export records only its fixed route action', () => {
   const action = 'GET /api/subs/sync/staged/history/export';
   assert.equal(isAuditedAction(action), true);

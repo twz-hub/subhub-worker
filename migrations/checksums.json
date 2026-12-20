@@ -11,6 +11,7 @@
     "0008_health_probe_order.sql": "7721eec63c464dd788226131ee558d665dbb2e1f30e2f8df0268219734886c2a",
     "0009_source_change_dead_letters.sql": "02478fe2c1ada8e6063b9076c3e792f773cdfc9109ae7ea1719d61771da79790",
     "0010_source_change_auto_redrive.sql": "7ef5168b290a8ac9a48dcc01b60c4cba0d8bc298da4af4b6750a8838ff213a56",
-    "0011_source_redrive_policy.sql": "376c670c3d655c0d34328b6db4915347518b148264d4da1e58421f8ff3da6e8f"
+    "0011_source_redrive_policy.sql": "376c670c3d655c0d34328b6db4915347518b148264d4da1e58421f8ff3da6e8f",
+    "0012_backup_retention_protections.sql": "eac91e5de7b5823c7f3c2dddbf267213e822a400edb174349fffb1e7d6961966"
   }
 }

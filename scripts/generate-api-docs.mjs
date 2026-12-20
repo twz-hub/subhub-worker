@@ -77,6 +77,12 @@ export function buildOpenApi(markdown) {
             '503': { description: 'The circuit value is too damaged to safely fingerprint, or the coordinator is unavailable.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
           ? { '409': { description: 'Stored backup target changed since preview; no restore writes were applied.' } } : {}),
+        ...(route.method === 'get' && route.path === '/api/backups/protections'
+          ? { '503': { description: 'Protection state is corrupt, or an active protection no longer matches its verified backup.' } } : {}),
+        ...(route.method === 'post' && route.path === '/api/backups/protections'
+          ? { '404': { description: 'The selected stored backup does not exist.' },
+            '409': { description: 'The protection revision is stale, the active protection limit is reached, or the backup is legacy without a stored content digest.' },
+            '503': { description: 'Protection state is corrupt or backup integrity cannot be verified; no protection is applied.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/compare/evidence/apply'
           ? { '409': { description: 'Evidence revision, fingerprint, or verified recovery point changed since preview; no evidence was appended.' } } : {}),
         ...(route.path === '/api/backups/compare/evidence/verify'
@@ -105,6 +111,21 @@ export function buildOpenApi(markdown) {
           audit: { action: 'POST /api/subs/sync/circuit/repair', fields: ['action', 'status'] },
           redaction: 'preview returns no raw persisted circuit fields beyond valid fixed counters and times',
         },
+      } : {}),
+      ...(route.method === 'post' && route.path === '/api/backups/protections' ? {
+        requestBody: { required: true, content: { 'application/json': { schema: { oneOf: [
+          { type: 'object', additionalProperties: false,
+            required: ['action', 'confirmed', 'expectedStateRevision', 'expectedRevision', 'name', 'expiresInDays'],
+            properties: { action: { const: 'protect' }, confirmed: { const: true },
+              expectedStateRevision: { type: 'integer', minimum: 0 }, expectedRevision: { type: 'integer', minimum: 0 },
+              name: { type: 'string', pattern: '^subhub-[\\w-]{1,128}\\.json$' },
+              expiresInDays: { type: 'integer', minimum: 1, maximum: 90 } } },
+          { type: 'object', additionalProperties: false,
+            required: ['action', 'confirmed', 'expectedStateRevision', 'expectedRevision', 'name'],
+            properties: { action: { const: 'release' }, confirmed: { const: true },
+              expectedStateRevision: { type: 'integer', minimum: 0 }, expectedRevision: { type: 'integer', minimum: 0 },
+              name: { type: 'string', pattern: '^subhub-[\\w-]{1,128}\\.json$' } } },
+        ] } } } },
       } : {}),
       'x-subhub-access-class': route.access,
       'x-subhub-api-aliases': ['/api/v1' + route.path.slice(4)],

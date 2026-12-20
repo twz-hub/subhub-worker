@@ -28,6 +28,8 @@ export const isApplicationRoute = (path: string) => methods.has(path);
 const preparedBodies = new WeakMap<Request, Record<string, any>>();
 const admittedRequests = new WeakMap<Request, { env: Env; owner: string }>();
 const rateLimitedAdminAuditActions = new Set([
+  'GET /api/backups/protections',
+  'POST /api/backups/protections',
   'GET /api/subs/sync/staged/history/export',
   'POST /api/subs/sync/circuit/repair',
 ]);

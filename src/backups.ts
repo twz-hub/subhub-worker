@@ -4,6 +4,7 @@ import { detectCountry, fingerprint, FINGERPRINT_VERSION, normalizeNode, regionO
 import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str, textEncoder } from './util';
 import { publicURL } from './fetch';
 import { BACKUP_MAX_BODY, backupUtf8ByteLength, parseBackup, serializeBackup } from './backup-format';
+import { backupProtectionForName } from './backup-protection';
 import { isImportSource } from './source-groups';
 import { normalizeNodeMergePolicy } from './node-merge-policy';
 import { normalizeHealthAlertRules } from './health-alerts';
@@ -154,20 +155,28 @@ export async function readVerifiedBackup(env: Env, name: string) {
 }
 
 export async function saveAutoBackup(env: Env) {
-  const date = now().slice(0, 10), name = 'subhub-auto-' + date.replace(/-/g, '') + '.json';
+  const date = now().slice(0, 10), defaultName = 'subhub-auto-' + date.replace(/-/g, '') + '.json';
   const payload = serializeBackup(await backupPayload(env));
-  const existing = await readVerifiedBackup(env, name);
+  const protection = await backupProtectionForName(env.DB, defaultName);
+  const existing = await loadVerifiedBackup(env, defaultName);
   const comparable = (body: string) => {
     const parsed = parseBackup(body);
     parsed.exported_at = null;
     if (parsed.settings && typeof parsed.settings === 'object') delete parsed.settings.last_backup_date;
     return JSON.stringify(parsed);
   };
-  if (existing && comparable(existing.body) === comparable(payload)) return false;
+  if (protection && existing?.contentSha256 !== protection.contentSha256) {
+    throw new PublicError('受保护恢复点内容与保护摘要不一致，拒绝覆盖');
+  }
+  const digest = await sha256(payload);
+  const name = protection && existing && comparable(existing.body) !== comparable(payload)
+    ? defaultName.slice(0, -5) + '-' + digest + '.json' : defaultName;
+  const target = name === defaultName ? existing : await loadVerifiedBackup(env, name);
+  if (target && comparable(target.body) === comparable(payload)) return { changed: false, name };
   const size = textEncoder.encode(payload).byteLength;
   const statements = [env.DB.prepare('DELETE FROM backup_chunks WHERE name=?').bind(name)];
   statements.push(env.DB.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET size=excluded.size,created=excluded.created,sha256=excluded.sha256')
-    .bind(name, size, now(), await sha256(payload)));
+    .bind(name, size, now(), digest));
   for (let start = 0, part = 0; start < payload.length; part++) {
     let end = Math.min(start + BACKUP_CHUNK_SIZE, payload.length);
     if (end < payload.length && /[\uD800-\uDBFF]/.test(payload[end - 1])) end--;
@@ -176,10 +185,14 @@ export async function saveAutoBackup(env: Env) {
       .bind(name, part, body, await sha256(body)));
     start = end;
   }
-  statements.push(env.DB.prepare('DELETE FROM backups WHERE name NOT IN(SELECT name FROM backups ORDER BY created DESC LIMIT 7)'));
+  const nowMs = Date.now();
+  statements.push(env.DB.prepare('DELETE FROM backup_protections WHERE expires_at<=?').bind(nowMs));
+  statements.push(env.DB.prepare('DELETE FROM backups WHERE NOT EXISTS(SELECT 1 FROM backup_protections p WHERE p.name=backups.name AND p.expires_at>?) ' +
+    'AND name NOT IN(SELECT b.name FROM backups b WHERE NOT EXISTS(SELECT 1 FROM backup_protections p WHERE p.name=b.name AND p.expires_at>?) ' +
+    'ORDER BY b.created DESC,b.name DESC LIMIT 7)').bind(nowMs, nowMs));
   statements.push(env.DB.prepare("INSERT INTO settings(key,value) VALUES('last_backup_date',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(date)));
   await env.DB.batch(statements);
-  return true;
+  return { changed: true, name };
 }
 
 async function prepareRestore(payload: Record<string, any>, env?: Env) {

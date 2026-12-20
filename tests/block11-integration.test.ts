@@ -22,7 +22,8 @@ const secret = 'synthetic-phase11-session-secret-at-least-32-characters';
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
-  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity']) {
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash',
+    '0005_backup_integrity', '0006_backup_chunk_integrity', '0012_backup_retention_protections']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -42,8 +43,10 @@ function fixture(context: TestContext) {
     let values: any[] = [];
     const execute = () => {
       queries.push(sql);
-      const before = changes(), results = sqlite.prepare(sql).all(...values);
-      return { results, success: true, meta: { changes: changes() - before, rows_written: changes() - before, rows_read: results.length } };
+      const results = sqlite.prepare(sql).all(...values);
+      const written = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)
+        ? Number(sqlite.prepare('SELECT changes() AS n').get()!.n) : 0;
+      return { results, success: true, meta: { changes: written, rows_written: written, rows_read: results.length } };
     };
     const statement = { bind(...args: any[]) { values = args; return statement; }, all: async () => execute(),
       run: async () => execute(), first: async () => execute().results[0] ?? null };
@@ -313,6 +316,62 @@ test('manual daily backup refresh requires explicit admin confirmation and stays
   assert.equal((await repeated.json() as any).refreshed, false);
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM backups').get()!.count, 1);
   assert.equal((await view.call('/api/backups/refresh?unexpected=1', 'admin', { confirmed: true })).status, 400);
+});
+
+test('backup protection API requires admin confirmation, protects retention, audits fixed actions and supports release', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/backups/protections')).status, 401);
+  assert.equal((await view.call('/api/backups/protections', 'reader')).status, 403);
+  assert.equal((await view.call('/api/backups/protections', 'admin', { action: 'protect', confirmed: true })).status, 400);
+
+  const refreshed = await view.call('/api/backups/refresh', 'admin', { confirmed: true });
+  assert.equal(refreshed.status, 200);
+  const backupName = (await refreshed.json() as any).name;
+  const initial = await view.call('/api/backups/protections', 'admin');
+  assert.equal(initial.status, 200);
+  assert.deepEqual((await initial.json() as any).protections, []);
+
+  const protectedResponse = await view.call('/api/v1/backups/protections', 'admin', {
+    action: 'protect', confirmed: true, expectedStateRevision: 0, expectedRevision: 0,
+    name: backupName, expiresInDays: 30,
+  });
+  assert.equal(protectedResponse.status, 200, await protectedResponse.clone().text());
+  const protection = await protectedResponse.json() as any;
+  assert.equal(protection.stateRevision, 1);
+  assert.equal(protection.revision, 1);
+  assert.match(protection.contentSha256, /^[a-f0-9]{64}$/);
+  assert.equal((await view.call('/api/backups/protections', 'admin', { action: 'protect', confirmed: true,
+    expectedStateRevision: 0, expectedRevision: 0, name: backupName, expiresInDays: 30 })).status, 409);
+  assert.equal((await view.call('/api/backups/delete', 'admin', { name: backupName })).status, 409);
+  const listed = await view.call('/api/backups/protections', 'admin');
+  assert.equal(listed.status, 200);
+  const listedReport = await listed.json() as any;
+  assert.equal(listedReport.protections[0].active, true);
+  assert.doesNotMatch(JSON.stringify(listedReport), /PRIVATE_PASSWORD|PRIVATE_SOURCE|provider\.private/);
+
+  const audit = await view.call('/api/audit?action=POST%20%2Fapi%2Fbackups%2Fprotections', 'admin');
+  assert.equal(audit.status, 200);
+  assert.ok(((await audit.json() as any).entries as any[]).some(entry => entry.action === 'POST /api/backups/protections' && entry.status === 200));
+  const released = await view.call('/api/backups/protections', 'admin', { action: 'release', confirmed: true,
+    expectedStateRevision: 1, expectedRevision: 1, name: backupName });
+  assert.equal(released.status, 200, await released.clone().text());
+  assert.equal((await view.call('/api/backups/delete', 'admin', { name: backupName })).status, 200);
+});
+
+test('backup protection API fails closed when a protected backup changes or protection state is damaged', async context => {
+  const view = fixture(context);
+  const refreshed = await view.call('/api/backups/refresh', 'admin', { confirmed: true });
+  const name = (await refreshed.json() as any).name;
+  const digest = view.sqlite.prepare('SELECT sha256 FROM backups WHERE name=?').get(name)!.sha256;
+  const protectedResponse = await view.call('/api/backups/protections', 'admin', { action: 'protect', confirmed: true,
+    expectedStateRevision: 0, expectedRevision: 0, name, expiresInDays: 30 });
+  assert.equal(protectedResponse.status, 200);
+  view.sqlite.prepare('UPDATE backup_chunks SET body=? WHERE name=?').run('{}', name);
+  assert.equal((await view.call('/api/backups/protections', 'admin')).status, 503);
+  assert.equal(view.sqlite.prepare('SELECT sha256 FROM backups WHERE name=?').get(name)!.sha256, digest);
+  view.sqlite.prepare('DELETE FROM backup_protection_state').run();
+  assert.equal((await view.call('/api/backups/protections', 'admin')).status, 503);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM backup_protections').get()!.count, 1);
 });
 
 test('alert incident evidence survives coordinator restarts and empty selections without D1 writes', async context => {

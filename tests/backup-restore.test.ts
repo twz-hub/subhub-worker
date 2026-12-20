@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
+import { changeBackupProtection } from '../src/backup-protection.ts';
 import { inspectRecoveryPoints, normalizeBackupForRestore, previewBackupRestore, previewStoredBackupRestore, restoreBackup,
   backupRestoreTargetFingerprint, restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
@@ -13,7 +14,8 @@ import type { Env, NodeRecord } from '../src/types.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 type Row = Record<string, any>;
-const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql']
+const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql',
+  '0012_backup_retention_protections.sql']
   .map(name => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8')).join('\n');
 
 class MemoryStatement {
@@ -245,6 +247,34 @@ test('automatic backup stores per-chunk hashes and recovery-point inspection ide
   const damaged = (await inspectRecoveryPoints(env)).points[0];
   assert.equal(damaged.state, 'damaged');
   assert.deepEqual(damaged.failure, { code: 'BACKUP_CHUNK_DIGEST_MISMATCH', part: 0 });
+});
+
+test('automatic retention preserves pinned bytes and versions a changed same-day snapshot', async context => {
+  const { env, db } = fixture(context);
+  context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-14T16:30:00Z') });
+  const original = await saveAutoBackup(env);
+  const originalMetadata = db.rows('SELECT name,sha256 FROM backups')[0];
+  assert.equal(original.name, originalMetadata.name);
+  await changeBackupProtection(env.DB, { action: 'protect', confirmed: true, expectedStateRevision: 0,
+    expectedRevision: 0, name: originalMetadata.name, expiresInDays: 90 }, originalMetadata.sha256, Date.now());
+
+  db.connection.prepare("INSERT INTO settings(key,value) VALUES('clash_dns','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
+  const sameDay = await saveAutoBackup(env);
+  assert.equal(sameDay.changed, true);
+  assert.notEqual(sameDay.name, original.name);
+  assert.match(sameDay.name, /^subhub-auto-20261215-[a-f0-9]{64}\.json$/);
+  assert.equal(db.rows('SELECT sha256 FROM backups WHERE name=?', original.name)[0].sha256, originalMetadata.sha256);
+  assert.equal((await saveAutoBackup(env)).changed, false);
+
+  for (let day = 1; day <= 9; day++) {
+    context.mock.timers.tick(86_400_000);
+    db.connection.prepare("INSERT INTO settings(key,value) VALUES('retention-test',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .run(JSON.stringify(day));
+    await saveAutoBackup(env);
+  }
+  assert.equal(db.rows('SELECT COUNT(*) AS count FROM backups')[0].count, 8);
+  assert.equal(db.rows('SELECT COUNT(*) AS count FROM backups WHERE name=? AND sha256=?', original.name, originalMetadata.sha256)[0].count, 1);
+  assert.equal(db.rows('SELECT COUNT(*) AS count FROM backup_protections WHERE name=?', original.name)[0].count, 1);
 });
 
 test('restore normalizes supported historical backup versions while preserving omitted sections', async () => {

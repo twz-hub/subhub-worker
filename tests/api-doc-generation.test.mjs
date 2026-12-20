@@ -14,7 +14,8 @@ test('OpenAPI generation reflects each canonical route and explicit route-specif
     assert.equal(operation['x-subhub-access-class'], route.access);
     assert.ok(operation['x-subhub-api-aliases'].includes('/api/v1' + route.path.slice(4)));
     assert.deepEqual(operation.security, route.access === 'public' ? [] : [{ PanelSession: [] }]);
-    assert.equal(Object.hasOwn(operation, 'requestBody'), route.path === '/api/subs/sync/circuit/repair' && route.method === 'post');
+    const requiresRequestBody = route.method === 'post' && ['/api/subs/sync/circuit/repair', '/api/backups/protections'].includes(route.path);
+    assert.equal(Object.hasOwn(operation, 'requestBody'), requiresRequestBody);
   }
   assert.equal(document.components.securitySchemes.PanelSession.name, '__Host-subhub_panel');
   const timeline = document.paths['/api/backups/recovery-drill/events'].get;
@@ -33,6 +34,11 @@ test('OpenAPI generation reflects each canonical route and explicit route-specif
   assert.equal(circuitRepair.requestBody.content['application/json'].schema.oneOf.length, 2);
   assert.equal(circuitRepair.requestBody.content['application/json'].schema.oneOf[0].properties.action.const, 'preview');
   assert.equal(circuitRepair.requestBody.content['application/json'].schema.oneOf[1].properties.action.const, 'apply');
+  const backupProtection = document.paths['/api/backups/protections'].post;
+  assert.equal(backupProtection.requestBody.required, true);
+  assert.equal(backupProtection.requestBody.content['application/json'].schema.oneOf.length, 2);
+  assert.equal(backupProtection.requestBody.content['application/json'].schema.oneOf[0].properties.action.const, 'protect');
+  assert.equal(backupProtection.requestBody.content['application/json'].schema.oneOf[1].properties.action.const, 'release');
 });
 
 test('generation is deterministic and generated summary discloses contract limitations', () => {

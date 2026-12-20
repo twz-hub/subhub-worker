@@ -226,6 +226,35 @@ compensation and health-job restoration share one D1 batch and run only if the
 restored target still matches its post-restore fingerprint. This prevents both
 the metadata apply and its compensation from overwriting a concurrent change.
 
+## Protect recovery points from retention cleanup
+
+An administrator can inspect protected recovery points with
+`GET /api/backups/protections`. The bounded response includes the global state
+revision and each entry revision. To protect an already stored, fully verified
+backup, send `POST /api/backups/protections` with
+`{"action":"protect","name":"subhub-auto-20261221.json","expiresInDays":30,"confirmed":true,"expectedStateRevision":0,"expectedRevision":0}`.
+The first entry uses `expectedRevision:0`; a re-protection or extension uses
+the currently listed entry revision. To release a protection, send the same
+confirmation and both expected revisions with `action:"release"` and omit
+`expiresInDays`. Stale global or entry revisions return 409. Protection is
+limited to seven active recovery points and 90 days per operation.
+
+Each protection stores the exact body SHA-256 and is only created after
+verifying the backup. The list re-verifies active entries; missing, damaged or
+changed content and malformed retention state fail closed. Manual deletion
+returns 409 while protection is active. Daily cleanup keeps the newest seven
+unprotected points in addition to active protections; expired entries are
+removed during cleanup. If the current day's rolling point is protected and
+business content changes, refresh stores a separate digest-suffixed backup
+instead of replacing the protected bytes. The refresh response returns its
+actual name. D1 keeps at most seven active protections; older unprotected
+recovery points remain subject to ordinary retention, so download and archive
+independent copies for database-loss recovery.
+
+Both protection endpoints use the heavy per-account/coordinator rate budget.
+The fixed-path administrator audit records method and HTTP status, but never
+the selected backup name, digest, expiration or backup contents.
+
 ## Archive a downloaded business backup
 
 Use Node 22.12 or later, an explicitly selected downloaded JSON file, and a new

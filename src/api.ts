@@ -17,7 +17,9 @@ import { exportAuditExportIntegrityReport, buildAuditExportIntegrityReport,
   type AuditExportIntegrityReportFormat } from './audit-export-integrity-report';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore,
-  readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
+  loadVerifiedBackup, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
+import { backupProtectionRegistry, changeBackupProtection, deleteBackupIfUnprotected,
+  parseBackupProtectionCommand } from './backup-protection';
 import { compareBackups, exportBackupComparison, parseBackupComparisonFormat, parseBackupComparisonRequest } from './backup-comparison';
 import { BACKUP_COMPARISON_EVIDENCE_LIMITS, parseBackupComparisonEvidenceQuery } from './backup-comparison-evidence';
 import { backupComparisonEvidenceSigningKeyManifest, signBackupComparisonEvidenceAttestation,
@@ -3435,6 +3437,49 @@ const routes: Record<string, Handler> = {
     const { points } = await inspectRecoveryPoints(ctx.env);
     return ok({ backups: points, recoveryPoints: points });
   },
+  'GET /api/backups/protections': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份保护查询不接受参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    try {
+      const report = await backupProtectionRegistry(ctx.env.DB);
+      for (const protection of report.protections) if (protection.active) {
+        const backup = await loadVerifiedBackup(ctx.env, protection.name);
+        if (!backup || backup.contentSha256 !== protection.contentSha256) {
+          return fail('备份保护内容完整性不匹配，拒绝报告受保护状态', 503);
+        }
+      }
+      return ok(report);
+    } catch (error) {
+      if (error instanceof PublicError && /保护持久状态损坏|完整性校验/u.test(error.message)) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/backups/protections': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份保护操作不接受参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const command = parseBackupProtectionCommand(ctx.data);
+    let digest: string | null = null;
+    if (command.action === 'protect') {
+      try {
+        const backup = await loadVerifiedBackup(ctx.env, command.name);
+        if (!backup) return fail('备份不存在', 404);
+        if (backup.integrity !== 'sha256') return fail('旧备份缺少正文摘要，请先刷新备份后再保护', 409);
+        digest = backup.contentSha256;
+      } catch (error) {
+        if (error instanceof PublicError && error.message.includes('完整性校验')) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    try {
+      return ok(await changeBackupProtection(ctx.env.DB, command, digest));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('冲突') || error.message.includes('数量已达上限')) return fail(error.message, 409);
+      if (/持久状态损坏|摘要不匹配|内容完整性/u.test(error.message)) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'POST /api/backups/compare': async ctx => {
     const request = parseBackupComparisonRequest(ctx.data);
     const format = parseBackupComparisonFormat(ctx.url.searchParams);
@@ -3596,8 +3641,8 @@ const routes: Record<string, Handler> = {
   'POST /api/backups/refresh': async ctx => {
     if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');
     if (Object.keys(ctx.data).length !== 1 || ctx.data.confirmed !== true) throw new PublicError('必须明确确认备份刷新');
-    const changed = await saveAutoBackup(ctx.env);
-    return ok({ refreshed: changed, name: 'subhub-auto-' + now().slice(0, 10).replace(/-/g, '') + '.json' });
+    const refreshed = await saveAutoBackup(ctx.env);
+    return ok({ refreshed: refreshed.changed, name: refreshed.name });
   },
   'POST /api/backups/recovery-plan': previewRequest(buildRecoveryPlan),
   'POST /api/backups/restore-preview': async ctx => {
@@ -3636,8 +3681,10 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/backups/delete': async ctx => {
     const name = str(ctx.data.name);
-    const result = await ctx.env.DB.prepare('DELETE FROM backups WHERE name=?').bind(name).run();
-    return result.meta.changes ? ok({ deleted: name }) : fail('备份不存在', 404);
+    const result = await deleteBackupIfUnprotected(ctx.env.DB, name);
+    if (result.deleted) return ok({ deleted: name });
+    if (result.reason === 'protected') return fail('备份仍在保护期内，先显式释放保护再删除', 409);
+    return fail('备份不存在', 404);
   },
   'GET /api/clash/status': async ctx => ok(await clashStatus(ctx.env)),
   'POST /api/clash/sync': async ctx => ok(await syncClash(ctx.env)),
