@@ -47,7 +47,9 @@
       if (node.status === 'alive') {
         alive++; place.alive++;
         if (typeof node.latency_ms === 'number' && Number.isFinite(node.latency_ms) && node.latency_ms >= 0) {
-          latencyTotal += node.latency_ms; latencyCount++; slow.push({ name: safeText(node.name), ms: node.latency_ms });
+          latencyTotal += node.latency_ms; latencyCount++;
+          const id = typeof node.id === 'string' && node.id.length <= 128 && node.id.trim() ? node.id : null;
+          slow.push({ id, name: safeText(node.name), ms: node.latency_ms });
         }
       }
       countries.set(country, place);
@@ -206,8 +208,12 @@
     }
     if (!report.slow.length) slow.appendChild(element('p', 'health-analytics-empty', '暂无有效延迟样本'));
     for (const item of report.slow) {
-      const row = element(deps.onNode ? 'button' : 'div', 'health-analytics-row' + (deps.onNode ? ' health-analytics-action' : ''));
-      if (deps.onNode) { row.type = 'button'; row.addEventListener('click', () => { if (allowed() && renderOwner === epoch()) deps.onNode(item.name); }); }
+      const actionable = typeof item.id === 'string' && typeof deps.onNode === 'function';
+      const row = element(actionable ? 'button' : 'div', 'health-analytics-row' + (actionable ? ' health-analytics-action' : ''));
+      if (actionable) {
+        row.type = 'button';
+        row.addEventListener('click', () => { if (allowed() && renderOwner === epoch()) deps.onNode(item.id); });
+      }
       row.append(element('span', 'health-analytics-row-name', item.name), element('span', 'health-analytics-row-meta', item.ms + ' ms')); slow.appendChild(row);
     }
     lower.append(countries, slow); controls.content.appendChild(lower);

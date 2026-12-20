@@ -39,6 +39,9 @@ function find(root: ElementStub, predicate: (node: ElementStub) => boolean): Ele
   if (predicate(root)) return root;
   for (const child of root.children) { const result = find(child, predicate); if (result) return result; }
 }
+function collect(root: ElementStub, predicate: (node: ElementStub) => boolean): ElementStub[] {
+  return [...(predicate(root) ? [root] : []), ...root.children.flatMap(child => collect(child, predicate))];
+}
 const checked = new Date().toISOString();
 const healthy = { name: '<img src=x>', country: 'JP', source: 'subscription', type: 'vless', status: 'alive', latency_ms: 22,
   last_check: checked, history: Array.from({ length: 3 }, () => ({ t: checked, ok: 1, ms: 22 })) };
@@ -58,6 +61,53 @@ test('local analytics shares quality scores, renders accessible text and never r
   analytics.refresh(); assert.equal(requests, 0);
 });
 
+test('high-latency actions open the exact node id even when visible names collide', () => {
+  const opened: string[] = [];
+  const { analytics, root } = fixture({ onNode: (id: string) => opened.push(id) });
+  const matching = [
+    { ...healthy, id: 'node-first', name: 'Same visible name', latency_ms: 900 },
+    { ...healthy, id: 'node-second', name: 'Same visible name', latency_ms: 800 },
+  ];
+  analytics.updateNodes(matching);
+  const actions = collect(root, node => node.className.includes('health-analytics-action') && node.textContent.includes('Same visible name'));
+  assert.equal(actions.length, 2);
+  assert.match(actions[0].textContent, /Same visible name900 ms/);
+  actions[0].click(); actions[1].click();
+  assert.deepEqual(opened, ['node-first', 'node-second']);
+  assert.doesNotMatch(root.textContent, /node-first|node-second/);
+});
+
+test('high-latency rows without a usable id remain descriptive and do not navigate', () => {
+  let navigations = 0;
+  const { analytics, root } = fixture({ onNode: () => navigations++ });
+  analytics.updateNodes([{ ...healthy, name: 'No stable id' }]);
+  const row = find(root, node => node.className.includes('health-analytics-row') && node.textContent.includes('No stable id'));
+  assert.equal(row?.tagName, 'div');
+  assert.equal(row?.className.includes('health-analytics-action'), false);
+  row?.click();
+  assert.equal(navigations, 0);
+});
+
+test('dashboard health-analysis action passes the stable id to the detail opener', async () => {
+  const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+  const start = app.indexOf('function ensureHealthAnalytics()');
+  const end = app.indexOf('function pageFromLocation()', start);
+  assert.ok(start >= 0 && end > start);
+  let bindings: any;
+  const opened: string[] = [];
+  const context: any = {
+    healthAnalyticsStarted: false, healthAnalyticsRequest: null, authEpoch: 7,
+    state: { nodes: [healthy] }, isAdmin: () => true, countryLabel: () => 'Japan',
+    openDetail: (id: string) => opened.push(id), $: () => ({}),
+    globalThis: { SubHubPanelDeferredAssets: { loadAsset: async () => true },
+      SubHubHealthAnalytics: { bind: (value: unknown) => { bindings = value; }, mount() {}, updateNodes() {} } },
+  };
+  runInNewContext(app.slice(start, end) + '\nthis.runEnsure = ensureHealthAnalytics;', context);
+  await context.runEnsure();
+  bindings.onNode('node-second');
+  assert.deepEqual(opened, ['node-second']);
+});
+
 test('empty and all-unmeasured nodes show honest compact states without a fake trend', () => {
   const { analytics, root } = fixture({ getNodes: () => [] });
   assert.match(root.textContent, /当前列表没有节点/);
@@ -71,11 +121,12 @@ test('empty and all-unmeasured nodes show honest compact states without a fake t
 
 test('authorization loss and epoch changes clear cached nodes and block old navigation controls', () => {
   let allowed = true, epoch = 1, navigations = 0;
-  const { analytics, root } = fixture({ authorized: () => allowed, epoch: () => epoch, getNodes: () => [healthy], onNode: () => navigations++ });
+  const { analytics, root } = fixture({ authorized: () => allowed, epoch: () => epoch,
+    getNodes: () => [{ ...healthy, id: 'protected-node' }], onNode: () => navigations++ });
   const old = find(root, node => node.className.includes('health-analytics-action') && node.textContent.includes('<img'));
   epoch++; old?.click(); assert.equal(navigations, 0);
   analytics.render([healthy]); assert.match(root.textContent, /分析暂不可用/);
-  analytics.updateNodes([{ ...healthy, name: 'New session' }]); old?.click(); assert.equal(navigations, 0);
+  analytics.updateNodes([{ ...healthy, id: 'replacement-node', name: 'New session' }]); old?.click(); assert.equal(navigations, 0);
   allowed = false; analytics.updateNodes([healthy]); analytics.refresh();
   assert.match(root.textContent, /分析暂不可用/);
   assert.doesNotMatch(root.textContent, /<img|22 ms/);

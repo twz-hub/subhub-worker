@@ -697,7 +697,7 @@ function ensureHealthAnalytics() {
     analytics.bind({
       getNodes: () => state.nodes, authorized: isAdmin, epoch: () => authEpoch, countryLabel,
       onCountry: country => showNodeResults('', country),
-      onNode: name => { setNodeFilters({ q: name, status: '', country: '' }); goto('nodes'); },
+      onNode: id => openDetail(id),
     });
     analytics.mount($('#healthAnalyticsMount'));
     analytics.updateNodes(state.nodes);
