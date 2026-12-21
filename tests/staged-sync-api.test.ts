@@ -168,6 +168,17 @@ test('D1 source changes left before coordinator delivery are replayed on alarm a
   assert.deepEqual((await (await view.call(path)).json() as any).deliveries, []);
 });
 
+test('deleting a source discards its pending remote-sync checkpoint', async context => {
+  const view = fixture(context), now = view.time();
+  view.stored.set('remote-sync:job', { version: 1, sourceId: 'source', createdAt: now,
+    expiresAt: now + 48 * 60 * 60_000, urlHash: 'a'.repeat(64), offset: 0, parts: 0, userinfo: null, phase: 'fetching' });
+  view.stored.set('remote-sync:part:0', new Uint8Array([1]));
+
+  assert.equal((await view.call('/api/subs/delete', { id: 'source' })).status, 200);
+  assert.equal(view.stored.has('remote-sync:job'), false);
+  assert.equal(view.stored.has('remote-sync:part:0'), false);
+});
+
 test('resumable sync circuit repair previews a corrupt state and applies only its current fingerprint', async context => {
   const view = fixture(context), key = 'remote-sync:circuit:source';
   view.stored.set(key, { version: 7, failures: 3, openUntil: 0, probeUntil: 0, privateValue: 'PRIVATE_CIRCUIT_DATA' });

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { authorize } from '../src/auth.ts';
+import type { Context } from '../src/types.ts';
 import { errorResponse } from '../src/error-response.ts';
 import { AppSignal, PublicError } from '../src/util.ts';
 
@@ -38,4 +40,21 @@ test('quota and data lock errors retain their specific status and public message
   assert.equal(platformQuotaBody.quota, true);
   assert.equal(locked.status, 409);
   assert.equal(lockedBody.error, '数据正在更新，请稍后重试');
+});
+
+test('unauthenticated protected requests hit shared API admission before probing users', async () => {
+  let admissions = 0, userProbes = 0;
+  const env = { DB: { prepare(sql: string) { return { async first() {
+    if (sql === 'SELECT 1 FROM users LIMIT 1') userProbes++;
+    return null;
+  } }; } }, CLOUD: { admitApiRequest() { admissions++; return admissions === 2 ? 17 : 0; } } } as any;
+  const context = (): Context => {
+    const url = new URL('https://panel.example.invalid/api/users');
+    return { request: new Request(url), url, env, data: {} };
+  };
+  assert.equal((await authorize(context()))?.status, 401);
+  const limited = await authorize(context());
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('Retry-After'), '17');
+  assert.equal(userProbes, 1);
 });

@@ -568,7 +568,8 @@ export function exportAuditFilterPresetBundle(input: unknown, nowMs = Date.now()
 
 function presetBundleCsvCell(value: unknown): string {
   const text = value === null || value === undefined ? '' : typeof value === 'string' ? value : String(value);
-  return `"${text.replaceAll('"', '""')}"`;
+  const safe = typeof value === 'string' && /^[\s]*[=+@-]/u.test(text) ? `'${text}` : text;
+  return `"${safe.replaceAll('"', '""')}"`;
 }
 
 export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilterPresetBundleExportQuery, nowMs = Date.now()) {
@@ -1224,7 +1225,8 @@ export function auditFilterPresetStatistics(presetInput: unknown, auditInput: un
 
 function csvCell(value: unknown): string {
   const text = value === null || value === undefined ? '' : typeof value === 'string' ? value : JSON.stringify(value);
-  return `"${text.replaceAll('"', '""')}"`;
+  const safe = typeof value === 'string' && /^[\s]*[=+@-]/u.test(text) ? `'${text}` : text;
+  return `"${safe.replaceAll('"', '""')}"`;
 }
 
 export function auditFilterPresetStatisticsDownload(presetInput: unknown, auditInput: unknown,

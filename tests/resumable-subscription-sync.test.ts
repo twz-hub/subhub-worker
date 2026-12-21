@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { ResumableSubscriptionSync, type ResumableSyncStorage } from '../src/resumable-subscription-sync';
+import { RESUMABLE_SYNC_LIMITS, ResumableSubscriptionSync, type ResumableSyncStorage } from '../src/resumable-subscription-sync';
+import { MAX_BODY } from '../src/fetch';
 import type { Env } from '../src/types';
 import { sha256 } from '../src/util';
 
@@ -181,6 +182,42 @@ test('same source id with a changed subscription URL restarts at byte zero witho
   assert.notEqual(job.urlHash, oldHash);
   assert.equal(job.offset, 98_304);
   assert.doesNotMatch(JSON.stringify([...view.storage.values]), /changed-feed|8\.8\.4\.4/);
+});
+
+test('corrupt checkpoints beyond the body limit restart without requesting an out-of-range offset', async context => {
+  const view = fixture(context, body), now = Date.parse('2026-12-12T12:00:00Z');
+  view.storage.values.set('remote-sync:job', { version: 1, sourceId: 'source', createdAt: now,
+    expiresAt: now + RESUMABLE_SYNC_LIMITS.lifetimeMs, urlHash: await sha256(view.source().url), offset: 8 * 1024 * 1024 + 1,
+    parts: 0, userinfo: null, phase: 'fetching' });
+
+  await new ResumableSubscriptionSync(view.storage, () => now).advance(view.env, view.source());
+  assert.ok(view.ranges[0].startsWith('bytes=0-'));
+});
+
+test('a checkpoint at the body limit restarts and records fetch failures for source governance', async context => {
+  const view = fixture(context, body), now = Date.parse('2026-12-12T12:00:00Z');
+  view.storage.values.set('remote-sync:job', { version: 1, sourceId: 'source', createdAt: now,
+    expiresAt: now + RESUMABLE_SYNC_LIMITS.lifetimeMs, urlHash: await sha256(view.source().url), offset: MAX_BODY,
+    parts: 0, userinfo: null, phase: 'fetching' });
+  const outcomes: string[] = [];
+  (view.env as any).CLOUD = { recordSourceSync: (_id: string, outcome: string) => outcomes.push(outcome) };
+  view.setResponder(() => { throw new Error('synthetic fetch failure'); });
+  await assert.rejects(new ResumableSubscriptionSync(view.storage, () => now).advance(view.env, view.source()), /无法连接远程服务/);
+  assert.deepEqual(outcomes, ['fetch_failed']);
+  assert.ok(view.ranges[0].startsWith('bytes=0-'));
+});
+
+test('discarding a source deletes the checkpoint and all chunks in one storage operation', async context => {
+  const view = fixture(context, body);
+  const sync = new ResumableSubscriptionSync(view.storage, () => Date.parse('2026-12-12T12:00:00Z'));
+  await sync.advance(view.env, view.source());
+  const deletes: string[][] = [];
+  const originalDelete = view.storage.delete.bind(view.storage);
+  view.storage.delete = async keys => { deletes.push([...keys]); return originalDelete(keys); };
+  assert.equal(await sync.discardSource('source'), true);
+  assert.equal(deletes.length, 1);
+  assert.ok(deletes[0].includes('remote-sync:job'));
+  assert.ok(deletes[0].includes('remote-sync:part:0'));
 });
 
 test('a continuation that drops its established ETag is discarded instead of mixed', async context => {

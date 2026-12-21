@@ -316,6 +316,26 @@ test('successful login work is bounded by one persistent budget across account n
   } finally { db.close(); }
 });
 
+test('unknown and non-PBKDF2 accounts perform password-hash work before returning the same login failure', async t => {
+  const db = new MemoryD1();
+  try {
+    await seedUser(db, 'legacy-user');
+    const deriveBits = crypto.subtle.deriveBits.bind(crypto.subtle);
+    let derivations = 0;
+    t.mock.method(crypto.subtle, 'deriveBits', (...args: Parameters<SubtleCrypto['deriveBits']>) => {
+      derivations++;
+      return deriveBits(...args);
+    });
+    const unknown = await login(db, 'wrong-password', 'unknown-user');
+    assert.equal(unknown.status, 401);
+    assert.equal(derivations, 1);
+    derivations = 0;
+    const legacy = await login(db, 'wrong-password', 'legacy-user');
+    assert.equal(legacy.status, 401);
+    assert.equal(derivations, 1);
+  } finally { db.close(); }
+});
+
 test('parallel login work reservations admit only the remaining budget and refund overload failure counters', async t => {
   const db = new MemoryD1();
   try {

@@ -516,6 +516,7 @@ export async function inspectRecoveryPoints(env: Env, page: RecoveryPointPageReq
         integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity, contentSha256: backup.contentSha256,
         reviewReasons: preview.reviewReasons, impact: preview.impact });
     } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
       const failure = error && typeof error === 'object' ? error as { integrityCode?: unknown; part?: unknown } : {};
       const code = typeof failure.integrityCode === 'string' && /^BACKUP_[A-Z_]+$/.test(failure.integrityCode)
         ? failure.integrityCode : 'BACKUP_RESTORE_VALIDATION_FAILED';
@@ -553,6 +554,9 @@ export async function restoreBackup(env: Env, payload: Record<string, any>, fina
   serializeBackup(payload);
   const compatiblePayload = normalizeBackupForRestore(payload);
   const { nodes, restoredTokens, restoredSubs, patch, impact } = await prepareRestore(compatiblePayload, env);
+  await env.CLOUD?.cancelStagedSync?.();
+  const resumableSourceId = await env.CLOUD?.resumableSyncSourceId?.();
+  if (resumableSourceId) await env.CLOUD?.discardResumableSyncSource?.(resumableSourceId);
   const statements: D1PreparedStatement[] = [
     env.DB.prepare("UPDATE health_jobs SET state='cancelled',lease_token=NULL,lease_until=0 WHERE state='running'"),
     env.DB.prepare('DELETE FROM nodes'), ...nodeInsertStatements(env, nodes),

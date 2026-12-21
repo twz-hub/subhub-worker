@@ -86,14 +86,19 @@ export interface ResumableCircuitRepairPreview {
   canRepair: boolean;
   expectedStateSha256: string | null;
 }
-const validJob = (value: unknown): value is Job => {
+const validJob = (value: unknown, nowMs = Date.now()): value is Job => {
   if (!value || typeof value !== 'object') return false;
   const job = value as Job;
-  return job.version === 1 && /^[\w-]{1,128}$/.test(job.sourceId) && Number.isSafeInteger(job.createdAt) &&
-    Number.isSafeInteger(job.expiresAt) && Number.isSafeInteger(job.offset) && job.offset >= 0 &&
+  const timestampValid = Number.isSafeInteger(nowMs) && nowMs >= 0 && nowMs <= 8_640_000_000_000_000 &&
+    Number.isSafeInteger(job.createdAt) && job.createdAt >= 0 && job.createdAt <= nowMs &&
+    Number.isSafeInteger(job.expiresAt) && job.expiresAt === job.createdAt + RESUMABLE_SYNC_LIMITS.lifetimeMs &&
+    job.expiresAt <= 8_640_000_000_000_000;
+  const offsetValid = Number.isSafeInteger(job.offset) && job.offset >= 0 && job.offset <= MAX_BODY &&
+    (job.phase !== 'fetching' || job.offset < MAX_BODY && (job.total === undefined || job.offset < job.total));
+  return job.version === 1 && /^[\w-]{1,128}$/.test(job.sourceId) && timestampValid && offsetValid &&
     /^[a-f0-9]{64}$/.test(job.urlHash) &&
     Number.isSafeInteger(job.parts) && job.parts >= 0 && job.parts <= 100 &&
-    (job.total === undefined || Number.isSafeInteger(job.total) && job.total >= 0 && job.total <= MAX_BODY) &&
+    (job.total === undefined || Number.isSafeInteger(job.total) && job.total >= job.offset && job.total <= MAX_BODY) &&
     (job.phase === 'fetching' || job.phase === 'committing') &&
     (job.partHashes === undefined || Array.isArray(job.partHashes) && job.partHashes.length === job.parts &&
       job.partHashes.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))) &&
@@ -161,8 +166,7 @@ export class ResumableSubscriptionSync {
 
   private async clear(job?: Job) {
     const count = Math.max(job?.parts || 0, 100);
-    await this.storage.delete([JOB_KEY]);
-    await this.storage.delete(Array.from({ length: count }, (_, index) => partKey(index)));
+    await this.storage.delete([JOB_KEY, ...Array.from({ length: count }, (_, index) => partKey(index))]);
   }
 
   private async enterCircuit(sourceId: string): Promise<boolean> {
@@ -196,15 +200,15 @@ export class ResumableSubscriptionSync {
   async discardExpired(): Promise<void> {
     return this.serialize(async () => {
       const value = await this.storage.get<unknown>(JOB_KEY);
-      if (validJob(value) && value.expiresAt <= this.clock()) await this.clear(value);
+      if (validJob(value, this.clock()) && value.expiresAt <= this.clock()) await this.clear(value);
     });
   }
 
   async discardSource(sourceId: string): Promise<boolean> {
     return this.serialize(async () => {
       const value = await this.storage.get<unknown>(JOB_KEY);
-      if (!validJob(value) || value.sourceId !== sourceId) return false;
-      await this.clear(value);
+      if (!value || typeof value !== 'object' || (value as { sourceId?: unknown }).sourceId !== sourceId) return false;
+      await this.clear(validJob(value, this.clock()) ? value : undefined);
       return true;
     });
   }
@@ -220,10 +224,10 @@ export class ResumableSubscriptionSync {
     const storedJob = await this.storage.get<unknown>(JOB_KEY);
     const urlHash = await sha256(String(sub.url));
     let job = storedJob as Job | undefined;
-    if (!validJob(job) || job.expiresAt <= nowMs || job.sourceId !== sourceId || job.urlHash !== urlHash ||
+    if (!validJob(job, nowMs) || job.expiresAt <= nowMs || job.sourceId !== sourceId || job.urlHash !== urlHash ||
         job.parts > 0 && !job.partHashes) {
       await this.assertCircuitHealthy(sourceId);
-      if (storedJob !== undefined) await this.clear(validJob(storedJob) ? storedJob : undefined);
+      if (storedJob !== undefined) await this.clear(validJob(storedJob, nowMs) ? storedJob : undefined);
       job = { version: 1, sourceId, createdAt: nowMs, expiresAt: nowMs + RESUMABLE_SYNC_LIMITS.lifetimeMs,
         urlHash,
         offset: 0, parts: 0, userinfo: null, phase: 'fetching' } satisfies Job;
@@ -240,11 +244,13 @@ export class ResumableSubscriptionSync {
       try { response = await fetchSubscription(env, String(sub.url), { headers }); }
       catch (error) {
         await this.recordCircuitFailure(sourceId, halfOpen);
+        env.CLOUD?.recordSourceSync?.(sourceId, isQuotaError(error) ? 'quota_limited' : 'fetch_failed');
         throw error;
       }
       const body = response.bytes;
       if (body.byteLength > MAX_BODY) {
         await this.recordCircuitFailure(sourceId, halfOpen);
+        env.CLOUD?.recordSourceSync?.(sourceId, 'fetch_failed');
         await this.clear(job);
         throw new PublicError('远程响应超过 8 MiB 限制，已清除断点并保留现有节点');
       }
@@ -252,6 +258,7 @@ export class ResumableSubscriptionSync {
       const declaredLength = contentLength === null ? null : /^(?:0|[1-9]\d*)$/.test(contentLength) ? Number(contentLength) : NaN;
       if (declaredLength !== null && (!Number.isSafeInteger(declaredLength) || declaredLength > MAX_BODY || declaredLength !== body.byteLength)) {
         await this.recordCircuitFailure(sourceId, halfOpen);
+        env.CLOUD?.recordSourceSync?.(sourceId, 'fetch_failed');
         await this.clear(job);
         throw new PublicError('订阅服务器响应长度不一致，已丢弃断点并保留现有节点');
       }
@@ -279,6 +286,7 @@ export class ResumableSubscriptionSync {
             job.total !== undefined && job.total !== total ||
             job.etag && job.etag !== etag || !job.etag && job.lastModified && job.lastModified !== lastModified) {
           await this.recordCircuitFailure(sourceId, halfOpen);
+          env.CLOUD?.recordSourceSync?.(sourceId, 'fetch_failed');
           await this.clear(job);
           throw new PublicError('订阅分片响应不一致，已丢弃断点并保留现有节点');
         }
@@ -300,6 +308,7 @@ export class ResumableSubscriptionSync {
         await this.storage.put({ [partKey(job.parts - 1)]: body, [JOB_KEY]: job });
       } else {
         await this.recordCircuitFailure(sourceId, halfOpen);
+        env.CLOUD?.recordSourceSync?.(sourceId, 'fetch_failed');
         await this.clear(job);
         throw new PublicError('订阅服务器不支持有效的分片响应');
       }

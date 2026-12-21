@@ -2305,7 +2305,7 @@ const routes: Record<string, Handler> = {
     if (Object.keys(ctx.data).length !== 1 || ctx.data.action !== undefined) throw new PublicError('数据保留操作无效');
     if (!ctx.env.CLOUD?.setRetentionPolicy) return fail('数据保留策略需要云端协调器', 503);
     const policy = normalizeRetentionPolicy(ctx.data.policy);
-    ctx.env.CLOUD.setRetentionPolicy(policy);
+    await ctx.env.CLOUD.setRetentionPolicy(policy);
     return ok({ policy, limits: retentionLimits(policy) });
   },
   'GET /api/health/scores': async ctx => {
@@ -3433,9 +3433,11 @@ const routes: Record<string, Handler> = {
     return ok({ name, url });
   },
   'POST /api/subs/delete': async ctx => {
-    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).run();
-    ctx.env.CLOUD?.forgetSourceSync?.(str(ctx.data.id));
-    ctx.env.CLOUD?.forgetSourceLabels?.(str(ctx.data.id));
+    const sourceId = str(ctx.data.id);
+    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(sourceId).run();
+    await ctx.env.CLOUD?.discardResumableSyncSource?.(sourceId);
+    ctx.env.CLOUD?.forgetSourceSync?.(sourceId);
+    ctx.env.CLOUD?.forgetSourceLabels?.(sourceId);
     return ok();
   },
   'GET /api/settings': async ctx => {

@@ -1,6 +1,7 @@
 import type { Context, Handler, Session } from './types';
 import { deviceCategory } from './device-sessions';
 import { AppSignal, base64Decode, base64Encode, fail, id, json, now, ok, randomHex, safeEqual, sha256, str, textEncoder } from './util';
+import { anonymousAdmissionPath } from './api-rate-limits';
 
 const COOKIE = 'subhub_panel', HOST_COOKIE = '__Host-subhub_panel', TTL = 7 * 86400;
 const ATTEMPT_WINDOW_SECONDS = 300;
@@ -22,10 +23,11 @@ async function hashPassword(password: string, salt = randomHex(16)) {
   return `pbkdf2$${salt}$${[...new Uint8Array(bits)].map(v => v.toString(16).padStart(2, '0')).join('')}`;
 }
 const isLegacyPasswordHash = (hash: string) => /^[a-f0-9]{64}$/.test(hash);
+const usesPbkdf2PasswordHash = (hash: string) => hash.startsWith('pbkdf2$') && hash.split('$')[1]?.length === 32;
 async function verifyPassword(password: string, hash: string) {
   if (isLegacyPasswordHash(hash)) return safeEqual(await sha256(password), hash);
   const [, salt] = hash.split('$');
-  return hash.startsWith('pbkdf2$') && salt?.length === 32 && safeEqual(await hashPassword(password, salt), hash);
+  return usesPbkdf2PasswordHash(hash) && salt?.length === 32 && safeEqual(await hashPassword(password, salt), hash);
 }
 function passwordValid(value: unknown) { return typeof value === 'string' && value.length >= 12 && value.length <= 256; }
 function cookie(ctx: Context, value: string, age = TTL) {
@@ -81,7 +83,16 @@ const readPaths = new Set(['/api/my/subscription', '/api/me/sessions', '/api/my/
 export async function authorize(ctx: Context): Promise<Response | null> {
   if (publicPaths.has(ctx.url.pathname)) return null;
   ctx.session = await getSession(ctx) || undefined;
-  if (!ctx.session) return fail('请先登录', 401, { auth: true, setup_required: !await hasUsers(ctx) });
+  if (!ctx.session) {
+    const retry = ctx.env.CLOUD?.admitApiRequest?.(ctx.request.method,
+      anonymousAdmissionPath(ctx.request.method, ctx.url.pathname), '') ?? 0;
+    if (retry > 0) {
+      const response = fail('接口请求过于频繁，请稍后重试', 429, { retry_after: retry });
+      response.headers.set('Retry-After', String(retry));
+      return response;
+    }
+    return fail('请先登录', 401, { auth: true, setup_required: !await hasUsers(ctx) });
+  }
   if (ctx.session.role === 'admin') return null;
   if (ctx.request.method === 'GET' && (readPaths.has(ctx.url.pathname) ||
       ['/api/rate-limits/alerts/report-subscriptions', '/api/rate-limits/alerts/report-subscriptions/delivery-audit']
@@ -201,7 +212,12 @@ export const authRoutes: Record<string, Handler> = {
       return attemptLimit(ctx, LOGIN_WORK_KEY);
     }
     let user = await ctx.env.DB.prepare('SELECT * FROM users WHERE username=?').bind(username).first<any>();
-    if (!user || !await verifyPassword(password, user.password_sha)) {
+    if (!user) {
+      await hashPassword(password);
+      return fail('用户名或密码不正确', 401);
+    }
+    if (!await verifyPassword(password, user.password_sha)) {
+      if (!usesPbkdf2PasswordHash(user.password_sha)) await hashPassword(password);
       return fail('用户名或密码不正确', 401);
     }
     if (user.session_version === '') {

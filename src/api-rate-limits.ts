@@ -23,6 +23,7 @@ const FAIRNESS_BURST_ALLOWANCE: Partial<Record<ManagedClass, number>> = Object.f
   read: 12, write: 3, heavy: 2, alert_match: 1,
 });
 const externalAuth = new Set(['/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/password', '/api/users/create']);
+const protectedExternalAuth = new Set(['/api/me/password', '/api/users/password', '/api/users/create']);
 const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/revoke', '/api/me/sessions/revoke-all',
   '/api/backups/recovery-drill', '/api/backups/recovery-drill/events', '/api/ops/consistency-repair',
   '/api/health/alerts/inbox/audit', '/api/health/alerts/inbox/audit/export', '/api/health/alerts/inbox/export',
@@ -78,6 +79,11 @@ export function apiRateLimitClass(method: string, path: string): ApiRateClass {
   return method === 'GET' ? 'read' : 'write';
 }
 
+export function anonymousAdmissionPath(method: string, path: string): string {
+  const canonicalPath = canonicalApiPath(path) || path;
+  return method === 'POST' && protectedExternalAuth.has(canonicalPath) ? canonicalPath : '/api/me';
+}
+
 function windowValue(input: unknown, nowMs: number): RateWindow | undefined {
   if (!input || typeof input !== 'object') return;
   const value = input as RateWindow;
@@ -113,8 +119,13 @@ export function normalizeApiRateLimits(input: unknown, nowMs = Date.now()): ApiR
 }
 
 export function admitApiRequest(input: unknown, method: string, path: string, owner = '', nowMs = Date.now()) {
-  const state = normalizeApiRateLimits(input, nowMs), category = apiRateLimitClass(method, path);
-  if (category === 'external_auth') return { state, retrySeconds: 0 };
+  const state = normalizeApiRateLimits(input, nowMs);
+  let category = apiRateLimitClass(method, path);
+  if (category === 'external_auth') {
+    const canonicalPath = canonicalApiPath(path) || path;
+    if (method === 'POST' && protectedExternalAuth.has(canonicalPath)) category = 'write';
+    else return { state, retrySeconds: 0 };
+  }
   const limits = API_RATE_LIMITS[category], global = state.global[category] || { at: nowMs, count: 0 };
   const retry = (at: number) => Math.max(1, Math.ceil((at + API_RATE_WINDOW_MS - nowMs) / 1000));
   if (global.count >= limits.global) return { state, retrySeconds: retry(global.at) };

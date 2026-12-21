@@ -186,7 +186,8 @@ async function loadComparisonBackup(env: Env, name: string) {
     return { name, created: typeof row.created === 'string' ? row.created : '', size: backup.size,
       integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity, contentSha256: backup.contentSha256,
       payload: backup.payload as RecordValue, impact: impactSummary(preview) };
-  } catch {
+  } catch (error) {
+    if (!(error instanceof PublicError)) throw error;
     throw new PublicError('备份比较完整性校验失败，请重新选择有效恢复点');
   }
 }

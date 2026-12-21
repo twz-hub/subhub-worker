@@ -137,3 +137,84 @@ test('retention API requires administrator confirmation digest and exposes no ro
   assert.equal(rolledBack.status, 200);
   assert.equal(view.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('node-a')!.history, original);
 });
+
+test('retention policy changes invalidate old previews before they can apply', async context => {
+  const current = Date.parse('2026-12-12T12:00:00Z');
+  context.mock.method(Date, 'now', () => current);
+  const view = fixture(context, current);
+  const history = JSON.stringify([{ t: new Date(current - 14 * 86_400_000).toISOString(), ok: 0 }]);
+  view.sqlite.prepare('UPDATE nodes SET history=? WHERE id=?').run(history, 'node-a');
+
+  assert.equal((await view.call({ policy: { mode: 'compact' } })).status, 200);
+  const planResponse = await view.call({ action: 'plan' });
+  const plan = await planResponse.json() as { digest: string; affectedNodes: number };
+  assert.equal(plan.affectedNodes, 1);
+  assert.equal((await view.call({ policy: { mode: 'standard' } })).status, 200);
+  assert.equal((await view.call({ action: 'apply', confirmed: true, digest: plan.digest })).status, 400);
+  assert.equal(view.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('node-a')!.history, history);
+});
+
+test('high-density stale histories shrink retention batches and remain resumable', async context => {
+  const current = Date.parse('2026-12-12T12:00:00Z');
+  context.mock.method(Date, 'now', () => current);
+  const view = fixture(context, current);
+  const history = JSON.stringify(Array.from({ length: 40 }, (_, index) => ({
+    t: new Date(current - (31 + index) * 86_400_000).toISOString(), ok: index % 2, ms: index + 1, reason: 'timeout',
+  })));
+  const insert = view.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,history,created) VALUES(?,?,?,?,?,?,?,?,?)');
+  for (let index = 0; index < 50; index++) {
+    const id = `heavy-${String(index).padStart(2, '0')}`;
+    insert.run(id, id, '{}', 'trojan', `${id}.invalid`, 443, String(index).padStart(64, 'a'), history, '');
+  }
+
+  let planResponse = await view.call({ action: 'plan' });
+  assert.equal(planResponse.status, 200);
+  let plan = await planResponse.json() as { digest: string; scanned: number; complete: boolean };
+  assert.ok(plan.scanned > 0 && plan.scanned < 50);
+  assert.equal(plan.complete, false);
+  let pages = 0;
+  for (;;) {
+    const applied = await view.call({ action: 'apply', confirmed: true, digest: plan.digest });
+    assert.equal(applied.status, 200);
+    pages++;
+    if (plan.complete) break;
+    planResponse = await view.call({ action: 'plan' });
+    assert.equal(planResponse.status, 200);
+    plan = await planResponse.json() as typeof plan;
+    assert.ok(plan.scanned > 0);
+    assert.ok(pages <= 3, 'bounded batches must make forward progress');
+  }
+  assert.ok(pages > 1);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM nodes WHERE history!=?').get('[]')!.count, 1,
+    'the original fixture node retains its separate fresh sample');
+  assert.equal(view.sqlite.prepare("SELECT COUNT(*) AS count FROM nodes WHERE id LIKE 'heavy-%' AND history=?").get('[]')!.count, 50);
+});
+
+test('retention skips a single rollback snapshot too large to persist and advances its cursor', async context => {
+  const current = Date.parse('2026-12-12T12:00:00Z');
+  context.mock.method(Date, 'now', () => current);
+  const view = fixture(context, current);
+  const unpersistableHistory = JSON.stringify([{ t: new Date(current - 31 * 86_400_000).toISOString(), ok: 0,
+    padding: '"'.repeat(30_000) }]);
+  assert.ok(Buffer.byteLength(unpersistableHistory) <= 65_536);
+  view.sqlite.prepare('UPDATE nodes SET history=? WHERE id=?').run(unpersistableHistory, 'node-a');
+  const retainedHistory = JSON.stringify([{ t: new Date(current - 31 * 86_400_000).toISOString(), ok: 0 }]);
+  view.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,history,created) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run('node-z', 'node-z', '{}', 'trojan', 'node-z.invalid', 443, 'z'.repeat(64), retainedHistory, '');
+
+  const skippedResponse = await view.call({ action: 'plan' });
+  assert.equal(skippedResponse.status, 200);
+  const skipped = await skippedResponse.json() as { digest: string; scanned: number; complete: boolean };
+  assert.equal(skipped.scanned, 1);
+  assert.equal(skipped.complete, false);
+  assert.equal((await view.call({ action: 'apply', confirmed: true, digest: skipped.digest })).status, 200);
+  assert.equal(view.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('node-a')!.history, unpersistableHistory);
+
+  const nextResponse = await view.call({ action: 'plan' });
+  assert.equal(nextResponse.status, 200);
+  const next = await nextResponse.json() as { digest: string; scanned: number; complete: boolean };
+  assert.equal(next.scanned, 1);
+  assert.equal(next.complete, true);
+  assert.equal((await view.call({ action: 'apply', confirmed: true, digest: next.digest })).status, 200);
+  assert.equal(view.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('node-z')!.history, '[]');
+});

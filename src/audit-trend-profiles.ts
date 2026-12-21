@@ -984,7 +984,10 @@ export function auditTrendProfileBundleExport(input: unknown, format: 'json' | '
     text = [JSON.stringify({ type: 'metadata', version: bundle.version, scope: bundle.scope }),
       ...bundle.profiles.map(profile => JSON.stringify({ type: 'profile', ...profile }))].join('\n') + '\n';
   } else {
-    const cell = (value: string) => `"${value.replaceAll('"', '""')}"`;
+    const cell = (value: string) => {
+      const safe = /^[\s]*[=+@-]/u.test(value) ? `'${value}` : value;
+      return `"${safe.replaceAll('"', '""')}"`;
+    };
     text = '\uFEFF' + ['id,name,query_json', ...bundle.profiles.map(profile =>
       [profile.id, profile.name, JSON.stringify(profile.query)].map(cell).join(','))].join('\r\n') + '\r\n';
   }

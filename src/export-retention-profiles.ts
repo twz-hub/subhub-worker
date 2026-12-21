@@ -504,7 +504,9 @@ export function exportRetentionEvaluationReport(input: unknown, query: ExportRet
     reportCount: reports.length, reports };
   const csvCell = (value: unknown) => {
     const text = typeof value === 'string' ? value : JSON.stringify(value);
-    return `"${String(text ?? '').replaceAll('"', '""')}"`;
+    const normalized = String(text ?? '');
+    const safe = typeof value === 'string' && /^[\s]*[=+@-]/u.test(normalized) ? `'${normalized}` : normalized;
+    return `"${safe.replaceAll('"', '""')}"`;
   };
   if (query.format === 'json') return { ...result, text: JSON.stringify(result), contentType: 'application/json; charset=utf-8',
     filename: 'subhub-export-retention-evaluations.json' };

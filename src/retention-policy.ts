@@ -86,7 +86,7 @@ export interface RetentionHistoryPlan {
 export async function createRetentionHistoryPlan(rows: Array<{ id: string; history: string }>, policy: unknown = DEFAULT_RETENTION_POLICY,
   nowMs = Date.now()): Promise<RetentionHistoryPlan> {
   const normalized = normalizeRetentionPolicy(policy);
-  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Array.isArray(rows) || rows.length > RETENTION_PLAN_LIMITS.rows) {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 || !Array.isArray(rows) || rows.length > RETENTION_PLAN_LIMITS.rows) {
     throw new PublicError('数据保留计划无效');
   }
   const ids = new Set<string>(), changes: RetentionHistoryChange[] = [];
@@ -109,7 +109,10 @@ function unsignedPlan(plan: RetentionHistoryPlan) {
 }
 
 async function validateRetentionPlan(plan: RetentionHistoryPlan): Promise<void> {
-  if (!plan || plan.version !== 1 || !Array.isArray(plan.changes) || plan.changes.length > RETENTION_PLAN_LIMITS.rows ||
+  let policyValid = false;
+  try { policyValid = JSON.stringify(normalizeRetentionPolicy(plan?.policy)) === JSON.stringify(plan?.policy); } catch {}
+  if (!plan || plan.version !== 1 || !policyValid || !Number.isSafeInteger(plan.createdAt) || plan.createdAt < 0 ||
+      plan.createdAt > 8_640_000_000_000_000 || !Array.isArray(plan.changes) || plan.changes.length > RETENTION_PLAN_LIMITS.rows ||
       !/^[a-f0-9]{64}$/.test(plan.digest) || await sha256(JSON.stringify(unsignedPlan(plan))) !== plan.digest ||
       textEncoder.encode(JSON.stringify(unsignedPlan(plan))).byteLength > RETENTION_PLAN_LIMITS.rollbackBytes) {
     throw new PublicError('数据保留计划校验失败');
