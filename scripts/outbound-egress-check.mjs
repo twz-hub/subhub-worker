@@ -10,7 +10,8 @@ const input = get('--url');
 if (!input) throw new Error('Usage: node scripts/outbound-egress-check.mjs --url http://127.0.0.1:8801 [--remote] [--output <new-result.json>]');
 const base = new URL(input);
 const local = base.origin === 'http://127.0.0.1:8801';
-assert.ok(local || remote && base.protocol === 'https:' && /^subhub-egress-acceptance\.[a-z0-9-]+\.workers\.dev$/.test(base.hostname),
+assert.ok(local || remote && base.protocol === 'https:' && !base.port &&
+  /^subhub-egress-acceptance\.[a-z0-9-]+\.workers\.dev$/.test(base.hostname),
   'Only the isolated localhost fixture or an explicitly selected acceptance workers.dev deployment is permitted');
 assert.ok(!base.username && !base.password && base.pathname === '/' && !base.search && !base.hash, 'Supply the fixture origin only');
 async function read(path) {
