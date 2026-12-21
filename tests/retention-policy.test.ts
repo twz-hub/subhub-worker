@@ -141,7 +141,7 @@ test('retention history plan guard rolls back all writes on concurrent edits and
   fixture.sqlite.prepare('INSERT INTO nodes VALUES(?,?)').run('b', beforeB);
   const plan = await createRetentionHistoryPlan([{ id: 'a', history: beforeA }, { id: 'b', history: beforeB }], undefined, current);
   fixture.beforeBatch(() => fixture.sqlite.prepare('UPDATE nodes SET history=? WHERE id=?').run('concurrent', 'b'));
-  await assert.rejects(() => applyRetentionHistoryPlan(fixture.env.DB, plan));
+  await assert.rejects(() => applyRetentionHistoryPlan(fixture.env.DB, plan), /malformed JSON/);
   assert.equal(fixture.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('a')!.history, beforeA);
   assert.equal(fixture.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('b')!.history, 'concurrent');
   const large = JSON.stringify([{ t: iso(31) }, { t: iso(0), value: 'x'.repeat(35_000) }]);

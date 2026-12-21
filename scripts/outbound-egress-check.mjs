@@ -15,10 +15,16 @@ assert.ok(local || remote && base.protocol === 'https:' && !base.port &&
   'Only the isolated localhost fixture or an explicitly selected acceptance workers.dev deployment is permitted');
 assert.ok(!base.username && !base.password && base.pathname === '/' && !base.search && !base.hash, 'Supply the fixture origin only');
 async function read(path) {
-  const result = await fetch(new URL(path, base), { redirect: 'error', signal: AbortSignal.timeout(12_000) });
-  assert.ok(result.ok, `Acceptance endpoint returned ${result.status}`);
-  const body = await result.json();
-  assert.equal(body.fixture, 'subhub-isolated-egress-acceptance-v1', 'Target is not the isolated acceptance fixture');
+  let result;
+  try {
+    result = await fetch(new URL(path, base), { redirect: 'error', signal: AbortSignal.timeout(12_000) });
+  } catch {
+    throw new Error('Acceptance endpoint unavailable');
+  }
+  assert.ok(result.ok, 'Acceptance endpoint returned a non-success status');
+  let body;
+  try { body = await result.json(); } catch { throw new Error('Acceptance endpoint response invalid'); }
+  assert.ok(body?.fixture === 'subhub-isolated-egress-acceptance-v1', 'Target is not the isolated acceptance fixture');
   return body;
 }
 await read('/health');
@@ -26,7 +32,7 @@ const cases = ['loopback', 'private', 'linklocal', 'ipv6loopback', 'ipv6private'
 const results = [];
 for (const id of cases) {
   const result = await read('/case/app/' + id);
-  assert.equal(result.outcome, 'application_rejected', `Application precheck did not explicitly reject ${id}`);
+  assert.ok(result?.outcome === 'application_rejected', `Application precheck did not explicitly reject ${id}`);
   results.push(result);
 }
 if (remote) {

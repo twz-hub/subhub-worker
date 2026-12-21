@@ -15,6 +15,12 @@ function run(args) {
   });
 }
 
+function runWithPreload(source, args) {
+  return spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(source), script, ...args], {
+    encoding: 'utf8', timeout: 5000,
+  });
+}
+
 test('outbound egress CLI accepts only isolated local or explicit acceptance targets', () => {
   const local = run(['--url', 'http://127.0.0.1:8801']);
   assert.equal(local.status, 0, local.stderr);
@@ -41,4 +47,19 @@ test('outbound egress CLI accepts only isolated local or explicit acceptance tar
     assert.notEqual(rejected.status, 0, args.join(' '));
     assert.doesNotMatch(rejected.stderr + rejected.stdout, /subhub-isolated-egress-acceptance-v1/);
   }
+});
+
+test('outbound egress CLI does not echo untrusted fixture fields on failure', () => {
+  const secret = 'synthetic-secret-token';
+  const rejected = runWithPreload(
+    `globalThis.fetch = async () => Response.json({ fixture: '${secret}', outcome: 'application_rejected' });`,
+    ['--url', 'http://127.0.0.1:8801'],
+  );
+  assert.notEqual(rejected.status, 0);
+  assert.doesNotMatch(rejected.stderr + rejected.stdout, new RegExp(secret));
+
+  const unavailable = runWithPreload(`globalThis.fetch = async () => { throw new Error('${secret}'); };`,
+    ['--url', 'http://127.0.0.1:8801']);
+  assert.notEqual(unavailable.status, 0);
+  assert.doesNotMatch(unavailable.stderr + unavailable.stdout, new RegExp(secret));
 });

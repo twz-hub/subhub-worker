@@ -23,9 +23,9 @@ test('signed URL binds token, format, expiry and nonce while preserving ordinary
 });
 
 test('expiry, TTL boundaries, query shape and signature tampering fail closed', async () => {
-  await assert.rejects(issueSignedSubscription(secret, token, 'clash', 59, now));
-  await assert.rejects(issueSignedSubscription(secret, token, 'clash', 86_401, now));
-  await assert.rejects(issueSignedSubscription(secret, 'wrong', 'clash', 60, now));
+  await assert.rejects(issueSignedSubscription(secret, token, 'clash', 59, now), /签名订阅参数无效/);
+  await assert.rejects(issueSignedSubscription(secret, token, 'clash', 86_401, now), /签名订阅参数无效/);
+  await assert.rejects(issueSignedSubscription(secret, 'wrong', 'clash', 60, now), /签名订阅参数无效/);
   const issued = await issueSignedSubscription(secret, token, 'base64', 60, now);
   const url = new URL(issued.urlPath, 'https://panel.invalid');
   assert.equal(await verifySignedSubscription(secret, token, url, issued.expiresAt), null);

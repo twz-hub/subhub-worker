@@ -448,7 +448,7 @@ test('restore final statements share the business transaction and roll back as o
   const before = db.rows('SELECT id,name,status FROM nodes ORDER BY id');
   await assert.rejects(restoreBackup(env, payload([node(2)]), [
     env.DB.prepare('UPDATE missing_restore_table SET id=?').bind('forced_failure'),
-  ]));
+  ]), /no such table: missing_restore_table/);
   assert.deepEqual(db.rows('SELECT id,name,status FROM nodes ORDER BY id'), before);
 });
 

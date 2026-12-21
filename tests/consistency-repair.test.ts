@@ -46,7 +46,7 @@ test('cross-domain repair deduplicates live references, removes missing links an
   const rollback = await readConfirmedConsistencyRepair(rollbackToken, secret);
   await applyConsistencyRepairPlan(db, rollback.updates);
   assert.equal(sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids, before);
-  await assert.rejects(() => readConfirmedConsistencyRepair(rollbackToken, 'different-secret-at-least-32-characters'));
+  await assert.rejects(() => readConfirmedConsistencyRepair(rollbackToken, 'different-secret-at-least-32-characters'), /一致性修复计划签名无效/);
 });
 
 test('repair batch optimistic guard rolls back all earlier updates after a later snapshot conflict', async t => {
@@ -56,7 +56,7 @@ test('repair batch optimistic guard rolls back all earlier updates after a later
   sqlite.prepare('INSERT INTO subscriptions(id,node_ids) VALUES(?,?)').run('source-b', '["node-missing-b"]');
   const plan = await readConfirmedConsistencyRepair((await createConsistencyRepairPlan(db, secret)).planToken, secret);
   sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('["concurrent"]', 'source-b');
-  await assert.rejects(() => applyConsistencyRepairPlan(db, plan.updates));
+  await assert.rejects(() => applyConsistencyRepairPlan(db, plan.updates), /malformed JSON/);
   assert.equal(sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids, '["node-missing-a"]');
   assert.equal(sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-b')!.node_ids, '["concurrent"]');
 });

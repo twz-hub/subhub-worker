@@ -345,7 +345,8 @@ test('health report delegates bounded trend selection, shares cached read and va
   assert.equal(reads, 2);
   for (const query of ['format=html', 'format=', 'format=json&format=text', 'format=json&unknown=x', 'days=90', 'ids=a&limit=1',
     'from=2026-12-12', 'days=7&from=2026-12-12&through=2026-12-12', 'from=2026-12-12&through=2026-12-10']) {
-    await assert.rejects(healthReport(env, new URL('https://panel.invalid/api/health/report?' + query), now));
+    await assert.rejects(healthReport(env, new URL('https://panel.invalid/api/health/report?' + query), now),
+      /健康报告格式无效|健康趋势/);
   }
   assert.equal(reads, 2);
 });

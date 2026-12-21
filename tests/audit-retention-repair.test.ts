@@ -46,9 +46,10 @@ test('repair restores only from a separately verified checkpoint and binds previ
   const changedPrimary = structuredClone(corrupted);
   changedPrimary.entries[0].at++;
   await assert.rejects(applyAuditRetentionLedgerRepair(changedPrimary, checkpoint.checksum, activePolicy, checkpoint,
-    { expectedPolicyRevision: 2, fingerprint: preview.fingerprint, confirmed: true }, now + 4));
+    { expectedPolicyRevision: 2, fingerprint: preview.fingerprint, confirmed: true }, now + 4), /审计留存修复预览已变更/);
   await assert.rejects(applyAuditRetentionLedgerRepair(corrupted, checkpoint.checksum, activePolicy,
-    { ...checkpoint, maxAgeDays: 3 }, { expectedPolicyRevision: 2, fingerprint: preview.fingerprint, confirmed: true }, now + 4));
+    { ...checkpoint, maxAgeDays: 3 }, { expectedPolicyRevision: 2, fingerprint: preview.fingerprint, confirmed: true }, now + 4),
+    /审计留存修复预览已变更/);
 });
 
 test('repair refuses absent, corrupt, stale, or non-authoritative recovery evidence', async () => {
@@ -67,7 +68,10 @@ test('repair refuses absent, corrupt, stale, or non-authoritative recovery evide
     assert.equal(preview.repairable, false);
     assert.equal(preview.reason, item.reason);
     await assert.rejects(applyAuditRetentionLedgerRepair(corrupted, checkpoint.checksum, item.policy, item.checkpoint,
-      { expectedPolicyRevision: preview.expectedPolicyRevision ?? 0, fingerprint: preview.fingerprint, confirmed: true }, now + 4));
+      { expectedPolicyRevision: preview.expectedPolicyRevision ?? 0, fingerprint: preview.fingerprint, confirmed: true }, now + 4),
+      item.reason === 'ACTIVE_POLICY_INVALID'
+        ? /审计留存修复预览已变更/
+        : /当前审计留存账本没有可验证的修复来源/);
   }
 
   const original = await checkpointFor(firstPolicy);
@@ -96,7 +100,8 @@ test('checkpoint creation accepts only a verified sealed ledger and exact policy
   const checkpoint = await createAuditRetentionLedgerCheckpoint(sealed.ledger, sealed.checksum, activePolicy, now + 3);
   assert.equal(checkpoint.policyRevision, activePolicy.revision);
   assert.equal(checkpoint.maxAgeDays, activePolicy.maxAgeDays);
-  await assert.rejects(createAuditRetentionLedgerCheckpoint(sealed.ledger, '0'.repeat(64), activePolicy, now + 3));
+  await assert.rejects(createAuditRetentionLedgerCheckpoint(sealed.ledger, '0'.repeat(64), activePolicy, now + 3),
+    /审计留存检查点来源未通过完整性校验/);
   await assert.rejects(createAuditRetentionLedgerCheckpoint(sealed.ledger, sealed.checksum,
-    { ...activePolicy, revision: activePolicy.revision + 1 }, now + 3));
+    { ...activePolicy, revision: activePolicy.revision + 1 }, now + 3), /审计留存检查点来源未通过完整性校验/);
 });
