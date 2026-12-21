@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAX_IMPORT_LINE_LENGTH, parsePayload, parseSubscriptionResponse } from '../src/parser.ts';
+import { MAX_IMPORT_LINE_LENGTH, normalizeNode, parsePayload, parseSubscriptionResponse, parseURI } from '../src/parser.ts';
 import { PublicError } from '../src/util.ts';
 
 const link = 'trojan://synthetic-password@edge.example.invalid:443#synthetic';
@@ -61,5 +61,126 @@ test('seeded malformed subscriptions remain bounded and never fabricate valid no
     assert.equal(result.nodes.length, 0, `seeded sample ${sample}`);
     assert.ok(result.errors.length > 0 && result.errors.length <= 50);
     assert.ok(result.errors.every(error => error.length < 256));
+  }
+});
+
+test('URI percent escapes and Base64 credential bytes must be valid', () => {
+  for (const uri of [
+    'trojan://synthetic-password@edge.example.invalid:443?sni=front%ZZ.example',
+    'trojan://synthetic-password@edge.example.invalid:443#bad%',
+    'trojan://synthetic-password@edge.example.invalid:443?sni=front%FF.example',
+  ]) {
+    assert.equal(parseURI(uri), null);
+    assert.equal(parsePayload(uri).nodes.length, 0);
+  }
+
+  const invalidSsCredentials = Buffer.concat([Buffer.from('aes-128-gcm:'), Buffer.from([0xff])]).toString('base64');
+  assert.equal(parseURI(`ss://${invalidSsCredentials}@edge.example.invalid:443`), null);
+  assert.equal(parseURI('trojan://synthetic-password@edge.example.invalid:443?sni=%E4%B8%AD.example')?.detail.sni, '中.example');
+
+  const invalidVmess = Buffer.concat([
+    Buffer.from('{"add":"edge.example.invalid","port":443,"id":"'),
+    Buffer.from([0xff]),
+    Buffer.from('"}'),
+  ]).toString('base64');
+  assert.equal(parseURI(`vmess://${invalidVmess}`), null);
+});
+
+test('subscription nodes with missing credentials or malformed transport security are rejected', () => {
+  const invalid = [
+    { type: 'vless', server: 'edge.example.invalid', port: 443 },
+    { type: 'vmess', server: 'edge.example.invalid', port: 443, uuid: 123 },
+    { type: 'trojan', server: 'edge.example.invalid', port: 443, password: '' },
+    { type: 'ss', server: 'edge.example.invalid', port: 443, cipher: 'aes-128-gcm' },
+    { type: 'ssr', server: 'edge.example.invalid', port: 443, cipher: 'aes-128-cfb', password: 'synthetic', protocol: 123 },
+    { type: 'vmess', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', cipher: [] },
+    { type: 'http', server: 'edge.example.invalid', port: 443, username: {}, password: 'synthetic' },
+    { type: 'hysteria', server: 'edge.example.invalid', port: 443, up: 'not-a-bandwidth' },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', tls: true,
+      'reality-opts': { 'public-key': '', 'short-id': 'ab12' } },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', tls: true,
+      'reality-opts': { 'public-key': 'synthetic', 'short-id': 'abc' } },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', sni: ['front.example.invalid'] },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', alpn: ['h2', 1] },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', network: 'ws',
+      'ws-opts': { headers: ['not-a-header-map'] } },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', network: 123 },
+    { type: 'trojan', server: 'edge.example.invalid', port: 443, password: 'synthetic', tls: false },
+  ];
+  for (const proxy of invalid) {
+    const result = parsePayload(JSON.stringify({ proxies: [proxy] }));
+    assert.deepEqual(result.nodes, [], JSON.stringify(proxy));
+    assert.equal(result.errors.length, 1, JSON.stringify(proxy));
+  }
+
+  assert.equal(parseURI('vless://synthetic-uuid@edge.example.invalid:443?security=reality'), null);
+  assert.equal(parseURI('hysteria://synthetic@edge.example.invalid:443?upmbps=Infinity'), null);
+});
+
+test('structured imports preserve valid secret values and protocol defaults', () => {
+  const proxies = [
+    { type: 'ss', server: 'edge.example.invalid', port: 443, cipher: 'aes-128-gcm', password: '' },
+    { type: 'ssr', server: 'edge.example.invalid', port: 443, cipher: 'aes-128-cfb', password: ' ' },
+    { type: 'trojan', server: 'edge.example.invalid', port: 443, password: ' ' },
+    { type: 'snell', server: 'edge.example.invalid', port: 443, psk: ' ', version: 3 },
+  ];
+  const parsed = parsePayload(JSON.stringify({ proxies }));
+  assert.deepEqual(parsed.errors, []);
+  assert.deepEqual(parsed.nodes.map(node => node.detail), proxies);
+  assert.equal(parseURI(`ss://${encoded('aes-128-gcm:')}@edge.example.invalid:443`)?.detail.password, '');
+  assert.equal(parseURI('trojan://%20@edge.example.invalid:443')?.detail.password, ' ');
+});
+
+test('structured imports retain forward-compatible transports and existing list-shaped options', () => {
+  const proxies = [
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', network: 'future-network',
+      'future-opts': { path: '/synthetic' } },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', network: 'http',
+      'http-opts': { path: ['/one', '/two'], headers: { Host: ['front.example.invalid'] } } },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', network: 'ws',
+      'ws-opts': { headers: { Host: ['one.example.invalid', 'two.example.invalid'] } } },
+    { type: 'vmess', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', tls: true,
+      'reality-opts': { 'public-key': 'synthetic', 'short-id': 'ab12' } },
+    { type: 'trojan', server: 'edge.example.invalid', port: 443, password: 'synthetic', tls: true,
+      'reality-opts': { 'public-key': 'synthetic', 'short-id': 'ab12' } },
+  ];
+  const parsed = parsePayload(JSON.stringify({ proxies }));
+  assert.deepEqual(parsed.errors, []);
+  assert.deepEqual(parsed.nodes.map(node => node.detail), proxies);
+  assert.equal(parseURI('vless://synthetic-uuid@edge.example.invalid:443?type=future-network'), null);
+});
+
+test('VMess URI IDs must remain nonempty strings instead of coercing arbitrary values', () => {
+  for (const id of [undefined, null, '', 123, true, [], ['synthetic-uuid'], { value: 'synthetic-uuid' }]) {
+    const uri = 'vmess://' + encoded(JSON.stringify({ add: 'edge.example.invalid', port: 443, id }));
+    assert.equal(parseURI(uri), null, JSON.stringify(id));
+    assert.equal(parsePayload(uri).nodes.length, 0, JSON.stringify(id));
+  }
+  const uri = 'vmess://' + encoded(JSON.stringify({ add: 'edge.example.invalid', port: 443, id: 'synthetic-uuid' }));
+  assert.equal(parseURI(uri)?.detail.uuid, 'synthetic-uuid');
+  assert.equal(parseURI(uri)?.detail.alterId, 0);
+});
+
+test('VMess URI and structured alter IDs accept only nonnegative safe integer values', () => {
+  const base = { type: 'vmess', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid' };
+  for (const alterId of [null, '', ' ', '-1', '1.5', '1e2', 'NaN', 'Infinity', true, false, [], [1], {},
+    -1, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, '9007199254740992']) {
+    assert.throws(() => normalizeNode({ ...base, alterId }), /alterId/, String(alterId));
+    const uri = 'vmess://' + encoded(JSON.stringify({ add: base.server, port: 443, id: base.uuid, aid: alterId }));
+    assert.equal(parseURI(uri), null, String(alterId));
+    const clash = parsePayload(JSON.stringify({ proxies: [{ ...base, alterId }] }));
+    assert.deepEqual(clash.nodes, [], String(alterId));
+    assert.equal(clash.errors.length, 1, String(alterId));
+    const singbox = parsePayload(JSON.stringify({ outbounds: [{ type: 'vmess', server: base.server,
+      server_port: base.port, uuid: base.uuid, alter_id: alterId }] }));
+    assert.deepEqual(singbox.nodes, [], String(alterId));
+    assert.equal(singbox.errors.length, 1, String(alterId));
+  }
+  const infiniteJson = `{"add":"${base.server}","port":443,"id":"${base.uuid}","aid":1e400}`;
+  assert.equal(parseURI('vmess://' + encoded(infiniteJson)), null);
+  for (const alterId of [undefined, 0, '0', 64, '64', '00064', Number.MAX_SAFE_INTEGER, String(Number.MAX_SAFE_INTEGER)]) {
+    const uri = 'vmess://' + encoded(JSON.stringify({ add: base.server, port: 443, id: base.uuid, aid: alterId }));
+    assert.equal(parseURI(uri)?.detail.alterId, Number(alterId ?? 0), String(alterId));
+    assert.equal(normalizeNode({ ...base, alterId }).detail.alterId ?? 0, Number(alterId ?? 0), String(alterId));
   }
 });

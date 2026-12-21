@@ -101,3 +101,145 @@ test('sing-box mappings preserve TLS, Reality, transport, credentials and suppor
     assert.equal(output.info.skipped, ['ssr', 'vless', 'hysteria2'].includes(source.type) ? 1 : 0, source.type);
   }
 });
+
+test('exports omit nodes with missing or non-string protocol credentials', () => {
+  const invalid = [
+    { ...endpoint, type: 'ss', password: 'pw' },
+    { ...endpoint, type: 'ss', cipher: 'aes-128-gcm' },
+    { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 123 },
+    { ...endpoint, type: 'ssr', cipher: 'aes-128-cfb', password: 'pw', protocol: 123 },
+    { ...endpoint, type: 'vmess', uuid: '' },
+    { ...endpoint, type: 'vless', uuid: 123 },
+    { ...endpoint, type: 'trojan', password: null },
+    { ...endpoint, type: 'http', username: {}, password: 'pw' },
+    { ...endpoint, type: 'hysteria', 'auth-str': 123 },
+    { ...endpoint, type: 'hysteria2', password: '' },
+    { ...endpoint, type: 'tuic', uuid, password: undefined },
+    { ...endpoint, type: 'anytls', password: {} },
+    { ...endpoint, type: 'snell', version: 3 },
+  ];
+  for (const detail of invalid) {
+    const node = asNode(detail);
+    assert.equal(buildConfig([node]).info.proxy_count, 0, detail.type);
+    assert.equal(toSingboxConfig([node]).info.proxy_count, 0, detail.type);
+    assert.equal(exportLinks([node]).proxy_count, 0, detail.type);
+  }
+});
+
+test('Hysteria v1 exports without optional auth-str and does not invent auth', () => {
+  const detail = { ...endpoint, type: 'hysteria' };
+  const node = asNode(detail);
+
+  const clash = buildConfig([node]);
+  assert.equal(clash.info.proxy_count, 1);
+  assert.equal(clash.config.proxies[0]['auth-str'], undefined);
+
+  const singbox = toSingboxConfig([node]);
+  assert.equal(singbox.info.proxy_count, 1);
+  assert.equal(singbox.config.outbounds.find(value => value.type === 'hysteria')?.auth_str, '');
+
+  const link = toLink(detail, 'optional-auth');
+  assert.equal(link, `hysteria://${endpoint.server}:${endpoint.port}#optional-auth`);
+  assert.equal(new URL(link!).searchParams.has('auth'), false);
+  assert.equal(parseURI(link!)?.detail['auth-str'], '');
+  assert.equal(exportLinks([node]).proxy_count, 1);
+});
+
+test('exports omit malformed TLS and transport values instead of emitting bad configs', () => {
+  const invalid = [
+    { ...endpoint, type: 'vless', uuid, tls: true, 'reality-opts': { 'public-key': 123 } },
+    { ...endpoint, type: 'vless', uuid, tls: true, 'reality-opts': { 'public-key': 'key', 'short-id': 'abc' } },
+    { ...endpoint, type: 'vless', uuid, tls: true, 'reality-opts': { 'public-key': 'key', 'short-id': '00'.repeat(9) } },
+    { ...endpoint, type: 'vless', uuid, tls: true, sni: ['tls.example.invalid'] },
+    { ...endpoint, type: 'vless', uuid, network: 'ws', 'ws-opts': { headers: { Host: 123 } } },
+    { ...endpoint, type: 'vless', uuid, network: 123 },
+  ];
+  for (const detail of invalid) {
+    const node = asNode(detail);
+    assert.equal(buildConfig([node]).info.proxy_count, 0, detail.type);
+    assert.equal(toSingboxConfig([node]).info.proxy_count, 0, detail.type);
+    assert.equal(exportLinks([node]).proxy_count, 0, detail.type);
+  }
+});
+
+test('exports retain empty SS passwords, literal password spaces and optional protocol defaults', () => {
+  for (const password of ['', '   ']) {
+    const detail = { ...endpoint, type: 'ss', cipher: 'none', password };
+    const node = asNode(detail);
+    assert.equal(buildConfig([node]).config.proxies[0].password, password);
+    assert.equal(toSingboxConfig([node]).config.outbounds.find(value => value.type === 'shadowsocks')?.password, password);
+    assert.ok(toLink(detail, 'password'));
+  }
+  const ssr = { ...endpoint, type: 'ssr', cipher: 'aes-128-cfb', password: 'pw' };
+  assert.equal(buildConfig([asNode(ssr)]).info.proxy_count, 1);
+  const parsed = parseURI(toLink(ssr, 'defaults')!)!;
+  assert.equal(parsed.detail.protocol, 'origin');
+  assert.equal(parsed.detail.obfs, 'plain');
+  assert.equal(buildConfig([asNode({ ...endpoint, type: 'snell', psk: 'pw' })]).info.proxy_count, 1);
+});
+
+test('HTTP path arrays and WebSocket header arrays retain existing supported conversions', () => {
+  const http = { ...endpoint, type: 'vless', uuid, network: 'http',
+    'http-opts': { path: ['/required'], headers: { Host: ['front.example.invalid'] } } };
+  assert.deepEqual(buildConfig([asNode(http)]).config.proxies[0]['http-opts'], http['http-opts']);
+  assert.equal(parseURI(toLink(http, 'http')!)?.detail['http-opts'].path[0], '/required');
+  assert.equal(toSingboxConfig([asNode(http)]).config.outbounds.find(value => value.type === 'vless')?.transport.path, '/required');
+  const websocket = { ...endpoint, type: 'vless', uuid, network: 'ws',
+    'ws-opts': { path: '/', headers: { Host: ['front.example.invalid'], 'X-Required': ['one', 'two'] } } };
+  assert.deepEqual(buildConfig([asNode(websocket)]).config.proxies[0]['ws-opts'], websocket['ws-opts']);
+  assert.deepEqual(toSingboxConfig([asNode(websocket)]).config.outbounds.find(value => value.type === 'vless')?.transport.headers,
+    websocket['ws-opts'].headers);
+});
+
+test('Clash retains unknown transport strings while every format rejects explicitly disabled required TLS', () => {
+  const extended = { ...endpoint, type: 'vless', uuid, network: 'httpupgrade',
+    'http-upgrade-opts': { path: '/required' } };
+  assert.deepEqual(buildConfig([asNode(extended)]).config.proxies[0], { ...extended, name: '审计 + #' });
+  assert.equal(toSingboxConfig([asNode(extended)]).info.skipped, 1);
+  assert.equal(toLink(extended, 'future'), null);
+  for (const type of ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']) {
+    const detail = { ...endpoint, type, uuid, password: 'pw', 'auth-str': 'pw', tls: false };
+    assert.equal(buildConfig([asNode(detail)]).info.proxy_count, 0, type);
+    assert.equal(toSingboxConfig([asNode(detail)]).info.proxy_count, 0, type);
+    assert.equal(exportLinks([asNode(detail)]).proxy_count, 0, type);
+  }
+});
+
+test('legacy stored hosts cannot inject URI authority or configuration delimiters', () => {
+  for (const server of ['', ' ', 123, null, 'a'.repeat(254), 'good@evil.example', 'edge.example/path',
+    'edge.example?query', 'edge.example#fragment', 'edge.example other', 'edge.example\r\nX-Injected: yes']) {
+    const detail = { ...endpoint, type: 'vless', uuid, server };
+    const node = asNode(detail);
+    assert.equal(toLink(detail, 'host'), null, String(server));
+    assert.equal(buildConfig([node]).info.proxy_count, 0, String(server));
+    assert.equal(toSingboxConfig([node]).info.proxy_count, 0, String(server));
+    assert.equal(exportLinks([node]).proxy_count, 0, String(server));
+  }
+  for (const server of ['2001:db8::1', '[2001:db8::1]']) {
+    const detail = { ...endpoint, type: 'vless', uuid, server };
+    const node = asNode(detail);
+    assert.equal(buildConfig([node]).info.proxy_count, 1, server);
+    assert.equal(toSingboxConfig([node]).info.proxy_count, 1, server);
+    assert.match(toLink(detail, 'IPv6')!, /@\[2001:db8::1\]:443/);
+  }
+});
+
+test('legacy VMess exports reject invalid alterId values without inventing a default', () => {
+  for (const alterId of [null, '', ' ', 'invalid', '-1', '-0', '1.5', '1e2', 'Infinity', '9007199254740992',
+    -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, true, [], {}]) {
+    const detail = { ...endpoint, type: 'vmess', uuid, alterId };
+    const node = asNode(detail);
+    assert.equal(toLink(detail, 'alterId'), null, String(alterId));
+    assert.equal(buildConfig([node]).info.proxy_count, 0, String(alterId));
+    assert.equal(toSingboxConfig([node]).info.proxy_count, 0, String(alterId));
+    assert.equal(exportLinks([node]).proxy_count, 0, String(alterId));
+  }
+  for (const alterId of [undefined, 0, '0', 64, '64', Number.MAX_SAFE_INTEGER]) {
+    const detail = { ...endpoint, type: 'vmess', uuid, alterId };
+    const node = asNode(detail);
+    const expected = Number(alterId ?? 0);
+    assert.equal(buildConfig([node]).info.proxy_count, 1, String(alterId));
+    assert.equal(toSingboxConfig([node]).config.outbounds.find(value => value.type === 'vmess')?.alter_id, expected);
+    assert.equal(parseURI(toLink(detail, 'alterId')!)?.detail.alterId, expected);
+  }
+});

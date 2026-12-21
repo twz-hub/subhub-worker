@@ -355,6 +355,25 @@ test('reports absent required credentials without changing compatibility status 
   assert.doesNotMatch(JSON.stringify(missingReport), /secret|edge/);
   assert.deepEqual(buildExportCompatibilityPlan([missing], ['links']).byFormat[0].issueCounts,
     [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }]);
+  const missingAnyTlsEch = diagnoseExportCompatibility({ id: 'missing-ech', detail: {
+    type: 'anytls', server: 'edge', port: 443, tls: true, 'ech-opts': { enable: true, config: 'AQ==' },
+  } }, 'singbox');
+  assert.equal(missingAnyTlsEch.status, 'lossless');
+  assert.deepEqual(missingAnyTlsEch.codes, ['AUTHENTICATION_FIELD_EMPTY']);
+});
+
+test('Hysteria v1 missing auth-str is not classified as a missing credential', () => {
+  const node = { id: 'hysteria', detail: { type: 'hysteria', server: 'edge', port: 443 } };
+  for (const format of ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const) {
+    const report = diagnoseExportCompatibility(node, format);
+    assert.equal(report.status, 'lossless', format);
+    assert.equal(report.missingCredentialCount, 0, format);
+    assert.equal(report.credentialCoveragePercent, null, format);
+    assert.equal(report.codes.includes('AUTHENTICATION_FIELD_EMPTY'), false, format);
+    assert.deepEqual(filterExportReadyNodes([node], format), {
+      nodes: [node], excluded: { partial: 0, unsupported: 0, missingCredentials: 0 },
+    });
+  }
 });
 
 test('issue fields identify only safe keys while support notices stay out of issue buckets', () => {

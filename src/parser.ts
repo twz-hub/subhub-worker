@@ -30,6 +30,21 @@ export function countryLabel(code: string): [string, string] {
 const types = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'socks5', 'http', 'snell']);
 const MAX_IMPORT_NODES = 5000;
 const decode = (s: string) => decodeURIComponent(s);
+const decodeBase64Utf8 = (value: string): string | null => {
+  const decoded = base64Decode(value);
+  return decoded === null || invalidBase64Utf8(value, decoded) ? null : decoded;
+};
+
+function validHysteriaBandwidth(value: unknown): boolean {
+  if (value == null || value === '') return true;
+  if (typeof value !== 'number' && typeof value !== 'string' || typeof value === 'number' && !Number.isSafeInteger(value)) return false;
+  const match = /^(\d{1,20})(?:\s*([KMGT]?)([Bb])ps)?$/.exec(String(value));
+  if (!match) return false;
+  const scales: Record<string, bigint> = { '': 1n, K: 1000n, M: 1000000n, G: 1000000000n, T: 1000000000000n };
+  const amount = BigInt(match[1]) * scales[match[2] ?? 'M'];
+  const bytes = (match[3] ?? 'b') === 'b' ? amount / 8n : amount;
+  return amount <= 18446744073709551615n && bytes >= 16384n;
+}
 
 export function hasValidTlsFlags(detail: Record<string, any>): boolean {
   const booleanOrAbsent = (value: unknown) => value == null || typeof value === 'boolean';
@@ -53,9 +68,88 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
     throw new PublicError('节点类型、主机或端口无效');
   }
   const clean: Record<string, any> = { ...detail, type, server, port };
+  const requiredFields: Record<string, string[]> = {
+    ss: ['cipher'], ssr: ['cipher', 'password'],
+    vmess: ['uuid'], vless: ['uuid'], trojan: ['password'], hysteria2: ['password'],
+    tuic: ['uuid', 'password'], anytls: ['password'], snell: ['psk'],
+  };
+  const textFields: Record<string, string[]> = {
+    ss: ['plugin'], ssr: ['protocol', 'obfs', 'protocol-param', 'obfs-param'], vmess: ['cipher'], vless: ['flow'],
+    hysteria: ['auth-str', 'obfs'], hysteria2: ['obfs', 'obfs-password'],
+    tuic: ['congestion-controller', 'udp-relay-mode'], http: ['username', 'password'], socks5: ['username', 'password'],
+  };
+  if ((requiredFields[type] || []).some(key => typeof clean[key] !== 'string' || !clean[key].length) ||
+      type === 'ss' && typeof clean.password !== 'string' ||
+      (textFields[type] || []).some(key => clean[key] != null && typeof clean[key] !== 'string')) {
+    throw new PublicError('节点认证或协议字段缺失或无效');
+  }
+  if (type === 'hysteria' && ['up', 'down'].some(key => !validHysteriaBandwidth(clean[key]))) {
+    throw new PublicError('Hysteria 带宽值无效');
+  }
+  if (type === 'vmess' && clean.alterId !== undefined) {
+    const alterId = clean.alterId;
+    if (typeof alterId !== 'number' && (typeof alterId !== 'string' || !/^\d+$/.test(alterId)) ||
+        !Number.isSafeInteger(Number(alterId)) || Number(alterId) < 0) throw new PublicError('VMess alterId 必须为非负安全整数');
+    clean.alterId = Number(alterId);
+  }
+  const network = clean.network == null ? 'tcp' : typeof clean.network === 'string' ? clean.network.toLowerCase() : '';
+  if (clean.network != null && typeof clean.network !== 'string') {
+    throw new PublicError('节点传输方式无效');
+  }
+  if (clean.network != null && ['tcp', 'ws', 'grpc', 'h2', 'http', 'xhttp'].includes(network)) clean.network = network;
+  if ((clean.servername != null && typeof clean.servername !== 'string') || (clean.sni != null && typeof clean.sni !== 'string')) {
+    throw new PublicError('节点 SNI 必须为字符串');
+  }
+  if (clean.alpn != null && typeof clean.alpn !== 'string' &&
+      (!Array.isArray(clean.alpn) || clean.alpn.some((value: unknown) => typeof value !== 'string'))) {
+    throw new PublicError('节点 ALPN 必须为字符串列表');
+  }
+  if (clean['reality-opts'] != null) {
+    const reality = clean['reality-opts'];
+    if (!reality || typeof reality !== 'object' || Array.isArray(reality) || typeof reality['public-key'] !== 'string' || !reality['public-key'].trim() ||
+        !clean.tls || reality['short-id'] != null && (typeof reality['short-id'] !== 'string' || !/^(?:[a-f\d]{2}){0,8}$/i.test(reality['short-id']))) {
+      throw new PublicError('Reality 公钥或短 ID 无效');
+    }
+  }
+  if (network === 'ws') {
+    const options = clean['ws-opts'];
+    if (options != null && (!options || typeof options !== 'object' || Array.isArray(options) ||
+        options.path != null && typeof options.path !== 'string' ||
+        options.headers != null && (!options.headers || typeof options.headers !== 'object' || Array.isArray(options.headers) ||
+          Object.values(options.headers).some(value => typeof value !== 'string' &&
+            (!Array.isArray(value) || value.some(item => typeof item !== 'string')))))) throw new PublicError('WebSocket 传输选项无效');
+  }
+  if (network === 'grpc') {
+    const options = clean['grpc-opts'];
+    if (options != null && (!options || typeof options !== 'object' || Array.isArray(options) ||
+        options['grpc-service-name'] != null && typeof options['grpc-service-name'] !== 'string')) throw new PublicError('gRPC 传输选项无效');
+  }
+  if (network === 'h2' || network === 'http') {
+    const options = clean[network === 'h2' ? 'h2-opts' : 'http-opts'];
+    const path = options?.path;
+    const hosts = network === 'h2' ? options?.host : options?.headers?.Host;
+    const headers = network === 'http' ? options?.headers : undefined;
+    const validTextList = (value: unknown) => typeof value === 'string' || Array.isArray(value) && value.every(item => typeof item === 'string');
+    if (options != null && (!options || typeof options !== 'object' || Array.isArray(options) || path != null && !validTextList(path) ||
+        hosts != null && !validTextList(hosts) ||
+        headers != null && (!headers || typeof headers !== 'object' || Array.isArray(headers) ||
+          Object.values(headers).some(value => !validTextList(value))))) throw new PublicError('HTTP 传输选项无效');
+  }
+  if (network === 'xhttp') {
+    const options = clean['xhttp-opts'];
+    if (options != null && (!options || typeof options !== 'object' || Array.isArray(options) ||
+        options.path != null && typeof options.path !== 'string' || options.host != null && typeof options.host !== 'string' ||
+        options.mode != null && !['auto', 'packet-up', 'stream-up', 'stream-one'].includes(options.mode) ||
+        options.extra != null && (!options.extra || typeof options.extra !== 'object' || Array.isArray(options.extra)))) {
+      throw new PublicError('XHTTP 传输选项无效');
+    }
+  }
+  if (['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(type) && clean.tls === false) {
+    throw new PublicError('此协议必须启用 TLS');
+  }
   if (type === 'anytls') clean.tls = true;
   delete clean.name;
-  if (clean.alpn != null) clean.alpn = (Array.isArray(clean.alpn) ? clean.alpn : str(clean.alpn).split(',')).map(str).filter(Boolean);
+  if (clean.alpn != null) clean.alpn = (Array.isArray(clean.alpn) ? clean.alpn : clean.alpn.split(',')).filter(Boolean);
   if (JSON.stringify(clean).length > 65536) throw new PublicError('单节点配置过大');
   return { detail: clean, name: (name || `${type}-${server}:${port}`).slice(0, 256) };
 }
@@ -98,16 +192,18 @@ export function parseURI(input: string): ParsedNode | null {
 function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null {
   try {
     const uri = input.trim().replace(/^([A-Z0-9]+):/i, m => m.toLowerCase());
+    if (/%(?![a-f\d]{2})/i.test(uri)) return null;
+    try { decodeURIComponent(uri); } catch { return null; }
     const scheme = uri.split('://')[0];
     if (scheme === 'ss') {
       let [body, fragment = ''] = uri.slice(5).split(/#(.*)/s);
       const [authority, query = ''] = body.split(/\?(.*)/s);
       body = authority.replace(/\/$/, '');
-      if (!body.includes('@')) body = base64Decode(body) || '';
+      if (!body.includes('@')) body = decodeBase64Utf8(body) || '';
       const at = body.lastIndexOf('@');
       if (at < 0) return null;
       const user = decode(body.slice(0, at));
-      const credentials = user.includes(':') ? user : base64Decode(user) || '';
+      const credentials = user.includes(':') ? user : decodeBase64Utf8(user) || '';
       const colon = credentials.indexOf(':');
       if (colon < 1) return null;
       const address = new URL('ss://' + body.slice(at + 1));
@@ -126,25 +222,34 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       return normalize(detail, decode(fragment));
     }
     if (scheme === 'ssr') {
-      const raw = base64Decode(uri.slice(6));
+      const raw = decodeBase64Utf8(uri.slice(6));
       if (!raw) return null;
       const [main, query = ''] = raw.split('/?');
       const parts = main.split(':');
       if (parts.length < 6) return null;
       const [port, protocol, cipher, obfs, password] = parts.splice(-5);
       const q = new URLSearchParams(query);
-      const d: Record<string, any> = { type: 'ssr', server: parts.join(':'), port: Number(port), protocol, cipher, obfs, password: base64Decode(password) || '', udp: true };
+      const decodedPassword = decodeBase64Utf8(password);
+      if (decodedPassword === null) return null;
+      const d: Record<string, any> = { type: 'ssr', server: parts.join(':'), port: Number(port), protocol, cipher, obfs, password: decodedPassword, udp: true };
       for (const [src, dest] of [['protoparam', 'protocol-param'], ['obfsparam', 'obfs-param']]) {
-        const value = base64Decode(q.get(src) || '');
-        if (value) d[dest] = value;
+        if (q.has(src)) {
+          const value = decodeBase64Utf8(q.get(src) || '');
+          if (value === null) return null;
+          if (value) d[dest] = value;
+        }
       }
-      return normalize(d, base64Decode(q.get('remarks') || '') || '');
+      const remarks = q.has('remarks') ? decodeBase64Utf8(q.get('remarks') || '') : '';
+      if (remarks === null) return null;
+      return normalize(d, remarks || '');
     }
     if (scheme === 'vmess') {
-      const j = JSON.parse(base64Decode(uri.slice(8)) || '{}');
+      const decoded = decodeBase64Utf8(uri.slice(8));
+      if (decoded === null) return null;
+      const j = JSON.parse(decoded || '{}');
       if (j.port != null && !['number', 'string'].includes(typeof j.port)) return null;
       const numericPort = Number(j.port ?? 443);
-      const d: Record<string, any> = { type: 'vmess', server: j.add, port: numericPort, uuid: str(j.id), alterId: Number(j.aid || 0), cipher: j.scy || 'auto', udp: true };
+      const d: Record<string, any> = { type: 'vmess', server: j.add, port: numericPort, uuid: j.id, alterId: j.aid === undefined ? 0 : j.aid, cipher: j.scy || 'auto', udp: true };
       if (['tls', 'true', true, 1].includes(j.tls)) d.tls = true;
       if (j.sni || (j.sni == null && d.tls && j.host)) d.servername = j.sni || j.host;
       if (j.net && str(j.net).toLowerCase() !== 'tcp') netOptions(new URLSearchParams({ type: str(j.net), path: j.path || '/', host: j.host || '', serviceName: j.path || '' }), d);
@@ -167,7 +272,10 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       if (q.get('flow')) d.flow = q.get('flow');
       const security = (q.get('security') || '').toLowerCase();
       if (['tls', 'reality'].includes(security)) d.tls = true;
-      if (security === 'reality') d['reality-opts'] = { 'public-key': q.get('pbk') || '', 'short-id': q.get('sid') || '' };
+      if (security === 'reality') {
+        if (!q.get('pbk')) throw new PublicError('Reality 分享链接缺少公钥');
+        d['reality-opts'] = { 'public-key': q.get('pbk'), 'short-id': q.get('sid') || '' };
+      }
     } else if (type === 'tuic') {
       d.uuid = user; d.password = password;
       if (q.get('congestion_control')) d['congestion-controller'] = q.get('congestion_control');
@@ -243,7 +351,7 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
         const detail: Record<string, any> = { type, server: item.server, port: item.server_port };
         if (type === 'ss') Object.assign(detail, { cipher: item.method, password: item.password,
           ...(item.plugin ? { plugin: item.plugin } : {}), ...(item.plugin_opts ? { 'plugin-opts': item.plugin_opts } : {}) });
-        else if (type === 'vmess') Object.assign(detail, { uuid: item.uuid, cipher: item.security || 'auto', alterId: item.alter_id ?? 0 });
+        else if (type === 'vmess') Object.assign(detail, { uuid: item.uuid, cipher: item.security || 'auto', alterId: item.alter_id === undefined ? 0 : item.alter_id });
         else if (type === 'vless' || type === 'tuic') Object.assign(detail, { uuid: item.uuid,
           ...(item.flow ? { flow: item.flow } : {}), ...(type === 'tuic' ? { password: item.password,
             ...(item.congestion_control ? { 'congestion-controller': item.congestion_control } : {}),

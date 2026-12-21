@@ -75,11 +75,18 @@ test('explicit invalid Hysteria bandwidth is skipped without inventing defaults 
     for (const field of ['up', 'down']) {
       const detail = { ...base, up: 30, down: 200, [field]: value };
       const result = converted(detail);
-      assert.equal(result.info.skipped, 1, `${field}: ${String(value).slice(0, 40)}`);
-      assert.equal(result.outbound, undefined);
-      assert.equal(toLink(detail, 'synthetic'), null);
-      assert.deepEqual(exportLinks([node(detail)]), { text: '', proxy_count: 0, skipped: 1 });
-      assert.deepEqual(buildConfig([node(detail)]).config.proxies[0][field], value);
+      assert.equal(result.info.proxy_count, 1, `${field}: ${String(value).slice(0, 40)}`);
+      assert.equal(result.info.skipped, 0, `${field}: ${String(value).slice(0, 40)}`);
+      assert.ok(result.outbound, `${field}: ${String(value).slice(0, 40)}`);
+      assert.equal(result.outbound?.[field], undefined);
+      assert.equal(result.outbound?.[`${field}_mbps`], undefined);
+      const link = toLink(detail, 'synthetic');
+      assert.ok(link, `${field}: ${String(value).slice(0, 40)}`);
+      assert.equal(new URL(link).searchParams.has(field === 'up' ? 'upmbps' : 'downmbps'), false);
+      assert.deepEqual(exportLinks([node(detail)]), { text: link, proxy_count: 1, skipped: 0 });
+      const proxy = buildConfig([node(detail)]).config.proxies[0];
+      assert.equal(proxy[field], undefined);
+      assert.equal(proxy[field === 'up' ? 'down' : 'up'], field === 'up' ? 200 : 30);
     }
   }
 });

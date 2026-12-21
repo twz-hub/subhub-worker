@@ -53,7 +53,7 @@ import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
-import { aggregateSubscriptionUserinfo, matchesSubscriptionETag, profileTitleHeader, protocolDistribution, subscriptionTarget, type SubscriptionTarget } from './subscription-distribution';
+import { aggregateSubscriptionUserinfo, matchesSubscriptionETag, profileTitleHeader, protocolDistribution, subscriptionTarget, summarizeSubscriptionTraffic, type SubscriptionTarget } from './subscription-distribution';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
 import { predictSourceQuality } from './source-quality-prediction';
@@ -201,12 +201,10 @@ async function summary(ctx: Context) {
     const countryTotal = countryStats[country] ||= { alive: 0, dead: 0, unknown: 0, total: 0 };
     countryTotal.total += n; countryTotal[status] = (countryTotal[status] || 0) + n;
   }
-  const items = subs.filter(s => Number(s.traffic.total) > 0).map(s => ({ id: s.id, name: s.name, used: Number(s.traffic.upload || 0) + Number(s.traffic.download || 0), total: Number(s.traffic.total), expire: Number(s.traffic.expire || 0) }));
-  const used = items.reduce((n, s) => n + s.used, 0), total = items.reduce((n, s) => n + s.total, 0);
-  const expires = items.map(i => i.expire).filter(i => i > 0);
+  const traffic = summarizeSubscriptionTraffic(subs);
   return { ...totals, countries: Object.keys(countryStats).length, country_stats: countryStats, tokens: tokenCount.n, subs: subs.length,
     version: ctx.env.APP_VERSION || '3.1.0-cf-free', lan_ip: '',
-    traffic: { subs: subs.length, tracked: items.length, used, total, pct: total ? Math.floor(used * 100 / total) : 0, expire: expires.length ? Math.min(...expires) : 0, items } };
+    traffic: { subs: subs.length, tracked: traffic.items.length, ...traffic } };
   };
   const value = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('summary', 300_000, load) : await load();
   return ok({ ...value, runtime: await runtime(ctx.env) });

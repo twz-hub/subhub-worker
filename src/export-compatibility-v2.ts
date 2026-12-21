@@ -201,9 +201,9 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
     return report(dropped.length ? 'partial' : 'lossless', preserved, dropped.length ? ['EMPTY_FIELDS_OMITTED'] : []);
   }
   const target = format === 'singbox' ? 'singbox' : 'link';
-  if (!supportedConnectionFields(detail, target)) return report('unsupported', [],
+  if (!supportedConnectionFields(detail, target, true)) return report('unsupported', [],
     [type === 'vless' && detail.network === 'xhttp' && target === 'singbox' ? 'TRANSPORT_UNSUPPORTED' : 'FIELDS_NOT_ENCODABLE']);
-  if (target === 'link' && toLink(detail, 'compatibility-preview') === null) {
+  if (target === 'link' && toLink(detail, 'compatibility-preview', true) === null) {
     const codes: string[] = [];
     if (type === 'anytls') {
       if (detail['ech-opts'] && (detail['ech-opts'] as Record<string, unknown>).enable) codes.push('LINK_ECH_UNSUPPORTED');
@@ -217,7 +217,8 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
     return report('unsupported', [], codes.length ? codes : ['LINK_EXPORTER_SKIPS_NODE']);
   }
   if (target === 'singbox' && type === 'anytls' && detail['ech-opts'] != null) {
-    const probe = { id: 'compatibility-preview', name: 'compatibility-preview', detail, type, server: String(detail.server),
+    const probeDetail = missingCredentialCount > 0 ? { ...detail, password: 'compatibility-diagnostic' } : detail;
+    const probe = { id: 'compatibility-preview', name: 'compatibility-preview', detail: probeDetail, type, server: String(detail.server),
       port: Number(detail.port), fingerprint: '', country: '', status: 'unknown' as const, latency_ms: null, fail_reason: null,
       last_check: null, history: [], fail_streak: 0, disabled: false, pinned: false, node_group: '',
       clash_delay_ms: null, clash_delay_at: null, source: '', created: '' };

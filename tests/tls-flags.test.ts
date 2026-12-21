@@ -40,7 +40,7 @@ test('ECH enable follows the same strict boolean rule without disabling ECH impl
   for (const enable of ['false', 'true', 0, 1]) {
     assert.throws(() => normalizeNode({ ...base, type: 'anytls', password: 'synthetic', 'ech-opts': { enable } }), /TLS.*布尔/);
   }
-  assert.equal(normalizeNode({ ...base, type: 'anytls', 'ech-opts': { enable: false } }).detail['ech-opts'].enable, false);
+  assert.equal(normalizeNode({ ...base, type: 'anytls', password: 'synthetic', 'ech-opts': { enable: false } }).detail['ech-opts'].enable, false);
 });
 
 test('legacy stored invalid TLS flags cannot become insecure exports', () => {
