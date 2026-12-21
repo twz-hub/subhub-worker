@@ -100,7 +100,7 @@
   font-size: .875rem;
 }
 .settings-alert-log ol:empty { display: none; }
-.settings-audit-item:focus {
+.settings-audit-item:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   scroll-margin-block: 6rem;

@@ -1246,7 +1246,7 @@ async function loadNodes(showLoading) {
       list.innerHTML = '<div class="empty"><div class="empty-title">无法读取节点</div><div class="empty-sub">筛选条件已保留，请重试。</div><button type="button" class="btn btn-ghost" id="retryNodes">重新加载</button></div>';
       $('#retryNodes').onclick = () => loadNodes(true);
     }
-    // 后台轮询失败静默处理（服务离线时不轰炸用户），仅首次提示
+    // 轮询失败保持安静，首次失败时提示
     if (showLoading && !nodeLoadFailNotified) {
       nodeLoadFailNotified = true;
       toast('加载节点失败：' + e.message, 'err');
@@ -1438,6 +1438,7 @@ function trendBars(node) {
 }
 
 function renderNodeRow(n) {
+  const id = esc(n.id);
   const rawQuality = nodeQuality(n);
   const quality = globalThis.SubHubI18n?.translateQuality(rawQuality) || rawQuality;
   const qualityLabel = globalThis.SubHubI18n?.t('quality.' + quality.grade) || quality.label;
@@ -1451,8 +1452,8 @@ function renderNodeRow(n) {
       (qualityExplanation.evidence.samples === null ? (qualityEnglish ? 'Samples unknown' : '样本未知') : qualityExplanation.evidence.samples + ' / ' + qualityExplanation.evidence.maximumSamples +
       (qualityEnglish ? ' valid TCP samples' : ' 个有效TCP样本')) + ' · ' + qualityExplanation.evidence.skipped
     : (quality.reasons.join('；') || '当前未扣分');
-  return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + n.id + '">' +
-    '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + n.id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
+  return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + id + '">' +
+    '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
     '<button class="node-name" type="button" aria-label="' + esc(globalThis.SubHubI18n?.t('nodes.details', { name: n.name }) || '查看节点详情：' + n.name) + '">' + flagSVG(n.country || 'OTHER') + '<span title="' + esc(n.name) + '">' + esc(n.name) + '</span>' +
     (n.pinned ? '<span class="pin-tag" title="已置顶">' + iconHTML('bookmark') + '</span>' : '') +
     (n.disabled ? '<span class="disabled-tag">已禁用</span>' : '') + '</button>' +
@@ -1464,10 +1465,10 @@ function renderNodeRow(n) {
     '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="' + esc(qualityEnglish ? 'Quality: ' + qualitySummary + ', scoring evidence' : '质量评分：' + qualitySummary + '，评分依据') + '">' + (quality.score == null ? '— ' : '') + esc(qualitySummary) + '</summary><div class="quality-tooltip">' + esc(qualityDetails) + '<br>' + (qualityEnglish ? 'Recent TCP evidence only, not proxy connectivity or throughput.' : '基于近期 TCP 测活，不代表代理连通或实际网速。') + '</div></details></div>' +
     '<div class="node-trend-cell">' + trendBars(n) + '</div>' +
     '<div class="node-actions">' +
-    '<button class="icon-btn" data-test="' + n.id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +
-    (isAdmin() ? '<button class="icon-btn" data-rename="' + n.id + '" title="重命名" aria-label="重命名 ' + esc(n.name) + '">' + iconHTML('edit') + '</button>' +
-    '<button class="icon-btn" data-toggle="' + n.id + '" title="' + (n.disabled ? '重新启用' : '禁用（移出订阅）') + '" aria-label="' + (n.disabled ? '重新启用 ' : '禁用 ') + esc(n.name) + '">' + iconHTML(n.disabled ? 'player-play' : 'ban') + '</button>' +
-    '<button class="icon-btn danger" data-del="' + n.id + '" title="删除" aria-label="删除 ' + esc(n.name) + '">' + iconHTML('trash') + '</button>' : '') +
+    '<button class="icon-btn" data-test="' + id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +
+    (isAdmin() ? '<button class="icon-btn" data-rename="' + id + '" title="重命名" aria-label="重命名 ' + esc(n.name) + '">' + iconHTML('edit') + '</button>' +
+    '<button class="icon-btn" data-toggle="' + id + '" title="' + (n.disabled ? '重新启用' : '禁用（移出订阅）') + '" aria-label="' + (n.disabled ? '重新启用 ' : '禁用 ') + esc(n.name) + '">' + iconHTML(n.disabled ? 'player-play' : 'ban') + '</button>' +
+    '<button class="icon-btn danger" data-del="' + id + '" title="删除" aria-label="删除 ' + esc(n.name) + '">' + iconHTML('trash') + '</button>' : '') +
     '</div></div>';
 }
 

@@ -139,6 +139,20 @@ test('skip control has visible focus, touch dimensions and reduced-motion suppor
   assert.match(css, /min-height:44px/); assert.match(css, /:focus\{transform:none/); assert.match(css, /prefers-reduced-motion/);
 });
 
+test('programmatically focused panel targets only show outlines for keyboard focus', () => {
+  const accessibilityCss = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
+  const settingsCss = readFileSync(new URL('../static/settings-browser.css', import.meta.url), 'utf8');
+  const sourceCardsCss = readFileSync(new URL('../static/source-cards.css', import.meta.url), 'utf8');
+  assert.match(accessibilityCss, /\.page h1\[tabindex="-1"\]:focus-visible/);
+  assert.match(accessibilityCss, /\.page h2\[tabindex="-1"\]:focus-visible/);
+  assert.match(accessibilityCss, /\.page\[tabindex="-1"\]:focus-visible/);
+  assert.match(settingsCss, /\.settings-audit-item:focus-visible\s*\{/);
+  assert.match(sourceCardsCss, /\.source-card-history-anomaly-row:focus-visible\s*\{/);
+  assert.doesNotMatch(accessibilityCss, /\.page h[12]\[tabindex="-1"\]:focus\s*[,\{]/);
+  assert.doesNotMatch(settingsCss, /\.settings-audit-item:focus\s*\{/);
+  assert.doesNotMatch(sourceCardsCss, /\.source-card-history-anomaly-row:focus\s*\{/);
+});
+
 test('high contrast preference toggles, persists locally and exposes pressed state', () => {
   const view = fixture(), root = view.body.children[0], contrast = root.children[2];
   assert.equal(contrast.attributes['aria-pressed'], 'false');
