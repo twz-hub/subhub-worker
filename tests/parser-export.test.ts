@@ -110,6 +110,10 @@ test('AnyTLS sing-box export retains TLS and converts base64 ECH config to PEM',
   assert.match(outbound.tls.ech.config[0], /^-----BEGIN ECH CONFIGS-----\n/);
   assert.match(outbound.tls.ech.config[0], /\n-----END ECH CONFIGS-----$/);
   assert.equal(info.skipped, 0);
+  const parsed = parsePayload(JSON.stringify({ outbounds: [outbound] }));
+  assert.equal(parsed.errors.length, 0);
+  assert.deepEqual(parsed.nodes[0].detail['ech-opts'], { enable: true, config: outbound.tls.ech.config[0],
+    'query-server-name': 'resolver.example.com' });
 });
 
 test('sing-box subscription JSON imports exported proxy outbounds and rejects malformed supported outbounds', async () => {
@@ -145,6 +149,59 @@ test('sing-box subscription JSON imports exported proxy outbounds and rejects ma
   assert.equal(mixed.nodes[0].name, 'valid');
   assert.deepEqual(mixed.errors, ['第 1 项 sing-box 出站配置无效']);
   assert.equal(parsePayload('{"outbounds":[{"type":"vless","tag":"bad","server":"","server_port":443,"uuid":"x"}]}').nodes.length, 0);
+});
+
+test('malformed sing-box TLS fingerprints and ECH fields are rejected instead of dropped', () => {
+  const invalid = [
+    { type: 'vless', server: endpoint.server, server_port: 443, uuid, tls: { enabled: true, utls: { enabled: true, fingerprint: { name: 'chrome' } } } },
+    { type: 'anytls', server: endpoint.server, server_port: 443, password: 'synthetic-password',
+      tls: { enabled: true, ech: { enabled: true, config: ['AQ=='], query_server_name: {} } } },
+    { type: 'vless', server: endpoint.server, server_port: 443, uuid, tls: { ech: { enabled: true, config: ['AQ=='] } } },
+    { type: 'vless', server: endpoint.server, server_port: 443, uuid, tls: { reality: { enabled: true, public_key: 'key' } } },
+    { type: 'vless', server: endpoint.server, server_port: 443, uuid, multiplex: { enabled: true } },
+    { type: 'vless', server: endpoint.server, server_port: 443, uuid, packet_encoding: 'xudp' },
+    { type: 'vless', server: endpoint.server, server_port: 443, uuid, udp_over_tcp: { enabled: true } },
+  ];
+  for (const outbound of invalid) {
+    const parsed = parsePayload(JSON.stringify({ outbounds: [outbound] }));
+    assert.deepEqual(parsed.nodes, [], JSON.stringify(outbound));
+    assert.equal(parsed.errors.length, 1, JSON.stringify(outbound));
+  }
+  const extendedUtls = parsePayload(JSON.stringify({ outbounds: [{ type: 'vless', server: endpoint.server, server_port: 443, uuid,
+    tls: { enabled: true, utls: { enabled: true, fingerprint: 'chrome', extra: true } } }] }));
+  assert.deepEqual(extendedUtls.errors, []);
+  assert.deepEqual(extendedUtls.nodes[0].detail['utls-opts'], { extra: true });
+  assert.equal(toSingboxConfig([asNode(extendedUtls.nodes[0].detail)]).info.skipped, 1);
+});
+
+test('sing-box ECH config arrays round-trip and unsupported protocol ECH remains visible', () => {
+  const anytls = { type: 'anytls', server: endpoint.server, server_port: 443, password: 'synthetic-password',
+    tls: { enabled: true, ech: { enabled: true, config: ['AQ==', 'Ag=='], query_server_name: 'resolver.example' } } };
+  const parsedAnyTls = parsePayload(JSON.stringify({ outbounds: [anytls] }));
+  assert.deepEqual(parsedAnyTls.errors, []);
+  assert.deepEqual(parsedAnyTls.nodes[0].detail['ech-opts'], { enable: true, config: ['AQ==', 'Ag=='],
+    'query-server-name': 'resolver.example' });
+  const exported = toSingboxConfig([asNode(parsedAnyTls.nodes[0].detail)]);
+  assert.equal(exported.info.proxy_count, 1);
+  assert.equal(exported.config.outbounds.find(value => value.type === 'anytls')?.tls.ech.config.length, 2);
+
+  const vless = { type: 'vless', server: endpoint.server, server_port: 443, uuid,
+    tls: { enabled: true, ech: { enabled: true, config: ['AQ=='] } } };
+  const parsedVless = parsePayload(JSON.stringify({ outbounds: [vless] }));
+  assert.deepEqual(parsedVless.errors, []);
+  assert.deepEqual(parsedVless.nodes[0].detail['ech-opts'], { enable: true, config: 'AQ==' });
+  assert.equal(buildConfig([asNode(parsedVless.nodes[0].detail)]).info.proxy_count, 1);
+  assert.equal(toSingboxConfig([asNode(parsedVless.nodes[0].detail)]).info.skipped, 1);
+});
+
+test('malformed TLS fingerprints are rejected by parsing and every converter', () => {
+  const detail = { ...endpoint, type: 'vless', uuid, tls: true, 'client-fingerprint': { name: 'chrome' } };
+  const parsed = parsePayload(JSON.stringify({ proxies: [{ ...detail, name: 'invalid-fingerprint' }] }));
+  assert.deepEqual(parsed.nodes, []);
+  assert.equal(parsed.errors.length, 1);
+  assert.equal(buildConfig([asNode(detail)]).info.proxy_count, 0);
+  assert.equal(toSingboxConfig([asNode(detail)]).info.proxy_count, 0);
+  assert.equal(toLink(detail, 'invalid-fingerprint'), null);
 });
 
 test('AnyTLS exports refuse to drop unconverted certificate or transport protection', () => {

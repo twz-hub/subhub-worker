@@ -1,9 +1,36 @@
 export type SubscriptionTarget = 'clash' | 'singbox' | 'base64' | 'links';
 
+function entityTags(header: string): string[] | null {
+  const tags: string[] = [];
+  let offset = 0;
+  while (offset < header.length) {
+    while (offset < header.length && (header[offset] === ' ' || header[offset] === '\t' || header[offset] === ',')) offset++;
+    if (offset === header.length) break;
+    const start = offset;
+    if (header.startsWith('W/', offset)) offset += 2;
+    if (header[offset] !== '"') return null;
+    offset++;
+    while (offset < header.length && header[offset] !== '"') {
+      const code = header.charCodeAt(offset);
+      if (code < 0x21 || code === 0x7f || code > 0xff) return null;
+      offset++;
+    }
+    if (offset === header.length) return null;
+    offset++;
+    tags.push(header.slice(start, offset));
+    while (offset < header.length && (header[offset] === ' ' || header[offset] === '\t')) offset++;
+    if (offset < header.length && header[offset] !== ',') return null;
+  }
+  return tags;
+}
+
 export function matchesSubscriptionETag(header: string | null, etag: string): boolean {
   if (!header || header.length > 8192) return false;
-  if (header.trim() === '*') return true;
-  return header.split(',').some(candidate => candidate.trim().replace(/^W\//, '') === etag);
+  if (/^[ \t]*\*[ \t]*$/.test(header)) return true;
+  const tags = entityTags(header);
+  if (!tags) return false;
+  const target = etag.replace(/^W\//, '');
+  return tags.some(candidate => candidate.replace(/^W\//, '') === target);
 }
 
 export function subscriptionTarget(url: URL, userAgent: string | null): SubscriptionTarget {

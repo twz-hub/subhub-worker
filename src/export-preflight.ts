@@ -112,9 +112,17 @@ const remediation: Record<string, string> = {
 };
 
 function preflightIssue(id: string, code: string, fields: string[]): PreflightIssue {
-  const severity = code === 'EMPTY_FIELDS_OMITTED' || code === 'ROUND_TRIP_CHANGED' ? 'warning' : 'error';
+  const severity = code === 'EMPTY_FIELDS_OMITTED' || code === 'ROUND_TRIP_CHANGED' ||
+    code === 'FIELDS_NOT_ENCODABLE' && fields.length === 1 && fields[0] === 'udp' ? 'warning' : 'error';
   return { id, code, severity, fields: safeFields(fields),
     remediation: remediation[code] ?? '请选择可保留原始连接选项的格式，并重新核对协议及认证参数。' };
+}
+
+function preflightIssues(id: string, code: string, fields: string[]): PreflightIssue[] {
+  const safe = safeFields(fields);
+  if (code !== 'FIELDS_NOT_ENCODABLE' || !safe.includes('udp')) return [preflightIssue(id, code, safe)];
+  const otherFields = safe.filter(field => field !== 'udp');
+  return [preflightIssue(id, code, ['udp']), ...(otherFields.length ? [preflightIssue(id, code, otherFields)] : [])];
 }
 
 function inspectExportPage(nodes: NodeRecord[], format: ExportCompatibilityFormat,
@@ -125,7 +133,7 @@ function inspectExportPage(nodes: NodeRecord[], format: ExportCompatibilityForma
     try {
       const diagnostic = diagnoseExportCompatibility(node, format);
       if (hasExportIssue(diagnostic)) {
-        for (const issue of diagnostic.issues) issues.push(preflightIssue(node.id, issue.code, issue.fields));
+        for (const issue of diagnostic.issues) issues.push(...preflightIssues(node.id, issue.code, issue.fields));
         return { id: node.id,
           status: diagnostic.status === 'unsupported' || diagnostic.missingCredentialCount ? 'blocked' : 'lossy',
           codes: diagnostic.issues.map(issue => issue.code), fields: safeFields(diagnostic.issues.flatMap(issue => issue.fields)) };

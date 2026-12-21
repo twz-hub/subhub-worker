@@ -100,9 +100,21 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   if ((clean.servername != null && typeof clean.servername !== 'string') || (clean.sni != null && typeof clean.sni !== 'string')) {
     throw new PublicError('节点 SNI 必须为字符串');
   }
+  if (clean['client-fingerprint'] != null && typeof clean['client-fingerprint'] !== 'string') {
+    throw new PublicError('节点 TLS 指纹必须为字符串');
+  }
   if (clean.alpn != null && typeof clean.alpn !== 'string' &&
       (!Array.isArray(clean.alpn) || clean.alpn.some((value: unknown) => typeof value !== 'string'))) {
     throw new PublicError('节点 ALPN 必须为字符串列表');
+  }
+  if (clean['ech-opts'] != null) {
+    const ech = clean['ech-opts'];
+    if (!ech || typeof ech !== 'object' || Array.isArray(ech) ||
+        ech.config != null && typeof ech.config !== 'string' &&
+          (!Array.isArray(ech.config) || ech.config.some((value: unknown) => typeof value !== 'string')) ||
+        ech['query-server-name'] != null && typeof ech['query-server-name'] !== 'string') {
+      throw new PublicError('ECH 选项无效');
+    }
   }
   if (clean['reality-opts'] != null) {
     const reality = clean['reality-opts'];
@@ -345,9 +357,25 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
       const type = item.type === 'shadowsocks' ? 'ss' : item.type === 'socks' ? 'socks5' : item.type;
       if (!types.has(type)) continue;
       try {
+        if (['multiplex', 'packet_encoding', 'udp_over_tcp'].some(field => item[field] != null)) throw new Error();
         const tls = item.tls;
         if (tls != null && (typeof tls !== 'object' || Array.isArray(tls))) throw new Error();
         if (tls?.enabled != null && typeof tls.enabled !== 'boolean' || tls?.insecure != null && typeof tls.insecure !== 'boolean') throw new Error();
+        const utls = tls?.utls, reality = tls?.reality, ech = tls?.ech;
+        if (utls != null && (!utls || typeof utls !== 'object' || Array.isArray(utls) ||
+            utls.enabled != null && typeof utls.enabled !== 'boolean' ||
+            utls.fingerprint != null && typeof utls.fingerprint !== 'string')) throw new Error();
+        if (reality != null && (!reality || typeof reality !== 'object' || Array.isArray(reality) ||
+            reality.enabled != null && typeof reality.enabled !== 'boolean' ||
+            reality.public_key != null && typeof reality.public_key !== 'string' ||
+            reality.short_id != null && typeof reality.short_id !== 'string')) throw new Error();
+        if (ech != null && (!ech || typeof ech !== 'object' || Array.isArray(ech) ||
+            ech.enabled != null && typeof ech.enabled !== 'boolean' ||
+            ech.config != null && (!Array.isArray(ech.config) ||
+              ech.config.some((value: unknown) => typeof value !== 'string' || !value)) ||
+            ech.query_server_name != null && typeof ech.query_server_name !== 'string')) throw new Error();
+        if ((utls?.enabled === true || utls?.fingerprint || reality?.enabled || ech?.enabled === true) &&
+            tls?.enabled !== true && !['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(type)) throw new Error();
         const detail: Record<string, any> = { type, server: item.server, port: item.server_port };
         if (type === 'ss') Object.assign(detail, { cipher: item.method, password: item.password,
           ...(item.plugin ? { plugin: item.plugin } : {}), ...(item.plugin_opts ? { 'plugin-opts': item.plugin_opts } : {}) });
@@ -367,8 +395,19 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
           if (tls?.server_name) detail.servername = tls.server_name;
           if (tls?.insecure === true) detail['skip-cert-verify'] = true;
           if (tls?.alpn != null) detail.alpn = tls.alpn;
-          if (tls?.utls?.fingerprint) detail['client-fingerprint'] = tls.utls.fingerprint;
-          if (tls?.reality?.enabled) detail['reality-opts'] = { 'public-key': tls.reality.public_key || '', 'short-id': tls.reality.short_id || '' };
+          if (utls?.fingerprint && utls.enabled !== false) detail['client-fingerprint'] = utls.fingerprint;
+          if (utls) {
+            const extra = Object.fromEntries(Object.entries(utls).filter(([key]) => !['enabled', 'fingerprint'].includes(key)));
+            if (Object.keys(extra).length) detail['utls-opts'] = extra;
+          }
+          if (reality?.enabled) detail['reality-opts'] = { ...Object.fromEntries(Object.entries(reality)
+            .filter(([key]) => !['enabled', 'public_key', 'short_id'].includes(key))),
+            'public-key': reality.public_key || '', 'short-id': reality.short_id || '' };
+          if (ech) detail['ech-opts'] = { ...Object.fromEntries(Object.entries(ech)
+            .filter(([key]) => !['enabled', 'config', 'query_server_name'].includes(key))),
+            enable: ech.enabled === true,
+            ...(ech.config?.length ? { config: ech.config.length === 1 ? ech.config[0] : ech.config } : {}),
+            ...(ech.query_server_name ? { 'query-server-name': ech.query_server_name } : {}) };
         }
         if (item.obfs && typeof item.obfs === 'object') { detail.obfs = item.obfs.type; detail['obfs-password'] = item.obfs.password; }
         else if (item.obfs) detail.obfs = item.obfs;

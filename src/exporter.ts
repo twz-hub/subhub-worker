@@ -4,7 +4,7 @@ import { assertValidTlsFlags, countryLabel, hasValidTlsFlags, regionOrder } from
 import { base64Encode, PublicError, str } from './util';
 
 export const MAX_EXPORT_GROUP_MEMBERSHIPS = 20_000;
-const invalidHysteriaBandwidthFields = new WeakMap<Record<string, any>, ReadonlySet<string>>();
+const markedInvalidHysteriaBandwidthFields = new WeakMap<Record<string, any>, ReadonlySet<string>>();
 
 export function normalizeExportPort(value: unknown): number | null {
   if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d{1,5}$/.test(value))) return null;
@@ -51,7 +51,14 @@ function validTlsAndTransportFields(detail: Record<string, any>): boolean {
   const textOrAbsent = (value: unknown) => value == null || typeof value === 'string';
   if (['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(detail.type) && detail.tls === false) return false;
   if (!textOrAbsent(detail.sni) || !textOrAbsent(detail.servername)) return false;
+  if (!textOrAbsent(detail['client-fingerprint'])) return false;
   if (detail.alpn != null && (!Array.isArray(detail.alpn) || detail.alpn.some((value: unknown) => typeof value !== 'string'))) return false;
+  if (detail['ech-opts'] != null) {
+    const ech = detail['ech-opts'];
+    if (!record(ech) || ech.config != null && typeof ech.config !== 'string' &&
+        (!Array.isArray(ech.config) || ech.config.some((value: unknown) => typeof value !== 'string')) ||
+        ech['query-server-name'] != null && typeof ech['query-server-name'] !== 'string') return false;
+  }
   if (detail['reality-opts'] != null) {
     const reality = detail['reality-opts'];
     if (!record(reality) || typeof reality['public-key'] !== 'string' || !reality['public-key'] ||
@@ -114,15 +121,13 @@ export function collect(nodes: NodeRecord[], excludeDead = false, skipInvalidTls
       assertValidTlsFlags(node.detail);
     }
     const d = structuredClone(node.detail);
-    const invalidBandwidthFields = d.type === 'hysteria'
-      ? ['up', 'down'].filter(field => hysteriaBandwidth(d[field]) === null)
-      : [];
+    const invalidBandwidthFields = invalidHysteriaBandwidthFields(d);
     for (const field of invalidBandwidthFields) delete d[field];
     for (const k of Object.keys(d)) if (d[k] == null || (d[k] === '' && k !== 'password')) delete d[k];
     d.port = port;
     const name = unique(node.name || `${d.type}-${d.server}`, used);
     const proxy = { ...d, name, port: Number(d.port) };
-    if (invalidBandwidthFields.length) invalidHysteriaBandwidthFields.set(proxy, new Set(invalidBandwidthFields));
+    if (invalidBandwidthFields.length) markedInvalidHysteriaBandwidthFields.set(proxy, new Set(invalidBandwidthFields));
     entries.push({ proxy, node });
     const fallbackKey = node.node_group ? 'G|' + node.node_group : node.country || 'OTHER';
     const memberships = node.export_groups?.length ? node.export_groups : [{ key: fallbackKey, label: label(fallbackKey) }];
@@ -205,7 +210,9 @@ function supportedAnyTlsFields(d: Record<string, any>): boolean {
   if (d.servername && d.sni && d.servername !== d.sni) return false;
   const ech = d['ech-opts'];
   if (ech != null && (typeof ech !== 'object' || Array.isArray(ech) ||
-      Object.keys(ech).some(key => !ANYTLS_ECH_FIELDS.has(key)))) return false;
+      Object.keys(ech).some(key => !ANYTLS_ECH_FIELDS.has(key)) ||
+      ech.config != null && typeof ech.config !== 'string' &&
+        (!Array.isArray(ech.config) || ech.config.some((value: unknown) => typeof value !== 'string')))) return false;
   return true;
 }
 
@@ -234,6 +241,10 @@ function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null
   const bytes = (match[3] ?? 'b') === 'b' ? amount / 8n : amount;
   if (bytes < 16384n) return null;
   return { bytes, mbps: bytes % 125000n === 0n ? Number(bytes / 125000n) : null };
+}
+
+export function invalidHysteriaBandwidthFields(d: Record<string, any>): string[] {
+  return d.type === 'hysteria' ? ['up', 'down'].filter(field => hysteriaBandwidth(d[field]) === null) : [];
 }
 
 export function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | 'link', allowMissingCredentials = false): boolean {
@@ -333,7 +344,7 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
       if (!supportedAnyTlsFields(d)) return null;
       ob = { ...ob, type: 'anytls', password: str(d.password) }; break;
     case 'hysteria': {
-      const invalidFields = invalidHysteriaBandwidthFields.get(d);
+      const invalidFields = markedInvalidHysteriaBandwidthFields.get(d);
       const bandwidthFields = (field: 'up' | 'down') => {
         if (invalidFields?.has(field)) return {};
         const bandwidth = hysteriaBandwidth(d[field]);
@@ -357,10 +368,10 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
     if (d.alpn) tls.alpn = d.alpn;
     if (d['client-fingerprint'] && ['vless', 'vmess', 'trojan', 'anytls'].includes(d.type)) tls.utls = { enabled: true, fingerprint: d['client-fingerprint'] };
     if (d.type === 'anytls' && d['ech-opts']?.enable) {
-      const config = str(d['ech-opts'].config);
-      const pem = config ? echConfigPem(config) : '';
-      if (config && !pem) return null;
-      tls.ech = { enabled: true, ...(pem ? { config: [pem] } : {}),
+      const config = d['ech-opts'].config;
+      const configs = config == null ? [] : (Array.isArray(config) ? config : [config]).map(echConfigPem);
+      if (configs.some(pem => !pem)) return null;
+      tls.ech = { enabled: true, ...(configs.length ? { config: configs } : {}),
         ...(d['ech-opts']['query-server-name'] ? { query_server_name: d['ech-opts']['query-server-name'] } : {}) };
     }
     if (d['reality-opts']?.['public-key']) tls.reality = { enabled: true, public_key: d['reality-opts']['public-key'], short_id: d['reality-opts']['short-id'] || '' };

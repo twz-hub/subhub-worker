@@ -376,6 +376,43 @@ test('Hysteria v1 missing auth-str is not classified as a missing credential', (
   }
 });
 
+test('diagnostics expose fields that valid exporters intentionally omit', () => {
+  const udp = { id: 'udp-off', detail: { type: 'vless', server: 'edge', port: 443,
+    uuid: 'private', udp: false } };
+  const udpReport = diagnoseExportCompatibility(udp, 'singbox');
+  assert.equal(udpReport.status, 'partial');
+  assert.deepEqual(udpReport.droppedFields, ['udp']);
+  assert.deepEqual(udpReport.issues, [{ code: 'FIELDS_NOT_ENCODABLE', fields: ['udp'] }]);
+  assert.deepEqual(filterExportReadyNodes([udp], 'singbox').excluded, { partial: 1, unsupported: 0, missingCredentials: 0 });
+  assert.equal(diagnoseExportCompatibility({ ...udp, detail: { ...udp.detail, udp: true } }, 'singbox').status, 'lossless');
+  for (const format of ['links', 'base64'] as const) {
+    const report = diagnoseExportCompatibility(udp, format);
+    assert.equal(report.status, 'partial', format);
+    assert.deepEqual(report.droppedFields, ['udp'], format);
+    assert.deepEqual(report.issues, [{ code: 'FIELDS_NOT_ENCODABLE', fields: ['udp'] }], format);
+  }
+
+  const invalidBandwidth = { id: 'hysteria', detail: { type: 'hysteria', server: 'edge', port: 443, up: 'invalid' } };
+  for (const format of ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const) {
+    const report = diagnoseExportCompatibility(invalidBandwidth, format);
+    assert.equal(report.status, 'partial', format);
+    assert.deepEqual(report.droppedFields, ['up'], format);
+    assert.deepEqual(report.issues, [{ code: 'FIELDS_NOT_ENCODABLE', fields: ['up'] }], format);
+  }
+
+  const malformedFingerprint = diagnoseExportCompatibility({ id: 'bad-fingerprint', detail: {
+    type: 'vless', server: 'edge', port: 443, uuid: 'private', tls: true, 'client-fingerprint': { name: 'chrome' },
+  } }, 'singbox');
+  assert.equal(malformedFingerprint.status, 'unsupported');
+  assert.ok(malformedFingerprint.droppedFields.includes('client-fingerprint'));
+  const malformedEch = diagnoseExportCompatibility({ id: 'bad-ech', detail: {
+    type: 'anytls', server: 'edge', port: 443, password: 'private', tls: true,
+    'ech-opts': { enable: true, 'query-server-name': { name: 'resolver' } },
+  } }, 'singbox');
+  assert.equal(malformedEch.status, 'unsupported');
+  assert.ok(malformedEch.droppedFields.includes('ech-opts'));
+});
+
 test('issue fields identify only safe keys while support notices stay out of issue buckets', () => {
   const omitted = diagnoseExportCompatibility({ id: 'omitted', detail: {
     type: 'vless', server: 'edge.invalid', port: 443, uuid: 'private', username: '', password: 'secret',

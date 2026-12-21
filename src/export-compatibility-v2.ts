@@ -1,5 +1,5 @@
 import { PublicError } from './util';
-import { normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig } from './exporter';
+import { invalidHysteriaBandwidthFields, normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig } from './exporter';
 import { hasValidTlsFlags } from './parser';
 import { EXPORT_COMPATIBILITY_FORMATS, protocolCompatibilityMatrix } from './protocol-matrix';
 
@@ -195,10 +195,13 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
     return report('unsupported', [], ['PORT_INVALID']);
   }
   if (!protocol[format === 'mihomo' ? 'clash' : format]) return report('unsupported', [], ['PROTOCOL_UNSUPPORTED']);
+  const invalidBandwidth = invalidHysteriaBandwidthFields(detail);
   if (format === 'clash' || format === 'mihomo') {
-    const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
+    const dropped = fields.filter(field => invalidBandwidth.includes(field) || detail[field] == null || detail[field] === '' && field !== 'password');
     const preserved = fields.filter(field => !dropped.includes(field));
-    return report(dropped.length ? 'partial' : 'lossless', preserved, dropped.length ? ['EMPTY_FIELDS_OMITTED'] : []);
+    const codes = [...(dropped.some(field => !invalidBandwidth.includes(field)) ? ['EMPTY_FIELDS_OMITTED'] : []),
+      ...(invalidBandwidth.length ? ['FIELDS_NOT_ENCODABLE'] : [])];
+    return report(dropped.length ? 'partial' : 'lossless', preserved, codes);
   }
   const target = format === 'singbox' ? 'singbox' : 'link';
   if (!supportedConnectionFields(detail, target, true)) return report('unsupported', [],
@@ -226,8 +229,11 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
       return report('unsupported', [], ['SINGBOX_ECH_CONFIG_INVALID']);
     }
   }
-  const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
-  const codes = dropped.length ? ['EMPTY_FIELDS_OMITTED'] : [];
+  const dropped = fields.filter(field => invalidBandwidth.includes(field) || detail[field] == null || detail[field] === '' && field !== 'password' ||
+    field === 'udp' && detail.udp === false);
+  const codes = [...(dropped.some(field => !invalidBandwidth.includes(field) && !(field === 'udp' && detail.udp === false))
+    ? ['EMPTY_FIELDS_OMITTED'] : []),
+    ...(invalidBandwidth.length || detail.udp === false ? ['FIELDS_NOT_ENCODABLE'] : [])];
   if (target === 'link' && type === 'vless' && detail.network === 'xhttp') codes.push('XHTTP_LINK_SUPPORTED');
   if (target === 'link' && type === 'hysteria2' && detail.fingerprint != null) codes.push('PIN_SHA256_SUPPORTED');
   const preserved = fields.filter(field => !dropped.includes(field));

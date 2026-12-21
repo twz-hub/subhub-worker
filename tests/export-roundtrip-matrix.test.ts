@@ -86,7 +86,7 @@ test('preflight reimports mixed transport pages with pinned ordering and reports
     const checks = checkExportPage([node, grpc, udp], format, settings);
     assert.deepEqual(checks.slice(0, 2).map(check => check.status), ['verified', 'verified'], format);
     if (format === 'clash' || format === 'mihomo') assert.equal(checks[2].status, 'verified');
-    else assert.deepEqual(checks[2], { id: 'udp', status: 'lossy', codes: ['ROUND_TRIP_CHANGED'], fields: ['udp'] });
+    else assert.deepEqual(checks[2], { id: 'udp', status: 'lossy', codes: ['FIELDS_NOT_ENCODABLE'], fields: ['udp'] });
   }
 });
 

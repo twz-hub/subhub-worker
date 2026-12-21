@@ -103,5 +103,6 @@ test('conditional body transfer aggregates survive restart without adding D1 wri
 test('If-None-Match handles weak/list/star validators and ignores malformed or excessive values', () => {
   const etag = '"abc"';
   for (const value of ['"abc"', 'W/"abc"', '"other", W/"abc"', '*']) assert.equal(matchesSubscriptionETag(value, etag), true);
-  for (const value of [null, '', 'abc', 'w/"abc"', '"abc" junk', '"other"', 'x'.repeat(8193)]) assert.equal(matchesSubscriptionETag(value, etag), false);
+  for (const value of [null, '', 'abc', 'w/"abc"', '"abc" junk', '"other"', '"bad, ' + etag,
+    '*, ' + etag, '\u00a0*', 'x'.repeat(8193)]) assert.equal(matchesSubscriptionETag(value, etag), false);
 });
