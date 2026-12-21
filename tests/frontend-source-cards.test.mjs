@@ -5,6 +5,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/source-cards.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/source-cards.css', import.meta.url), 'utf8');
 class Element {
   constructor(tag = 'div') { this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null; this.attributes = {}; this.dataset = {}; this.style = {}; this.events = {}; this.validity = { badInput: false }; this.hidden = false; this.text = ''; this.classNames = new Set(); this.classList = { add: value => this.classNames.add(value), remove: value => this.classNames.delete(value), contains: value => this.classNames.has(value), toggle: (value, force) => force === undefined ? (this.classNames.has(value) ? this.classNames.delete(value) : this.classNames.add(value)) : (force ? this.classNames.add(value) : this.classNames.delete(value)) }; }
   set className(value) { this.classNames = new Set(String(value).split(/\s+/).filter(Boolean)); }
@@ -643,6 +644,25 @@ test('trend history is bounded and layout-only actions do not create health obse
   assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 7 点 12-15 00:11 UTC/);
   assert.doesNotMatch(trend.querySelector('svg').getAttribute('aria-label'), /00:04/);
   assert.match(trend.textContent, /较首点持平/);
+});
+
+test('unassessed groups omit empty trend axes until an assessed observation exists', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', group: '工作' }];
+  view.api.update(box, sources, { now });
+  let trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.match(trend.textContent, /暂无已评估来源.*本页 1 次快照/);
+  assert.equal(trend.querySelector('svg'), null);
+  view.api.update(box, sources, { now: now + 60000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.match(trend.textContent, /本页最近 2 次快照 · 未知点不连线/);
+  assert.equal(trend.querySelector('svg'), null);
+  view.api.update(box, [{ ...sources[0], last_sync: now }], { now: now + 120000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.querySelectorAll('circle').length, 1);
+  assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 1 点.*待评估.*第 3 点.*健康 100%/);
 });
 
 test('unknown group samples remain unknown and interrupt chart connections rather than becoming healthy', () => {
@@ -1326,6 +1346,9 @@ test('comparison report templates preview fields, filter risk and changes, and p
   update({ traffic: { total: 20, upload: 20, download: 0 } }, 30);
   await reader.read(view.files[0].blob);
   const template = reader.control('report-template');
+  assert.doesNotMatch(stylesheet, /\.source-card-report-template(?![\w-])/);
+  assert.equal(template.getAttribute('data-source-card-report-template'), 'true');
+  assert.equal(template.className, 'input source-card-layout-select');
   assert.deepEqual(template.children.map(option => option.value), ['full', 'summary', 'risk', 'changes']);
   assert.equal(template.value, 'full');
   reader.select('baseline', 1);
@@ -1955,6 +1978,9 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   assert.equal(rows.children.length, 1);
   assert.match(rows.children[0].textContent, /缺测/);
   assert.match(summary.textContent, /分析排除 2\/3/);
+  assert.equal(chart.querySelector('svg'), null);
+  assert.match(chart.querySelector('figcaption').textContent, /无可绘制/);
+  assert.equal(select('export-json').disabled, false);
   select('export-json').click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
   assert.equal(report.schema, 'subhub.group-health-history-trend.v4');
@@ -1998,6 +2024,7 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   assert.equal(stateFilter.value, 'all');
   assert.equal(minimum.value, '');
   assert.equal(rows.children.length, 3);
+  assert.ok(chart.querySelector('svg'));
   select('export-json').click();
   const unfilteredReport = JSON.parse(await view.files.at(-1).blob.text());
   assert.deepEqual(unfilteredReport.summary, {
@@ -2045,6 +2072,24 @@ test('health trend chart scales UTC spacing and preserves null gaps without chan
   assert.match(svg.getAttribute('aria-label'), /2026-12-01.*2026-12-11/);
   assert.equal(svg.querySelector('.source-card-trend-line').getAttribute('d'), 'M 30.0 45.2 L 51.8 18.8 M 248.0 36.4');
   assert.equal(control('history-trend-rows').children.length, 4);
+});
+
+test('saved pending health observations retain tables and exports without an empty health chart', () => {
+  const pending = { status: '待评估', healthy_sources: 0, assessed_sources: 0, unknown_sources: 4, health_percent: null };
+  const entries = [1, 2].map(index => savedHealthEntry(`待评估记录${index}`, `2026-12-0${index}T00:00:00.000Z`,
+    [{ group: '待评估组', group_type: '自动', status: '待评估', current: pending }]));
+  const { view, control } = healthManagementFixture(entries);
+  control('history-trend-group').value = '自动:待评估组';
+  control('history-trend-group').dispatch('change');
+  const chart = view.body.querySelector('.source-card-history-trend').querySelector('figure');
+  assert.equal(chart.querySelector('svg'), null);
+  assert.match(chart.querySelector('figcaption').textContent, /无可绘制的健康率/);
+  assert.equal(control('history-trend-rows').children.length, 2);
+  assert.equal(control('history-trend-export-json').disabled, false);
+  control('history-trend-metric').value = 'coverage';
+  control('history-trend-metric').dispatch('change');
+  assert.ok(chart.querySelector('svg'));
+  assert.equal(chart.querySelectorAll('circle').length, 2);
 });
 
 test('health trend marks robust statistical anomalies only after five distinct evaluated observations', async () => {

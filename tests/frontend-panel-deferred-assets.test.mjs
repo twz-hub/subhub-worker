@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
@@ -7,6 +7,16 @@ const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf
 const loader = readFileSync(new URL('../static/panel-deferred-assets.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const sourceSync = readFileSync(new URL('../static/source-sync-status.js', import.meta.url), 'utf8');
+
+test('unreachable legacy assets stay removed while the current share module remains wired', () => {
+  for (const file of ['panel-ux-enhancements.js', 'panel-share-page.js', 'panel-share-page.css']) {
+    assert.equal(existsSync(new URL('../static/' + file, import.meta.url)), false);
+    assert.equal(html.includes('/' + file), false);
+  }
+  assert.doesNotMatch(app, /SubHubPanelSharePage\?/);
+  assert.match(loader, /sharePage: \{[^}]*script: 'panel-share-page-v2'/);
+  assert.match(app, /SubHubPanelSharePageV2\?\.update\(\)/);
+});
 
 class Element {
   children = [];
@@ -365,13 +375,48 @@ test('a successful mount transfers trigger focus without stealing focus moved du
     const parent = view.document.getElementById('healthTrendsMount');
     const button = view.document.getElementById('healthTrendsLoad');
     let focused = 0;
-    parent.querySelector = () => ({ focus() { focused++; } });
+    parent.querySelectorAll = () => [{ focus() { focused++; } }];
     view.document.activeElement = button;
     view.api.register('healthTrends', () => {});
     const pending = view.api.ensure('healthTrends');
     if (moved) view.document.activeElement = {};
     assert.equal(await pending, true);
     assert.equal(focused, moved ? 0 : 1);
+  }
+});
+
+test('empty deferred panels keep keyboard focus on their heading instead of hidden controls', async () => {
+  for (const moved of [false, true]) {
+    const view = fixture();
+    const parent = view.document.getElementById('healthTrendsMount');
+    const button = view.document.getElementById('healthTrendsLoad');
+    const heading = new Element(), hiddenControl = new Element();
+    heading.ownerDocument = hiddenControl.ownerDocument = view.document;
+    hiddenControl.closest = () => ({});
+    parent.querySelectorAll = () => [hiddenControl];
+    parent.querySelector = () => heading;
+    view.document.activeElement = button;
+    view.api.register('healthTrends', () => {});
+    const pending = view.api.ensure('healthTrends');
+    if (moved) view.document.activeElement = view.document.body;
+    assert.equal(await pending, true);
+    assert.equal(hiddenControl.focused, false);
+    assert.equal(heading.focused, !moved);
+    assert.equal(heading.attributes.tabindex, moved ? undefined : '-1');
+  }
+});
+
+test('deferred mounts without headings focus their container only while it is visible', async () => {
+  for (const hidden of [false, true]) {
+    const view = fixture();
+    const parent = view.document.getElementById('healthTrendsMount');
+    parent.ownerDocument = view.document;
+    parent.getClientRects = () => hidden ? [] : [{}];
+    view.document.activeElement = view.document.getElementById('healthTrendsLoad');
+    view.api.register('healthTrends', () => {});
+    assert.equal(await view.api.ensure('healthTrends'), true);
+    assert.equal(parent.focused, !hidden);
+    assert.equal(parent.attributes.tabindex, hidden ? undefined : '-1');
   }
 });
 

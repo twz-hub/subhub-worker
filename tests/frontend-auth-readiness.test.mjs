@@ -255,6 +255,49 @@ test('an obsolete authenticated enhancement load cannot reopen a signed-out shel
   assert.equal(view.elements.get('panelShell').hidden, true);
 });
 
+test('a pending mobile enhancement cannot block an authenticated shell indefinitely', async () => {
+  const timers = new Map();
+  let nextTimer = 0;
+  const view = readinessFixture({
+    autoLoadScripts: false,
+    setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  const pending = view.controller.authenticated();
+  const assetTimer = [...timers.values()].find(timer => timer.delay === 5000);
+  assert.ok(assetTimer, 'the optional asset wait has a bounded timeout');
+  assetTimer.callback();
+
+  assert.equal(await pending, true);
+  assert.equal(view.controller.snapshot().phase, 'authenticated');
+  assert.equal(view.elements.get('panelShell').hidden, false);
+  assert.equal(view.appendedScripts.length, 1, 'a timed-out script is not duplicated while it may still load');
+
+  view.controller.unauthenticated();
+  view.scripts[0].onload();
+  assert.equal(view.controller.snapshot().phase, 'unauthenticated');
+  assert.equal(view.elements.get('panelShell').hidden, true);
+});
+
+test('mobile enhancement load errors do not block reveal and shared loads stay single-flight', async () => {
+  const failed = readinessFixture({ autoLoadScripts: false });
+  const failedReveal = failed.controller.authenticated();
+  failed.scripts[0].onerror();
+  assert.equal(await failedReveal, true);
+  assert.equal(failed.controller.snapshot().phase, 'authenticated');
+  assert.equal(failed.elements.get('panelShell').hidden, false);
+
+  const shared = readinessFixture({ autoLoadScripts: false });
+  const earlierReveal = shared.controller.authenticated();
+  const latestReveal = shared.controller.authenticated();
+  assert.equal(shared.appendedScripts.length, 1);
+  shared.scripts[0].onload();
+  assert.equal(await earlierReveal, false, 'a superseded phase generation does not publish readiness');
+  assert.equal(await latestReveal, true);
+  assert.equal(shared.controller.snapshot().phase, 'authenticated');
+  assert.equal(shared.elements.get('panelShell').hidden, false);
+});
+
 test('startup network errors offer explicit recheck instead of revealing a skeleton', async () => {
   const view = appFixture(async () => { throw new Error('offline'); });
   await view.init();

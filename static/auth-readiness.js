@@ -7,6 +7,7 @@
     unauthenticated: ['', '', false],
     authenticated: ['', '', false],
   };
+  const MOBILE_ASSET_TIMEOUT = 5000;
   function mount(options = {}) {
     const document = options.document || root.document;
     const eventTarget = options.window || root.window || root;
@@ -84,14 +85,27 @@
       if (root.SubHubMobileUX?.sync) return Promise.resolve(true);
       if (mobileAssetRequest) return mobileAssetRequest;
       if (typeof document.createElement !== 'function' || !document.head?.appendChild) return Promise.resolve(false);
-      mobileAssetRequest = new Promise(resolve => {
-        const script = document.createElement('script');
-        script.src = '/mobile-ux.js';
-        script.onload = () => { mobileAssetRequest = null; resolve(true); };
-        script.onerror = () => { mobileAssetRequest = null; resolve(false); };
-        document.head.appendChild(script);
-      });
-      return mobileAssetRequest;
+      let resolveRequest;
+      let settled = false;
+      let timeout = null;
+      const request = new Promise(resolve => { resolveRequest = resolve; });
+      mobileAssetRequest = request;
+      const finish = (loaded, definitive = false) => {
+        if (definitive && mobileAssetRequest === request) mobileAssetRequest = null;
+        if (settled) return;
+        settled = true;
+        if (timeout !== null && typeof cancel === 'function') cancel(timeout);
+        resolveRequest(loaded);
+      };
+      const script = document.createElement('script');
+      script.src = '/mobile-ux.js';
+      script.onload = () => finish(true, true);
+      script.onerror = () => finish(false, true);
+      if (typeof schedule === 'function') {
+        timeout = schedule(() => finish(false), MOBILE_ASSET_TIMEOUT);
+      }
+      document.head.appendChild(script);
+      return request;
     }
 
     function updateNetwork() {

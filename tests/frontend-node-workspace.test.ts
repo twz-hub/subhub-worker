@@ -10,6 +10,29 @@ function section(start: string, end: string) {
   assert.ok(a >= 0 && b > a); return app.slice(a, b);
 }
 
+test('node row trends include only valid TCP observations and do not invent latency', () => {
+  const trendBars = runInNewContext(section('function trendBars(node)', 'function hasAnyNode()') + ';trendBars', {
+    esc: (value: unknown) => String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]!)),
+  }) as (node: unknown) => string;
+  const bars = trendBars({ history: [
+    { t: 'skipped', ok: 0, reason: 'udp_unsupported' },
+    { t: 'measured', ok: 1, ms: 50 },
+    { t: 'unmeasured', ok: 1, ms: null },
+    { t: 'failed', ok: 0, ms: null },
+    { t: 'malformed', ok: 3, ms: 9000 },
+  ] });
+  assert.match(bars, /最近一次：failed · 失效/);
+  assert.doesNotMatch(bars, /skipped|malformed/);
+  assert.equal((bars.match(/<i\b/g) || []).length, 3);
+  assert.match(bars, /height:4px/);
+  assert.match(bars, /title="存活，延迟未知"/);
+  assert.doesNotMatch(bars, /height:9px[^>]*><\/i>.*height:9px/);
+
+  const noEvidence = trendBars({ history: [{ t: 'skipped', ok: 0, reason: 'dns' }, { t: 'malformed', ok: null }] });
+  assert.match(noEvidence, /暂无有效测活记录/);
+  assert.doesNotMatch(noEvidence, /class="fail"/);
+});
+
 test('name and latency sorts order each pin tier without mutating the inventory', () => {
   const state = { sortMode: 'name', nodes: [ ['B', true, 10], ['C', false, null], ['A', true, 20], ['D', false, 30] ].map(([name,pinned,latency_ms]) => ({name,pinned,latency_ms,status:'alive'})) };
   const sort = runInNewContext(section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') + ';sortedNodes', {state});

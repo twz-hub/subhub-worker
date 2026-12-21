@@ -130,8 +130,7 @@
     const hits = rawHits !== null && successes !== null && rawHits <= successes ? rawHits : null;
     // Derive the rate only from mutually consistent counters. A standalone or
     // contradictory hashHitRate is not enough evidence for a user-facing claim.
-    const rate = hits !== null && successes !== null && (successes > 0 || hits === 0)
-      ? (successes ? hits / successes : 0) : null;
+    const rate = hits !== null && successes !== null && successes > 0 ? hits / successes : null;
     const lastSuccess = validTimestamp(source?.lastSyncAt, now);
     const observedSince = validTimestamp(source?.observedSince, now);
     const baseline = lastSuccess ?? observedSince;

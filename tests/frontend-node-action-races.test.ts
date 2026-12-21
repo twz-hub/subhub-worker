@@ -19,6 +19,26 @@ function response(status: number, body: unknown) {
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+test('clear-all availability uses inventory totals when the active node filter is empty', () => {
+  const hasAnyNode = runInNewContext(section('function hasAnyNode()', 'function renderNodeSummary(') + ';hasAnyNode', {
+    state: { nodeTotal: 0, summary: { total: 3 }, nodes: [] },
+  }) as () => boolean;
+  assert.equal(hasAnyNode(), true);
+});
+
+for (const selector of ['#btnClearAll', '#btnWipe']) {
+  test(`${selector} still offers inventory-wide confirmation when the filtered result is empty`, async () => {
+    const view = fixture();
+    Object.assign(view.state, { nodeTotal: 0, summary: { total: 3 }, nodes: [] });
+    const pending = view.click(selector);
+    assert.equal(view.dialogs.length, 1);
+    view.dialogs[0].resolve(false);
+    await pending;
+    assert.equal(view.requests.length, 0);
+    assert.deepEqual(view.messages, []);
+  });
+}
+
 function fixture(pauseSummary = false) {
   const elements = new Map<string, any>(), handlers = new Map<string, (event?: any) => Promise<void>>();
   const element = (selector: string) => {
@@ -44,6 +64,7 @@ function fixture(pauseSummary = false) {
     ${section('async function api(path, opts) {', 'let setupRequired = false;')}
     ${section('let setupRequired = false;', 'function renderAuthMode() {')}
     ${section('function post(path, body) {', 'function toast(')}
+    ${section('function hasAnyNode()', 'function renderNodeSummary(')}
     ${section("$('#nodeList').addEventListener('click'", "$('#nodeList').addEventListener('change'")}
     ${section('let detailNodeId = null;', 'async function openDetail(nodeId) {')}
     ${section("$('#detailTogglePin').addEventListener", "\n$('#detailClose').addEventListener")}
@@ -65,7 +86,6 @@ function fixture(pauseSummary = false) {
     refreshSummary: async () => { effects.push('summary'); if (pauseSummary) await summaryWait.promise; },
     refreshPreview: () => effects.push('preview'),
     renderRuntime: (runtime: any) => { renders.push(runtime); state.runtime = runtime; },
-    hasAnyNode: () => state.nodes.length > 0,
     sortedNodes: () => state.nodes,
     setTimeout(handler: () => Promise<void>, delay: number) { timers.set(++timer, { handler, delay }); return timer; },
     clearTimeout(id: number) { timers.delete(id); }, summaryFetchedAt: 0, nodesFetchedAt: 0,

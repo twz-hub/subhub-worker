@@ -41,7 +41,8 @@
       const score = sync === null && trafficTime === null ? null : Math.max(0, 100 - deductions.reduce((sum, reason) => sum + reason.points, 0));
       const expiry = Number.isSafeInteger(traffic.expire) && traffic.expire > 0 && traffic.expire <= Math.floor(MAX_DATE / 1000)
         ? traffic.expire * 1000 : null;
-      const expiryDays = expiry === null ? null : Math.ceil((expiry - clock) / DAY);
+      let expiryDays = expiry === null ? null : Math.ceil((expiry - clock) / DAY);
+      if (expiry !== null && expiry <= clock && expiryDays === 0) expiryDays = -1;
       sources.push({ labelIndex: sources.length + 1, score, nodeCount, deductions, expiryDays,
         newerAttempt: attempt !== null && (sync === null || attempt > sync) });
     }
@@ -78,8 +79,8 @@
     }
     calendar.appendChild(list); parent.appendChild(calendar);
   }
-  function renderAnomalies(subscriptions, parent) {
-    const anomalies = subscriptions.filter(item => item?.last_attempt && item?.last_sync && timestamp(item.last_attempt, Date.now()) > timestamp(item.last_sync, Date.now()));
+  function renderAnomalies(sources, parent) {
+    const anomalies = sources.filter(source => source.newerAttempt);
     if (!anomalies.length) return;
     const section = create('section', undefined, 'panel-sub-health-anomalies');
     const heading = create('h3', text('同步异常', 'Sync anomalies')); heading.id = 'subHealthAnomaliesTitle';
@@ -88,7 +89,7 @@
     const summary = create('summary', text('查看异常（' + anomalies.length + '）', 'View anomalies (' + anomalies.length + ')'));
     drill.appendChild(summary);
     const list = create('ul');
-    anomalies.slice(0, 20).forEach((item, index) => list.appendChild(create('li', text('来源 ' + (index + 1) + '：有较新尝试但同步结果未知。', 'Source ' + (index + 1) + ': newer attempt has no known sync result.'))));
+    anomalies.slice(0, 20).forEach(source => list.appendChild(create('li', text('来源 ' + source.labelIndex + '：有较新尝试但同步结果未知。', 'Source ' + source.labelIndex + ': newer attempt has no known sync result.'))));
     drill.appendChild(list); section.appendChild(drill);
     parent.appendChild(section);
   }
@@ -125,7 +126,12 @@
   function update() {
     if (!root || !body) return null;
     if (dependencies.authorized?.() !== true) { clear(); return null; }
-    const data = aggregate(dependencies.getSubs?.());
+    const loadedSubs = dependencies.getSubs?.();
+    const subscriptions = Array.isArray(loadedSubs) ? loadedSubs.slice(0, 100) : [];
+    const editableSubscriptions = subscriptions.filter(subscription => record(subscription) && typeof subscription.id === 'string' && subscription.id);
+    const editableIds = new Set(editableSubscriptions.map(subscription => subscription.id));
+    for (const selected of selectedSources) if (!editableIds.has(selected)) selectedSources.delete(selected);
+    const data = aggregate(subscriptions);
     root.setAttribute('aria-label', text('订阅证据评分', 'Subscription evidence scores'));
     root.hidden = false;
     body.replaceChildren();
@@ -136,9 +142,6 @@
     }
     body.appendChild(create('p', text('仅评估已加载元数据的完整性与新鲜度，不代表节点技术健康或连通率。同步占 60 分，配额证据占 25 分，节点数量占 15 分；48 小时与 7 天为证据窗口。无有效时间证据时不评分。', 'Scores describe completeness and freshness of loaded metadata, not node technical health or availability. Sync contributes 60 points, quota evidence 25, and node count 15; evidence windows are 48 hours and 7 days. No valid time evidence means unrated.'), 'panel-sub-health-note'));
     body.appendChild(create('p', text('已评分 ', 'Rated ') + data.rated + ' / ' + data.total + text(' · 平均 ', ' · Average ') + (data.average ?? '—')));
-    const loadedSubs = dependencies.getSubs?.();
-    const subscriptions = Array.isArray(loadedSubs) ? loadedSubs.slice(0, 100) : [];
-    const editableSubscriptions = subscriptions.filter(subscription => record(subscription) && typeof subscription.id === 'string' && subscription.id);
     const expiring = data.sources.filter(source => source.expiryDays !== null && source.expiryDays <= 14);
     if (expiring.length) {
       const reminders = create('section', undefined, 'panel-sub-health-reminders');
@@ -236,7 +239,7 @@
     body.appendChild(cards);
     body.appendChild(renderScoreDrilldown(data.sources, cards));
     if (data.sources.some(source => source.expiryDays !== null && source.expiryDays >= 0 && source.expiryDays <= 14)) renderExpiryCalendar(data.sources, body);
-    renderAnomalies(subscriptions, body);
+    renderAnomalies(data.sources, body);
     const trend = create('a', text('查看健康趋势', 'View health trends'), 'btn btn-ghost panel-sub-health-trend-link');
     trend.href = '#healthTrendsMount';
     body.appendChild(trend);

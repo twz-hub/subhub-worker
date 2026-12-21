@@ -1361,6 +1361,21 @@
     if (trendConflictBucket !== null && !buckets.some(bucket => bucket.start === trendConflictBucket)) trendConflictBucket = null;
     controls.BatchTrendPreferenceHistoryTrendHours.setAttribute('aria-pressed', String(trendConflictWindow === 'hours'));
     controls.BatchTrendPreferenceHistoryTrendDays.setAttribute('aria-pressed', String(trendConflictWindow === 'days'));
+    const hasConflicts = trendConflicts.length > 0;
+    controls.BatchTrendPreferenceHistoryTrendHours.disabled = controls.BatchTrendPreferenceHistoryTrendDays.disabled = !hasConflicts;
+    const legend = controls.BatchTrendPreferenceHistoryTrendLegend;
+    legend.hidden = !hasConflicts;
+    if (!hasConflicts) {
+      chart.replaceChildren();
+      for (const item of legend.children) item.textContent = '';
+      trendConflictBucket = null;
+      controls.BatchTrendPreferenceHistoryTrendSummary.textContent = '暂无冲突记录，暂不显示时段图；明细导出始终包含全部 0 条最近记录。';
+      controls.BatchTrendPreferenceHistoryTrendAll.disabled = true;
+      controls.BatchTrendPreferenceHistoryTrendExportJson.disabled = controls.BatchTrendPreferenceHistoryTrendExportCsv.disabled = true;
+      controls.BatchTrendPreferenceHistoryTrendExportStatus.textContent = emptyConflictSummary;
+      if (activeBucket !== undefined) controls.BatchTrendPreferenceHistoryTitle.focus();
+      return [];
+    }
     const timezone = new Intl.DateTimeFormat().resolvedOptions().timeZone || '本机时区';
     const maxCount = Math.max(1, ...buckets.map(bucket => bucket.rows.length));
     const columns = buckets.map(bucket => {
@@ -1407,13 +1422,10 @@
     const matching = selected ? selected.rows : trendConflicts;
     const windowLabel = trendConflictWindow === 'hours' ? '最近 6 小时' : '最近 7 个本地自然日';
     const selectionLabel = selected ? `${trendConflictBucketLabel(selected)} · 显示 ${matching.length} 条` : `显示全部 ${trendConflicts.length} 条`;
-    const endpointLabel = trendConflicts.length ? '截至最新冲突所在时段' : '截至当前本机时段';
-    const legend = controls.BatchTrendPreferenceHistoryTrendLegend;
     [...trendConflictResults].forEach(([result, label], index) => {
       legend.children[index].textContent = `${label} ${totals[result]}`;
     });
-    const emptyLabel = trendConflicts.length ? '' : '暂无冲突记录，仅显示空时段 · ';
-    controls.BatchTrendPreferenceHistoryTrendSummary.textContent = `${emptyLabel}${windowLabel} · ${endpointLabel} · ${timezone}（本机时区） · 合并所有周期 · 图内 ${totals.total} 条，窗口外 ${outsideCount} 条 · ${selectionLabel} · 明细导出始终包含全部 ${trendConflicts.length} 条最近记录。`;
+    controls.BatchTrendPreferenceHistoryTrendSummary.textContent = `${windowLabel} · 截至最新冲突所在时段 · ${timezone}（本机时区） · 合并所有周期 · 图内 ${totals.total} 条，窗口外 ${outsideCount} 条 · ${selectionLabel} · 明细导出始终包含全部 ${trendConflicts.length} 条最近记录。`;
     controls.BatchTrendPreferenceHistoryTrendAll.disabled = trendConflictBucket === null;
     controls.BatchTrendPreferenceHistoryTrendExportJson.disabled = !trendConflicts.length;
     controls.BatchTrendPreferenceHistoryTrendExportCsv.disabled = !trendConflicts.length;

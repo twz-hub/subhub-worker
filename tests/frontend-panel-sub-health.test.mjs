@@ -74,6 +74,24 @@ test('legacy timestamps use UTC+8, newer attempts are not interpreted as failure
   assert.equal(data.sources[0].newerAttempt, true);
 });
 
+test('newer-attempt notices retain the same anonymous source number as their scorecard', () => {
+  const view = fixture([{ ...complete, last_attempt: iso(0) },
+    { ...complete, last_sync: iso(DAY), last_attempt: iso(0) }]);
+  const anomalies = descendants(view.root).find(item => item.className === 'panel-sub-health-anomalies');
+  assert.match(anomalies.textContent, /来源 2：有较新尝试/);
+  assert.doesNotMatch(anomalies.textContent, /来源 1：/);
+});
+
+test('recently expired supplier snapshots are expired rather than a negative-zero day', () => {
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const view = fixture([{ ...complete, traffic: { ...complete.traffic, expire: now / 1000 - 60 } }]);
+  const data = view.api.aggregate([{ traffic: { expire: now / 1000 - 60 } }], now);
+  assert.equal(data.sources[0].expiryDays, -1);
+  assert.match(view.root.textContent, /已过期/);
+  assert.doesNotMatch(view.root.textContent, /今天到期/);
+  assert.equal(descendants(view.root).some(item => item.className === 'panel-sub-health-calendar'), false);
+});
+
 test('expiry reminders use only bounded provider expiry snapshots and trends link locally', () => {
   const now = Math.floor(Date.now() / 1000) * 1000;
   const expired = Math.floor((now - DAY) / 1000), soon = Math.floor((now + 5 * DAY) / 1000);
@@ -137,6 +155,18 @@ test('zero sources show only the empty-state message', () => {
   assert.match(view.root.textContent, /添加订阅并同步后/);
   assert.equal(nodes.some(item => item.tag === 'button' || item.tag === 'input'), false);
   assert.equal(nodes.some(item => ['panel-sub-health-batch', 'panel-sub-health-calendar', 'panel-sub-health-trend'].includes(item.className)), false);
+});
+
+test('deleted sources cannot keep bulk apply enabled after an empty-state transition', () => {
+  const sources = [{ ...complete, id: 'removed', name: 'Removed' }];
+  const view = fixture(sources, async () => {});
+  const checkbox = descendants(view.root).find(item => item.tag === 'input' && item.type === 'checkbox');
+  checkbox.checked = true; checkbox.handlers.change();
+  sources.splice(0); view.api.update();
+  sources.push({ ...complete, id: 'new', name: 'New' }); view.api.update();
+  const controls = descendants(view.root);
+  assert.equal(controls.find(item => item.tag === 'input' && item.type === 'checkbox').checked, false);
+  assert.equal(controls.find(item => item.tag === 'button' && item.textContent.includes('应用批量')).disabled, true);
 });
 
 test('current evidence does not render a fabricated seven-day trend or empty expiry calendar', () => {

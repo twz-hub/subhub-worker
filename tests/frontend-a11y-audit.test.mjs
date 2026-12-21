@@ -43,6 +43,10 @@ test('static ARIA ID references resolve to unique nonempty elements', () => {
   }
 });
 
+test('base stylesheet omits unused legacy status and icon selectors', () => {
+  assert.doesNotMatch(css, /\.(?:ok-text|bad-text|ic-lg|auth-logo)(?![\w-])/);
+});
+
 test('static keyboard order avoids positive tabindex and icon-only buttons have names', () => {
   assert.doesNotMatch(html, /\btabindex="[1-9]\d*"/);
   for (const match of html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/gi)) {

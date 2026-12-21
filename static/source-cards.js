@@ -377,6 +377,10 @@
     note.textContent = trend.points.length === 1
       ? `${trend.changed ? '分组成员改变，已重置趋势。' : ''}本页 1 次快照，刷新来源后可比较。`
       : `本页最近 ${trend.points.length} 次快照 · ${change}`;
+    if (!trend.points.some(point => point.percent !== null)) {
+      figure.appendChild(note);
+      return figure;
+    }
     const description = trend.points.map((point, index) => {
       return `第 ${index + 1} 点 ${trendTime(point.at)}：${point.percent === null ? '待评估' : `健康 ${point.percent}%（${point.healthy}/${point.assessed}）`}，待评估 ${point.unknown}`;
     }).join('；');
@@ -498,6 +502,7 @@
     const timed = rows.map(row => ({ time: Date.parse(row.observed_at_utc), value: row.metric_value,
       anomaly: row.anomaly, anomaly_delta_percentage_points: row.anomaly_delta_percentage_points,
       anomaly_explanation: row.anomaly_explanation }));
+    if (!timed.some(point => Number.isFinite(point.time) && Number.isFinite(point.value))) return null;
     const validTimes = timed.map(point => point.time).filter(Number.isFinite);
     if (!validTimes.length) return null;
     const first = Math.min(...validTimes);

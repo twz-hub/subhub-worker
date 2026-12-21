@@ -26,6 +26,7 @@
     details.dataset.statsMounted = 'true';
     let pendingClear = false;
     const summary = el('p', 'onboarding-stats-summary');
+    summary.setAttribute('tabindex', '-1');
     const rows = el('ul', 'onboarding-stats-list');
     rows.setAttribute('aria-label', '本次会话引导统计');
     const status = el('p', 'onboarding-stats-status');
@@ -68,7 +69,7 @@
       pendingClear = false;
       callbacks.clearStats?.();
       update(callbacks.getStats());
-      clear.focus?.();
+      (clear.disabled ? summary : clear).focus?.();
     });
     details.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || event.isComposing || !pendingClear) return;
@@ -119,6 +120,11 @@
 
     function renderTrend(value = {}) {
       const points = snapshotTrend(value);
+      const drawable = points.some(point => point.guideStarts > 0);
+      if (!drawable) {
+        trendPlot.replaceChildren();
+        trendPlot.parentNode?.removeChild(trendPlot);
+      }
       trendPoints.replaceChildren(...points.map(point => {
         const item = el('li', 'onboarding-stats-trend-point');
         item.dataset.onboardingStatsTrendPoint = String(point.sequence);
@@ -132,7 +138,6 @@
       if (!points.length) {
         trendSummary.textContent = '本次会话暂无可绘制事件；引导进入、库存状态转变、导航或建议动作点击后，趋势会按发生顺序更新。';
         trendPlot.setAttribute('aria-label', '本次会话暂无引导事件趋势数据');
-        trendPlot.replaceChildren();
         return;
       }
 
@@ -141,6 +146,7 @@
       const latestRateLabel = latestRate === null ? '暂无' : `${latestRate}%`;
       trendSummary.textContent = `最近 ${points.length} 个有界事件点（最多 ${TREND_LIMIT} 个，按发生顺序；横轴为窗口内事件序号，纵轴为引导进入后库存转为已就绪的比例）。当前 ${latest.completions}/${latest.guideStarts} 次（${latestRateLabel}）；这不代表测活、导出或订阅同步完成。`;
       trendPlot.setAttribute('aria-label', `最近 ${points.length} 个引导事件的库存就绪比例趋势，纵轴 0 至 100 百分比；当前 ${latest.completions}/${latest.guideStarts} 次引导期间库存从未就绪转为已就绪。趋势不代表测活、导出或订阅同步完成。`);
+      if (!drawable) return;
 
       const axis = svgEl('path');
       axis.setAttribute('d', 'M 16 8 H 216 M 16 56 H 216 M 16 8 V 56');
@@ -187,6 +193,7 @@
         return marker;
       });
       trendPlot.replaceChildren(axis, highLabel, lowLabel, line, ...markers);
+      if (!trendPlot.parentNode) trendFigure.insertBefore(trendPlot, trendPoints);
     }
 
     function hasStats(value) {

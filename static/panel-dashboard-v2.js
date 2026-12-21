@@ -1116,16 +1116,6 @@
     let nextVisible = 0;
     return base.map(id => visibleSet.has(id) ? visibleOrder[nextVisible++] : id);
   }
-  function persistLayoutOrder(order) {
-    if (!validProfileOrder(order)) return false;
-    try {
-      const serialized = JSON.stringify(order);
-      localStorage.setItem(currentLayoutKey(), serialized);
-      layoutSnapshot = serialized;
-      widgetOrder = order.slice();
-      return true;
-    } catch { return false; }
-  }
   function writeLayoutProfiles(next, selectedName, message, options = {}) {
     if (!profileStorageUnchanged()) return false;
     const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 3, profiles: next.map(copyLayoutProfile) });
@@ -1879,7 +1869,7 @@
     grades.forEach((grade, index) => {
       const count = data.distribution[grade], x = 20 + index * 108, height = count / maximum * 105;
       const bar = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-      bar.setAttribute('x', String(x)); bar.setAttribute('y', String(130 - height)); bar.setAttribute('width', '64'); bar.setAttribute('height', String(height)); bar.setAttribute('class', 'dashboard-v2-bar dashboard-v2-' + grade);
+      bar.setAttribute('x', String(x)); bar.setAttribute('y', String(130 - height)); bar.setAttribute('width', '64'); bar.setAttribute('height', String(height)); bar.setAttribute('class', 'panel-dashboard-v2-bar panel-dashboard-v2-' + grade);
       const title = document.createElementNS('http://www.w3.org/2000/svg', 'title'); title.textContent = label(gradeLabels[grade]) + ': ' + count; bar.appendChild(title); svg.appendChild(bar);
       const caption = document.createElementNS('http://www.w3.org/2000/svg', 'text'); caption.setAttribute('x', String(x + 32)); caption.setAttribute('y', '151'); caption.setAttribute('text-anchor', 'middle'); caption.textContent = label(gradeLabels[grade]); svg.appendChild(caption);
       const share = data.total ? percentage(count, data.total) : '—';
@@ -2291,6 +2281,17 @@
   function renderEvidence(data, filtered = false) {
     const section = create('section', undefined, 'panel-dashboard-v2-details');
     section.appendChild(create('h3', text('最近 7 个 UTC 日的测活证据', 'Probe evidence over the last 7 UTC days')));
+    if (!data.recentEvidence.samples) {
+      section.append(
+        create('p', text(
+          '所选窗口内没有有效测活样本。仅检查每节点末尾 14 条 TCP 历史，排除 DNS、UDP、平台跳过及未来记录；未知不按零失败计算。',
+          'No valid probe samples in the selected window. Checks only the last 14 TCP history entries per node, excluding DNS, UDP, platform skips and future records; missing evidence is not zero failures.'
+        ), 'panel-dashboard-v2-evidence-summary'),
+        create('p', text('最近完整 UTC 日 ', 'Latest complete UTC day ') + data.latestCompleteEvidence.day + text('：无有效样本。', ': no valid samples.'), 'panel-dashboard-v2-latest-complete'),
+        renderDashboardGroupComparison(data, filtered)
+      );
+      return section;
+    }
     section.appendChild(create('p', text(
       '每节点最多取末尾 14 条 TCP 历史；排除 DNS、UDP、平台跳过及未来记录。可按当前来源类型筛选；柱条为失败样本占比，非 SLA；今天尚未结束。',
       'Uses at most the last 14 TCP history entries per node; excludes DNS, UDP, platform skips and future records. Filter by current source category; bars show failed sample share, not SLA; today is incomplete.'
@@ -3027,7 +3028,10 @@
       item.append(time, create('span', formatAggregateSnapshotMetric(value, definition.unit)), delta, actions);
       aggregateSnapshotTrendList.appendChild(item);
     });
-    aggregateSnapshotTrendChart.appendChild(svg);
+    aggregateSnapshotTrendChart.appendChild(available.length ? svg : create('p', text(
+      '该指标暂无可绘制值；手动保存的未知观察仍保留在相邻列表中。',
+      'No plottable values for this metric; unknown manually saved observations remain in the adjacent list.'
+    )));
   }
   function selectAggregateSnapshotTrendPoint(id, side) {
     const owner = currentProfileOwner();

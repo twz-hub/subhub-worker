@@ -146,6 +146,24 @@ test('hash-rate notices require ten valid successes and reject malformed fields'
   assert.doesNotMatch(inherited.details.join(' '), /2099/);
 });
 
+test('available windows without successful observations leave the hash-hit rate unknown', () => {
+  const { panel } = fixture();
+  for (const attempts of [0, 10]) {
+    const report = panel.describe(source({ attempts, successes: 0, lastHashHit: 0, hashHitRate: 0, lastSyncAt: null, lastHashHitAt: null }), now);
+    assert.equal(report.counts, '观察期尝试 ' + attempts + ' 次 · 成功 0 次');
+    assert.match(report.hashMessage, /命中率未知/);
+    assert.doesNotMatch(report.hashMessage, /0%|仅作提示/);
+  }
+});
+
+test('successful observations with no hash hits retain a genuine zero-percent rate', () => {
+  const { panel } = fixture();
+  const report = panel.describe(source({ lastHashHit: 0, hashHitRate: 0, lastHashHitAt: null }), now);
+  assert.match(report.hashMessage, /相同正文命中率 0%（10 次成功）/);
+  assert.match(report.hashMessage, /命中率较低/);
+  assert.doesNotMatch(report.hashMessage, /未知/);
+});
+
 test('GET status uses a bounded cache and renders only anonymous, whitelisted data', async () => {
   const view = fixture();
   const loading = view.panel.update([{ id: 'opaque-source-id', name: 'Do not expose', url: 'https://secret.invalid/token' }]);

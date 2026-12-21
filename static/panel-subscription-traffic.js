@@ -230,20 +230,26 @@
     return { ...compareObservations(matches[1], matches[0]), latest: matches[0], previous: matches[1], sampleCount: 2 };
   }
 
+  function qualifiedObservation(subscription, capturedAt) {
+    if (!record(subscription) || !validId(subscription.id) || !record(subscription.traffic)) return null;
+    const traffic = subscription.traffic;
+    if (!safeBytes(traffic.total) || traffic.total === 0 || !safeBytes(traffic.upload) || !safeBytes(traffic.download) ||
+      !Number.isSafeInteger(traffic.upload + traffic.download)) return null;
+    const providerAt = timestamp(subscription.traffic_updated);
+    if (providerAt === null || providerAt > capturedAt) return null;
+    return { total: traffic.total, used: traffic.upload + traffic.download, providerAt };
+  }
+
   async function collectObservations(subs, capturedAt) {
     const observations = [];
     const seen = new Set();
     for (const subscription of Array.isArray(subs) ? subs.slice(0, MAX_SOURCES) : []) {
-      if (!record(subscription) || !validId(subscription.id) || !record(subscription.traffic)) continue;
-      const traffic = subscription.traffic;
-      if (!safeBytes(traffic.total) || traffic.total === 0 || !safeBytes(traffic.upload) || !safeBytes(traffic.download) ||
-        !Number.isSafeInteger(traffic.upload + traffic.download)) continue;
-      const providerAt = timestamp(subscription.traffic_updated);
-      if (providerAt === null || providerAt > capturedAt) continue;
+      const observation = qualifiedObservation(subscription, capturedAt);
+      if (!observation) continue;
       const key = await fingerprint('source', subscription.id.trim());
       if (seen.has(key)) continue;
       seen.add(key);
-      observations.push({ key, total: traffic.total, used: traffic.upload + traffic.download, providerAt });
+      observations.push({ key, ...observation });
     }
     return observations;
   }
@@ -443,7 +449,11 @@
       clearButton.hidden = loaded.state !== 'corrupt';
     } else {
       const history = loaded.history;
-      status.textContent = history.snapshots.length ? statusText('ready', history.snapshots.length) : statusText('empty');
+      const capturedAt = Date.now();
+      const canCapture = (Array.isArray(subscriptions) ? subscriptions.slice(0, MAX_SOURCES) : [])
+        .some(subscription => qualifiedObservation(subscription, capturedAt));
+      status.textContent = history.snapshots.length ? statusText('ready', history.snapshots.length) : statusText(canCapture ? 'empty' : 'noValid');
+      if (history.snapshots.length && !canCapture) status.textContent += ' ' + statusText('noValid');
       clearButton.hidden = history.snapshots.length === 0;
       if (history.snapshots.length) {
         try {
@@ -455,10 +465,12 @@
           status.textContent = statusText('unavailable');
         }
       }
-      captureButton.disabled = false;
+      captureButton.disabled = !canCapture;
       if (focusHistoryAfterRender) {
         focusHistoryAfterRender = false;
-        captureButton.focus?.();
+        const focusTarget = canCapture ? captureButton : clearButton.hidden ? heading : clearButton;
+        if (focusTarget === heading) heading.setAttribute('tabindex', '-1');
+        focusTarget.focus?.();
       }
     }
 
@@ -475,7 +487,7 @@
         status.textContent = statusText(result.state === 'no-valid-samples' ? 'noValid' : result.state === 'duplicate' ? 'duplicate' :
           result.state === 'corrupt' ? 'corrupt' : result.state === 'unavailable' || result.state === 'fingerprint-unavailable' ? 'unavailable' :
             result.state === 'account-limit' ? 'accountLimit' : result.state === 'storage-limit' ? 'storageLimit' : result.state === 'clock-not-advanced' ? 'clockNotAdvanced' : result.state);
-        captureButton.disabled = false;
+        captureButton.disabled = result.state === 'no-valid-samples';
       }
     });
 

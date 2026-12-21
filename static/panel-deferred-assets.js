@@ -137,7 +137,16 @@
         button.remove();
         record.status?.remove();
         record.mount(record.parent);
-        if (focusRemains) record.parent.querySelector?.('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')?.focus?.({ preventScroll: true });
+        if (focusRemains) {
+          const visible = element => element && !element.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+            (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0);
+          if (visible(record.parent)) {
+            const control = [...(record.parent.querySelectorAll?.('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])') || [])].find(visible);
+            const target = control || record.parent.querySelector?.('h1, h2, h3') || record.parent;
+            if (!control) target.setAttribute('tabindex', '-1');
+            target.focus?.({ preventScroll: true });
+          }
+        }
         record.loaded = true;
         return true;
       } catch {

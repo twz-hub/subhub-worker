@@ -693,8 +693,6 @@ body.light .detail-pre { background: var(--panel-strong); }
 .pv-addr { color: var(--text-faint); font-size: 11px; margin-left: auto; }
 .pv-tag { font-size: 11px; color: var(--accent-2); white-space: nowrap; }
 .pv-dup .pv-tag { color: var(--text-faint); }
-.ok-text { color: var(--ok); }
-.bad-text { color: var(--text-dim); }
 
 .pin-tag { font-size: 12px; flex-shrink: 0; display: inline-flex; }
 
@@ -899,13 +897,11 @@ body.role-user .role-admin-only { display: none !important; }
   stroke-linecap: round; stroke-linejoin: round;
   vertical-align: -3px; display: inline-block;
 }
-.ic-lg { width: 22px; height: 22px; }
 .ic-t { width: 16px; height: 16px; vertical-align: -3px; }
 .ic-xs { width: 12px; height: 12px; vertical-align: -2px; }
 .ic-xl { width: 46px; height: 46px; vertical-align: 0; }
 
 .logo .ic { stroke: #fff; width: 22px; height: 22px; }
-.auth-logo .ic { stroke: #fff; }
 .nav-item .ic { width: 15px; height: 15px; vertical-align: -2.5px; }
 .nav-item.active .ic { stroke-width: 2.2; }
 .btn .ic { width: 15px; height: 15px; vertical-align: -2.5px; }

@@ -1429,17 +1429,20 @@ $('#detailClose').addEventListener('click', closeDetail);
 $('#detailMask').addEventListener('click', e => { if (e.target === $('#detailMask')) closeDetail(); });
 
 function trendBars(node) {
-  const hist = node.history || [];
-  if (!hist.length) return '<span class="node-trend-empty">暂无测活记录</span>';
-  const recent = hist.slice(-14);
-  const maxMs = Math.max(...recent.filter(h => h.ok).map(h => h.ms || 1), 1);
-  const last = hist[hist.length - 1];
-  const tip = '最近测活记录（绿=存活，条高=延迟）\n最近一次：' + last.t + ' · ' +
-    (last.ok ? '存活 ' + (last.ms != null ? last.ms + 'ms' : '') : '失效');
+  const skipped = new Set(['dns', 'udp_unsupported', 'platform_restricted']);
+  const recent = (Array.isArray(node.history) ? node.history : []).slice(-14).filter(entry =>
+    entry && (entry.ok === 0 || entry.ok === 1) && !skipped.has(entry.reason));
+  if (!recent.length) return '<span class="node-trend-empty">暂无有效测活记录</span>';
+  const maxMs = Math.max(...recent.filter(entry => entry.ok === 1 && Number.isFinite(entry.ms) && entry.ms >= 0).map(entry => entry.ms), 1);
+  const last = recent[recent.length - 1];
+  const latency = Number.isFinite(last.ms) && last.ms >= 0 ? last.ms + 'ms' : '延迟未知';
+  const tip = '有效 TCP 测活（绿=存活，红=失败，条高=已知延迟）\n最近一次：' + (last.t || '时间未知') + ' · ' +
+    (last.ok === 1 ? '存活 ' + latency : '失效');
   return '<div class="node-trend" title="' + esc(tip) + '">' +
-    recent.map(h => {
-      if (!h.ok) return '<i class="fail" style="height:9px"></i>';
-      const pct = Math.max(0.3, (h.ms || 1) / maxMs);
+    recent.map(entry => {
+      if (entry.ok === 0) return '<i class="fail" style="height:9px"></i>';
+      if (!Number.isFinite(entry.ms) || entry.ms < 0) return '<i class="ok" title="存活，延迟未知" style="height:4px"></i>';
+      const pct = Math.max(0.3, entry.ms / maxMs);
       return '<i class="ok" style="height:' + Math.round(4 + pct * 20) + 'px"></i>';
     }).join('') + '</div>';
 }
@@ -1619,7 +1622,7 @@ function renderNodes() {
 }
 
 function hasAnyNode() {
-  return (state.nodeTotal ?? state.summary?.total ?? state.nodes.length) > 0;
+  return Math.max(state.nodeTotal ?? 0, state.summary?.total ?? 0, state.nodes.length) > 0;
 }
 
 function renderNodeSummary(resultNodes) {
@@ -3762,7 +3765,6 @@ globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
   globalThis.SubHubPanelChartPng?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
-  globalThis.SubHubPanelSharePage?.update();
   globalThis.SubHubPanelSharePageV2?.update();
   globalThis.SubHubPanelDashboardV2?.update();
   globalThis.SubHubPanelShortcutsV2?.update();

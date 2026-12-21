@@ -134,21 +134,34 @@ test('comparison explains latency against a bounded selected-set median without 
   assert.match(view.mask.textContent, /相对所选节点中位数 未知/);
 });
 
-test('radar never draws a complete evidence polygon for missing dimensions and provides text equivalents', () => {
+test('radar omits empty grids for unknown evidence and preserves partial axes with text equivalents', () => {
   const view = fixture();
   for (const node of view.nodes) { delete node.latency_ms; node.history = []; node.status = 'unknown'; }
   view.language('en'); view.api.open();
   const descendants = node => [node, ...node.children.flatMap(descendants)];
   const elements = descendants(view.mask);
-  assert.equal(elements.filter(node => node.tag === 'svg').length, 2);
+  assert.equal(elements.filter(node => node.tag === 'svg').length, 0);
   assert.equal(elements.some(node => node.attributes.class === 'node-radar-area'), false);
   assert.equal(elements.some(node => node.attributes.class === 'node-radar-point'), false);
+  assert.equal(elements.filter(node => node.className === 'node-radar-values').length, 2);
+  assert.equal(elements.filter(node => node.className === 'node-compare-values').length, 2);
   assert.match(view.mask.textContent, /Low-latency index: Unknown/);
   assert.match(view.mask.textContent, /Missing data is unknown/);
+  assert.match(view.mask.textContent, /复制对比摘要/);
   view.nodes[0].latency_ms = 0;
   view.api.update();
+  assert.equal(descendants(view.mask).filter(node => node.tag === 'svg').length, 1);
   assert.equal(descendants(view.mask).filter(node => node.attributes.class === 'node-radar-point').length, 1);
   assert.equal(descendants(view.mask).some(node => node.attributes.class === 'node-radar-area'), false);
+  delete view.nodes[0].latency_ms;
+  view.nodes[0].history = [{ ok: 0, t: new Date().toISOString() }];
+  view.api.update();
+  assert.equal(descendants(view.mask).filter(node => node.tag === 'svg').length, 1);
+  assert.equal(descendants(view.mask).filter(node => node.attributes.class === 'node-radar-point').length, 2);
+  assert.match(view.mask.textContent, /Sample success: 0%/);
+  view.nodes[0].history = [];
+  view.api.update();
+  assert.equal(descendants(view.mask).some(node => node.tag === 'svg'), false);
   view.auth(false); view.api.update();
   assert.equal(descendants(view.mask).some(node => node.tag === 'svg'), false);
 });

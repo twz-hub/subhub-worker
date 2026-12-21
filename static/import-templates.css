@@ -225,22 +225,6 @@ body.light .template-warning { color: #814200; }
 }
 .template-conflict-trend > button { justify-self: start; min-height: 44px; max-width: 100%; white-space: normal; }
 .template-conflict-trend :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.template-conflict-snapshots {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: .5rem;
-  min-width: 0;
-  padding-block-start: .5rem;
-  border-block-start: 1px solid var(--border);
-}
-.template-conflict-snapshots summary { min-height: 44px; padding-block: .625rem; cursor: pointer; font-weight: 600; }
-.template-conflict-snapshots p { overflow-wrap: anywhere; }
-.template-conflict-snapshots label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .25rem; min-width: 0; }
-.template-conflict-snapshots select { min-width: 0; max-width: 100%; min-height: 44px; }
-.template-conflict-snapshots button { min-width: 0; min-height: 44px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.template-conflict-snapshots [role="status"] { padding: .5rem; background: var(--bg); font-variant-numeric: tabular-nums; }
-.template-conflict-snapshots ol { max-height: 14rem; margin: 0; padding-inline-start: 1.5rem; overflow-y: auto; font-variant-numeric: tabular-nums; }
-.template-conflict-snapshots li { overflow-wrap: anywhere; padding-block: .25rem; }
 .template-conflict-snapshot-compare { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; min-width: 0; padding-block-start: .5rem; border-block-start: 1px solid var(--border); }
 .template-conflict-snapshot-compare h3 { margin: 0; font-size: 1rem; }
 .template-conflict-snapshot-compare p { overflow-wrap: anywhere; }

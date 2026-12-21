@@ -242,6 +242,11 @@ test('cancel, visibility changes and gesture toggle reset pending swipes', () =>
   assert.match(css, /#nodeWindowControls \{ touch-action: pan-y pinch-zoom; \}/);
 });
 
+test('mobile stylesheet omits unused status and source export selectors', () => {
+  assert.doesNotMatch(css, /\.(?:mobile-nav-status|source-export-form)(?![\w-])/);
+  assert.match(css, /\.source-sync-feedback, \.toolbar > \* \{ min-width: 0; \}/);
+});
+
 test('selected node actions become a safe-area-aware mobile bottom bar without duplicating controls', () => {
   assert.match(css, /main\.container \{ padding-bottom: calc\(78px \+ env\(safe-area-inset-bottom\)\); \}/);
   assert.match(css, /main\.container:has\(#page-nodes:not\(\[hidden\]\) #nodeBatch\[data-selected="true"\]\) \{ padding-bottom: calc\(90px \+ env\(safe-area-inset-bottom\) \+ min\(38dvh, 300px\)\); \}/);

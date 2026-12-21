@@ -14,14 +14,33 @@ const findButton = node => {
   return null;
 };
 function fixture(options = {}) {
-  const urls = [], revoked = [], downloads = [];
-  const document = { createElement(tag) { if (tag === 'canvas') return Object.assign(new Element(tag), { getContext: () => options.noContext ? null : ({ fillRect() {}, drawImage() { if (options.drawError) throw new Error('tainted'); } }), toBlob(callback) { if (options.blobError) throw new Error('encoding'); callback(options.nullBlob ? null : { type: 'image/png' }); } }); if (tag === 'a') return Object.assign(new Element(tag), { click() { if (options.clickError) throw new Error('download'); downloads.push(this.download); } }); return new Element(tag); } };
+  const urls = [], revoked = [], downloads = [], observers = [];
+  const chartMounts = new Map(['#healthAnalyticsMount', '#healthTrendsMount'].map(selector => [selector, new Element('div')]));
+  const document = {
+    querySelector(selector) { return chartMounts.get(selector) || chartMounts.get(selector.replace(/ svg$/, ''))?.svg || null; },
+    createElement(tag) { if (tag === 'canvas') return Object.assign(new Element(tag), { getContext: () => options.noContext ? null : ({ fillRect() {}, drawImage() { if (options.drawError) throw new Error('tainted'); } }), toBlob(callback) { if (options.blobError) throw new Error('encoding'); callback(options.nullBlob ? null : { type: 'image/png' }); } }); if (tag === 'a') return Object.assign(new Element(tag), { click() { if (options.clickError) throw new Error('download'); downloads.push(this.download); } }); return new Element(tag); },
+  };
+  class FakeMutationObserver {
+    constructor(callback) { this.callback = callback; this.targets = []; this.disconnected = false; observers.push(this); }
+    observe(target, settings) { this.targets.push({ target, settings }); }
+    disconnect() { this.disconnected = true; }
+  }
   class FakeImage { set src(value) { this.url = value; queueMicrotask(() => options.imageError ? this.onerror?.() : this.onload?.()); } }
   const fakeURL = { createObjectURL() { const value = 'blob:' + (urls.length + 1); urls.push(value); return value; }, revokeObjectURL(value) { revoked.push(value); } };
-  const context = { window: {}, document, URL: fakeURL, Image: options.unsupported ? undefined : FakeImage, Blob, queueMicrotask, SubHubI18n: { getLang: () => 'zh-CN' } };
+  const context = { window: {}, document, URL: fakeURL, Image: options.unsupported ? undefined : FakeImage, Blob, queueMicrotask,
+    MutationObserver: options.observe ? FakeMutationObserver : undefined, getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    fetch() { assert.fail('chart observation must not fetch'); }, SubHubI18n: { getLang: () => 'zh-CN' } };
   runInNewContext(readFileSync(new URL('../static/panel-chart-png.js', import.meta.url), 'utf8'), context);
   context.SubHubPanelChartPng.bind({ authorized: () => true, epoch: () => 1 });
-  return { api: context.SubHubPanelChartPng, urls, revoked, downloads, document, Element };
+  return { api: context.SubHubPanelChartPng, urls, revoked, downloads, document, Element, observers, chartMounts,
+    setChart(selector, source) {
+      const parent = chartMounts.get(selector);
+      const graphic = { outerHTML: source, querySelectorAll: () => [], setAttribute() {}, cloneNode() { return { ...this }; } };
+      parent.svg = source ? graphic : null;
+      observers.filter(observer => !observer.disconnected && observer.targets.some(entry => entry.target === parent))
+        .forEach(observer => observer.callback([{ type: 'childList', target: parent }]));
+    },
+  };
 }
 const svg = '<svg viewBox="0 0 120 60"><path d="M0 0L10 10" fill="#fff"/></svg>';
 
@@ -55,6 +74,69 @@ test('empty or invalid charts hide unusable controls and restore them when evide
   charts = [{ svg: 'invalid' }]; view.api.update();
   assert.equal(label.hidden, true);
   assert.equal(button.hidden, true);
+});
+test('existing chart mounts automatically refresh an initially empty export list without observing the export panel', () => {
+  const view = fixture({ observe: true });
+  const root = view.api.mount(view.document.createElement('main'));
+  const label = root.children[1].children[0], button = findButton(root);
+  assert.equal(label.hidden, true);
+  assert.equal(button.hidden, true);
+  assert.equal(view.observers.length, 1);
+  assert.deepEqual(view.observers[0].targets.map(entry => entry.target), [...view.chartMounts.values()]);
+  assert.ok(view.observers[0].targets.every(entry => entry.settings.subtree && entry.settings.childList));
+  view.setChart('#healthTrendsMount', svg);
+  assert.equal(label.hidden, false);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, false);
+  assert.equal(label.children[0].children.length, 1);
+  view.setChart('#healthAnalyticsMount', svg);
+  assert.equal(label.children[0].children.length, 2);
+  view.setChart('#healthTrendsMount', null);
+  view.setChart('#healthAnalyticsMount', null);
+  assert.equal(label.hidden, true);
+  assert.equal(button.hidden, true);
+  assert.equal(button.disabled, true);
+  assert.match(root.children[1].children[2].textContent, /当前没有可导出的图表/);
+});
+test('chart refreshes keep an active export busy and reconcile disappearing charts on completion', async () => {
+  const view = fixture({ observe: true });
+  let finishDownload, calls = 0;
+  view.api.bind({ authorized: () => true, epoch: () => 1, download: () => { calls++; return new Promise(resolve => { finishDownload = resolve; }); } });
+  view.setChart('#healthAnalyticsMount', svg);
+  const root = view.api.mount(view.document.createElement('main')), button = findButton(root), status = root.children[1].children[2];
+  const pending = button.click();
+  view.setChart('#healthTrendsMount', svg);
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /正在生成 PNG/);
+  await button.click();
+  assert.equal(calls, 1);
+  view.setChart('#healthTrendsMount', null);
+  view.setChart('#healthAnalyticsMount', null);
+  finishDownload(true); await pending;
+  assert.equal(button.hidden, true);
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /当前没有可导出的图表/);
+});
+test('clear, remount and account changes disconnect observers and reject queued old callbacks', () => {
+  const view = fixture({ observe: true }); let epoch = 1;
+  view.api.bind({ authorized: () => true, epoch: () => epoch });
+  const first = view.api.mount(view.document.createElement('main')), oldObserver = view.observers[0];
+  view.setChart('#healthAnalyticsMount', svg);
+  view.api.clear();
+  assert.equal(oldObserver.disconnected, true);
+  oldObserver.callback([]);
+  assert.equal(first.hidden, true);
+  assert.equal(findButton(first).disabled, true);
+  view.setChart('#healthAnalyticsMount', null);
+  const second = view.api.mount(view.document.createElement('main'));
+  assert.equal(view.observers.filter(observer => !observer.disconnected).length, 1);
+  oldObserver.callback([]);
+  assert.equal(findButton(second).hidden, true);
+  epoch++;
+  view.setChart('#healthTrendsMount', svg);
+  assert.equal(second.hidden, true);
+  assert.equal(findButton(second).disabled, true);
+  assert.equal(view.observers.every(observer => observer.disconnected), true);
 });
 test('invalid browser capabilities fail safely and revoke source URLs on image errors', async () => {
   const unsupported = fixture({ unsupported: true });

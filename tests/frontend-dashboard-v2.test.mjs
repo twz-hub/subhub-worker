@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-dashboard-v2.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/panel-dashboard-v2.css', import.meta.url), 'utf8');
 const qualitySource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 let activeDocument;
@@ -64,6 +65,12 @@ const dashboardGroupControl = (root, name) => allElements(root).find(item => ite
 const dashboardGroupPanel = root => allElements(root).find(item => item.className === 'panel-dashboard-v2-group-comparison');
 const dashboardGroupMetricRow = (root, key) => allElements(root).find(item => item.dataset?.dashboardGroupComparisonMetric === key);
 
+test('dashboard removes the unused legacy layout writer and retains guarded persistence paths', () => {
+  assert.doesNotMatch(source, /\bpersistLayoutOrder\b/);
+  assert.match(source, /function saveLayout\(/);
+  assert.match(source, /function persistLayoutAndHistory\(/);
+});
+
 test('empty dashboard is bounded and explicitly unknown', () => {
   const api = fixture();
   const data = api.analyze(null, null, now);
@@ -100,6 +107,18 @@ test('dashboard aggregates availability, quality, origins and complete quota evi
   assert.equal(data.total, 3); assert.equal(data.alive, 1); assert.equal(data.dead, 1); assert.equal(data.unknown, 1); assert.equal(data.availability, 50);
   assert.equal(data.distribution.excellent, 1); assert.equal(data.distribution.poor, 1); assert.equal(data.distribution.unknown, 1); assert.equal(data.averageScore, 45);
   assert.equal(data.origins[0].count, 1); assert.equal(data.sourceFresh, 1); assert.equal(data.sourceStale, 1); assert.equal(data.quotaKnown, 1); assert.equal(data.remaining, 700);
+});
+
+test('dashboard quality bars use the existing base and five grade color selectors', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  api.render(api.analyze([{ status: 'alive', last_check: `${utcDay(0)}T11:00:00Z`, latency_ms: 20 }], [], now));
+  const bars = allElements(root).filter(item => item.attributes.class?.startsWith('panel-dashboard-v2-bar '));
+  const grades = ['excellent', 'good', 'fair', 'poor', 'unknown'];
+  assert.deepEqual(bars.map(bar => bar.attributes.class), grades.map(grade => `panel-dashboard-v2-bar panel-dashboard-v2-${grade}`));
+  assert.match(stylesheet, /\.panel-dashboard-v2-bar\s*\{[^}]*fill:/);
+  for (const grade of grades) assert.match(stylesheet, new RegExp(`\\.panel-dashboard-v2-${grade}\\s*\\{[^}]*fill:`));
 });
 
 test('dashboard group aggregates use current classifications and independent probe denominators', () => {
@@ -1483,6 +1502,25 @@ test('dashboard marks a missing seven-day probe window unknown rather than zero 
   assert.equal(data.recentEvidence.failureRate, null);
 });
 
+test('dashboard omits empty evidence controls but retains current group metrics without historical samples', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  const nodes = [{ source: 'manual', status: 'alive', history: [] }, { source: 'text', status: 'dead', history: [] }];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  const root = api.mount(new Element());
+  const elements = allElements(root);
+  assert.match(walk(root), /所选窗口内没有有效测活样本/);
+  assert.match(walk(root), /未知不按零失败计算/);
+  assert.equal(elements.some(item => item.className === 'panel-dashboard-v2-trend'), false);
+  assert.equal(elements.some(item => item.className === 'panel-dashboard-v2-evidence-source-matrix'), false);
+  assert.equal(elements.some(item => item.dataset?.dashboardEvidenceSourceSelect || item.dataset?.dashboardEvidenceCompare || item.dataset?.dashboardEvidenceExport), false);
+  const groups = dashboardGroupPanel(root);
+  assert.ok(groups);
+  const availability = walk(dashboardGroupMetricRow(groups, 'availability'));
+  assert.match(availability, /1 \/ 1 · 100\.0%/);
+  assert.match(availability, /0 \/ 1 · 0\.0%/);
+  assert.match(walk(dashboardGroupMetricRow(groups, 'failureRate')), /未知（无有效样本）/);
+});
+
 test('dashboard separates the latest complete UTC day from today partial evidence', () => {
   const api = fixture();
   const data = api.analyze([{ history: [
@@ -1669,7 +1707,10 @@ test('source comparison exports keep missing-day coverage unknown, not zero', ()
     setTimeout(callback) { callback(); },
   };
   const api = fixture(() => 'zh-CN', new Map(), null, now, browser);
-  api.bind({ authorized: () => true, getNodes: () => [{ source: 'manual', id: 'PRIVATE_EMPTY' }], getSubs: () => [] });
+  api.bind({ authorized: () => true, getNodes: () => [
+    { source: 'manual', id: 'PRIVATE_EMPTY' },
+    { source: 'text', history: [{ t: `${utcDay(-1)}T01:00:00Z`, ok: 1 }] },
+  ], getSubs: () => [] });
   const root = api.mount(new Element());
   const controls = allElements(root);
   const sourceSelect = controls.find(item => item.dataset?.dashboardEvidenceSourceSelect);
@@ -1688,6 +1729,9 @@ test('source comparison exports keep missing-day coverage unknown, not zero', ()
   assert.equal(report.comparison.baseline.node_coverage_percent, null);
   assert.equal(report.comparison.delta_target_minus_baseline, null);
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE_EMPTY/);
+  sourceSelect.value = '';
+  sourceSelect.events.change();
+  assert.match(walk(root), /7 日有效样本：1/);
 });
 
 test('dashboard complete-day comparison handles coverage, missing evidence and accessible controls', () => {
@@ -2047,13 +2091,20 @@ test('dashboard aggregate snapshot trend selects allowlisted metrics and keeps u
   assert.equal(walk(aggregateSnapshotControl(root, 'trend-list')).match(/未知/g)?.length, 2,
     'unsampled probe values remain unknown instead of being rendered as zero');
   assert.match(walk(chart), /未知/);
+  assert.equal(allElements(chart).some(item => item.tagName === 'svg'), false);
+  assert.match(walk(chart), /暂无可绘制值/);
   language = 'en';
   api.update();
   assert.equal(metric.value, 'evidence.failureRate', 'changing language preserves the chosen metric');
   assert.equal(metric.children.find(option => option.value === 'evidence.failureRate').textContent, '7-day failure share');
-  assert.match(aggregateSnapshotControl(root, 'trend-chart').children[0].getAttribute('aria-label'), /manually saved observations/);
+  assert.match(walk(aggregateSnapshotControl(root, 'trend-chart')), /No plottable values.*unknown manually saved observations/);
+  assert.equal(allElements(aggregateSnapshotControl(root, 'trend-chart')).some(item => item.tagName === 'svg'), false);
   language = 'zh-CN';
   api.update();
+  metric.value = 'remaining';
+  metric.events.change();
+  assert.ok(allElements(aggregateSnapshotControl(root, 'trend-chart')).some(item => item.tagName === 'svg'));
+  assert.match(walk(aggregateSnapshotControl(root, 'trend-list')), /0 B/);
 
   const archive = JSON.parse(api.storage.get('subhub_dashboard_aggregate_snapshots_v1:alice'));
   const [baselineId, targetId] = archive.snapshots.map(snapshot => snapshot.id);

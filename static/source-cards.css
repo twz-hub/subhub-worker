@@ -63,8 +63,6 @@
 .source-card-trend-reader li :is(strong, :last-child) { color: var(--text); }
 .source-card-trend-report { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; padding-block-start: 6px; border-top: 1px solid var(--border); }
 .source-card-trend-report > span { flex: 1 1 100%; min-width: 0; color: var(--text-dim); overflow-wrap: anywhere; }
-.source-card-report-template { display: flex; flex: 1 1 100%; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; color: var(--text-dim); }
-.source-card-report-template select { flex: 1 1 180px; min-width: 0; }
 .source-card-trend-report details { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; color: var(--text-dim); }
 .source-card-trend-report details summary { cursor: pointer; }
 .source-card-trend-report details code { display: block; margin-top: 4px; white-space: normal; overflow-wrap: anywhere; }
@@ -665,8 +663,6 @@
   .source-card-snapshot-actions .btn, .source-card-history-trend label { flex-basis: 100%; }
   .source-card-history-period-results { grid-template-columns: minmax(0, 1fr); }
   .source-card-snapshot-sharing input[type="checkbox"] { min-height: 18px; }
-  .source-card-report-template { align-items: stretch; }
-  .source-card-report-template select { flex-basis: 100%; min-height: 44px; }
   .source-card-group-manager-label { align-items: stretch; }
   .source-card-group-manager-label .source-card-group-name { flex: 1 1 100%; min-width: 0; }
   .source-card-group-manager-label .btn { flex: 1 1 auto; min-height: 44px; }

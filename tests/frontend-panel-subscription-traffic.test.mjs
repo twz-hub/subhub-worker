@@ -51,6 +51,13 @@ function fixture(subs = [], options = {}) {
     logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; api.update(); }, context };
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
+const waitFor = async predicate => {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  assert.fail('timed out waiting for local-history UI');
+};
 const DAY = 86400000;
 const clock = Date.parse('2026-12-12T00:00:00Z');
 const current = new Date(clock - DAY).toISOString();
@@ -239,13 +246,6 @@ test('accessible controls record and render only a qualified provider-counter de
   const source = { id: 'source-private', name: 'hidden name', traffic: { total: 1000, upload: 100, download: 100 }, traffic_updated: current };
   const view = fixture([source]);
   const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
-  const waitFor = async predicate => {
-    for (let attempt = 0; attempt < 50; attempt++) {
-      if (predicate()) return;
-      await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    assert.fail('timed out waiting for local-history UI');
-  };
   await waitFor(() => findCapture() && !findCapture().disabled);
   const firstCapture = findCapture();
   assert.equal(firstCapture.type, 'button');
@@ -263,6 +263,48 @@ test('accessible controls record and render only a qualified provider-counter de
   await waitFor(() => view.root.textContent.includes('记录间增加 150 B'));
   assert.doesNotMatch(view.root.textContent, /source-private|hidden name/);
   assert.match(view.root.textContent, /不是速率/);
+});
+
+test('capture controls require the same complete observation as storage without hiding retained history', async () => {
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const view = fixture([source]);
+  const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+  const findClear = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('清除本账号历史'));
+  const invalid = [
+    [],
+    [{ ...source, id: undefined }],
+    [{ ...source, id: '\u0000invalid' }],
+    [{ ...source, traffic: { total: 0, upload: 0, download: 0 } }],
+    [{ ...source, traffic: { total: 100, upload: 1 } }],
+    [{ ...source, traffic: { total: 100, upload: 1, download: Number.MAX_SAFE_INTEGER } }],
+    [{ ...source, traffic_updated: undefined }],
+    [{ ...source, traffic_updated: new Date(Date.now() + DAY).toISOString() }],
+  ];
+  for (const subscriptions of invalid) {
+    view.setSubs(subscriptions);
+    view.api.update();
+    await waitFor(() => view.root.textContent.includes('没有可记录的完整快照'));
+    assert.equal(findCapture().disabled, true);
+    assert.equal(findClear().hidden, true);
+    assert.equal(view.storage.size, 0);
+  }
+  view.setSubs([source]);
+  view.api.update();
+  await waitFor(() => !findCapture().disabled);
+  assert.equal((await view.api.capture(clock)).saved, true);
+  view.setSubs([]);
+  view.api.update();
+  await waitFor(() => view.root.textContent.includes('历史仍保留'));
+  assert.equal(findCapture().disabled, true);
+  assert.equal(findClear().hidden, false);
+  assert.match(view.root.textContent, /本机保存 1 次快照/);
+  assert.match(view.root.textContent, /没有可记录的完整快照/);
+  await findClear().events.click();
+  await waitFor(() => descendants(view.root).some(node => node.tag === 'h3' && node.focused));
+  assert.equal(findCapture().disabled, true);
+  assert.notEqual(findCapture().focused, true);
+  assert.equal(findClear().hidden, true);
+  assert.equal([...view.storage.keys()].some(key => key.startsWith('subhub:subscription-traffic-history:v1:')), false);
 });
 
 test('recorded observations survive panel remount while remaining account-specific', async () => {

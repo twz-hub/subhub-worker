@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/import-templates.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/import-templates.css', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const template = { name: '办公', format: 'clash', group: '工作', minimum: 12 };
 
@@ -1032,8 +1033,12 @@ test('reminder conflict trends bucket local hours and days, drill into rows and 
   assert.equal(chart['aria-describedby'], 'templateBatchTrendPreferenceHistoryTrendHelp templateBatchTrendPreferenceHistoryTrendSummary');
   assert.equal(hours['aria-pressed'], 'true');
   assert.equal(days['aria-pressed'], 'false');
-  assert.equal(chart.children.length, 6);
-  assert.ok(chart.children.every(bucket => /共 0 条/.test(bucket['aria-label'])));
+  assert.equal(chart.children.length, 0);
+  assert.equal(hours.disabled, true);
+  assert.equal(days.disabled, true);
+  assert.equal(fields.templateBatchTrendPreferenceHistoryTrendLegend.hidden, true);
+  assert.doesNotMatch(stylesheet, /\.template-conflict-snapshots(?![\w-])/);
+  assert.match(stylesheet, /\.template-conflict-snapshot-compare\s*\{/);
   assert.match(fields.templateBatchTrendPreferenceHistoryTrendSummary.textContent, /暂无冲突.*全部 0 条最近记录/);
   assert.match(fields.templateBatchTrendPreferenceHistoryHelp.textContent, /所有周期.*导出.*全部最近 10 条记录/);
   assert.match(fields.templateBatchTrendPreferenceHistoryTrendHelp.textContent, /本机整点.*本地日历日.*空柱/);
@@ -1043,6 +1048,9 @@ test('reminder conflict trends bucket local hours and days, drill into rows and 
   fields.templateBatchTrendPlanStart.events.click();
   storage.set(key, '5');
   windowEvents.storage({ key });
+  assert.equal(hours.disabled, false);
+  assert.equal(days.disabled, false);
+  assert.equal(fields.templateBatchTrendPreferenceHistoryTrendLegend.hidden, false);
   const runningDeadlines = [...timers];
   const runningStatus = fields.templateBatchTrendPlanStatus.textContent;
   history.open = true;
@@ -1095,7 +1103,9 @@ test('reminder conflict trends bucket local hours and days, drill into rows and 
 
   api.mount('bob');
   assert.equal(rows.children.length, 0);
-  assert.equal(chart.children.length, 6);
+  assert.equal(chart.children.length, 0);
+  assert.equal(hours.disabled, true);
+  assert.equal(days.disabled, true);
   assert.equal(hours['aria-pressed'], 'true');
   assert.equal(days['aria-pressed'], 'false');
   assert.match(fields.templateBatchTrendPreferenceHistoryTrendSummary.textContent, /暂无冲突/);
@@ -1577,6 +1587,10 @@ test('reminder conflict downloads reject empty history and stale clicks after cl
     assert.equal(summaryJson.disabled, true);
     assert.equal(summaryCsv.disabled, true);
     assert.match(fields.templateBatchTrendPreferenceHistoryTrendExportStatus.textContent, /暂无可导出/);
+    assert.equal(fields.templateBatchTrendPreferenceHistoryTrendChart.children.length, 0);
+    assert.equal(fields.templateBatchTrendPreferenceHistoryTrendHours.disabled, true);
+    assert.equal(fields.templateBatchTrendPreferenceHistoryTrendDays.disabled, true);
+    assert.equal(fields.templateBatchTrendPreferenceHistoryTrendLegend.hidden, true);
     summaryJson.events.click();
     summaryCsv.events.click();
     json.events.click();
@@ -1597,7 +1611,7 @@ test('reminder conflict downloads reject empty history and stale clicks after cl
   expectEmpty();
   assert.equal(fields.templateBatchTrendPreferenceHistoryTrendHours['aria-pressed'], 'true');
   assert.equal(fields.templateBatchTrendPreferenceHistoryTrendDays['aria-pressed'], 'false');
-  assert.equal(fields.templateBatchTrendPreferenceHistoryTrendChart.children.length, 6);
+  assert.equal(fields.templateBatchTrendPreferenceHistoryTrendChart.children.length, 0);
   storage.set(key, '15');
   windowEvents.storage({ key });
   assert.equal(csv.disabled, false);

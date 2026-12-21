@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/health-analytics.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/health-analytics.css', import.meta.url), 'utf8');
 const scoring = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 class ElementStub {
   children: ElementStub[] = [];
@@ -125,6 +126,12 @@ test('single-node history displays an SVG point and keyboard-accessible daily sa
   assert.ok(find(root, node => node.tagName === 'circle'));
   assert.ok(find(root, node => node.tagName === 'summary' && node.textContent.includes('查看每日样本')));
   assert.ok(find(root, node => node.tagName === 'title' && node.textContent.includes('0/3 次失败')));
+  assert.ok(find(root, node => node.attributes.get('class') === 'health-analytics-failure-line'));
+  assert.ok(find(root, node => node.attributes.get('class') === 'health-analytics-failure-point'));
+  assert.ok(find(root, node => node.attributes.get('class') === 'health-analytics-grid-line'));
+  assert.doesNotMatch(stylesheet, /\.health-analytics-(?:chart|axis-label|axis-y|axis-x|trend-line|trend-point)\b|\.health-analytics-trend(?![\w-])|\.is-single\b/);
+  assert.match(stylesheet, /\.health-analytics-section\s*>\s*svg\s*\{/);
+  assert.match(stylesheet, /\.health-analytics-failure-line\s*\{/);
 });
 
 test('daily sample details, chart and peak preserve partial failure rates near zero and one hundred', () => {
