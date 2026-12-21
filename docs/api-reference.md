@@ -402,6 +402,7 @@
 | GET | /api/subs/labels | admin | 来源分组/标签 |
 | POST | /api/subs/labels | admin | 更新 DO 来源元数据 |
 | POST | /api/subs/preflight | admin | 手动正文预检 |
+| POST | /api/subs/sync/preview | admin | 预览已保存来源同步差异 |
 | POST | /api/subs/sync | admin | 正文/受开关保护的远程同步 |
 | GET | /api/subs/changes | admin | 查询协调器保留的来源正文变更通知 |
 | GET | /api/subs/sync/staged | admin | 分片正文同步状态 |
@@ -470,7 +471,9 @@
 
 `GET /api/subs/sync/staged/history/export?format=json|ndjson|csv&limit=32&beforeId=<job-id>&sourceId=<source-id>` 导出同一筛选和游标语义的脱敏历史页，默认 `format=json`、`limit=20`。JSON 含 `version/scope/generatedAt/partial/total/filters/entries/nextBeforeId`；NDJSON 首行为 `type=summary`，后续为 `type=history`；CSV 使用 UTF-8、CRLF 和固定列。导出最多 32 条、最多 128 KiB；端点受 recovery 类 60 秒固定窗口限制，每个管理员 30 次、全局 120 次。`/api` 与 `/api/v1` 别名共享配额，限流响应带 `Retry-After`。响应附 `X-Subhub-Staged-Sync-History-SHA256`、`X-Subhub-Staged-Sync-History-Bytes`、`X-Subhub-Staged-Sync-History-Partial` 和 `X-Subhub-Staged-Sync-History-Total`，只读不改变任务或历史。管理员请求将固定动作 `GET /api/subs/sync/staged/history/export` 与 HTTP 状态写入审计；包括 admission 阶段的 429，但不记录查询参数、导出正文或密钥。所有格式仅含固定终态摘要，不含正文、节点、订阅 URL、流量头、密钥或检查点哈希；损坏状态返回 503，失效游标返回 409。
 
-`POST /api/subs/sync` 接受新正文后返回 `change.counts` 和 `change.delta`。新增、删除、重命名、原样保留、关联已有节点、仅解除关联分别为 `added`、`removed`、`renamed`、`retained`、`linked`、`unlinked`。每类最多返回 100 个节点 ID，`truncated` 表示省略个数。相同指纹且配置相同的重复项采用首个名称，`conflicts` 给出从 1 开始的选中和忽略位置，最多 100 对。配置冲突时整批拒绝。已有手工节点和共享节点仍受合并策略保护。
+管理员 `POST /api/subs/sync/preview` 接受 `{ "id":"source-id", "value":"<subscription body>", "subscription_userinfo":"<optional header>" }`，不访问来源 URL、不改变订阅/节点业务状态，使用正式同步相同的解析、预检、共享关系、节点合并策略与容量规划返回 `scope=saved_subscription_sync_preview`；固定管理员审计和限流准入元数据仍可能写入协调器。响应 `action` 为 `apply|unchanged|retain-last-good`，`expectedFingerprint` 是固定 64 位小写 SHA-256，不是签名或授权令牌；`action=apply` 时绑定来源状态、输入正文/流量头摘要、节点库存/关联及有效同步策略，两个 no-op action 绑定输入及来源/预检状态。`summary` 精确给出新增、删除、重命名、保留、关联、解除关联、跳过和名称冲突计数；同名身份冲突仅用稳定位置和原因码说明。各差异列表含 `total/items/truncated`，每类最多 100 项；最多 5,000 个节点和 100 个来源，每份来源关联不超过 128 KiB。投影可返回节点 ID/名称/类型以及更名前后名称，不返回来源 URL、正文、节点连接详情、凭据或原始流量头。`preflight` 仅返回固定决策/原因码和计数；空/损坏来源关联或超过库存上限 fail-closed。
+
+`POST /api/subs/sync` 保持旧 `{id}` 远程同步与 `{id,value,subscription_userinfo?}` 手动同步形状。手动同步可附加 `expectedFingerprint`；服务端在数据写锁内重算与预览相同的状态指纹，若来源、输入、节点库存/共享关联或同步策略有任何相关变化，返回 409 且不写入业务数据。省略它仍按旧兼容语义同步；该字段只用于并发/陈旧预览保护，不证明客户端确实展示过预览。新正文成功同步后返回 `change.counts` 和 `change.delta`。新增、删除、重命名、原样保留、关联已有节点、仅解除关联分别为 `added`、`removed`、`renamed`、`retained`、`linked`、`unlinked`；每类最多返回 100 个节点 ID，`truncated` 表示省略个数。相同指纹且配置相同的重复项采用首个名称，`conflicts` 给出从 1 开始的选中和忽略位置，最多 100 对。配置冲突时整批拒绝。已有手工节点和共享节点仍受合并策略保护。预览和同步均使用来源变更的持久 20 次/60 秒准入及 heavy API 限流；预览拒绝未知字段/查询参数。
 
 管理员 `POST /api/subs/sync/circuit/repair` 接受 `{ "action":"preview", "sourceId":"source-id" }`，查询续抓同步的来源熔断状态。熔断记录只有版本、失败次数、冷却/探测时间及固定探测结果；损坏时预览仅返回 `state:"corrupt"` 和绑定来源编号及状态序列化的 SHA-256，不返回原始持久值。显式应用须提交 `{ "action":"apply", "sourceId":"source-id", "confirmed":true, "expectedStateSha256":"<preview hash>" }`。应用在同一协调器串行队列中重新比对摘要，仅将仍然损坏且未变化的记录重置为关闭；状态缺失、已自行恢复或预览过期均返回 409。`fetching` 阶段遇到无效/超字段熔断记录时，在任何网络请求或检查点更改前终止当前调度步并保留记录；已有 `committing` 阶段可从已校验的持久分片完成提交，因为不会再请求上游。熔断记录不会在普通请求中自动修复。续抓接受的首个 `Content-Range` 总长度会固定到检查点，后续 206 必须同时保持相同总长度、偏移和表示验证器；即使 ETag/Last-Modified 被上游复用，长度变化也会拒绝整条续抓并清除断点，不修改已发布来源节点。端点只对已存在来源开放，尝试以固定动作和 HTTP 状态写入管理员审计，并使用 recovery 限流。
 

@@ -18,6 +18,7 @@ test('administrator mutation audit coverage includes every fixed retention and s
     'POST /api/export/plans/history/retention-integrity/run',
     'POST /api/export/plans/history/retention-integrity/recover',
     'POST /api/audit/filter-presets/restore',
+    'POST /api/subs/sync/preview',
   ];
   for (const action of expected) assert.equal(isAuditedAction(action), true, action);
   const coverage = auditActionCoverage(now);

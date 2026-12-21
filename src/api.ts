@@ -1,5 +1,7 @@
 import type { Context, Env, Handler } from './types';
-import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, syncSubscriptionContent, updateNode } from './store';
+import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, previewSubscriptionContent,
+  releaseLease, setSettings, SubscriptionSyncPreviewStaleError, SubscriptionSyncStateError, SUBSCRIPTION_SYNC_PREVIEW_LIMITS, syncSubscription,
+  syncSubscriptionContent, updateNode } from './store';
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { exportPreflight, negotiateExport, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
@@ -3300,16 +3302,47 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.sourceChanges) return fail('来源变更通知需要云端协调器', 503);
     return ok({ changes: ctx.env.CLOUD.sourceChanges().filter(change => !sourceId || change.sourceId === sourceId) });
   },
+  'POST /api/subs/sync/preview': async ctx => {
+    if (ctx.url.search) throw new PublicError('订阅同步预览不接受查询参数');
+    if (Object.keys(ctx.data).some(key => !['id', 'value', 'subscription_userinfo'].includes(key)) ||
+        typeof ctx.data.id !== 'string' || !/^[\w-]{1,128}$/.test(ctx.data.id) || typeof ctx.data.value !== 'string' ||
+        ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') {
+      throw new PublicError('订阅同步预览参数无效');
+    }
+    const retry = ctx.env.CLOUD?.admitSourceMutation?.();
+    if (retry) return sourceMutationLimited(retry);
+    const sub = await ctx.env.DB.prepare(`SELECT id,name,url,CASE WHEN length(CAST(node_ids AS BLOB))<=? THEN node_ids END AS node_ids,
+      last_sync,last_attempt,traffic,traffic_updated,content_hash FROM subscriptions WHERE id=?`)
+      .bind(SUBSCRIPTION_SYNC_PREVIEW_LIMITS.maxMembershipBytes, ctx.data.id).first<Record<string, any>>();
+    if (!sub) return fail('订阅源不存在', 404);
+    try {
+      return ok(await previewSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+    } catch (error) {
+      if (error instanceof SubscriptionSyncStateError) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'POST /api/subs/sync': async ctx => {
     if (ctx.env.CLOUD?.admitSourceMutation) {
       const retry = ctx.env.CLOUD.admitSourceMutation();
       if (retry) return sourceMutationLimited(retry);
     }
-    const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first();
+    const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first<Record<string, any>>();
     if (!sub) return fail('订阅源不存在', 404);
+    if ('expectedFingerprint' in ctx.data && (typeof ctx.data.value !== 'string' ||
+        typeof ctx.data.expectedFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ctx.data.expectedFingerprint))) {
+      throw new PublicError('订阅同步预览指纹无效');
+    }
     if ('value' in ctx.data) {
       if (typeof ctx.data.value !== 'string' || ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') return fail('订阅正文与流量头需为文本');
-      return ok(await syncSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+      try {
+        return ok(await syncSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null,
+          ctx.data.expectedFingerprint as string | undefined));
+      } catch (error) {
+        if (error instanceof SubscriptionSyncPreviewStaleError) return fail(error.message, 409);
+        if (error instanceof SubscriptionSyncStateError) return fail(error.message, 503);
+        throw error;
+      }
     }
     return ok(await syncSubscription(ctx.env, sub));
   },
@@ -3839,4 +3872,5 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
-  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));
+  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx),
+    key === 'POST /api/subs/sync' || key === 'POST /api/subs/sync/preview' || key === 'POST /api/nodes/import') : handler]));

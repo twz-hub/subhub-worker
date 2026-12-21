@@ -31,12 +31,11 @@ class MemoryDB {
   execute(statement: MemoryStatement): Row[] {
     const { sql, values } = statement;
     if (sql === 'SELECT key, value FROM settings') return [];
-    if (sql.startsWith('SELECT id,fingerprint,source,name,country,pinned FROM nodes')) {
-      const ids = new Set(JSON.parse(values[0]));
-      return this.nodes.filter(node => ids.has(node.id)).map(node => ({ ...node }));
+    if (sql.startsWith('SELECT id,fingerprint,source,name,country,type,pinned FROM nodes')) {
+      return this.nodes.map(node => ({ country: '', type: 'trojan', pinned: 0, ...node }));
     }
-    if (sql.startsWith('SELECT node_ids FROM subscriptions WHERE id!=')) {
-      return this.subscriptions.filter(sub => sub.id !== values[0]).map(sub => ({ node_ids: sub.node_ids }));
+    if (sql.startsWith('SELECT id,CASE WHEN length(CAST(node_ids AS BLOB))<=? THEN node_ids END AS node_ids')) {
+      return this.subscriptions.filter(sub => sub.id !== values[1]).map(sub => ({ id: sub.id, node_ids: sub.node_ids }));
     }
     if (sql === 'SELECT id,fingerprint FROM nodes') {
       return this.nodes.map(node => ({ id: node.id, fingerprint: node.fingerprint }));
@@ -252,7 +251,7 @@ test('a changed body only writes provider node renames and source metadata', asy
   assert.equal(db.nodes.find(node => node.id === 'node-b')?.name, 'b');
   assert.equal(db.writes.length, 2);
   assert.equal(db.writes.some(statement => /INSERT INTO nodes|DELETE FROM nodes/.test(statement.sql)), false);
-  assert.deepEqual(result.change.counts, { added: 0, removed: 0, renamed: 1, retained: 1, linked: 0, unlinked: 0 });
+  assert.deepEqual(result.change.counts, { added: 0, removed: 0, renamed: 1, retained: 1, linked: 0, unlinked: 0, nameConflicts: 0 });
   assert.deepEqual(result.change.delta.renamed, { count: 1, ids: ['node-a'], truncated: 0 });
   assert.equal(result.change.type, 'source_content_changed');
 });
@@ -282,7 +281,7 @@ test('change details are capped independently and distinguish existing inventory
   const { env, sub } = await fixture();
   sub.node_ids = '["node-a"]';
   const result = await syncSubscriptionContent(env, sub, clash([proxy('b'), ...Array.from({ length: 102 }, (_, index) => proxy(`new-${index}`))]));
-  assert.deepEqual(result.change.counts, { added: 102, removed: 1, renamed: 0, retained: 0, linked: 1, unlinked: 0 });
+  assert.deepEqual(result.change.counts, { added: 102, removed: 1, renamed: 0, retained: 0, linked: 1, unlinked: 0, nameConflicts: 0 });
   assert.deepEqual(result.change.delta.linked.ids, ['node-b']);
   assert.equal(result.change.delta.added.ids.length, 100);
   assert.equal(result.change.delta.added.truncated, 2);

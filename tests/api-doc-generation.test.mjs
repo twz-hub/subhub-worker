@@ -14,7 +14,8 @@ test('OpenAPI generation reflects each canonical route and explicit route-specif
     assert.equal(operation['x-subhub-access-class'], route.access);
     assert.ok(operation['x-subhub-api-aliases'].includes('/api/v1' + route.path.slice(4)));
     assert.deepEqual(operation.security, route.access === 'public' ? [] : [{ PanelSession: [] }]);
-    const requiresRequestBody = route.method === 'post' && ['/api/subs/sync/circuit/repair', '/api/backups/protections'].includes(route.path);
+    const requiresRequestBody = route.method === 'post' && ['/api/subs/sync/circuit/repair', '/api/backups/protections',
+      '/api/subs/sync', '/api/subs/sync/preview'].includes(route.path);
     assert.equal(Object.hasOwn(operation, 'requestBody'), requiresRequestBody);
   }
   assert.equal(document.components.securitySchemes.PanelSession.name, '__Host-subhub_panel');
@@ -39,6 +40,12 @@ test('OpenAPI generation reflects each canonical route and explicit route-specif
   assert.equal(backupProtection.requestBody.content['application/json'].schema.oneOf.length, 2);
   assert.equal(backupProtection.requestBody.content['application/json'].schema.oneOf[0].properties.action.const, 'protect');
   assert.equal(backupProtection.requestBody.content['application/json'].schema.oneOf[1].properties.action.const, 'release');
+  const sync = document.paths['/api/subs/sync'].post;
+  assert.equal(sync.requestBody.content['application/json'].schema.oneOf.length, 2);
+  assert.equal(sync.requestBody.content['application/json'].schema.oneOf[1].properties.expectedFingerprint.pattern, '^[a-f0-9]{64}$');
+  const syncPreview = document.paths['/api/subs/sync/preview'].post;
+  assert.deepEqual(syncPreview.requestBody.content['application/json'].schema.required, ['id', 'value']);
+  assert.equal(syncPreview.requestBody.content['application/json'].schema.additionalProperties, false);
 });
 
 test('generation is deterministic and generated summary discloses contract limitations', () => {

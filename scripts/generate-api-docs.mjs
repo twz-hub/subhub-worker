@@ -78,6 +78,11 @@ export function buildOpenApi(markdown) {
           ? { '404': { description: 'The subscription source does not exist.' },
             '409': { description: 'The repair preview is stale, the circuit is already healthy, or the state changed; no reset is applied.' },
             '503': { description: 'The circuit value is too damaged to safely fingerprint, or the coordinator is unavailable.' } } : {}),
+        ...(route.method === 'post' && route.path === '/api/subs/sync/preview'
+          ? { '404': { description: 'The selected subscription source does not exist.' },
+            '503': { description: 'The source membership or bounded current inventory is damaged or unavailable; no plan is returned.' } } : {}),
+        ...(route.method === 'post' && route.path === '/api/subs/sync'
+          ? { '409': { description: 'The source, input, current inventory, ownership, or effective sync policy changed since the supplied preview fingerprint; no business writes are applied.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
           ? { '409': { description: 'Stored backup target changed since preview; no restore writes were applied.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/backups/protections'
@@ -113,6 +118,43 @@ export function buildOpenApi(markdown) {
           fingerprintBinding: 'sourceId + serialized persisted state',
           audit: { action: 'POST /api/subs/sync/circuit/repair', fields: ['action', 'status'] },
           redaction: 'preview returns no raw persisted circuit fields beyond valid fixed counters and times',
+        },
+      } : {}),
+      ...(route.method === 'post' && route.path === '/api/subs/sync/preview' ? {
+        requestBody: { required: true, content: { 'application/json': { schema: {
+          type: 'object', additionalProperties: false, required: ['id', 'value'],
+          properties: { id: { type: 'string', pattern: '^[\\w-]{1,128}$' }, value: { type: 'string' },
+            subscription_userinfo: { type: 'string' } },
+        } } } },
+        'x-subhub-source-sync-preview-contract': {
+          responseFields: ['version', 'scope', 'generatedAt', 'sourceId', 'action', 'dryRun', 'mutationsPerformed',
+            'kind', 'expectedFingerprint', 'summary', 'preflight', 'added', 'removed', 'renamed', 'retained', 'linked', 'unlinked', 'conflicts'],
+          actions: ['apply', 'unchanged', 'retain-last-good'],
+          diffList: { fields: ['total', 'items', 'truncated'], maximumItems: 100 },
+          fingerprint: { algorithm: 'SHA-256', binding: ['source state', 'input body and traffic-header digests',
+            'current node inventory and relevant source memberships', 'effective preflight and merge policies'],
+            signed: false, authorizationToken: false },
+          boundedInventory: { maxNodes: 5000, maxSources: 100, maxMembershipBytes: 131072 },
+          redaction: 'never includes provider URL, feed body, node connection details, credentials, or raw traffic headers',
+          audit: { action: 'POST /api/subs/sync/preview', fields: ['action', 'status'], includesAdmissionRateLimit: true },
+          quota: { sourceMutationWindowMs: 60000, sourceMutationAdmissions: 20, apiCategory: 'heavy' },
+        },
+      } : {}),
+      ...(route.method === 'post' && route.path === '/api/subs/sync' ? {
+        requestBody: { required: true, content: { 'application/json': { schema: { oneOf: [
+          { type: 'object', additionalProperties: false, required: ['id'],
+            properties: { id: { type: 'string', pattern: '^[\\w-]{1,128}$' } } },
+          { type: 'object', additionalProperties: false, required: ['id', 'value'],
+            properties: { id: { type: 'string', pattern: '^[\\w-]{1,128}$' }, value: { type: 'string' },
+              subscription_userinfo: { type: 'string' }, expectedFingerprint: { type: 'string', pattern: '^[a-f0-9]{64}$' } } },
+        ] } } } },
+        'x-subhub-source-sync-apply-contract': {
+          previewRoute: 'POST /api/subs/sync/preview',
+          optionalConfirmationField: 'expectedFingerprint',
+          stalePreviewStatus: 409,
+          stalePreviewWrites: 0,
+          legacyApplyWithoutFingerprint: true,
+          fingerprintIsSignedOrAuthorizing: false,
         },
       } : {}),
       ...(route.method === 'post' && route.path === '/api/backups/protections' ? {
