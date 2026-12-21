@@ -34,6 +34,7 @@ import { parseHealthAlertInboxAuditExportQuery, parseHealthAlertInboxAuditQuery,
   parseHealthAlertInboxQuery } from './health-alert-inbox';
 import { exportHealthAlertInboxIntegrityReport, parseHealthAlertInboxIntegrityQuery } from './health-alert-inbox-integrity';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
+import { SignedLinksStorageCorruptionError } from './signed-link-state';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
 import { parseRegionalProbeBatch } from './regional-probes';
@@ -52,7 +53,7 @@ import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
-import { matchesSubscriptionETag, subscriptionTarget } from './subscription-distribution';
+import { matchesSubscriptionETag, subscriptionTarget, type SubscriptionTarget } from './subscription-distribution';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
 import { predictSourceQuality } from './source-quality-prediction';
@@ -2767,6 +2768,9 @@ const routes: Record<string, Handler> = {
     return auditAttachment(ctx, result.text, result.contentType, result.filename);
   },
   'POST /api/subscriptions/signed-link': async ctx => {
+    if (ctx.url.search || Object.keys(ctx.data).some(key => !['token', 'target', 'ttlSeconds'].includes(key))) {
+      throw new PublicError('签名订阅参数无效');
+    }
     if (!ctx.env.CLOUD?.registerSignedLink) return fail('签名订阅需要云端协调器', 503);
     const { token, target, ttlSeconds } = ctx.data;
     if (typeof token !== 'string' || typeof target !== 'string' || typeof ttlSeconds !== 'number') throw new PublicError('签名订阅参数无效');
@@ -2778,15 +2782,57 @@ const routes: Record<string, Handler> = {
         !canTokenReadTarget(ctx.env.CLOUD?.tokenPermissionTier?.(allowed.id) || 'full', target)) {
       return fail('订阅密钥权限不允许所选格式', 403);
     }
-    const signed = await issueSignedSubscription(ctx.env.SESSION_SECRET, token, target as 'clash', ttlSeconds);
-    ctx.env.CLOUD.registerSignedLink(signed);
+    const issuedAt = Date.now();
+    const signed = await issueSignedSubscription(ctx.env.SESSION_SECRET, token, target as SubscriptionTarget, ttlSeconds, issuedAt);
+    try { ctx.env.CLOUD.registerSignedLink(signed, await sha256(token), issuedAt); }
+    catch (error) {
+      if (error instanceof SignedLinksStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
     return ok({ ...signed });
   },
   'POST /api/subscriptions/signed-link/revoke': async ctx => {
+    if (ctx.url.search || Object.keys(ctx.data).some(key => key !== 'nonce')) throw new PublicError('签名订阅撤销参数无效');
     if (!ctx.env.CLOUD?.revokeSignedLink) return fail('签名订阅需要云端协调器', 503);
     if (typeof ctx.data.nonce !== 'string') throw new PublicError('签名订阅标识无效');
-    ctx.env.CLOUD.revokeSignedLink(ctx.data.nonce);
-    return ok({ revoked: true });
+    try {
+      ctx.env.CLOUD.revokeSignedLink(ctx.data.nonce);
+      return ok({ revoked: true });
+    } catch (error) {
+      if (error instanceof SignedLinksStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/subscriptions/signed-link/revoke-token': async ctx => {
+    if (ctx.url.search || !ctx.env.CLOUD?.previewSignedLinkRevocation || !ctx.env.CLOUD.applySignedLinkRevocation) {
+      if (ctx.url.search) throw new PublicError('签名订阅批量撤销不接受查询参数');
+      return fail('签名订阅需要云端协调器', 503);
+    }
+    const { action, token, confirmed, expectedRevision, expectedCount } = ctx.data;
+    if (typeof token !== 'string' || !/^(?:uk-[a-f0-9]{48}|sk-[\w-]{16,128})$/.test(token)) {
+      throw new PublicError('签名订阅令牌无效');
+    }
+    if (action === 'preview' && Object.keys(ctx.data).length === 2) {
+      try { return ok({ ...ctx.env.CLOUD.previewSignedLinkRevocation(await sha256(token)) }); }
+      catch (error) {
+        if (error instanceof SignedLinksStorageCorruptionError) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    if (action !== 'apply' || Object.keys(ctx.data).length !== 5 || confirmed !== true ||
+        !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
+        !Number.isSafeInteger(expectedCount) || expectedCount < 0 || expectedCount > 1024) {
+      throw new PublicError('签名订阅批量撤销参数无效');
+    }
+    try {
+      const result = ctx.env.CLOUD.applySignedLinkRevocation(await sha256(token), expectedRevision, expectedCount);
+      if (result.conflict) return fail('签名订阅链接在预览后发生变化，请重新预览', 409, { preview: result.preview });
+      return ok({ changed: result.changed, revoked: result.revoked, stateRevision: result.stateRevision,
+        preview: result.preview });
+    } catch (error) {
+      if (error instanceof SignedLinksStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
   },
   'GET /api/health/alerts': async ctx => {
     const selection = new URL(ctx.url);

@@ -11,6 +11,7 @@ const smallJsonPaths = new Set([
   '/api/security/revoke-sessions',
   '/api/subs/governance', '/api/ops/capacity-alerts',
   '/api/ops/capacity-alerts/idempotency/cleanup',
+  '/api/subscriptions/signed-link/revoke-token',
   '/api/health/probe-fairness/emergency-recovery',
   '/api/health/probe-fairness/emergency-recovery/review',
   '/api/subs/changes/redrive-budget/subscriptions',

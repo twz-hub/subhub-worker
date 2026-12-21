@@ -83,6 +83,9 @@ export function buildOpenApi(markdown) {
             '503': { description: 'The source membership or bounded current inventory is damaged or unavailable; no plan is returned.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/subs/sync'
           ? { '409': { description: 'The source, input, current inventory, ownership, or effective sync policy changed since the supplied preview fingerprint; no business writes are applied.' } } : {}),
+        ...(route.method === 'post' && route.path === '/api/subscriptions/signed-link/revoke-token'
+          ? { '409': { description: 'Signed-link registry revision or active match count changed since preview; no links are revoked.' },
+            '503': { description: 'Signed-link coordinator is unavailable or retained state is corrupt; corrupt state is not overwritten.' } } : {}),
         ...(route.method === 'post' && route.path === '/api/backups/restore'
           ? { '409': { description: 'Stored backup target changed since preview; no restore writes were applied.' } } : {}),
         ...(route.method === 'get' && route.path === '/api/backups/protections'
@@ -118,6 +121,34 @@ export function buildOpenApi(markdown) {
           fingerprintBinding: 'sourceId + serialized persisted state',
           audit: { action: 'POST /api/subs/sync/circuit/repair', fields: ['action', 'status'] },
           redaction: 'preview returns no raw persisted circuit fields beyond valid fixed counters and times',
+        },
+      } : {}),
+      ...(route.method === 'post' && route.path === '/api/subscriptions/signed-link/revoke-token' ? {
+        requestBody: { required: true, content: { 'application/json': { schema: { oneOf: [
+          { type: 'object', additionalProperties: false, required: ['action', 'token'],
+            properties: { action: { const: 'preview' }, token: { type: 'string', format: 'password', writeOnly: true,
+              pattern: '^(?:uk-[a-f0-9]{48}|sk-[\\w-]{16,128})$' } } },
+          { type: 'object', additionalProperties: false,
+            required: ['action', 'token', 'confirmed', 'expectedRevision', 'expectedCount'],
+            properties: { action: { const: 'apply' }, token: { type: 'string', format: 'password', writeOnly: true,
+              pattern: '^(?:uk-[a-f0-9]{48}|sk-[\\w-]{16,128})$' }, confirmed: { const: true },
+              expectedRevision: { type: 'integer', minimum: 0 }, expectedCount: { type: 'integer', minimum: 0, maximum: 1024 } } },
+        ] } } } },
+        'x-subhub-signed-link-revocation-contract': {
+          phases: ['preview', 'apply'],
+          previewFields: ['version', 'scope', 'stateRevision', 'activeCount', 'byTarget', 'earliestExpiresAt',
+            'latestExpiresAt', 'unattributedLegacyActiveCount'],
+          applyFields: ['changed', 'revoked', 'stateRevision', 'preview'],
+          compareAndSwap: ['global state revision', 'currently active matching count'],
+          conflictStatus: 409,
+          conflictWrites: 0,
+          maxActiveEntries: 1024,
+          persistedVersion: 2,
+          legacyVersion: 1,
+          tokenBinding: 'SHA-256 of the original bearer token; raw token is not persisted or returned',
+          legacyBehavior: 'v1 nonce/expiry links remain valid but are un-attributed and cannot be selected by token',
+          corruptionBehavior: 'deny signed wrappers, return 503 to management, and preserve corrupt storage',
+          audit: { action: 'POST /api/subscriptions/signed-link/revoke-token', fields: ['action', 'status'] },
         },
       } : {}),
       ...(route.method === 'post' && route.path === '/api/subs/sync/preview' ? {

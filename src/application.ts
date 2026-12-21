@@ -46,6 +46,7 @@ const rateLimitedAdminAuditActions = new Set([
   'POST /api/export/plans/history/retention-integrity/run',
   'POST /api/export/plans/history/retention-integrity/recover',
   'POST /api/audit/filter-presets/restore',
+  'POST /api/subscriptions/signed-link/revoke-token',
 ]);
 
 function recordAdminAudit(env: Env, action: string, status: number) {

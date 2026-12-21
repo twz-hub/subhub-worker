@@ -20,6 +20,7 @@ const actions = new Set([
   'POST /api/subscription-requests/review', 'GET /api/subscription-requests/history',
   'POST /api/my/subscription/request', 'POST /api/my/subscription/rotate',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke',
+  'POST /api/subscriptions/signed-link/revoke-token',
   'POST /api/me/password', 'POST /api/me/sessions/revoke-all', 'GET /api/backup', 'GET /api/backups/download',
   'POST /api/subs/labels', 'POST /api/subs/governance', 'POST /api/health/regional',
   'POST /api/ops/consistency-repair',

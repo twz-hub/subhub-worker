@@ -417,6 +417,7 @@
 | GET | /api/subs/export | admin | 来源筛选导出 |
 | POST | /api/subscriptions/signed-link | admin | 签发可选到期包装 |
 | POST | /api/subscriptions/signed-link/revoke | admin | 撤销包装 nonce |
+| POST | /api/subscriptions/signed-link/revoke-token | admin | 预览并批量撤销令牌的签名包装 |
 | GET | /api/settings | admin | 设置与密钥是否已配置标记 |
 | POST | /api/settings | admin | 校验并保存设置 |
 | GET | /api/distribution/order | admin | 地区/运营商排序策略 |
@@ -458,6 +459,10 @@
 管理员 `POST /api/nodes/import/statistics/prune` 以 `{action:"preview",throughId}` 生成保留前缀清理计划，再以 `{action:"apply",throughId,expectedSequence,fingerprint,confirmed:true}` 确认。预览指纹覆盖完整状态；新增批次、过期清理、状态内容变化、损坏账本、空范围或序号冲突都会拒绝应用。单次 DO 事务校验并提交，sequence 不重置，避免旧 ID 重用；每次尝试进入管理员审计日志。
 
 ## 同步变更通知
+
+## 签名订阅链接
+
+管理员 `POST /api/subscriptions/signed-link/revoke-token` 接受两阶段 `{action:"preview",token}` 与 `{action:"apply",token,confirmed:true,expectedRevision,expectedCount}`。预览返回所选 bearer token 对应的活动签名包装数、固定格式分布、最近到期边界及状态 revision，不回显 token、nonce 或 token 摘要；应用只撤销预览时匹配的注册包装。全局 revision 或匹配数量变化（包括新签发/撤销及链接到期）返回 409 并带最新预览，不作部分变更。状态容量最多 1024 条；持久状态只保存 nonce、签发/到期时间、格式和 bearer token 的 SHA-256 摘要，不保存原 token。旧 v1 nonce/expiry 状态继续可验证，但因没有历史 token 关联而标为不可归属，不会被错误匹配或批量撤销。损坏或超限状态返回 503 且不覆盖；请求正文不进入管理员审计，操作按 recovery 类限流。详见 [signed-subscriptions.md](signed-subscriptions.md)。
 
 ## 个人订阅授权生命周期
 

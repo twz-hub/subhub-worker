@@ -15,7 +15,7 @@ test('OpenAPI generation reflects each canonical route and explicit route-specif
     assert.ok(operation['x-subhub-api-aliases'].includes('/api/v1' + route.path.slice(4)));
     assert.deepEqual(operation.security, route.access === 'public' ? [] : [{ PanelSession: [] }]);
     const requiresRequestBody = route.method === 'post' && ['/api/subs/sync/circuit/repair', '/api/backups/protections',
-      '/api/subs/sync', '/api/subs/sync/preview'].includes(route.path);
+      '/api/subs/sync', '/api/subs/sync/preview', '/api/subscriptions/signed-link/revoke-token'].includes(route.path);
     assert.equal(Object.hasOwn(operation, 'requestBody'), requiresRequestBody);
   }
   assert.equal(document.components.securitySchemes.PanelSession.name, '__Host-subhub_panel');
@@ -46,6 +46,16 @@ test('OpenAPI generation reflects each canonical route and explicit route-specif
   const syncPreview = document.paths['/api/subs/sync/preview'].post;
   assert.deepEqual(syncPreview.requestBody.content['application/json'].schema.required, ['id', 'value']);
   assert.equal(syncPreview.requestBody.content['application/json'].schema.additionalProperties, false);
+  const signedLinkRevocation = document.paths['/api/subscriptions/signed-link/revoke-token'].post;
+  assert.equal(signedLinkRevocation.requestBody.content['application/json'].schema.oneOf.length, 2);
+  assert.equal(signedLinkRevocation.requestBody.content['application/json'].schema.oneOf[0].properties.token.writeOnly, true);
+  assert.equal(signedLinkRevocation.requestBody.content['application/json'].schema.oneOf[1].properties.expectedCount.maximum, 1024);
+  assert.deepEqual(signedLinkRevocation.responses['409'], {
+    description: 'Signed-link registry revision or active match count changed since preview; no links are revoked.',
+  });
+  assert.equal(signedLinkRevocation['x-subhub-signed-link-revocation-contract'].conflictWrites, 0);
+  assert.deepEqual(signedLinkRevocation['x-subhub-signed-link-revocation-contract'].applyFields,
+    ['changed', 'revoked', 'stateRevision', 'preview']);
 });
 
 test('generation is deterministic and generated summary discloses contract limitations', () => {

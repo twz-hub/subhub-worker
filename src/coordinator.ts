@@ -3,7 +3,8 @@ import type { Env, Settings } from './types';
 import { applicationFetch, cancelledRequestResponse, isApplicationRoute, preauthorizeApplicationRequest, prepareApplicationRequestBody, secureResponse } from './application';
 import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, type Usage } from './cloud-runtime';
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
-import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
+import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive,
+  previewSignedLinkRevocation, revokeSignedLinksForToken, SignedLinksStorageCorruptionError, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { readAlertChannelState, readConfiguredAlertChannelPolicy,
   routeAlertChannels as planAlertChannels, type AlertChannelEvent } from './alert-channels-v2';
@@ -332,6 +333,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private negotiationAudit!: NegotiationAuditState;
   private savedNegotiationAudit?: NegotiationAuditState;
   private signedLinks!: SignedLinksState;
+  private signedLinksDegraded = false;
   private healthAlerts!: HealthAlertState;
   private savedSignedLinks = '';
   private savedHealthAlerts = '';
@@ -574,7 +576,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.securityState = normalizeApiSecurityState(stored.get('api-security-anomalies'));
       this.savedTokenPermissionTiers = JSON.stringify(this.tokenPermissionTiers);
       this.savedApiSecurity = JSON.stringify(this.securityState);
-      this.signedLinks = normalizeSignedLinks(stored.get('signed-links'));
+      try {
+        this.signedLinks = normalizeSignedLinks(stored.get('signed-links'));
+        this.savedSignedLinks = stored.has('signed-links') ? JSON.stringify(stored.get('signed-links')) : JSON.stringify(this.signedLinks);
+      } catch (error) {
+        if (!(error instanceof SignedLinksStorageCorruptionError)) throw error;
+        this.signedLinks = normalizeSignedLinks(undefined);
+        this.signedLinksDegraded = true;
+      }
       this.healthAlerts = normalizeHealthAlertState(stored.get('health-alerts'));
       this.savedHealthAlerts = JSON.stringify(this.healthAlerts);
       const persistedScheduler = stored.get('scheduler') as SchedulerState | undefined;
@@ -2061,9 +2070,27 @@ export class SubHubCoordinator extends DurableObject<Env> {
         forgetSourceLabels: id => { delete this.sourceLabelState.entries[id]; },
         regionalProbes: ids => regionalProbeReport(this.regionalState, ids),
         recordRegionalProbes: batch => { this.regionalState = applyRegionalProbes(this.regionalState, batch); },
-        registerSignedLink: claims => { this.signedLinks = registerSignedLink(this.signedLinks, claims); },
-        revokeSignedLink: nonce => { this.signedLinks = revokeSignedLink(this.signedLinks, nonce); },
-        isSignedLinkActive: claims => isSignedLinkActive(this.signedLinks, claims),
+        registerSignedLink: (claims, tokenSha256, issuedAt) => {
+          if (this.signedLinksDegraded) throw new SignedLinksStorageCorruptionError();
+          this.signedLinks = registerSignedLink(this.signedLinks, claims, tokenSha256, issuedAt);
+        },
+        revokeSignedLink: nonce => {
+          if (this.signedLinksDegraded) throw new SignedLinksStorageCorruptionError();
+          this.signedLinks = revokeSignedLink(this.signedLinks, nonce);
+        },
+        isSignedLinkActive: claims => !this.signedLinksDegraded && isSignedLinkActive(this.signedLinks, claims),
+        previewSignedLinkRevocation: tokenSha256 => {
+          if (this.signedLinksDegraded) throw new SignedLinksStorageCorruptionError();
+          return previewSignedLinkRevocation(this.signedLinks, tokenSha256);
+        },
+        applySignedLinkRevocation: (tokenSha256, expectedRevision, expectedCount) => {
+          if (this.signedLinksDegraded) throw new SignedLinksStorageCorruptionError();
+          const result = revokeSignedLinksForToken(this.signedLinks, tokenSha256, expectedRevision, expectedCount);
+          if (result.conflict) return result;
+          this.signedLinks = result.state;
+          return { conflict: false as const, changed: result.changed, revoked: result.revoked,
+            stateRevision: result.stateRevision, preview: result.preview };
+        },
         previewHealthAlerts: (config, trends) => previewHealthAlerts(config, trends, this.healthAlerts),
         evaluateHealthAlerts: (config, trends) => {
           const result = evaluateHealthAlerts(config, trends, this.healthAlerts);
@@ -2858,7 +2885,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
     if (!this.auditAlertHistoryDegraded && auditAlertHistory !== this.savedAuditAlertHistory) update[AUDIT_ALERT_HISTORY] = this.auditAlertHistory;
     if (auditAlertActiveKeys !== this.savedAuditAlertActiveKeys) update['audit-alert-active'] = [...this.auditAlertActiveKeys].sort();
-    if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
+    if (!this.signedLinksDegraded && signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
     if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
     if (configRollbackAudits !== this.savedConfigRollbackAudits) update['config-rollback-audit'] = this.configRollbackAudits;
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
@@ -2894,7 +2921,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedOperationsState = operationsState;
     this.savedCapacityState = capacityState;
     this.savedNegotiationAudit = this.negotiationAudit;
-    this.savedSignedLinks = signedLinks;
+    if (!this.signedLinksDegraded) this.savedSignedLinks = signedLinks;
     this.savedHealthAlerts = healthAlerts;
     this.savedConfigRollbackAudits = configRollbackAudits;
     this.savedAuditAlertSuppression = auditSuppression;
