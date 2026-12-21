@@ -4,7 +4,7 @@
   let recoveryLoading = false;
   const field = id => document.getElementById(id);
   const refreshRecovery = () => {
-    if (recoveryLoading) {
+    if (recoveryLoading || field('authGo').getAttribute?.('aria-busy') === 'true') {
       field('authGo').disabled = true;
       return true;
     }

@@ -2998,7 +2998,7 @@ test('report template library saves, updates, previews, copies and deletes accou
   assert.deepEqual(aliceList.children.map(option => option.value), ['']);
 });
 
-async function templateLibraryFixture(entries, denyWrites = false, crypto = webcrypto, ClockDate = Date) {
+async function templateLibraryFixture(entries, denyWrites = false, crypto = webcrypto, ClockDate = Date, browser = {}) {
   const schema = 'subhub.report-template-library.v1';
   const key = `${schema}.11ht1wn`;
   const storage = new Map();
@@ -3020,7 +3020,7 @@ async function templateLibraryFixture(entries, denyWrites = false, crypto = webc
     localStorage,
     crypto,
     Date: ClockDate,
-    navigator: { clipboard: { writeText: async value => { copied.push(value); } } },
+    navigator: browser.navigator || { clipboard: { writeText: async value => { copied.push(value); } } },
   };
   const view = trendDownloads(downloadOptions);
   const box = sourceRows(view, ['library-source']);
@@ -4167,6 +4167,42 @@ test('filter preset sharing selects a portable subset and requires a receiver-si
   apply.click();
   assert.equal(receiver.localStorage.getItem(key), replacement);
   assert.match(receiver.control('filter-preset-bundle-status').textContent, /预设库或分享预览已变化/);
+});
+
+test('late filter preset copy results cannot report a replaced share code as copied', async () => {
+  for (const reject of [false, true]) {
+    let resolveCopy, rejectCopy;
+    const clipboard = new Promise((resolve, rejectPromise) => { resolveCopy = resolve; rejectCopy = rejectPromise; });
+    const sender = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }], false, webcrypto, Date,
+      { navigator: { clipboard: { writeText: () => clipboard } } });
+    const savePreset = (name, search) => {
+      sender.control('search').value = search;
+      sender.control('search').dispatch('input');
+      sender.control('filter-preset-name').value = name;
+      sender.control('filter-preset-name').dispatch('input');
+      sender.control('filter-preset-save').click();
+    };
+    savePreset('每日检查', 'private daily');
+    savePreset('周末检查', 'private weekly');
+    const marker = '[data-source-card-read="share-template-filter-preset-share-bundle-choice"]';
+    const control = kind => sender.control(`filter-preset-share-bundle-${kind}`);
+    control('search').value = '检查';
+    control('search').dispatch('input');
+    control('select-visible').click();
+    control('generate').click();
+    const firstCode = control('output').value;
+    const copyPending = control('copy').events.click();
+    const firstChoice = sender.view.body.querySelectorAll(marker)[0];
+    firstChoice.checked = false;
+    firstChoice.dispatch('change');
+    control('generate').click();
+    assert.notEqual(control('output').value, firstCode);
+    if (reject) rejectCopy(new Error('clipboard denied')); else resolveCopy();
+    await copyPending;
+    const status = sender.control('filter-preset-bundle-status').textContent;
+    assert.doesNotMatch(status, /已复制多预设分享码/);
+    assert.match(status, /已生成 1 套/);
+  }
 });
 
 test('filter preset share codes reject malformed, oversized and cross-kind values without changing filters', async () => {

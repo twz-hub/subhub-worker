@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/source-sync-status.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../static/source-sync-status.css', import.meta.url), 'utf8');
 
 function deferred() {
   let resolve;
@@ -104,6 +105,10 @@ const source = (overrides = {}) => ({
   lastAttemptAt: '2026-12-10T11:59:00.000Z', lastHashHit: 9, lastHashHitAt: '2026-12-10T11:59:00.000Z',
   attempts: 10, successes: 10, hashHitRate: 0.9, observedSince: '2026-12-01T00:00:00.000Z',
   lastError: null, nextSyncAt: '2026-12-12T11:00:00.000Z', scheduleReason: 'scheduled', observationAvailable: true, ...overrides,
+});
+
+test('mobile sync-status actions keep the 44px touch target after the narrow override', () => {
+  assert.match(css, /@media \(max-width: 560px\)[\s\S]*?\.source-sync-status-heading \.btn \{ min-height: 44px; \}/);
 });
 
 test('status descriptions report contract timestamps, counters and high hash-hit rate', () => {

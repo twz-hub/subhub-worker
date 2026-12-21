@@ -141,7 +141,7 @@
     revision++; generation++; pending = null; cache = null; draft = { enabled: false, rules: [] }; ownerEpoch = epoch();
     if (report) report.replaceChildren();
     if (feedback) feedback.textContent = '';
-    if (output) output.textContent = '';
+    if (output) { output.textContent = ''; output.hidden = true; }
     renderForm();
     if (root) root.hidden = !authorized();
   }
@@ -155,9 +155,10 @@
     root.appendChild(create('p', label('配置仅保留在本页内存，未保存或启用云端。可预览、复制 JSON 交由管理员审核；此面板不提交 settings，不改变测活或写库频率。', 'Configuration stays in page memory and is not saved or enabled on the server. Preview or copy JSON for administrator review; this panel does not submit settings or change probing or database write frequency.')));
     form = create('div', undefined, 'health-alert-form'); feedback = create('p'); feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
     const actions = create('div', undefined, 'health-alert-actions'), previewButton = create('button', label('预览草稿 JSON', 'Preview draft JSON'), 'btn btn-ghost'), copyButton = create('button', label('复制草稿 JSON', 'Copy draft JSON'), 'btn btn-ghost');
-    output = create('pre'); output.setAttribute('tabindex', '0'); output.setAttribute('aria-label', label('未保存的规则 JSON 草稿', 'Unsaved rule JSON draft'));
-    previewButton.type = 'button'; previewButton.addEventListener('click', () => { output.textContent = preview() || ''; });
-    copyButton.type = 'button'; copyButton.addEventListener('click', () => { output.textContent = preview() || ''; copyDraft(); }); actions.append(previewButton, copyButton);
+    output = create('pre'); output.hidden = true; output.setAttribute('tabindex', '0'); output.setAttribute('aria-label', label('未保存的规则 JSON 草稿', 'Unsaved rule JSON draft'));
+    const showDraft = () => { output.textContent = preview() || ''; output.hidden = !output.textContent; };
+    previewButton.type = 'button'; previewButton.addEventListener('click', showDraft);
+    copyButton.type = 'button'; copyButton.addEventListener('click', () => { showDraft(); copyDraft(); }); actions.append(previewButton, copyButton);
     root.append(form, actions, feedback, output);
     root.appendChild(create('p', label('读取报告会按服务端现有规则评估并消费 DO 抑制窗口，不发送外部通知。仅默认首批节点；60 秒缓存，不自动轮询。草稿不会参与此次评估。', 'Loading evaluates existing server rules and consumes the DO suppression window, without sending external notifications. First-page scope, 60-second cache, no automatic polling. This draft is not used for the evaluation.')));
     const load = create('button', label('评估并读取服务端告警', 'Evaluate and load server alerts'), 'btn btn-ghost'); load.type = 'button'; load.addEventListener('click', refresh);

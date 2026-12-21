@@ -343,6 +343,19 @@ test('authentication recovery errors stay attached to their field and retain the
   assert.equal(view.password.value, '');
 });
 
+test('editing credentials cannot release a pending authentication submit', () => {
+  const view = fixture();
+  view.showAuthMask();
+  view.submit.disabled = true;
+  view.submit.setAttribute('aria-busy', 'true');
+  view.username.handlers.input({ currentTarget: view.username });
+  view.password.handlers.input({ currentTarget: view.password });
+  assert.equal(view.submit.disabled, true);
+  view.submit.removeAttribute('aria-busy');
+  view.authUx.afterRequest();
+  assert.equal(view.submit.disabled, false);
+});
+
 test('authentication rate-limit recovery waits without auto-submitting or losing username', () => {
   const view = fixture();
   view.username.value = 'retry-user';

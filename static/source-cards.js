@@ -5495,10 +5495,13 @@
     });
     shareBundleCopy.addEventListener('click', async () => {
       if (!ready(shareBundleCopy) || !shareBundleCode || shareBundleOutput.value !== shareBundleCode || !unchanged()) return;
+      const code = shareBundleCode;
+      const currentCopy = () => ready(shareBundleCopy) && shareBundleCode === code && shareBundleOutput.value === code;
       try {
-        await globalThis.navigator.clipboard.writeText(shareBundleCode);
-        if (ready(shareBundleCopy) && shareBundleOutput.value === shareBundleCode) transferStatus.textContent = '已复制多预设分享码；接收方仍需预览并确认导入。';
+        await globalThis.navigator.clipboard.writeText(code);
+        if (currentCopy()) transferStatus.textContent = '已复制多预设分享码；接收方仍需预览并确认导入。';
       } catch {
+        if (!currentCopy()) return;
         shareBundleOutput.focus();
         shareBundleOutput.select?.();
         transferStatus.textContent = '剪贴板不可用，请手动复制已选中的多预设分享码。';
@@ -11997,6 +12000,7 @@
     let snapshot;
     let pending = '';
     let archivePreviewData = null;
+    let archiveReadGeneration = 0;
     let archiveConflictChoices = new Map();
     let historyReviewHasRendered = false;
     let healthAnomalySettings = { ...HEALTH_TREND_ANOMALY_DEFAULTS };
@@ -14018,6 +14022,7 @@
     }
 
     async function readHistoryArchiveFile() {
+      const generation = ++archiveReadGeneration;
       if (!ready(archiveFile)) return;
       const file = archiveFile.files?.[0];
       archiveFile.value = '';
@@ -14035,11 +14040,13 @@
       try {
         if (typeof file.text !== 'function') throw new Error();
         const text = await file.text();
+        if (generation !== archiveReadGeneration || !ready(archiveFile)) return;
         if (text.length > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE ||
             utf8ByteLength(text) > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) throw new Error();
         archiveInput.value = text;
         archiveStatus.textContent = '文件已载入编辑区；请验证并预览后再确认导入。';
       } catch {
+        if (generation !== archiveReadGeneration || !ready(archiveFile)) return;
         archiveStatus.textContent = '无法读取归档文件或文件超出大小上限；本机历史未更改。';
       }
       refresh();
@@ -14566,12 +14573,15 @@
     trendPresetShareCopy.addEventListener('click', async () => {
       if (!ready(trendPresetShareCopy) || !trendPresetShareCode ||
           trendPresetShareOutput.value !== trendPresetShareCode) return;
+      const code = trendPresetShareCode;
+      const currentCopy = () => ready(trendPresetShareCopy) && trendPresetShareCode === code && trendPresetShareOutput.value === code;
       try {
-        await globalThis.navigator.clipboard.writeText(trendPresetShareCode);
-        if (ready(trendPresetShareCopy) && trendPresetShareOutput.value === trendPresetShareCode) {
+        await globalThis.navigator.clipboard.writeText(code);
+        if (currentCopy()) {
           trendPresetShareStatus.textContent = '已复制趋势预设分享码；接收方需先预览并确认。';
         }
       } catch {
+        if (!currentCopy()) return;
         trendPresetShareOutput.focus();
         trendPresetShareOutput.select?.();
         trendPresetShareStatus.textContent = '剪贴板不可用，请手动复制已选中的趋势预设分享码。';
@@ -15774,6 +15784,7 @@
     }
 
     function read(message = '') {
+      archiveReadGeneration++;
       try {
         if (!key) throw new Error();
         snapshot = globalThis.localStorage.getItem(key);
@@ -15827,6 +15838,7 @@
       }
       const beforeSnapshot = snapshot;
       snapshot = serialized;
+      archiveReadGeneration++;
       archivePreviewData = null;
       archiveConflictChoices.clear();
       archivePreview.replaceChildren();
@@ -16795,6 +16807,7 @@
     archiveFile.addEventListener('change', () => { void readHistoryArchiveFile(); });
     archiveInput.addEventListener('input', () => {
       if (!ready(archiveInput)) return;
+      archiveReadGeneration++;
       archivePreviewData = null;
       archiveConflictChoices.clear();
       archivePreview.replaceChildren();

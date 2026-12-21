@@ -63,7 +63,7 @@
     body?.replaceChildren();
     if (root) root.hidden = true;
   }
-  function renderExpiryCalendar(sources, parent) {
+  function renderExpiryCalendar(sources, parent, filter) {
     const calendar = create('section', undefined, 'panel-sub-health-calendar');
     const title = create('h3', text('到期日历', 'Expiry calendar')); title.id = 'subExpiryCalendarTitle'; calendar.setAttribute('aria-labelledby', title.id); calendar.appendChild(title);
     const days = new Map();
@@ -73,8 +73,11 @@
       const cell = create('button', undefined, 'panel-sub-health-calendar-day'); cell.type = 'button'; if (cell.dataset) cell.dataset.days = String(day);
       cell.setAttribute('aria-label', text(day === 0 ? '今天到期' : day + ' 天后到期', day === 0 ? 'Expires today' : 'Expires in ' + day + ' days'));
       cell.textContent = day === 0 ? text('今天', 'Today') : '+' + day;
-      const count = days.get(day) || 0; if (count && cell.dataset) { cell.dataset.count = String(count); cell.title = text(count + ' 个来源', count + ' sources'); }
-      cell.addEventListener('click', () => { list.querySelectorAll('[aria-pressed="true"]').forEach(item => item.setAttribute('aria-pressed', 'false')); cell.setAttribute('aria-pressed', 'true'); parent.querySelectorAll('.panel-sub-health-card').forEach(card => { card.hidden = count > 0 && card.dataset.expiryDays !== String(day); }); });
+      const count = days.get(day) || 0;
+      cell.disabled = !count;
+      cell.setAttribute('aria-pressed', 'false');
+      if (count && cell.dataset) { cell.dataset.count = String(count); cell.title = text(count + ' 个来源', count + ' sources'); }
+      cell.addEventListener('click', () => filter(cell, source => source.expiryDays === day));
       list.appendChild(cell);
     }
     calendar.appendChild(list); parent.appendChild(calendar);
@@ -93,7 +96,7 @@
     drill.appendChild(list); section.appendChild(drill);
     parent.appendChild(section);
   }
-  function renderScoreDrilldown(sources, cards) {
+  function renderScoreDrilldown(sources, cards, parent) {
     const section = create('section', undefined, 'panel-sub-health-drilldown');
     const heading = create('h3', text('健康下钻筛选', 'Health drill-down filters'));
     heading.id = 'subHealthDrilldownTitle'; section.setAttribute('aria-labelledby', heading.id); section.appendChild(heading);
@@ -107,21 +110,22 @@
     ];
     const status = create('p', text('当前显示全部来源。', 'Showing all sources.'), 'panel-sub-health-drilldown-status');
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    const filter = (button, predicate) => {
+      parent.querySelectorAll?.('[aria-pressed="true"]')?.forEach(item => item.setAttribute('aria-pressed', 'false'));
+      button.setAttribute('aria-pressed', 'true');
+      let visible = 0;
+      cards.querySelectorAll?.('.panel-sub-health-card')?.forEach((card, cardIndex) => {
+        const show = predicate(sources[cardIndex]); card.hidden = !show; if (show) visible++;
+      });
+      status.textContent = text(`当前显示 ${visible} / ${sources.length} 个来源。`, `Showing ${visible} of ${sources.length} sources.`);
+    };
     groups.forEach(([key, label, predicate], index) => {
       const button = create('button', label, 'btn btn-ghost btn-sm'); button.type = 'button';
       button.setAttribute('aria-pressed', String(index === 0)); if (button.dataset) button.dataset.filter = key;
-      button.addEventListener('click', () => {
-        controls.querySelectorAll?.('[aria-pressed="true"]')?.forEach(item => item.setAttribute('aria-pressed', 'false'));
-        button.setAttribute('aria-pressed', 'true');
-        let visible = 0;
-        cards.querySelectorAll?.('.panel-sub-health-card')?.forEach((card, cardIndex) => {
-          const show = predicate(sources[cardIndex]); card.hidden = !show; if (show) visible++;
-        });
-        status.textContent = text(`当前显示 ${visible} / ${sources.length} 个来源。`, `Showing ${visible} of ${sources.length} sources.`);
-      });
+      button.addEventListener('click', () => filter(button, predicate));
       controls.appendChild(button);
     });
-    section.appendChild(controls); section.appendChild(status); return section;
+    section.appendChild(controls); section.appendChild(status); return { section, filter };
   }
   function update() {
     if (!root || !body) return null;
@@ -237,8 +241,9 @@
       card.appendChild(details); cards.appendChild(card);
     }
     body.appendChild(cards);
-    body.appendChild(renderScoreDrilldown(data.sources, cards));
-    if (data.sources.some(source => source.expiryDays !== null && source.expiryDays >= 0 && source.expiryDays <= 14)) renderExpiryCalendar(data.sources, body);
+    const drilldown = renderScoreDrilldown(data.sources, cards, body);
+    body.appendChild(drilldown.section);
+    if (data.sources.some(source => source.expiryDays !== null && source.expiryDays >= 0 && source.expiryDays <= 14)) renderExpiryCalendar(data.sources, body, drilldown.filter);
     renderAnomalies(data.sources, body);
     const trend = create('a', text('查看健康趋势', 'View health trends'), 'btn btn-ghost panel-sub-health-trend-link');
     trend.href = '#healthTrendsMount';

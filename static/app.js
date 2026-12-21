@@ -97,7 +97,6 @@ function showAuthMask(setup = false) {
   globalThis.SubHubPanelAccessibility?.clear();
   globalThis.SubHubMobileUX?.cancel();
   const authOrigin = typeof document === 'undefined' ? null : document.activeElement;
-  // Invalidate in-flight responses before clearing the previous account's data.
   authEpoch++;
   globalThis.SubHubImportTemplates?.clear();
   globalThis.SubHubSettingsBrowser?.clear();
@@ -184,8 +183,9 @@ function showAuthMask(setup = false) {
     'clashApiSecret', 'newUsername', 'newUserPwd', 'restoreFile']) {
     $('#' + id).value = '';
   }
-  // Expired requests must not own shared controls in the next session.
-  for (const id of ['btnImportPaste', 'btnImportSub', 'btnImportFile', 'previewConfirm', 'btnRefreshSubs', 'btnCreateToken', 'btnCreateUser']) btnBusy($('#' + id), false);
+  for (const id of ['authGo', 'btnRefreshSummary', 'btnCopyLinks', 'btnSyncClash', 'btnImportPaste', 'btnImportSub', 'btnImportFile', 'previewConfirm', 'btnRefreshSubs', 'btnCreateToken', 'btnCreateUser']) btnBusy($('#' + id), false);
+  $('#authModeLogin').disabled = false;
+  $('#authModeRegister').disabled = false;
   $('#previewCancel').disabled = false;
   $('#previewGroup').disabled = false;
   $('#clashApiSecret').placeholder = 'secret（没有可留空）';
@@ -306,6 +306,7 @@ async function tryLogin() {
     if (epoch !== authEpoch) return;
     globalThis.SubHubAuthUx?.failure?.('network', null, null, registering);
   } finally {
+    if (epoch !== authEpoch) return;
     btnBusy(loginButton, false);
     globalThis.SubHubAuthUx?.afterRequest?.();
     $('#authModeLogin').disabled = false;
@@ -831,7 +832,6 @@ let summaryRequest = null;
 let summaryFetchedAt = 0;
 async function refreshSummary(showError) {
   if (!isAdmin()) return false;
-  // Share same-account summary requests.
   if (summaryRequest && summaryRequest.epoch === authEpoch) return summaryRequest.promise;
   const request = { epoch: authEpoch, promise: null };
   const current = () => request.epoch === authEpoch && isAdmin();
@@ -865,9 +865,11 @@ async function refreshSummary(showError) {
 
 $('#btnRefreshSummary').addEventListener('click', async e => {
   const btn = e.currentTarget;
+  if (btn.disabled || !isAdmin()) return;
+  const epoch = authEpoch;
   btnBusy(btn, true);
   try { await refreshSummary(true); }
-  finally { btnBusy(btn, false); }
+  finally { if (epoch === authEpoch && isAdmin()) btnBusy(btn, false); }
 });
 
 function renderSummary(d) {
@@ -1209,6 +1211,11 @@ async function loadNodes(showLoading) {
       globalThis.SubHubCommandPalette?.sync();
       globalThis.SubHubHealthAnalytics?.updateNodes([]);
       if (state.page === 'dashboard') globalThis.SubHubPanelDashboardV2?.update();
+      globalThis.SubHubNodeFavorites?.update();
+      globalThis.SubHubPanelRegions?.update();
+      globalThis.SubHubPanelNodeMap?.update();
+      globalThis.SubHubPanelHealthCalendar?.update();
+      globalThis.SubHubPanelWeeklyReport?.update();
       updateBatchBar();
       $('#btnTestVisible').disabled = true;
       list.innerHTML = '<div class="empty" role="status">正在读取节点…</div>';
@@ -2418,13 +2425,17 @@ function kindName(k) {
 $('#btnClearPaste').addEventListener('click', () => { $('#pasteBox').value = ''; $('#pasteResult').textContent = ''; });
 
 async function loadSample() {
+  if (!isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   try {
     const d = await post('/api/sample/load', {});
+    if (!current()) return;
     if (d.added) toast('已载入 ' + d.added + ' 个示例节点（仅演示，不可连接）', 'ok', 4500);
     else toast('示例节点已存在', 'warn');
     loadCountries(); refreshSummary();
     if (state.page === 'nodes') loadNodes(true);
-  } catch (e) { toast(e.message, 'err'); }
+  } catch (e) { if (current()) toast(e.message, 'err'); }
 }
 $('#btnSample').addEventListener('click', loadSample);
 
@@ -2703,21 +2714,23 @@ $('#exportTarget').addEventListener('change', e => {
 updateExportControls();
 
 $('#btnCopyLinks').addEventListener('click', async e => {
-  const epoch = authEpoch;
   const btn = e.currentTarget;
+  if (btn.disabled || !isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   btnBusy(btn, true, '生成中…');
   try {
     const r = await fetch('/api/export/links?format=links',
       { signal: AbortSignal.timeout(30000) });
-    if (epoch !== authEpoch) return;
+    if (!current()) return;
     if (r.status === 401) { showAuthMask(); throw new Error('需要登录'); }
     if (!r.ok) throw new Error('请求失败 (' + r.status + ')');
     const text = await r.text();
-    if (epoch !== authEpoch) return;
+    if (!current()) return;
     if (!text.trim()) { toast('没有可导出的节点', 'warn'); return; }
     await copyText(text);
-  } catch (err) { toast(err.message, 'err'); }
-  finally { btnBusy(btn, false); }
+  } catch (err) { if (current()) toast(err.message, 'err'); }
+  finally { if (current()) btnBusy(btn, false); }
 });
 
 $('#optExcludeDead').addEventListener('change', event => {
@@ -2759,22 +2772,23 @@ $('#btnSaveClash').addEventListener('click', async () => {
 });
 
 $('#btnSyncClash').addEventListener('click', async () => {
-  if (!requireRemoteHttp()) return;
-  const epoch = authEpoch;
   const btn = $('#btnSyncClash');
+  if (btn.disabled || !requireRemoteHttp()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   btnBusy(btn, true, '同步中…');
   try {
     const d = await post('/api/clash/sync', {});
-    if (epoch !== authEpoch || !remoteHttpAvailable()) return;
+    if (!current() || !remoteHttpAvailable()) return;
     $('#clashSyncResult').textContent = '匹配 ' + d.matched + ' · 失效 ' + d.failed + ' · 未匹配 ' + d.unmatched;
     toast('已同步 Clash 真实延迟：匹配 ' + d.matched + ' 个节点');
     if (state.page === 'nodes') loadNodes(false);
   } catch (e) {
-    if (epoch !== authEpoch) return;
+    if (!current()) return;
     $('#clashSyncResult').textContent = '';
     toast('' + e.message, 'err', 5200);
   } finally {
-    btnBusy(btn, false);
+    if (current()) btnBusy(btn, false);
   }
 });
 
@@ -3375,6 +3389,11 @@ function applyRole() {
   if (admin) {
     globalThis.SubHubPanelLayout?.mount($('#panelLayoutMount'));
     globalThis.SubHubPanelKeyboardMacros?.mount($('#panelKeyboardMacrosMount'));
+    globalThis.SubHubPanelSubTemplates?.update();
+    globalThis.SubHubPanelPerformanceBudget?.update();
+    globalThis.SubHubPanelChartPng?.update();
+    globalThis.SubHubPanelSyncTimeline?.update();
+    if (!$('#panelSettingsBackupLoad')) globalThis.SubHubPanelSettingsBackup?.mount($('#panelSettingsBackupMount'));
     globalThis.SubHubPanelDashboardV2?.update();
     globalThis.SubHubPanelSharePageV2?.update();
     globalThis.SubHubNodeCompareV2?.update();

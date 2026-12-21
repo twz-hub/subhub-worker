@@ -19,6 +19,7 @@
   let savedSnapshot = null;
   let savedSnapshotOwner = null;
   let savedStorageReadable = false;
+  let shareSequence = 0;
 
   function currentUser() {
     const value = deps?.getUser();
@@ -26,6 +27,7 @@
   }
 
   function clear() {
+    shareSequence++;
     owner = null;
     savedSnapshot = null;
     savedSnapshotOwner = null;
@@ -229,10 +231,14 @@
     const token = encode({ version: 1, view: { ...view, name: undefined } });
     if (!token) return;
     const url = new URL(location.href); url.hash = 'node-view=' + token;
+    const sequence = ++shareSequence, account = owner;
+    const current = () => sequence === shareSequence && account === owner && account === currentUser();
     try {
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(url.href);
-      controls.status.textContent = '分享链接已复制（不包含搜索关键词）';
-    } catch { controls.status.textContent = '分享链接已生成：' + url.href; }
+      const write = globalThis.navigator?.clipboard?.writeText?.bind(globalThis.navigator.clipboard);
+      if (!write) throw new Error('clipboard_unavailable');
+      await write(url.href);
+      if (current()) controls.status.textContent = '分享链接已复制（不包含搜索关键词）';
+    } catch { if (current()) controls.status.textContent = '分享链接已生成：' + url.href; }
   });
 
   function restoreFromLocation() {

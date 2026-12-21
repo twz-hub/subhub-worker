@@ -10,17 +10,17 @@ const loader = readFileSync(new URL('../static/panel-deferred-assets.js', import
 
 const key = id => 'subhub_node_views_v2:' + id;
 
-function fixture(initial = '[]', initialUser = 'admin-a', values = new Map()) {
+function fixture(initial = '[]', initialUser = 'admin-a', values = new Map(), browser = {}) {
   if (initial !== null) values.set(key(initialUser), initial);
   const elements = new Map();
   for (const id of ['savedNodeViews', 'savedNodeViewName', 'savedNodeViewStatus', 'btnSaveNodeView',
-    'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter', 'qualityFilter', 'protocolFilter', 'sourceFilter']) {
+    'btnApplyNodeView', 'btnUpdateNodeView', 'btnShareNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter', 'qualityFilter', 'protocolFilter', 'sourceFilter']) {
     const handlers = new Map();
     elements.set(id, { value: '', disabled: false, textContent: '', children: [], dataset: {},
       replaceChildren(...children) { this.children = children; },
       addEventListener(type, callback) { handlers.set(type, callback); },
       dispatch(type) { handlers.get(type)?.({ target: this }); },
-      click() { handlers.get('click')?.({ target: this }); },
+      click() { return handlers.get('click')?.({ target: this }); },
     });
   }
   elements.get('sortMode').value = 'default';
@@ -32,6 +32,9 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map()) {
   const window = { addEventListener(type, callback) { windowEvents.set(type, callback); } };
   runInNewContext(script, {
     window,
+    URL, btoa, atob,
+    location: { href: 'https://panel.invalid/', hash: '', pathname: '/', search: '' },
+    navigator: browser.navigator || {},
     document: {
       getElementById: id => elements.get(id),
       createElement: tag => ({ tag, value: '', textContent: '' }),
@@ -93,6 +96,34 @@ test('views create, apply, update, and delete only bounded non-secret filters', 
   elements.get('btnDeleteNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a'))), []);
   assert.equal(elements.get('btnApplyNodeView').disabled, true);
+});
+
+test('sharing without a clipboard API exposes a generated link rather than claiming a copy', async () => {
+  const view = fixture();
+  view.elements.get('savedNodeViewName').value = 'Local view';
+  view.elements.get('btnSaveNodeView').click();
+  await view.elements.get('btnShareNodeView').click();
+  assert.match(view.elements.get('savedNodeViewStatus').textContent, /^分享链接已生成：https:\/\/panel\.invalid\/#node-view=/);
+  assert.doesNotMatch(view.elements.get('savedNodeViewStatus').textContent, /已复制/);
+});
+
+test('late sharing results cannot repopulate status across logout or account changes', async () => {
+  for (const nextAccount of [null, 'admin-b']) {
+    for (const reject of [false, true]) {
+      let resolve, fail;
+      const request = new Promise((done, rejected) => { resolve = done; fail = rejected; });
+      const view = fixture('[]', 'admin-a', new Map(), { navigator: { clipboard: { writeText: () => request } } });
+      view.elements.get('savedNodeViewName').value = 'Private A';
+      view.elements.get('countryFilter').value = 'group:private-a';
+      view.elements.get('btnSaveNodeView').click();
+      const pending = view.elements.get('btnShareNodeView').click();
+      view.setUser(nextAccount);
+      if (reject) fail(new Error('private failure')); else resolve();
+      await pending;
+      assert.equal(view.elements.get('savedNodeViewStatus').textContent, '');
+      assert.equal(view.elements.get('savedNodeViewName').value, '');
+    }
+  }
 });
 
 test('quality grades and ordering survive save, apply, and update', () => {

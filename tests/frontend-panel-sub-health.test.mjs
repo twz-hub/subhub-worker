@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-sub-health.js', import.meta.url), 'utf8');
 class Element {
-  children = []; attributes = {}; handlers = {}; hidden = false; content = ''; checked = false; disabled = false;
+  children = []; attributes = {}; handlers = {}; dataset = {}; hidden = false; content = ''; checked = false; disabled = false;
   constructor(tag) { this.tag = tag; }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
@@ -13,6 +13,13 @@ class Element {
   replaceChildren(...children) { this.children = children; this.content = ''; }
   setAttribute(key, value) { this.attributes[key] = value; }
   addEventListener(type, callback) { this.handlers[type] = callback; }
+  querySelectorAll(selector) {
+    const matches = item => selector.startsWith('.') ? item.className === selector.slice(1)
+      : selector.startsWith('[') ? item.attributes[selector.match(/^\[([^=]+)=/)[1]] === selector.match(/="([^"]+)"\]/)[1]
+        : item.tag === selector;
+    return this.children.flatMap(child => [child, ...child.querySelectorAll(selector)]).filter(matches);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   focus() { this.focused = true; }
   remove() {}
 }
@@ -107,6 +114,10 @@ test('expiry reminders use only bounded provider expiry snapshots and trends lin
   const descendants = root => [root, ...root.children.flatMap(descendants)];
   assert.equal(descendants(view.root).find(item => item.tag === 'a').href, '#healthTrendsMount');
   assert.doesNotMatch(view.root.textContent, /SECRET/);
+  const calendar = descendants(view.root).find(item => item.className === 'panel-sub-health-calendar');
+  const days = descendants(calendar).filter(item => item.tag === 'button');
+  assert.equal(days[0].disabled, true);
+  assert.equal(days[5].disabled, false);
 });
 
 test('batch name edits persist individually and report partial failures', async () => {
@@ -124,6 +135,34 @@ test('batch name edits persist individually and report partial failures', async 
   assert.deepEqual(JSON.parse(JSON.stringify(saved)), [['one', { name: 'Work - Alpha' }], ['two', { name: 'Work - Beta' }]]);
   assert.match(view.root.textContent, /已保存 1 项；1 项失败/);
   assert.equal(view.root.textContent.includes('private failure'), false);
+});
+
+test('expiry calendar and score filters share a single selection and accurate visible count', () => {
+  const now = Date.now();
+  const fresh = { ...complete, last_sync: new Date(now).toISOString(), traffic_updated: new Date(now).toISOString() };
+  const view = fixture([5, 10, null].map(days => ({ ...fresh,
+    traffic: { ...fresh.traffic, ...(days === null ? {} : { expire: Math.floor((now + days * DAY) / 1000) }) } })));
+  const calendar = view.root.querySelector('.panel-sub-health-calendar');
+  const days = calendar.querySelectorAll('button');
+  const controls = view.root.querySelector('.panel-sub-health-drilldown-controls').children;
+  const status = view.root.querySelector('.panel-sub-health-drilldown-status');
+  const cards = view.root.querySelector('.panel-sub-health-cards').children;
+  days[5].handlers.click();
+  assert.deepEqual(cards.map(card => card.hidden), [false, true, true]);
+  assert.equal(days[5].attributes['aria-pressed'], 'true');
+  assert.equal(controls[0].attributes['aria-pressed'], 'false');
+  assert.match(status.textContent, /当前显示 1 \/ 3 个来源/);
+  controls[0].handlers.click();
+  assert.ok(cards.every(card => !card.hidden));
+  assert.equal(days[5].attributes['aria-pressed'], 'false');
+  assert.equal(controls[0].attributes['aria-pressed'], 'true');
+  assert.match(status.textContent, /当前显示 3 \/ 3 个来源/);
+  days[10].handlers.click();
+  controls[2].handlers.click();
+  assert.ok(cards.every(card => card.hidden));
+  assert.equal(days[10].attributes['aria-pressed'], 'false');
+  assert.equal(controls[2].attributes['aria-pressed'], 'true');
+  assert.match(status.textContent, /当前显示 0 \/ 3 个来源/);
 });
 
 test('projections are anonymous, bounded and omit raw errors and secrets', () => {
