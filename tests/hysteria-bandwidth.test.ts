@@ -91,6 +91,16 @@ test('explicit invalid Hysteria bandwidth is skipped without inventing defaults 
   }
 });
 
+test('sing-box Hysteria byte bandwidth is imported with its unit intact', () => {
+  const detail = { ...base, up: '640 KBps', down: '30 Mbps' };
+  const output = toSingboxConfig([node(detail)]).config;
+  const parsed = parsePayload(JSON.stringify(output));
+  assert.deepEqual(parsed.errors, []);
+  const imported = parsed.nodes.find(item => item.detail.type === 'hysteria')?.detail;
+  assert.equal(imported?.up, '640000 Bps');
+  assert.equal(imported?.down, 30);
+});
+
 test('omitted Hysteria bandwidth keeps existing sing-box defaults and omitted URI parameters', () => {
   for (const value of [undefined, null, '']) {
     const detail = { ...base, up: value, down: value };

@@ -35,6 +35,57 @@ const decodeBase64Utf8 = (value: string): string | null => {
   return decoded === null || invalidBase64Utf8(value, decoded) ? null : decoded;
 };
 
+const MAX_SUBSCRIPTION_JSON_DEPTH = 64;
+function withinSubscriptionJsonDepth(value: string): boolean {
+  let depth = 0, inString = false, escaped = false;
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (code === 92) escaped = true;
+      else if (code === 34) inString = false;
+      continue;
+    }
+    if (code === 34) { inString = true; continue; }
+    if (code === 123 || code === 91) {
+      if (++depth > MAX_SUBSCRIPTION_JSON_DEPTH) return false;
+    } else if (code === 125 || code === 93) {
+      if (--depth < 0) return false;
+    }
+  }
+  return !inString && depth === 0;
+}
+
+function parseStrictJSON(value: string): any {
+  try {
+    if (!withinSubscriptionJsonDepth(value)) return null;
+    const document = parseDocument(value, { uniqueKeys: true, customTags: [] });
+    if (document.errors.length) return null;
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function parseSingboxPluginOptions(plugin: unknown, options: unknown): { plugin: string; 'plugin-opts': Record<string, string | boolean> } | null {
+  if (typeof plugin !== 'string' || !plugin || options != null && typeof options !== 'string') return null;
+  const name = plugin === 'obfs-local' ? 'obfs' : plugin;
+  const parsed: Record<string, string | boolean> = {};
+  if (options == null || options === '') return { plugin: name, 'plugin-opts': parsed };
+  for (const token of options.split(';')) {
+    if (!token) return null;
+    const equals = token.indexOf('=');
+    const rawKey = equals < 0 ? token : token.slice(0, equals);
+    if (!rawKey) return null;
+    const key = plugin === 'obfs-local'
+      ? rawKey.replace(/^obfs-/, '').replace(/^obfs$/, 'mode')
+      : rawKey;
+    if (!key) return null;
+    parsed[key] = equals < 0 ? true : token.slice(equals + 1);
+  }
+  return { plugin: name, 'plugin-opts': parsed };
+}
+
 function validHysteriaBandwidth(value: unknown): boolean {
   if (value == null || value === '') return true;
   if (typeof value !== 'number' && typeof value !== 'string' || typeof value === 'number' && !Number.isSafeInteger(value)) return false;
@@ -258,7 +309,8 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
     if (scheme === 'vmess') {
       const decoded = decodeBase64Utf8(uri.slice(8));
       if (decoded === null) return null;
-      const j = JSON.parse(decoded || '{}');
+      const j = parseStrictJSON(decoded || '{}');
+      if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
       if (j.port != null && !['number', 'string'].includes(typeof j.port)) return null;
       const numericPort = Number(j.port ?? 443);
       const d: Record<string, any> = { type: 'vmess', server: j.add, port: numericPort, uuid: j.id, alterId: j.aid === undefined ? 0 : j.aid, cipher: j.scy || 'auto', udp: true };
@@ -344,8 +396,7 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
     }
   }
   function singbox(raw: string) {
-    let value: unknown;
-    try { value = JSON.parse(raw); } catch { return null; }
+    const value = parseStrictJSON(raw);
     if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray((value as any).outbounds)) return null;
     const outbounds = (value as any).outbounds as unknown[];
     if (outbounds.length > MAX_IMPORT_NODES + 100) throw new PublicError('一次最多导入 5000 个节点');
@@ -356,6 +407,7 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
       const item = outbound as Record<string, any>;
       const type = item.type === 'shadowsocks' ? 'ss' : item.type === 'socks' ? 'socks5' : item.type;
       if (!types.has(type)) continue;
+      if (nodes.length >= MAX_IMPORT_NODES) throw new PublicError('一次最多导入 5000 个节点');
       try {
         if (['multiplex', 'packet_encoding', 'udp_over_tcp'].some(field => item[field] != null)) throw new Error();
         const tls = item.tls;
@@ -377,16 +429,21 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
         if ((utls?.enabled === true || utls?.fingerprint || reality?.enabled || ech?.enabled === true) &&
             tls?.enabled !== true && !['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(type)) throw new Error();
         const detail: Record<string, any> = { type, server: item.server, port: item.server_port };
-        if (type === 'ss') Object.assign(detail, { cipher: item.method, password: item.password,
-          ...(item.plugin ? { plugin: item.plugin } : {}), ...(item.plugin_opts ? { 'plugin-opts': item.plugin_opts } : {}) });
+        if (type === 'ss') {
+          const plugin = item.plugin != null || item.plugin_opts != null
+            ? parseSingboxPluginOptions(item.plugin, item.plugin_opts)
+            : null;
+          if ((item.plugin != null || item.plugin_opts != null) && !plugin) throw new Error();
+          Object.assign(detail, { cipher: item.method, password: item.password, ...(plugin || {}) });
+        }
         else if (type === 'vmess') Object.assign(detail, { uuid: item.uuid, cipher: item.security || 'auto', alterId: item.alter_id === undefined ? 0 : item.alter_id });
         else if (type === 'vless' || type === 'tuic') Object.assign(detail, { uuid: item.uuid,
           ...(item.flow ? { flow: item.flow } : {}), ...(type === 'tuic' ? { password: item.password,
             ...(item.congestion_control ? { 'congestion-controller': item.congestion_control } : {}),
             ...(item.udp_relay_mode ? { 'udp-relay-mode': item.udp_relay_mode } : {}) } : {}) });
         else if (type === 'hysteria') Object.assign(detail, { 'auth-str': item.auth_str,
-          ...(item.up_mbps != null ? { up: item.up_mbps } : item.up != null ? { up: Number.parseInt(item.up, 10) } : {}),
-          ...(item.down_mbps != null ? { down: item.down_mbps } : item.down != null ? { down: Number.parseInt(item.down, 10) } : {}) });
+          ...(item.up_mbps != null ? { up: item.up_mbps } : item.up != null ? { up: item.up } : {}),
+          ...(item.down_mbps != null ? { down: item.down_mbps } : item.down != null ? { down: item.down } : {}) });
         else if (type === 'http' || type === 'socks5') Object.assign(detail, { ...(item.username != null ? { username: item.username } : {}),
           ...(item.password != null ? { password: item.password } : {}) });
         else Object.assign(detail, { password: item.password });
@@ -507,7 +564,46 @@ export function connectionIdentity(detail: Record<string, any>): Record<string, 
   identity['ws-opts'] = { ...ws, path: ws.path || (identity.network === 'ws' ? '/' : ''), headers: ws.headers || {} };
   identity['grpc-opts'] = { ...grpc, 'grpc-service-name': str(grpc['grpc-service-name']) };
   identity['reality-opts'] = { ...reality, 'public-key': str(reality['public-key']), 'short-id': str(reality['short-id']) };
-  for (const key of ['h2-opts', 'http-opts', 'plugin-opts']) identity[key] = normalized[key] || {};
+  const asList = (value: unknown) => value == null ? value : Array.isArray(value) ? value : [value];
+  const pathList = (value: unknown) => {
+    const list = asList(value);
+    return list == null || list.length === 0 || list.every(item => item === '') ? ['/'] : list;
+  };
+  const hostList = (value: unknown) => {
+    const list = asList(value);
+    return list == null || list.length === 0 || list.every(item => item === '') ? undefined : list;
+  };
+  const h2 = normalized['h2-opts'];
+  if (identity.network === 'h2') {
+    if (h2 && typeof h2 === 'object' && !Array.isArray(h2)) {
+      const options = { ...h2, path: pathList(h2.path) };
+      const host = hostList(h2.host);
+      if (host) options.host = host;
+      else delete options.host;
+      identity['h2-opts'] = options;
+    } else identity['h2-opts'] = { path: ['/'] };
+  } else identity['h2-opts'] = h2 || {};
+  const http = normalized['http-opts'];
+  if (identity.network === 'http') {
+    if (http && typeof http === 'object' && !Array.isArray(http)) {
+      let headers = http.headers;
+      if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+        headers = { ...headers };
+        const host = hostList(headers.Host);
+        if (host) headers.Host = host;
+        else delete headers.Host;
+      }
+      const { headers: _headers, ...httpOptions } = http;
+      identity['http-opts'] = { ...httpOptions, path: pathList(http.path),
+        ...(headers != null && (typeof headers !== 'object' || Array.isArray(headers) || Object.keys(headers).length) ? { headers } : {}) };
+    } else identity['http-opts'] = { path: ['/'] };
+  } else identity['http-opts'] = http || {};
+  const pluginOpts = normalized['plugin-opts'];
+  identity['plugin-opts'] = pluginOpts && typeof pluginOpts === 'object' && !Array.isArray(pluginOpts)
+    ? Object.fromEntries(Object.entries(pluginOpts).map(([key, value]) => [
+      key, value === true ? true : typeof value === 'boolean' || typeof value === 'number' ? String(value) : value,
+    ]))
+    : pluginOpts || {};
   return canonical(identity);
 }
 

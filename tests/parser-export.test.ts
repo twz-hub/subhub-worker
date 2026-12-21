@@ -409,6 +409,42 @@ test('non-obfs plugins keep their own option names when parsed', () => {
   assert.deepEqual(parsed?.detail['plugin-opts'], { obfs: 'http', tls: true });
 });
 
+test('sing-box Shadowsocks plugin options import as Clash SIP003 maps', async () => {
+  const output = { type: 'shadowsocks', tag: 'obfs', server: endpoint.server, server_port: endpoint.port,
+    method: 'aes-128-gcm', password: 'synthetic-password', plugin: 'obfs-local',
+    plugin_opts: 'obfs=http;obfs-host=cdn.example.com;obfs-flag;obfs-other=false' };
+  const parsed = parsePayload(JSON.stringify({ outbounds: [output] }));
+  assert.deepEqual(parsed.errors, []);
+  assert.deepEqual(parsed.nodes[0].detail, { type: 'ss', server: endpoint.server, port: endpoint.port,
+    cipher: output.method, password: output.password, plugin: 'obfs',
+    'plugin-opts': { mode: 'http', host: 'cdn.example.com', flag: true, other: 'false' } });
+  assert.equal(await fingerprint(parsed.nodes[0].detail), await fingerprint({ type: 'ss', server: endpoint.server, port: endpoint.port,
+    cipher: output.method, password: output.password, plugin: 'obfs',
+    'plugin-opts': { mode: 'http', host: 'cdn.example.com', flag: true, other: false } }));
+  const exported = toSingboxConfig([asNode(parsed.nodes[0].detail)]).config.outbounds.find(value => value.type === 'shadowsocks');
+  assert.equal(exported?.plugin, 'obfs-local');
+  assert.equal(exported?.plugin_opts, output.plugin_opts);
+});
+
+test('URI round trips normalize scalar/list transport options and SIP003 value types', async () => {
+  const details = [
+    { ...endpoint, type: 'vless', uuid, network: 'http', 'http-opts': { path: '/path', headers: { Host: 'front.example.com' } } },
+    { ...endpoint, type: 'trojan', password: 'synthetic-password', network: 'h2', 'h2-opts': { path: '/path', host: 'front.example.com' } },
+    { ...endpoint, type: 'vless', uuid, network: 'http' },
+    { ...endpoint, type: 'trojan', password: 'synthetic-password', network: 'h2' },
+    { ...endpoint, type: 'vless', uuid, network: 'http', 'http-opts': { path: '', headers: { Host: [] } } },
+    { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 'synthetic-password', plugin: 'v2ray-plugin',
+      'plugin-opts': { tls: true, mux: false, retries: 2 } },
+  ];
+  for (const detail of details) {
+    const link = toLink(detail, 'round-trip');
+    assert.ok(link, detail.type);
+    const parsed = parseURI(link);
+    assert.ok(parsed, detail.type);
+    assert.equal(await fingerprint(detail), await fingerprint(parsed.detail), detail.type);
+  }
+});
+
 for (const encoded of [false, true]) {
   test(`malformed nonempty subscription lines are reported (${encoded ? 'Base64' : 'plain'})`, () => {
     const content = '# comment\n\nss://YWVzLTEyOC1nY206cGFzcw==@example.com:443#valid\ntrojan:/broken\ngarbage';
@@ -446,6 +482,26 @@ test('single line length limit accepts exactly 256 KiB and rejects the next char
 
   const overLimit = atLimit + 'n';
   assert.throws(() => parsePayload(overLimit), new RegExp(`超过 ${MAX_IMPORT_LINE_LENGTH} 字符限制`));
+});
+
+test('sing-box and VMess JSON reject duplicate keys at every nesting level', () => {
+  const singbox = JSON.stringify({ outbounds: [{ type: 'trojan', server: 'edge.example.invalid', server_port: 443, password: 'pw', tls: { enabled: true } }] })
+    .replace('"server":"edge.example.invalid"', '"server":"edge.example.invalid","server":"shadow.example.invalid"');
+  assert.equal(parsePayload(singbox).nodes.length, 0);
+
+  const vmess = Buffer.from('{"add":"edge.example.invalid","port":443,"id":"synthetic-uuid","add":"shadow.example.invalid"}').toString('base64');
+  assert.equal(parseURI(`vmess://${vmess}`), null);
+  assert.equal(parsePayload(`vmess://${vmess}`).nodes.length, 0);
+});
+
+test('structured JSON rejects pathological nesting before parser expansion', () => {
+  const nested = '{"outbounds":[' + '[\n'.repeat(65) + ']\n'.repeat(65) + ']}';
+  assert.equal(parsePayload(nested).nodes.length, 0);
+});
+
+test('sing-box imports enforce the shared 5000-node limit', () => {
+  const outbound = { type: 'http', server: 'x', server_port: 1 };
+  assert.throws(() => parsePayload(JSON.stringify({ outbounds: Array.from({ length: 5001 }, () => outbound) })), /最多导入 5000 个节点/);
 });
 
 test('Clash YAML rejects the 5001st proxy before expanding aliases', () => {
