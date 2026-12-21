@@ -59,6 +59,12 @@
     root.setAttribute('aria-label', text('订阅快照日历', 'Subscription snapshot calendar'));
     body.appendChild(create('h2', text('订阅快照日历', 'Subscription snapshot calendar')));
     body.appendChild(create('p', text('北京时间（UTC+8）。仅展示最多 100 个已加载来源的最近同步、最近尝试和供应商声明到期日；不是完整历史或自动同步计划。空白日期不代表没有操作。尝试不等于失败，到期日不保证服务届时失效。', 'Beijing time (UTC+8). Shows only the latest sync, latest attempt and provider-reported expiry from up to 100 loaded sources. This is not complete history or an automatic sync schedule. Empty days do not prove inactivity. Attempts are not failures; expiry does not guarantee service termination.')));
+    if (!data.events.length) {
+      body.appendChild(create('p', data.sources
+        ? text('暂无可展示的有效快照事件。同步订阅后可查看已有快照；本工具不会发起同步。', 'No valid snapshot events. Sync subscriptions to see available snapshots; this tool does not start syncs.')
+        : text('暂无来源。添加并同步订阅后可查看已有快照；本工具不会发起同步。', 'No sources. Add and sync subscriptions to see available snapshots; this tool does not start syncs.')));
+      return data;
+    }
     const navigation = create('div', undefined, 'sub-calendar-navigation');
     for (const [delta, label] of [[-1, text('上个月', 'Previous month')], [1, text('下个月', 'Next month')]]) {
       const button = create('button', label, 'btn btn-ghost'); button.type = 'button'; button.disabled = Math.abs(monthOffset + delta) > 12;
@@ -71,8 +77,7 @@
     }
     const heading = create('strong', key); heading.setAttribute('role', 'status'); navigation.appendChild(heading); body.appendChild(navigation);
     body.appendChild(create('p', text('本月快照事件：', 'Snapshot events this month: ') + events.length + text(' · 来源：', ' · Sources: ') + data.sources));
-    if (!data.sources) body.appendChild(create('p', text('暂无来源。添加并同步订阅后可查看已有快照；本工具不会发起同步。', 'No sources. Add and sync subscriptions to see available snapshots; this tool does not start syncs.')));
-    else if (!events.length) body.appendChild(create('p', text('本月没有可展示的有效快照事件。可切换月份；未知日期不会补零或推断。', 'No valid snapshot events this month. Try another month; unknown dates are not inferred.')));
+    if (!events.length) body.appendChild(create('p', text('本月没有可展示的有效快照事件。可切换月份；未知日期不会补零或推断。', 'No valid snapshot events this month. Try another month; unknown dates are not inferred.')));
     const grid = create('div', undefined, 'sub-calendar-days'); grid.setAttribute('role', 'group'); grid.setAttribute('aria-label', text('选择日期查看事件', 'Select a date to inspect events'));
     for (const label of text('一 二 三 四 五 六 日', 'Mon Tue Wed Thu Fri Sat Sun').split(' ')) {
       const weekday = create('span', label, 'sub-calendar-weekday'); grid.appendChild(weekday);

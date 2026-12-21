@@ -26,9 +26,15 @@ function fixture(subs = [], updateSource) {
   const root = api.mount(new Element('main'));
   return { api, root, context, logout() { authorized = false; api.update(); } };
 }
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
 const DAY = 86400000, clock = Date.parse('2026-12-12T00:00:00Z');
 const iso = offset => new Date(clock - offset).toISOString();
 const complete = { last_sync: iso(0), traffic_updated: iso(0), node_count: 0, traffic: { total: 100, upload: 0, download: 0 } };
+const descendants = root => [root, ...root.children.flatMap(descendants)];
 
 test('missing and malformed evidence stays unrated without creation-time fallback', () => {
   const api = fixture().api;
@@ -122,4 +128,52 @@ test('render supports English, native disclosures and clears private snapshots o
   view.logout();
   assert.equal(view.root.hidden, true);
   assert.equal(view.root.textContent, '');
+});
+
+test('zero sources show only the empty-state message', () => {
+  const view = fixture();
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const nodes = descendants(view.root);
+  assert.match(view.root.textContent, /添加订阅并同步后/);
+  assert.equal(nodes.some(item => item.tag === 'button' || item.tag === 'input'), false);
+  assert.equal(nodes.some(item => ['panel-sub-health-batch', 'panel-sub-health-calendar', 'panel-sub-health-trend'].includes(item.className)), false);
+});
+
+test('current evidence does not render a fabricated seven-day trend or empty expiry calendar', () => {
+  const view = fixture([{ ...complete, id: 'one', name: 'Alpha' }], async () => {});
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const nodes = descendants(view.root);
+  assert.equal(nodes.some(item => item.className === 'panel-sub-health-trend'), false);
+  assert.equal(nodes.some(item => item.className === 'panel-sub-health-calendar'), false);
+  assert.doesNotMatch(view.root.textContent, /Seven-day evidence trend|近 7 天来源健康证据变化/);
+});
+
+test('a stale batch save cannot release or redraw a later account operation', async () => {
+  const oldRequest = deferred(), newRequest = deferred();
+  const old = fixture([{ ...complete, id: 'old', name: 'Old' }], () => oldRequest.promise);
+  const oldNodes = descendants(old.root);
+  const oldCheckbox = oldNodes.find(item => item.tag === 'input' && item.type === 'checkbox');
+  oldCheckbox.checked = true; oldCheckbox.handlers.change();
+  oldNodes.find(item => item.tag === 'input' && item.type === 'text').value = 'Old - ';
+  const oldApply = oldNodes.find(item => item.tag === 'button' && item.textContent.includes('应用批量'));
+  const staleSave = oldApply.handlers.click();
+
+  const newSources = [{ ...complete, id: 'new', name: 'New' }];
+  old.api.bind({ authorized: () => true, epoch: () => 2, getSubs: () => newSources, updateSource: () => newRequest.promise });
+  const newRoot = old.api.mount(new Element('main'));
+  const newNodes = descendants(newRoot);
+  const newCheckbox = newNodes.find(item => item.tag === 'input' && item.type === 'checkbox');
+  newCheckbox.checked = true; newCheckbox.handlers.change();
+  newNodes.find(item => item.tag === 'input' && item.type === 'text').value = 'New - ';
+  const newApply = newNodes.find(item => item.tag === 'button' && item.textContent.includes('应用批量'));
+  const currentSave = newApply.handlers.click();
+
+  oldRequest.resolve();
+  await staleSave;
+  assert.equal(newApply.disabled, true);
+  assert.equal(newRoot.textContent.includes('正在逐项保存'), true);
+
+  newRequest.resolve();
+  await currentSave;
+  assert.match(newRoot.textContent, /已逐项保存 1 个来源/);
 });

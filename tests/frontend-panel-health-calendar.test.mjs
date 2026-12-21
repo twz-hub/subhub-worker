@@ -47,6 +47,16 @@ test('health calendar bounds loaded nodes and retained entries, distinguishes un
   }
 });
 
+test('health calendar omits empty date controls and text tables without valid samples', () => {
+  for (const nodes of [[], [{ history: [] }], [{ history: [entry('invalid'), entry(new Date().toISOString(), 0, 'dns')] }]]) {
+    const api = fixture();
+    api.bind({ getNodes: () => nodes, authorized: () => true, epoch: () => 1 });
+    const root = api.mount(new Element('main'));
+    assert.match(root.textContent, /暂无窗口内有效历史/);
+    assert.equal(descendants(root).some(element => ['button', 'table', 'details'].includes(element.tag)), false);
+  }
+});
+
 test('health calendar is anonymous, keyboard accessible, and rejects stale day callbacks', () => {
   const api = fixture(); let authorized = true, epoch = 1;
   api.bind({ getNodes: () => [{ name: 'SECRET-NAME', server: 'PRIVATE-SERVER', history: [entry(new Date(Date.now() - 1000).toISOString(), 0)] }], authorized: () => authorized, epoch: () => epoch });

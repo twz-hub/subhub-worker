@@ -15,10 +15,11 @@ function section(source, startMarker, endMarker) {
   return source.slice(start, end);
 }
 
-function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000, setTimeout, clearTimeout } = {}) {
+function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000, setTimeout, clearTimeout, autoLoadScripts = true } = {}) {
   const listeners = new Map();
   const document = { body: { dataset: {}, attributes: {}, setAttribute(name, value) { this.attributes[name] = value; } }, activeElement: null };
   const appendedScripts = [];
+  const scripts = [];
   const makeElement = id => ({
     id, hidden: false, disabled: false, textContent: '', attributes: {}, dataset: {}, handlers: {}, isConnected: true,
     setAttribute(name, value) { this.attributes[name] = value; },
@@ -29,8 +30,8 @@ function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000,
   const elements = new Map(['panelTopbar', 'panelShell', 'authBootPanel', 'authBootTitle', 'authBootMessage', 'authBootElapsed',
     'authBootNetwork', 'authBootRetry'].map(id => [id, makeElement(id)]));
   document.getElementById = id => elements.get(id) || null;
-  document.createElement = tag => ({ tagName: tag.toUpperCase(), src: '', onload: null, onerror: null });
-  document.head = { appendChild(script) { appendedScripts.push(script.src); script.onload?.(); } };
+  document.createElement = tag => { const element = { tagName: tag.toUpperCase(), src: '', onload: null, onerror: null }; scripts.push(element); return element; };
+  document.head = { appendChild(script) { appendedScripts.push(script.src); if (autoLoadScripts) script.onload?.(); } };
   const browser = {
     addEventListener(type, handler) { listeners.set(type, handler); },
     removeEventListener(type) { listeners.delete(type); },
@@ -39,7 +40,7 @@ function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000,
     SubHubPanelApp: { init: onRetry } };
   runInNewContext(readinessSource, context);
   const controller = context.SubHubAuth;
-  return { controller, document, elements, listeners, appendedScripts };
+  return { controller, document, elements, listeners, appendedScripts, scripts };
 }
 
 function appFixture(response) {
@@ -90,6 +91,7 @@ test('the readiness gate exposes the shell only in the authenticated phase', asy
   assert.equal(elements.get('panelTopbar').hidden, true);
   assert.equal(elements.get('panelShell').hidden, true);
   assert.equal(elements.get('authBootPanel').hidden, false);
+  assert.equal(elements.get('authBootMessage').textContent, '正在安全检查登录状态…');
   assert.equal(elements.get('authBootPanel').attributes['aria-busy'], 'true');
 
   controller.unavailable();
@@ -236,6 +238,21 @@ test('startup reveals the shell only after /api/me confirms an authenticated ses
   assert.equal(unauthenticated.authMask.hidden, false);
   assert.equal(unauthenticated.elements.get('panelTopbar').hidden, true);
   assert.equal(unauthenticated.elements.get('panelShell').hidden, true);
+});
+
+test('an obsolete authenticated enhancement load cannot reopen a signed-out shell', async () => {
+  const view = readinessFixture({ autoLoadScripts: false });
+  const pending = view.controller.authenticated();
+  assert.equal(view.elements.get('panelShell').hidden, true);
+  assert.deepEqual(view.appendedScripts, ['/mobile-ux.js']);
+
+  view.controller.unauthenticated();
+  view.scripts[0].onload();
+
+  assert.equal(await pending, false);
+  assert.equal(view.controller.snapshot().phase, 'unauthenticated');
+  assert.equal(view.elements.get('panelTopbar').hidden, true);
+  assert.equal(view.elements.get('panelShell').hidden, true);
 });
 
 test('startup network errors offer explicit recheck instead of revealing a skeleton', async () => {

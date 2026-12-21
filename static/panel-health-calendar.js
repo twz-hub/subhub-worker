@@ -56,7 +56,10 @@
       'Last 28 Beijing dates; loaded nodes only (up to 5,000), with each node’s last 14 retained TCP observations. Skipped and future records are excluded. No Clash latency; not an inventory-wide SLA.'
     ), 'panel-health-calendar-note'));
     body.appendChild(create('p', text('范围：', 'Scope: ') + data.count + text(' 个节点 · 有效样本 ', ' nodes · Valid samples ') + data.samples));
-    if (!data.samples) body.appendChild(create('p', text('暂无窗口内有效历史；未知不等于 0% 可用。测活并刷新节点后再查看。', 'No valid history in this window. Unknown does not mean 0% availability. Run health checks and refresh nodes.')));
+    if (!data.samples) {
+      body.appendChild(create('p', text('暂无窗口内有效历史；未知不等于 0% 可用。测活并刷新节点后再查看。', 'No valid history in this window. Unknown does not mean 0% availability. Run health checks and refresh nodes.')));
+      return data;
+    }
     const grid = create('div', undefined, 'panel-health-calendar-grid');
     grid.setAttribute('role', 'group'); grid.setAttribute('aria-label', text('按日期查看 TCP 历史', 'TCP history by date'));
     const detail = create('p', text('选择日期查看样本。', 'Select a date to inspect samples.'));

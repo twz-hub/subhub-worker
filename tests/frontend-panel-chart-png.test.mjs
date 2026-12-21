@@ -39,6 +39,23 @@ test('mounted explicit action exports and clear/update restores usable controls'
   await findButton(root).click(); assert.equal(view.downloads.length, 2);
   authorized = false; view.api.update(); assert.equal(root.hidden, true);
 });
+test('empty or invalid charts hide unusable controls and restore them when evidence arrives', () => {
+  const view = fixture(); let charts = [];
+  view.api.bind({ authorized: () => true, epoch: () => 1, getCharts: () => charts });
+  const root = view.api.mount(view.document.createElement('main'));
+  const body = root.children[1], label = body.children[0], button = findButton(root);
+  assert.equal(root.hidden, false);
+  assert.equal(label.hidden, true);
+  assert.equal(button.hidden, true);
+  assert.match(body.children[2].textContent, /当前没有可导出的图表/);
+  charts = [{ svg }]; view.api.update();
+  assert.equal(label.hidden, false);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, false);
+  charts = [{ svg: 'invalid' }]; view.api.update();
+  assert.equal(label.hidden, true);
+  assert.equal(button.hidden, true);
+});
 test('invalid browser capabilities fail safely and revoke source URLs on image errors', async () => {
   const unsupported = fixture({ unsupported: true });
   assert.equal(await unsupported.api.download(svg, 'chart'), false);

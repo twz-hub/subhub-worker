@@ -49,12 +49,21 @@ test('projection stays anonymous and bounds sources without leaking names or raw
   assert.doesNotMatch(JSON.stringify(result), /SECRET|secret|https/);
 });
 
-test('empty states and bilingual rendering expose honest snapshot evidence and text equivalent', () => {
+test('empty states omit navigation and dates without any snapshot evidence', () => {
   const view = fixture();
   assert.match(view.root.textContent, /暂无来源/);
   view.context.SubHubI18n = { getLang: () => 'en' }; view.api.update();
   assert.match(view.root.textContent, /Subscription snapshot calendar/);
   assert.match(view.root.textContent, /not complete history/);
+  assert.match(view.root.textContent, /No sources/);
+  assert.equal(descendants(view.root).some(element => ['button', 'details'].includes(element.tag)), false);
+  const unknown = fixture([{}, { last_sync: 'invalid' }]);
+  assert.match(unknown.root.textContent, /暂无可展示的有效快照事件/);
+  assert.equal(descendants(unknown.root).some(element => ['button', 'details'].includes(element.tag)), false);
+});
+
+test('recorded snapshots retain date controls and an equivalent text list', () => {
+  const view = fixture([{ last_sync: new Date(Date.now() - 1000).toISOString() }]);
   assert.ok(descendants(view.root).some(element => element.tag === 'summary'));
   const buttons = descendants(view.root).filter(element => element.tag === 'button');
   assert.ok(buttons.some(element => element.attributes['aria-current'] === 'date'));
@@ -62,7 +71,7 @@ test('empty states and bilingual rendering expose honest snapshot evidence and t
 });
 
 test('month navigation is bounded and detached callbacks cannot alter new renders or sessions', () => {
-  const view = fixture();
+  const view = fixture([{ last_sync: new Date(Date.now() - 1000).toISOString() }]);
   const previous = descendants(view.root).find(element => element.tag === 'button' && element.textContent === '上个月');
   previous.handlers.click();
   const after = view.root.textContent;
@@ -76,7 +85,7 @@ test('month navigation is bounded and detached callbacks cannot alter new render
 });
 
 test('calendar aligns dates to Monday weeks and provides bounded keyboard date navigation', () => {
-  const view = fixture();
+  const view = fixture([{ last_sync: new Date(Date.now() - 1000).toISOString() }]);
   const grid = descendants(view.root).find(element => element.className === 'sub-calendar-days');
   assert.equal(grid.children.filter(element => element.className === 'sub-calendar-weekday').length, 7);
   const first = grid.children.find(element => element.tag === 'button');

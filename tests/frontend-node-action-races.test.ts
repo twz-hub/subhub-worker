@@ -45,9 +45,13 @@ function fixture(pauseSummary = false) {
     ${section('let setupRequired = false;', 'function renderAuthMode() {')}
     ${section('function post(path, body) {', 'function toast(')}
     ${section("$('#nodeList').addEventListener('click'", "$('#nodeList').addEventListener('change'")}
+    ${section('let detailNodeId = null;', 'async function openDetail(nodeId) {')}
+    ${section("$('#detailTogglePin').addEventListener", "\n$('#detailClose').addEventListener")}
     ${section("$('#btnTestSelected').addEventListener", '/* 排序 */')}
+    ${section("$('#btnWipe').addEventListener", '/* 备份恢复 */')}
     ${section('async function runTestAll() {', '/* ---------------- 导入 ---------------- */')}
     return { api, expire: showAuthMask, runTestAll, ensureCheckPolling, pollChecks,
+      setDetail(id) { detailNodeId = id; detailRequest++; }, closeDetail,
       get polling() { return checkPolling; }, get busy() { return !!checkPollBusy; } };
   })()`, {
     state, $: element, $$: () => [], window: {}, AbortSignal, document: { hidden: false },
@@ -121,12 +125,13 @@ test('bulk deletion posts the captured confirmed selection instead of a later se
   assert.deepEqual([...view.state.selected], ['different-node'], 'a later selection is preserved');
 });
 
-for (const kind of ['rename', 'delete', 'toggle', 'test', 'selected-test', 'visible-test', 'all-test', 'pin', 'clear'] as const) {
+for (const kind of ['rename', 'delete', 'toggle', 'test', 'selected-test', 'visible-test', 'all-test', 'pin', 'clear', 'wipe'] as const) {
   test(`${kind} completion cannot mutate another session after concurrent 401 cleanup`, async () => {
     const view = fixture();
     const pending = kind === 'all-test' ? view.actions.runTestAll() : kind === 'selected-test'
       ? view.click('#btnTestSelected') : kind === 'visible-test' ? view.click('#btnTestVisible')
-      : kind === 'pin' ? view.click('#btnPinSelected') : kind === 'clear' ? view.click('#btnClearAll') : view.row(kind);
+      : kind === 'pin' ? view.click('#btnPinSelected') : kind === 'clear' ? view.click('#btnClearAll')
+        : kind === 'wipe' ? view.click('#btnWipe') : view.row(kind);
     if (view.dialogs[0]) {
       view.dialogs[0].resolve(kind === 'rename' ? 'New node name' : true);
       await flush();
@@ -142,6 +147,60 @@ for (const kind of ['rename', 'delete', 'toggle', 'test', 'selected-test', 'visi
     assert.equal(view.actions.polling, false);
   });
 }
+
+test('detail pin rejects duplicate clicks while its captured request is pending', async () => {
+  const view = fixture();
+  view.actions.setDetail('node-a');
+  const first = view.click('#detailTogglePin');
+  const duplicate = view.click('#detailTogglePin');
+  await flush();
+  assert.equal(view.requests.length, 1);
+  assert.equal(view.requests[0].path, '/api/nodes/toggle-pin');
+  assert.equal(view.element('#detailTogglePin').disabled, true);
+  view.requests[0].complete(response(200, { pinned: true }));
+  await Promise.all([first, duplicate]);
+  assert.deepEqual(view.effects, ['nodes', 'preview']);
+});
+
+test('old detail pin completion cannot unlock or report over a newly opened detail', async () => {
+  const view = fixture();
+  view.actions.setDetail('node-a');
+  const older = view.click('#detailTogglePin');
+  await flush();
+  view.actions.closeDetail();
+  view.actions.setDetail('node-b');
+  const newer = view.click('#detailTogglePin');
+  await flush();
+  assert.equal(view.requests.length, 2);
+  view.requests[0].complete(response(200, { pinned: true }));
+  await older;
+  assert.equal(view.element('#detailTogglePin').disabled, true);
+  assert.deepEqual(view.messages, []);
+  assert.deepEqual(view.effects, []);
+  view.requests[1].complete(response(200, { pinned: false }));
+  await newer;
+  assert.deepEqual(view.effects, ['nodes', 'preview']);
+});
+
+test('detail pin completion from a previous account cannot affect the reauthenticated detail', async () => {
+  const view = fixture();
+  view.actions.setDetail('node-a');
+  const older = view.click('#detailTogglePin');
+  await flush();
+  view.actions.expire();
+  view.enterSession();
+  view.actions.setDetail('node-a');
+  const newer = view.click('#detailTogglePin');
+  await flush();
+  view.requests[0].complete(response(200, { pinned: true }));
+  await older;
+  assert.equal(view.element('#detailTogglePin').disabled, true);
+  assert.deepEqual(view.messages, []);
+  assert.deepEqual(view.effects, []);
+  view.requests[1].complete(response(200, { pinned: false }));
+  await newer;
+  assert.deepEqual(view.effects, ['nodes', 'preview']);
+});
 
 test('an old runtime poll cannot overwrite a new session or release its poll request', async () => {
   const view = fixture();

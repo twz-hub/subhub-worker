@@ -831,8 +831,7 @@ let summaryRequest = null;
 let summaryFetchedAt = 0;
 async function refreshSummary(showError) {
   if (!isAdmin()) return false;
-  // Navigation, startup and polling may request the same summary together.
-  // Share only requests belonging to the current authenticated account.
+  // Share same-account summary requests.
   if (summaryRequest && summaryRequest.epoch === authEpoch) return summaryRequest.promise;
   const request = { epoch: authEpoch, promise: null };
   const current = () => request.epoch === authEpoch && isAdmin();
@@ -1325,10 +1324,13 @@ function sortedNodes() {
 /* ---------------- 节点详情弹窗 ---------------- */
 let detailNodeId = null;
 let detailRequest = 0;
+let detailPinRequest = null;
 
 function closeDetail() {
   detailRequest++;
+  detailPinRequest = null;
   detailNodeId = null;
+  const pin = $('#detailTogglePin'); if (pin) pin.disabled = false;
   globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
   closeDialogFocus($('#detailMask'));
   $('#detailCopyJson').onclick = null;
@@ -1407,15 +1409,20 @@ $('#detailSaveGroup').addEventListener('click', async () => {
 });
 
 $('#detailTogglePin').addEventListener('click', async () => {
-  if (!detailNodeId) return;
+  if (!detailNodeId || !isAdmin() || detailPinRequest) return;
   const nodeId = detailNodeId, requestId = detailRequest, epoch = authEpoch;
+  const owner = detailPinRequest = {};
+  const button = $('#detailTogglePin');
+  button.disabled = true;
+  const current = () => detailPinRequest === owner && detailNodeId === nodeId && detailRequest === requestId && epoch === authEpoch && isAdmin();
   try {
     const d = await post('/api/nodes/toggle-pin', { id: nodeId });
-    if (epoch !== authEpoch) return;
+    if (!current()) return;
     toast(d.pinned ? '已置顶，该节点在分组内排最前' : '已取消置顶');
-    if (detailNodeId === nodeId && detailRequest === requestId) closeDetail();
+    closeDetail();
     loadNodes(); refreshPreview();
-  } catch (e) { if (epoch === authEpoch) toast(e.message, 'err'); }
+  } catch (e) { if (current()) toast(e.message, 'err'); }
+  finally { if (detailPinRequest === owner) { detailPinRequest = null; button.disabled = false; } }
 });
 
 $('#detailClose').addEventListener('click', closeDetail);
@@ -1895,7 +1902,7 @@ $('#btnDelSelected').addEventListener('click', async () => {
   } catch (err) { if (current()) toast(err.message, 'err'); }
 });
 
-$('#btnClearAll').addEventListener('click', async () => {
+async function clearAllNodes() {
   if (!isAdmin()) return;
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
@@ -1909,7 +1916,9 @@ $('#btnClearAll').addEventListener('click', async () => {
     state.selected.clear();
     loadNodes(true); loadCountries(); refreshSummary();
   } catch (err) { if (current()) toast(err.message, 'err'); }
-});
+}
+
+$('#btnClearAll').addEventListener('click', clearAllNodes);
 
 $('#btnTestVisible').addEventListener('click', async () => {
   if (!isAdmin()) return;
@@ -2044,8 +2053,7 @@ async function pollChecks() {
   const current = () => checkPollBusy === owner && owner.epoch === authEpoch && isAdmin();
   checkPollBusy = owner;
   try {
-    // Durable Object alarms execute the job in the cloud. The browser only
-    // reads its progress and can be closed without interrupting the job.
+    // The cloud job runs independently; browser only reads progress.
     const d = await api('/api/runtime');
     if (!current() || !checkPolling || checkPollBusy !== owner) return;
     renderRuntime(d.runtime);
@@ -3150,15 +3158,7 @@ $('#btnSaveSettings').addEventListener('click', async () => {
   }
 });
 
-$('#btnWipe').addEventListener('click', async () => {
-  const yes = await confirmModal('清空全部节点数据', '将删除全部节点（订阅源与密钥保留）。确定继续吗？', '全部删除');
-  if (!yes) return;
-  try {
-    const d = await post('/api/nodes/clear', {});
-    toast('已清空 ' + d.deleted + ' 个节点');
-    refreshSummary(); loadCountries();
-  } catch (e) { toast(e.message, 'err'); }
-});
+$('#btnWipe').addEventListener('click', clearAllNodes);
 
 /* 备份恢复 */
 let restoreRequest = null;
@@ -3180,8 +3180,7 @@ $('#restoreFile').addEventListener('change', async e => {
     const yes = await confirmModal('恢复备份',
       '将用「' + file.name + '」中的数据覆盖当前节点/密钥/订阅源/设置。确定继续吗？', '恢复');
     if (!current() || !yes) return;
-    // Upload the original bytes. Cloudflare validates/parses the backup within
-    // its bounded request-body path, so this remains usable on low-memory clients.
+    // Upload original bytes; server validates within its request limits.
     const d = await api('/api/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

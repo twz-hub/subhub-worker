@@ -3,7 +3,7 @@
 (() => {
   const DAY = 86400000;
   const MAX_DATE = 8640000000000000;
-  let dependencies = {}, root = null, body = null, selectedSources = new Set(), batchBusy = false, batchMessage = '';
+  let dependencies = {}, root = null, body = null, selectedSources = new Set(), batchBusy = false, batchMessage = '', batchGeneration = 0;
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
@@ -57,6 +57,7 @@
     'nodes-missing': ['节点数量缺失或无效', 'Node count missing or invalid'],
   };
   function clear() {
+    batchGeneration++;
     selectedSources.clear(); batchBusy = false; batchMessage = '';
     body?.replaceChildren();
     if (root) root.hidden = true;
@@ -77,31 +78,18 @@
     }
     calendar.appendChild(list); parent.appendChild(calendar);
   }
-  function renderTrend(subscriptions, parent) {
-    const section = create('section', undefined, 'panel-sub-health-trend');
-    const heading = create('h3', text('健康趋势与异常', 'Health trend and anomalies')); heading.id = 'subHealthTrendTitle'; section.setAttribute('aria-labelledby', heading.id); section.appendChild(heading);
-    const chart = create('div', undefined, 'panel-sub-health-trend-chart'); chart.setAttribute('role', 'img'); chart.setAttribute('aria-label', text('近 7 天来源健康证据变化', 'Seven-day evidence trend'));
-    const points = [];
-    for (let day = 6; day >= 0; day--) {
-      const values = subscriptions.map(item => {
-        const stamp = timestamp(item?.last_sync, Date.now()); if (stamp === null) return null;
-        const age = Math.max(0, (Date.now() - stamp) / DAY); return Math.max(0, 100 - Math.round(age * 12));
-      }).filter(value => value !== null);
-      points.push(values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null);
-    }
-    points.forEach((value, index) => {
-      const bar = create('button', undefined, 'panel-sub-health-trend-bar'); bar.type = 'button'; bar.style = {}; bar.style.height = (value === null ? 4 : Math.max(4, value)) + '%';
-      if (bar.dataset) bar.dataset.day = String(index); bar.setAttribute('aria-label', text('第 ' + (index + 1) + ' 天：' + (value === null ? '无数据' : value + ' 分'), 'Day ' + (index + 1) + ': ' + (value === null ? 'no data' : value + ' points')));
-      bar.addEventListener('click', () => { section.querySelectorAll?.('[aria-pressed="true"]')?.forEach(item => item.setAttribute('aria-pressed', 'false')); bar.setAttribute('aria-pressed', 'true'); detail.textContent = value === null ? text('该日没有有效证据。', 'No valid evidence for this day.') : text('该日平均证据分为 ' + value + '。', 'Average evidence score for this day: ' + value + '.'); });
-      chart.appendChild(bar);
-    });
-    section.appendChild(chart);
-    const detail = create('p', text('选择柱状图查看某日摘要。', 'Select a bar for a daily summary.'), 'panel-sub-health-trend-detail'); detail.setAttribute('role', 'status'); detail.setAttribute('aria-live', 'polite'); section.appendChild(detail);
+  function renderAnomalies(subscriptions, parent) {
     const anomalies = subscriptions.filter(item => item?.last_attempt && item?.last_sync && timestamp(item.last_attempt, Date.now()) > timestamp(item.last_sync, Date.now()));
-    if (anomalies.length) {
-      const drill = create('details', undefined, 'panel-sub-health-anomalies'); const summary = create('summary', text('异常下钻（' + anomalies.length + '）', 'Drill into anomalies (' + anomalies.length + ')')); drill.appendChild(summary);
-      const list = create('ul'); anomalies.slice(0, 20).forEach((item, index) => list.appendChild(create('li', text('来源 ' + (index + 1) + '：有较新尝试但同步结果未知。', 'Source ' + (index + 1) + ': newer attempt has no known sync result.')))); drill.appendChild(list); section.appendChild(drill);
-    }
+    if (!anomalies.length) return;
+    const section = create('section', undefined, 'panel-sub-health-anomalies');
+    const heading = create('h3', text('同步异常', 'Sync anomalies')); heading.id = 'subHealthAnomaliesTitle';
+    section.setAttribute('aria-labelledby', heading.id); section.appendChild(heading);
+    const drill = create('details');
+    const summary = create('summary', text('查看异常（' + anomalies.length + '）', 'View anomalies (' + anomalies.length + ')'));
+    drill.appendChild(summary);
+    const list = create('ul');
+    anomalies.slice(0, 20).forEach((item, index) => list.appendChild(create('li', text('来源 ' + (index + 1) + '：有较新尝试但同步结果未知。', 'Source ' + (index + 1) + ': newer attempt has no known sync result.'))));
+    drill.appendChild(list); section.appendChild(drill);
     parent.appendChild(section);
   }
   function renderScoreDrilldown(sources, cards) {
@@ -142,10 +130,15 @@
     root.hidden = false;
     body.replaceChildren();
     body.appendChild(create('h2', text('订阅证据评分卡', 'Subscription evidence scorecards')));
+    if (!data.total) {
+      body.appendChild(create('p', text('添加订阅并同步后，可查看证据评分。', 'Add and sync subscriptions to view evidence scores.')));
+      return data;
+    }
     body.appendChild(create('p', text('仅评估已加载元数据的完整性与新鲜度，不代表节点技术健康或连通率。同步占 60 分，配额证据占 25 分，节点数量占 15 分；48 小时与 7 天为证据窗口。无有效时间证据时不评分。', 'Scores describe completeness and freshness of loaded metadata, not node technical health or availability. Sync contributes 60 points, quota evidence 25, and node count 15; evidence windows are 48 hours and 7 days. No valid time evidence means unrated.'), 'panel-sub-health-note'));
     body.appendChild(create('p', text('已评分 ', 'Rated ') + data.rated + ' / ' + data.total + text(' · 平均 ', ' · Average ') + (data.average ?? '—')));
     const loadedSubs = dependencies.getSubs?.();
     const subscriptions = Array.isArray(loadedSubs) ? loadedSubs.slice(0, 100) : [];
+    const editableSubscriptions = subscriptions.filter(subscription => record(subscription) && typeof subscription.id === 'string' && subscription.id);
     const expiring = data.sources.filter(source => source.expiryDays !== null && source.expiryDays <= 14);
     if (expiring.length) {
       const reminders = create('section', undefined, 'panel-sub-health-reminders');
@@ -158,59 +151,68 @@
       }
       reminders.appendChild(reminderList); body.appendChild(reminders);
     }
-    const batch = create('section', undefined, 'panel-sub-health-batch');
-    const batchTitle = create('h3', text('批量编辑来源名称', 'Batch edit source names')); batchTitle.id = 'subBatchEditTitle';
-    batch.setAttribute('aria-labelledby', batchTitle.id); batch.appendChild(batchTitle);
-    batch.appendChild(create('p', text('选择来源并为名称添加统一前缀；逐项保存，部分失败会明确列出。', 'Select sources and add a shared name prefix; updates save individually and partial failures are reported.')));
-    const choices = create('div', undefined, 'panel-sub-health-batch-list');
-    subscriptions.forEach((subscription, index) => {
-      if (!record(subscription) || typeof subscription.id !== 'string' || !subscription.id) return;
-      const label = create('label', undefined, 'panel-sub-health-batch-choice');
-      const checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = selectedSources.has(subscription.id);
-      checkbox.disabled = batchBusy || typeof dependencies.updateSource !== 'function';
-      checkbox.setAttribute('aria-label', text('选择来源：', 'Select source: ') + String(subscription.name || text('未命名来源', 'Unnamed source')));
-      checkbox.addEventListener('change', () => {
-        if (checkbox.checked) selectedSources.add(subscription.id); else selectedSources.delete(subscription.id);
-        apply.disabled = batchBusy || !selectedSources.size || typeof dependencies.updateSource !== 'function';
+    if (editableSubscriptions.length && typeof dependencies.updateSource === 'function') {
+      const batch = create('section', undefined, 'panel-sub-health-batch');
+      const batchTitle = create('h3', text('批量编辑来源名称', 'Batch edit source names')); batchTitle.id = 'subBatchEditTitle';
+      batch.setAttribute('aria-labelledby', batchTitle.id); batch.appendChild(batchTitle);
+      batch.appendChild(create('p', text('选择来源并为名称添加统一前缀；逐项保存，部分失败会明确列出。', 'Select sources and add a shared name prefix; updates save individually and partial failures are reported.')));
+      const choices = create('div', undefined, 'panel-sub-health-batch-list');
+      editableSubscriptions.forEach(subscription => {
+        const label = create('label', undefined, 'panel-sub-health-batch-choice');
+        const checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = selectedSources.has(subscription.id);
+        checkbox.disabled = batchBusy || typeof dependencies.updateSource !== 'function';
+        checkbox.setAttribute('aria-label', text('选择来源：', 'Select source: ') + String(subscription.name || text('未命名来源', 'Unnamed source')));
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) selectedSources.add(subscription.id); else selectedSources.delete(subscription.id);
+          apply.disabled = batchBusy || !selectedSources.size || typeof dependencies.updateSource !== 'function';
+        });
+        label.appendChild(checkbox);
+        label.appendChild(create('span', String(subscription.name || text('未命名来源 ', 'Unnamed source '))));
+        choices.appendChild(label);
       });
-      label.appendChild(checkbox);
-      label.appendChild(create('span', String(subscription.name || text('未命名来源 ', 'Unnamed source '))));
-      choices.appendChild(label);
-    });
-    batch.appendChild(choices);
-    const prefixLabel = create('label', text('统一前缀', 'Shared prefix'), 'panel-sub-health-batch-prefix');
-    const prefix = create('input'); prefix.type = 'text'; prefix.maxLength = 40; prefix.autocomplete = 'off'; prefix.placeholder = text('例如：工作-', 'e.g. Work - ');
-    prefix.setAttribute('aria-label', text('批量名称前缀', 'Batch name prefix'));
-    prefix.disabled = batchBusy || typeof dependencies.updateSource !== 'function'; prefixLabel.appendChild(prefix); batch.appendChild(prefixLabel);
-    const apply = create('button', text('应用批量名称编辑', 'Apply batch name edit'), 'btn btn-primary'); apply.type = 'button';
-    apply.disabled = batchBusy || !selectedSources.size || typeof dependencies.updateSource !== 'function';
-    const batchStatus = create('p', batchMessage, 'panel-sub-health-batch-status'); batchStatus.setAttribute('role', 'status'); batchStatus.setAttribute('aria-live', 'polite'); batchStatus.tabIndex = -1;
-    apply.addEventListener('click', async () => {
-      const owner = dependencies.epoch?.();
-      const prefixValue = String(prefix.value || '').slice(0, 40);
-      const targets = subscriptions.filter(item => selectedSources.has(item?.id));
-      if (!prefixValue.trim() || !targets.length || batchBusy || typeof dependencies.updateSource !== 'function') {
-        batchMessage = batchStatus.textContent = text('请输入名称前缀并选择至少一个来源。', 'Enter a prefix and select at least one source.'); return;
-      }
-      batchBusy = true; apply.disabled = true; batchMessage = batchStatus.textContent = text('正在逐项保存…', 'Saving each source…');
-      const results = [];
-      for (const item of targets) {
-        if (dependencies.authorized?.() !== true || owner !== dependencies.epoch?.()) break;
-        try { await dependencies.updateSource(item.id, { name: (prefixValue + String(item.name || '')).slice(0, 120) }); results.push(true); }
-        catch { results.push(false); }
-      }
-      batchBusy = false;
-      const saved = results.filter(Boolean).length, failed = results.length - saved;
-      batchMessage = batchStatus.textContent = failed
-        ? text('已保存 ', 'Saved ') + saved + text(' 项；', ' items; ') + failed + text(' 项失败。失败项保留原值，可重新选择重试。', ' failed. Failed items keep their previous values and can be retried.')
-        : text('已逐项保存 ', 'Saved ') + saved + text(' 个来源。', ' sources individually.');
-      if (saved) { selectedSources.clear(); dependencies.onBatchUpdated?.(); }
-      update();
-      body.querySelector?.('.panel-sub-health-batch-status')?.focus?.();
-    });
-    batch.appendChild(apply); batch.appendChild(batchStatus);
-    body.appendChild(batch);
-    if (!data.total) body.appendChild(create('p', text('添加订阅并同步后，可查看证据评分。', 'Add and sync subscriptions to view evidence scores.')));
+      batch.appendChild(choices);
+      const prefixLabel = create('label', text('统一前缀', 'Shared prefix'), 'panel-sub-health-batch-prefix');
+      const prefix = create('input'); prefix.type = 'text'; prefix.maxLength = 40; prefix.autocomplete = 'off'; prefix.placeholder = text('例如：工作-', 'e.g. Work - ');
+      prefix.setAttribute('aria-label', text('批量名称前缀', 'Batch name prefix'));
+      prefix.disabled = batchBusy || typeof dependencies.updateSource !== 'function'; prefixLabel.appendChild(prefix); batch.appendChild(prefixLabel);
+      const apply = create('button', text('应用批量名称编辑', 'Apply batch name edit'), 'btn btn-primary'); apply.type = 'button';
+      apply.disabled = batchBusy || !selectedSources.size || typeof dependencies.updateSource !== 'function';
+      const batchStatus = create('p', batchMessage, 'panel-sub-health-batch-status'); batchStatus.setAttribute('role', 'status'); batchStatus.setAttribute('aria-live', 'polite'); batchStatus.tabIndex = -1;
+      apply.addEventListener('click', async () => {
+        const prefixValue = String(prefix.value || '').slice(0, 40);
+        const targets = subscriptions.filter(item => selectedSources.has(item?.id));
+        if (!prefixValue.trim() || !targets.length || batchBusy || typeof dependencies.updateSource !== 'function') {
+          batchMessage = batchStatus.textContent = text('请输入名称前缀并选择至少一个来源。', 'Enter a prefix and select at least one source.'); return;
+        }
+        const owner = dependencies.epoch?.();
+        const generation = ++batchGeneration;
+        const current = () => generation === batchGeneration && dependencies.authorized?.() === true && owner === dependencies.epoch?.();
+        batchBusy = true; apply.disabled = true; batchMessage = batchStatus.textContent = text('正在逐项保存…', 'Saving each source…');
+        const results = [];
+        for (const item of targets) {
+          if (!current()) return;
+          try {
+            await dependencies.updateSource(item.id, { name: (prefixValue + String(item.name || '')).slice(0, 120) });
+            if (!current()) return;
+            results.push(true);
+          } catch {
+            if (!current()) return;
+            results.push(false);
+          }
+        }
+        if (!current()) return;
+        batchBusy = false;
+        const saved = results.filter(Boolean).length, failed = results.length - saved;
+        batchMessage = batchStatus.textContent = failed
+          ? text('已保存 ', 'Saved ') + saved + text(' 项；', ' items; ') + failed + text(' 项失败。失败项保留原值，可重新选择重试。', ' failed. Failed items keep their previous values and can be retried.')
+          : text('已逐项保存 ', 'Saved ') + saved + text(' 个来源。', ' sources individually.');
+        if (saved) { selectedSources.clear(); void Promise.resolve(dependencies.onBatchUpdated?.()).catch(() => {}); }
+        update();
+        body.querySelector?.('.panel-sub-health-batch-status')?.focus?.();
+      });
+      batch.appendChild(apply); batch.appendChild(batchStatus);
+      body.appendChild(batch);
+    }
     const cards = create('div', undefined, 'panel-sub-health-cards');
     for (const source of data.sources) {
       const card = create('article', undefined, 'panel-sub-health-card');
@@ -233,8 +235,8 @@
     }
     body.appendChild(cards);
     body.appendChild(renderScoreDrilldown(data.sources, cards));
-    renderExpiryCalendar(data.sources, body);
-    renderTrend(subscriptions, body);
+    if (data.sources.some(source => source.expiryDays !== null && source.expiryDays >= 0 && source.expiryDays <= 14)) renderExpiryCalendar(data.sources, body);
+    renderAnomalies(subscriptions, body);
     const trend = create('a', text('查看健康趋势', 'View health trends'), 'btn btn-ghost panel-sub-health-trend-link');
     trend.href = '#healthTrendsMount';
     body.appendChild(trend);

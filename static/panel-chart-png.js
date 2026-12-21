@@ -144,6 +144,7 @@
     const items = charts(); select.replaceChildren();
     items.forEach((item, index) => { const option = create('option', item.label); option.value = String(index); select.appendChild(option); });
     select.value = '0';
+    select.parentNode.hidden = button.hidden = !items.length;
     button.disabled = !items.length; root.hidden = false;
     status.textContent = items.length ? text('仅导出图表本身为 PNG，不包含周边说明；选择后手动导出。', 'Exports chart graphics only as PNG; surrounding notes are not included. Choose a chart and export manually.') : text('当前没有可导出的图表。', 'No exportable charts are available.');
     return items;

@@ -27,6 +27,7 @@
     const schedule = options.setTimeout || root.setTimeout?.bind(root);
     const cancel = options.clearTimeout || root.clearTimeout?.bind(root);
     let phase = null;
+    let phaseGeneration = 0;
     let online = root.navigator?.onLine !== false;
     let retryPending = false;
     let retryGeneration = 0;
@@ -49,7 +50,7 @@
     function checkMessage() {
       return retryCount
         ? `手动重查（${retryCount} 次）；不会重发密码。`
-        : phases.checking.message;
+        : phases.checking[1];
     }
 
     function beginCheck() {
@@ -103,6 +104,7 @@
 
     function setPhase(next) {
       if (disposed) return false;
+      phaseGeneration++;
       if (phase === 'checking' && next !== 'checking') finishCheck(next);
       if (next === 'checking' && phase !== 'checking') beginCheck();
       phase = next;
@@ -174,9 +176,9 @@
       },
       unauthenticated: () => setPhase('unauthenticated'),
       async authenticated() {
-        topbar.hidden = false;
-        shell.hidden = false;
+        const generation = ++phaseGeneration;
         await loadMobileEnhancements();
+        if (disposed || generation !== phaseGeneration) return false;
         return setPhase('authenticated');
       },
       ready() { return this.authenticated(); },
@@ -184,6 +186,7 @@
       snapshot: () => Object.freeze({ phase, online, retryPending }),
       dispose() {
         disposed = true;
+        phaseGeneration++;
         clearSlowCheck();
         retryButton.removeEventListener?.('click', handleRetry);
         eventTarget.removeEventListener?.('online', handleOnline);
