@@ -478,7 +478,11 @@ export class StagedSync {
         if (job.contentHash && job.contentHash !== bodyHash) throw new StagedSyncStorageCorruptionError();
         if (!job.contentHash) job.contentHash = bodyHash;
         const sub = await env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(job.sourceId).first<Record<string, any>>();
-        if (!sub) { await this.finish(job, 'failed', 'STAGED_SYNC_SOURCE_MISSING'); return { active: false, nextAt: null, changed: false }; }
+        if (!sub) {
+          env.CLOUD?.recordSourceSync?.(job.sourceId, 'sync_failed');
+          await this.finish(job, 'failed', 'STAGED_SYNC_SOURCE_MISSING');
+          return { active: false, nextAt: null, changed: false };
+        }
         if (str(sub.content_hash) === job.contentHash) {
           const members = parseJSON<unknown>(sub.node_ids, []);
           job.result = { added: 0, removed: 0, skipped: Array.isArray(members) ? members.length : 0, unchanged: true };
@@ -530,7 +534,11 @@ export class StagedSync {
         const budget = env.CLOUD?.syncWriteBudget?.();
         const estimate = Math.max(1000, job.total * 8) + 64;
         if (budget && estimate > budget.remaining) {
-          if (estimate > budget.limit) { await this.finish(job, 'failed', 'STAGED_SYNC_OVERSIZED'); return { active: false, nextAt: null, changed: false }; }
+          if (estimate > budget.limit) {
+            env.CLOUD?.recordSourceSync?.(job.sourceId, 'sync_failed');
+            await this.finish(job, 'failed', 'STAGED_SYNC_OVERSIZED');
+            return { active: false, nextAt: null, changed: false };
+          }
           job.nextAt = nextUtcDay(nowMs);
           await this.storage.put({ [JOB_KEY]: job });
           return { active: true, nextAt: job.nextAt, changed: false };

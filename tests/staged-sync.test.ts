@@ -59,7 +59,7 @@ function fixture(context: { after(work: () => void): void }) {
       execute };
     return statement;
   };
-  let remaining = 45000, time = Date.parse('2026-12-12T12:00:00Z');
+  let remaining = 45000, limit = 45000, time = Date.parse('2026-12-12T12:00:00Z');
   const observed: string[] = [];
   const env = { DB: { prepare, async batch(statements: Array<{ execute(): any }>) {
     sqlite.exec('BEGIN');
@@ -67,14 +67,14 @@ function fixture(context: { after(work: () => void): void }) {
     catch (error) { sqlite.exec('ROLLBACK'); throw error; }
   } }, REMOTE_HTTP_ENABLED: 'false', CLOUD: { dataWriteSerialized: true,
     memo: async (_key: string, _ttl: number, work: () => Promise<unknown>) => work(),
-    syncWriteBudget: () => ({ remaining, limit: 45000 }), recordSourceSync: (_id: string, outcome: string) => observed.push(outcome),
+    syncWriteBudget: () => ({ remaining, limit }), recordSourceSync: (_id: string, outcome: string) => observed.push(outcome),
   } } as unknown as Env;
   const storage = new StageStorage(), clock = () => time;
   const engine = () => new StagedSync(storage, clock);
   const sub = () => sqlite.prepare('SELECT * FROM subscriptions WHERE id=?').get('source')!;
   const advance = async () => { time += 1000; return engine().advance(env); };
   return { sqlite, mutations, env, storage, engine, sub, advance, observed,
-    setBudget: (value: number) => { remaining = value; }, setTime: (value: number) => { time = value; }, clock };
+    setBudget: (value: number, maximum = 45000) => { remaining = value; limit = maximum; }, setTime: (value: number) => { time = value; }, clock };
 }
 const links = (count: number) => Array.from({ length: count }, (_, index) => `trojan://private-password@node-${index}.example.com:443#node-${index}`).join('\n');
 
@@ -359,6 +359,24 @@ test('failed final D1 batch rolls back source hash, membership and nodes togethe
   assert.equal(view.sub().content_hash, null);
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM nodes').get()!.count, 0);
   assert.doesNotMatch(JSON.stringify(await view.engine().status()), /PRIVATE_DATABASE_ERROR/);
+});
+
+test('staged missing-source and oversized failures enter sync attempt history as fixed failures', async context => {
+  const missing = fixture(context);
+  await missing.engine().enqueue(missing.sub(), links(1));
+  missing.sqlite.prepare('DELETE FROM subscriptions WHERE id=?').run('source');
+  await missing.advance();
+  assert.deepEqual(missing.observed, ['sync_failed']);
+  assert.equal((await missing.engine().status()).job?.error, 'STAGED_SYNC_SOURCE_MISSING');
+
+  const oversized = fixture(context);
+  await oversized.engine().enqueue(oversized.sub(), links(1));
+  await oversized.advance();
+  await oversized.advance();
+  oversized.setBudget(0, 1000);
+  await oversized.advance();
+  assert.deepEqual(oversized.observed, ['sync_failed']);
+  assert.equal((await oversized.engine().status()).job?.error, 'STAGED_SYNC_OVERSIZED');
 });
 
 test('terminal history is redacted, durable across replacement, and cursor pages remain stable', async context => {

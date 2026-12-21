@@ -405,6 +405,8 @@
 | POST | /api/subs/preflight | admin | 手动正文预检 |
 | POST | /api/subs/sync/preview | admin | 预览已保存来源同步差异 |
 | POST | /api/subs/sync | admin | 正文/受开关保护的远程同步 |
+| GET | /api/subs/sync/history | admin | 查询普通与分片同步尝试历史 |
+| GET | /api/subs/sync/history/export | admin | 导出脱敏订阅同步尝试历史 |
 | GET | /api/subs/changes | admin | 查询协调器保留的来源正文变更通知 |
 | GET | /api/subs/sync/staged | admin | 分片正文同步状态 |
 | GET | /api/subs/sync/staged/history | admin | 查询脱敏分片同步终态历史 |
@@ -476,6 +478,10 @@
 `GET /api/subs/sync/staged/history?limit=20&beforeId=<job-id>&sourceId=<source-id>` 按终态写入顺序倒序分页，`limit` 为 1–32，默认 20；`sourceId` 可选且只接受来源 ID 字符集，筛选后再应用 `beforeId` 排他游标，游标不属于筛选来源或已被淘汰时返回 409。未带 `sourceId` 的旧请求形状保持兼容。最近 32 条完成、失败、取消或过期任务以版本化摘要保留；淘汰旧记录后 `partial` 为 `true`。摘要仅含任务/来源 ID、终态、时间、已处理/总数、固定失败码和结果计数，不含正文、节点、订阅 URL、流量头或凭证。缺失历史状态表示空历史；历史结构损坏时返回 503，不会在查询或新任务入队时覆盖。
 
 `GET /api/subs/sync/staged/history/export?format=json|ndjson|csv&limit=32&beforeId=<job-id>&sourceId=<source-id>` 导出同一筛选和游标语义的脱敏历史页，默认 `format=json`、`limit=20`。JSON 含 `version/scope/generatedAt/partial/total/filters/entries/nextBeforeId`；NDJSON 首行为 `type=summary`，后续为 `type=history`；CSV 使用 UTF-8、CRLF 和固定列。导出最多 32 条、最多 128 KiB；端点受 recovery 类 60 秒固定窗口限制，每个管理员 30 次、全局 120 次。`/api` 与 `/api/v1` 别名共享配额，限流响应带 `Retry-After`。响应附 `X-Subhub-Staged-Sync-History-SHA256`、`X-Subhub-Staged-Sync-History-Bytes`、`X-Subhub-Staged-Sync-History-Partial` 和 `X-Subhub-Staged-Sync-History-Total`，只读不改变任务或历史。管理员请求将固定动作 `GET /api/subs/sync/staged/history/export` 与 HTTP 状态写入审计；包括 admission 阶段的 429，但不记录查询参数、导出正文或密钥。所有格式仅含固定终态摘要，不含正文、节点、订阅 URL、流量头、密钥或检查点哈希；损坏状态返回 503，失效游标返回 409。
+
+普通与自动来源同步（包括分片任务最终提交）另由 `GET /api/subs/sync/history?sourceId=<source-id>&outcome=changed|unchanged|parse_failed|fetch_failed|quota_limited|sync_failed&from=<UTC-ms>&through=<UTC-ms>&beforeId=<sequence>&limit=32` 记录每次已完成尝试；`sourceId`、`outcome`、时间筛选和游标均可选，`limit` 为 1–64，默认 32。记录追加时序号单调递增，按序号倒序返回；游标必须仍在当前筛选匹配集内，否则返回 409。状态最多保留 256 条/96 KiB，超出后淘汰最旧前缀并标为 `partial`。JSON 字段为 `version/scope/generatedAt/sequence/partial/coverage/total/filters/entries/nextBeforeId`，事件仅含序号、opaque 来源 ID、固定结果码、UTC 毫秒时间及可选的固定变更计数。旧累计观测在本账本启用前无法还原，`coverage=legacy_observations_not_reconstructed` 会持续明确该缺口；否则为 `since_history_enabled`。历史与累计来源统计分开保存，删源不清除此历史。损坏或超限状态返回 503，并保留原值且阻止后续覆盖。
+
+`GET /api/subs/sync/history/export?format=json|ndjson|csv` 使用同一查询参数和投影；NDJSON 首行 `type=summary`，后续为 `type=sync`，CSV 为 UTF-8/CRLF 固定列且防表格公式注入。导出最多 64 项/96 KiB，响应附 `X-Subhub-Source-Sync-History-SHA256`、`-Bytes`、`-Partial`、`-Total`。导出采用 recovery 类 60 秒固定窗口限流（每管理员 30 次、全局 120 次），两个 API 版本别名共用配额；固定审计只保存动作与状态，包含 admission 429，不记录游标、过滤值或导出内容。事件不含来源 URL、订阅正文、节点详情、流量头、令牌、密码或错误文本。
 
 管理员 `POST /api/subs/sync/preview` 接受 `{ "id":"source-id", "value":"<subscription body>", "subscription_userinfo":"<optional header>" }`，不访问来源 URL、不改变订阅/节点业务状态，使用正式同步相同的解析、预检、共享关系、节点合并策略与容量规划返回 `scope=saved_subscription_sync_preview`；固定管理员审计和限流准入元数据仍可能写入协调器。响应 `action` 为 `apply|unchanged|retain-last-good`，`expectedFingerprint` 是固定 64 位小写 SHA-256，不是签名或授权令牌；`action=apply` 时绑定来源状态、输入正文/流量头摘要、节点库存/关联及有效同步策略，两个 no-op action 绑定输入及来源/预检状态。`summary` 精确给出新增、删除、重命名、保留、关联、解除关联、跳过和名称冲突计数；同名身份冲突仅用稳定位置和原因码说明。各差异列表含 `total/items/truncated`，每类最多 100 项；最多 5,000 个节点和 100 个来源，每份来源关联不超过 128 KiB。投影可返回节点 ID/名称/类型以及更名前后名称，不返回来源 URL、正文、节点连接详情、凭据或原始流量头。`preflight` 仅返回固定决策/原因码和计数；空/损坏来源关联或超过库存上限 fail-closed。
 

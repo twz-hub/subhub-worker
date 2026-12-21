@@ -16,6 +16,7 @@ import type { BackupComparisonEvidenceFormat, BackupComparisonEvidenceQuery, app
 import type { applyScoreSnapshotRetention, captureScoreSnapshots, previewScoreSnapshotRetention, scoreSnapshotReport } from './score-explanations';
 import type { DeviceSession, DeviceSessionView } from './device-sessions';
 import type { StagedSync, StagedSyncHistoryExportQuery, StagedSyncHistoryQuery } from './staged-sync';
+import type { SourceSyncHistoryExportQuery, SourceSyncHistoryQuery } from './source-sync-history';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
@@ -598,6 +599,8 @@ export interface CloudRuntime {
   invalidate(key?: string): void;
   status(settings: Settings): Record<string, unknown>;
   recordSourceSync?(id: string, outcome: SourceSyncOutcome, counts?: SourceChangeCounts): void;
+  sourceSyncHistory?(query: SourceSyncHistoryQuery): ReturnType<typeof import('./source-sync-history').querySourceSyncHistory>;
+  sourceSyncHistoryExport?(query: SourceSyncHistoryExportQuery): ReturnType<typeof import('./source-sync-history').sourceSyncHistoryDownload>;
   sourceChanges?(): SourceChangeNotice[];
   probeDecisions?(): ProbeFairness['recent'];
   probeFairnessAudit?(): ReturnType<typeof probeFairnessAudit>;

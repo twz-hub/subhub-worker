@@ -89,6 +89,8 @@ import { validateAuditAlertPolicy } from './audit-alerts';
 import type { AuditAlertCode } from './audit-alerts';
 import { parseStagedSyncHistoryExportQuery, parseStagedSyncHistoryQuery,
   StagedSyncHistoryCursorError, StagedSyncStorageCorruptionError } from './staged-sync';
+import { parseSourceSyncHistoryExportQuery, parseSourceSyncHistoryQuery, SourceSyncHistoryCursorError,
+  SourceSyncHistoryStorageCorruptionError } from './source-sync-history';
 import { parseAuditRetentionHistoryExportQuery, parseAuditRetentionHistoryQuery } from './audit-retention-history';
 import { parseAuditExportTemplateAuditQuery } from './audit-export-template-audit';
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
@@ -2189,6 +2191,31 @@ const routes: Record<string, Handler> = {
     } catch (error) {
       if (error instanceof StagedSyncHistoryCursorError) return fail(error.message, 409);
       if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/subs/sync/history': async ctx => {
+    if (!ctx.env.CLOUD?.sourceSyncHistory) return fail('订阅同步历史需要云端协调器', 503);
+    try { return ok(ctx.env.CLOUD.sourceSyncHistory(parseSourceSyncHistoryQuery(ctx.url.searchParams))); }
+    catch (error) {
+      if (error instanceof SourceSyncHistoryCursorError) return fail(error.message, 409);
+      if (error instanceof SourceSyncHistoryStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/subs/sync/history/export': async ctx => {
+    if (!ctx.env.CLOUD?.sourceSyncHistoryExport) return fail('订阅同步历史导出需要云端协调器', 503);
+    try {
+      const result = ctx.env.CLOUD.sourceSyncHistoryExport(parseSourceSyncHistoryExportQuery(ctx.url.searchParams));
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Source-Sync-History-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Source-Sync-History-Bytes', String(textEncoder.encode(result.text).byteLength));
+      response.headers.set('X-Subhub-Source-Sync-History-Partial', String(result.partial));
+      response.headers.set('X-Subhub-Source-Sync-History-Total', String(result.total));
+      return response;
+    } catch (error) {
+      if (error instanceof SourceSyncHistoryCursorError) return fail(error.message, 409);
+      if (error instanceof SourceSyncHistoryStorageCorruptionError) return fail(error.message, 503);
       throw error;
     }
   },

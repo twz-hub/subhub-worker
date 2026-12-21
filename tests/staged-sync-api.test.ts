@@ -1586,6 +1586,110 @@ test('history export quota is shared by v1 aliases and its denial is auditable',
   assert.doesNotMatch(JSON.stringify(entries), /format=csv|query|PRIVATE|staged-sync-history/);
 });
 
+test('source sync history covers ordinary and staged attempts, persists across restart, and exports one redacted projection', async context => {
+  const view = fixture(context), path = '/api/subs/sync/history';
+  assert.equal((await view.call(path, undefined, null)).status, 401);
+  assert.equal((await view.call(path, undefined, 'reader')).status, 403);
+  assert.equal((await view.call('/api/subs/sync/history/export', undefined, 'reader')).status, 403);
+  const body = links(1);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: body })).status, 200);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: body })).status, 200);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: 'not a subscription URI' })).status, 400);
+  assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: links(2) })).status, 200);
+  for (let attempt = 0; (await view.status()).active && attempt < 10; attempt++) await view.step();
+  assert.equal((await view.status()).active, false);
+  view.restart();
+
+  const pageResponse = await view.call('/api/v1/subs/sync/history?sourceId=source&limit=1');
+  assert.equal(pageResponse.status, 200);
+  const page = await pageResponse.json() as any;
+  assert.deepEqual(page.entries.map((entry: any) => entry.outcome), ['changed']);
+  assert.equal(page.entries[0].id, 4);
+  assert.equal(page.nextBeforeId, 4);
+  const earlier = await view.call('/api/subs/sync/history?sourceId=source&limit=3&beforeId=4');
+  assert.deepEqual(((await earlier.json()) as any).entries.map((entry: any) => entry.outcome), ['parse_failed', 'unchanged', 'changed']);
+  assert.equal((await view.call('/api/subs/sync/history?sourceId=other&beforeId=4')).status, 409);
+  assert.equal((await view.call('/api/subs/sync/history?sourceId=bad%2Fid')).status, 400);
+  assert.equal((await view.call('/api/subs/sync/history?outcome=unknown')).status, 400);
+
+  const downloads = await Promise.all(['json', 'ndjson', 'csv'].map(format => view.call(
+    `/api/subs/sync/history/export?format=${format}&sourceId=source&limit=10`)));
+  assert.deepEqual(downloads.map(response => response.status), [200, 200, 200]);
+  const texts = await Promise.all(downloads.map(response => response.text()));
+  assert.equal(JSON.parse(texts[0]).entries.length, 4);
+  assert.deepEqual(texts[1].trim().split('\n').map(line => JSON.parse(line).type), ['summary', 'sync', 'sync', 'sync', 'sync']);
+  assert.match(texts[2], /"recordType","version","scope"/);
+  assert.doesNotMatch(texts.join('\n'), /PRIVATE_PASSWORD|PRIVATE_SOURCE|PRIVATE_URL|node-0\.example/);
+  for (const response of downloads) {
+    assert.match(response.headers.get('X-Subhub-Source-Sync-History-SHA256') || '', /^[a-f0-9]{64}$/);
+    assert.ok(Number(response.headers.get('X-Subhub-Source-Sync-History-Bytes')) > 0);
+    assert.equal(response.headers.get('X-Subhub-Source-Sync-History-Total'), '4');
+    assert.equal(response.headers.get('X-Subhub-Source-Sync-History-Partial'), 'false');
+  }
+  assert.equal((await view.call('/api/subs/delete', { id: 'source' })).status, 200);
+  assert.equal(((await (await view.call('/api/subs/sync/history?sourceId=source')).json() as any).entries.length), 4);
+});
+
+test('source sync history corruption returns 503 without replacing its retained value and export audits fixed statuses', async context => {
+  const view = fixture(context), key = 'source-sync-history', path = '/api/subs/sync/history/export';
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  assert.equal((await view.call(path + '?beforeId=99')).status, 409);
+  await view.waitForAudit();
+  const corrupt = { version: 9, sequence: 4, truncated: false, legacyCoverageUnknown: false, entries: [] };
+  view.stored.set(key, corrupt);
+  view.restart();
+  assert.equal((await view.call(path)).status, 503);
+  assert.equal((await view.call(path + '?format=xml')).status, 400);
+  assert.deepEqual(view.stored.get(key), corrupt);
+  await view.waitForAudit();
+  const entries = (view.stored.get('audit-log') as any).entries.filter((item: any) => item.action === `GET ${path}`);
+  assert.deepEqual(entries.map((item: any) => item.status), [409, 503, 400]);
+  assert.doesNotMatch(JSON.stringify(entries), /format=xml|beforeId|PRIVATE|sourceId/);
+});
+
+test('source sync history marks cumulative legacy observations as an unreconstructed coverage gap', async context => {
+  const view = fixture(context);
+  view.stored.set('sync-observations', { sources: { source: { attempts: 5, successes: 4, lastAttemptAt: view.time() } } });
+  view.restart();
+  const initial = await (await view.call('/api/subs/sync/history')).json() as any;
+  assert.equal(initial.partial, true);
+  assert.equal(initial.coverage, 'legacy_observations_not_reconstructed');
+  assert.deepEqual(initial.entries, []);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  const continued = await (await view.call('/api/subs/sync/history')).json() as any;
+  assert.equal(continued.partial, true);
+  assert.equal(continued.coverage, 'legacy_observations_not_reconstructed');
+  assert.deepEqual(continued.entries.map((entry: any) => entry.outcome), ['changed']);
+});
+
+test('source sync history persists the legacy coverage gap when the last legacy source is deleted', async context => {
+  const view = fixture(context);
+  view.stored.set('sync-observations', { sources: { source: { attempts: 5, successes: 4, lastAttemptAt: view.time() } } });
+  view.restart();
+  assert.equal(((await (await view.call('/api/subs/sync/history')).json()) as any).partial, true);
+  assert.equal((await view.call('/api/subs/delete', { id: 'source' })).status, 200);
+  view.restart();
+  const report = await (await view.call('/api/subs/sync/history')).json() as any;
+  assert.equal(report.partial, true);
+  assert.equal(report.coverage, 'legacy_observations_not_reconstructed');
+});
+
+test('source sync history export quota is shared by aliases and audited without filter values', async context => {
+  const view = fixture(context), path = '/api/subs/sync/history/export';
+  for (let index = 0; index < 30; index++) {
+    const prefix = index % 2 ? '/api' : '/api/v1';
+    assert.equal((await view.call(`${prefix}/subs/sync/history/export?sourceId=private-${index}`)).status, 200);
+  }
+  const denied = await view.call('/api/v1/subs/sync/history/export?sourceId=PRIVATE_SOURCE');
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get('Retry-After'), '60');
+  await view.waitForAudit();
+  const entries = (view.stored.get('audit-log') as any).entries.filter((item: any) => item.action === `GET ${path}`);
+  assert.equal(entries.length, 31);
+  assert.equal(entries.at(-1).status, 429);
+  assert.doesNotMatch(JSON.stringify(entries), /private-\d|PRIVATE_SOURCE|sourceId/);
+});
+
 test('staged history returns 503 and blocks enqueue when the persisted history is corrupt', async context => {
   const view = fixture(context);
   assert.equal((await view.call('/api/subs/sync/staged', { id: 'source', value: links(1) })).status, 200);

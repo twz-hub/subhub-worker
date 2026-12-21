@@ -34,6 +34,7 @@ const rateLimitedAdminAuditActions = new Set([
   'GET /api/backups',
   'POST /api/backups/protections',
   'GET /api/subs/sync/staged/history/export',
+  'GET /api/subs/sync/history/export',
   'POST /api/subs/sync/preview',
   'POST /api/subs/sync/circuit/repair',
   'POST /api/rate-limits/alerts/report-subscriptions/retry-policy',

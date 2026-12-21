@@ -129,6 +129,9 @@ import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-poli
 import { AppSignal, json, PublicError, sha256 } from './util';
 import { admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation,
   type SyncObservationsState } from './sync-observations';
+import { appendSourceSyncHistory, emptySourceSyncHistory, hasLegacySourceSyncObservations, querySourceSyncHistory,
+  readSourceSyncHistory, SourceSyncHistoryStorageCorruptionError, sourceSyncHistoryDownload,
+  type SourceSyncHistoryExportQuery, type SourceSyncHistoryQuery, type SourceSyncHistoryState } from './source-sync-history';
 import { forgetSourceGovernance, normalizeSourceGovernance, recordSourceGovernance, sourceGovernanceProfile,
   type SourceGovernanceState } from './source-governance';
 import { normalizeTokenTier } from './token-permissions';
@@ -298,6 +301,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private tail: Promise<unknown> = Promise.resolve();
   private scheduler!: SchedulerState;
   private syncObservations!: SyncObservationsState;
+  private sourceSyncHistory!: SourceSyncHistoryState;
+  private sourceSyncHistoryDegraded = false;
   private redriveHistory!: RedriveHistory;
   private savedRedriveHistory?: RedriveHistory;
   private subscriptions!: RedriveSubscriptions;
@@ -320,6 +325,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private resumableSync!: ResumableSubscriptionSync;
   private savedDownloadBudget = '';
   private savedSyncObservations = '';
+  private savedSourceSyncHistory = '';
   private sourceGovernance!: SourceGovernanceState;
   private savedSourceGovernance = '';
   private tokenPermissionTiers: Record<string, string> = {};
@@ -418,7 +424,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     }
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'probe-fairness', 'probe-source-ledger', 'download-budget',
-        'sync-observations', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
+        'sync-observations', 'source-sync-history', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
         'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', AUDIT_RETENTION_POLICY,
         'alert-subscriptions', ALERT_SUBSCRIPTION_MATCH_AUDIT,
         'source-labels', 'regional-probes',
@@ -595,6 +601,17 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined, Date.now, () => capacityLimits(this.capacityState));
       this.syncObservations = normalizeSyncObservations(stored.get('sync-observations'));
+      const storedSyncHistory = stored.get('source-sync-history');
+      try {
+        const legacyCoverageUnknown = storedSyncHistory === undefined && hasLegacySourceSyncObservations(stored.get('sync-observations'));
+        this.sourceSyncHistory = readSourceSyncHistory(storedSyncHistory, legacyCoverageUnknown);
+        this.savedSourceSyncHistory = legacyCoverageUnknown ? '' : JSON.stringify(this.sourceSyncHistory);
+      } catch (error) {
+        if (!(error instanceof SourceSyncHistoryStorageCorruptionError)) throw error;
+        this.sourceSyncHistory = emptySourceSyncHistory();
+        this.sourceSyncHistoryDegraded = true;
+        this.savedSourceSyncHistory = '';
+      }
       const history = stored.get('redrive-history');
       this.redriveHistory = normalizeRedriveHistory(history);
       if (history === undefined || JSON.stringify(history) === JSON.stringify(this.redriveHistory)) this.savedRedriveHistory = this.redriveHistory;
@@ -2219,8 +2236,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         deliverSourceChanges: () => this.flushSourceChanges(),
         recordSourceSync: (sourceId, outcome, counts) => {
-          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome, Date.now(), counts);
-          this.sourceGovernance = recordSourceGovernance(this.sourceGovernance, sourceId, outcome);
+          const at = Date.now();
+          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome, at, counts);
+          this.sourceGovernance = recordSourceGovernance(this.sourceGovernance, sourceId, outcome, at);
+          if (!this.sourceSyncHistoryDegraded) {
+            try { this.sourceSyncHistory = appendSourceSyncHistory(this.sourceSyncHistory, sourceId, outcome, at, counts); }
+            catch (error) {
+              if (!(error instanceof SourceSyncHistoryStorageCorruptionError)) throw error;
+              this.sourceSyncHistoryDegraded = true;
+            }
+          }
         },
         forgetSourceSync: (sourceId: string) => {
           this.syncObservations = forgetSourceSync(this.syncObservations, sourceId);
@@ -2232,6 +2257,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
           scheduledAttemptAt: Object.hasOwn(this.scheduler.syncAttempts || {}, sourceId)
             ? this.scheduler.syncAttempts![sourceId] : null,
           quotaPausedUntil: this.scheduler.quotaPausedUntil }),
+        sourceSyncHistory: (query: SourceSyncHistoryQuery) => {
+          if (this.sourceSyncHistoryDegraded) throw new SourceSyncHistoryStorageCorruptionError();
+          return querySourceSyncHistory(this.sourceSyncHistory, query);
+        },
+        sourceSyncHistoryExport: (query: SourceSyncHistoryExportQuery) => {
+          if (this.sourceSyncHistoryDegraded) throw new SourceSyncHistoryStorageCorruptionError();
+          return sourceSyncHistoryDownload(this.sourceSyncHistory, query);
+        },
         admitSourceMutation: () => {
           const result = admitSourceMutation(this.syncObservations);
           this.syncObservations = result.state;
@@ -2862,6 +2895,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const usage = JSON.stringify(this.guard.usage);
     const downloadBudget = JSON.stringify(this.downloads.budget);
     const syncObservations = JSON.stringify(this.syncObservations);
+    const sourceSyncHistory = JSON.stringify(this.sourceSyncHistory);
     const sourceGovernance = JSON.stringify(this.sourceGovernance);
     const tokenPermissionTiers = JSON.stringify(this.tokenPermissionTiers);
     const apiSecurity = JSON.stringify(this.securityState);
@@ -2891,6 +2925,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
     if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
     if (syncObservations !== this.savedSyncObservations) update['sync-observations'] = this.syncObservations;
+    if (!this.sourceSyncHistoryDegraded && sourceSyncHistory !== this.savedSourceSyncHistory) {
+      update['source-sync-history'] = this.sourceSyncHistory;
+    }
     this.redriveHistory = pruneRedriveHistory(this.redriveHistory);
     if (this.redriveHistory !== this.savedRedriveHistory) update['redrive-history'] = this.redriveHistory;
     if (this.subscriptions !== this.savedSubscriptions) update['redrive-subscriptions'] = this.subscriptions;
@@ -2913,6 +2950,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
     this.savedSyncObservations = syncObservations;
+    if (!this.sourceSyncHistoryDegraded) this.savedSourceSyncHistory = sourceSyncHistory;
     this.savedRedriveHistory = this.redriveHistory;
     this.savedSubscriptions = this.subscriptions;
     this.savedSourceGovernance = sourceGovernance;

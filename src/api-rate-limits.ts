@@ -28,6 +28,7 @@ const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/r
   '/api/health/alerts/inbox/audit', '/api/health/alerts/inbox/audit/export', '/api/health/alerts/inbox/export',
   '/api/health/alerts/inbox/integrity',
   '/api/subs/sync/staged/history/export',
+  '/api/subs/sync/history/export',
   '/api/subs/sync/circuit/repair',
   '/api/subscriptions/signed-link/revoke-token',
   '/api/health/probe-fairness/emergency-recovery',
