@@ -261,12 +261,14 @@ test('export history retention preview survives restart and applies the same age
 });
 
 test('named export retention profiles persist, bind atomic prune previews, and generate read-only daily projections', async context => {
+  const now = Date.UTC(2026, 11, 21, 12);
+  context.mock.method(Date, 'now', () => now);
   const view = fixture(context);
   const profilePath = '/api/export/plans/history/retention-profiles';
   const evaluationPath = '/api/export/plans/history/retention-evaluations';
   const runPath = evaluationPath + '/run';
   const prunePath = '/api/export/plans/history/prune';
-  const at = Date.now();
+  const at = now;
   let history: unknown = appendExportExecutionHistory(undefined, { format: 'clash', status: 'completed', outcome: 'ready',
     selectedCount: 1, bytes: 64, durationMs: 2 }, at - 10 * 86_400_000).state;
   history = appendExportExecutionHistory(history, { format: 'links', status: 'completed', outcome: 'ready',
@@ -294,7 +296,7 @@ test('named export retention profiles persist, bind atomic prune previews, and g
   const evaluated = await view.call(runPath, { account: 'admin', body: {} });
   assert.equal(evaluated.status, 200, await evaluated.clone().text());
   const report = await evaluated.json() as any;
-  assert.equal(report.day, new Date().toISOString().slice(0, 10));
+  assert.equal(report.day, new Date(now).toISOString().slice(0, 10));
   assert.equal(report.profiles[0].currentCount, 2);
   assert.equal(report.profiles[0].removeCount, 1);
   assert.equal(report.profiles[0].retainedCount, 1);

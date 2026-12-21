@@ -14,7 +14,8 @@ routes and include a conservative default for future routes.
 | public_read | — | 600 | GET `/api/me`, `/api/panel/status` |
 | read | 240 | 1200 | Remaining GET APIs, including staged-sync status and history |
 | write | 60 | 300 | Remaining POST APIs |
-| heavy | 20 | 100 | Import/preview-import, sync/staged sync/preflight, personal subscription compatibility check, test/advance/snapshot, health trends/alerts/report, restore, backup/download/protection, preview/export, sample load, Clash sync |
+| heavy | 20 | 100 | Import/preview-import, sync/staged sync/preflight, personal subscription compatibility check, test/advance/snapshot, health trends/report, restore, backup/download/protection, preview/export, sample load, Clash sync |
+| alert_match | 12 | 120 | GET `/api/health/alerts`, POST `/api/health/alerts/preview` |
 | recovery | 30 | 120 | Logout, device list/revoke/revoke-all, security summary/revoke-sessions, token deletion, staged-sync cancellation |
 | external_auth | Existing limits | Existing limits | Login/register/setup, password changes/resets, account creation |
 
@@ -46,12 +47,12 @@ account-security mutations.
 
 ## Phase 2 fairness and inspection
 
-Heavy and write classes reserve the final 20% of each coordinator window for
-accounts that have used less than half their per-account allowance. Read
+Heavy, write and alert-match classes reserve the final 20% of each coordinator
+window for accounts below their computed per-account fairness threshold. Read
 classes reserve the final 10% using the same rule. Public-read remains a
 coordinator-wide 600-request cap because its routes do not resolve an account
-owner before admission. Once a reserve is reached, an account at or above half receives 429 even when its own
-full allowance has not been consumed. A new or lightly used account can still
+owner before admission. Once a reserve is reached, an account at or above its
+threshold receives 429 even when its own full allowance has not been consumed. A new or lightly used account can still
 enter until the coordinator cap is reached. Denials neither consume counts nor
 extend windows. Recovery and external authentication are unchanged. This is a
 bounded fairness safeguard, not guaranteed service under a flood of accounts.
@@ -60,7 +61,7 @@ History replay, generated health reports and synchronization conflict previews
 are heavy operations, including their API v1 aliases. `apiRateLimitView` exposes
 only fixed class counters, remaining coordinator allowance, reset timestamps,
 per-account limits, reserved capacity and the active-owner count. The
-`fairnessReserved` value is 20% for heavy/write, 10% for read and zero for
+`fairnessReserved` value is 20% for `heavy`, `write` and `alert_match`, 10% for `read` and zero for
 public-read/recovery. It never returns owner hashes. The remaining field is
 coordinator capacity, not a
 promise that the requesting account can consume it. Normalization across a DO
@@ -78,11 +79,13 @@ retry semantics.
 Each class in the administrator view now includes `fairnessStartsAtGlobalCount`
 and `fairnessPerOwnerThreshold`. For classes with a reserve, the first value is
 the global count at which an account that has already consumed at least the
-second value may be denied to preserve capacity for lighter-use accounts. The
-threshold is `ceil(perOwnerLimit / 2)`; both values are `null` when the class has
-no reserve. This makes the fixed admission policy observable without exposing
-owner identity or changing admission decisions, counters, retry timing, or
-persistence.
+second value may be denied to preserve capacity for lighter-use accounts. With
+no active owner windows in a class, the threshold is `ceil(perOwnerLimit / 2)`.
+Otherwise it is `max(1, min(ceil(perOwnerLimit / 2), ceil(globalCount / activeOwners)
++ burstAllowance))`; the burst allowance is 12 for read, 3 for write, 2 for heavy
+and 1 for alert-match. Both fields are `null` when the class has no reserve. This
+makes admission fairness observable without exposing owner identity or changing
+counters, retry timing, or persistence.
 
 ## Phase 6 window diagnostics
 
@@ -111,7 +114,7 @@ field does not alter admission, fairness, or retry decisions.
 ## Phase 9 fairness impact summary
 
 Each class reports `fairnessGatedOwners`, a count of active owner windows that
-meet the class's half-limit fairness threshold while still below their full
+meet the class's current fairness threshold while still below their full
 per-owner limit, when the coordinator count has crossed the fairness-reserve
 start. The count is zero before that point and for classes without a reserve.
 It exposes neither owner identities nor per-owner counters, and is diagnostic
