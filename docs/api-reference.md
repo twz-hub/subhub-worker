@@ -273,6 +273,7 @@
 | POST | /api/ops/capacity-alerts | admin | 处置 D1 容量告警、应用软预算建议或撤销处置 |
 | GET | /api/ops/capacity-alerts/idempotency/cleanup | admin | 查询幂等清理、策略效果、分享模板和报告 |
 | POST | /api/ops/capacity-alerts/idempotency/cleanup | admin | 管理清理策略和限时对比模板分享 |
+| GET | /api/overview/protocol-distribution | admin | 启用节点的协议分布计数与占比 |
 | GET | /api/panel/status | public | 初始化状态 |
 | GET | /api/me | public | 当前会话，无会话 401 |
 | POST | /api/setup | public | 初始化管理员 |

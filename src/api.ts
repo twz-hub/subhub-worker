@@ -53,7 +53,7 @@ import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
-import { matchesSubscriptionETag, subscriptionTarget, type SubscriptionTarget } from './subscription-distribution';
+import { aggregateSubscriptionUserinfo, matchesSubscriptionETag, profileTitleHeader, protocolDistribution, subscriptionTarget, type SubscriptionTarget } from './subscription-distribution';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
 import { predictSourceQuality } from './source-quality-prediction';
@@ -3195,6 +3195,11 @@ const routes: Record<string, Handler> = {
     const ids = new Set(nodes.results.map(n => n.id));
     return ok({ subs: subs.map(s => ({ ...s, node_count: s.node_ids.filter((i: string) => ids.has(i)).length })) });
   },
+  'GET /api/overview/protocol-distribution': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const rows = (await ctx.env.DB.prepare('SELECT type FROM nodes WHERE disabled=0 LIMIT 5000').all<{ type: string }>()).results;
+    return ok(protocolDistribution(rows.map(row => row.type)));
+  },
   'GET /api/subs/status': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const [rows, settings] = await Promise.all([
@@ -3826,7 +3831,9 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const readiness = readyOnly ? filterExportReadyNodes(selectedNodes, target as 'clash' | 'singbox' | 'links' | 'base64') : null;
   const nodes = readiness?.nodes ?? selectedNodes;
   const text = serializeExport(nodes, target as ExportTemplateTarget, st, { clashDownload: target === 'clash' });
-  return { text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
+  const trafficRows = (await ctx.env.DB.prepare('SELECT traffic FROM subscriptions LIMIT 500').all<{ traffic: string }>()).results
+    .map(row => { try { return JSON.parse(row.traffic || '{}'); } catch { return null; } });
+  return { userinfo: aggregateSubscriptionUserinfo(trafficRows), text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
     bytes: textEncoder.encode(text).byteLength, excluded: readiness?.excluded ?? null };
   };
   const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target + (readyOnly ? ':ready-only' : ''), 300_000, load) : await load();
@@ -3840,6 +3847,8 @@ export async function exportResponse(ctx: Context, target: string, conditional =
     response.headers.set('X-Subhub-Export-Excluded', JSON.stringify(representation.excluded));
   }
   if (target === 'clash') response.headers.set('profile-update-interval', '6');
+  response.headers.set('profile-title', profileTitleHeader('WZ PROXY 订阅管家'));
+  if (representation.userinfo) response.headers.set('subscription-userinfo', representation.userinfo);
   if (conditional && matchesSubscriptionETag(ctx.request.headers.get('If-None-Match'), representation.etag)) {
     const headers = new Headers(response.headers);
     headers.delete('Content-Length');
