@@ -14,6 +14,7 @@ const state = {
   sortMode: 'default',
   qualityFilter: '',
   qualityReasonFilter: '',
+  qualityCoverageFilter: '',
   protocolFilter: '',
   sourceFilter: '',
   renderLimit: 200,
@@ -756,7 +757,7 @@ function goto(page, options) {
   if (page === 'import') { ensureSubscriptionTools(); loadSubs(); }
   if (page === 'import' && typeof loadImportPreviewEnhancements === 'function') void loadImportPreviewEnhancements();
   if (page === 'settings') loadSettings();
-  globalThis.SubHubPanelDeferredAssets?.loadPage?.(page, name => {
+  const p = globalThis.SubHubPanelDeferredAssets?.loadPage?.(page, name => {
     if (page !== state.page || !isAdmin()) return;
     if (name === 'nodeSavedViews') globalThis.SubHubNodeSavedViews?.bind({ getUser: () => state.me.id });
     if (name === 'settingsBrowser') globalThis.SubHubSettingsBrowser?.mount({ api, post, confirm: confirmModal, refresh: loadSettings,
@@ -764,6 +765,14 @@ function goto(page, options) {
         [...settingWrites.values()].some(write => write.epoch === authEpoch && write.pending) });
     if (name === 'importTemplates') globalThis.SubHubImportTemplates?.mount(state.me.id);
     if (name === 'sourceCards') globalThis.SubHubSourceCards?.update($('#subSourceList'), state.subs, { user: state.me.id });
+  });
+  if (page === 'nodes') p?.then(() => {
+    if (state.page !== page || !isAdmin()) return;
+    if (!globalThis.SubHubNodeEvidenceCoverage) {
+      state.qualityCoverageFilter = $('#qualityCoverageFilter').value = '';
+      $('#nodeReset').hidden = !hasFilters();
+    }
+    if (state.nodeQueryKey !== null) renderNodes();
   });
 }
 
@@ -1080,9 +1089,10 @@ $('#distList').addEventListener('click', e => {
 
 function setNodeFilters(next) {
   state.filters = next;
-  state.qualityFilter = state.qualityReasonFilter = state.protocolFilter = state.sourceFilter = '';
+  state.qualityFilter = state.qualityReasonFilter = state.qualityCoverageFilter = state.protocolFilter = state.sourceFilter = '';
   $('#qualityFilter').value = '';
   $('#qualityReasonFilter').value = '';
+  $('#qualityCoverageFilter').value = '';
   if ($('#protocolFilter')) $('#protocolFilter').value = state.protocolFilter;
   if ($('#sourceFilter')) $('#sourceFilter').value = state.sourceFilter;
   state.renderLimit = 200;
@@ -1100,14 +1110,15 @@ function setNodeFilters(next) {
 
 function applyNodeFilters(patch) {
   if (Object.entries(patch).every(([key, value]) => state.filters[key] === value)) return;
-  const local = [state.qualityFilter, state.qualityReasonFilter, state.protocolFilter, state.sourceFilter];
+  const local = [state.qualityFilter, state.qualityReasonFilter, state.qualityCoverageFilter, state.protocolFilter, state.sourceFilter];
   setNodeFilters({ ...state.filters, ...patch });
-  [state.qualityFilter, state.qualityReasonFilter, state.protocolFilter, state.sourceFilter] = local;
+  [state.qualityFilter, state.qualityReasonFilter, state.qualityCoverageFilter, state.protocolFilter, state.sourceFilter] = local;
   $('#qualityFilter').value = local[0] || '';
   $('#qualityReasonFilter').value = local[1] || '';
-  if ($('#protocolFilter')) $('#protocolFilter').value = local[2] || '';
-  if ($('#sourceFilter')) $('#sourceFilter').value = local[3] || '';
-  $('#nodeReset').hidden = !(hasLocalNodeFilters() || state.filters.q || state.filters.status || state.filters.country);
+  $('#qualityCoverageFilter').value = local[2] || '';
+  if ($('#protocolFilter')) $('#protocolFilter').value = local[3] || '';
+  if ($('#sourceFilter')) $('#sourceFilter').value = local[4] || '';
+  $('#nodeReset').hidden = !hasFilters();
   loadNodes(true);
 }
 
@@ -1305,17 +1316,18 @@ function nodeQuality(node) {
 }
 
 function hasLocalNodeFilters() {
-  return !!(state.qualityFilter || state.qualityReasonFilter || state.protocolFilter || state.sourceFilter);
+  return !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.protocolFilter || state.sourceFilter);
+}
+
+function hasFilters() {
+  return !!(state.filters.q || state.filters.status || state.filters.country || hasLocalNodeFilters());
 }
 
 function sortedNodes() {
-  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode && sortedNodeCache.quality === state.qualityFilter && sortedNodeCache.qualityReason === state.qualityReasonFilter && sortedNodeCache.protocol === state.protocolFilter && sortedNodeCache.origin === state.sourceFilter && sortedNodeCache.expiresAt > Date.now()) {
-    return sortedNodeCache.nodes;
-  }
+  const filters = [state.qualityFilter, state.qualityReasonFilter, state.qualityCoverageFilter, state.protocolFilter, state.sourceFilter].join('|');
+  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode && sortedNodeCache.filters === filters && sortedNodeCache.expiresAt > Date.now()) return sortedNodeCache.nodes;
   const latency = n => n.status === 'alive' && n.latency_ms != null ? n.latency_ms : Infinity;
-  const nodes = state.nodes.filter(n => (!state.qualityFilter || nodeQuality(n).grade === state.qualityFilter) &&
-    (!state.qualityReasonFilter || globalThis.SubHubNodeQuality.matchesFilterReason(nodeQuality(n), state.qualityReasonFilter)) &&
-    (!state.protocolFilter || n.type === state.protocolFilter) && (!state.sourceFilter || n.source === state.sourceFilter)).sort((a, b) => {
+  const nodes = globalThis.SubHubNodeWorkspace.filterNodes(state.nodes, state, nodeQuality).sort((a, b) => {
     const pinOrder = Number(!!b.pinned) - Number(!!a.pinned);
     if (pinOrder) return pinOrder;
     if (state.sortMode === 'name') return a.name.localeCompare(b.name, 'zh-Hans-CN');
@@ -1323,7 +1335,7 @@ function sortedNodes() {
     if (state.sortMode === 'quality') return (nodeQuality(b).score ?? -1) - (nodeQuality(a).score ?? -1);
     return 0;
   });
-  sortedNodeCache = { source: state.nodes, mode: state.sortMode, quality: state.qualityFilter, qualityReason: state.qualityReasonFilter, protocol: state.protocolFilter, origin: state.sourceFilter, nodes, expiresAt: Date.now() + 60000 };
+  sortedNodeCache = { source: state.nodes, mode: state.sortMode, filters, nodes, expiresAt: Date.now() + 60000 };
   return nodes;
 }
 
@@ -1554,7 +1566,7 @@ function renderNodes() {
   globalThis.SubHubNodeWindow?.clear?.($('#nodeWindowControls'));
   const nodes = sortedNodes();
   if (!nodes.length) {
-    const filtered = !!(state.filters.q || state.filters.status || state.filters.country || hasLocalNodeFilters());
+    const filtered = hasFilters();
     list.innerHTML = '<div class="empty">' +
       '<div class="empty-emoji">' + iconHTML('layers', 'ic-xl') + '</div>' +
       '<div class="empty-title">' + (filtered ? '没有符合筛选条件的节点' : '还没有节点') + '</div>' +
@@ -1616,6 +1628,7 @@ function hasAnyNode() {
 function renderNodeSummary(resultNodes) {
   globalThis.SubHubNodeWorkspace?.renderQualityReasons($('#qualityReasonFilter'), state.nodes, state.qualityReasonFilter);
   globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), resultNodes, state.qualityReasonFilter);
+  globalThis.SubHubNodeEvidenceCoverage?.renderPanel(state, nodeQuality, resultNodes);
   $('#nodeResultCount').textContent = globalThis.SubHubI18n?.t('overview.count', { count: resultNodes.length }) ?? ('当前结果 ' + resultNodes.length + ' 个');
 }
 
@@ -1771,9 +1784,11 @@ document.addEventListener('subhub:apply-node-view', e => {
   const sorts = new Set(['default', 'latency', 'name', 'quality']);
   const quality = view?.quality ?? '';
   const qualityReason = view?.qualityReason ?? '';
+  const qualityCoverage = view?.qualityCoverage ?? '';
   const protocol = view?.protocol ?? '', source = view?.source ?? '';
   const validQualityReason = globalThis.SubHubNodeQuality?.isFilterReason?.(qualityReason) ?? qualityReason === '';
-  if (!view || !statuses.has(view.status) || !sorts.has(view.sort) || typeof view.country !== 'string' || view.country.length > 128 || !['', 'excellent', 'good', 'fair', 'poor', 'unknown'].includes(quality) || !validQualityReason ||
+  const validQualityCoverage = qualityCoverage === '' || globalThis.SubHubNodeEvidenceCoverage?.isFilter?.(qualityCoverage) === true;
+  if (!view || !statuses.has(view.status) || !sorts.has(view.sort) || typeof view.country !== 'string' || view.country.length > 128 || !['', 'excellent', 'good', 'fair', 'poor', 'unknown'].includes(quality) || !validQualityReason || !validQualityCoverage ||
     typeof protocol !== 'string' || protocol.length > 128 || /[^a-zA-Z0-9:_-]/.test(protocol) || typeof source !== 'string' || source.length > 128 || /[^a-zA-Z0-9:_-]/.test(source)) return;
   const country = state.countries.some(item => item[0] === view.country) ? view.country : '';
   state.sortMode = view.sort;
@@ -1781,19 +1796,23 @@ document.addEventListener('subhub:apply-node-view', e => {
   setNodeFilters({ q: '', status: view.status, country });
   state.qualityFilter = quality;
   state.qualityReasonFilter = qualityReason;
+  state.qualityCoverageFilter = globalThis.SubHubNodeEvidenceCoverage ? qualityCoverage : '';
   state.protocolFilter = protocol; state.sourceFilter = source;
   if ($('#protocolFilter')) $('#protocolFilter').value = protocol;
   if ($('#sourceFilter')) $('#sourceFilter').value = source;
   $('#qualityFilter').value = quality;
   $('#qualityReasonFilter').value = qualityReason;
-  $('#nodeReset').hidden = !(quality || qualityReason || protocol || source || country || view.status);
+  $('#qualityCoverageFilter').value = state.qualityCoverageFilter;
+  $('#nodeReset').hidden = !hasFilters();
   loadNodes(true);
 });
 $('#nodeReset').addEventListener('click', () => {
   state.qualityFilter = '';
   state.qualityReasonFilter = '';
+  state.qualityCoverageFilter = '';
   $('#qualityFilter').value = '';
   $('#qualityReasonFilter').value = '';
+  $('#qualityCoverageFilter').value = '';
   state.protocolFilter = state.sourceFilter = '';
   $('#protocolFilter').value = $('#sourceFilter').value = '';
   state.selected.clear();
@@ -1830,12 +1849,15 @@ function refreshNodeFacets() {
   globalThis.SubHubNodeWorkspace?.renderQualityReasons($('#qualityReasonFilter'), state.nodes, state.qualityReasonFilter);
 }
 function applyLocalNodeFacet(field, value) {
-  if (!globalThis.SubHubNodeWorkspace?.validFacet(field, value)) return;
+  const valid = field === 'qualityCoverageFilter'
+    ? globalThis.SubHubNodeEvidenceCoverage?.isFilter(value) === true
+    : globalThis.SubHubNodeWorkspace?.validFacet(field, value);
+  if (!valid) return;
   state[field] = value;
   state.renderLimit = 200;
   state.nodeOffset = 0;
   state.selected.clear();
-  $('#nodeReset').hidden = !(state.qualityFilter || state.qualityReasonFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country);
+  $('#nodeReset').hidden = !hasFilters();
   if (state.nodeQueryKey !== null) renderNodes();
 }
 $('#protocolFilter').addEventListener('change', e => applyLocalNodeFacet('protocolFilter', e.target.value));
@@ -1845,7 +1867,7 @@ $('#qualityFilter').addEventListener('change', e => {
   state.renderLimit = 200;
   state.nodeOffset = 0;
   state.selected.clear();
-  $('#nodeReset').hidden = !(hasLocalNodeFilters() || state.filters.q || state.filters.status || state.filters.country);
+  $('#nodeReset').hidden = !hasFilters();
   if (state.nodeQueryKey !== null) renderNodes();
 });
 $('#qualityReasonFilter').addEventListener('change', e => {
@@ -3503,7 +3525,7 @@ async function init() {
   if (epoch !== authEpoch) return;
   await refreshSummary();
   if (epoch !== authEpoch) return;
-  loadNodes(true);
+  if (state.page !== 'nodes') loadNodes(true);
   if (state.me.role === 'admin') loadTokens();
   refreshPreview();
   if (state.me.role === 'admin') loadSubs();
@@ -3565,7 +3587,7 @@ globalThis.SubHubPanelOnboarding?.bind({
     totalNodes: state.summary?.total ?? state.nodeTotal,
     loadedNodes: state.nodes.length,
     visibleNodes: sortedNodes().length,
-    hasFilters: !!(state.filters.q || state.filters.status || state.filters.country || hasLocalNodeFilters()),
+    hasFilters: hasFilters(),
     subsCount: state.subs.length,
   }),
 });

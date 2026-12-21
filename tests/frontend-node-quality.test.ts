@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const quality = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
+const workspace = readFileSync(new URL('../static/node-workspace.js', import.meta.url), 'utf8');
 
 function section(start: string, end: string) {
   const first = app.indexOf(start), last = app.indexOf(end, first);
@@ -43,7 +44,7 @@ test('quality badges expose the displayed score to assistive technology and dist
 test('quality ordering keeps pin tiers and puts unmeasured nodes last without changing inventory', () => {
   const nodes = inventory();
   const state = { nodes, sortMode: 'quality', qualityFilter: '' };
-  const sort = runInNewContext(quality + '\n' + sorting + ';sortedNodes', { state });
+  const sort = runInNewContext(quality + '\n' + workspace + '\n' + sorting + ';sortedNodes', { state });
   const ids = () => Array.from(sort(), (node: any) => node.id);
   assert.deepEqual(ids(), ['pinned-poor', 'excellent', 'good', 'poor', 'unknown']);
   assert.deepEqual(nodes.map(node => node.id), ['poor', 'unknown', 'excellent', 'pinned-poor', 'good']);
@@ -66,7 +67,7 @@ test('quality evidence reasons filter by every matching deduction without collap
     { id: 'unrated', status: 'unknown', latency_ms: null, history: [] },
   ];
   const state = { nodes, sortMode: 'default', qualityFilter: '', qualityReasonFilter: '', protocolFilter: '', sourceFilter: '' };
-  const sorted = runInNewContext(quality + '\n' + sorting + ';sortedNodes', { state });
+  const sorted = runInNewContext(quality + '\n' + workspace + '\n' + sorting + ';sortedNodes', { state });
   const ids = () => Array.from(sorted(), (node: any) => node.id);
   assert.deepEqual(ids(), ['failed', 'unstable', 'healthy', 'unrated']);
   state.qualityReasonFilter = 'latency';
@@ -96,7 +97,7 @@ test('quality filters and ordering refresh cached scores after evidence ages', (
       return now < 61000 ? { grade: 'excellent', score: 100 } : { grade: 'good', score: 80 };
     } },
   };
-  const api = runInNewContext(section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') +
+  const api = runInNewContext(workspace + '\n' + section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') +
     ';({ sortedNodes, nodeQuality })', context) as { sortedNodes: () => any[]; nodeQuality: (item: unknown) => { score: number } };
 
   assert.deepEqual(Array.from(api.sortedNodes()), [node]);
@@ -110,20 +111,20 @@ test('quality filters and ordering refresh cached scores after evidence ages', (
 });
 
 test('quality changes reuse loaded inventory, clear selection and reset pagination without a request', () => {
-  const state = { nodes: inventory(), sortMode: 'quality', qualityFilter: '', renderLimit: 500,
+  const state = { nodes: inventory(), sortMode: 'quality', qualityFilter: '', qualityCoverageFilter: '', renderLimit: 500,
     nodeQueryKey: '', selected: new Set(['poor']), filters: { q: '', status: '', country: '' } };
   let change!: (event: { target: { value: string } }) => void;
   let requests = 0;
   const rendered: string[][] = [];
   const reset = { hidden: true };
   const nodes = state.nodes;
-  const code = quality + '\n' + sorting + '\n' +
+  const code = quality + '\n' + workspace + '\n' + sorting + '\n' +
     section("$('#qualityFilter').addEventListener", '/* 批量操作 */');
   const context = {
     state, api() { requests++; }, loadNodes() { requests++; },
     $: (selector: string) => selector === '#qualityFilter'
       ? { addEventListener(_event: string, handler: typeof change) { change = handler; } }
-      : selector === '#qualityReasonFilter' ? { addEventListener() {} } : reset,
+      : ['#qualityReasonFilter', '#qualityCoverageFilter'].includes(selector) ? { addEventListener() {} } : reset,
     renderNodes() {},
   };
   runInNewContext(code + '\nrenderNodes = () => record(sortedNodes().map(node => node.id));', {
@@ -143,15 +144,18 @@ test('quality changes reuse loaded inventory, clear selection and reset paginati
 });
 
 test('quality changes preserve a pending or failed list instead of rendering stale rows', () => {
-  const state = { qualityFilter: '', renderLimit: 500, nodeQueryKey: null,
+  const state = { qualityFilter: '', qualityReasonFilter: '', qualityCoverageFilter: 'developing', renderLimit: 500, nodeQueryKey: null,
     selected: new Set(['stale']), filters: { q: '', status: '', country: '' } };
   let change!: (event: { target: { value: string } }) => void;
   let renders = 0;
   runInNewContext(section("$('#qualityFilter').addEventListener", '/* 批量操作 */'), {
-    state, hasLocalNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter), renderNodes() { renders++; },
+    state, hasLocalNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter),
+    hasNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.filters.q || state.filters.status || state.filters.country),
+    hasFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.filters.q || state.filters.status || state.filters.country),
+    renderNodes() { renders++; },
     $: (selector: string) => selector === '#qualityFilter'
       ? { addEventListener(_event: string, handler: typeof change) { change = handler; } }
-      : selector === '#qualityReasonFilter' ? { addEventListener() {} } : {},
+      : ['#qualityReasonFilter', '#qualityCoverageFilter'].includes(selector) ? { addEventListener() {} } : {},
   });
   change({ target: { value: 'good' } });
   assert.equal(state.qualityFilter, 'good');
@@ -178,7 +182,8 @@ test('evidence filter changes clear stale selection and keep pending or failed l
       },
       renderNodes() { renders++; },
       $: (selector: string) => selector === '#qualityReasonFilter'
-        ? { addEventListener(_event: string, handler: typeof change) { change = handler; } } : reset,
+        ? { addEventListener(_event: string, handler: typeof change) { change = handler; } }
+        : selector === '#qualityCoverageFilter' ? { addEventListener() {} } : reset,
     });
     change({ target: { value: 'freshness' } });
     assert.equal(state.qualityReasonFilter, 'freshness');
@@ -192,10 +197,10 @@ test('evidence filter changes clear stale selection and keep pending or failed l
 });
 
 test('clearing node filters removes the evidence reason and returns focus to search', () => {
-  const state = { qualityFilter: 'poor', qualityReasonFilter: 'freshness', protocolFilter: 'ss', sourceFilter: 'text',
+  const state = { qualityFilter: 'poor', qualityReasonFilter: 'freshness', qualityCoverageFilter: 'limited', protocolFilter: 'ss', sourceFilter: 'text',
     selected: new Set(['one']), renderLimit: 700, nodeOffset: 50, nodeQueryKey: '' };
   const elements = new Map<string, any>();
-  for (const id of ['qualityFilter', 'qualityReasonFilter', 'protocolFilter', 'sourceFilter']) elements.set(id, { value: 'active' });
+  for (const id of ['qualityFilter', 'qualityReasonFilter', 'qualityCoverageFilter', 'protocolFilter', 'sourceFilter']) elements.set(id, { value: 'active' });
   elements.set('nodeReset', { hidden: false, addEventListener(_type: string, handler: () => void) { elements.set('resetHandler', handler); } });
   let focused = false;
   elements.set('nodeSearch', { focus() { focused = true; } });
@@ -210,9 +215,11 @@ test('clearing node filters removes the evidence reason and returns focus to sea
   elements.get('resetHandler')();
   assert.equal(state.qualityFilter, '');
   assert.equal(state.qualityReasonFilter, '');
+  assert.equal(state.qualityCoverageFilter, '');
   assert.equal(state.protocolFilter, '');
   assert.equal(state.sourceFilter, '');
   assert.equal(elements.get('qualityReasonFilter').value, '');
+  assert.equal(elements.get('qualityCoverageFilter').value, '');
   assert.equal(elements.get('nodeReset').hidden, true);
   assert.equal(state.selected.size, 0);
   assert.equal(state.renderLimit, 200);
@@ -290,7 +297,7 @@ test('select all and current-list checks only target the visible quality grade',
   const writes: Array<{ path: string; payload: { ids: string[] } }> = [];
   let polls = 0;
   runInNewContext([
-    quality, sorting,
+    quality, workspace, sorting,
     section("$('#cbAll').addEventListener", "$('#btnClearSelection').addEventListener"),
     section("$('#btnTestVisible').addEventListener", '/* 排序 */'),
   ].join('\n'), {

@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { scoreNodeQuality } from '../src/node-quality.ts';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const workspace = readFileSync(new URL('../static/node-workspace.js', import.meta.url), 'utf8');
 function section(start: string, end: string) {
   const a = app.indexOf(start), b = app.indexOf(end, a);
   assert.ok(a >= 0 && b > a); return app.slice(a, b);
@@ -12,7 +13,7 @@ function section(start: string, end: string) {
 
 test('name and latency sorts order each pin tier without mutating the inventory', () => {
   const state = { sortMode: 'name', nodes: [ ['B', true, 10], ['C', false, null], ['A', true, 20], ['D', false, 30] ].map(([name,pinned,latency_ms]) => ({name,pinned,latency_ms,status:'alive'})) };
-  const sort = runInNewContext(section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') + ';sortedNodes', {state});
+  const sort = runInNewContext(`globalThis.SubHubNodeQuality = { safeScoreNodeQuality: () => ({ grade: 'good', score: 70, deductions: [] }) };\n${workspace}\n${section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗')}\n;sortedNodes`, {state});
   const names = () => Array.from(sort(), (n: any) => n.name).join('');
   assert.equal(names(), 'ABCD'); state.sortMode = 'latency'; assert.equal(names(), 'BADC');
   assert.equal(state.nodes.map(n => n.name).join(''), 'BCAD');
@@ -22,7 +23,7 @@ test('authentication clears cached node references with the visible inventory', 
   const nodes = [{name:'Sensitive node', history:[{ok:0, ms:null}]}];
   const state = { sortMode:'default', nodes };
   const cache = runInNewContext(
-    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') +
+    workspace + '\n' + section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') +
       ';({ sortedNodes, clearSortedNodeCache, getCache:() => sortedNodeCache })',
     {state},
   ) as { sortedNodes: () => unknown[]; clearSortedNodeCache: () => void; getCache: () => any };
@@ -50,11 +51,11 @@ test('changing queries removes obsolete rows and selection even if the new reque
 });
 
 test('reselecting the active status preserves the selection and the number of displayed rows', () => {
-  const state = { filters: {q:'', status:'alive', country:'JP'}, qualityFilter:'excellent', qualityReasonFilter:'freshness',
+  const state = { filters: {q:'', status:'alive', country:'JP'}, qualityFilter:'excellent', qualityReasonFilter:'freshness', qualityCoverageFilter:'developing',
     protocolFilter:'ss', sourceFilter:'text', selected:new Set(['one']), renderLimit:500 };
   let requests = 0;
   const apply = runInNewContext(section('function setNodeFilters(next)', 'function showNodeResults(') + ';applyNodeFilters', {
-    state, hasLocalNodeFilters:() => true, $:() => ({value:''}), $$:() => [], loadNodes:() => { requests++; },
+    state, hasLocalNodeFilters:() => true, hasFilters: () => true, $:() => ({value:''}), $$:() => [], loadNodes:() => { requests++; },
   });
   apply({status:'alive', q:''});
   assert.deepEqual([...state.selected], ['one']);
@@ -64,6 +65,7 @@ test('reselecting the active status preserves the selection and the number of di
   assert.equal(state.selected.size, 0);
   assert.equal(state.qualityFilter, 'excellent');
   assert.equal(state.qualityReasonFilter, 'freshness');
+  assert.equal(state.qualityCoverageFilter, 'developing');
   assert.equal(state.protocolFilter, 'ss');
   assert.equal(state.sourceFilter, 'text');
   assert.equal(requests, 1);
@@ -71,23 +73,33 @@ test('reselecting the active status preserves the selection and the number of di
 
 test('rendering node summaries refreshes loaded quality reason counts in place', () => {
   const nodes = [{ id: 'loaded' }];
-  const state = { nodes, qualityReasonFilter: 'freshness' };
+  const state = { nodes, filters: { q: '', status: '', country: '' }, qualityReasonFilter: 'freshness', qualityCoverageFilter: 'broader' };
   const calls: unknown[][] = [];
+  const summaryCalls: unknown[][] = [];
   const elements = new Map<string, any>([
-    ['#qualityReasonFilter', { value: 'freshness' }], ['#nodeWorkspaceSummary', {}], ['#nodeResultCount', {}],
+    ['#qualityReasonFilter', { value: 'freshness' }], ['#qualityCoverageFilter', { value: 'broader' }],
+    ['#nodeWorkspaceSummary', {}], ['#nodeResultCount', {}],
   ]);
+  const scoreNode = () => ({ score: 80, samples: 8 });
   const render = runInNewContext(section('function renderNodeSummary(', 'function updateBatchBar(') + ';renderNodeSummary', {
     state,
+    hasFilters: () => true,
+    nodeQuality: scoreNode,
     $: (selector: string) => elements.get(selector),
     SubHubNodeWorkspace: {
       renderQualityReasons: (...args: unknown[]) => { calls.push(args); },
-      renderSummary() {},
+      renderSummary: (...args: unknown[]) => summaryCalls.push(args),
+    },
+    SubHubNodeEvidenceCoverage: {
+      renderPanel: (...args: unknown[]) => summaryCalls.push(args),
     },
     SubHubI18n: { t: (_key: string, values: { count: number }) => `nodes ${values.count}` },
   }) as (results: unknown[]) => void;
   const results = [{ id: 'matched' }];
   render(results);
   assert.deepEqual(calls[0], [elements.get('#qualityReasonFilter'), nodes, 'freshness']);
+  assert.deepEqual(summaryCalls[0], [elements.get('#nodeWorkspaceSummary'), results, 'freshness']);
+  assert.deepEqual(summaryCalls[1], [state, scoreNode, results]);
   assert.equal(elements.get('#nodeResultCount').textContent, 'nodes 1');
 });
 
@@ -101,7 +113,8 @@ test('sort changes preserve loading and retry states and take effect when the re
     ['#sortMode', {addEventListener: (_: string, fn: typeof changeSort) => { changeSort = fn; }}],
   ]);
   const load = runInNewContext([
-    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗'),
+    "globalThis.SubHubNodeQuality = { safeScoreNodeQuality: () => ({ grade: 'good', score: 70, deductions: [] }) };",
+    workspace, section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗'),
     section('let nodeLoadFailNotified', 'const FAIL_REASON_LABELS'),
     section("$('#sortMode').addEventListener", '/* 回车快捷提交'),
     "function renderNodes() { list.innerHTML = sortedNodes().map(n => n.name).join(','); }",
@@ -165,7 +178,7 @@ test('5000 node inventory renders in bounded batches and reuses the sorted snaps
     : selector === '#nodeRenderFooter' ? (footerVisible ? footer : null)
     : selector === '#btnRenderMore' ? (footerVisible ? button : null) : {};
   const render = runInNewContext([
-    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗'),
+    workspace, section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗'),
     section('function trendBars(node)', 'function hasAnyNode()'),
     ';renderNodes',
   ].join('\n'),

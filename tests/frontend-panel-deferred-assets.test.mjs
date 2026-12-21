@@ -133,19 +133,48 @@ test('dashboard analytics and import-preview helpers stay outside the eager appl
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/health-analytics.css', '/health-analytics.js']);
 });
 
-test('saved node views load without styles only when entering the node workspace', async () => {
+test('node workspace helpers load only when entering the node workspace', async () => {
   const view = fixture();
   const ready = [];
   assert.doesNotMatch(html, /<script[^>]+src="\/node-saved-views\.js"/);
   assert.match(app, /name === 'nodeSavedViews'\)[\s\S]*?SubHubNodeSavedViews\?\.bind\(/);
   await view.api.loadPage('nodes', name => ready.push(name));
-  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/node-saved-views.js']);
-  assert.deepEqual(ready, ['nodeSavedViews']);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href),
+    ['/node-window.css', '/node-window.js', '/node-evidence-coverage.js', '/node-saved-views.js']);
+  assert.deepEqual(ready, ['nodeWindow', 'nodeEvidenceCoverage', 'nodeSavedViews']);
   assert.equal(view.document.getElementById('retrySavedNodeViews').hidden, true);
 });
 
+test('sample breadth enhancement stays outside initial resources and loads only on the node page', async () => {
+  assert.doesNotMatch(html, /<script[^>]+src="\/node-evidence-coverage\.js"/);
+  assert.match(loader, /nodeEvidenceCoverage:\s*\{\s*script:\s*'node-evidence-coverage'/);
+  const view = fixture();
+  await view.api.loadPage('nodes', () => {});
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href),
+    ['/node-window.css', '/node-window.js', '/node-evidence-coverage.js', '/node-saved-views.js']);
+});
+
+test('failed sample breadth loading disables only that picker and preserves saved views', async () => {
+  const view = fixture({ failResource: '/node-evidence-coverage.js' });
+  const picker = new Element();
+  picker.value = 'broader';
+  picker.disabled = true;
+  const status = new Element();
+  view.document.elements.set('qualityCoverageFilter', picker);
+  view.document.elements.set('qualityCoverageStatus', status);
+  const ready = [];
+  await view.api.loadPage('nodes', name => ready.push(name));
+  assert.equal(picker.disabled, true);
+  assert.equal(picker.value, '');
+  assert.equal(status.hidden, false);
+  assert.match(status.textContent, /节点列表仍可使用/);
+  assert.deepEqual(ready, ['nodeWindow', 'nodeSavedViews']);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href),
+    ['/node-window.css', '/node-window.js', '/node-evidence-coverage.js', '/node-saved-views.js']);
+});
+
 test('failed node-view loading offers an accessible in-place retry without leaving the node page', async () => {
-  const view = fixture({ failOnce: true });
+  const view = fixture({ failResource: '/node-saved-views.js' });
   const status = view.document.getElementById('savedNodeViewStatus');
   const retry = view.document.getElementById('retrySavedNodeViews');
   const savedViews = view.document.getElementById('savedNodeViews');
@@ -154,21 +183,21 @@ test('failed node-view loading offers an accessible in-place retry without leavi
   await view.api.loadPage('nodes', name => ready.push(name));
   assert.equal(retry.hidden, false);
   assert.match(status.textContent, /可在此重试/);
-  assert.deepEqual(ready, []);
+  assert.deepEqual(ready, ['nodeWindow', 'nodeEvidenceCoverage']);
   view.document.activeElement = retry;
   const retryRequest = retry.click();
   assert.equal(retry.disabled, true);
   assert.equal(retry.attributes['aria-busy'], 'true');
   assert.match(status.textContent, /正在重试/);
   await retryRequest;
-  assert.deepEqual(ready, ['nodeSavedViews']);
+  assert.deepEqual(ready, ['nodeWindow', 'nodeEvidenceCoverage', 'nodeSavedViews']);
   assert.equal(retry.hidden, true);
   assert.equal(retry.disabled, false);
   assert.equal(retry.attributes['aria-busy'], undefined);
   assert.equal(savedViews.focused, true);
   assert.equal(status.textContent, '筛选视图已加载。');
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
-    '/node-saved-views.js', '/node-saved-views.js',
+    '/node-window.css', '/node-window.js', '/node-evidence-coverage.js', '/node-saved-views.js', '/node-saved-views.js',
   ]);
 });
 

@@ -18,7 +18,7 @@ test('seventh block preserves static copy capture and module dependency order', 
   assert.ok(app.includes("SubHubPanelDeferredAssets?.register('healthTrends'"));
 });
 
-test('node navigation loads styles once and retries failed styles on re-entry', () => {
+test('node navigation loads styles once, retries them, and still fetches nodes without the deferred loader', async () => {
   assert.doesNotMatch(html, /href="\/(?:node-batch|node-compare|subscription-tools)\.css"/);
   const links = new Map(), requests = [];
   const document = {
@@ -31,8 +31,13 @@ test('node navigation loads styles once and retries failed styles on re-entry', 
       links.set(`link[href="${link.href}"]`, link);
     } },
   };
-  const context = { document, state: { me: { authenticated: true } }, isAdmin: () => true, $$: () => [],
-    window: { scrollTo() {} }, location: {}, history: { pushState() {} }, loadNodes() {}, refreshSummary() {}, loadSubs() {} };
+  const state = { me: { authenticated: true }, filters: { q: '', status: '', country: '' }, qualityCoverageFilter: 'broader', nodeQueryKey: null };
+  const picker = { value: 'broader' }, reset = { hidden: false };
+  let loads = 0;
+  const context = { document, state, isAdmin: () => true, $$: () => [], hasFilters: () => false,
+    $: selector => selector === '#qualityCoverageFilter' ? picker : reset,
+    window: { scrollTo() {} }, location: {}, history: { pushState() {} }, loadNodes() { loads++; }, updateBatchBar() {}, renderNodes() {}, refreshSummary() {}, loadSubs() {},
+    SubHubPanelDeferredAssets: { loadPage: () => Promise.resolve(false) } };
   runInNewContext(app.slice(app.indexOf('const VALID_PAGES'), app.indexOf('function navigateFromLocation(')), context);
   context.goto('dashboard');
   assert.deepEqual(requests, []);
@@ -42,6 +47,50 @@ test('node navigation loads styles once and retries failed styles on re-entry', 
   links.get('link[href="/node-compare.css"]').onerror();
   context.goto('nodes');
   assert.deepEqual(requests, ['/node-batch.css', '/node-compare.css', '/node-compare.css']);
+  await Promise.resolve();
+  assert.equal(loads, 3);
+  assert.equal(state.qualityCoverageFilter, '');
+  assert.equal(reset.hidden, true);
+});
+
+test('node data loading is independent of a pending optional enhancement asset', async () => {
+  let resolvePageLoad;
+  const pageLoad = new Promise(resolve => { resolvePageLoad = resolve; });
+  let loads = 0, summaries = 0, renders = 0;
+  const links = new Map();
+  const document = {
+    querySelector: selector => links.get(selector),
+    createElement: () => ({ remove() {} }),
+    head: { appendChild(link) { links.set(`link[href="${link.href}"]`, link); } },
+  };
+  const context = {
+    document,
+    state: { me: { authenticated: true }, filters: { q: '', status: '', country: '' }, qualityCoverageFilter: 'broader', nodeQueryKey: 'loaded' },
+    isAdmin: () => true,
+    hasFilters: () => true,
+    $$: () => [],
+    $: () => ({ value: '', hidden: false }),
+    window: { scrollTo() {} },
+    location: {},
+    history: { pushState() {} },
+    loadNodes() { loads++; },
+    renderNodes() { renders++; summaries++; },
+    updateBatchBar() { summaries++; },
+    refreshSummary() {},
+    loadSubs() {},
+    SubHubPanelDeferredAssets: { loadPage() { return pageLoad; } },
+  };
+  runInNewContext(app.slice(app.indexOf('const VALID_PAGES'), app.indexOf('function navigateFromLocation(')), context);
+  context.goto('nodes');
+  assert.equal(loads, 1);
+  assert.equal(summaries, 0);
+  resolvePageLoad();
+  await pageLoad;
+  await Promise.resolve();
+  assert.equal(loads, 1);
+  assert.equal(context.state.qualityCoverageFilter, '');
+  assert.equal(summaries, 1);
+  assert.equal(renders, 1);
 });
 
 test('shared Escape respects composition, held keys and earlier handlers before calling the top dialog', () => {

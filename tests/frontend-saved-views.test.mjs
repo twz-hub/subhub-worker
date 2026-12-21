@@ -10,12 +10,12 @@ const loader = readFileSync(new URL('../static/panel-deferred-assets.js', import
 
 const key = id => 'subhub_node_views_v2:' + id;
 
-function fixture(initial = '[]', initialUser = 'admin-a', values = new Map(), locationValue = undefined) {
+function fixture(initial = '[]', initialUser = 'admin-a', values = new Map(), locationValue = undefined, coverageAvailable = true) {
   if (initial !== null) values.set(key(initialUser), initial);
   const elements = new Map();
   for (const id of ['savedNodeViews', 'savedNodeViewName', 'savedNodeViewStatus', 'btnSaveNodeView',
     'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter', 'qualityFilter',
-    'qualityReasonFilter', 'protocolFilter', 'sourceFilter']) {
+    'qualityReasonFilter', 'qualityCoverageFilter', 'protocolFilter', 'sourceFilter']) {
     const handlers = new Map();
     elements.set(id, { value: '', disabled: false, textContent: '', children: [], dataset: {},
       replaceChildren(...children) { this.children = children; },
@@ -44,6 +44,7 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map(), lo
       setItem(key, value) { values.set(key, value); },
       removeItem(key) { values.delete(key); },
     },
+    SubHubNodeEvidenceCoverage: coverageAvailable ? { isFilter: value => ['', 'limited', 'developing', 'broader', 'unrated', 'unknown', 'error'].includes(value) } : undefined,
     CustomEvent: function (type, init) { return { type, ...init }; },
     location: locationValue,
     history: { replaceState() { if (locationValue) locationValue.hash = ''; } },
@@ -77,7 +78,7 @@ test('views create, apply, update, and delete only bounded non-secret filters', 
   elements.get('sortMode').value = 'latency';
   elements.get('btnSaveNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a'))), [
-    { name: 'Fast Japan', status: 'alive', country: 'JP', sort: 'latency', quality: '', qualityReason: '', protocol: '', source: '' },
+    { name: 'Fast Japan', status: 'alive', country: 'JP', sort: 'latency', quality: '', qualityReason: '', qualityCoverage: '', protocol: '', source: '' },
   ]);
   assert.equal(elements.get('savedNodeViewStatus').textContent, '已保存（搜索关键词不保存）');
 
@@ -92,7 +93,7 @@ test('views create, apply, update, and delete only bounded non-secret filters', 
   elements.get('sortMode').value = 'name';
   elements.get('btnUpdateNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a')))[0], {
-    name: 'Fast Japan', status: 'dead', country: 'SG', sort: 'name', quality: '', qualityReason: '', protocol: '', source: '',
+    name: 'Fast Japan', status: 'dead', country: 'SG', sort: 'name', quality: '', qualityReason: '', qualityCoverage: '', protocol: '', source: '',
   });
 
   elements.get('btnDeleteNodeView').click();
@@ -107,7 +108,7 @@ test('quality grades and ordering survive save, apply, and update', () => {
   elements.get('sortMode').value = 'quality';
   elements.get('btnSaveNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a')))[0], {
-    name: 'Best nodes', status: '', country: '', sort: 'quality', quality: 'excellent', qualityReason: '', protocol: '', source: '',
+    name: 'Best nodes', status: '', country: '', sort: 'quality', quality: 'excellent', qualityReason: '', qualityCoverage: '', protocol: '', source: '',
   });
   elements.get('btnApplyNodeView').click();
   assert.equal(events[0].detail.quality, 'excellent');
@@ -136,32 +137,78 @@ test('quality evidence reasons save, apply and share only as validated non-accou
   assert.equal(values.get(key('admin-a')), before);
 });
 
-test('shared reason filters restore through the existing safe allowlist without account data', () => {
+test('sample breadth saves, shares, and applies only allowlisted values inside each account view', () => {
+  const view = fixture();
+  const { elements, values, events } = view;
+  elements.get('savedNodeViewName').value = 'Broader evidence';
+  elements.get('qualityCoverageFilter').value = 'broader';
+  elements.get('btnSaveNodeView').click();
+  assert.equal(JSON.parse(values.get(key('admin-a')))[0].qualityCoverage, 'broader');
+  elements.get('savedNodeViews').value = 'Broader evidence';
+  elements.get('savedNodeViews').dispatch('change');
+  elements.get('btnApplyNodeView').click();
+  assert.equal(events[0].detail.qualityCoverage, 'broader');
+
+  view.setUser('admin-b');
+  elements.get('savedNodeViewName').value = 'Limited evidence';
+  elements.get('qualityCoverageFilter').value = 'limited';
+  elements.get('btnSaveNodeView').click();
+  assert.equal(JSON.parse(values.get(key('admin-a')))[0].qualityCoverage, 'broader');
+  assert.equal(JSON.parse(values.get(key('admin-b')))[0].qualityCoverage, 'limited');
+
+  elements.get('qualityCoverageFilter').value = 'account-secret';
+  const before = values.get(key('admin-b'));
+  elements.get('btnSaveNodeView').click();
+  assert.equal(elements.get('savedNodeViewStatus').textContent, '当前筛选无效');
+  assert.equal(values.get(key('admin-b')), before);
+});
+
+test('shared quality filters restore through the existing safe allowlist without account data', () => {
   const share = { version: 1, view: { status: '', country: '', sort: 'quality', quality: 'poor',
-    qualityReason: 'fail_streak', protocol: '', source: '' } };
+    qualityReason: 'fail_streak', qualityCoverage: 'limited', protocol: '', source: '' } };
   const token = Buffer.from(JSON.stringify(share), 'utf8').toString('base64url');
   const location = { hash: '#node-view=' + token, pathname: '/', search: '', href: 'https://panel.invalid/' };
   const view = fixture('[]', 'admin-a', new Map(), location);
   assert.equal(view.events.length, 1);
   assert.equal(view.events[0].detail.qualityReason, 'fail_streak');
   assert.equal(view.events[0].detail.quality, 'poor');
+  assert.equal(view.events[0].detail.qualityCoverage, 'limited');
   assert.equal(location.hash, '');
   assert.doesNotMatch(JSON.stringify(view.events[0].detail), /admin-a|account|secret/i);
 });
 
+test('saved and shared views drop only sample coverage when the optional helper is unavailable', () => {
+  const stored = JSON.stringify([{ name: 'Coverage', status: '', country: '', sort: 'name', quality: 'good', qualityCoverage: 'broader' }]);
+  const saved = fixture(stored, 'admin-a', new Map(), undefined, false);
+  saved.elements.get('savedNodeViews').value = 'Coverage';
+  saved.elements.get('btnApplyNodeView').click();
+  assert.equal(saved.events[0].detail.quality, 'good');
+  assert.equal(saved.events[0].detail.qualityCoverage, '');
+
+  const share = { version: 1, view: { status: '', country: '', sort: 'quality', quality: 'poor', qualityCoverage: 'limited' } };
+  const token = Buffer.from(JSON.stringify(share), 'utf8').toString('base64url');
+  const location = { hash: '#node-view=' + token, pathname: '/', search: '', href: 'https://panel.invalid/' };
+  const shared = fixture('[]', 'admin-a', new Map(), location, false);
+  assert.equal(shared.events[0].detail.quality, 'poor');
+  assert.equal(shared.events[0].detail.qualityCoverage, '');
+});
+
 test('legacy views default to all grades while invalid stored and current grades are rejected', () => {
-  const { elements, values, events } = fixture(JSON.stringify([
+  const view = fixture(JSON.stringify([
     { name: 'Legacy', status: '', country: '', sort: 'name' },
     { name: 'Legacy reason', status: '', country: '', sort: 'name', qualityReason: 'stability' },
     { name: 'Invalid reason', status: '', country: '', sort: 'name', qualityReason: 'account-secret' },
+    { name: 'Invalid coverage', status: '', country: '', sort: 'quality', qualityCoverage: 'account-secret' },
     { name: 'Invalid', status: '', country: '', sort: 'quality', quality: 'admin' },
     { name: 'Null', status: '', country: '', sort: 'quality', quality: null },
   ]));
+  const { elements, values, events } = view;
   assert.equal(elements.get('savedNodeViews').children.length, 3);
   elements.get('savedNodeViews').value = 'Legacy';
   elements.get('savedNodeViews').dispatch('change');
   elements.get('btnApplyNodeView').click();
   assert.equal(events[0].detail.quality, '');
+  assert.equal(events[0].detail.qualityCoverage, '');
   elements.get('savedNodeViews').value = 'Legacy reason';
   elements.get('savedNodeViews').dispatch('change');
   elements.get('btnApplyNodeView').click();
@@ -172,6 +219,8 @@ test('legacy views default to all grades while invalid stored and current grades
   elements.get('btnSaveNodeView').click();
   assert.equal(elements.get('savedNodeViewStatus').textContent, '当前筛选无效');
   assert.equal(values.get(key('admin-a')), before);
+
+  assert.equal(elements.get('savedNodeViews').children.length, 3);
 });
 
 test('protocol and source facets survive save, apply, and update without losing other filters', () => {
@@ -429,8 +478,9 @@ test('app applies validated view filters, drops stale countries, and rejects inv
   const sort = { value: 'default' };
   const quality = { value: '' };
   const qualityReason = { value: '' };
+  const qualityCoverage = { value: '' };
   const reset = { hidden: true };
-  const state = { countries: [['JP'], ['group:lab']], qualityReasonFilter: '' };
+  const state = { countries: [['JP'], ['group:lab']], qualityReasonFilter: '', qualityCoverageFilter: '' };
   const applied = [];
   let loads = 0;
   const start = app.indexOf("document.addEventListener('subhub:apply-node-view'");
@@ -439,8 +489,11 @@ test('app applies validated view filters, drops stale countries, and rejects inv
   runInNewContext(app.slice(start, end), {
     document: { addEventListener: (type, callback) => handlers.set(type, callback) },
     isAdmin: () => true, state,
-    SubHubNodeQuality: { isFilterReason: value => ['', 'stability', 'freshness'].includes(value) },
-    $: selector => selector === '#sortMode' ? sort : selector === '#qualityFilter' ? quality : selector === '#qualityReasonFilter' ? qualityReason : reset,
+    hasFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.protocolFilter || state.sourceFilter || state.filters?.q || state.filters?.status || state.filters?.country),
+    SubHubNodeEvidenceCoverage: { isFilter: value => ['', 'limited', 'developing', 'broader', 'unrated', 'unknown', 'error'].includes(value) },
+    SubHubNodeQuality: { isFilterReason: value => ['', 'stability', 'freshness'].includes(value),
+      isEvidenceCoverageFilter: value => ['', 'limited', 'developing', 'broader', 'unrated', 'unknown', 'error'].includes(value) },
+    $: selector => selector === '#sortMode' ? sort : selector === '#qualityFilter' ? quality : selector === '#qualityReasonFilter' ? qualityReason : selector === '#qualityCoverageFilter' ? qualityCoverage : reset,
     setNodeFilters: filters => applied.push(filters), loadNodes: () => { loads++; },
   });
   const apply = detail => handlers.get('subhub:apply-node-view')({ detail });
@@ -450,16 +503,21 @@ test('app applies validated view filters, drops stale countries, and rejects inv
   apply({ status: 'dead', country: 'removed', sort: 'name' });
   assert.equal(applied[1].country, '');
   assert.equal(quality.value, '');
-  apply({ status: '', country: '', sort: 'quality', quality: 'excellent', qualityReason: 'stability' });
+  apply({ status: '', country: '', sort: 'quality', quality: 'excellent', qualityReason: 'stability', qualityCoverage: 'developing' });
   assert.equal(sort.value, 'quality');
   assert.equal(quality.value, 'excellent');
   assert.equal(qualityReason.value, 'stability');
   assert.equal(state.qualityReasonFilter, 'stability');
+  assert.equal(qualityCoverage.value, 'developing');
+  assert.equal(state.qualityCoverageFilter, 'developing');
   assert.equal(state.qualityFilter, 'excellent');
   assert.equal(reset.hidden, false);
   apply({ status: 'admin', country: '', sort: 'name' });
   apply({ status: '', country: '', sort: 'quality', quality: 'invalid' });
   apply({ status: '', country: '', sort: 'quality', quality: 'excellent', qualityReason: 'private-account-token' });
+  apply({ status: '', country: '', sort: 'quality', quality: 'excellent', qualityCoverage: 'private-account-token' });
+  apply({ status: '', country: '', sort: 'quality', quality: 'excellent', qualityCoverage: 0 });
+  apply({ status: '', country: '', sort: 'quality', quality: 'excellent', qualityCoverage: false });
   apply({ status: '', country: '', sort: 'quality', quality: 90 });
   apply({ status: '', country: '', sort: 'arbitrary', quality: 'good' });
   assert.equal(applied.length, 3);

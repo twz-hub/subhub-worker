@@ -14,13 +14,23 @@
   let qualityCache = new WeakMap();
   let reasonCountCache = new WeakMap();
 
-  function filterNodes(nodes, filters = {}) {
+  function filterNodes(nodes, filters = {}, getScore) {
     const list = records(nodes);
-    const protocol = filters?.protocol ?? '';
-    const source = filters?.source ?? '';
+    const protocol = filters?.protocol ?? filters?.protocolFilter ?? '';
+    const source = filters?.source ?? filters?.sourceFilter ?? '';
+    const quality = filters?.qualityFilter ?? '';
+    const reason = filters?.qualityReasonFilter ?? '';
+    const coverage = filters?.qualityCoverageFilter ?? '';
     if ((protocol !== '' && !token(protocol)) || (source !== '' && !token(source))) return [];
-    if (!protocol && !source) return list;
-    return list.filter(item => isRecord(item) && (!protocol || item.type === protocol) && (!source || item.source === source));
+    if (!protocol && !source && !quality && !reason && !coverage) return typeof getScore === 'function' ? list.slice() : list;
+    return list.filter(item => {
+      if (!isRecord(item) || (protocol && item.type !== protocol) || (source && item.source !== source)) return false;
+      if (!quality && !reason && !coverage) return true;
+      const score = typeof getScore === 'function' ? getScore(item) : globalThis.SubHubNodeQuality?.safeScoreNodeQuality?.(item);
+      return (!quality || score?.grade === quality) &&
+        (!reason || globalThis.SubHubNodeQuality?.matchesFilterReason?.(score, reason) === true) &&
+        (!coverage || globalThis.SubHubNodeEvidenceCoverage?.matches(score, coverage) === true);
+    });
   }
 
   function facets(nodes) {

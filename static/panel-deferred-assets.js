@@ -39,6 +39,8 @@
     settingsBackup: { mount: 'panelSettingsBackupMount', button: 'panelSettingsBackupLoad', label: '打开设置本地备份', script: 'panel-settings-backup', style: 'panel-settings-backup' },
     nodeFavorites: { mount: 'nodeFavoritesMount', button: 'nodeFavoritesLoad', label: '打开节点收藏夹', script: 'node-favorites', style: 'node-favorites' },
     nodeSavedViews: { script: 'node-saved-views', failureStatus: 'savedNodeViewStatus', retryButton: 'retrySavedNodeViews', successFocus: 'savedNodeViews' },
+    nodeWindow: { script: 'node-window', style: 'node-window' },
+    nodeEvidenceCoverage: { script: 'node-evidence-coverage', failureStatus: 'qualityCoverageStatus', failureStatusText: '样本覆盖筛选加载失败；节点列表仍可使用，重新进入节点页可重试。' },
     subscriptionTools: { mount: '', button: '', label: '订阅来源工具', script: 'subscription-tools', style: 'subscription-tools' },
     onboardingStats: { mount: '', button: '', label: '首次使用引导统计', script: 'panel-onboarding-stats', style: 'panel-onboarding-stats' },
     syncTimeline: { mount: 'panelSyncTimelineMount', button: 'panelSyncTimelineLoad', label: '查看同步日志时间线', script: 'panel-sync-timeline', style: 'panel-sync-timeline' },
@@ -207,11 +209,12 @@
       if (definition.failureStatus) {
         const status = document.getElementById(definition.failureStatus);
         const button = definition.retryButton && document.getElementById(definition.retryButton);
-        if (status) status.textContent = definition.failureStatusText || '筛选视图加载失败；可在此重试，未发出 API 请求。';
+        if (status) { status.hidden = false; status.textContent = definition.failureStatusText || '筛选视图加载失败；可在此重试，未发出 API 请求。'; }
+        if (definition.failureStatus === 'qualityCoverageStatus') document.getElementById('qualityCoverageFilter').value = '';
         if (button) button.hidden = false;
       }
     };
-    if (existing?.failed) {
+    if (existing?.failed && definition.retryButton) {
       showFailure();
       return false;
     }
@@ -231,7 +234,7 @@
       return true;
     }
     const record = records.get(name);
-    if (record) record.failed = true;
+    if (record && definition.retryButton) record.failed = true;
     showFailure();
     return false;
   }
@@ -258,6 +261,8 @@
         });
       };
     }
+    if (page === 'nodes') await loadPageModule('nodeWindow', ready);
+    if (page === 'nodes' && !records.get('nodeEvidenceCoverage')?.loaded) await loadPageModule('nodeEvidenceCoverage', ready);
     await Promise.all(modules.map(name => loadPageModule(name, ready)));
   }
 

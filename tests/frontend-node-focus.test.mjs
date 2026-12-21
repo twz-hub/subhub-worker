@@ -83,6 +83,7 @@ function fixture() {
   const render = runInNewContext(`let nodeVirtualScrollOnly = false; let nodeVirtualStart = -1; let nodeVirtualRowSize = 160; ${renderSource};renderNodes`, {
     state, document,
     $: selector => selector === '#nodeList' ? list : selector === '#nodeSearch' ? search : null,
+    hasFilters: () => false,
     hasLocalNodeFilters: () => false,
     sortedNodes: () => state.nodes,
     renderNodeRows: nodes => nodes.map(node => node.id).join(','),

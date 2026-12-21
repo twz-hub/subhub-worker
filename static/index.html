@@ -15,7 +15,6 @@
 <link rel="stylesheet" href="/node-detail.css">
 <link rel="stylesheet" href="/sub-links-ux.css">
 <link rel="stylesheet" href="/command-palette.css">
-<link rel="stylesheet" href="/node-window.css">
 <link rel="stylesheet" href="/panel-account-switch.css">
 </head>
 <body data-auth-state="checking">
@@ -478,6 +477,9 @@
       <label class="filter-field"><span data-i18n="nodes.qualityReason">评分依据</span><select class="input" id="qualityReasonFilter" aria-controls="nodeList">
         <option value="" data-i18n="nodes.allQualityReasons">全部评分依据</option>
       </select></label>
+      <label class="filter-field"><span id="qualityCoverageLabel">有效样本量</span><select class="input" id="qualityCoverageFilter" aria-controls="nodeList" aria-describedby="qualityCoverageStatus" disabled>
+        <option value="">全部样本覆盖</option>
+      </select><span class="muted" id="qualityCoverageStatus" role="status" aria-live="polite" hidden></span></label>
       <div class="node-filter-footer">
         <div class="chip-row choice-strip" id="statusChips" role="group" aria-label="检测状态">
           <button class="chip chip-active" data-status="" aria-pressed="true" data-i18n="nodes.all">全部</button>
@@ -1215,7 +1217,6 @@
 <script defer src="/sub-links-ux.js"></script>
 <script defer src="/command-palette.js"></script>
 <script defer src="/node-compare.js"></script>
-<script defer src="/node-window.js"></script>
 <script defer src="/panel-account-switch.js"></script>
 <script defer src="/panel-deferred-assets.js"></script>
 <script defer src="/panel-accessibility.js"></script>

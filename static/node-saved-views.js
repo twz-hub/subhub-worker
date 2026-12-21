@@ -7,6 +7,7 @@
   const validStatuses = new Set(['', 'alive', 'dead', 'unknown']);
   const validSorts = new Set(['default', 'latency', 'name', 'quality']);
   const validQualities = new Set(['', 'excellent', 'good', 'fair', 'poor', 'unknown']);
+  const validQualityCoverages = new Set(['', 'limited', 'developing', 'broader', 'unrated', 'unknown', 'error']);
   const validQualityReasons = new Set(['', 'unavailable', 'status', 'latency_missing', 'latency', 'samples', 'stability',
     'fail_streak', 'freshness_missing', 'freshness', 'unrated', 'no-deductions', 'error']);
   const validFacet = value => typeof value === 'string' && value.length <= 128 && !/[^a-zA-Z0-9:_-]/.test(value);
@@ -61,13 +62,14 @@
       const name = typeof item.name === 'string' ? item.name.trim() : '';
       const quality = item.quality === undefined ? '' : item.quality;
       const qualityReason = item.qualityReason === undefined ? '' : item.qualityReason;
+      const qualityCoverage = item.qualityCoverage === undefined ? '' : item.qualityCoverage;
       const protocol = item.protocol === undefined ? '' : item.protocol;
       const source = item.source === undefined ? '' : item.source;
       if (!name || name.length > 40 || names.has(name.toLowerCase()) ||
-          !validStatuses.has(item.status) || !validSorts.has(item.sort) || !validQualities.has(quality) || !validQualityReasons.has(qualityReason) ||
+          !validStatuses.has(item.status) || !validSorts.has(item.sort) || !validQualities.has(quality) || !validQualityReasons.has(qualityReason) || !validQualityCoverages.has(qualityCoverage) ||
           typeof item.country !== 'string' || item.country.length > 128 || !validFacet(protocol) || !validFacet(source)) continue;
       names.add(name.toLocaleLowerCase());
-      views.push({ name, status: item.status, country: item.country, sort: item.sort, quality, qualityReason, protocol, source });
+      views.push({ name, status: item.status, country: item.country, sort: item.sort, quality, qualityReason, qualityCoverage, protocol, source });
       if (views.length === MAX_VIEWS) break;
     }
     return views;
@@ -161,11 +163,12 @@
     const country = $('countryFilter').value;
     const quality = $('qualityFilter').value;
     const qualityReason = $('qualityReasonFilter').value;
+    const qualityCoverage = $('qualityCoverageFilter').value;
     const protocol = $('protocolFilter').value;
     const source = $('sourceFilter').value;
-    if (!validStatuses.has(status) || !validSorts.has(sort) || !validQualities.has(quality) || !validQualityReasons.has(qualityReason) ||
+    if (!validStatuses.has(status) || !validSorts.has(sort) || !validQualities.has(quality) || !validQualityReasons.has(qualityReason) || !validQualityCoverages.has(qualityCoverage) ||
         typeof country !== 'string' || country.length > 128 || !validFacet(protocol) || !validFacet(source)) return null;
-    return { status, country, sort, quality, qualityReason, protocol, source };
+    return { status, country, sort, quality, qualityReason, qualityCoverage, protocol, source };
   }
 
   controls.list.addEventListener('change', () => {
@@ -198,7 +201,7 @@
     if (!views) return;
     const view = selectedView(views);
     if (!view) return;
-    document.dispatchEvent(new CustomEvent('subhub:apply-node-view', { detail: view }));
+    document.dispatchEvent(new CustomEvent('subhub:apply-node-view', { detail: globalThis.SubHubNodeEvidenceCoverage ? view : { ...view, qualityCoverage: '' } }));
     controls.status.textContent = '已应用';
   });
 
@@ -245,9 +248,10 @@
     if (!match) return;
     const payload = decode(match[1]);
     const view = payload?.version === 1 && payload.view && typeof payload.view === 'object' ? payload.view : null;
-    if (!view || !validStatuses.has(view.status) || !validSorts.has(view.sort) || !validQualities.has(view.quality ?? '') || !validQualityReasons.has(view.qualityReason ?? '') ||
+    if (!view || !validStatuses.has(view.status) || !validSorts.has(view.sort) || !validQualities.has(view.quality ?? '') || !validQualityReasons.has(view.qualityReason ?? '') || !validQualityCoverages.has(view.qualityCoverage ?? '') ||
       typeof view.country !== 'string' || !validFacet(view.protocol ?? '') || !validFacet(view.source ?? '')) return;
-    document.dispatchEvent(new CustomEvent('subhub:apply-node-view', { detail: { ...view, name: '分享视图' } }));
+    document.dispatchEvent(new CustomEvent('subhub:apply-node-view', { detail: globalThis.SubHubNodeEvidenceCoverage
+      ? { ...view, name: '分享视图' } : { ...view, name: '分享视图', qualityCoverage: '' } }));
     controls.status.textContent = '已从分享链接恢复筛选视图';
     history.replaceState(null, '', location.pathname + location.search);
   }

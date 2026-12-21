@@ -5,6 +5,8 @@ import { runInNewContext } from 'node:vm';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const quality = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
+const evidenceCoverage = readFileSync(new URL('../static/node-evidence-coverage.js', import.meta.url), 'utf8');
+const workspace = readFileSync(new URL('../static/node-workspace.js', import.meta.url), 'utf8');
 
 function section(start: string, end: string) {
   const first = app.indexOf(start), last = app.indexOf(end, first);
@@ -30,8 +32,8 @@ const facets = section('function applyLocalNodeFacet(', "$('#protocolFilter').ad
 
 test('protocol, source and quality are intersected and each facet invalidates the cached result', () => {
   const nodes = inventory();
-  const state = { nodes, sortMode: 'default', qualityFilter: '', protocolFilter: '', sourceFilter: '' };
-  const sorted = runInNewContext(quality + '\n' + sorting + ';sortedNodes', { state });
+  const state = { nodes, sortMode: 'default', qualityFilter: '', qualityCoverageFilter: '', protocolFilter: '', sourceFilter: '' };
+  const sorted = runInNewContext(quality + '\n' + evidenceCoverage + '\n' + workspace + '\n' + sorting + ';sortedNodes', { state });
   const ids = () => Array.from(sorted(), (node: any) => node.id);
   assert.equal(ids().length, 5);
   state.protocolFilter = 'ss';
@@ -40,6 +42,13 @@ test('protocol, source and quality are intersected and each facet invalidates th
   assert.deepEqual(ids(), ['ss-sub', 'ss-dead', 'ss-unknown']);
   state.qualityFilter = 'excellent';
   assert.deepEqual(ids(), ['ss-sub']);
+  state.qualityFilter = '';
+  state.qualityCoverageFilter = 'limited';
+  assert.deepEqual(ids(), []);
+  state.qualityCoverageFilter = 'developing';
+  assert.deepEqual(ids(), ['ss-sub', 'ss-dead']);
+  state.qualityCoverageFilter = '';
+  state.qualityFilter = 'excellent';
   state.protocolFilter = 'vless';
   assert.deepEqual(ids(), ['vless-sub']);
   state.sourceFilter = 'text';
@@ -48,16 +57,18 @@ test('protocol, source and quality are intersected and each facet invalidates th
 });
 
 test('local facet changes reset selection and pagination without loading or changing the inventory', () => {
-  const state = { nodes: inventory(), sortMode: 'default', qualityFilter: 'excellent', qualityReasonFilter: '', protocolFilter: '', sourceFilter: '',
+  const state = { nodes: inventory(), sortMode: 'default', qualityFilter: 'excellent', qualityReasonFilter: '', qualityCoverageFilter: '', protocolFilter: '', sourceFilter: '',
     nodeQueryKey: '', filters: { q: '', status: '', country: '' }, selected: new Set(['vless-sub']), renderLimit: 800 };
   const reset = { hidden: true };
   let requests = 0;
   const renders: string[][] = [];
   const original = state.nodes;
-  const apply = runInNewContext([quality, sorting, facets, ';applyLocalNodeFacet'].join('\n'), {
+  const apply = runInNewContext([quality, evidenceCoverage, sorting, facets, ';applyLocalNodeFacet'].join('\n'), {
     state, SubHubNodeQuality: { isFilterReason: (value: string) => ['', 'freshness'].includes(value) }, $: () => reset,
     SubHubNodeWorkspace: { validFacet: (field: string, value: string) => field === 'qualityReasonFilter'
-      ? ['', 'freshness'].includes(value) : ['protocolFilter', 'sourceFilter'].includes(field) && typeof value === 'string' && !/[^a-zA-Z0-9:_-]/.test(value) },
+      ? ['', 'freshness'].includes(value) : ['protocolFilter', 'sourceFilter'].includes(field) && typeof value === 'string' && !/[^a-zA-Z0-9:_-]/.test(value),
+      hasFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country) },
+    hasNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country),
     api() { requests++; }, loadNodes() { requests++; },
     renderNodes() { renders.push(state.nodes.filter(node => !state.protocolFilter || node.type === state.protocolFilter).map(node => node.id)); },
   });
@@ -81,6 +92,10 @@ test('local facet changes reset selection and pagination without loading or chan
   assert.equal(state.renderLimit, 200);
   apply('qualityReasonFilter', 'not-a-reason');
   assert.equal(state.qualityReasonFilter, 'freshness');
+  apply('qualityCoverageFilter', 'developing');
+  assert.equal(state.qualityCoverageFilter, 'developing');
+  apply('qualityCoverageFilter', 'invalid');
+  assert.equal(state.qualityCoverageFilter, 'developing');
   apply('sourceFilter', ''); apply('protocolFilter', '');
   assert.equal(state.qualityFilter, 'excellent');
   assert.equal(state.qualityReasonFilter, 'freshness');
@@ -88,14 +103,17 @@ test('local facet changes reset selection and pagination without loading or chan
 });
 
 test('pending and failed inventory keeps its loading state while local filters change', () => {
-  const state = { protocolFilter: '', sourceFilter: '', qualityFilter: '', selected: new Set(['stale']), renderLimit: 900,
+  const state = { protocolFilter: '', sourceFilter: '', qualityFilter: '', qualityReasonFilter: '', qualityCoverageFilter: '', selected: new Set(['stale']), renderLimit: 900,
     nodeQueryKey: null, filters: { q: '', status: '', country: '' } };
   let renders = 0;
-  const apply = runInNewContext(facets + ';applyLocalNodeFacet', {
+  const apply = runInNewContext(evidenceCoverage + '\n' + facets + ';applyLocalNodeFacet', {
     state, SubHubNodeQuality: { isFilterReason: (value: string) => ['', 'text'].includes(value) },
+    SubHubNodeEvidenceCoverage: { isFilter: (value: string) => ['', 'limited', 'developing', 'broader', 'unrated', 'unknown', 'error'].includes(value) },
     SubHubNodeWorkspace: { validFacet: (field: string, value: string) => field === 'qualityReasonFilter'
       ? ['', 'text'].includes(value) : ['protocolFilter', 'sourceFilter'].includes(field) && typeof value === 'string' && !/[^a-zA-Z0-9:_-]/.test(value) },
-    hasLocalNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.protocolFilter || state.sourceFilter),
+    hasLocalNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.protocolFilter || state.sourceFilter),
+    hasNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country),
+    hasFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country),
     $: () => ({}), renderNodes() { renders++; },
   });
   apply('sourceFilter', 'text');
@@ -106,18 +124,20 @@ test('pending and failed inventory keeps its loading state while local filters c
   apply('sortMode', 'name');
   apply('sourceFilter', '<script>');
   apply('protocolFilter', {});
+  apply('qualityCoverageFilter', 'error');
+  assert.equal(state.qualityCoverageFilter, 'error');
   assert.equal(state.sourceFilter, 'text');
   assert.equal(state.protocolFilter, '');
 });
 
 test('select all and current-list probing use the exact protocol-source-quality intersection', async () => {
-  const state = { nodes: inventory(), sortMode: 'default', qualityFilter: 'excellent', protocolFilter: 'ss',
+  const state = { nodes: inventory(), sortMode: 'default', qualityFilter: 'excellent', qualityCoverageFilter: '', protocolFilter: 'ss',
     sourceFilter: 'subscription', selected: new Set<string>() };
   const handlers = new Map<string, (event?: any) => any>();
   const posts: any[] = [];
   let polls = 0;
   runInNewContext([
-    quality, sorting,
+    quality, evidenceCoverage, workspace, sorting,
     section("$('#cbAll').addEventListener", "$('#btnClearSelection').addEventListener"),
     section("$('#btnTestVisible').addEventListener", '/* 排序 */'),
   ].join('\n'), {

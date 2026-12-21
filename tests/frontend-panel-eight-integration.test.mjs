@@ -21,7 +21,8 @@ test('eighth-block modules load only after an accessible explicit action', () =>
     assert.ok(html.includes(`id="${id}"`));
     assert.ok(html.includes(`aria-describedby="${id}Status"`));
   }
-  assert.ok(html.includes('/node-window.js'));
+  assert.doesNotMatch(html, /<script[^>]+src="\/node-window\.js"/);
+  assert.match(readFileSync(new URL('../static/panel-deferred-assets.js', import.meta.url), 'utf8'), /nodeWindow:\s*\{\s*script:\s*'node-window',\s*style:\s*'node-window'\s*\}/);
 });
 
 test('five thousand rows use bounded scroll windows and retain selections', () => {
@@ -75,6 +76,8 @@ test('changing a local facet returns to the first window without a server reques
   const state = { nodeOffset: 4900, renderLimit: 200, selected: new Set(['4999']), filters: {}, nodeQueryKey: 'loaded' };
   let rendered = 0;
   const context = { state, $: () => ({}), renderNodes() { rendered++; },
+    hasFilters: () => true,
+    hasNodeFilters: () => !!(state.qualityFilter || state.qualityReasonFilter || state.qualityCoverageFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country),
     SubHubNodeWorkspace: { validFacet: (field, value) => field === 'protocolFilter' && value === 'vless' } };
   const facet = app.slice(app.indexOf('function applyLocalNodeFacet('), app.indexOf("$('#protocolFilter').addEventListener"));
   runInNewContext(facet + ';applyLocalNodeFacet("protocolFilter", "vless")', context);
