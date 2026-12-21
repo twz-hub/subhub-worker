@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -13,6 +14,7 @@ class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');
   userReads = 0;
   failPasswordUpgrade = false;
+  failSessionRead = false;
   beforeUserRead?: () => Promise<void>;
 
   constructor() {
@@ -24,6 +26,9 @@ class MemoryD1 {
       sql, args: [] as any[],
       bind(...args: any[]) { this.args = args; return this; },
       async first() {
+        if (database.failSessionRead && sql === 'SELECT id,username,role,session_version FROM users WHERE id=?') {
+          throw new Error('synthetic session lookup failure');
+        }
         if (sql === 'SELECT * FROM users WHERE username=?') {
           database.userReads++;
           await database.beforeUserRead?.();
@@ -84,6 +89,11 @@ async function seedUser(db: MemoryD1, username = 'admin', hash?: string) {
 }
 function login(db: MemoryD1, supplied = 'wrong-password', username = 'admin', ip?: string) {
   return authRoutes['POST /api/login'](context(db, '/api/login', { username, password: supplied }, ip));
+}
+function signedCookie(payload: Record<string, unknown>) {
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = createHmac('sha256', sessionSecret).update(encoded).digest('hex');
+  return `__Host-subhub_panel=${encoded}.${signature}`;
 }
 function deferred() {
   let resolve!: () => void;
@@ -259,6 +269,23 @@ test('successful PBKDF2 and legacy logins retain signed sessions; legacy hashes 
     const upgraded = db.sqlite.prepare('SELECT password_sha FROM users WHERE id=?').get('legacy-id') as { password_sha: string };
     assert.match(upgraded.password_sha, /^pbkdf2\$/);
     assert.equal(db.attempts('ip:198.51.100.10')?.failures, 0);
+  } finally { db.close(); }
+});
+
+test('session lookup infrastructure failures propagate instead of becoming anonymous sessions', async () => {
+  const db = new MemoryD1();
+  try {
+    await seedUser(db);
+    const ctx = context(db, '/api/me', {});
+    ctx.request = new Request(ctx.url, { headers: { Cookie: signedCookie({ id: 'admin-id', version: 'test-session-version', exp: Date.now() + 60_000 }) } });
+    db.failSessionRead = true;
+    await assert.rejects(getSession(ctx), /synthetic session lookup failure/);
+
+    db.failSessionRead = false;
+    ctx.env.CLOUD = { checkDeviceSession: async () => { throw new Error('synthetic device-session lookup failure'); } } as unknown as Env['CLOUD'];
+    ctx.request = new Request(ctx.url, { headers: { Cookie: signedCookie({ id: 'admin-id', version: 'test-session-version',
+      exp: Date.now() + 60_000, sid: 'a'.repeat(32) }) } });
+    await assert.rejects(getSession(ctx), /synthetic device-session lookup failure/);
   } finally { db.close(); }
 });
 

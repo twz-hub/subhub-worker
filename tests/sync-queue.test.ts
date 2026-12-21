@@ -65,6 +65,16 @@ test('sync contention uses configured quota strategy and stable persisted servic
     { strategy: 'equal_share', weights: {} }, { heavy: 3, light: 1 }).sourceId, 'light');
 });
 
+test('prototype-shaped source IDs use own fairness counts and weights only', () => {
+  const ordinary = { id: 'ordinary', lastAttemptAt: 0, nodeCount: 1 };
+  const constructor = { id: 'constructor', lastAttemptAt: 0, nodeCount: 1 };
+  assert.equal(selectSyncSource([ordinary, constructor], 1, now, undefined, undefined, { ordinary: 1 }).sourceId, 'constructor');
+  assert.equal(selectSyncSource([constructor, ordinary], 1, now, undefined,
+    { strategy: 'priority_first', weights: { ordinary: 5 } }).sourceId, 'ordinary');
+  const proto = { id: '__proto__', lastAttemptAt: 0, nodeCount: 1 };
+  assert.equal(selectSyncSource([ordinary, proto], 1, now, undefined, undefined, { ordinary: 1 }).sourceId, '__proto__');
+});
+
 test('source governance applies suspension, adaptive intervals and quality-weighted service', () => {
   const suspended = selectSyncSource([{ id: 'suspended', lastAttemptAt: now - 60_000, nodeCount: 1,
     suspendedUntil: now + 10_000 }], 1, now);

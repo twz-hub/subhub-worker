@@ -105,6 +105,19 @@ test('action alert rules count only their configured failures and suppress indep
   assert.doesNotMatch(JSON.stringify(first), /PRIVATE|password_sha/);
 });
 
+test('prototype-shaped action rule IDs retain their suppression deadline', () => {
+  const log = event(undefined as any, 'POST /api/restore', 500, now);
+  const policy = { ...auditAlertPolicyDefaults(), enabled: true, suppressMs: 60_000,
+    actionRules: [{ id: '__proto__', action: 'POST /api/restore', outcome: 'failed' as const,
+      threshold: 1, windowMs: 60_000, severity: 'alert' as const }] };
+  const first = evaluateAuditAlerts(log, policy, undefined, now);
+  assert.equal(first.alerts.length, 1);
+  assert.equal(Object.hasOwn(first.suppression.actionRules, '__proto__'), true);
+  assert.equal(first.suppression.actionRules['__proto__'], now + 60_000);
+  const second = evaluateAuditAlerts(log, policy, first.suppression, now + 1_000);
+  assert.deepEqual(second.alerts, []);
+});
+
 test('failed-rate trend warning compares adjacent complete windows and suppresses duplicate reports', () => {
   let log = undefined as unknown;
   for (let index = 0; index < 4; index++) log = event(log as any, 'POST /api/settings', 200, now - 100 * 60_000 + index * 1000);

@@ -73,13 +73,14 @@ async function storeBackup(db: MemoryD1, name: string, value: Row, created: stri
 test('backup comparison reports bounded aggregate changes without payload or secret values', async context => {
   const { db, env } = fixture(context);
   const shared = 'a'.repeat(64);
+  const observationTime = Date.now() - 10_000;
   const left = payload({
     nodes: [node('node-a', shared), node('node-old', 'b'.repeat(64))],
     tokens: [{ id: 'token-a', token: 'sk-PRIVATE_TOKEN_1234567890', remark: 'PRIVATE_REMARK', created: '2026-12-18', hits: 1, last_hit: null }],
     subs: [{ id: 'sub-a', name: 'PRIVATE_SOURCE', url: 'https://private.invalid/SECRET', node_ids: ['node-a'], created: '2026-12-18', last_sync: null, traffic: {}, traffic_updated: null }],
     settings: { auto_backup: true, clash_api_secret: 'PRIVATE_SETTING_SECRET' },
     metadata: { version: 1, sourceLabels: { version: 1, entries: { 'source-a': { group: 'one', tags: ['x'], updatedAt: Date.now() - 10_000 } } },
-      regionalProbes: { version: 1, observations: [{ nodeId: 'node-a', region: 'ap-east', observedAt: Date.now() - 10_000, status: 'alive', latencyMs: 30 }] } },
+      regionalProbes: { version: 1, observations: [{ nodeId: 'node-a', region: 'ap-east', observedAt: observationTime, status: 'alive', latencyMs: 30 }] } },
   });
   const right = payload({
     nodes: [node('node-a', shared, 'dead'), node('node-new', 'c'.repeat(64))],
@@ -88,7 +89,7 @@ test('backup comparison reports bounded aggregate changes without payload or sec
       { id: 'sub-b', name: 'SECOND', url: 'https://private.invalid/SECOND', node_ids: [], created: '2026-12-18', last_sync: null, traffic: {}, traffic_updated: null }],
     settings: { auto_backup: false, clash_api_secret: 'DIFFERENT_SECRET', clash_dns: true },
     metadata: { version: 1, sourceLabels: { version: 1, entries: { 'source-a': { group: 'two', tags: ['x'], updatedAt: Date.now() - 10_000 } } },
-      regionalProbes: { version: 1, observations: [{ nodeId: 'node-a', region: 'ap-east', observedAt: Date.now() - 10_000, status: 'dead', latencyMs: null }] } },
+      regionalProbes: { version: 1, observations: [{ nodeId: 'node-a', region: 'ap-east', observedAt: observationTime, status: 'dead', latencyMs: null }] } },
   });
   await storeBackup(db, 'subhub-left.json', left, '2026-12-17T00:00:00.000Z');
   await storeBackup(db, 'subhub-right.json', right, '2026-12-18T00:00:00.000Z');

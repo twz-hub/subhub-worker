@@ -41,6 +41,7 @@ export async function getSession(ctx: Context): Promise<Session | null> {
   if (values.length !== 1) return null;
   const value = values[0].slice(name.length + 1);
   if (!value || value.length > 2048) return null;
+  let data: any;
   try {
     // Authenticate one canonical payload/signature pair; never ignore trailing segments.
     const parts = /^([A-Za-z0-9_-]+)\.([a-f0-9]{64})$/.exec(value);
@@ -49,20 +50,20 @@ export async function getSession(ctx: Context): Promise<Session | null> {
     if (!safeEqual(await signature(payload, secret(ctx)), sig)) return null;
     const decoded = base64Decode(payload);
     if (!decoded || base64Url(decoded) !== payload) return null;
-    const data = JSON.parse(decoded);
+    data = JSON.parse(decoded);
     if (!data || typeof data !== 'object' || Array.isArray(data) ||
         typeof data.id !== 'string' || !data.id || data.id.length > 128 ||
         typeof data.version !== 'string' || !data.version || data.version.length > 128 ||
         !Number.isSafeInteger(data.exp) || data.exp <= Date.now() || data.exp > Date.now() + TTL * 1000 + 60000) return null;
     if (data.sid !== undefined && (typeof data.sid !== 'string' || !/^[a-f0-9]{32}$/.test(data.sid))) return null;
-    const user = await ctx.env.DB.prepare('SELECT id,username,role,session_version FROM users WHERE id=?').bind(data.id).first<any>();
-    if (!user || user.session_version !== data.version) return null;
-    if (data.sid && !await ctx.env.CLOUD?.checkDeviceSession?.(user.id, user.session_version, data.sid)) return null;
-    return { id: user.id, username: user.username, role: user.role, version: user.session_version, ...(data.sid ? { sid: data.sid } : {}) };
   } catch (error) {
     if (error instanceof AppSignal) throw error;
     return null;
   }
+  const user = await ctx.env.DB.prepare('SELECT id,username,role,session_version FROM users WHERE id=?').bind(data.id).first<any>();
+  if (!user || user.session_version !== data.version) return null;
+  if (data.sid && !await ctx.env.CLOUD?.checkDeviceSession?.(user.id, user.session_version, data.sid)) return null;
+  return { id: user.id, username: user.username, role: user.role, version: user.session_version, ...(data.sid ? { sid: data.sid } : {}) };
 }
 async function loginResponse(ctx: Context, user: any) {
   const createdAt = Date.now(), exp = createdAt + TTL * 1000;
