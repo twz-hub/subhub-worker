@@ -11,6 +11,10 @@ import { stripVTControlCharacters } from 'node:util';
 import { parseJsonc } from './deploy-readiness.mjs';
 
 const SOURCE_DIRECTORIES = ['src', 'static', 'migrations', 'scripts', 'tests', 'qa'];
+// Tests read documentation and the verify workflow; copy them when present so
+// isolated runs (e.g. the alt-mirror CI) do not fail with ENOENT.
+const OPTIONAL_DIRECTORIES = ['docs'];
+const OPTIONAL_FILES = ['.github/workflows/verify.yml'];
 const ROOT_FILES = ['package.json', 'package-lock.json', 'tsconfig.json', 'README.md'];
 const CONFIG_KEYS = new Set(['$schema', 'name', 'account_id', 'main', 'compatibility_date', 'compatibility_flags',
   'workers_dev', 'routes', 'dev', 'vars', 'assets', 'd1_databases', 'durable_objects', 'exports', 'triggers', 'observability']);
@@ -169,6 +173,25 @@ export function prepareVerification(projectRoot = process.cwd(), options = {}) {
   requireCondition(!relative(root, runDirectory).startsWith(`..${sep}`), 'UNSAFE_VERIFICATION_OUTPUT');
   const copiedFiles = [];
   for (const name of SOURCE_DIRECTORIES) copyDirectory(join(root, name), join(runDirectory, name), name, copiedFiles);
+  for (const name of OPTIONAL_DIRECTORIES) {
+    try {
+      const stat = lstatSync(join(root, name));
+      if (stat.isDirectory() && !stat.isSymbolicLink()) {
+        copyDirectory(join(root, name), join(runDirectory, name), name, copiedFiles);
+      }
+    } catch { /* optional input absent */ }
+  }
+  for (const name of OPTIONAL_FILES) {
+    try {
+      const from = join(root, ...name.split('/'));
+      if (lstatSync(from).isFile() && !lstatSync(from).isSymbolicLink()) {
+        const to = join(runDirectory, ...name.split('/'));
+        mkdirSync(dirname(to), { recursive: true });
+        copyFileSync(from, to);
+        copiedFiles.push(name);
+      }
+    } catch { /* optional input absent */ }
+  }
   for (const name of ROOT_FILES) {
     copyFileSync(join(root, name), join(runDirectory, name));
     copiedFiles.push(name);
