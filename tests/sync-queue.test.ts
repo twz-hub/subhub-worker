@@ -91,6 +91,12 @@ test('source governance applies suspension, adaptive intervals and quality-weigh
   assert.equal(fair.sourceId, 'trusted');
 });
 
+test('future persisted attempts do not suppress a source indefinitely', () => {
+  const result = selectSyncSource([{ id: 'future', lastAttemptAt: now + 60 * 60_000, nodeCount: 1 }], 60, now);
+  assert.equal(result.sourceId, 'future');
+  assert.equal(result.nextAt, now + 60_000);
+});
+
 test('250-source benchmark compares throttling intervals and priority-weighted service under a daily write budget', () => {
   const simulate = (intervalMin: number, strategy: 'equal_share' | 'priority_first', dailyLimit = 1_000_000) => {
     const sources = Array.from({ length: 250 }, (_, index) => ({

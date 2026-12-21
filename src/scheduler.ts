@@ -127,10 +127,10 @@ const productionDependencies: SchedulerDependencies = {
       ? selections[selectionKey] : 0;
     Object.defineProperty(selections, selectionKey, { value: Math.min(1_000_000, previousSelection + 1), enumerable: true, writable: true, configurable: true });
     let changed = false;
-    await withDataLock(env, async () => {
+    await withDataLock(env, async leaseToken => {
       const result = env.CLOUD?.syncSubscriptionResumable
         ? await env.CLOUD.syncSubscriptionResumable(env, due)
-        : await syncSubscription(env, due);
+        : await syncSubscription(env, due, leaseToken || undefined);
       changed = !('unchanged' in result) && !('retained' in result);
     }, true);
     // Selection is ordered by last attempt; give the next subscription its turn.
@@ -249,7 +249,7 @@ export function normalizeSchedulerState(input: unknown, nowMs = Date.now()): Sch
     version: 1, cursor, due, nodeCount, inventoryRefreshedAt, day, healthWrites,
     healthPausedUntil: pause(raw.healthPausedUntil), quotaPausedUntil: pause(raw.quotaPausedUntil),
     failures, syncAttempts, syncSelections, ...(lastPhase ? { lastPhase } : {}), ...(lastError ? { lastError } : {}),
-    ...(isRecord(raw.probeFairness) ? { probeFairness: normalizeProbeFairness(raw.probeFairness) } : {}),
+    ...(isRecord(raw.probeFairness) ? { probeFairness: normalizeProbeFairness(raw.probeFairness, now) } : {}),
     ...(Object.keys(backupStatus).length ? { backupStatus } : {}),
   };
 }

@@ -12,6 +12,12 @@ const base = 'effectDays=1&compare=previous&format=csv';
 const parse = (query: string) => cleanupEffectQuery(new URLSearchParams(query));
 const metrics = normalizeCapacityCleanup(undefined, now);
 
+test('cleanup metrics preserve epoch zero timestamps', () => {
+  const restored = normalizeCapacityCleanup({ version: 1, lastSuccessAt: 0, lastFailureAt: 0 }, 0);
+  assert.equal(restored.lastSuccessAt, 0);
+  assert.equal(restored.lastFailureAt, 0);
+});
+
 function episode(at: number, recoveryDelay: number, revision = 0) {
   const policy = { ...metrics.escalationPolicy, revision };
   const opening = cleanupFailed(cleanupFailed(metrics, 'alarm', at), 'alarm', at).backlogEvents[0];

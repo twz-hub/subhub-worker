@@ -92,6 +92,14 @@ test('malformed JSON and non-object authentication payloads reject before queuin
   assert.doesNotMatch(await response.text(), /SYNTHETIC_PRIVATE_DETAIL/);
 });
 
+test('small JSON bodies enforce structural depth and strict UTF-8 decoding', async () => {
+  let nested = '0';
+  for (let index = 0; index < 33; index++) nested = `{"a":${nested}}`;
+  await rejected(prepareSmallJsonRequest(request('/api/login', nested)), 400);
+  const malformed = new Uint8Array([123, 34, 110, 111, 116, 101, 34, 58, 34, 0xc3, 0x28, 34, 125]);
+  await rejected(prepareSmallJsonRequest(request('/api/login', malformed)), 400);
+});
+
 test('unfinished public bodies time out and cancel without waiting for cancel hooks', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let cancelled = false;

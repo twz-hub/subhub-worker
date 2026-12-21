@@ -39,7 +39,7 @@ test('acknowledge, silence and resume enforce incident state and reject stale ac
   const resumed = applyCapacityAction(silenced, 'resume', id, undefined, now + 3);
   assert.equal(resumed.incidents[0].silencedUntil, null);
   assert.throws(() => applyCapacityAction(resumed, 'silence', id, 0, now), /时长无效/);
-  assert.throws(() => applyCapacityAction(resumed, 'resume', id, undefined, now), /未静默/);
+  assert.throws(() => applyCapacityAction(resumed, 'resume', id, undefined, now + 4), /未静默/);
 });
 
 test('capacity actions carry a monotonic revision and reject concurrent stale writes', () => {
@@ -73,6 +73,25 @@ test('capacity view returns suggestions only after enough observed days and keep
   const normalized = normalizeCapacityAlertState({ version: 1, sequence: 'bad', incidents: [{ id: 'bad' }] });
   assert.deepEqual(normalized.incidents, []);
   assert.equal(normalized.version, 2);
+});
+
+test('normalization discards future events but preserves a valid incident silence TTL', () => {
+  const now = Date.parse('2026-12-14T12:00:00.000Z');
+  const valid = normalizeCapacityAlertState({ version: 2, sequence: 1, revision: 1, executionSequence: 1,
+    incidents: [{ id: 'd1_reads-1', resource: 'd1_reads', level: 'warning', openedAt: now - 1, updatedAt: now,
+      lastPercent: 90, acknowledgedAt: null, silencedUntil: now + 15 * 60_000, resolvedAt: null }], history: [],
+    executions: [{ id: 'execution-1', at: now, action: 'incident_opened', incidentId: 'd1_reads-1', resource: 'd1_reads', outcome: 'opened' }], targets: [] }, now);
+  assert.equal(valid.incidents[0].silencedUntil, now + 15 * 60_000);
+  const future = normalizeCapacityAlertState({ version: 2, sequence: 2, revision: 1, executionSequence: 1,
+    incidents: [{ id: 'd1_reads-2', resource: 'd1_reads', level: 'warning', openedAt: now + 1, updatedAt: now + 1,
+      lastPercent: 90, acknowledgedAt: now + 1, silencedUntil: now + 15 * 60_000, resolvedAt: null }], history: [],
+    executions: [{ id: 'execution-1', at: now + 1, action: 'incident_opened', incidentId: 'd1_reads-2', resource: 'd1_reads', outcome: 'opened' }], targets: [] }, now);
+  assert.deepEqual(future.incidents, []);
+  assert.deepEqual(future.executions, []);
+  const futureResolved = normalizeCapacityAlertState({ version: 2, sequence: 3, revision: 1, executionSequence: 1,
+    incidents: [{ id: 'd1_reads-3', resource: 'd1_reads', level: 'warning', openedAt: now - 1, updatedAt: now,
+      lastPercent: 90, acknowledgedAt: null, silencedUntil: null, resolvedAt: now + 1 }], history: [], executions: [], targets: [] }, now);
+  assert.deepEqual(futureResolved.incidents, []);
 });
 
 test('active capacity alerts create bounded scale-up recommendations and one durable execution record', () => {

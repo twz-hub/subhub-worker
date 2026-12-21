@@ -9,6 +9,10 @@ const REMOTE_TIMEOUT_MS = 20_000;
 const MAX_REMOTE_TIMEOUT_MS = 60_000;
 const TRANSIENT_UPSTREAM_STATUSES = new Set([502, 503, 504]);
 
+export class InvalidUtf8Error extends PublicError {
+  constructor() { super('响应包含无效 UTF-8'); }
+}
+
 async function waitBeforeRetry(signal: AbortSignal, remaining: () => number): Promise<void> {
   const delay = Math.min(100, remaining());
   if (signal.aborted || delay <= 0) throw new PublicError('无法连接远程服务或请求超时');
@@ -75,9 +79,13 @@ function isDnsAddress(value: unknown, type: 'A' | 'AAAA'): value is string {
   } catch { return false; }
 }
 
-export async function readLimitedData(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal): Promise<{ text: string; bytes: Uint8Array }> {
+export async function readLimitedData(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal, strictUtf8 = true): Promise<{ text: string; bytes: Uint8Array }> {
   if (!body) return { text: '', bytes: new Uint8Array() };
-  const reader = body.getReader(), decoder = new TextDecoder();
+  const reader = body.getReader(), decoder = new TextDecoder('utf-8', { fatal: strictUtf8 });
+  const decode = (chunk?: Uint8Array, stream = false) => {
+    try { return decoder.decode(chunk, { stream }); }
+    catch { throw new InvalidUtf8Error(); }
+  };
   let size = 0, text = '';
   const chunks: Uint8Array[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -109,12 +117,12 @@ export async function readLimitedData(body: ReadableStream<Uint8Array> | null, l
       size += chunk.value.byteLength;
       if (size > limit) { void reader.cancel().catch(() => {}); throw new PublicError(`响应超过 ${limit / 1024 / 1024} MiB 限制`); }
       chunks.push(chunk.value);
-      text += decoder.decode(chunk.value, { stream: true });
+      text += decode(chunk.value, true);
     }
     const bytes = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return { text: text + decoder.decode(), bytes };
+    return { text: text + decode(), bytes };
   } finally {
     if (timer) clearTimeout(timer);
     if (abort) signal?.removeEventListener('abort', abort);
@@ -182,7 +190,7 @@ async function assertPublicAddress(url: URL, signal: AbortSignal, remaining: () 
   if (records.some(isPrivateHost)) throw new PublicError('订阅服务器解析到了内网或保留地址');
 }
 
-export async function fetchSubscription(env: RemoteHttpPolicy, input: string, options: { headers?: HeadersInit; httpsOnly?: boolean; redirects?: boolean; timeout?: number } = {}) {
+export async function fetchSubscription(env: RemoteHttpPolicy, input: string, options: { headers?: HeadersInit; httpsOnly?: boolean; redirects?: boolean; timeout?: number; allowPartialUtf8?: boolean } = {}) {
   assertRemoteHttpEnabled(env);
   // The selected deployment transport owns the connection boundary. DNS
   // prechecks do not pin the address used by a later hostname connection.
@@ -235,13 +243,15 @@ export async function fetchSubscription(env: RemoteHttpPolicy, input: string, op
     if (!response.ok) { cancelBody(response.body); throw new PublicError(`远程服务返回 HTTP ${response.status}`); }
     if (Number(response.headers.get('Content-Length')) > MAX_BODY) { cancelBody(response.body); throw new PublicError('远程响应超过 8 MiB 限制'); }
     try {
-      const data = await readLimitedData(response.body, MAX_BODY, remaining(), signal);
+      // Range chunks may split a code point; resumable sync strict-decodes the assembled bytes.
+      const data = await readLimitedData(response.body, MAX_BODY, remaining(), signal, !options.allowPartialUtf8);
       return { ...data, headers: response.headers, status: response.status };
     }
     catch (error) {
       if (signal.aborted || error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') {
         throw new PublicError('无法连接远程服务或请求超时');
       }
+      if (error instanceof InvalidUtf8Error) throw new PublicError('远程响应包含无效 UTF-8');
       throw error;
     }
   }

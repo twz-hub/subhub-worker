@@ -32,6 +32,7 @@ export interface Context {
   request: Request;
   session?: Session;
   data: Record<string, any>;
+  dataWriteLeaseToken?: string;
 }
 
 export type Handler = (ctx: Context) => Promise<Response>;

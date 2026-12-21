@@ -173,3 +173,23 @@ test('a superseded batch cannot update nodes, progress, summary, or another owne
   assert.equal(view.database.sqlite.prepare('SELECT COUNT(*) AS n FROM settings').get()!.n, 0);
   assert.equal(view.database.sqlite.prepare("SELECT status FROM nodes WHERE id='node-0'").get()!.status, 'alive');
 });
+
+test('an expired lease fences writes even when the token was not replaced', async t => {
+  const view = fixture(3);
+  t.after(() => view.database.sqlite.close());
+  let expired = false;
+  view.database.beforeBatch = () => {
+    if (!expired) {
+      expired = true;
+      view.database.sqlite.exec("UPDATE health_jobs SET lease_until=0 WHERE id='job'");
+    }
+  };
+  const result = await advanceChecks(view.env);
+  assert.equal(result.progress, null);
+  const job = view.database.sqlite.prepare("SELECT * FROM health_jobs WHERE id='job'").get()!;
+  assert.equal(job.done, 0);
+  assert.equal(job.lease_token, null);
+  assert.equal(view.database.sqlite.prepare('SELECT COUNT(*) AS n FROM health_items WHERE done=1').get()!.n, 0);
+  assert.equal(view.database.sqlite.prepare('SELECT COUNT(*) AS n FROM settings').get()!.n, 0);
+  assert.equal(view.database.sqlite.prepare("SELECT COUNT(*) AS n FROM nodes WHERE last_check <> '2026-12-01 08:00:00'").get()!.n, 0);
+});

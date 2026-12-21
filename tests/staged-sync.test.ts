@@ -179,6 +179,17 @@ test('duplicate enqueue, cancel, oversized input and interrupted receiving fail 
   assert.equal(view.mutations(), baseline);
 });
 
+test('clock rollback never writes a completion before job creation', async context => {
+  const view = fixture(context), engine = view.engine();
+  await engine.enqueue(view.sub(), links(1));
+  const createdAt = view.clock();
+  view.setTime(createdAt - 1_000);
+  await engine.cancel();
+  const history = await engine.history({ beforeId: null, limit: 32 });
+  assert.equal(history.entries[0].createdAt, createdAt);
+  assert.equal(history.entries[0].finishedAt, createdAt);
+});
+
 test('corrupted persisted job is visible as an error and cannot be overwritten or cancelled', async context => {
   const view = fixture(context), engine = view.engine();
   await engine.enqueue(view.sub(), links(1));

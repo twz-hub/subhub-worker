@@ -230,11 +230,11 @@ async function parsedImport(ctx: Context, allowEmpty = false) {
     url: ctx.data.source_url ? publicURL(ctx.data.source_url).href : '', contentHash: await sha256(text) };
 }
 
-export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSerialized = false): Promise<T> {
-  if (allowSerialized && env.CLOUD?.dataWriteSerialized) return fn();
+export async function withDataLock<T>(env: Env, fn: (leaseToken: string) => Promise<T>, allowSerialized = false): Promise<T> {
+  if (allowSerialized && env.CLOUD?.dataWriteSerialized) return fn('');
   const lease = await acquireLease(env, 'data-write', 180);
   if (!lease) throw new AppSignal('BUSY_DATA_WRITE');
-  try { return await fn(); } finally { await releaseLease(env, 'data-write', lease); }
+  try { return await fn(lease); } finally { await releaseLease(env, 'data-write', lease); }
 }
 
 function previewRequest(plan: (input: unknown) => Record<string, unknown>): Handler {
@@ -3415,14 +3415,14 @@ const routes: Record<string, Handler> = {
       if (typeof ctx.data.value !== 'string' || ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') return fail('订阅正文与流量头需为文本');
       try {
         return ok(await syncSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null,
-          ctx.data.expectedFingerprint as string | undefined));
+          ctx.data.expectedFingerprint as string | undefined, ctx.dataWriteLeaseToken));
       } catch (error) {
         if (error instanceof SubscriptionSyncPreviewStaleError) return fail(error.message, 409);
         if (error instanceof SubscriptionSyncStateError) return fail(error.message, 503);
         throw error;
       }
     }
-    return ok(await syncSubscription(ctx.env, sub));
+    return ok(await syncSubscription(ctx.env, sub, ctx.dataWriteLeaseToken));
   },
   'POST /api/subs/update': async ctx => {
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first<any>();
@@ -3957,5 +3957,9 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
-  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx),
+  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, async leaseToken => {
+    const previous = ctx.dataWriteLeaseToken;
+    ctx.dataWriteLeaseToken = leaseToken || undefined;
+    try { return await handler(ctx); } finally { ctx.dataWriteLeaseToken = previous; }
+  },
     key === 'POST /api/subs/sync' || key === 'POST /api/subs/sync/preview' || key === 'POST /api/nodes/import') : handler]));

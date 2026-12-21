@@ -85,3 +85,10 @@ test('batch alert actions reject stale fingerprints, duplicate selectors, and co
   await assert.rejects(previewExportRetentionAlertAction(state, { schema: 'bad' }, command, now), /记录损坏/);
   assert.equal(readExportRetentionAlertActionState({ schema: 'bad' }).degraded, true);
 });
+
+test('action history rejects records from the future of the read clock', () => {
+  const record = { id: 1, at: now + 1, operation: 'resolve', selection: [],
+    before: { consecutiveFailures: 0, incidents: [] }, after: { consecutiveFailures: 0, incidents: [] } };
+  const input = { schema: 'subhub.export-retention-alert-actions.v1', version: 1, revision: 1, nextId: 2, history: [record] };
+  assert.equal(readExportRetentionAlertActionState(input, now).degraded, true);
+});

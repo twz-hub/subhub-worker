@@ -596,7 +596,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
       const fairness = stored.get('probe-fairness');
       if (persistedScheduler?.version === 1 && !this.scheduler.probeFairness && fairness && typeof fairness === 'object') {
-        this.scheduler.probeFairness = normalizeProbeFairness({ ...fairness, sourceLedger: stored.get('probe-source-ledger') });
+        this.scheduler.probeFairness = normalizeProbeFairness({ ...fairness, sourceLedger: stored.get('probe-source-ledger') }, Date.now());
         this.savedProbeFairness = JSON.stringify(this.scheduler.probeFairness);
       }
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined, Date.now, () => capacityLimits(this.capacityState));
@@ -2211,7 +2211,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         replaySourceDeadLetter: id => replaySourceDeadLetter(database, id, this.syncObservations, this.persistInbox),
         probeDecisions: () => [...(this.scheduler.probeFairness?.recent ?? [])].reverse(),
-        probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness),
+        probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness, Date.now()),
         probeRecoveryReview: params => {
           const report = probeRecoveryReviewView(this.recoveryReviews, Date.now(), params);
           const audit = new Map(this.auditLog.entries.map(entry => [entry.id, entry]));

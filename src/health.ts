@@ -12,7 +12,9 @@ import { evaluateHealthGovernance, isAutomaticIsolation } from './health-governa
 export async function runtime(env: Env) {
   const st = await getSettings(env);
   const job = await env.DB.prepare("SELECT * FROM health_jobs WHERE state='running' LIMIT 1").first<any>();
-  const last = timestamp(str(st.last_check));
+  const observedLast = timestamp(str(st.last_check));
+  const currentSecond = Math.floor(Date.now() / 1000);
+  const last = Math.min(observedLast, currentSecond);
   const cloud = env.CLOUD?.status(st);
   const effective = cloud ? Number(cloud.effective_check_interval_min) : st.check_interval_min;
   return { remote_http_enabled: remoteHttpEnabled(env), checking: Boolean(job), check_interval_min: effective, check_timeout_s: st.check_timeout_s,
@@ -113,28 +115,34 @@ export async function advanceChecks(env: Env) {
           ...(autoRecover ? { auto_recovered: true } : {}) }].slice(-40);
       const staticSkip = result.alive === null && (result.reason === 'udp_unsupported' || node.port === 25);
       if (staticSkip && node.status === status && node.latency_ms === result.ms && node.fail_reason === result.reason) continue;
+      const leaseNow = Math.floor(Date.now() / 1000);
       statements.push(env.DB.prepare(`UPDATE nodes SET status=?,latency_ms=?,fail_reason=?,last_check=?,history=?,fail_streak=?,
         disabled=CASE WHEN ? THEN 1 WHEN ? THEN 0 ELSE disabled END WHERE id=? AND fingerprint=?
-        AND EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=?)`)
+        AND EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=? AND lease_until>=?)`)
         .bind(status, result.ms, result.reason || null, now(), JSON.stringify(history), streak, autoDisable ? 1 : 0,
-          autoRecover ? 1 : 0, node.id, node.fingerprint, job.id, token));
+          autoRecover ? 1 : 0, node.id, node.fingerprint, job.id, token, leaseNow));
     }
+    const leaseNow = Math.floor(Date.now() / 1000);
     statements.push(env.DB.prepare(`UPDATE health_items SET done=1 WHERE job_id=? AND node_id IN (SELECT value FROM json_each(?))
-      AND EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=?)`).bind(job.id, JSON.stringify(items.map(i => i.node_id)), job.id, token));
+      AND EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=? AND lease_until>=?)`)
+      .bind(job.id, JSON.stringify(items.map(i => i.node_id)), job.id, token, leaseNow));
     statements.push(env.DB.prepare(`UPDATE health_jobs SET done=done+?,alive=alive+?,dead=dead+?,skipped=skipped+?,newly_disabled=newly_disabled+?,updated_at=?,
       lease_token=CASE WHEN done+? < total THEN NULL ELSE lease_token END,
       lease_until=CASE WHEN done+? < total THEN 0 ELSE lease_until END
-      WHERE id=? AND state='running' AND lease_token=? RETURNING *`).bind(items.length, alive, dead, skipped, disabled, current, items.length, items.length, job.id, token));
+      WHERE id=? AND state='running' AND lease_token=? AND lease_until>=? RETURNING *`)
+      .bind(items.length, alive, dead, skipped, disabled, leaseNow, items.length, items.length, job.id, token, leaseNow));
     const batch = await env.DB.batch(statements);
     const updated = batch[batch.length - 1].results[0] as any;
     if (updated && updated.done < updated.total) leaseReleased = true;
     if (updated && updated.done >= updated.total) {
       const summary = { alive: updated.alive, dead: updated.dead, skipped: updated.skipped, total: updated.total, newly_disabled: updated.newly_disabled, reason: updated.reason, at: now() };
+      const summaryLeaseNow = Math.floor(Date.now() / 1000);
       await env.DB.batch([
         env.DB.prepare(`INSERT INTO settings(key,value) SELECT 'last_summary',?
-          WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=?)
-          ON CONFLICT(key) DO UPDATE SET value=excluded.value`).bind(JSON.stringify(summary), job.id, token),
-        env.DB.prepare("UPDATE health_jobs SET state='done',lease_token=NULL,lease_until=0 WHERE id=? AND state='running' AND lease_token=?").bind(job.id, token),
+          WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=? AND lease_until>=?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value`).bind(JSON.stringify(summary), job.id, token, summaryLeaseNow),
+        env.DB.prepare("UPDATE health_jobs SET state='done',lease_token=NULL,lease_until=0 WHERE id=? AND state='running' AND lease_token=? AND lease_until>=?")
+          .bind(job.id, token, summaryLeaseNow),
       ]);
       leaseReleased = true;
     }

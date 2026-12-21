@@ -154,7 +154,7 @@ export async function backupPayload(env: Env) {
   };
 }
 
-export async function syncSubscription(env: Env, sub: Record<string, any>) {
+export async function syncSubscription(env: Env, sub: Record<string, any>, leaseToken?: string) {
   const { fetchSubscription } = await import('./fetch');
   let response;
   try {
@@ -163,12 +163,12 @@ export async function syncSubscription(env: Env, sub: Record<string, any>) {
     env.CLOUD?.recordSourceSync?.(str(sub.id), isQuotaError(error) ? 'quota_limited' : 'fetch_failed');
     throw error;
   }
-  return syncSubscriptionContent(env, sub, response.text, response.headers.get('subscription-userinfo'));
+  return syncSubscriptionContent(env, sub, response.text, response.headers.get('subscription-userinfo'), undefined, leaseToken);
 }
 
 export async function syncSubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null = null,
-  expectedFingerprint?: string) {
-  return syncSubscriptionContentWithPreview(env, sub, text, userinfo, expectedFingerprint);
+  expectedFingerprint?: string, leaseToken?: string) {
+  return syncSubscriptionContentWithPreview(env, sub, text, userinfo, expectedFingerprint, leaseToken);
 }
 
 export class SubscriptionSyncPreviewStaleError extends PublicError {
@@ -378,9 +378,9 @@ export async function previewSubscriptionContent(env: Env, sub: Record<string, a
 }
 
 async function syncSubscriptionContentWithPreview(env: Env, sub: Record<string, any>, text: string, userinfo: string | null,
-  expectedFingerprint?: string) {
+  expectedFingerprint?: string, leaseToken?: string) {
   try {
-    return await applySubscriptionContent(env, sub, text, userinfo, expectedFingerprint);
+    return await applySubscriptionContent(env, sub, text, userinfo, expectedFingerprint, leaseToken);
   } catch (error) {
     if (error instanceof SubscriptionSyncPreviewStaleError || error instanceof SubscriptionSyncStateError) throw error;
     env.CLOUD?.recordSourceSync?.(str(sub.id), isQuotaError(error) ? 'quota_limited' : error instanceof PublicError ? 'parse_failed' : 'sync_failed');
@@ -389,14 +389,14 @@ async function syncSubscriptionContentWithPreview(env: Env, sub: Record<string, 
 }
 
 async function applySubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null,
-  expectedFingerprint?: string) {
+  expectedFingerprint?: string, leaseToken?: string) {
   const contentHash = await sha256(text);
   if (sub.content_hash === contentHash && expectedFingerprint === undefined) {
     const ids = sourceNodeIds(sub.node_ids);
     env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
     return { added: 0, removed: 0, skipped: ids.length, unchanged: true };
   }
-  return commitPreparedSubscription(env, sub, await prepareSyncInput(text), userinfo, expectedFingerprint);
+  return commitPreparedSubscription(env, sub, await prepareSyncInput(text), userinfo, expectedFingerprint, leaseToken);
 }
 
 export interface PreparedSubscription {
@@ -407,7 +407,7 @@ export interface PreparedSubscription {
 }
 
 export async function commitPreparedSubscription(env: Env, sub: Record<string, any>, prepared: PreparedSubscription,
-  userinfo: string | null = null, expectedFingerprint?: string) {
+  userinfo: string | null = null, expectedFingerprint?: string, leaseToken?: string) {
   const plan = await buildSubscriptionSyncPlan(env, sub, prepared, userinfo);
   if (expectedFingerprint !== undefined && plan.fingerprint !== expectedFingerprint) throw new SubscriptionSyncPreviewStaleError();
   if (plan.action === 'unchanged') {
@@ -435,6 +435,15 @@ export async function commitPreparedSubscription(env: Env, sub: Record<string, a
   const changeCounts = { ...delta.counts, nameConflicts: conflicts.length + conflictsTruncated };
   const sourceId = str(sub.id);
   if (env.CLOUD?.deliverSourceChanges) statements.push(enqueueSourceChange(env.DB, sourceId, changeCounts));
+  if (leaseToken) {
+    const guardSql = `INSERT INTO settings(key,value) VALUES(?,CASE WHEN EXISTS(
+      SELECT 1 FROM leases WHERE name='data-write' AND token=? AND expires>=unixepoch()
+    ) THEN ? ELSE NULL END) ON CONFLICT(key) DO UPDATE SET value=excluded.value`;
+    const guardKey = `_data_write_guard_${leaseToken}`;
+    statements.unshift(env.DB.prepare(guardSql).bind(guardKey, leaseToken, leaseToken));
+    statements.push(env.DB.prepare(guardSql).bind(guardKey, leaseToken, leaseToken));
+    statements.push(env.DB.prepare('DELETE FROM settings WHERE key=?').bind(guardKey));
+  }
   await env.DB.batch(statements);
   env.CLOUD?.recordSourceSync?.(sourceId, 'changed', env.CLOUD.deliverSourceChanges ? undefined : changeCounts);
   await env.CLOUD?.deliverSourceChanges?.();

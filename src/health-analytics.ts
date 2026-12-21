@@ -21,8 +21,23 @@ function finiteNumber(value: unknown): number | null {
 
 function timestamp(value: unknown): number | null {
   if (typeof value !== 'string' || value.length > 64 || !value.trim()) return null;
-  const text = value.includes('T') ? value : value.replace(' ', 'T') + '+08:00';
-  const date = Date.parse(text);
+  const text = value.replace('t', 'T').replace(' ', 'T');
+  const normalized = /(?:[zZ]|[+-]\d{2}:\d{2})$/.test(text) ? text : text + '+08:00';
+  const parts = normalized.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(?:[zZ]|([+-])(\d{2}):(\d{2}))?$/);
+  if (parts) {
+    const year = Number(parts[1]), month = Number(parts[2]), day = Number(parts[3]);
+    const hour = Number(parts[4]), minute = Number(parts[5]), second = Number(parts[6]);
+    const millisecond = Number((parts[7] || '').padEnd(3, '0') || 0);
+    const offsetHour = parts[9] ? Number(parts[9]) : 0, offsetMinute = parts[10] ? Number(parts[10]) : 0;
+    const calendar = new Date(0);
+    calendar.setUTCFullYear(year, month - 1, day);
+    calendar.setUTCHours(hour, minute, second, millisecond);
+    if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59 ||
+        offsetHour > 23 || offsetMinute > 59 || calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 ||
+        calendar.getUTCDate() !== day || calendar.getUTCHours() !== hour || calendar.getUTCMinutes() !== minute ||
+        calendar.getUTCSeconds() !== second || calendar.getUTCMilliseconds() !== millisecond) return null;
+  }
+  const date = Date.parse(normalized);
   return Number.isFinite(date) ? date : null;
 }
 

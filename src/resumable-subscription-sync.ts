@@ -241,7 +241,7 @@ export class ResumableSubscriptionSync {
       const validator = job.etag || job.lastModified;
       if (job.offset && validator && !job.fullFetch) headers.set('If-Range', validator);
       let response;
-      try { response = await fetchSubscription(env, String(sub.url), { headers }); }
+      try { response = await fetchSubscription(env, String(sub.url), { headers, allowPartialUtf8: true }); }
       catch (error) {
         await this.recordCircuitFailure(sourceId, halfOpen);
         env.CLOUD?.recordSourceSync?.(sourceId, isQuotaError(error) ? 'quota_limited' : 'fetch_failed');

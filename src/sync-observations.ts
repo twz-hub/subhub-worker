@@ -240,16 +240,17 @@ export function recordSourceSync(stateInput: SyncObservationsState, sourceId: st
   if (!validSourceId(sourceId) || !outcomes.has(outcome) || !validTimestamp(at)) return stateInput;
   const state = normalizeSyncObservations(stateInput, at);
   const observation = Object.hasOwn(state.sources, sourceId) ? state.sources[sourceId] : emptyObservation();
+  if (observation.lastAttemptAt !== null && observation.lastAttemptAt > at) return state;
   if (observation.observedSince === null) observation.observedSince = at;
-  observation.attempts++;
+  observation.attempts = Math.min(Number.MAX_SAFE_INTEGER, observation.attempts + 1);
   observation.lastAttemptAt = at;
   if (outcome === 'changed' || outcome === 'unchanged') {
-    observation.successes++;
+    observation.successes = Math.min(observation.attempts, observation.successes + 1);
     observation.lastSyncAt = at;
     observation.lastError = null;
     if (outcome === 'changed' && counts) state.changes.push({ type: 'source_content_changed', sourceId, at, counts });
     if (outcome === 'unchanged') {
-      observation.lastHashHit++;
+      observation.lastHashHit = Math.min(observation.successes, observation.lastHashHit + 1);
       observation.lastHashHitAt = at;
     }
   } else {

@@ -142,7 +142,7 @@ function emergencyEligible(effect: WeightEffect | undefined, decisionAt: number,
     validTime(nowMs) && decisionAt <= nowMs && nowMs < effect.rollbackCooldownUntil;
 }
 
-function normalizeWeightEffect(value: WeightEffect | undefined, decision: ProbeDecision): WeightEffect | undefined {
+function normalizeWeightEffect(value: WeightEffect | undefined, decision: ProbeDecision, nowMs?: number): WeightEffect | undefined {
   if (!value) return;
   const { weighting, appliedFairnessIndex, equalFairnessIndex, regressionRounds, rollbackRoundsRemaining } = value;
   if (weighting !== 'adaptive_starvation' && weighting !== 'equal_surplus' ||
@@ -165,7 +165,8 @@ function normalizeWeightEffect(value: WeightEffect | undefined, decision: ProbeD
       ? value.shadowRecoveryRounds : 0;
     const effect: WeightEffect = { weighting, appliedFairnessIndex, equalFairnessIndex, adaptiveShadowFairnessIndex,
       regressionRounds, rollbackRoundsRemaining, rollbackCooldownUntil, shadowRecoveryRounds };
-    if (value.emergencyApprovedAt !== undefined && emergencyEligible(effect, decision.at, value.emergencyApprovedAt)) {
+    if (value.emergencyApprovedAt !== undefined && (nowMs === undefined || value.emergencyApprovedAt <= nowMs) &&
+        emergencyEligible(effect, decision.at, value.emergencyApprovedAt)) {
       effect.emergencyApprovedAt = value.emergencyApprovedAt;
     }
     return effect;
@@ -187,7 +188,7 @@ function nextWeighting(previous: WeightEffect | undefined, nowMs: number): Probe
 
 export function authorizeProbeRecovery(input: unknown, expectedDecisionAt: number, expectedCooldownUntil: number,
   nowMs = Date.now()): ProbeFairness | null {
-  const state = normalizeProbeFairness(input);
+  const state = normalizeProbeFairness(input, nowMs);
   const latest = state.recent.at(-1);
   if (!latest?.weightEffect || latest.at !== expectedDecisionAt || latest.weightEffect.rollbackCooldownUntil !== expectedCooldownUntil ||
       !emergencyEligible(latest.weightEffect, latest.at, nowMs)) return null;
@@ -195,11 +196,14 @@ export function authorizeProbeRecovery(input: unknown, expectedDecisionAt: numbe
   return state;
 }
 
-export function normalizeProbeFairness(input: unknown): ProbeFairness {
+export function normalizeProbeFairness(input: unknown, nowMs?: number): ProbeFairness {
+  const upperBound = nowMs !== undefined && validTime(nowMs) ? nowMs : null;
+  const notFuture = (value: unknown) => validTime(value) && (upperBound === null || Number(value) <= upperBound);
   const raw = input as Partial<ProbeFairness> | undefined;
   const recent: ProbeDecision[] = [];
   if (Array.isArray(raw?.recent)) for (const item of raw.recent.slice(-HISTORY_LIMIT)) {
-    if (!validTime(item?.at) || ![item.budget, item.recoveryLimit, item.sources, item.selected].every(validCount) ||
+    if (!notFuture(item?.at) || ![item.budget, item.recoveryLimit, item.sources, item.selected].every(validCount) ||
+        item.selected > item.budget || item.recoveryLimit > item.budget ||
         !Array.isArray(item.quotas) || !Array.isArray(item.picks)) continue;
     const quotaSources = new Set<string>();
     const quotas = item.quotas.slice(0, SOURCE_SAMPLE_LIMIT).filter(row => {
@@ -215,7 +219,7 @@ export function normalizeProbeFairness(input: unknown): ProbeFairness {
     const picks = item.picks.slice(0, NODE_SAMPLE_LIMIT).filter(row => row && (row.sourceId === null || validId(row.sourceId)) &&
       validId(row.nodeId) && lanes.includes(row.lane)).map(({ sourceId, nodeId, lane }) => ({ sourceId, nodeId, lane }));
     const evaluation = normalizeEvaluation(item.evaluation, item.sources);
-    const weightEffect = normalizeWeightEffect(item.weightEffect, item);
+    const weightEffect = normalizeWeightEffect(item.weightEffect, item, upperBound ?? undefined);
     recent.push({ at: item.at, budget: item.budget, selected: item.selected, sources: item.sources, recoveryLimit: item.recoveryLimit,
       quotas, picks, ...(evaluation ? { evaluation } : {}), ...(weightEffect ? { weightEffect } : {}) });
   }
@@ -225,8 +229,8 @@ export function normalizeProbeFairness(input: unknown): ProbeFairness {
   const ledgerSources = new Set<string>();
   if (Array.isArray(raw?.sourceLedger)) for (const item of raw.sourceLedger.slice(0, SOURCE_LEDGER_LIMIT)) {
     if (!item || typeof item !== 'object' || !(item.sourceId === null || validId(item.sourceId)) ||
-        item.firstDeferredAt !== null && !validTime(item.firstDeferredAt) ||
-        item.lastSelectedAt !== null && !validTime(item.lastSelectedAt) ||
+        item.firstDeferredAt !== null && !notFuture(item.firstDeferredAt) ||
+        item.lastSelectedAt !== null && !notFuture(item.lastSelectedAt) ||
         ![item.consecutiveDeferredRounds, item.serviceRounds, item.deferredNodes].every(validLedgerCount) ||
         ![item.due, item.selected, item.recoveryDeferred ?? 0].every(validCount) || !item.due ||
         item.selected + (item.recoveryDeferred ?? 0) > item.due ||
@@ -294,7 +298,7 @@ function pickProbes(plans: SourcePlan[], weighting: ProbeWeighting, budget: numb
 }
 
 export function allocateProbes(due: HealthProbeCandidate[], budget: number, nowMs: number, previous?: ProbeFairness) {
-  const state = normalizeProbeFairness(previous);
+  const state = normalizeProbeFairness(previous, nowMs);
   const groups = new Map<string, HealthProbeCandidate[][]>();
   for (const node of due) {
     const key = validId(node.sourceId) ? node.sourceId : '';
@@ -363,12 +367,12 @@ export function allocateProbes(due: HealthProbeCandidate[], budget: number, nowM
   });
   const decision: ProbeDecision = { at: nowMs, budget, recoveryLimit, sources: sources.length, selected: selected.length,
     quotas: sources.slice(0, SOURCE_SAMPLE_LIMIT).map(source => source.quota), picks, evaluation, weightEffect };
-  const fairness = normalizeProbeFairness({ lastSource, cursors, recent: [...state.recent, decision], sourceLedger });
+  const fairness = normalizeProbeFairness({ lastSource, cursors, recent: [...state.recent, decision], sourceLedger }, nowMs);
   return { selected, recoverySelected, fairness };
 }
 
 export function probeFairnessAudit(input: unknown, nowMs = Date.now()) {
-  const state = normalizeProbeFairness(input);
+  const state = normalizeProbeFairness(input, nowMs);
   const latest = state.recent.at(-1);
   const quotas = state.sourceLedger.length ? state.sourceLedger : latest?.quotas ?? [];
   const complete = quotas.length === (latest?.sources ?? 0);

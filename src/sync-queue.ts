@@ -23,7 +23,8 @@ export function selectSyncSource(sources: SyncQueueSource[], intervalMin: number
   let nextAt = Infinity, deferred = 0, oversized = 0;
   let selected: SyncQueueSource | null = null;
   for (const candidate of sources) {
-    const source = { ...candidate, lastAttemptAt: Number.isSafeInteger(candidate.lastAttemptAt) && candidate.lastAttemptAt >= 0 ? candidate.lastAttemptAt : 0,
+    const persistedAttemptAt = Number.isSafeInteger(candidate.lastAttemptAt) && candidate.lastAttemptAt >= 0 ? candidate.lastAttemptAt : 0;
+    const source = { ...candidate, lastAttemptAt: persistedAttemptAt > nowMs ? 0 : persistedAttemptAt,
       qualityWeight: Number.isFinite(candidate.qualityWeight) ? Math.max(0.1, Math.min(2, Number(candidate.qualityWeight))) : 1,
       intervalMultiplier: Number.isFinite(candidate.intervalMultiplier) ? Math.max(0.5, Math.min(12, Number(candidate.intervalMultiplier))) : 1 };
     const dueAt = Math.max(source.lastAttemptAt + interval * source.intervalMultiplier,

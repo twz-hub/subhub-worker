@@ -35,6 +35,7 @@ test('health trends group checks by Beijing date, exclude old and future samples
       { t: '2026-12-04 09:00:00', ok: 0, ms: null },
       { t: '2026-11-01 08:00:00', ok: 1, ms: 20 },
       { t: '2026-12-06 08:00:00', ok: 1, ms: 10 },
+      { t: '2026-02-30T08:00:00Z', ok: 1, ms: 10 },
       { t: 'not a date', ok: 1, ms: 10 },
     ] },
   ], 7, NOW);

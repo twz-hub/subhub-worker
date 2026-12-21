@@ -79,10 +79,12 @@ function validateManifest(input: unknown): NodeExportManifest {
       !Array.isArray(value.entries) || value.entries.length !== value.nodeCount) throw invalid();
   const entries = value.entries as Array<Record<string, unknown>>;
   const ids = new Set<string>();
+  let previousId = '';
   for (const entry of entries) {
     if (!entry || typeof entry.id !== 'string' || !/^[\w-]{1,128}$/.test(entry.id) || ids.has(entry.id) ||
-        typeof entry.etag !== 'string' || !/^[a-f0-9]{64}$/.test(entry.etag)) throw invalid();
+        entry.id <= previousId || typeof entry.etag !== 'string' || !/^[a-f0-9]{64}$/.test(entry.etag)) throw invalid();
     ids.add(entry.id);
+    previousId = entry.id;
   }
   return value as unknown as NodeExportManifest;
 }

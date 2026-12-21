@@ -52,6 +52,7 @@ export function recordSourceGovernance(input: SourceGovernanceState, sourceId: s
   if (!validId(sourceId) || !validTimestamp(at) || outcome === 'quota_limited') return input;
   const state = normalizeSourceGovernance(input);
   const record = Object.hasOwn(state.sources, sourceId) ? state.sources[sourceId] : sourceRecord(null);
+  if (record.lastOutcomeAt > at) return input;
   const succeeded = outcome === 'changed' || outcome === 'unchanged';
   record.attempts = Math.min(1_000_000, record.attempts + 1);
   record.lastOutcomeAt = at;
@@ -178,10 +179,12 @@ export async function readDuplicateSourcePlan(token: unknown, secret: string, no
 }
 
 async function safeSignature(a: string, b: string) {
-  if (a.length !== b.length) return false;
-  const left = decode(a), right = decode(b);
-  if (left.length !== right.length) return false;
-  let diff = 0;
-  for (let index = 0; index < left.length; index++) diff |= left[index] ^ right[index];
-  return diff === 0;
+  try {
+    if (a.length !== b.length) return false;
+    const left = decode(a), right = decode(b);
+    if (left.length !== right.length) return false;
+    let diff = 0;
+    for (let index = 0; index < left.length; index++) diff |= left[index] ^ right[index];
+    return diff === 0;
+  } catch { return false; }
 }

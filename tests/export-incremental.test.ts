@@ -46,4 +46,5 @@ test('manifest pagination is stable, bounded, and rejects malformed inputs', asy
   await assert.rejects(buildNodeExportManifest([node('x')], 'clash', '\n'));
   assert.throws(() => pageExportManifest(manifest, '', 101));
   assert.throws(() => pageExportManifest({ ...manifest, entries: [...manifest.entries, manifest.entries[0]] }));
+  assert.throws(() => pageExportManifest({ ...manifest, entries: [manifest.entries[1], manifest.entries[0], ...manifest.entries.slice(2)] }));
 });

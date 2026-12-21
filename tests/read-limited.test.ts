@@ -66,3 +66,10 @@ test('the configured inbound timeout remains finite and remote response callers 
   assert.ok(INBOUND_BODY_TIMEOUT_MS >= 1000 && INBOUND_BODY_TIMEOUT_MS <= 60_000);
   assert.equal(await readLimited(new Blob(['synthetic response']).stream()), 'synthetic response');
 });
+
+test('invalid UTF-8 is rejected instead of being replaced', async () => {
+  const malformed = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array([0xc3, 0x28])); controller.close(); },
+  });
+  await assert.rejects(readLimited(malformed), /无效 UTF-8/);
+});
