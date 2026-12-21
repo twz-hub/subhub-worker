@@ -172,9 +172,18 @@ before restore. These unkeyed digests detect corruption, not a database editor
 who rewrites both content and every related digest. Pre-migration points remain
 readable with `chunkIntegrity: "legacy"` when their existing size/body checks
 pass; their next changed daily snapshot receives chunk digests. The
-administrator backup-list inspection verifies up to the retained seven points
-and classifies each as ready, requiring review, or damaged using the same
-restore-preview normalization and integrity checks as actual restore.
+administrator backup-list inspection pages the retained recovery points and
+classifies each as ready, requiring review, or damaged using the same
+restore-preview normalization and integrity checks as actual restore. By default
+it returns up to 14 entries, covering the retention policy's seven unprotected
+points plus up to seven active protected points. If a legacy database contains
+more rows, request another page with the opaque `nextBefore` cursor; page order
+is `created DESC,name DESC`, and deleting a cursor row does not invalidate later
+pages. A page is a keyset view rather than a database snapshot: start again from
+the first page to include newer backups created after pagination began.
+Migration `0014_backup_recovery_point_page_index.sql` adds the matching D1 index
+so continuation reads can follow the ordered keyset without sorting the entire
+legacy inventory on each page.
 
 Versionless and versions 1–3 remain accepted. Restore canonicalizes the legacy
 version marker to version 3 before applying current normalization, while

@@ -22,6 +22,7 @@ const actions = new Set([
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke',
   'POST /api/subscriptions/signed-link/revoke-token',
   'POST /api/me/password', 'POST /api/me/sessions/revoke-all', 'GET /api/backup', 'GET /api/backups/download',
+  'GET /api/backups',
   'POST /api/subs/labels', 'POST /api/subs/governance', 'POST /api/health/regional',
   'POST /api/ops/consistency-repair',
   'GET /api/backups/protections', 'POST /api/backups/protections',

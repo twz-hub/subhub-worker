@@ -2188,7 +2188,7 @@
     "/api/backups": {
       "get": {
         "operationId": "getApiBackups",
-        "summary": "自动备份元数据",
+        "summary": "分页查询并预检恢复点",
         "security": [
           {
             "PanelSession": []

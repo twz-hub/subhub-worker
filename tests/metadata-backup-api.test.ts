@@ -25,7 +25,7 @@ class MemoryD1 {
   readonly queries: string[] = [];
   constructor() {
     for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash',
-      '0005_backup_integrity', '0006_backup_chunk_integrity', '0012_backup_retention_protections']) {
+      '0005_backup_integrity', '0006_backup_chunk_integrity', '0012_backup_retention_protections', '0014_backup_recovery_point_page_index']) {
       this.sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
     }
   }

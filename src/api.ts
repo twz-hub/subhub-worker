@@ -18,7 +18,7 @@ import { parseSigningRotationReportQuery } from './audit-signing-rotation';
 import { exportAuditExportIntegrityReport, buildAuditExportIntegrityReport,
   type AuditExportIntegrityReportFormat } from './audit-export-integrity-report';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
-import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore,
+import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, parseRecoveryPointPageRequest, previewStoredBackupRestore,
   loadVerifiedBackup, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { backupProtectionRegistry, changeBackupProtection, deleteBackupIfUnprotected,
   parseBackupProtectionCommand } from './backup-protection';
@@ -3519,8 +3519,9 @@ const routes: Record<string, Handler> = {
     return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
   },
   'GET /api/backups': async ctx => {
-    const { points } = await inspectRecoveryPoints(ctx.env);
-    return ok({ backups: points, recoveryPoints: points });
+    const page = parseRecoveryPointPageRequest(ctx.url.searchParams);
+    const { points, retained, limit, nextBefore } = await inspectRecoveryPoints(ctx.env, page);
+    return ok({ backups: points, recoveryPoints: points, retained, limit, nextBefore });
   },
   'GET /api/backups/protections': async ctx => {
     if (ctx.url.search) throw new PublicError('备份保护查询不接受参数');

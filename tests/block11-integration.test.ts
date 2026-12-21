@@ -23,7 +23,7 @@ function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
   for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash',
-    '0005_backup_integrity', '0006_backup_chunk_integrity', '0012_backup_retention_protections']) {
+    '0005_backup_integrity', '0006_backup_chunk_integrity', '0012_backup_retention_protections', '0014_backup_recovery_point_page_index']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -316,6 +316,32 @@ test('manual daily backup refresh requires explicit admin confirmation and stays
   assert.equal((await repeated.json() as any).refreshed, false);
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM backups').get()!.count, 1);
   assert.equal((await view.call('/api/backups/refresh?unexpected=1', 'admin', { confirmed: true })).status, 400);
+});
+
+test('backup inventory is admin-only, bounded, versioned and audited by fixed route', async context => {
+  const view = fixture(context);
+  await saveAutoBackup(view.env);
+  assert.equal((await view.call('/api/backups')).status, 401);
+  assert.equal((await view.call('/api/backups', 'reader')).status, 403);
+
+  const response = await view.call('/api/v1/backups?limit=1', 'admin');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('X-Subhub-API-Version'), '1');
+  const page = await response.json() as any;
+  assert.equal(page.retained, 1);
+  assert.equal(page.limit, 1);
+  assert.equal(page.backups.length, 1);
+  assert.deepEqual(page.recoveryPoints, page.backups);
+  assert.equal(page.nextBefore, null);
+
+  for (const query of ['?limit=0', '?limit=15', '?limit=1&limit=2', '?before=invalid', '?unexpected=1']) {
+    assert.equal((await view.call('/api/backups' + query, 'admin')).status, 400, query);
+  }
+  const audit = await view.call('/api/audit?action=GET%20%2Fapi%2Fbackups', 'admin');
+  assert.equal(audit.status, 200);
+  const entries = (await audit.json() as any).entries;
+  assert.ok(entries.some((entry: any) => entry.action === 'GET /api/backups' && entry.status === 200));
+  assert.doesNotMatch(JSON.stringify(entries), /limit=1|before=|subhub-auto/);
 });
 
 test('backup protection API requires admin confirmation, protects retention, audits fixed actions and supports release', async context => {

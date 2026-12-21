@@ -8,7 +8,7 @@ import { serializeBackup } from '../src/backup-format.ts';
 import type { D1Database } from '../src/types.ts';
 
 const migrations = ['0001_initial.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql',
-  '0012_backup_retention_protections.sql'];
+  '0012_backup_retention_protections.sql', '0014_backup_recovery_point_page_index.sql'];
 
 class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');

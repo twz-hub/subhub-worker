@@ -18,6 +18,7 @@
 - `GET /api/ops/consistency-audit` 有界读取最多 100 个订阅和 5,000 个节点，关联 SLA 观测、订阅节点引用、24 小时测活、备份清单/调度器状态和最多 100 个节点的告警证据。超出库存不会静默截断；告警范围为趋势 API 选出的首批节点。只返回固定问题码、数量、修复说明和固定请求建议，不返回节点/来源标识。快照时间使用应用统一的上海本地时间解析；没有可读时间与没有快照分别报告。建议只读请求可复核数据，恢复演练建议指向合成数据 dry-run，不自动执行修复。
 - `POST /api/subs/sla/preview` 接受完整版本 1 候选 SLA 策略，在同一观测快照比较当前默认和候选门槛。按来源仅列出状态、未知原因或固定违约码发生改变的差异，不保存策略或同步来源。
 - `GET /api/nodes/pool-plan` 可选 `maxAgeMinutes`（1–43200）筛选超过测活年龄的库存，或配合更大的 `maxStaleMinutes`（不高于 43200）将结果限制在有界陈旧窗口内；`pinned=only|exclude` 只选或排除固定节点。筛选可与优先级及游标组合。缺省筛选保持原有行为；以请求时刻计算年龄边界，恰在下限仍视为新鲜，恰在陈旧上限仍符合。
+- 管理员 `GET /api/backups` 可选 `limit=1..14` 与 `before=<nextBefore>` 编码游标进行稳定 keyset 分页；默认一页 14 条，覆盖策略允许的最多 7 个活动保护点加 7 个未保护点。响应保留兼容字段 `backups`/`recoveryPoints`，并增加全库 `retained`、`limit` 和 `nextBefore`。顺序为 `created DESC,name DESC`，游标绑定最后一条的两个排序键；移除游标对应行不会阻断后续页，新增的较新恢复点需从第一页查看。每个页面的每个恢复点仍执行完整性/恢复预检，损坏项目以固定原因列出而不隐藏；未知、重复、超范围、非法游标参数返回 400。路由使用 heavy 限流并以固定动作记录管理员审计，不记录游标、备份名或摘要。
 - `POST /api/backups/restore-preview` 接受 `{ "name": "subhub-auto-20261214.json" }`，只允许选择 `/api/backups` 中的服务端备份名。端点校验备份完整性后，用正式恢复共用的业务规范化和引用合并逻辑报告脱敏影响，并返回 `contentSha256` 与 `targetSha256`：后者绑定当前会被替换的节点、订阅、令牌、设置及正在运行的健康任务。端点不写业务库、不应用可选元数据；目标投影只用于哈希，不返回原始库存字段。缺摘要、显式清空或跳过无效数据均需复核，预览也不保证后续事务可成功。
 - `POST /api/backups/restore` 接受 `{ "name": "subhub-auto-20261214.json", "confirmed": true, "expectedSha256": "<contentSha256>", "expectedTargetSha256": "<targetSha256>" }`，在数据写锁内复核预览的备份正文和目标状态；任一变化都要求重新预览，目标变化返回 409 且不写入。两项哈希都须来自 `/api/backups/restore-preview`。原始上传 `POST /api/restore` 仍是即时、明确提交的覆盖操作；可选 `?metadata=1` 在同一数据写锁内执行 D1 恢复、DO 元数据目标比对与事务提交，并且只在恢复后 D1 指纹仍相同时执行单批次补偿，避免覆盖并发目标变化。
 - `POST /api/backups/refresh` 仅接受 `{ "confirmed": true }`，在写锁内生成或刷新当天滚动快照。每日自动调度频率不变；若当天数据变更需要立即推进恢复点，可由管理员显式调用。相同内容不会写库，校验损坏的既有快照会失败关闭。
@@ -435,7 +436,7 @@
 | GET | /api/export/links | admin | plain/Base64 分享链接 |
 | GET | /api/backup | admin | 当前完整业务备份，敏感 |
 | POST | /api/restore | admin | 恢复业务数据 |
-| GET | /api/backups | admin | 自动备份元数据 |
+| GET | /api/backups | admin | 分页查询并预检恢复点 |
 | GET | /api/backups/protections | admin | 查询绑定内容摘要的到期恢复点保护 |
 | POST | /api/backups/protections | admin | 明确确认保护或释放恢复点 |
 | GET | /api/backups/download | admin | 完整性校验后下载 |

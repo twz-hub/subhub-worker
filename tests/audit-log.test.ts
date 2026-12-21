@@ -43,6 +43,14 @@ test('backup comparison attestation exports and checks are auditable actions', (
   assert.equal(isAuditedAction('POST /api/backups/compare/evidence/attestation/verify'), true);
 });
 
+test('recovery-point listing records the fixed route but excludes pagination values', () => {
+  const action = 'GET /api/backups';
+  assert.equal(isAuditedAction(action), true);
+  const state = appendAuditLog(null, { action, status: 200 }, now);
+  assert.deepEqual(state.entries.map(({ action: recordedAction, status }) => ({ action: recordedAction, status })),
+    [{ action, status: 200 }]);
+});
+
 test('recovery drill timeline downloads are auditable', () => {
   assert.equal(isAuditedAction('GET /api/backups/recovery-drill/events'), true);
 });

@@ -1,7 +1,7 @@
 import type { Env, NodeRecord } from './types';
 import { backupPayload, defaults, nodeInsertStatements } from './store';
 import { detectCountry, fingerprint, FINGERPRINT_VERSION, normalizeNode, regionOrder } from './parser';
-import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str, textEncoder } from './util';
+import { AppSignal, base64Decode, base64Encode, id, int, jsonBatches, now, parseJSON, PublicError, sha256, str, textEncoder } from './util';
 import { publicURL } from './fetch';
 import { BACKUP_MAX_BODY, backupUtf8ByteLength, parseBackup, serializeBackup } from './backup-format';
 import { backupProtectionForName } from './backup-protection';
@@ -86,6 +86,62 @@ export function normalizeSettings(data: Record<string, any>) {
 
 const BACKUP_CHUNK_SIZE = 100_000;
 const MAX_BACKUP_CHUNKS = Math.ceil(BACKUP_MAX_BODY / BACKUP_CHUNK_SIZE);
+const RECOVERY_POINT_PAGE_SIZE = 14;
+const RECOVERY_POINT_CURSOR_MAX_LENGTH = 1024;
+
+interface RecoveryPointCursor {
+  created: string;
+  name: string;
+}
+
+export interface RecoveryPointPageRequest {
+  limit: number;
+  before?: RecoveryPointCursor;
+}
+
+function recoveryPointCursor(value: RecoveryPointCursor): string {
+  if (typeof value.created !== 'string' || !value.created.length || value.created.length > 256 ||
+      typeof value.name !== 'string' || !value.name.length || value.name.length > 512) {
+    throw new AppSignal('DATABASE_OPERATION_FAILED');
+  }
+  return base64Encode(JSON.stringify({ version: 1, created: value.created, name: value.name }))
+    .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+function parseRecoveryPointCursor(value: string): RecoveryPointCursor {
+  if (!value || value.length > RECOVERY_POINT_CURSOR_MAX_LENGTH || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new PublicError('恢复点分页游标无效');
+  }
+  const decoded = base64Decode(value);
+  if (!decoded) throw new PublicError('恢复点分页游标无效');
+  let parsed: unknown;
+  try { parsed = JSON.parse(decoded); } catch { throw new PublicError('恢复点分页游标无效'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new PublicError('恢复点分页游标无效');
+  const cursor = parsed as Record<string, unknown>;
+  if (Object.keys(cursor).sort().join(',') !== 'created,name,version' || cursor.version !== 1 ||
+      typeof cursor.created !== 'string' || !cursor.created.length || cursor.created.length > 256 ||
+      typeof cursor.name !== 'string' || !cursor.name.length || cursor.name.length > 512 ||
+      recoveryPointCursor({ created: cursor.created, name: cursor.name }) !== value) {
+    throw new PublicError('恢复点分页游标无效');
+  }
+  return { created: cursor.created, name: cursor.name };
+}
+
+export function parseRecoveryPointPageRequest(params: URLSearchParams): RecoveryPointPageRequest {
+  let unknownKey = false;
+  params.forEach((_value, key) => { if (key !== 'limit' && key !== 'before') unknownKey = true; });
+  if (unknownKey || params.getAll('limit').length > 1 || params.getAll('before').length > 1) {
+    throw new PublicError('恢复点分页参数无效');
+  }
+  const limitValue = params.get('limit');
+  let limit = RECOVERY_POINT_PAGE_SIZE;
+  if (limitValue !== null) {
+    if (!/^(?:[1-9]|1[0-4])$/.test(limitValue)) throw new PublicError('恢复点分页参数无效');
+    limit = Number(limitValue);
+  }
+  const beforeValue = params.get('before');
+  return { limit, ...(beforeValue === null ? {} : { before: parseRecoveryPointCursor(beforeValue) }) };
+}
 
 export async function loadVerifiedBackup(env: Env, name: string) {
   const metadata = await env.DB.prepare('SELECT size,sha256 FROM backups WHERE name=?').bind(name).first<{ size: number; sha256: string | null }>();
@@ -438,12 +494,20 @@ export function normalizeBackupForRestore(payload: Record<string, any>) {
   return normalized;
 }
 
-export async function inspectRecoveryPoints(env: Env) {
-  const listed = await env.DB.prepare('SELECT name,size,created FROM backups ORDER BY created DESC LIMIT 7').all<{
-    name: string; size: number; created: string;
-  }>();
+export async function inspectRecoveryPoints(env: Env, page: RecoveryPointPageRequest = { limit: RECOVERY_POINT_PAGE_SIZE }) {
+  const total = await env.DB.prepare('SELECT COUNT(*) AS retained FROM backups').first<{ retained: number }>();
+  const retained = Number(total?.retained);
+  if (!Number.isSafeInteger(retained) || retained < 0) throw new AppSignal('DATABASE_OPERATION_FAILED');
+  const listed = page.before
+    ? await env.DB.prepare('SELECT name,size,created FROM backups WHERE created<? OR (created=? AND name<?) ' +
+      'ORDER BY created DESC,name DESC LIMIT ?').bind(page.before.created, page.before.created, page.before.name, page.limit + 1)
+      .all<{ name: string; size: number; created: string }>()
+    : await env.DB.prepare('SELECT name,size,created FROM backups ORDER BY created DESC,name DESC LIMIT ?')
+      .bind(page.limit + 1).all<{ name: string; size: number; created: string }>();
+  const hasNext = listed.results.length > page.limit;
+  const rows = hasNext ? listed.results.slice(0, page.limit) : listed.results;
   const points = [];
-  for (const row of listed.results) {
+  for (const row of rows) {
     try {
       const backup = await loadVerifiedBackup(env, row.name);
       if (!backup) continue;
@@ -461,7 +525,8 @@ export async function inspectRecoveryPoints(env: Env) {
         reviewReasons: [code], impact: null });
     }
   }
-  return { points };
+  return { points, retained, limit: page.limit,
+    nextBefore: hasNext && rows.length ? recoveryPointCursor({ created: rows[rows.length - 1].created, name: rows[rows.length - 1].name }) : null };
 }
 
 export async function restoreStoredBackup(env: Env, name: string, confirmation: Record<string, unknown>) {
