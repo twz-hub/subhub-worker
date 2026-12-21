@@ -204,7 +204,7 @@ test('audit proof download exposes chain metadata and rejects ordinary filters',
   assert.equal(lines[0].integrity, 'verified');
   assert.equal(lines[0].completeRetainedSet, true);
   assert.equal(lines[1].type, 'entry');
-  assert.equal(typeof lines[1].hash, 'string');
+  assert.match(lines[1].hash, /^[a-f0-9]{64}$/);
   const invalid = await admin.request('/api/audit/export?scope=proof&outcome=success');
   assert.equal(invalid.status, 400);
 });

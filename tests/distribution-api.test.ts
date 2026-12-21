@@ -92,6 +92,34 @@ test('subscription API chooses UA formats, preserves no-UA output and honors exp
   }
 });
 
+test('subscription responses expose profile and aggregated quota headers, including on 304', async context => {
+  const view = fixture(callback => context.after(callback));
+  for (const [id, traffic] of [
+    ['source-a', { upload: 100, download: 200, total: 2000, expire: 9000 }],
+    ['source-b', { upload: 50, download: 30, total: 1000, expire: 8000 }],
+    ['source-no-quota', { upload: 999, download: 999, total: 0, expire: 0 }],
+  ] as const) {
+    view.database.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,traffic) VALUES(?,?,?,?,?,?)')
+      .run(id, id, `https://${id}.example.invalid/feed`, '[]', '2026-12-12', JSON.stringify(traffic));
+  }
+
+  const response = await view.download(view.token, '?target=clash');
+  const rawTitle = response.headers.get('profile-title')!;
+  assert.equal(new TextDecoder().decode(Uint8Array.from(rawTitle, character => character.charCodeAt(0))), 'WZ PROXY 订阅管家');
+  assert.equal(response.headers.get('subscription-userinfo'), 'upload=150; download=230; total=3000; expire=8000');
+
+  const etag = response.headers.get('ETag')!;
+  const notModified = await view.download(view.token, '?target=clash', undefined, etag);
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.headers.get('profile-title'), rawTitle);
+  assert.equal(notModified.headers.get('subscription-userinfo'), 'upload=150; download=230; total=3000; expire=8000');
+
+  view.database.prepare('DELETE FROM subscriptions').run();
+  view.clear();
+  const withoutQuota = await view.download(view.token, '?target=clash');
+  assert.equal(withoutQuota.headers.get('subscription-userinfo'), null);
+});
+
 test('subscription API reauthorizes personal and administrator links before cached exports', async context => {
   const view = fixture(callback => context.after(callback));
   for (const token of [view.token, view.userToken]) {

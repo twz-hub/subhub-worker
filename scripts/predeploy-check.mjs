@@ -19,7 +19,7 @@ const testFiles = readdirSync(resolve(projectRoot, 'tests'))
 
 const steps = [
   { label: 'TypeScript 类型检查', command: process.execPath, args: [resolve(projectRoot, 'node_modules/typescript/bin/tsc'), '--noEmit'] },
-  { label: '自动化测试', command: process.execPath, args: ['--import', 'tsx', '--test', ...testFiles] },
+  { label: '自动化测试', command: process.execPath, args: ['--import', 'tsx', '--test', '--test-concurrency=1', ...testFiles] },
   { label: '生产依赖安全审计', command: 'npm', args: ['audit', '--omit=dev', '--audit-level=low'], npm: true },
   ...readdirSync(resolve(projectRoot, 'static')).filter(file => file.endsWith('.js')).sort().map(file => ({
     label: '前端脚本语法检查 ' + file, command: process.execPath, args: ['--check', 'static/' + file],

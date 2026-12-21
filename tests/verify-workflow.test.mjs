@@ -8,3 +8,8 @@ test('verification workflow keeps manual dispatch (push trigger allowed on mirro
   assert.match(triggers, /^on:\s*\n(?:\s+.*\n)*?\s+workflow_dispatch:/m);
   assert.doesNotMatch(triggers, /^\s+(?:pull_request|schedule):/m);
 });
+
+test('isolated predeploy verification runs the full test set serially', () => {
+  const check = readFileSync(new URL('../scripts/predeploy-check.mjs', import.meta.url), 'utf8');
+  assert.match(check, /label: '自动化测试',[\s\S]*?args: \['--import', 'tsx', '--test', '--test-concurrency=1', \.\.\.testFiles\]/);
+});

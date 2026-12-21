@@ -24,6 +24,9 @@ test('userinfo aggregates only sources with a positive total', () => {
 test('protocol distribution counts, shares and sorts', () => {
   const result = protocolDistribution(['vless', 'hysteria2', 'vless', '', null]);
   assert.equal(result.total, 5);
-  assert.equal(result.protocols.find(p => p.type === 'vless')?.share, 0.4);
-  assert.equal(result.protocols.find(p => p.type === 'unknown')?.count, 2);
+  assert.deepEqual(result.protocols, [
+    { type: 'unknown', count: 2, share: 0.4 },
+    { type: 'vless', count: 2, share: 0.4 },
+    { type: 'hysteria2', count: 1, share: 0.2 },
+  ]);
 });
