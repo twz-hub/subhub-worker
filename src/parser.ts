@@ -214,7 +214,8 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   delete clean.name;
   if (clean.alpn != null) clean.alpn = (Array.isArray(clean.alpn) ? clean.alpn : clean.alpn.split(',')).filter(Boolean);
   if (JSON.stringify(clean).length > 65536) throw new PublicError('单节点配置过大');
-  return { detail: clean, name: (name || `${type}-${server}:${port}`).slice(0, 256) };
+  const displayName = name.trim() ? name : `${type}-${server}:${port}`;
+  return { detail: clean, name: displayName.slice(0, 256) };
 }
 export const normalizeNode = normalize;
 
@@ -373,7 +374,8 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
   if (invalid) return invalid;
   function clash(raw: string, kind: string) {
     try {
-      const doc = parseDocument(raw, { uniqueKeys: true, customTags: [] });
+      const normalizedRaw = raw.replace(/\r\n?/g, '\n');
+      const doc = parseDocument(normalizedRaw, { uniqueKeys: true, customTags: [] });
       if (doc.errors.length) return null;
       const proxyNode = doc.get('proxies', true) as { items?: unknown[] } | undefined;
       if (Array.isArray(proxyNode?.items) && proxyNode.items.length > MAX_IMPORT_NODES) {
@@ -483,11 +485,13 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
   }
   function lines(raw: string, kind: string) {
     const nodes: ParsedNode[] = [], errors: string[] = [];
-    let start = 0, index = 0;
-    for (let offset = 0; offset <= raw.length; offset++) {
-      if (offset !== raw.length && raw.charCodeAt(offset) !== 10) continue;
-      let end = offset;
-      if (end > start && raw.charCodeAt(end - 1) === 13) end--;
+    let start = 0, index = 0, offset = 0;
+    while (offset <= raw.length) {
+      if (offset < raw.length) {
+        const code = raw.charCodeAt(offset);
+        if (code !== 10 && code !== 13) { offset++; continue; }
+      }
+      const end = offset;
       const line = raw.slice(start, end);
       index++;
       if (line.trim() && !line.trim().startsWith('#')) {
@@ -498,7 +502,10 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
           if (nodes.length > MAX_IMPORT_NODES) throw new PublicError('一次最多导入 5000 个节点');
         } else if (errors.length < 50) errors.push(`第 ${index} 行链接无法解析${problems[0] ? '：' + problems[0] : ''}`);
       }
+      if (offset === raw.length) break;
+      if (raw.charCodeAt(offset) === 13 && raw.charCodeAt(offset + 1) === 10) offset++;
       start = offset + 1;
+      offset++;
     }
     return { nodes, errors, kind };
   }

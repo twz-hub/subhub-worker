@@ -84,6 +84,16 @@ test('summary traffic leaves counters unknown when no complete positive-total sn
   ]), empty);
 });
 
+test('summary traffic caps percentage at 100 when usage exceeds quota', () => {
+  assert.deepEqual(summarizeSubscriptionTraffic([
+    { id: 'over', name: 'Over quota', traffic: { upload: 80, download: 40, total: 100 } },
+  ]), { items: [{ id: 'over', name: 'Over quota', used: 120, total: 100, expire: 0 }],
+    used: 120, total: 100, pct: 100, expire: 0 });
+  assert.equal(summarizeSubscriptionTraffic([
+    { traffic: { upload: Number.MAX_SAFE_INTEGER - 1, download: 1, total: 1 } },
+  ]).pct, 100);
+});
+
 test('protocol distribution counts, shares and sorts', () => {
   const result = protocolDistribution(['vless', 'hysteria2', 'vless', '', null]);
   assert.equal(result.total, 5);

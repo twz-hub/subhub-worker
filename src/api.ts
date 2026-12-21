@@ -3831,12 +3831,13 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const text = serializeExport(nodes, target as ExportTemplateTarget, st, { clashDownload: target === 'clash' });
   const trafficRows = (await ctx.env.DB.prepare('SELECT traffic FROM subscriptions LIMIT 500').all<{ traffic: string }>()).results
     .map(row => { try { return JSON.parse(row.traffic || '{}'); } catch { return null; } });
-  return { userinfo: aggregateSubscriptionUserinfo(trafficRows), text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
+  const userinfo = aggregateSubscriptionUserinfo(trafficRows);
+  return { userinfo, text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + (userinfo || '') + '\n' + text) + '"',
     bytes: textEncoder.encode(text).byteLength, excluded: readiness?.excluded ?? null };
   };
   const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target + (readyOnly ? ':ready-only' : ''), 300_000, load) : await load();
   const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
-    ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', 'subhub-links.txt'];
+    ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', target === 'base64' ? 'subhub-base64.txt' : 'subhub-links.txt'];
   const response = textResponse(ctx, representation.text, kind[0], kind[1]);
   response.headers.set('ETag', representation.etag);
   response.headers.set('Content-Length', String(representation.bytes));

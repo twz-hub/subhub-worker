@@ -123,7 +123,7 @@ export function summarizeSubscriptionTraffic(rows: SubscriptionTrafficItem[]) {
     items,
     used: usedValue,
     total: totalValue,
-    pct: percent !== null && percent <= maximum ? Number(percent) : null,
+    pct: percent === null ? null : Number(percent > 100n ? 100n : percent),
     expire: expires.length ? Math.min(...expires) : 0,
   };
 }

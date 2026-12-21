@@ -105,7 +105,7 @@ function unique(base: string, used: Set<string>) {
 }
 
 export function collect(nodes: NodeRecord[], excludeDead = false, skipInvalidTls = false) {
-  const used = new Set([MAIN, AUTO, FALLBACK, 'DIRECT', 'REJECT']);
+  const used = new Set([MAIN, AUTO, FALLBACK, 'DIRECT', 'REJECT', 'GLOBAL']);
   const groups = new Map<string, string[]>();
   const labels = new Map<string, string>();
   let membershipCount = 0;
@@ -125,7 +125,8 @@ export function collect(nodes: NodeRecord[], excludeDead = false, skipInvalidTls
     for (const field of invalidBandwidthFields) delete d[field];
     for (const k of Object.keys(d)) if (d[k] == null || (d[k] === '' && k !== 'password')) delete d[k];
     d.port = port;
-    const name = unique(node.name || `${d.type}-${d.server}`, used);
+    const rawName = typeof node.name === 'string' ? node.name : '';
+    const name = unique(rawName.trim() ? rawName : `${d.type}-${d.server}`, used);
     const proxy = { ...d, name, port: Number(d.port) };
     if (invalidBandwidthFields.length) markedInvalidHysteriaBandwidthFields.set(proxy, new Set(invalidBandwidthFields));
     entries.push({ proxy, node });
