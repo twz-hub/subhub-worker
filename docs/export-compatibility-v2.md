@@ -28,7 +28,7 @@ The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagno
 
 ## Phase 11 TLS validation diagnostic
 
-Persisted non-boolean values for `tls`, `skip-cert-verify`, or `ech-opts.enable` now return the fixed `TLS_FLAGS_INVALID` reason code across all formats. This is more specific than the generic unexportable-node code and does not echo the supplied value or change the exporter's rejection behavior.
+Persisted non-boolean values for `tls`, `skip-cert-verify`, or `ech-opts.enable` return the fixed `TLS_FLAGS_INVALID` reason code across all formats. Non-boolean `udp` values return `UDP_FLAG_INVALID`; null and absent UDP remain accepted. Reality options without enabled TLS, a nonblank public key, or a valid short ID return `REALITY_FIELDS_INVALID`. These specific errors do not echo supplied values or change the exporter's rejection behavior.
 
 ## Phase 12 deterministic ordering
 

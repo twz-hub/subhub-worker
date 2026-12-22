@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildExportCompatibilityPlan, compareFormatReadiness, diagnoseExportCompatibility, filterExportReadyNodes, planExportFormatAssignments } from '../src/export-compatibility-v2.ts';
-import { buildConfig } from '../src/exporter.ts';
-import { checkExportPage } from '../src/export-preflight.ts';
-import { normalizeNode } from '../src/parser.ts';
+import { buildConfig, exportLinks, toLink, toSingboxConfig } from '../src/exporter.ts';
+import { checkExportPage, exportPreflight, parseExportPreflight } from '../src/export-preflight.ts';
+import { normalizeNode, parsePayload } from '../src/parser.ts';
 import type { NodeRecord } from '../src/types.ts';
 
 test('reports supported formats without exposing values', () => {
@@ -331,6 +331,151 @@ test('marks standalone Hysteria2 obfs passwords unsupported by sing-box', () => 
   assert.deepEqual(singbox.codes, ['FIELDS_NOT_ENCODABLE']);
   assert.ok(singbox.droppedFields.includes('obfs-password'));
   assert.equal(diagnoseExportCompatibility({ id: 'orphan-obfs', detail }, 'links').status, 'lossless');
+});
+
+test('non-boolean UDP flags are blocked instead of silently changing to enabled', () => {
+  const values = ['false', 'true', '', 0, 1, {}, []];
+  for (const value of values) {
+    const node = { id: 'invalid-udp', detail: { type: 'vless', server: 'edge.example', port: 443,
+      uuid: '11111111-1111-4111-8111-111111111111', udp: value } };
+    for (const format of ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const) {
+      const diagnostic = diagnoseExportCompatibility(node, format);
+      assert.equal(diagnostic.status, 'unsupported', `${format}/${String(value)}`);
+      assert.deepEqual(diagnostic.issues, [{ code: 'UDP_FLAG_INVALID', fields: ['udp'] }]);
+      const report = exportPreflight([node as NodeRecord], parseExportPreflight(new URLSearchParams({ format })),
+        { exclude_dead_in_sub: false, clash_dns: false }).reports[0];
+      assert.deepEqual(report.checks, [{ id: node.id, status: 'blocked', codes: ['UDP_FLAG_INVALID'], fields: ['udp'] }]);
+      assert.equal(report.issues.length, 1);
+      assert.equal(report.issues[0].severity, 'error');
+      assert.deepEqual(report.issues[0].fields, ['udp']);
+    }
+    assert.equal(buildConfig([node as any]).config.proxies.length, 0);
+    assert.equal(toSingboxConfig([node as any]).info.proxy_count, 0);
+    assert.equal(exportLinks([node as any]).proxy_count, 0);
+  }
+  const text = toLink({ type: 'vless', server: 'edge.example', port: 443,
+    uuid: '11111111-1111-4111-8111-111111111111', udp: 'false' }, 'invalid-udp');
+  assert.equal(text, null);
+});
+
+test('Reality options require enabled TLS and a nonblank key in every export', () => {
+  const invalid = [
+    { type: 'vless', server: 'edge.example', port: 443, uuid: 'private', 'reality-opts': { 'public-key': 'key' } },
+    { type: 'vless', server: 'edge.example', port: 443, uuid: 'private', tls: false,
+      'reality-opts': { 'public-key': 'key' } },
+    { type: 'vless', server: 'edge.example', port: 443, uuid: 'private', tls: true,
+      'reality-opts': { 'public-key': '   ' } },
+  ];
+  for (const detail of invalid) {
+    const node = { id: 'bad-reality', name: 'bad-reality', detail } as NodeRecord;
+    assert.throws(() => normalizeNode(detail), /Reality/);
+    for (const format of ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const) {
+      const diagnostic = diagnoseExportCompatibility(node, format);
+      assert.equal(diagnostic.status, 'unsupported', format);
+      assert.deepEqual(diagnostic.issues, [{ code: 'REALITY_FIELDS_INVALID', fields: ['reality-opts'] }], format);
+      const check = checkExportPage([node], format, { exclude_dead_in_sub: false, clash_dns: false })[0];
+      assert.equal(check.status, 'blocked');
+      assert.deepEqual(check.fields, ['reality-opts']);
+    }
+    assert.equal(buildConfig([node]).info.proxy_count, 0);
+    assert.equal(toSingboxConfig([node]).info.proxy_count, 0);
+    assert.equal(exportLinks([node]).proxy_count, 0);
+  }
+
+  const valid = normalizeNode({ type: 'vless', server: 'edge.example', port: 443, uuid: 'private', tls: true,
+    'reality-opts': { 'public-key': 'key', 'short-id': 'ab12' } });
+  const node = { id: 'good-reality', name: valid.name, detail: valid.detail } as NodeRecord;
+  for (const format of ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const) {
+    assert.equal(diagnoseExportCompatibility(node, format).status, 'lossless', format);
+    assert.equal(checkExportPage([node], format, { exclude_dead_in_sub: false, clash_dns: false })[0].status, 'verified', format);
+  }
+});
+
+test('link encoding rejects field delimiters and malformed Unicode instead of changing values', () => {
+  const commaAlpn = { type: 'vless', server: 'edge.example', port: 443, uuid: 'private', tls: true, alpn: ['custom,proto'] };
+  for (const type of ['vless', 'vmess']) {
+    const node = { id: 'comma-alpn', name: 'comma-alpn', detail: { ...commaAlpn, type } } as NodeRecord;
+    for (const format of ['links', 'base64'] as const) {
+      const report = diagnoseExportCompatibility(node, format);
+      assert.equal(report.status, 'unsupported', `${type}/${format}`);
+      assert.deepEqual(report.issues, [{ code: 'LINK_ALPN_UNSUPPORTED', fields: ['alpn'] }]);
+      assert.equal(exportLinks([node], false, format === 'base64').proxy_count, 0);
+    }
+    for (const format of ['clash', 'mihomo', 'singbox'] as const) {
+      assert.equal(diagnoseExportCompatibility(node, format).status, 'lossless', `${type}/${format}`);
+      assert.equal(checkExportPage([node], format, { exclude_dead_in_sub: false, clash_dns: false })[0].status,
+        'verified', `${type}/${format}`);
+    }
+    const ordinary = { ...node, detail: { ...node.detail, alpn: ['h2', 'http/1.1'] } };
+    for (const format of ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const) {
+      assert.equal(checkExportPage([ordinary], format, { exclude_dead_in_sub: false, clash_dns: false })[0].status,
+        'verified', `${type}/${format}/ordinary-list`);
+    }
+  }
+
+  const invalidLinks = [
+    { type: 'ss', server: 'edge.example', port: 443, cipher: 'method:variant', password: 'private' },
+    { type: 'ssr', server: 'edge.example', port: 443, cipher: 'aes-128-cfb', protocol: 'auth:variant',
+      password: 'private', obfs: 'plain' },
+    { type: 'hysteria2', server: 'edge.example', port: 443, password: 'private', fingerprint: ['ab'.repeat(32)] },
+  ];
+  for (const detail of invalidLinks) assert.equal(toLink(detail, 'invalid'), null, detail.type);
+  for (const field of ['cipher', 'protocol', 'obfs']) {
+    for (const delimiter of [':', '/?']) {
+      const detail = { type: 'ssr', server: 'edge.example', port: 443, cipher: 'aes-128-cfb', password: 'private',
+        protocol: 'origin', obfs: 'plain', [field]: `before${delimiter}after` };
+      const node = { id: 'ssr-delimiter', name: 'ssr-delimiter', detail } as NodeRecord;
+      assert.equal(toLink(detail, 'invalid'), null, `${field}/${delimiter}`);
+      for (const format of ['clash', 'mihomo'] as const) {
+        assert.equal(checkExportPage([node], format, { exclude_dead_in_sub: false, clash_dns: false })[0].status, 'verified');
+      }
+      for (const format of ['links', 'base64'] as const) {
+        assert.equal(diagnoseExportCompatibility(node, format).status, 'unsupported');
+        assert.equal(exportLinks([node], false, format === 'base64').proxy_count, 0);
+      }
+    }
+  }
+
+  const bracketed = { type: 'vless', server: '[2001:db8::1]', port: 443, uuid: 'private' };
+  const bracketedLink = toLink(bracketed, 'ipv6');
+  assert.equal(parsePayload(bracketedLink!).nodes[0].detail.server, '2001:db8::1');
+  const bracketedDnsLink = toLink({ ...bracketed, server: '[edge.example]' }, 'bracketed-dns');
+  assert.ok(bracketedDnsLink);
+  assert.equal(parsePayload(bracketedDnsLink).nodes[0].detail.server, 'edge.example');
+  const malformedUnicode = { ...bracketed, server: 'edge.example' };
+  const node = { id: 'malformed-name', name: `bad-${String.fromCharCode(0xd800)}`, detail: malformedUnicode } as NodeRecord;
+  assert.doesNotThrow(() => exportLinks([node]));
+  assert.equal(exportLinks([node]).skipped, 1);
+  for (const surrogate of [0xd800, 0xdc00]) {
+    const invalid = { ...malformedUnicode, uuid: `bad-${String.fromCharCode(surrogate)}` };
+    assert.equal(toLink(invalid, 'invalid-credential'), null);
+  }
+  const valid = { ...node, id: 'valid', name: '🧭 + % # 中' };
+  for (const encoded of [false, true]) {
+    const output = exportLinks([node, valid], false, encoded);
+    assert.equal(output.proxy_count, 1);
+    assert.equal(output.skipped, 1);
+    assert.equal(parsePayload(output.text).nodes[0].name, valid.name);
+  }
+});
+
+test('malformed HTTP and XHTTP options are not counted as exportable YAML', () => {
+  const details = [
+    { type: 'vless', server: 'edge.example', port: 443, uuid: 'private', network: 'http',
+      'http-opts': { headers: { Host: 123 } } },
+    { type: 'vless', server: 'edge.example', port: 443, uuid: 'private', network: 'xhttp',
+      'xhttp-opts': { mode: 'future-mode' } },
+    { type: 'vless', server: 'edge.example', port: 443, uuid: 'private', network: 'xhttp',
+      'xhttp-opts': { extra: [] } },
+  ];
+  for (const detail of details) {
+    const node = { id: 'malformed-transport', name: 'malformed', detail } as NodeRecord;
+    assert.throws(() => normalizeNode(detail));
+    for (const format of ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const) {
+      assert.equal(diagnoseExportCompatibility(node, format).status, 'unsupported', format);
+    }
+    assert.equal(buildConfig([node]).info.proxy_count, 0);
+  }
 });
 
 test('reports transport support codes only for link formats', () => {

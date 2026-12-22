@@ -92,7 +92,7 @@ function parseSingboxPluginOptions(plugin: unknown, options: unknown): { plugin:
     const rawKey = equals < 0 ? token : token.slice(0, equals);
     if (!rawKey) return null;
     const key = plugin === 'obfs-local'
-      ? rawKey.replace(/^obfs-/, '').replace(/^obfs$/, 'mode')
+      ? rawKey === 'obfs' ? 'mode' : rawKey.replace(/^obfs-/, '')
       : rawKey;
     if (!key) return null;
     parsed[key] = equals < 0 ? true : token.slice(equals + 1);
@@ -117,6 +117,10 @@ export function hasValidTlsFlags(detail: Record<string, any>): boolean {
     booleanOrAbsent(detail['ech-opts']?.enable);
 }
 
+export function hasValidUdpFlag(detail: Record<string, any>): boolean {
+  return detail.udp == null || typeof detail.udp === 'boolean';
+}
+
 export function assertValidTlsFlags(detail: Record<string, any>): void {
   // A quoted "false" is truthy in JavaScript and must never turn off certificate
   // verification or silently enable TLS/ECH when converting a configuration.
@@ -135,6 +139,7 @@ export function hasValidShadowsocksPluginOptionContainer(detail: Record<string, 
 function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) throw new PublicError('节点配置无效');
   assertValidTlsFlags(detail);
+  if (!hasValidUdpFlag(detail)) throw new PublicError('节点 UDP 开关无效');
   const type = str(detail.type).toLowerCase();
   const server = typeof detail.server === 'string' ? normalizeSubscriptionServer(detail.server.trim()) : null;
   const port = typeof detail.port === 'number' || typeof detail.port === 'string' ? Number(detail.port) : NaN;
@@ -239,7 +244,7 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   if (clean.alpn != null) clean.alpn = (Array.isArray(clean.alpn) ? clean.alpn : clean.alpn.split(',')).filter(Boolean);
   if (JSON.stringify(clean).length > 65536) throw new PublicError('单节点配置过大');
   const displayName = name.trim() ? name : `${type}-${server}:${port}`;
-  return { detail: clean, name: displayName.slice(0, 256) };
+  return { detail: clean, name: displayName.slice(0, 256).replace(/[\uD800-\uDBFF]$/, '') };
 }
 export const normalizeNode = normalize;
 
@@ -303,7 +308,7 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
         detail['plugin-opts'] = Object.fromEntries(opts.filter(Boolean).map(v => {
           const eq = v.indexOf('=');
           const rawKey = eq < 0 ? v : v.slice(0, eq);
-          const key = pluginName === 'obfs-local' ? rawKey.replace(/^obfs-/, '').replace(/^obfs$/, 'mode') : rawKey;
+          const key = pluginName === 'obfs-local' ? rawKey === 'obfs' ? 'mode' : rawKey.replace(/^obfs-/, '') : rawKey;
           return [key, eq < 0 ? true : v.slice(eq + 1)];
         }));
       }

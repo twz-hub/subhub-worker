@@ -164,6 +164,8 @@ const remediation: Record<string, string> = {
   AUTHENTICATION_FIELD_EMPTY: '请从原订阅补齐认证字段，勿用占位凭据替代。',
   HOST_INVALID: '请核对来源中的主机名或 IP 地址。',
   PORT_INVALID: '请将端口修正为 1 至 65535 的整数。',
+  UDP_FLAG_INVALID: '请将 UDP 开关修正为布尔值 true 或 false。',
+  REALITY_FIELDS_INVALID: '请在启用 TLS 时提供非空的 Reality 公钥和有效的短 ID。',
   TLS_FLAGS_INVALID: '请将 TLS 开关修正为布尔值，保留来源的证书校验要求。',
   PROTOCOL_UNSUPPORTED: '请从协议矩阵选择可表示此协议的导出格式。',
   TRANSPORT_UNSUPPORTED: '请改用能保留此传输方式的结构化格式，并核对内核支持。',

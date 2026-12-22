@@ -52,6 +52,14 @@ test('records only bounded, fixed audit dimensions and separates reason classes'
   for (const secret of ['node-1', 'node-2', 'node-3', 'anytls', 'xhttp']) assert.equal(serialized.includes(secret), false);
 });
 
+test('new subscription validation reasons survive audit normalization without node values', () => {
+  const state = recordNegotiation(null, report({ excluded: [{ id: 'private-node', codes: ['UDP_FLAG_INVALID', 'REALITY_FIELDS_INVALID'] }] }), now);
+  const restored = normalizeNegotiationAudit(JSON.parse(JSON.stringify(state)), now);
+  assert.deepEqual(restored.entries[0].nodeReasonCounts,
+    [{ code: 'REALITY_FIELDS_INVALID', count: 1 }, { code: 'UDP_FLAG_INVALID', count: 1 }]);
+  assert.doesNotMatch(JSON.stringify(restored), /private-node/);
+});
+
 test('accepted and blocked records do not inflate degraded reason counts', () => {
   let state = recordNegotiation(null, report({ outcome: 'accepted', excluded: [], rejected: [], nodeIds: ['n'] }), now);
   state = recordNegotiation(state, report({ outcome: 'blocked', strategy: 'strict' }), now + 1000);

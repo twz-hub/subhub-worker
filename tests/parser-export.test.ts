@@ -545,6 +545,18 @@ test('Clash obfs plugin options retain boolean values in SIP003 exports', () => 
   assert.equal(outbound?.plugin_opts, 'obfs=http;obfs-host=cdn.example.com;obfs-flag;obfs-other=false');
 });
 
+test('obfs-local options with an obfs key survive URI export and import', () => {
+  const detail = { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 'synthetic-password', plugin: 'obfs',
+    'plugin-opts': { mode: 'http', obfs: 'tls' } };
+  const parsed = parseURI(toLink(detail, 'round trip')!);
+  assert.deepEqual(parsed?.detail['plugin-opts'], detail['plugin-opts']);
+  const output = toSingboxConfig([asNode(detail)]);
+  assert.equal(output.info.proxy_count, 1);
+  const imported = parsePayload(JSON.stringify(output.config));
+  assert.deepEqual(imported.errors, []);
+  assert.deepEqual(imported.nodes[0].detail['plugin-opts'], detail['plugin-opts']);
+});
+
 test('Shadowsocks plugin options must be a valid map attached to a plugin', () => {
   const base = { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 'synthetic-password' };
   const invalid = [

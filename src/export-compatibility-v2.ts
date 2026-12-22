@@ -1,7 +1,7 @@
 import { PublicError } from './util';
-import { invalidHysteriaBandwidthFields, normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig,
+import { hasValidRealityOptions, invalidHysteriaBandwidthFields, normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig,
   validExportServer, validRequiredFields, validTlsAndTransportFields } from './exporter';
-import { hasValidTlsFlags } from './parser';
+import { hasValidTlsFlags, hasValidUdpFlag } from './parser';
 import { EXPORT_COMPATIBILITY_FORMATS, protocolCompatibilityMatrix } from './protocol-matrix';
 
 export const EXPORT_COMPATIBILITY_LIMITS = Object.freeze({ nodes: 500, fields: 80 });
@@ -139,6 +139,8 @@ function issueFields(code: string, detail: Record<string, unknown>, requiredCred
   if (code === 'EMPTY_FIELDS_OMITTED') return dropped;
   if (code === 'HOST_INVALID') return ['server'];
   if (code === 'PORT_INVALID') return ['port'];
+  if (code === 'UDP_FLAG_INVALID') return ['udp'];
+  if (code === 'REALITY_FIELDS_INVALID') return ['reality-opts'];
   if (code === 'TLS_FLAGS_INVALID') return ['tls', 'skip-cert-verify'].filter(field =>
     detail[field] !== undefined && typeof detail[field] !== 'boolean');
   if (code === 'NODE_UNEXPORTABLE' || code === 'PROTOCOL_UNSUPPORTED') return ['type'];
@@ -193,6 +195,8 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
     result(format, status, fields, preserved, [...codes, ...credentialCodes], missingCredentialCount, credentialCoveragePercent,
       detail, requiredCredentials);
   if (!hasValidTlsFlags(detail)) return report('unsupported', [], ['TLS_FLAGS_INVALID']);
+  if (!hasValidUdpFlag(detail)) return report('unsupported', [], ['UDP_FLAG_INVALID']);
+  if (!hasValidRealityOptions(detail)) return report('unsupported', [], ['REALITY_FIELDS_INVALID']);
   if (!validExportServer(detail.server)) {
     return report('unsupported', [], ['HOST_INVALID']);
   }
@@ -212,6 +216,8 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
     return report(dropped.length ? 'partial' : 'lossless', preserved, codes);
   }
   const target = format === 'singbox' ? 'singbox' : 'link';
+  if (target === 'link' && Array.isArray(detail.alpn) && detail.alpn.some(value =>
+      typeof value === 'string' && value.includes(','))) return report('unsupported', [], ['LINK_ALPN_UNSUPPORTED']);
   if (!supportedConnectionFields(detail, target, true)) return report('unsupported', [],
     [type === 'vless' && detail.network === 'xhttp' && target === 'singbox' ? 'TRANSPORT_UNSUPPORTED' : 'FIELDS_NOT_ENCODABLE']);
   if (target === 'link' && toLink(detail, 'compatibility-preview', true) === null) {

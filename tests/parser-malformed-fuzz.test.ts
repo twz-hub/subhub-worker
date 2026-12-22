@@ -99,6 +99,10 @@ test('subscription nodes with missing credentials or malformed transport securit
     { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', tls: true,
       'reality-opts': { 'public-key': '', 'short-id': 'ab12' } },
     { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', tls: true,
+      'reality-opts': { 'public-key': '   ', 'short-id': 'ab12' } },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid',
+      'reality-opts': { 'public-key': 'synthetic', 'short-id': 'ab12' } },
+    { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', tls: true,
       'reality-opts': { 'public-key': 'synthetic', 'short-id': 'abc' } },
     { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', sni: ['front.example.invalid'] },
     { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid', alpn: ['h2', 1] },
@@ -115,6 +119,26 @@ test('subscription nodes with missing credentials or malformed transport securit
 
   assert.equal(parseURI('vless://synthetic-uuid@edge.example.invalid:443?security=reality'), null);
   assert.equal(parseURI('hysteria://synthetic@edge.example.invalid:443?upmbps=Infinity'), null);
+});
+
+test('UDP flags accept only booleans in structured subscriptions', () => {
+  const base = { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid' };
+  for (const udp of ['false', 'true', '', 0, 1, {}, []]) {
+    assert.throws(() => normalizeNode({ ...base, udp }), /UDP/);
+    const parsed = parsePayload(JSON.stringify({ proxies: [{ ...base, udp }] }));
+    assert.deepEqual(parsed.nodes, [], JSON.stringify(udp));
+    assert.equal(parsed.errors.length, 1, JSON.stringify(udp));
+  }
+  for (const udp of [true, false, null]) {
+    assert.doesNotThrow(() => normalizeNode({ ...base, udp }));
+    assert.equal(parsePayload(JSON.stringify({ proxies: [{ ...base, udp }] })).nodes.length, 1);
+  }
+});
+
+test('node name bounds never split a Unicode surrogate pair', () => {
+  const base = { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid' };
+  assert.equal(normalizeNode(base, `${'a'.repeat(254)}🧭`).name, `${'a'.repeat(254)}🧭`);
+  assert.equal(normalizeNode(base, `${'a'.repeat(255)}🧭`).name, 'a'.repeat(255));
 });
 
 test('structured imports preserve valid secret values and protocol defaults', () => {
