@@ -2207,13 +2207,15 @@ async function previewImport(payload, origin) {
       $('#previewTitle').textContent = '导入预览（' + kindName(d.kind) + '）';
       renderImportDiff(d, errors);
       const traffic = d.traffic && typeof d.traffic === 'object' && !Array.isArray(d.traffic) ? d.traffic : null;
-      if (traffic && ['total', 'upload', 'download'].some(key => Number.isFinite(traffic[key]) && traffic[key] >= 0)) {
+      if (traffic && ['total', 'upload', 'download'].some(key => importCount(traffic[key]) !== null)) {
         const trafficNote = document.createElement('p'); trafficNote.className = 'import-traffic-note';
-        const total = Number.isFinite(traffic.total) && traffic.total >= 0 ? traffic.total : 0;
-        const used = (Number.isFinite(traffic.upload) && traffic.upload >= 0 ? traffic.upload : 0) +
-          (Number.isFinite(traffic.download) && traffic.download >= 0 ? traffic.download : 0);
-        trafficNote.textContent = total ? '订阅流量信息（供应商响应头）：已用 ' + fmtBytes(used) + ' / ' + fmtBytes(total) +
-          (Number.isFinite(traffic.expire) && traffic.expire > 0 && traffic.expire <= 8640000000000 ? ' · 到期 ' + new Date(traffic.expire * 1000).toLocaleDateString('zh-CN') : '') :
+        const total = importCount(traffic.total);
+        const used = ['upload', 'download'].every(key => importCount(traffic[key]) !== null) && importCount(traffic.upload + traffic.download) !== null
+          ? traffic.upload + traffic.download : null;
+        const expiry = Number.isSafeInteger(traffic.expire) && traffic.expire > 0 && traffic.expire <= 8640000000000
+          ? ' · 到期 ' + new Date(traffic.expire * 1000).toLocaleDateString('zh-CN') : '';
+        trafficNote.textContent = total ? '订阅流量信息（供应商响应头）：' +
+          (used === null ? '流量用量未知 / ' + fmtBytes(total) : '已用 ' + fmtBytes(used) + ' / ' + fmtBytes(total)) + expiry :
           '已读取供应商流量字段；供应商未提供总额度，无法计算剩余流量。';
         $('#previewSummary').appendChild(trafficNote);
       }
@@ -2472,20 +2474,22 @@ function fmtBytes(b) {
 }
 
 function trafficBar(t) {
-  if (!t || !t.total) return '';
-  const used = (t.upload || 0) + (t.download || 0);
-  const pct = Math.min(100, Math.round(used / t.total * 100));
+  if (!t || !Number.isSafeInteger(t.total) || t.total <= 0) return '';
+  const usageKnown = Number.isSafeInteger(t.upload) && t.upload >= 0 && Number.isSafeInteger(t.download) &&
+    t.download >= 0 && Number.isSafeInteger(t.upload + t.download);
+  const used = usageKnown ? t.upload + t.download : null;
+  const pct = usageKnown ? Math.min(100, Math.round(used / t.total * 100)) : null;
   let expire = '';
   if (t.expire) {
     const remaining = t.expire * 1000 - Date.now();
     const days = Math.floor(remaining / 86400000);
     expire = remaining <= 0 ? ' · 已到期' : days > 0 ? (' · 剩 ' + days + ' 天') : ' · 剩余不足一天';
   }
-  const warn = pct >= 90 || (t.expire && t.expire * 1000 - Date.now() < 3 * 86400000);
+  const warn = (usageKnown && pct >= 90) || (t.expire && t.expire * 1000 - Date.now() < 3 * 86400000);
   return '<div class="traffic-wrap' + (warn ? ' traffic-warn' : '') + '">' +
-    '<div class="traffic-bar"><i style="width:' + pct + '%"></i></div>' +
-    '<div class="traffic-text">' + fmtBytes(used) + ' / ' + fmtBytes(t.total) +
-    ' · ' + pct + '%' + esc(expire) + '</div></div>';
+    (usageKnown ? '<div class="traffic-bar"><i style="width:' + pct + '%"></i></div>' : '') +
+    '<div class="traffic-text">' + (usageKnown ? fmtBytes(used) + ' / ' + fmtBytes(t.total) + ' · ' + pct + '%' : '流量用量未知 / ' + fmtBytes(t.total)) +
+    esc(expire) + '</div></div>';
 }
 
 function renderSubs() {

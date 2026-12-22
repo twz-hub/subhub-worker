@@ -102,7 +102,7 @@
     download.setAttribute('data-share-v2-focus', 'download');
     for (const button of [generate, copy, download]) button.type = 'button';
     copy.disabled = download.disabled = true;
-    const output = create('pre', undefined, 'panel-share-v2-output'); output.tabIndex = 0;
+    const output = create('pre', undefined, 'panel-share-v2-output'); output.tabIndex = -1;
     output.setAttribute('data-share-v2-focus', 'preview');
     output.setAttribute('aria-label', text('匿名快照导出预览', 'Anonymous snapshot export preview'));
     previewInfo = create('p', undefined, 'panel-share-v2-preview-info');
@@ -141,7 +141,7 @@
     };
     const invalidate = () => {
       revokeReview();
-      preview = null; output.textContent = ''; previewInfo.textContent = '';
+      preview = null; output.textContent = ''; output.tabIndex = -1; previewInfo.textContent = '';
       clearPreview.disabled = true;
       status.textContent = text('选项已变化；请重新生成预览。', 'Options changed; generate a new preview.');
     };
@@ -182,7 +182,7 @@
         return;
       }
       operation++;
-      preview = serialize(data, format, includeQuota); output.textContent = preview;
+      preview = serialize(data, format, includeQuota); output.textContent = preview; output.tabIndex = 0;
       previewInfo.textContent = text('预览范围：' + data.rows.length + ' 个已加载来源' + (data.truncated ? '（已截断）' : '') + '；' + preview.length + ' 个字符，UTF-8 ' + utf8Bytes(preview) + ' 字节。计数只代表当前预览。',
         'Preview scope: ' + data.rows.length + ' loaded sources' + (data.truncated ? ' (truncated)' : '') + '; ' + preview.length + ' characters, ' + utf8Bytes(preview) + ' UTF-8 bytes. Counts describe this preview only.');
       generatedAt = now(); reviewed.checked = false; reviewed.disabled = clearPreview.disabled = false; enableActions();
@@ -214,7 +214,7 @@
     status.textContent = text('尚未生成快照；导出只读取当前已加载来源。', 'No snapshot generated; exports read only currently loaded sources.');
     if (focusKey) {
       const target = focusTarget(content, focusKey);
-      (target && !target.disabled ? target : focusTarget(content, 'generate'))?.focus?.();
+      (target && !target.disabled && (focusKey !== 'preview' || target.textContent) ? target : focusTarget(content, 'generate'))?.focus?.();
     }
   }
 

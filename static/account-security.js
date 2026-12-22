@@ -10,7 +10,7 @@
   const refreshButton = $('btnRefreshAccountSecurity');
   const revokeButton = $('btnRevokeAccountSessions');
   let api = null, post = null, isAdmin = () => false, shouldShow = () => true, epoch = () => 0, confirmModal = null;
-  let requestId = 0, users = [], busy = false;
+  let requestId = 0, operationId = 0, users = [], busy = false;
 
   function syncVisibility() {
     root.hidden = !isAdmin() || !shouldShow();
@@ -23,6 +23,8 @@
 
   function clear() {
     requestId++;
+    operationId++;
+    busy = false;
     users = [];
     root.hidden = true;
     metricBox.replaceChildren();
@@ -107,20 +109,24 @@
     const target = users.find(user => user.id === selectedId);
     if (!target) return;
     const ownerEpoch = epoch();
+    const operation = ++operationId;
+    const current = () => operation === operationId && ownerEpoch === epoch() && isAdmin();
     const accepted = await confirmModal('撤销账号会话',
       `将使“${target.username}”当前的登录会话全部失效，该账号需要重新登录。不会更改密码或订阅权限。`, '撤销会话');
-    if (!accepted || ownerEpoch !== epoch() || !isAdmin() || !users.some(user => user.id === selectedId)) return;
+    if (!accepted || !current() || busy || !users.some(user => user.id === selectedId)) return;
     busy = true;
     revokeButton.disabled = true;
     try {
       await post('/api/security/revoke-sessions', { user_id: selectedId });
-      if (ownerEpoch !== epoch() || !isAdmin()) return;
+      if (!current()) return;
       status.textContent = `${target.username} 的登录会话已撤销。`;
     } catch (error) {
-      if (ownerEpoch === epoch() && isAdmin()) status.textContent = error instanceof Error ? error.message : '撤销会话失败';
+      if (current()) status.textContent = error instanceof Error ? error.message : '撤销会话失败';
     } finally {
-      busy = false;
-      if (ownerEpoch === epoch() && isAdmin()) revokeButton.disabled = !userSelect.value;
+      if (current()) {
+        busy = false;
+        revokeButton.disabled = !users.some(user => user.id === userSelect.value);
+      }
     }
   }
 

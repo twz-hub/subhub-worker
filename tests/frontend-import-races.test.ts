@@ -41,11 +41,11 @@ function harness() {
   let automaticPreview = true;
   const context = {
     sourceSyncFeedback: new Map(),
-    SubHubPanelComponents: {}, SubHubImportPreviewV2: {},
+    SubHubImportPreviewV2: {},
     state, $: element, $$: (_selector: string, mask: any) => mask === element('#previewMask')
       ? ['#previewGroup', '#previewCancel', '#previewConfirm'].map(element).filter(item => !item.disabled) : [], Response, AbortSignal, URL,
     document,
-    SubHubPanelComponents: {}, SubHubImportPreviewV2: {},
+    SubHubImportPreviewV2: {},
     window: { SubHubRuntimeStatus: { clear() {} } },
     setTimeout,
     debounce: (handler: unknown) => handler,

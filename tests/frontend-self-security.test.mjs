@@ -118,6 +118,58 @@ test('password failure retains no secrets and restores the submit controls', asy
   assert.equal(view.state.signedOut, 0);
 });
 
+test('closing and reopening the dialog preserves a pending same-session security operation lock', async () => {
+  const view = fixture();
+  view.open();
+  view.fill();
+  const request = view.submit();
+  view.close();
+  view.open();
+  view.fill('same session password', 'another new password');
+  assert.equal(view.element('btnSelfPassword').disabled, true);
+  assert.equal(view.element('btnSelfRevokeAll').disabled, true);
+  await view.submit();
+  await view.revoke();
+  assert.equal(view.calls.length, 1);
+  assert.equal(view.confirmations.length, 0);
+
+  view.calls[0].reject(new Error('old dialog failure'));
+  await request;
+  assert.equal(view.element('selfSecurityError').hidden, true);
+  assert.equal(view.element('btnSelfPassword').disabled, false);
+  assert.equal(view.element('btnSelfRevokeAll').disabled, false);
+  const next = view.submit();
+  assert.equal(view.calls.length, 2);
+  view.calls[1].resolve({ ok: true });
+  await next;
+  assert.equal(view.state.signedOut, 1);
+});
+
+test('an old security request cannot release the pending lock of a new login session', async () => {
+  const view = fixture();
+  view.open();
+  view.fill();
+  const previous = view.submit();
+  view.state.authenticated = false;
+  view.state.epoch++;
+  view.security.clear();
+  view.state.authenticated = true;
+  view.open();
+  view.fill('new session old password', 'new session password');
+  const current = view.submit();
+  assert.equal(view.calls.length, 2);
+
+  view.calls[0].reject(new Error('previous session failure'));
+  await previous;
+  assert.equal(view.element('btnSelfPassword').disabled, true);
+  assert.equal(view.element('btnSelfRevokeAll').disabled, true);
+  assert.equal(view.element('selfSecurityError').hidden, true);
+  view.calls[1].reject(new Error('current request failed'));
+  await current;
+  assert.equal(view.element('btnSelfPassword').disabled, false);
+  assert.equal(view.element('selfSecurityError').textContent, 'current request failed');
+});
+
 test('closing through the close button, overlay or focus handler clears passwords', () => {
   const view = fixture();
   for (const close of [view.close, () => view.element('selfSecurityMask').fire(),

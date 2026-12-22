@@ -173,3 +173,52 @@ test('clear keeps security hidden when an old visible-category request completes
   assert.equal(view.elements.get('accountSecurityMetrics').children.length, 0);
   assert.equal(view.elements.get('btnRefreshAccountSecurity').disabled, true);
 });
+
+test('clearing during a session revocation releases busy and isolates the old request finally', async () => {
+  const view = fixture();
+  let admin = true, epoch = 1;
+  const requests = [];
+  view.security.bind({
+    isAdmin: () => admin, epoch: () => epoch,
+    api: async path => path === '/api/security/summary' ? { accounts: {}, protections: {} }
+      : path === '/api/users' ? { users: [
+        { id: 'reader-one', username: 'reader-one', role: 'user' },
+        { id: 'reader-two', username: 'reader-two', role: 'user' },
+      ] } : { id: 'admin-id' },
+    post: (path, body) => new Promise((resolve, reject) => requests.push({ path, body, resolve, reject })),
+    confirmModal: async () => true,
+  });
+  await view.security.refresh();
+  const select = view.elements.get('accountSecurityUser');
+  const revoke = view.elements.get('btnRevokeAccountSessions');
+
+  select.value = 'reader-one';
+  await select.change();
+  const oldRequest = revoke.click();
+  for (let attempt = 0; attempt < 50 && requests.length < 1; attempt++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  assert.equal(revoke.disabled, true);
+
+  admin = false;
+  epoch++;
+  view.security.clear();
+  admin = true;
+  epoch++;
+  await view.security.refresh();
+  select.value = 'reader-two';
+  await select.change();
+  const newRequest = revoke.click();
+  for (let attempt = 0; attempt < 50 && requests.length < 2; attempt++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.user_id, 'reader-two');
+
+  requests[0].reject(new Error('old session failure'));
+  await oldRequest;
+  assert.equal(revoke.disabled, true);
+  assert.notEqual(view.elements.get('accountSecurityStatus').textContent, 'old session failure');
+
+  requests[1].resolve();
+  await newRequest;
+  assert.equal(revoke.disabled, false);
+  assert.match(view.elements.get('accountSecurityStatus').textContent, /reader-two 的登录会话已撤销/);
+});

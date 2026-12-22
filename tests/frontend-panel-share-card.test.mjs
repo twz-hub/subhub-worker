@@ -35,7 +35,9 @@ test('copy is explicit after preview and excludes link, name and credential data
   assert.equal(quota.checked, false);
   assert.equal(quota.attributes['aria-describedby'], body.children[2].id);
   assert.equal(copy.disabled, true); assert.equal(calls.length, 0);
+  assert.equal(body.children[4].tabIndex, -1);
   generate.events.click(); assert.equal(copy.disabled, false);
+  assert.equal(body.children[4].tabIndex, 0);
   await copy.events.click(); assert.equal(calls.length, 1);
   assert.match(calls[0], /不是订阅链接/);
   assert.doesNotMatch(calls[0], /已用\/配额字节/);
@@ -43,7 +45,9 @@ test('copy is explicit after preview and excludes link, name and credential data
   quota.checked = true; quota.events.change();
   assert.equal(copy.disabled, true);
   assert.equal(body.children[4].textContent, '');
+  assert.equal(body.children[4].tabIndex, -1);
   generate.events.click();
+  assert.equal(body.children[4].tabIndex, 0);
   assert.match(body.children[4].textContent, /已用\/配额字节/);
   assert.match(body.children[4].textContent, /5\/100/);
 });

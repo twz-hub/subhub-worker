@@ -2863,7 +2863,7 @@
     const reminderStatisticsLog = create('ol');
     reminderStatisticsLog.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-log';
     reminderStatisticsLog.setAttribute('aria-label', '本机最近提醒状态及手动操作，按时间倒序');
-    reminderStatisticsLog.tabIndex = 0;
+    reminderStatisticsLog.tabIndex = -1;
     const reminderStatisticsStatus = create('span');
     reminderStatisticsStatus.id = `source-card-reminder-statistics-${++groupSequence}`;
     reminderStatisticsStatus.setAttribute('aria-live', 'polite');
@@ -3192,6 +3192,7 @@
         item.textContent = `${event.at_utc.replace('T', ' ').replace('Z', ' UTC')} · ${reminderActionLabels.get(event.operation)} · ${period} · ${metrics.get(event.metric)} ≥ ${event.threshold} · 连续 ${event.required_streak} 日条件 · 范围内最长 ${event.consecutive_days} 日连续达标 · ${event.streak_dates.join('、')} · 共 ${event.matched_days} 日达标`;
         return item;
       }));
+      reminderStatisticsLog.tabIndex = events.length ? 0 : -1;
       renderReminderDailyTrend(events, criteria);
       reminderStatisticsExport.disabled = reminderStatisticsCsv.disabled = !current() || !criteria || !events.length;
       reminderFilterReset.disabled = !current();
@@ -10521,7 +10522,7 @@
     reviewFavoriteImportPreview.dataset.sourceCardRead = 'comparison-history-review-favorite-import-preview-result';
     reviewFavoriteImportPreview.setAttribute('role', 'region');
     reviewFavoriteImportPreview.setAttribute('aria-label', '复盘收藏分享包导入预览');
-    reviewFavoriteImportPreview.tabIndex = 0;
+    reviewFavoriteImportPreview.tabIndex = -1;
     const reviewFavoriteTransferPreview = reviewFavoriteImportPreview;
     const reviewFavoriteTransferStatus = create('p');
     reviewFavoriteTransferStatus.dataset.sourceCardRead = 'comparison-history-review-transfer-status';
@@ -11038,7 +11039,7 @@
     const selectedSnapshot = create('div');
     selectedSnapshot.className = 'source-card-snapshot-preview';
     selectedSnapshot.dataset.sourceCardRead = 'snapshot-selected';
-    selectedSnapshot.tabIndex = 0;
+    selectedSnapshot.tabIndex = -1;
     selectedSnapshot.setAttribute('role', 'region');
     selectedSnapshot.setAttribute('aria-label', '即将分享的所选历史摘要');
     const sharingControls = create('div');
@@ -11094,7 +11095,7 @@
     const snapshotPreview = create('div');
     snapshotPreview.className = 'source-card-snapshot-preview';
     snapshotPreview.dataset.sourceCardRead = 'snapshot-preview-result';
-    snapshotPreview.tabIndex = 0;
+    snapshotPreview.tabIndex = -1;
     snapshotPreview.setAttribute('role', 'region');
     snapshotPreview.setAttribute('aria-label', '收到的健康摘要快照预览');
     const snapshotStatus = create('span');
@@ -11173,7 +11174,7 @@
     archivePreview.dataset.sourceCardRead = 'comparison-history-archive-preview-result';
     archivePreview.setAttribute('role', 'region');
     archivePreview.setAttribute('aria-label', '完整历史归档导入预览');
-    archivePreview.tabIndex = 0;
+    archivePreview.tabIndex = -1;
     const archiveDiffExportControls = create('div');
     archiveDiffExportControls.className = 'source-card-history-archive-diff-controls';
     const archiveDiffExportReviewLabel = create('label');
@@ -11427,7 +11428,7 @@
     healthAnomalyTemplatePreview.dataset.sourceCardRead = 'history-trend-anomaly-template-preview-result';
     healthAnomalyTemplatePreview.setAttribute('role', 'region');
     healthAnomalyTemplatePreview.setAttribute('aria-label', '异常阈值模板导入预览');
-    healthAnomalyTemplatePreview.tabIndex = 0;
+    healthAnomalyTemplatePreview.tabIndex = -1;
     const healthAnomalyTemplateTransferStatus = create('p');
     healthAnomalyTemplateTransferStatus.dataset.sourceCardRead = 'history-trend-anomaly-template-transfer-status';
     healthAnomalyTemplateTransferStatus.setAttribute('role', 'status');
@@ -11973,7 +11974,7 @@
     templateTrendRows.dataset.sourceCardRead = 'template-trend-rows';
     templateTrendRows.setAttribute('role', 'list');
     templateTrendRows.setAttribute('aria-label', '各 UTC 日留存的报告模板数量');
-    templateTrendRows.tabIndex = 0;
+    templateTrendRows.tabIndex = -1;
     templateTrendControls.append(templateTrendWindowLabel, templateTrendFilterLabel, trendPresetNameLabel,
       trendPresetPickerLabel, trendPresetSave, trendPresetApply, trendPresetDelete, trendPresetRefresh,
       trendPresetRename, trendPresetDuplicate, trendPresetCompare, trendPresetUpdate, trendPresetConfirmUpdate, trendPresetCancelUpdate,
@@ -13740,6 +13741,7 @@
 
     function showSnapshotPreview(container, data) {
       container.replaceChildren();
+      container.tabIndex = data ? 0 : -1;
       if (!data) return;
       const description = create('p');
       description.textContent = `${data.observed_at_utc || '观察时间未知'} · ${data.groups.length} 组，另有 ${data.omitted_groups} 组未包含。`;
@@ -13764,6 +13766,7 @@
       shareReview.checked = false;
       snapshotCode.value = '';
       snapshotPreview.replaceChildren();
+      snapshotPreview.tabIndex = -1;
       snapshotStatus.textContent = '';
     }
 
@@ -14029,6 +14032,7 @@
       archivePreviewData = null;
       archiveConflictChoices.clear();
       archivePreview.replaceChildren();
+      archivePreview.tabIndex = -1;
       archiveDiffExportReview.checked = false;
       archiveDiffExportStatus.textContent = '';
       if (!file) return;
@@ -14231,6 +14235,7 @@
       templateTrendWindow.disabled = templateTrendFilter.disabled = locked || !entries.length;
       for (const button of templateTrendExports.values()) button.disabled = locked || !data?.included_snapshots;
       templateTrendRows.replaceChildren();
+      templateTrendRows.tabIndex = -1;
       if (!data) {
         templateTrendStatus.textContent = locked ? '本机历史不可用，无法计算模板趋势。' : '保存对比历史后可查看模板留存趋势。';
         return;
@@ -14257,6 +14262,7 @@
         item.append(heading, counts, bar);
         return item;
       }));
+      templateTrendRows.tabIndex = 0;
       const label = data.template === 'all' ? '全部模板' : REPORT_TEMPLATES.get(data.template).label;
       const comparison = data.period_comparison;
       const change = comparison.changes.percentage === null ? '百分比不可计算（前期基线为 0）'
@@ -14962,6 +14968,7 @@
         healthAnomalyTemplateWriteBlocked;
       const hasInput = Boolean(String(healthAnomalyTemplateImport.value || '').trim());
       const previewCurrent = healthAnomalyTemplateTransferPreviewCurrent();
+      healthAnomalyTemplatePreview.tabIndex = healthAnomalyTemplatePreview.children.length ? 0 : -1;
       healthAnomalyTemplateExport.disabled = locked || !healthAnomalyTemplateEntries.length;
       healthAnomalyTemplateFile.disabled = locked;
       healthAnomalyTemplateImport.disabled = locked;
@@ -15106,6 +15113,7 @@
       healthAnomalyTemplateImport.value = '';
       healthAnomalyTemplateTransferPreviewData = null;
       healthAnomalyTemplatePreview.replaceChildren();
+      healthAnomalyTemplatePreview.tabIndex = -1;
       if (!file) return;
       if (Number.isFinite(file.size) && file.size > HEALTH_TREND_ANOMALY_TEMPLATE_TRANSFER_SIZE) {
         healthAnomalyTemplateTransferFeedback = '模板文件超过 16 KiB；未读取。';
@@ -15759,6 +15767,7 @@
       archiveConflict.disabled = locked || !archiveInput.value.trim();
       archivePreviewButton.disabled = locked || !archiveInput.value.trim();
       archiveApplyButton.disabled = locked || !historyArchivePreviewCurrent();
+      archivePreview.tabIndex = archivePreview.children.length ? 0 : -1;
       archiveDiffExportReview.disabled = locked || !historyArchiveDiffPreviewCurrent();
       for (const button of archiveDiffExports.values()) {
         button.disabled = locked || !archiveDiffExportReview.checked || !historyArchiveDiffPreviewCurrent();
@@ -16012,6 +16021,7 @@
       const writeLocked = locked || reviewFavoriteWriteBlocked || reviewFavoriteSnapshot === undefined;
       const hasInput = Boolean(String(reviewFavoriteImport.value || '').trim());
       const previewCurrent = reviewFavoriteImportPreviewCurrent();
+      reviewFavoriteTransferPreview.tabIndex = reviewFavoriteTransferPreview.children.length ? 0 : -1;
       reviewFavoriteShareReview.disabled = writeLocked || !reviewFavoriteEntries.length;
       reviewFavoriteShare.disabled = writeLocked || !reviewFavoriteEntries.length || !reviewFavoriteShareReview.checked;
       reviewFavoriteImport.disabled = writeLocked;
@@ -16752,6 +16762,7 @@
     snapshotInput.addEventListener('input', () => {
       receivedSnapshot = null;
       snapshotPreview.replaceChildren();
+      snapshotPreview.tabIndex = -1;
       snapshotStatus.textContent = '内容已更改，请重新预览。';
       refresh();
     });
@@ -16761,6 +16772,7 @@
       const data = parseSnapshot(code);
       receivedSnapshot = null;
       snapshotPreview.replaceChildren();
+      snapshotPreview.tabIndex = -1;
       if (!data) snapshotStatus.textContent = '快照码无效、数据不一致或超过 48 KiB；本机历史未更改。';
       else {
         receivedSnapshot = { code, data };

@@ -12,6 +12,7 @@
   const MAX_ID_LENGTH = 128;
   const FINGERPRINT = /^[a-f0-9]{64}$/;
   let dependencies = {}, root = null, body = null, owner = null, renderVersion = 0;
+  let historyOperation = 0;
   let focusHistoryAfterRender = false;
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -265,13 +266,15 @@
 
   async function capture(now = Date.now()) {
     if (!authorized()) return { state: 'unauthorized', saved: false };
+    const operation = ++historyOperation;
+    const ownsOperation = () => operation === historyOperation;
     const capturedAt = Number.isSafeInteger(now) && now >= 0 && now <= MAX_DATE ? now : Date.now();
     const account = accountValue();
     if (!account) return { state: 'account-unavailable', saved: false };
     const capturedEpoch = epoch();
     let key;
     try { key = await storageKey(account); } catch { return { state: 'fingerprint-unavailable', saved: false }; }
-    if (!authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'account-changed', saved: false };
+    if (!ownsOperation() || !authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'operation-cancelled', saved: false };
     const existing = readHistory(key);
     if (!existing.history) return { state: existing.state, saved: false };
     const index = readAccountIndex();
@@ -283,7 +286,7 @@
     let sources;
     try { sources = await collectObservations(dependencies.getSubs?.(), capturedAt); }
     catch { return { state: 'fingerprint-unavailable', saved: false }; }
-    if (!authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'account-changed', saved: false };
+    if (!ownsOperation() || !authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'operation-cancelled', saved: false };
     if (!sources.length) return { state: 'no-valid-samples', saved: false };
     const snapshot = { capturedAt, sources };
     const snapshots = existing.history.snapshots;
@@ -304,12 +307,14 @@
 
   async function clearHistory() {
     if (!authorized()) return { state: 'unauthorized', cleared: false };
+    const operation = ++historyOperation;
+    const ownsOperation = () => operation === historyOperation;
     const account = accountValue();
     if (!account) return { state: 'account-unavailable', cleared: false };
     const capturedEpoch = epoch();
     let key;
     try { key = await storageKey(account); } catch { return { state: 'fingerprint-unavailable', cleared: false }; }
-    if (!authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'account-changed', cleared: false };
+    if (!ownsOperation() || !authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'operation-cancelled', cleared: false };
     try {
       if (!globalThis.localStorage || typeof globalThis.localStorage.removeItem !== 'function') return { state: 'unavailable', cleared: false };
       globalThis.localStorage.removeItem(key);
@@ -340,6 +345,7 @@
   }
 
   function clear() {
+    historyOperation++;
     renderVersion++;
     owner = null;
     focusHistoryAfterRender = false;
@@ -433,6 +439,7 @@
     clearButton.setAttribute('aria-describedby', status.id || '');
     actions.append(captureButton, clearButton);
     host.append(heading, note, actions, status, rows);
+    let actionVersion = 0;
 
     let key = null;
     try {
@@ -475,10 +482,11 @@
     }
 
     captureButton.addEventListener('click', async () => {
+      const action = ++actionVersion;
       captureButton.disabled = true;
       status.textContent = statusText('reading');
       const result = await capture();
-      if (!stillOwnsHistory(version, authOwner)) return;
+      if (!stillOwnsHistory(version, authOwner) || action !== actionVersion) return;
       if (result.saved) {
         status.textContent = statusText('saved');
         focusHistoryAfterRender = true;
@@ -494,15 +502,19 @@
     clearButton.addEventListener('click', async () => {
       const confirmClear = dependencies.confirm || globalThis.confirm;
       if (typeof confirmClear === 'function' && !confirmClear(text('清除当前账号在此浏览器保存的订阅流量历史？', 'Clear this account’s subscription traffic history from this browser?'))) return;
+      const action = ++actionVersion;
       clearButton.disabled = true;
       const result = await clearHistory();
       if (!stillOwnsHistory(version, authOwner)) return;
+      if (action !== actionVersion) { clearButton.disabled = false; return; }
       if (result.cleared) {
         status.textContent = text('已清除本账号的本机历史。', 'This account’s local history was cleared.');
         focusHistoryAfterRender = true;
         update();
       } else {
         status.textContent = statusText(result.state === 'unavailable' ? 'unavailable' : result.state);
+        captureButton.disabled = !readHistory(key).history || !(Array.isArray(subscriptions) ? subscriptions.slice(0, MAX_SOURCES) : [])
+          .some(subscription => qualifiedObservation(subscription, Date.now()));
         clearButton.disabled = false;
       }
     });

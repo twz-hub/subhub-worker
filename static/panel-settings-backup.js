@@ -328,7 +328,7 @@
     if (!allowed()) return null;
     const clean = parse(value);
     if (!clean) {
-      if (output) output.textContent = '';
+      if (output) { output.textContent = ''; output.tabIndex = -1; }
       say(text('无法预览：仅接受不超过 8192 字符的版本 1 外观与快捷键备份；未知字段或重复快捷键不允许。', 'Cannot preview: use a version 1 appearance and shortcuts backup under 8,192 characters. Unknown fields and duplicate keys are rejected.'));
       return null;
     }
@@ -338,7 +338,7 @@
       return null;
     }
     pending = { value: clean, current: JSON.stringify(current), owner: dependencies.epoch?.(), kind: 'import', sections: { appearance: true, shortcuts: true } };
-    if (output) output.textContent = JSON.stringify(clean, null, 2);
+    if (output) { output.textContent = JSON.stringify(clean, null, 2); output.tabIndex = 0; }
     if (apply) apply.disabled = false;
     say(text('预览就绪。确认将覆盖此浏览器的外观、语言和五项快捷键；不会修改云端设置。', 'Preview ready. Confirm to replace this browser’s appearance, language and five shortcuts. Cloud settings are not changed.'));
     return clean;
@@ -458,7 +458,7 @@
     }
     pending = { value: target, owner: dependencies.epoch?.(), kind: 'checkpoint', sections,
       current: JSON.stringify(current), checkpointId: `${item.at}:${JSON.stringify(item.backup)}` };
-    output.textContent = JSON.stringify(target, null, 2);
+    output.textContent = JSON.stringify(target, null, 2); output.tabIndex = 0;
     checkpointRestore.disabled = false;
     checkpointRestore.textContent = text('确认恢复所选分区', 'Confirm selected-section restore');
     say(text(`已预览 ${item.at} 检查点；只恢复所选分区，应用前会再保存当前检查点。`,
@@ -502,7 +502,7 @@
       const value = capture();
       if (!value) { say(text('无法读取偏好，请刷新后重试。', 'Cannot read preferences. Refresh and retry.')); return false; }
       const serialized = JSON.stringify(value, null, 2);
-      if (output) output.textContent = serialized;
+      if (output) { output.textContent = serialized; output.tabIndex = 0; }
       const previous = parse(latestSnapshot);
       const next = checkpointEntries(value, previous);
       if (!writeBackupAndHistoryLocked(serialized, next)) return false;
@@ -559,7 +559,7 @@
     const value = capture();
     if (!value) return false;
     const serialized = JSON.stringify(value, null, 2), owner = dependencies.epoch?.(), render = generation, request = revision;
-    if (output) output.textContent = serialized;
+    if (output) { output.textContent = serialized; output.tabIndex = 0; }
     const current = () => allowed() && owner === dependencies.epoch?.() && render === generation && request === revision;
     try {
       if (typeof dependencies.copyText !== 'function' || await dependencies.copyText(serialized) === false) throw new Error('copy');
@@ -569,7 +569,7 @@
   function clear() {
     generation++; invalidate();
     if (input) input.value = '';
-    if (output) output.textContent = '';
+    if (output) { output.textContent = ''; output.tabIndex = -1; }
     if (root) { root.replaceChildren(); root.hidden = true; root.remove(); }
     root = input = output = status = apply = null;
     checkpointSelect = checkpointList = checkpointPreview = checkpointSummary = null;
@@ -596,10 +596,10 @@
     action(text('删除本地备份', 'Delete local backup'), clearLocal);
     const label = create('label', text('粘贴备份 JSON（最多 8192 字符）', 'Paste backup JSON (up to 8,192 characters)'));
     input = create('textarea'); input.className = 'input'; input.rows = 5; input.maxLength = limit; input.spellcheck = false;
-    input.addEventListener('input', () => { if (owner !== dependencies.epoch?.() || render !== generation || !allowed()) return; invalidate(); output.textContent = ''; say(text('内容已更改，请重新预览。', 'Content changed. Preview again.')); }); label.appendChild(input);
+    input.addEventListener('input', () => { if (owner !== dependencies.epoch?.() || render !== generation || !allowed()) return; invalidate(); output.textContent = ''; output.tabIndex = -1; say(text('内容已更改，请重新预览。', 'Content changed. Preview again.')); }); label.appendChild(input);
     action(text('预览粘贴内容', 'Preview pasted backup'), () => preview(input.value));
     apply = action(text('确认应用预览', 'Confirm and apply preview'), restore); apply.disabled = true;
-    output = create('pre'); output.tabIndex = 0; output.setAttribute('aria-label', text('备份内容预览', 'Backup content preview'));
+    output = create('pre'); output.tabIndex = -1; output.setAttribute('aria-label', text('备份内容预览', 'Backup content preview'));
     status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     root.append(label, actions, output, status);
     const checkpoints = create('section'); checkpoints.className = 'panel-settings-backup-checkpoints';

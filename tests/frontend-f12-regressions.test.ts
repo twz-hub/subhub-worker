@@ -125,6 +125,17 @@ test('subscription expiration respects the timestamp boundary, including the las
   assert.doesNotMatch(trafficBar({ total: 1024 }), /已到期|剩余|剩.*天/);
 });
 
+test('partial subscription traffic never invents zero usage', () => {
+  const trafficBar = runInNewContext(section('function trafficBar(t)', 'function renderSubs()') + ';trafficBar',
+    { Date, fmtBytes: value => value + ' bytes', esc: String });
+  const partial = trafficBar({ total: 1024, upload: 12 });
+  assert.match(partial, /流量用量未知 \/ 1024 bytes/);
+  assert.doesNotMatch(partial, /traffic-bar|0 bytes|0%/);
+  const measuredZero = trafficBar({ total: 1024, upload: 0, download: 0 });
+  assert.match(measuredZero, /0 bytes \/ 1024 bytes · 0%/);
+  assert.match(trafficBar({ total: 1024, upload: Number.MAX_SAFE_INTEGER, download: 1 }), /流量用量未知/);
+});
+
 test('nested modal becomes interactive, traps focus and restores the underlying modal and opener', () => {
   const listeners = new Map<string, Set<(event: any) => void>>();
   const document = { activeElement: null as any,

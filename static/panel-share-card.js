@@ -43,17 +43,17 @@
     quota.addEventListener('change', () => {
       if (!current()) return;
       includeQuota = quota.checked;
-      preview = null; output.textContent = ''; copy.disabled = true;
+      preview = null; output.textContent = ''; output.tabIndex = -1; copy.disabled = true;
       feedback.textContent = text('隐私范围已变化；请重新生成并检查预览。', 'Privacy scope changed; regenerate and inspect the preview.');
     });
     const actions = create('div'); actions.className = 'panel-share-card-actions';
     const generate = create('button', text('生成摘要预览', 'Generate summary preview')); generate.type = 'button'; generate.className = 'btn btn-ghost';
     const copy = create('button', text('复制已预览摘要', 'Copy previewed summary')); copy.type = 'button'; copy.className = 'btn btn-ghost'; copy.disabled = true;
-    const output = create('pre'); output.tabIndex = 0; output.setAttribute('aria-label', text('匿名摘要预览', 'Anonymous summary preview'));
+    const output = create('pre'); output.tabIndex = -1; output.setAttribute('aria-label', text('匿名摘要预览', 'Anonymous summary preview'));
     generate.addEventListener('click', () => {
       if (!current()) return;
       preview = { text: summary(aggregate(dependencies.getSubs?.()), includeQuota) };
-      output.textContent = preview.text; copy.disabled = false;
+      output.textContent = preview.text; output.tabIndex = 0; copy.disabled = false;
       feedback.textContent = text('请检查预览；确认后可复制。', 'Inspect the preview, then copy when ready.');
     });
     copy.addEventListener('click', async () => {

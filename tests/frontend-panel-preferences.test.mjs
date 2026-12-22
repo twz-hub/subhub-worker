@@ -96,6 +96,8 @@ test('the module mounts into a caller-selected settings location without duplica
 test('preference JSON permits only a bounded versioned appearance schema', () => {
   const view = fixture();
   const valid = { version: 1, preferences: { theme: 'light', density: 'compact', language: 'en' } };
+  const transferPreview = view.root.children[3].children[4];
+  assert.equal(transferPreview.tabIndex, -1);
   for (const invalid of [null, [], { ...valid, token: 'secret' }, { version: 2, preferences: valid.preferences },
     { version: 1, preferences: { ...valid.preferences, api: 'secret' } },
     { version: 1, preferences: { ...valid.preferences, theme: '<img>' } }]) {
@@ -106,6 +108,7 @@ test('preference JSON permits only a bounded versioned appearance schema', () =>
   assert.equal(view.api.applyImport(), false);
   assert.equal(view.classes.has('light'), false);
   assert.ok(view.api.previewImport(JSON.stringify(valid)));
+  assert.equal(transferPreview.tabIndex, 0);
   assert.equal(view.classes.has('light'), false);
   assert.equal(view.api.applyImport(), true);
   assert.equal(view.classes.has('light'), true);
@@ -120,7 +123,10 @@ test('editing import JSON invalidates the captured preview before applying', () 
   const json = JSON.stringify({ version: 1, preferences: { theme: 'light', density: 'compact', language: 'en' } });
   view.api.previewImport(json);
   const input = view.root.children[3].children[1].children[1];
+  const transferPreview = view.root.children[3].children[4];
+  assert.equal(transferPreview.tabIndex, 0);
   input.events.input();
+  assert.equal(transferPreview.tabIndex, -1);
   assert.equal(view.api.applyImport(), false);
   assert.equal(view.classes.has('light'), false);
 });
@@ -136,6 +142,7 @@ test('export copy failure keeps a manual preview and stale clipboard completion 
   view.api.bind({ copyText: () => new Promise(resolve => { finish = resolve; }) });
   const copying = view.api.copySettings();
   view.api.previewImport('invalid');
+  assert.equal(tools.children[4].tabIndex, -1);
   finish(true);
   await copying;
   assert.match(tools.children[3].textContent, /无法预览/);

@@ -61,6 +61,8 @@ const checkpointSection = (root, name) => descendants(root).find(element => elem
 
 test('backup accepts only a bounded appearance-and-shortcuts envelope and confirms before applying', async () => {
   const view = fixture(), value = view.api.capture();
+  const output = view.root.children[4];
+  assert.equal(output.tabIndex, -1);
   assert.equal(view.api.normalize({ ...value, token: 'secret' }), null);
   assert.equal(view.api.normalize({ ...value, nodes: [] }), null);
   assert.equal(view.api.normalize({ ...value, appearance: { ...value.appearance, preferences: { ...value.appearance.preferences, token: 'secret' } } }), null);
@@ -69,6 +71,7 @@ test('backup accepts only a bounded appearance-and-shortcuts envelope and confir
   assert.equal(view.api.preview('x'.repeat(8193)), null);
   const serialized = JSON.stringify(value);
   assert.ok(view.api.preview(serialized));
+  assert.equal(output.tabIndex, 0);
   assert.equal(view.calls.appearance.length, 0);
   assert.equal(await view.api.restore(), true);
   assert.equal(view.calls.appearance[0][0], 'preview');
@@ -93,6 +96,13 @@ test('local snapshot is whitelisted, checkpoints are bounded separately, and del
 
 test('editing, session change, or authorization loss prevents applying a stale preview', async () => {
   const view = fixture(), serialized = JSON.stringify(view.api.capture());
+  view.api.preview(serialized);
+  const output = view.root.children[4];
+  assert.equal(output.tabIndex, 0);
+  const input = view.root.children[2].children[0];
+  input.events.input();
+  assert.equal(output.textContent, '');
+  assert.equal(output.tabIndex, -1);
   view.api.preview(serialized);
   view.setEpoch(2);
   assert.equal(await view.api.restore(), false);

@@ -449,13 +449,9 @@
       { label: words('重复', 'Duplicate', lang), value: data.duplicates, tone: 'neutral' },
       { label: words('已列跳过原因', 'Skip reasons listed', lang), value: data.errors.length, note: words('最多展示 50 项；不是跳过总数', 'Up to 50 shown; not a total', lang) },
     ];
-    const sharedMetrics = globalThis.SubHubPanelComponents?.metrics?.(metricItems, words('导入解析计数', 'Import parse counts', lang));
-    if (sharedMetrics) parent.appendChild(sharedMetrics);
-    else {
-      const metrics = doc.createElement('div'); metrics.className = 'import-preview-v2-metrics';
-      metricItems.forEach(item => { const node = doc.createElement('div'); node.className = 'import-preview-v2-metric'; const n = doc.createElement('strong'); n.textContent = item.value === null ? '—' : String(item.value); const l = doc.createElement('span'); l.textContent = item.label; node.append(n, l); if (item.note) { const note = doc.createElement('span'); note.textContent = item.note; node.appendChild(note); } metrics.appendChild(node); });
-      parent.appendChild(metrics);
-    }
+    const metrics = doc.createElement('div'); metrics.className = 'import-preview-v2-metrics';
+    metricItems.forEach(item => { const node = doc.createElement('div'); node.className = 'import-preview-v2-metric'; const n = doc.createElement('strong'); n.textContent = item.value === null ? '—' : String(item.value); const l = doc.createElement('span'); l.textContent = item.label; node.append(n, l); if (item.note) { const note = doc.createElement('span'); note.textContent = item.note; node.appendChild(note); } metrics.appendChild(node); });
+    parent.appendChild(metrics);
     const note = doc.createElement('p'); note.className = 'import-preview-v2-note';
     note.textContent = data.countsKnown ? words('新增和重复仅依据当前接口返回的指纹计数；此预览不提供更名或删除差异。', 'New and duplicate counts use the fingerprint counts returned by the current API; rename or removal diffs are not provided.', lang) : words('计数缺失或新增与重复之和不一致，按未知显示；此预览不提供更名或删除差异。', 'Missing counts or a mismatch between parsed, new, and duplicate totals are shown as unknown; rename or removal diffs are not provided.', lang);
     parent.appendChild(note);

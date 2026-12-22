@@ -2240,10 +2240,12 @@ test('chart share activity keeps a bounded, filterable session log and exports o
   const rows = activity.querySelector('[data-chart-share-activity="rows"]');
   const json = activity.querySelector('[data-chart-share-activity="json"]');
   const csv = activity.querySelector('[data-chart-share-activity="csv"]');
+  assert.equal(rows.tabIndex, -1);
   view.context.navigator = { clipboard: { writeText: async () => {} } };
   await copy.events.click();
   paste('subhub-reminder-chart.v1:percent|green|001');
   assert.equal(rows.children.length, 3);
+  assert.equal(rows.tabIndex, 0);
   assert.match(rows.textContent, /成功对照.*收到的分享码.*复制成功.*本页样式.*分享码生成.*本页样式/);
   assert.doesNotMatch(rows.textContent, /subhub-reminder-chart|admin one|green/);
 
@@ -2278,6 +2280,7 @@ test('chart share activity keeps a bounded, filterable session log and exports o
   clear.dispatch('click');
   clear.dispatch('click');
   assert.equal(rows.children.length, 0);
+  assert.equal(rows.tabIndex, -1);
   assert.equal(json.disabled, true);
   assert.equal(csv.disabled, true);
 });

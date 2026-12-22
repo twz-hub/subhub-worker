@@ -39,6 +39,7 @@ function fixture() {
   let admin = true, prompts = 0, confirmations = 0, refreshed = 0;
   const prompt = deferred<string | null>(), confirmation = deferred<boolean | null>();
   const request = deferred<{ updated: number }>();
+  const requestQueue = [request];
   const posted = deferred<void>();
   const calls: Array<{ path: string; payload: unknown }> = [];
   const messages: string[] = [];
@@ -54,7 +55,7 @@ function fixture() {
     state, authEpoch: 0, isAdmin: () => admin,
     promptModal: (...args: unknown[]) => { prompts++; promptArguments.push(args); return prompt.promise; },
     confirmModal: (_title: string, body: string) => { confirmations++; dialogBodies.push(body); return confirmation.promise; },
-    post: (path: string, payload: unknown) => { calls.push({ path, payload: JSON.parse(JSON.stringify(payload)) }); posted.resolve(); return request.promise; },
+    post: (path: string, payload: unknown) => { calls.push({ path, payload: JSON.parse(JSON.stringify(payload)) }); posted.resolve(); return (requestQueue.shift() || request).promise; },
     toast: (message: string) => { messages.push(message); },
     loadNodes: async () => { refreshed++; }, loadCountries: async () => { refreshed++; },
     refreshSummary: async () => { refreshed++; }, refreshPreview: async () => { refreshed++; },
@@ -62,6 +63,7 @@ function fixture() {
   runInNewContext(source, context);
   return { buttons, context, state, calls, messages, prompt, promptArguments, confirmation, request, posted, dialogBodies, timers, toolbar, document,
     get prompts() { return prompts; }, get confirmations() { return confirmations; }, get refreshed() { return refreshed; },
+    queueRequest(next: ReturnType<typeof deferred<{ updated: number }>>) { requestQueue.push(next); },
     setAdmin(value: boolean) { admin = value; context.window.SubHubNodeBatch!.update(); },
     advance(ms: number) {
       now += ms;
@@ -70,6 +72,14 @@ function fixture() {
         timers.delete(id); timer.callback();
       }
     } };
+}
+
+async function waitFor(predicate: () => boolean) {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (predicate()) return;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.fail('timed out waiting for batch request');
 }
 
 test('batch grouping uses a captured visible selection, allows clearing, and prevents duplicate submissions', async () => {
@@ -126,6 +136,58 @@ test('batch enabling sends an explicit state and recovers buttons after failure'
   assert.deepEqual(view.messages, ['synthetic failure']);
   assert.equal(view.refreshed, 0);
   assert.equal([...view.buttons.values()].every(button => !button.disabled), true);
+});
+
+test('a new session releases stale busy state and an old request cannot unlock its newer batch', async () => {
+  const view = fixture();
+  const oldRun = view.buttons.get('btnDisableSelected')!.click!();
+  view.confirmation.resolve(true);
+  await view.posted.promise;
+  assert.equal(view.toolbar.attributes['aria-busy'], 'true');
+
+  view.context.authEpoch++;
+  view.setAdmin(false);
+  assert.equal(view.toolbar.attributes['aria-busy'], 'false');
+  view.setAdmin(true);
+  assert.equal([...view.buttons.values()].every(button => !button.disabled), true);
+
+  const nextRequest = deferred<{ updated: number }>();
+  view.queueRequest(nextRequest);
+  const newRun = view.buttons.get('btnDisableSelected')!.click!();
+  await waitFor(() => view.calls.length === 2);
+  assert.equal(view.toolbar.attributes['aria-busy'], 'true');
+  view.request.resolve({ updated: 2 });
+  await oldRun;
+  assert.equal(view.toolbar.attributes['aria-busy'], 'true');
+  assert.equal([...view.buttons.values()].every(button => button.disabled), true);
+
+  nextRequest.resolve({ updated: 2 });
+  await newRun;
+  assert.equal(view.toolbar.attributes['aria-busy'], 'false');
+  assert.equal([...view.buttons.values()].every(button => !button.disabled), true);
+});
+
+test('a stale failed batch cannot clear a newer session undo record', async () => {
+  const view = fixture();
+  const oldRun = view.buttons.get('btnGroupSelected')!.click!();
+  view.prompt.resolve('New');
+  await view.posted.promise;
+
+  view.context.authEpoch++;
+  view.setAdmin(false);
+  view.setAdmin(true);
+  const nextRequest = deferred<{ updated: number }>();
+  view.queueRequest(nextRequest);
+  const newRun = view.buttons.get('btnGroupSelected')!.click!();
+  await waitFor(() => view.calls.length === 2);
+  nextRequest.resolve({ updated: 2 });
+  await newRun;
+  const batch = view.context.window.SubHubNodeBatch as unknown as { undoAvailable(): boolean };
+  assert.equal(batch.undoAvailable(), true);
+
+  view.request.reject(new Error('old session failed'));
+  await oldRun;
+  assert.equal(batch.undoAvailable(), true);
 });
 
 test('batch confirmations preview a bounded readable selection and explain reversible changes', async () => {

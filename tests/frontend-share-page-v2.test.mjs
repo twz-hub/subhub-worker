@@ -75,9 +75,11 @@ test('preview must be generated before copy and copy failure is actionable', asy
   const view = fixture({ copyResult: false });
   const content = view.root.children[0];
   const actions = content.children[3].children;
+  assert.equal(content.children[4].tabIndex, -1);
   await actions[1].events.click();
   assert.equal(view.copied.length, 0);
   actions[0].events.click();
+  assert.equal(content.children[4].tabIndex, 0);
   assert.match(content.children[5].textContent, /1 个已加载来源.*个字符，UTF-8 \d+ 字节。计数只代表当前预览/);
   assert.equal(content.children[4].textContent.length, Number(content.children[5].textContent.match(/；(\d+) 个字符/)[1]));
   assert.equal(new TextEncoder().encode(content.children[4].textContent).byteLength,
@@ -96,12 +98,15 @@ test('generating without valid sources clears prior review and guides users to l
     const [generate, copy, download, clear] = content.children[3].children;
     const review = content.children[7].children[0];
     select.value = format; select.events.change();
+    assert.equal(content.children[4].tabIndex, -1);
     generate.events.click();
+    assert.equal(content.children[4].tabIndex, -1);
     assert.match(status.textContent, message);
     assert.equal(review.disabled, true);
     assert.equal(view.scheduled.length, 0);
     view.setSubs([{ node_count: 0 }]);
     generate.events.click(); confirm(view);
+    assert.equal(content.children[4].tabIndex, 0);
     assert.equal(copy.disabled, false);
     assert.equal(download.disabled, false);
     await copy.events.click();
@@ -109,6 +114,7 @@ test('generating without valid sources clears prior review and guides users to l
     view.setSubs([null, [], false]);
     generate.events.click();
     assert.equal(content.children[4].textContent, '');
+    assert.equal(content.children[4].tabIndex, -1);
     assert.equal(content.children[5].textContent, '');
     assert.equal(review.checked, false);
     for (const control of [review, copy, download, clear]) assert.equal(control.disabled, true);
@@ -179,6 +185,7 @@ test('rerendering after source changes restores focus to the equivalent share co
   view.api.update();
   const replacement = view.root.children[0].children[2].children[0].children[0];
   assert.equal(view.root.children[0].children[4].textContent, '');
+  assert.equal(view.root.children[0].children[4].tabIndex, -1);
   assert.equal(replacement.getAttribute('data-share-v2-focus'), 'format');
   assert.equal(replacement.document.activeElement, replacement);
 });

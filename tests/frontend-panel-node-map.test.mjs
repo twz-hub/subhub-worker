@@ -16,7 +16,7 @@ class Element {
   getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(key, value) { this.events[key] = value; }
   contains(node) { return this === node || this.children.some(child => child.contains(node)); }
-  focus() { this.focused = true; activeElement = this; }
+  focus() { if (!this.disabled) { this.focused = true; activeElement = this; } }
   setSelectionRange(start, end, direction = 'none') { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
   remove() {}
 }
@@ -123,12 +123,40 @@ test('empty and unscored map states remain usable and CSS supports touch/focus',
   nodes = [{ country: 'OTHER' }]; api.update();
   assert.match(root.textContent, /未知地区/);
   assert.match(root.textContent, /—/);
-  assert.ok(descendants(root).some(element => element.attributes.role === 'img'));
+  assert.equal(descendants(root).some(element => element.tag === 'svg'), false);
+  assert.match(root.textContent, /没有地图锚点/);
   assert.ok(descendants(root).some(element => element.tag === 'caption'));
   assert.ok(descendants(root).some(element => element.attributes.role === 'list'));
   const css = readFileSync(new URL('../static/panel-node-map.css', import.meta.url), 'utf8');
   assert.match(css, /min-height:44px/); assert.match(css, /:focus-visible/); assert.match(css, /overflow-x:auto/);
   assert.match(css, /\.panel-node-map-point:focus-visible/);
+});
+
+test('unmapped results retain their table and comparison controls without an empty map, then restore anchored points', () => {
+  const api = fixture();
+  let nodes = [{ country: 'OTHER' }, { country: 'ZZ' }];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(new Element('main'));
+  const find = () => descendants(root);
+  assert.equal(find().some(element => element.tag === 'svg'), false);
+  assert.equal(find().filter(element => element.tag === 'caption').length, 1);
+  assert.equal(find().filter(element => element.getAttribute('data-map-compare-action') === 'toggle').length, 2);
+  assert.doesNotMatch(root.textContent, /圆点大小表示/);
+
+  nodes.push({ country: 'JP' }); api.update();
+  assert.equal(find().filter(element => element.tag === 'svg').length, 1);
+  assert.equal(find().filter(element => element.tag === 'circle').length, 1);
+  const search = find().find(element => element.type === 'search');
+  search.value = 'ZZ'; search.events.input();
+  assert.equal(find().some(element => element.tag === 'svg'), false);
+  assert.match(root.textContent, /没有地图锚点/);
+  assert.equal(find().filter(element => element.tag === 'caption').length, 1);
+  const filteredSearch = find().find(element => element.type === 'search');
+  filteredSearch.value = ''; filteredSearch.events.input();
+  assert.equal(find().filter(element => element.tag === 'circle').length, 1);
+
+  nodes = []; api.update();
+  assert.equal(find().some(element => element.tag === 'svg'), false);
 });
 
 test('region search and sorting are local, bounded, accessible and preserve control focus', () => {
@@ -495,6 +523,39 @@ test('region comparison selects three groups, rejects a fourth and supports remo
   const clear = find(element => element.attributes['data-map-compare-action'] === 'clear');
   clear.events.click();
   assert.match(root.textContent, /已选择 0 \/ 3 个地区/);
+  assert.equal(find(element => element.attributes['data-map-compare-action'] === 'clear').disabled, true);
+  assert.equal(activeElement.attributes['data-map-compare-action'], 'toggle');
+  assert.ok(descendants(root).includes(activeElement));
+});
+
+test('clearing a comparison with no matching picker returns focus to region search', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [{ country: 'JP' }] });
+  const root = api.mount(new Element('main'));
+  const find = predicate => descendants(root).find(predicate);
+  const toggle = find(element => element.attributes['data-map-compare-action'] === 'toggle');
+  toggle.checked = true; toggle.events.change();
+  let search = find(element => element.type === 'search');
+  search.value = 'no-such-region'; search.events.input();
+  const clear = find(element => element.attributes['data-map-compare-action'] === 'clear');
+  clear.focus(); clear.events.click();
+  search = find(element => element.type === 'search');
+  assert.equal(activeElement, search);
+  assert.equal(find(element => element.attributes['data-map-compare-action'] === 'clear').disabled, true);
+});
+
+test('removing the final comparison region while filtered out returns focus to search', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [{ country: 'JP' }, { country: 'US' }] });
+  const root = api.mount(new Element('main'));
+  const find = predicate => descendants(root).find(predicate);
+  const toggle = find(element => element.attributes['data-map-compare'] === 'JP' && element.attributes['data-map-compare-action'] === 'toggle');
+  toggle.checked = true; toggle.events.change();
+  const search = find(element => element.type === 'search');
+  search.value = 'no-such-region'; search.events.input();
+  const remove = find(element => element.attributes['data-map-compare-action'] === 'remove');
+  remove.focus(); remove.events.click();
+  assert.equal(activeElement, find(element => element.type === 'search'));
   assert.equal(find(element => element.attributes['data-map-compare-action'] === 'clear').disabled, true);
 });
 

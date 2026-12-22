@@ -35,7 +35,7 @@ function fixture(subs = [], options = {}) {
     window,
     document: { createElement: tag => new Element(tag) },
     localStorage,
-    crypto: webcrypto,
+    crypto: options.crypto || webcrypto,
     TextEncoder,
     confirm: () => options.confirmed !== false,
     fetch() { assert.fail('traffic panel must not fetch'); },
@@ -49,6 +49,19 @@ function fixture(subs = [], options = {}) {
   return { api, root, parent, storage, setSubs(value) { subs = value; },
     setAccount(value) { accountId = value; epoch++; api.update(); },
     logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; api.update(); }, context };
+}
+function gatedCrypto() {
+  const gates = [];
+  let immediate = true;
+  return {
+    crypto: { subtle: { digest(...args) {
+      if (immediate) return webcrypto.subtle.digest(...args);
+      return new Promise(resolve => gates.push({ release: () => resolve(webcrypto.subtle.digest(...args)) }));
+    } } },
+    gates,
+    pause() { immediate = false; },
+    resume() { immediate = true; },
+  };
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
 const waitFor = async predicate => {
@@ -203,6 +216,124 @@ test('invalid history is preserved until explicit account-scoped clearing', asyn
   const cleared = await view.api.clearHistory();
   assert.equal(cleared.cleared, true);
   assert.equal(storage.has(key), false);
+});
+
+test('clearing cancels a capture waiting on its account fingerprint', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const seed = fixture([source], { accountId: 'race-account', storage });
+  assert.equal((await seed.api.capture(clock)).saved, true);
+  const delayed = gatedCrypto();
+  const view = fixture([source], { accountId: 'race-account', storage, crypto: delayed.crypto });
+  await waitFor(() => descendants(view.root).some(node => node.tag === 'button' && node.textContent.includes('记录当前快照') && !node.disabled));
+  delayed.pause();
+  const capturing = view.api.capture(clock + DAY);
+  await waitFor(() => delayed.gates.length === 1);
+  const clearing = view.api.clearHistory();
+  await waitFor(() => delayed.gates.length === 2);
+  delayed.gates[0].release();
+  assert.equal((await capturing).state, 'operation-cancelled');
+  delayed.resume();
+  delayed.gates[1].release();
+  assert.equal((await clearing).cleared, true);
+  assert.equal([...storage.keys()].some(key => key.startsWith('subhub:subscription-traffic-history:v1:')), false);
+});
+
+test('clearing while source fingerprints are pending prevents stale UI writes and permits a fresh capture', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const seed = fixture([source], { accountId: 'race-account', storage });
+  assert.equal((await seed.api.capture(clock)).saved, true);
+  const delayed = gatedCrypto();
+  const view = fixture([source], { accountId: 'race-account', storage, crypto: delayed.crypto });
+  const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+  const findClear = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('清除本账号历史'));
+  await waitFor(() => findCapture() && !findCapture().disabled && !findClear().hidden);
+  delayed.pause();
+  const captureClick = findCapture().events.click();
+  await waitFor(() => delayed.gates.length === 1);
+  delayed.gates[0].release();
+  await waitFor(() => delayed.gates.length === 2);
+  const clearClick = findClear().events.click();
+  await waitFor(() => delayed.gates.length === 3);
+  delayed.gates[1].release();
+  await captureClick;
+  assert.match(view.root.textContent, /正在读取本账号的本机历史/);
+  assert.equal(findCapture().disabled, true);
+  assert.equal(findClear().disabled, true);
+  delayed.resume();
+  delayed.gates[2].release();
+  await clearClick;
+  await waitFor(() => findClear().hidden && !findCapture().disabled);
+  assert.equal([...storage.keys()].some(key => key.startsWith('subhub:subscription-traffic-history:v1:')), false);
+
+  const replacement = { ...source, traffic: { total: 200, upload: 10, download: 20 } };
+  view.setSubs([replacement]);
+  assert.equal((await view.api.capture(clock + DAY)).saved, true);
+  const key = await view.api.storageKey('race-account');
+  const history = JSON.parse(storage.get(key));
+  assert.equal(history.snapshots.length, 1);
+  assert.equal(history.snapshots[0].sources[0].used, 30);
+});
+
+test('a failed clear releases a capture button disabled by the superseded capture', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const seed = fixture([source], { accountId: 'race-account', storage });
+  assert.equal((await seed.api.capture(clock)).saved, true);
+  const delayed = gatedCrypto();
+  const view = fixture([source], { accountId: 'race-account', storage, crypto: delayed.crypto });
+  const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+  const findClear = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('清除本账号历史'));
+  await waitFor(() => findCapture() && !findCapture().disabled && !findClear().hidden);
+  delayed.pause();
+  const captureClick = findCapture().events.click();
+  await waitFor(() => delayed.gates.length === 1);
+  delayed.gates[0].release();
+  await waitFor(() => delayed.gates.length === 2);
+  const clearClick = findClear().events.click();
+  await waitFor(() => delayed.gates.length === 3);
+  delayed.gates[1].release();
+  await captureClick;
+  const removeItem = view.context.localStorage.removeItem;
+  view.context.localStorage.removeItem = () => { throw new Error('storage unavailable'); };
+  delayed.resume();
+  delayed.gates[2].release();
+  await clearClick;
+  assert.equal(findCapture().disabled, false);
+  assert.equal(findClear().disabled, false);
+  assert.match(view.root.textContent, /本机存储或安全摘要不可用/);
+  view.context.localStorage.removeItem = removeItem;
+  view.setSubs([{ ...source, traffic: { total: 100, upload: 3, download: 4 } }]);
+  await findCapture().events.click();
+  const key = await view.api.storageKey('race-account');
+  assert.equal(JSON.parse(storage.get(key)).snapshots.length, 2);
+});
+
+test('a capture started after a pending clear wins without losing the existing history', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const seed = fixture([source], { accountId: 'race-account', storage });
+  assert.equal((await seed.api.capture(clock)).saved, true);
+  const delayed = gatedCrypto();
+  const view = fixture([source], { accountId: 'race-account', storage, crypto: delayed.crypto });
+  await waitFor(() => descendants(view.root).some(node => node.tag === 'button' && node.textContent.includes('记录当前快照') && !node.disabled));
+  delayed.pause();
+  const clearing = view.api.clearHistory();
+  await waitFor(() => delayed.gates.length === 1);
+  view.setSubs([{ ...source, traffic: { total: 100, upload: 3, download: 4 }, traffic_updated: new Date(clock).toISOString() }]);
+  const capturing = view.api.capture(clock + DAY);
+  await waitFor(() => delayed.gates.length === 2);
+  delayed.gates[0].release();
+  assert.equal((await clearing).state, 'operation-cancelled');
+  delayed.resume();
+  delayed.gates[1].release();
+  assert.equal((await capturing).saved, true);
+  const key = await view.api.storageKey('race-account');
+  const history = JSON.parse(storage.get(key));
+  assert.equal(history.snapshots.length, 2);
+  assert.equal(history.snapshots[0].capturedAt, clock);
+  assert.equal(history.snapshots[1].capturedAt, clock + DAY);
 });
 
 test('account history slots cap at eight and a cleared slot can be reused', async () => {

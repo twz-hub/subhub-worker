@@ -4,7 +4,7 @@
 (() => {
   const controls = ['btnGroupSelected', 'btnEnableSelected', 'btnDisableSelected', 'btnExportSelected'];
   const csvFields = ['name', 'type', 'server', 'port', 'country', 'status', 'latency_ms', 'fail_streak', 'node_group'];
-  let busy = false, batchProgressValue = null, batchProgress = null, batchProgressText = null;
+  let busy = false, busyEpoch = null, busyGeneration = 0, batchProgressValue = null, batchProgress = null, batchProgressText = null;
   let undoStack = [], redoStack = [], undoButton = null, undoStatus = null, undoTimer = null, undoHistory = null, undoHistorySummary = null, undoHistoryList = null, redoHistoryList = null;
   const historyButtons = new Map();
   const undoWindow = 120000;
@@ -180,7 +180,8 @@
     };
     const focused = undoButton && document.activeElement === undoButton;
     const historyFocused = historyButtons.get(record) === document.activeElement;
-    busy = true; update();
+    const generation = ++busyGeneration;
+    busy = true; busyEpoch = record.epoch; batchProgressValue = null; update();
     source = direction === 'undo' ? undoStack : redoStack;
     destination = direction === 'undo' ? redoStack : undoStack;
     try {
@@ -229,14 +230,16 @@
       }
       return false;
     } finally {
-      busy = false; update();
-      if (focused && isAdmin() && record.epoch === authEpoch && (document.activeElement === document.body || document.activeElement === undoButton)) focusBatch();
-      if (historyFocused && isAdmin() && record.epoch === authEpoch &&
-          (document.activeElement === document.body || document.activeElement === undoHistorySummary)) {
-        const target = historyButtons.get(record);
-        if (target && undoHistory.open) target.focus?.({ preventScroll: true });
-        else if (undoStack.length) undoHistorySummary.focus?.({ preventScroll: true });
-        else focusBatch();
+      if (generation === busyGeneration) {
+        busy = false; busyEpoch = null; update();
+        if (focused && isAdmin() && record.epoch === authEpoch && (document.activeElement === document.body || document.activeElement === undoButton)) focusBatch();
+        if (historyFocused && isAdmin() && record.epoch === authEpoch &&
+            (document.activeElement === document.body || document.activeElement === undoHistorySummary)) {
+          const target = historyButtons.get(record);
+          if (target && undoHistory.open) target.focus?.({ preventScroll: true });
+          else if (undoStack.length) undoHistorySummary.focus?.({ preventScroll: true });
+          else focusBatch();
+        }
       }
     }
   }
@@ -291,6 +294,12 @@
     return true;
   }
   function update() {
+    if (busy && busyEpoch !== authEpoch) {
+      busyGeneration++;
+      busy = false;
+      busyEpoch = null;
+      batchProgressValue = null;
+    }
     renderUndo();
     renderBatchProgress();
     const count = selectedIds().length;
@@ -328,7 +337,8 @@
     if (!ids.length) return;
     const epoch = authEpoch;
     const current = () => epoch === authEpoch && isAdmin();
-    busy = true;
+    const generation = ++busyGeneration;
+    busy = true; busyEpoch = epoch;
     batchProgressValue = 5;
     update();
     try {
@@ -374,8 +384,8 @@
       if (action !== 'group') clearUndo();
       batchProgressValue = 35; update();
       const result = await post(path, payload);
-      batchProgressValue = 75; update();
       if (!current()) return;
+      batchProgressValue = 75; update();
       const updated = Number.isSafeInteger(result?.updated) && result.updated >= 0 && result.updated <= ids.length ? result.updated : null;
       if (updated === null) throw new Error('操作结果格式无效，请刷新节点确认状态');
       if (action === 'group' && previousGroup !== null && previousGroup !== payload.group && updated === ids.length) {
@@ -386,14 +396,20 @@
       } else if (action === 'group') clearUndo();
       toast(updated === ids.length ? message + updated + ' 个节点' : '仅更新 ' + updated + ' / ' + ids.length + ' 个节点；部分节点可能已删除或不再可用，请刷新核对', updated === ids.length ? 'ok' : 'warn');
       await Promise.allSettled([loadNodes(true), loadCountries(), refreshSummary(), refreshPreview()]);
+      if (!current()) return;
       batchProgressValue = 100; update();
     } catch (error) {
-      if (action === 'group') clearUndo();
-      if (current()) toast(error.message, 'err');
+      if (current()) {
+        if (action === 'group') clearUndo();
+        toast(error.message, 'err');
+      }
     } finally {
-      busy = false;
-      batchProgressValue = null;
-      update();
+      if (generation === busyGeneration) {
+        busy = false;
+        busyEpoch = null;
+        batchProgressValue = null;
+        update();
+      }
     }
   }
 

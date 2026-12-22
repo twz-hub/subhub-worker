@@ -1538,7 +1538,7 @@
     activityRows.dataset.chartShareActivity = 'rows';
     activityRows.setAttribute('role', 'list');
     activityRows.setAttribute('aria-label', '本页分享操作流水');
-    activityRows.tabIndex = 0;
+    activityRows.tabIndex = -1;
     const activityBreakdown = document.createElement('fieldset');
     activityBreakdown.className = 'settings-chart-share-activity-breakdown';
     const activityBreakdownTitle = document.createElement('legend');
@@ -1688,6 +1688,7 @@
         row.append(time, detail);
         return row;
       }));
+      activityRows.tabIndex = events.length ? 0 : -1;
       activityStart.setAttribute('aria-invalid', String(range.invalid === 'start' || range.invalid === 'range'));
       activityEnd.setAttribute('aria-invalid', String(range.invalid === 'end' || range.invalid === 'range'));
       activityJson.disabled = activityCsv.disabled = !range.valid || !events.length || chartShareMetricState !== metrics;

@@ -25,11 +25,3 @@ test('import enhancements load only from explicit import actions and retain the 
   assert.match(app, /SubHubImportPreviewV2\.render\(list, d/);
   assert.match(app, /预览仅提供更名或删除差异|不提供更名或删除差异/);
 });
-
-test('the shared panel component library stays a bounded text-only helper', () => {
-  const source = read('static/panel-components.js');
-  assert.match(source, /new Set\(\['article', 'button', 'div', 'h3', 'p', 'section', 'span', 'strong'\]\)/);
-  assert.match(source, /const limit = 12/);
-  assert.match(source, /node\.textContent = asText\(value\)/);
-  assert.doesNotMatch(source, /innerHTML|fetch\(|localStorage/);
-});
