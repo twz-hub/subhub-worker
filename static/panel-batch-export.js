@@ -40,6 +40,11 @@
       if (typeof dependencies.onExport !== 'function') throw new Error('unavailable');
       const result = await dependencies.onExport({ format: capturedPlan.format, ids: capturedPlan.ids.slice() });
       if (!current(captured, version)) return false;
+      if (capturedPlan.signature !== signature(selectedNodes())) {
+        plan = null;
+        message = text('选择已变化，请重新预览。', 'Selection changed. Preview again.');
+        return false;
+      }
       if (result === false) throw new Error('failed');
       plan = null; message = text('已交给浏览器下载；请检查下载列表。', 'Handed to the browser download. Check your downloads.'); return true;
     } catch {

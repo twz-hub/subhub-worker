@@ -44,6 +44,7 @@
   let previewMessage = null;
   let previewHost = null;
   let previewRequest = 0;
+  let previewLoading = false;
 
   function visible() {
     return !!root && document.visibilityState !== 'hidden' &&
@@ -91,7 +92,7 @@
   function resume() {
     if (!authorized() || ownerEpoch !== epoch()) { clear(); return; }
     globalThis.SubHubPanelSourceSla?.sync();
-    if (previewButton) previewButton.disabled = false;
+    if (previewButton && !previewLoading) previewButton.disabled = false;
     schedule();
   }
 
@@ -260,6 +261,7 @@
     const token = ++previewRequest;
     const owner = epoch();
     const transferFocus = document.activeElement === previewButton;
+    previewLoading = true;
     previewButton.disabled = true;
     previewButton.setAttribute('aria-busy', 'true');
     previewMessage.textContent = '正在按需加载门槛预演工具；此步骤不会读取证据或触发同步。';
@@ -281,9 +283,14 @@
         previewButton.disabled = false;
         previewButton.setAttribute('aria-busy', 'false');
         previewMessage.textContent = '门槛预演工具加载失败；检查网络后可手动重试。尚未读取累计证据。';
+        const active = document.activeElement;
+        if (transferFocus && visible() && (active === document.body || active === document.documentElement || active?.isConnected === false)) {
+          previewButton.focus?.({ preventScroll: true });
+        }
       }
       return false;
     } finally {
+      if (token === previewRequest) previewLoading = false;
       if (token === previewRequest && previewButton) previewButton.setAttribute('aria-busy', 'false');
     }
   }
@@ -322,6 +329,7 @@
   function clear() {
     cancelTimer();
     previewRequest++;
+    previewLoading = false;
     globalThis.SubHubPanelSourceSla?.clear();
     failures = 0;
     autoEnabled = true;

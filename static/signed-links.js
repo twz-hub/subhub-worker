@@ -65,18 +65,28 @@
         const preview = create('details');
         preview.appendChild(create('summary', text('显示包含凭证的链接', 'Show link containing credentials')));
         const url = new URL(record.urlPath, location.origin).href;
-        preview.appendChild(create('pre', url));
+        const linkPreview = create('pre', url);
+        linkPreview.tabIndex = 0;
+        linkPreview.setAttribute('aria-label', text('包含凭证的签名链接；复制失败时可手动选择', 'Signed link containing credentials; select it manually if copying fails'));
+        preview.appendChild(linkPreview);
         const copy = create('button', text('复制签名链接', 'Copy signed link'), 'btn btn-ghost'); copy.type = 'button';
         copy.addEventListener('click', async () => {
           const capturedOwner = owner, capturedRevision = revision;
           if (!same(capturedOwner, capturedRevision) || record.revoked || record.expiresAt <= Date.now()) return;
           const current = () => same(capturedOwner, capturedRevision) && records.includes(record) && !record.revoked && record.expiresAt > Date.now();
+          const transferFocus = document.activeElement === copy;
           copy.disabled = true;
           try {
             if (typeof dependencies.copyText !== 'function' || await dependencies.copyText(url) === false) throw new Error('copy_failed');
             if (current()) feedback.textContent = text('已复制。链接包含原始密钥，请勿公开传播。', 'Copied. This link contains the original key; keep it private.');
           } catch {
-            if (current()) feedback.textContent = text('复制失败，请展开链接手动复制。', 'Copy failed. Expand the link and copy it manually.');
+            if (current()) {
+              feedback.textContent = text('复制失败，请展开链接手动复制。', 'Copy failed. Expand the link and copy it manually.');
+              const active = document.activeElement;
+              if (transferFocus && (active === document.body || active === document.documentElement || active?.isConnected === false)) {
+                linkPreview.focus?.({ preventScroll: true });
+              }
+            }
           } finally { if (current()) copy.disabled = false; }
         });
         preview.appendChild(copy); card.appendChild(preview);

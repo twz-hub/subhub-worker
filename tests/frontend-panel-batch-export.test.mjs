@@ -82,6 +82,18 @@ test('logout and stale asynchronous export never show success in another session
   assert.equal(await request, false); assert.doesNotMatch(view.root.textContent, /已交给浏览器/);
   view.setAuth(false); view.api.update(); assert.equal(view.root.hidden, true); assert.equal(view.api.preview(), false);
 });
+test('pending export does not clear the preview after the selected scope changes', async () => {
+  const view = fixture(); let resolve;
+  view.dependencies.onExport = () => new Promise(done => { resolve = done; });
+  view.api.preview();
+  const request = view.api.confirm();
+  view.setSelected(new Set(['b']));
+  view.api.update();
+  resolve(true);
+  assert.equal(await request, false);
+  assert.match(view.root.textContent, /选择已变化/);
+  assert.doesNotMatch(view.root.textContent, /已交给浏览器/);
+});
 test('download failure is actionable and the same explicit preview can retry', async () => {
   const view = fixture(); let attempts = 0;
   view.dependencies.onExport = () => ++attempts > 1;

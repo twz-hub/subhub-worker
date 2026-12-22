@@ -15,7 +15,9 @@ function fixture() {
     appendChild(child) { this.children.push(child); return child; }
     replaceChildren(...children) { this.children = children; this.text = ''; }
     setAttribute(key, value) { this.attributes[key] = value; }
+    getAttribute(key) { return this.attributes[key]; }
     addEventListener(key, handler) { this.events[key] = handler; }
+    focus() { this.focused = true; if (this.document) this.document.activeElement = this; }
     remove() {}
   }
   let admin = true, epoch = 1, copy = async () => true;
@@ -25,13 +27,14 @@ function fixture() {
   let handler = async path => path.endsWith('/revoke') ? { revoked: true } : response;
   const window = { setTimeout(callback, delay) { timers.set(1, { callback, delay }); return 1; }, clearTimeout(key) { timers.delete(key); } };
   const forbidden = () => assert.fail('must not use storage or background requests');
-  runInNewContext(source, { window, URL, location: { origin: 'https://panel.invalid' }, document: { createElement: tag => new Element(tag) }, localStorage: { setItem: forbidden, getItem: forbidden }, fetch: forbidden });
+  const document = { body: new Element('body'), createElement: tag => { const element = new Element(tag); element.document = document; return element; } };
+  runInNewContext(source, { window, URL, location: { origin: 'https://panel.invalid' }, document, localStorage: { setItem: forbidden, getItem: forbidden }, fetch: forbidden });
   const api = window.SubHubSignedLinks;
   api.bind({ authorized: () => admin, epoch: () => epoch, getTokens: () => [{ id: 'key-one', token, remark: '<phone>' }],
     post: (path, body) => { requests.push({ path, body }); return handler(path, body); }, copyText: value => copy(value) });
   const root = api.mount(new Element('main'));
   const all = node => [node, ...node.children.flatMap(all)];
-  return { api, root, requests, response, timers, all, controls: root.children[2], feedback: root.children[3],
+  return { api, root, requests, response, timers, all, document, controls: root.children[2], feedback: root.children[3],
     generate: () => root.children[2].children[3].events.click(),
     setHandler(value) { handler = value; }, setCopy(value) { copy = value; }, logout() { admin = false; epoch++; api.clear(); }, login() { admin = true; epoch++; api.update(); } };
 }
@@ -68,6 +71,20 @@ test('copy false reports recovery and revoke clears URL without claiming key rev
   assert.equal(view.requests[1].path, '/api/subscriptions/signed-link/revoke');
   assert.match(view.feedback.textContent, /原始订阅密钥仍可使用/);
   assert.doesNotMatch(view.root.children[4].textContent, /sig=|sk-/);
+});
+
+test('copy fallback exposes a keyboard-selectable link and restores focus after the button blurs', async () => {
+  const view = fixture(); await view.generate(); view.setCopy(async () => false);
+  const card = view.root.children[4].children[0];
+  const copy = view.all(card).find(node => node.tag === 'button');
+  const linkPreview = view.all(card).find(node => node.tag === 'pre');
+  assert.equal(linkPreview.tabIndex, 0);
+  copy.focus();
+  const copying = copy.events.click();
+  view.document.activeElement = view.document.body;
+  await copying;
+  assert.equal(linkPreview.focused, true);
+  assert.match(linkPreview.getAttribute('aria-label'), /手动选择/);
 });
 
 test('failed and stale mutations never leak server errors or repaint another session', async () => {

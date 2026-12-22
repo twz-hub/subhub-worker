@@ -433,6 +433,40 @@ test('preview loading does not move focus into a page hidden while the asset loa
   assert.equal(view.previewCalls.at(-1).target.children[0].focused, undefined);
 });
 
+test('preview loading stays disabled while a resume event fires', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  const loading = button.click();
+  assert.equal(button.disabled, true);
+  view.setOnline(true);
+  view.setPanelVisible(true);
+  assert.equal(button.disabled, true);
+  pending.resolve(true);
+  assert.equal(await loading, true);
+});
+
+test('failed preview loading restores focus only when disabling released it', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  view.document.activeElement = button;
+  const loading = button.click();
+  assert.equal(view.document.activeElement, view.document.body);
+  pending.reject(new Error('network')); await loading;
+  assert.equal(button.focused, true);
+
+  const retryPending = deferred();
+  const retryView = fixture({ loadPreviewAsset: () => retryPending.promise });
+  const retryButton = retryView.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  retryView.document.activeElement = retryButton;
+  const retry = retryButton.click();
+  const external = new ElementStub('input');
+  retryView.document.activeElement = external;
+  retryPending.reject(new Error('network')); await retry;
+  assert.equal(retryButton.focused, undefined);
+});
+
 test('role changes hide and clear the preview when access is removed, then restore its action', async () => {
   const view = fixture();
   const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
