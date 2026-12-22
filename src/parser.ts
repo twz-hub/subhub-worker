@@ -123,6 +123,15 @@ export function assertValidTlsFlags(detail: Record<string, any>): void {
   if (!hasValidTlsFlags(detail)) throw new PublicError('节点 TLS 开关必须为布尔值 true 或 false，请检查配置后重新导入');
 }
 
+export function hasValidShadowsocksPluginOptionContainer(detail: Record<string, any>): boolean {
+  if (detail.type !== 'ss') return true;
+  const plugin = detail.plugin;
+  const options = detail['plugin-opts'];
+  if (options == null) return true;
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return false;
+  return !Object.keys(options).length || typeof plugin === 'string' && plugin.length > 0;
+}
+
 function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) throw new PublicError('节点配置无效');
   assertValidTlsFlags(detail);
@@ -148,6 +157,7 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
       (textFields[type] || []).some(key => clean[key] != null && typeof clean[key] !== 'string')) {
     throw new PublicError('节点认证或协议字段缺失或无效');
   }
+  if (!hasValidShadowsocksPluginOptionContainer(clean)) throw new PublicError('Shadowsocks 插件选项无效');
   if (type === 'hysteria' && ['up', 'down'].some(key => !validHysteriaBandwidth(clean[key]))) {
     throw new PublicError('Hysteria 带宽值无效');
   }

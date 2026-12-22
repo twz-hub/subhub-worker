@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FINGERPRINT_VERSION, fingerprint, MAX_IMPORT_LINE_LENGTH, MAX_IMPORT_LINES, parsePayload, parseURI } from '../src/parser.ts';
-import { buildConfig, collect, exportLinks, normalizeExportPort, toLink, toSingboxConfig } from '../src/exporter.ts';
+import { FINGERPRINT_VERSION, fingerprint, MAX_IMPORT_LINE_LENGTH, MAX_IMPORT_LINES, normalizeNode, parsePayload, parseURI } from '../src/parser.ts';
+import { buildConfig, collect, configYAML, exportLinks, normalizeExportPort, toLink, toSingboxConfig } from '../src/exporter.ts';
+import { diagnoseExportCompatibility } from '../src/export-compatibility-v2.ts';
 import type { NodeRecord } from '../src/types.ts';
 
 const endpoint = { server: 'example.com', port: 443 };
@@ -542,6 +543,66 @@ test('Clash obfs plugin options retain boolean values in SIP003 exports', () => 
   const outbound = toSingboxConfig([asNode(detail)]).config.outbounds.find(value => value.type === 'shadowsocks');
   assert.equal(outbound?.plugin, 'obfs-local');
   assert.equal(outbound?.plugin_opts, 'obfs=http;obfs-host=cdn.example.com;obfs-flag;obfs-other=false');
+});
+
+test('Shadowsocks plugin options must be a valid map attached to a plugin', () => {
+  const base = { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 'synthetic-password' };
+  const invalid = [
+    { 'plugin-opts': 'tls' },
+    { 'plugin-opts': 1 },
+    { 'plugin-opts': ['tls'] },
+    { 'plugin-opts': { tls: true } },
+    { plugin: 'v2ray-plugin', 'plugin-opts': 'tls' },
+    { plugin: 'v2ray-plugin', 'plugin-opts': 1 },
+    { plugin: 'v2ray-plugin', 'plugin-opts': ['tls'] },
+    { plugin: '', 'plugin-opts': { tls: true } },
+  ];
+  for (const fields of invalid) {
+    const detail = { ...base, ...fields };
+    assert.throws(() => normalizeNode(detail), /插件选项无效/);
+    const parsed = parsePayload(JSON.stringify({ proxies: [{ ...detail, name: 'invalid-plugin-options' }] }));
+    assert.deepEqual(parsed.nodes, []);
+    assert.equal(parsed.errors.length, 1);
+    const node = asNode(detail);
+    assert.equal(buildConfig([node]).info.proxy_count, 0);
+    assert.equal(toSingboxConfig([node]).info.proxy_count, 0);
+    assert.equal(toLink(detail, node.name), null);
+    for (const format of ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const) {
+      assert.equal(diagnoseExportCompatibility({ id: node.id, detail }, format).status, 'unsupported', format);
+    }
+  }
+  assert.doesNotThrow(() => normalizeNode({ ...base, plugin: 'v2ray-plugin', 'plugin-opts': { tls: true, mux: false, retries: 2 } }));
+});
+
+test('Clash round trips plugin values that cannot be encoded as SIP003', async () => {
+  const base = { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 'synthetic-password' };
+  for (const fields of [
+    { plugin: 'bad;tls' },
+    { plugin: 'v2ray-plugin', 'plugin-opts': { host: 'cdn.example;tls' } },
+    { plugin: 'v2ray-plugin', 'plugin-opts': { 'host=tls': 'cdn.example' } },
+    { plugin: 'v2ray-plugin', 'plugin-opts': { host: { value: 'cdn.example' } } },
+    { plugin: 'v2ray-plugin', 'plugin-opts': { host: ['cdn.example'] } },
+  ]) {
+    const detail = { ...base, ...fields };
+    const node = asNode(detail);
+    assert.deepEqual(normalizeNode(detail).detail, detail);
+    const clash = buildConfig([node]);
+    assert.equal(clash.info.proxy_count, 1);
+    assert.deepEqual(clash.config.proxies[0], { ...detail, name: node.name });
+    const parsed = parsePayload(configYAML(clash.config));
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(parsed.nodes.length, 1);
+    assert.deepEqual(parsed.nodes[0].detail, detail);
+    assert.equal(await fingerprint(parsed.nodes[0].detail), await fingerprint(detail));
+    assert.equal(toLink(detail, node.name), null);
+    assert.equal(toSingboxConfig([node]).info.skipped, 1);
+    for (const format of ['clash', 'mihomo'] as const) {
+      assert.equal(diagnoseExportCompatibility({ id: node.id, detail }, format).status, 'lossless', format);
+    }
+    for (const format of ['singbox', 'links', 'base64'] as const) {
+      assert.equal(diagnoseExportCompatibility({ id: node.id, detail }, format).status, 'unsupported', format);
+    }
+  }
 });
 
 test('non-obfs plugins keep their own option names when parsed', () => {

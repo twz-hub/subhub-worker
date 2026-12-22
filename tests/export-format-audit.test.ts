@@ -78,12 +78,19 @@ test('sing-box reports orphan TLS settings instead of discarding them', () => {
 test('SIP003 exports reject options that would split or stringify a different configuration', () => {
   for (const patch of [{ plugin: 'bad;tls' }, { plugin: 'v2ray-plugin', 'plugin-opts': { host: 'a;tls' } },
     { plugin: 'v2ray-plugin', 'plugin-opts': { host: { value: 'a' } } },
-    { plugin: 'v2ray-plugin', 'plugin-opts': { 'host=x': 'a' } }, { 'plugin-opts': { tls: true } }]) {
+    { plugin: 'v2ray-plugin', 'plugin-opts': { 'host=x': 'a' } }]) {
     const detail = { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 'pw', ...patch };
     assert.equal(toLink(detail, 'bad'), null);
     assert.equal(toSingboxConfig([asNode(detail)]).info.skipped, 1);
     assert.equal(buildConfig([asNode(detail)]).info.proxy_count, 1);
   }
+});
+
+test('Shadowsocks exports reject orphan plugin options instead of treating them as a usable configuration', () => {
+  const orphanOptions = { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 'pw', 'plugin-opts': { tls: true } };
+  assert.equal(toLink(orphanOptions, 'bad'), null);
+  assert.equal(toSingboxConfig([asNode(orphanOptions)]).info.proxy_count, 0);
+  assert.equal(buildConfig([asNode(orphanOptions)]).info.proxy_count, 0);
 });
 
 test('sing-box mappings preserve TLS, Reality, transport, credentials and supported protocol parameters', () => {

@@ -1,6 +1,6 @@
 import { stringify } from 'yaml';
 import type { NodeRecord } from './types';
-import { assertValidTlsFlags, countryLabel, hasValidTlsFlags, normalizeSubscriptionServer, regionOrder } from './parser';
+import { assertValidTlsFlags, countryLabel, hasValidShadowsocksPluginOptionContainer, hasValidTlsFlags, normalizeSubscriptionServer, regionOrder } from './parser';
 import { base64Encode, PublicError, str } from './util';
 
 export const MAX_EXPORT_GROUP_MEMBERSHIPS = 20_000;
@@ -26,7 +26,8 @@ export function validRequiredFields(detail: Record<string, any>, allowMissingCre
     hysteria: ['auth-str', 'obfs'], hysteria2: ['obfs', 'obfs-password'],
     tuic: ['congestion-controller', 'udp-relay-mode'], http: ['username', 'password'], socks5: ['username', 'password'],
   };
-  if ((textFields[detail.type] || []).some(field => !optionalText(detail[field]))) return false;
+  if ((textFields[detail.type] || []).some(field => !optionalText(detail[field])) ||
+      !hasValidShadowsocksPluginOptionContainer(detail)) return false;
   switch (detail.type) {
     case 'ss': return requiredText(detail.cipher) && requiredString(detail.password);
     case 'ssr': return requiredText(detail.cipher) && optionalText(detail.protocol) && optionalText(detail.obfs) && requiredText(detail.password);
