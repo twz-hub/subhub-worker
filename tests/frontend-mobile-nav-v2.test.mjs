@@ -11,6 +11,7 @@ test('mobile navigation uses safe areas, clearer active selection and visible fo
   assert.match(css, /safe-area-inset-left/);
   assert.match(css, /safe-area-inset-right/);
   assert.match(css, /\.nav-item:focus-visible[^}]*outline: 3px/s);
+  assert.doesNotMatch(css, /\.nav\.mobile-bottom-nav \.nav-item\[tabindex="-1"\]\s*\{\s*outline:\s*none;/);
   assert.match(css, /\.nav-item, \.nav-item\.active[^}]*min-height: 48px/s);
   assert.match(baseCss, /\.nav-item\.active/);
   assert.match(app, /setAttribute\('aria-current', 'page'\)/);
