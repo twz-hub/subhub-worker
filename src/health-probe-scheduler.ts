@@ -49,10 +49,11 @@ export function planHealthProbeBatch(
     Number.isSafeInteger(candidate.failStreak) && candidate.failStreak >= 0 &&
     (!candidate.disabled || candidate.autoIsolated));
   const due = eligible.filter(candidate => candidate.checkedAtMs <= 0 ||
+    candidate.checkedAtMs > nowMs ||
     nowMs - candidate.checkedAtMs >= probeInterval(candidate, baseIntervalMs));
   const recoveryDue = due.filter(candidate => candidate.disabled && candidate.autoIsolated).length;
   const { selected, recoverySelected, fairness } = allocateProbes(due, limit, nowMs, previous);
-  const nextDueAt = eligible.length ? Math.min(...eligible.map(candidate => candidate.checkedAtMs <= 0
+  const nextDueAt = eligible.length ? Math.min(...eligible.map(candidate => candidate.checkedAtMs <= 0 || candidate.checkedAtMs > nowMs
     ? nowMs : candidate.checkedAtMs + probeInterval(candidate, baseIntervalMs))) : null;
   return { ids: selected.map(candidate => candidate.id), due: due.length, selected: selected.length,
     deferredByBudget: Math.max(0, due.length - selected.length), isolated: due.filter(candidate =>

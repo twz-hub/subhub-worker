@@ -3,11 +3,14 @@
 `GET /api/rate-limits` is an administrator-only read endpoint with no query parameters. It returns `{ok:true,version:1,scope,windowMs,activeOwners,maxOwners,classes}` using the summary below; `/api/v1/rate-limits` shares authorization and counters. A missing coordinator returns 503. Reading this endpoint itself consumes the normal read allowance.
 
 The coordinator persists sixty-second admission windows in DO storage. These
-limits introduce no D1 writes. Authorization runs before admission; rejected
-admission stops before identity migration, large body buffering or handlers.
-Preauthorization and dispatch of the same Request share one admission, while
-authorization is still checked again. Limits apply to all composed known API
-routes and include a conservative default for future routes.
+limits introduce no D1 writes. Authenticated requests are authorized before
+generic admission; an unauthenticated protected request first uses the shared
+anonymous admission path (`/api/me` public-read, or write for protected
+password/account-creation POSTs) and then returns 401. Rejected admission stops
+before identity migration, large body buffering or handlers. Preauthorization
+and dispatch of the same Request share one admission, while authorization is
+still checked again. Limits apply to all composed known API routes and include
+a conservative default for future routes.
 
 | Class | Per account/minute | Coordinator/minute | Routes |
 | --- | --- | --- | --- |
@@ -16,10 +19,13 @@ routes and include a conservative default for future routes.
 | write | 60 | 300 | Remaining POST APIs |
 | heavy | 20 | 100 | Import/preview-import, sync/staged sync/preflight, personal subscription compatibility check, test/advance/snapshot, health trends/alerts/report, restore, backup/download/protection, preview/export, sample load, Clash sync |
 | recovery | 30 | 120 | Logout, device list/revoke/revoke-all, security summary/revoke-sessions, token deletion, staged-sync cancellation |
-| external_auth | Existing limits | Existing limits | Login/register/setup, password changes/resets, account creation |
+| external_auth | Existing limits; protected POSTs also use write (60) | Existing limits; protected POSTs also use write (300) | Login/register/setup, password changes/resets, account creation |
 
 `external_auth` keeps the existing concurrency and password-work/IP/account
-reservations. The generic limiter does not consume their recovery budget.
+reservations. Login, registration and setup remain outside the generic limiter;
+protected password changes and account creation are admitted under the generic
+write budget (global and, when authenticated, owner). The generic limiter does
+not consume their recovery budget.
 `GET /api/me` remains public at dispatch, so its generic budget is coordinator
 wide even when the handler later verifies its cookie. Subscription bearer URLs
 retain the separate subscription-download limiter (60/token/minute and
@@ -37,9 +43,10 @@ exhaust the recovery cap itself. Denials include a bounded `Retry-After` and
 `retry_after`, with no identifying values. Window expiry and restart normalization
 strip stale, malformed and unknown fields.
 
-The generic gate runs after cookie verification and therefore does not prevent
-all authentication reads or unauthenticated network floods. Worker/body queue
-limits and existing authentication controls remain necessary. Standalone local
+For authenticated requests, the generic gate runs after cookie verification;
+unauthenticated protected requests use the bounded anonymous path described
+above before returning their authentication error. Worker/body queue limits
+and existing authentication controls remain necessary. Standalone local
 environments without the coordinator hook retain their existing behavior.
 `POST /api/me/sessions/revoke` now uses the same 8 KiB body limit as the other
 account-security mutations.

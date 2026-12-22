@@ -154,7 +154,7 @@ export async function backupPayload(env: Env) {
   };
 }
 
-export async function syncSubscription(env: Env, sub: Record<string, any>) {
+export async function syncSubscription(env: Env, sub: Record<string, any>, leaseToken?: string) {
   const { fetchSubscription } = await import('./fetch');
   let response;
   try {
@@ -163,12 +163,12 @@ export async function syncSubscription(env: Env, sub: Record<string, any>) {
     env.CLOUD?.recordSourceSync?.(str(sub.id), isQuotaError(error) ? 'quota_limited' : 'fetch_failed');
     throw error;
   }
-  return syncSubscriptionContent(env, sub, response.text, response.headers.get('subscription-userinfo'));
+  return syncSubscriptionContent(env, sub, response.text, response.headers.get('subscription-userinfo'), undefined, leaseToken);
 }
 
 export async function syncSubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null = null,
-  expectedFingerprint?: string) {
-  return syncSubscriptionContentWithPreview(env, sub, text, userinfo, expectedFingerprint);
+  expectedFingerprint?: string, leaseToken?: string) {
+  return syncSubscriptionContentWithPreview(env, sub, text, userinfo, expectedFingerprint, leaseToken);
 }
 
 export class SubscriptionSyncPreviewStaleError extends PublicError {
@@ -180,16 +180,33 @@ export class SubscriptionSyncStateError extends PublicError {}
 export const SUBSCRIPTION_SYNC_PREVIEW_LIMITS = Object.freeze({ maxItems: 100, maxMembershipBytes: 128 * 1024,
   maxSources: 100, maxNodes: 5000 });
 
-function sourceNodeIds(value: unknown): string[] {
+function sourceNodeIds(value: unknown, rejectDuplicates = true): string[] {
   if (typeof value !== 'string' || new TextEncoder().encode(value).byteLength > SUBSCRIPTION_SYNC_PREVIEW_LIMITS.maxMembershipBytes) {
     throw new SubscriptionSyncStateError('订阅来源节点关联损坏或超限，拒绝预览或同步');
   }
   const parsed = parseJSON<unknown>(value, null);
   if (!Array.isArray(parsed) || parsed.length > SUBSCRIPTION_SYNC_PREVIEW_LIMITS.maxNodes ||
-      parsed.some(nodeId => typeof nodeId !== 'string' || !/^[\w-]{1,128}$/.test(nodeId))) {
+      parsed.some(nodeId => typeof nodeId !== 'string' || !/^[\w-]{1,128}$/.test(nodeId)) ||
+      rejectDuplicates && new Set(parsed).size !== parsed.length) {
     throw new SubscriptionSyncStateError('订阅来源节点关联损坏，拒绝预览或同步');
   }
   return parsed;
+}
+
+async function assertSourceNodeIdsExist(env: Env, nodeIds: string[]): Promise<void> {
+  if (!nodeIds.length) return;
+  const rows = await env.DB.prepare('SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?))')
+    .bind(JSON.stringify(nodeIds)).all<{ id: string }>();
+  if (rows.results.length !== nodeIds.length) {
+    throw new SubscriptionSyncStateError('订阅来源节点关联损坏，拒绝预览或同步');
+  }
+}
+
+export async function unchangedSubscriptionResult(env: Env, sub: Record<string, any>) {
+  const ids = sourceNodeIds(sub.node_ids);
+  await assertSourceNodeIdsExist(env, ids);
+  env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
+  return { added: 0, removed: 0, skipped: ids.length, unchanged: true };
 }
 
 function exactDiffList<T>(items: T[]) {
@@ -246,7 +263,7 @@ async function buildSubscriptionSyncPlan(env: Env, sub: Record<string, any>, pre
   }
   const sourceId = str(sub.id);
   if (!/^[\w-]{1,128}$/.test(sourceId)) throw new SubscriptionSyncStateError('订阅来源状态损坏，拒绝预览或同步');
-  const oldIds = sourceNodeIds(sub.node_ids);
+  const oldIds = sourceNodeIds(sub.node_ids, false);
   const { parseTraffic } = await import('./fetch');
   const traffic = parseTraffic(userinfo);
   const contentHashMatches = sub.content_hash === contentHash;
@@ -255,6 +272,7 @@ async function buildSubscriptionSyncPlan(env: Env, sub: Record<string, any>, pre
   const oldByFingerprint = new Map<string, Record<string, unknown>>();
   const emptyDelta = subscriptionDelta(oldIds, oldIds, [], [], new Set());
   if (contentHashMatches) {
+    await assertSourceNodeIdsExist(env, oldIds);
     const previewFingerprint = await sha256(JSON.stringify(['subscription-sync-preview-v1', baseSnapshot, inputSnapshot]));
     return { fingerprint: previewFingerprint, action: 'unchanged', prepared, userinfo, traffic, oldIds, oldByFingerprint,
       result: null, removed: [], nodeById: new Map(), updates: [], renamed: new Set(), conflicts: [], conflictsTruncated: 0,
@@ -268,6 +286,7 @@ async function buildSubscriptionSyncPlan(env: Env, sub: Record<string, any>, pre
     previousCount: new Set(oldIds).size, kind }, preflightPolicy);
   if (preflight.decision === 'reject') throw new PublicError('订阅源健康预检失败，已保留上次有效节点');
   if (preflight.decision === 'retain-last-good') {
+    await assertSourceNodeIdsExist(env, oldIds);
     const previewFingerprint = await sha256(JSON.stringify(['subscription-sync-preview-v1', baseSnapshot, inputSnapshot,
       preflightPolicy, preflight]));
     return { fingerprint: previewFingerprint, action: 'retain-last-good', prepared, userinfo, traffic, oldIds, oldByFingerprint,
@@ -378,9 +397,9 @@ export async function previewSubscriptionContent(env: Env, sub: Record<string, a
 }
 
 async function syncSubscriptionContentWithPreview(env: Env, sub: Record<string, any>, text: string, userinfo: string | null,
-  expectedFingerprint?: string) {
+  expectedFingerprint?: string, leaseToken?: string) {
   try {
-    return await applySubscriptionContent(env, sub, text, userinfo, expectedFingerprint);
+    return await applySubscriptionContent(env, sub, text, userinfo, expectedFingerprint, leaseToken);
   } catch (error) {
     if (error instanceof SubscriptionSyncPreviewStaleError || error instanceof SubscriptionSyncStateError) throw error;
     env.CLOUD?.recordSourceSync?.(str(sub.id), isQuotaError(error) ? 'quota_limited' : error instanceof PublicError ? 'parse_failed' : 'sync_failed');
@@ -389,14 +408,12 @@ async function syncSubscriptionContentWithPreview(env: Env, sub: Record<string, 
 }
 
 async function applySubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null,
-  expectedFingerprint?: string) {
+  expectedFingerprint?: string, leaseToken?: string) {
   const contentHash = await sha256(text);
   if (sub.content_hash === contentHash && expectedFingerprint === undefined) {
-    const ids = sourceNodeIds(sub.node_ids);
-    env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
-    return { added: 0, removed: 0, skipped: ids.length, unchanged: true };
+    return unchangedSubscriptionResult(env, sub);
   }
-  return commitPreparedSubscription(env, sub, await prepareSyncInput(text), userinfo, expectedFingerprint);
+  return commitPreparedSubscription(env, sub, await prepareSyncInput(text), userinfo, expectedFingerprint, leaseToken);
 }
 
 export interface PreparedSubscription {
@@ -407,7 +424,7 @@ export interface PreparedSubscription {
 }
 
 export async function commitPreparedSubscription(env: Env, sub: Record<string, any>, prepared: PreparedSubscription,
-  userinfo: string | null = null, expectedFingerprint?: string) {
+  userinfo: string | null = null, expectedFingerprint?: string, leaseToken?: string) {
   const plan = await buildSubscriptionSyncPlan(env, sub, prepared, userinfo);
   if (expectedFingerprint !== undefined && plan.fingerprint !== expectedFingerprint) throw new SubscriptionSyncPreviewStaleError();
   if (plan.action === 'unchanged') {
@@ -435,6 +452,15 @@ export async function commitPreparedSubscription(env: Env, sub: Record<string, a
   const changeCounts = { ...delta.counts, nameConflicts: conflicts.length + conflictsTruncated };
   const sourceId = str(sub.id);
   if (env.CLOUD?.deliverSourceChanges) statements.push(enqueueSourceChange(env.DB, sourceId, changeCounts));
+  if (leaseToken) {
+    const guardSql = `INSERT INTO settings(key,value) VALUES(?,CASE WHEN EXISTS(
+      SELECT 1 FROM leases WHERE name='data-write' AND token=? AND expires>=unixepoch()
+    ) THEN ? ELSE NULL END) ON CONFLICT(key) DO UPDATE SET value=excluded.value`;
+    const guardKey = `_data_write_guard_${leaseToken}`;
+    statements.unshift(env.DB.prepare(guardSql).bind(guardKey, leaseToken, leaseToken));
+    statements.push(env.DB.prepare(guardSql).bind(guardKey, leaseToken, leaseToken));
+    statements.push(env.DB.prepare('DELETE FROM settings WHERE key=?').bind(guardKey));
+  }
   await env.DB.batch(statements);
   env.CLOUD?.recordSourceSync?.(sourceId, 'changed', env.CLOUD.deliverSourceChanges ? undefined : changeCounts);
   await env.CLOUD?.deliverSourceChanges?.();

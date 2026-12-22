@@ -107,6 +107,31 @@ test('persisted owner/global budgets are isolated by class, bounded and reset by
   assert.equal(admitApiRequest(global, 'POST', '/api/login', '', current).retrySeconds, 0);
 });
 
+test('anonymous protected external-auth routes use the write budget without changing public auth admission', () => {
+  const paths = ['/api/me/password', '/api/users/password', '/api/users/create'];
+  for (const path of paths) {
+    const admitted = admitApiRequest(undefined, 'POST', path, '', current);
+    assert.equal(admitted.retrySeconds, 0);
+    assert.equal(admitted.state.global.write?.count, 1);
+  }
+  const login = admitApiRequest(undefined, 'POST', '/api/login', '', current);
+  assert.equal(login.retrySeconds, 0);
+  assert.equal(login.state.global.write, undefined);
+
+  let state = normalizeApiRateLimits(undefined, current);
+  for (let index = 0; index < API_RATE_LIMITS.write.global; index++) {
+    state = admitApiRequest(state, 'POST', paths[index % paths.length], '', current).state;
+  }
+  assert.equal(admitApiRequest(state, 'POST', paths[0], '', current).retrySeconds, 60);
+});
+
+test('protected external-auth routes also consume the owner write budget', () => {
+  const first = admitApiRequest(undefined, 'POST', '/api/users/create', owner, current);
+  assert.equal(first.retrySeconds, 0);
+  assert.equal(first.state.global.write?.count, 1);
+  assert.equal(first.state.owners[0].windows.write?.count, 1);
+});
+
 test('staged history export aliases share the fixed per-owner and global recovery quotas', () => {
   const path = '/api/subs/sync/staged/history/export';
   let ownerState = normalizeApiRateLimits(undefined, current);

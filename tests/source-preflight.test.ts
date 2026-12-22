@@ -93,7 +93,7 @@ test('real sync keeps last-good nodes, hash and traffic on automatic downgrade w
   assert.equal(outcomes.at(-1), 'parse_failed');
   const reads = database.reads;
   await syncSubscriptionContent(env, source(), feed(20));
-  assert.equal(database.reads, reads);
+  assert.equal(database.reads, reads + 1, 'unchanged content validates saved node references');
   assert.equal(database.changes(), changes);
   await setSettings(env, { source_preflight_policy: { enabled: true, minExistingNodes: 10, maxDropPercent: 80, onAnomaly: 'reject' } });
   const afterSetting = database.changes();
@@ -102,4 +102,18 @@ test('real sync keeps last-good nodes, hash and traffic on automatic downgrade w
   assert.deepEqual(source(), saved);
   await assert.rejects(syncSubscriptionContent(env, source(), '<html>private</html>'), /HTML/);
   assert.equal(database.changes(), afterSetting);
+});
+
+test('retain-last-good does not report success when saved membership references a missing node', async t => {
+  const database = new MemoryD1();
+  t.after(() => database.db.close());
+  const env = { DB: database, CLOUD: { memo: (_key: string, _ttl: number, load: () => Promise<unknown>) => load(), invalidate: () => {} } } as unknown as Env;
+  const missingMembership = JSON.stringify(Array.from({ length: 20 }, (_, index) => `missing-node-${index}`));
+  database.db.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run('source', 'Source', 'https://example.invalid/feed', missingMembership, '2026-12-12');
+  await setSettings(env, { source_preflight_policy: { enabled: true, minExistingNodes: 1, maxDropPercent: 80, onAnomaly: 'retain-last-good' } });
+  const feed = JSON.stringify({ proxies: [{ name: 'Node 0', type: 'trojan', server: 'edge0.example.invalid', port: 443, password: 'private-synthetic' }] });
+  const source = database.db.prepare("SELECT * FROM subscriptions WHERE id='source'").get()!;
+  await assert.rejects(syncSubscriptionContent(env, source, feed), /订阅来源节点关联损坏/);
+  assert.equal(database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
 });

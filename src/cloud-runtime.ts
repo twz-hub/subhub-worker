@@ -147,7 +147,14 @@ export class D1UsageGuard {
   essential = false;
   constructor(usage?: Usage, private clock: () => number = Date.now,
     private limits: () => D1SoftLimits = () => DEFAULT_D1_LIMITS) {
-    this.usage = usage && usage.day === utcDay(clock()) ? { ...usage } : freshUsage(clock());
+    const now = clock();
+    const hard = { rows_read: 4_800_000, rows_written: 90_000 };
+    const validCounter = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
+    this.usage = usage && usage.day === utcDay(now) ? {
+      day: usage.day,
+      rows_read: validCounter(usage.rows_read) ? usage.rows_read : hard.rows_read,
+      rows_written: validCounter(usage.rows_written) ? usage.rows_written : hard.rows_written,
+    } : freshUsage(now);
   }
   private refresh() {
     if (this.usage.day !== utcDay(this.clock())) this.usage = freshUsage(this.clock());

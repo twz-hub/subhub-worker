@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { estimateSyncWrites, selectSyncSource } from '../src/sync-queue.ts';
 import { nextUtcDay } from '../src/free-policy.ts';
-import { createSchedulerState, normalizeSchedulerState, runScheduledStep } from '../src/scheduler.ts';
+import { createSchedulerState, normalizeSchedulerState, runScheduledStep, syncResultChanged } from '../src/scheduler.ts';
 import type { Env } from '../src/types.ts';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
@@ -65,6 +65,16 @@ test('sync contention uses configured quota strategy and stable persisted servic
     { strategy: 'equal_share', weights: {} }, { heavy: 3, light: 1 }).sourceId, 'light');
 });
 
+test('prototype-shaped source IDs use own fairness counts and weights only', () => {
+  const ordinary = { id: 'ordinary', lastAttemptAt: 0, nodeCount: 1 };
+  const constructor = { id: 'constructor', lastAttemptAt: 0, nodeCount: 1 };
+  assert.equal(selectSyncSource([ordinary, constructor], 1, now, undefined, undefined, { ordinary: 1 }).sourceId, 'constructor');
+  assert.equal(selectSyncSource([constructor, ordinary], 1, now, undefined,
+    { strategy: 'priority_first', weights: { ordinary: 5 } }).sourceId, 'ordinary');
+  const proto = { id: '__proto__', lastAttemptAt: 0, nodeCount: 1 };
+  assert.equal(selectSyncSource([ordinary, proto], 1, now, undefined, undefined, { ordinary: 1 }).sourceId, '__proto__');
+});
+
 test('source governance applies suspension, adaptive intervals and quality-weighted service', () => {
   const suspended = selectSyncSource([{ id: 'suspended', lastAttemptAt: now - 60_000, nodeCount: 1,
     suspendedUntil: now + 10_000 }], 1, now);
@@ -79,6 +89,12 @@ test('source governance applies suspension, adaptive intervals and quality-weigh
     { id: 'trusted', lastAttemptAt: 0, nodeCount: 1, qualityWeight: 1.25 },
   ], 1, now, undefined, undefined, { degraded: 1, trusted: 1 });
   assert.equal(fair.sourceId, 'trusted');
+});
+
+test('future persisted attempts do not suppress a source indefinitely', () => {
+  const result = selectSyncSource([{ id: 'future', lastAttemptAt: now + 60 * 60_000, nodeCount: 1 }], 60, now);
+  assert.equal(result.sourceId, 'future');
+  assert.equal(result.nextAt, now + 60_000);
 });
 
 test('250-source benchmark compares throttling intervals and priority-weighted service under a daily write budget', () => {
@@ -147,4 +163,10 @@ for (const membership of [JSON.stringify(Array(5000).fill('node')), 'null', '{}'
   assert.equal(result.state.due.sync, nextUtcDay(now));
   assert.deepEqual(result.state.syncAttempts, {});
   assert.ok(statements.every(sql => sql.startsWith('SELECT')));
+});
+
+test('resumable fetch progress is not reported as a subscription change', () => {
+  assert.equal(syncResultChanged({ added: 0, removed: 0, skipped: 0 }), false);
+  assert.equal(syncResultChanged({ added: 1, removed: 0, skipped: 0, change: { type: 'source_content_changed' } }), true);
+  assert.equal(syncResultChanged(Object.create({ change: {} })), false);
 });

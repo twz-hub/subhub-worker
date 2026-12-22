@@ -961,6 +961,13 @@ test('trend profile v1 bundles export canonical JSON, NDJSON and CSV and round-t
   ]);
 });
 
+test('trend profile CSV prefixes formula-like user names as text', () => {
+  const formulaName = '=HYPERLINK("https://example.invalid")';
+  const state = updateAuditTrendProfiles(null, create({ id: 'formula', name: formulaName }), now)!.state;
+  const csv = auditTrendProfileBundleExport(state, 'csv', now).text;
+  assert.ok(csv.includes(`"'${formulaName.replaceAll('"', '""')}"`));
+});
+
 test('trend profile CSV archives reject malformed headers, quoting, records and filters', () => {
   const invalidArchives = [
     '\uFEFFidentity,name,query_json\r\n',

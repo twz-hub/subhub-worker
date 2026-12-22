@@ -21,10 +21,11 @@ export interface AuditExportIntegrityReport {
 }
 
 export type AuditExportIntegrityReportFormat = 'json' | 'ndjson' | 'csv';
+const MAX_TIMESTAMP = 8_640_000_000_000_000;
 
 export function buildAuditExportIntegrityReport(rawAuditEvidence: AuditExportIntegrityReport['checks']['rawAuditEvidence'],
   auditChain: AuditChainVerificationReport, retentionLedger: AuditRetentionIntegrity, nowMs = Date.now()): AuditExportIntegrityReport {
-  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !rawAuditEvidence || rawAuditEvidence.scope !== 'admin_audit_export_evidence' ||
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > MAX_TIMESTAMP || !rawAuditEvidence || rawAuditEvidence.scope !== 'admin_audit_export_evidence' ||
       !auditChain || !['verified', 'partial', 'invalid'].includes(auditChain.integrity) || !retentionLedger ||
       !['empty', 'unsealed', 'verified', 'invalid'].includes(retentionLedger.integrity)) {
     throw new PublicError('审计完整性报表输入无效');
@@ -45,7 +46,8 @@ function csvCell(value: unknown): string {
 export async function exportAuditExportIntegrityReport(report: AuditExportIntegrityReport,
   format: AuditExportIntegrityReportFormat) {
   if (!report || report.version !== 1 || report.scope !== 'admin_audit_export_integrity_report' ||
-      !Number.isSafeInteger(report.generatedAt) || !['verified', 'partial', 'invalid'].includes(report.integrity) ||
+      !Number.isSafeInteger(report.generatedAt) || report.generatedAt < 0 || report.generatedAt > MAX_TIMESTAMP ||
+      !['verified', 'partial', 'invalid'].includes(report.integrity) ||
       !['json', 'ndjson', 'csv'].includes(format)) throw new PublicError('审计完整性报表导出参数无效');
   let text: string;
   let contentType: string;

@@ -86,6 +86,23 @@ test('a stale persisted usage day is discarded at construction', () => {
   assert.deepEqual(guard.usage, freshUsage(START));
 });
 
+test('malformed same-day persisted usage fails closed at hard limits', () => {
+  const badValues = [undefined, NaN, Infinity, -1, 1.5, '7', Number.MAX_SAFE_INTEGER + 1];
+  for (const value of badValues) {
+    const readGuard = new D1UsageGuard({ day: '2026-11-19', rows_read: value as any, rows_written: 0 }, () => START);
+    assert.equal(readGuard.usage.rows_read, 4_800_000);
+    assert.throws(() => readGuard.check(false), /FREE_D1_BUDGET/);
+    readGuard.record({ meta: { rows_read: 3, rows_written: 2 } });
+    assert.equal(Number.isFinite(readGuard.usage.rows_read), true);
+
+    const writeGuard = new D1UsageGuard({ day: '2026-11-19', rows_read: 0, rows_written: value as any }, () => START);
+    assert.equal(writeGuard.usage.rows_written, 90_000);
+    assert.throws(() => writeGuard.check(true), /FREE_D1_BUDGET/);
+    writeGuard.essential = true;
+    assert.throws(() => writeGuard.check(true), /FREE_D1_BUDGET/);
+  }
+});
+
 test('read limit blocks reads and writes before native operations run', async () => {
   const { native, guard, database } = fixture();
   guard.usage.rows_read = READ_SOFT_LIMIT;

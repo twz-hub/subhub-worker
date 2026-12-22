@@ -80,6 +80,17 @@ test('leases prevent concurrent delivery and retries use stable idempotency keys
   assert.equal(claimAuditSigningRotationNotices(sent.state, now + 60_003, 60_000, 'lease-token-00005').leases.length, 0);
 });
 
+test('settlement rejects a delivery token after its lease or notice expires', () => {
+  const queued = enqueueAuditSigningRotationNotices(null, schedule(), now);
+  const claimed = claimAuditSigningRotationNotices(queued.state, now, 60_000, 'lease-token-00006');
+  assert.throws(() => settleAuditSigningRotationNotice(claimed.state, claimed.leases[0].id,
+    claimed.leases[0].deliveryToken, { delivered: true }, now + 60_000), /租约已失效/);
+  const nearExpiry = enqueueAuditSigningRotationNotices(null, schedule(now + 1_000), now);
+  const expiringClaim = claimAuditSigningRotationNotices(nearExpiry.state, now, 60_000, 'lease-token-00007');
+  assert.throws(() => settleAuditSigningRotationNotice(expiringClaim.state, expiringClaim.leases[0].id,
+    expiringClaim.leases[0].deliveryToken, { delivered: true }, now + 1_000), /租约已失效/);
+});
+
 test('expired leases are reclaimed, schedule removal cancels, and re-adding requeues', () => {
   const queued = enqueueAuditSigningRotationNotices(null, schedule(), now);
   const claimed = claimAuditSigningRotationNotices(queued.state, now, 10_000, 'lease-token-00011');

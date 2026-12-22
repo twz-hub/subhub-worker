@@ -19,6 +19,8 @@ const IDLE_INTERVAL = 15 * MINUTE;
 const HEALTH_BATCH_INTERVAL = 1_000;
 const MAX_TIMESTAMP_MS = 8_640_000_000_000_000;
 const MAX_HEALTH_NODES = 5_000;
+const CLEANUP_BATCH_SIZE = 500;
+const CLEANUP_HEALTH_JOB_BATCH_SIZE = 1;
 
 function isSchedulerTimestamp(value: unknown): value is number {
   return Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= MAX_TIMESTAMP_MS;
@@ -68,7 +70,7 @@ export interface SchedulerDependencies {
   sync(env: Env, intervalMin: number, nowMs: number, attempts?: Record<string, number>, selections?: Record<string, number>): Promise<{ nextAt: number; changed: boolean }>;
   backup(env: Env): Promise<void>;
   clash(env: Env): Promise<void>;
-  cleanup(env: Env, nowMs: number): Promise<void>;
+  cleanup(env: Env, nowMs: number): Promise<void | boolean>;
 }
 
 const productionDependencies: SchedulerDependencies = {
@@ -113,19 +115,23 @@ const productionDependencies: SchedulerDependencies = {
         suspendedUntil: governance?.suspendedUntil };
     }), intervalMin, nowMs, env.CLOUD?.syncWriteBudget?.(), settings.pool_fairness_policy as import('./sync-queue').SyncFairnessPolicy, selections);
     const resumableId = await env.CLOUD?.resumableSyncSourceId?.();
-    const due = resumableId ? subscriptions.find(sub => str(sub.id) === resumableId)
-      : subscriptions.find(sub => str(sub.id) === queued.sourceId);
+    const resumable = resumableId ? subscriptions.find(sub => str(sub.id) === resumableId) : undefined;
+    if (resumableId && !resumable) await env.CLOUD?.discardResumableSyncSource?.(resumableId);
+    const due = resumable || subscriptions.find(sub => str(sub.id) === queued.sourceId);
     if (!due) return { nextAt: queued.nextAt, changed: false };
     const { withDataLock } = await import('./api');
     const { syncSubscription } = await import('./store');
     Object.defineProperty(attempts, str(due.id), { value: nowMs, enumerable: true, writable: true, configurable: true });
-    Object.defineProperty(selections, str(due.id), { value: Math.min(1_000_000, (selections[str(due.id)] || 0) + 1), enumerable: true, writable: true, configurable: true });
+    const selectionKey = str(due.id);
+    const previousSelection = Object.hasOwn(selections, selectionKey) && Number.isSafeInteger(selections[selectionKey])
+      ? selections[selectionKey] : 0;
+    Object.defineProperty(selections, selectionKey, { value: Math.min(1_000_000, previousSelection + 1), enumerable: true, writable: true, configurable: true });
     let changed = false;
-    await withDataLock(env, async () => {
+    await withDataLock(env, async leaseToken => {
       const result = env.CLOUD?.syncSubscriptionResumable
         ? await env.CLOUD.syncSubscriptionResumable(env, due)
-        : await syncSubscription(env, due);
-      changed = !('unchanged' in result) && !('retained' in result);
+        : await syncSubscription(env, due, leaseToken || undefined);
+      changed = syncResultChanged(result);
     }, true);
     // Selection is ordered by last attempt; give the next subscription its turn.
     return { nextAt: nowMs + MINUTE, changed };
@@ -140,17 +146,26 @@ const productionDependencies: SchedulerDependencies = {
     const { syncClash } = await import('./clash');
     await withDataLock(env, () => syncClash(env));
   },
-  async cleanup(env, nowMs) {
-    const current = Math.floor(nowMs / 1000);
-    await env.DB.batch([
-      env.DB.prepare(`DELETE FROM login_attempts
-        WHERE (username LIKE 'register:%' AND locked_until <= ?)
-          OR (username NOT LIKE 'register:%' AND updated_at < ?)`)
-        .bind(current, current - 3600),
-      env.DB.prepare("DELETE FROM health_jobs WHERE state!='running' AND updated_at < ?").bind(current - 86400),
-    ]);
-  },
+  async cleanup(env, nowMs) { return cleanupExpiredRows(env, nowMs); },
 };
+
+export async function cleanupExpiredRows(env: Env, nowMs: number): Promise<boolean> {
+  const current = Math.floor(nowMs / 1000);
+  const results = await env.DB.batch([
+    env.DB.prepare(`DELETE FROM login_attempts WHERE rowid IN (
+      SELECT rowid FROM login_attempts
+      WHERE (username LIKE 'register-attempt:%' AND locked_until <= ?)
+        OR (username NOT LIKE 'register-attempt:%' AND updated_at < ?)
+      ORDER BY updated_at, username LIMIT ?)`)
+      .bind(current, current - 3600, CLEANUP_BATCH_SIZE),
+    env.DB.prepare(`DELETE FROM health_jobs WHERE rowid IN (
+      SELECT rowid FROM health_jobs WHERE state!='running' AND updated_at < ?
+      ORDER BY updated_at, id LIMIT ?)`)
+      .bind(current - 86400, CLEANUP_HEALTH_JOB_BATCH_SIZE),
+  ]);
+  return Number(results[0].meta.changes) >= CLEANUP_BATCH_SIZE ||
+    Number(results[1].meta.changes) >= CLEANUP_HEALTH_JOB_BATCH_SIZE;
+}
 
 export function createSchedulerState(nowMs = Date.now()): SchedulerState {
   return {
@@ -234,7 +249,7 @@ export function normalizeSchedulerState(input: unknown, nowMs = Date.now()): Sch
     version: 1, cursor, due, nodeCount, inventoryRefreshedAt, day, healthWrites,
     healthPausedUntil: pause(raw.healthPausedUntil), quotaPausedUntil: pause(raw.quotaPausedUntil),
     failures, syncAttempts, syncSelections, ...(lastPhase ? { lastPhase } : {}), ...(lastError ? { lastError } : {}),
-    ...(isRecord(raw.probeFairness) ? { probeFairness: normalizeProbeFairness(raw.probeFairness) } : {}),
+    ...(isRecord(raw.probeFairness) ? { probeFairness: normalizeProbeFairness(raw.probeFairness, now) } : {}),
     ...(Object.keys(backupStatus).length ? { backupStatus } : {}),
   };
 }
@@ -327,11 +342,20 @@ export function isQuotaError(error: unknown): boolean {
   return /FREE_D1_(?:BUDGET|QUOTA)|D1[^\n]*(?:daily|quota|read limit|write limit)|daily[^\n]*(?:limit|quota)/i.test(text);
 }
 
+export function syncResultChanged(result: unknown): boolean {
+  return isRecord(result) && Object.hasOwn(result, 'change');
+}
+
 function nextAlarm(state: SchedulerState, nowMs: number): number {
   if (state.quotaPausedUntil > nowMs) return state.quotaPausedUntil;
   const due = PHASES.map(phase => phase === 'health'
     ? Math.max(state.due[phase], state.healthPausedUntil) : state.due[phase]);
   return Math.max(nowMs + 1000, Math.min(...due));
+}
+
+function persistedTimestampMs(value: unknown, nowMs: number): number {
+  const parsed = timestamp(str(value)) * 1000;
+  return parsed > nowMs ? 0 : parsed;
 }
 
 export interface ScheduledStepResult {
@@ -376,8 +400,8 @@ export async function runScheduledStep(
       state.inventoryRefreshedAt = nowMs;
       state.due.inventory = nowMs + INVENTORY_INTERVAL;
     } else if (phase === 'cleanup') {
-      await deps.cleanup(env, nowMs);
-      state.due.cleanup = nowMs + 6 * 60 * MINUTE;
+      const more = await deps.cleanup(env, nowMs);
+      state.due.cleanup = nowMs + (more ? MINUTE : 6 * 60 * MINUTE);
     } else if (!allowRemoteHttp && (phase === 'sync' || phase === 'clash')) {
       state.due[phase] = nowMs + IDLE_INTERVAL;
     } else {
@@ -396,11 +420,11 @@ export async function runScheduledStep(
             state.due.health = nowMs + (result.advanced ? HEALTH_BATCH_INTERVAL : 15_000);
             if (result.progress && result.progress.done >= result.progress.total) {
               state.due.health = Math.max(nowMs + HEALTH_BATCH_INTERVAL,
-                timestamp(str(settings.last_check)) * 1000 + policy.effective_check_interval_min * MINUTE);
+                persistedTimestampMs(settings.last_check, nowMs) + policy.effective_check_interval_min * MINUTE);
             }
           }
         } else {
-          const dueAt = timestamp(str(settings.last_check)) * 1000 + policy.effective_check_interval_min * MINUTE;
+          const dueAt = persistedTimestampMs(settings.last_check, nowMs) + policy.effective_check_interval_min * MINUTE;
           if (!policy.effective_check_interval_min || !state.nodeCount) state.due.health = nowMs + IDLE_INTERVAL;
           else if (dueAt > nowMs) state.due.health = dueAt;
           else {
@@ -447,7 +471,7 @@ export async function runScheduledStep(
         state.due.backup = nextBackupDay(nowMs);
       } else if (phase === 'clash') {
         const intervalMin = Math.max(FREE_CLASH_SYNC_MINUTES, Number(settings.clash_sync_min) || 0);
-        const dueAt = timestamp(str(settings.last_clash_sync)) * 1000 + intervalMin * MINUTE;
+        const dueAt = persistedTimestampMs(settings.last_clash_sync, nowMs) + intervalMin * MINUTE;
         if (!settings.clash_api_url || !settings.clash_sync_min) state.due.clash = nowMs + IDLE_INTERVAL;
         else if (dueAt > nowMs) state.due.clash = dueAt;
         else { await deps.clash(env); changed = true; state.due.clash = nowMs + intervalMin * MINUTE; }

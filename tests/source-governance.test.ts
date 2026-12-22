@@ -47,4 +47,11 @@ test('duplicate source suggestions are bounded, canonicalized and require a sign
   assert.equal(plan.afterKeep, '["node-a","node-b"]');
   await assert.rejects(readDuplicateSourcePlan(token, 'wrong-secret-that-is-long-enough-to-pass-validation', 1_800_000_000_001));
   await assert.rejects(readDuplicateSourcePlan(token, secret, plan.expiresAt));
+  await assert.rejects(readDuplicateSourcePlan(token.split('.')[0] + '.%', secret, 1_800_000_000_001), /签名无效/);
+});
+
+test('source governance ignores outcomes that arrive after the clock moved backwards', () => {
+  let state = normalizeSourceGovernance(undefined);
+  state = recordSourceGovernance(state, 'source-a', 'changed', 2_000);
+  assert.deepEqual(recordSourceGovernance(state, 'source-a', 'fetch_failed', 1_000), state);
 });

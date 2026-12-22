@@ -125,12 +125,13 @@ export function normalizeCapacityAlertState(input: unknown, nowMs = Date.now()):
     const row = value as Record<string, unknown>;
     if (typeof row.id !== 'string' || !/^[a-z0-9_-]{1,96}$/.test(row.id) || seen.has(row.id) ||
         !validResource(row.resource) || (row.level !== 'warning' && row.level !== 'critical') ||
-        !validTimestamp(row.openedAt) || !validTimestamp(row.updatedAt) || row.updatedAt < row.openedAt ||
+        !validTimestamp(row.openedAt) || Number(row.openedAt) > nowMs || !validTimestamp(row.updatedAt) ||
+        Number(row.updatedAt) > nowMs || row.updatedAt < row.openedAt ||
         typeof row.lastPercent !== 'number' || !Number.isFinite(row.lastPercent) ||
-        row.acknowledgedAt !== null && !validTimestamp(row.acknowledgedAt) ||
+        row.acknowledgedAt !== null && (!validTimestamp(row.acknowledgedAt) || Number(row.acknowledgedAt) > nowMs) ||
         row.silencedUntil !== null && !validTimestamp(row.silencedUntil) ||
         row.resolvedAt !== null && !validTimestamp(row.resolvedAt)) continue;
-    if (row.resolvedAt !== null && Number(row.resolvedAt) > nowMs + 86_400_000) continue;
+    if (row.resolvedAt !== null && Number(row.resolvedAt) > nowMs) continue;
     seen.add(row.id);
     const undo = row.undo as CapacityIncident['undo'];
     state.incidents.push({ id: row.id, resource: row.resource, level: row.level as 'warning' | 'critical',
@@ -139,7 +140,7 @@ export function normalizeCapacityAlertState(input: unknown, nowMs = Date.now()):
       silencedUntil: row.silencedUntil === null ? null : Number(row.silencedUntil),
       resolvedAt: row.resolvedAt === null ? null : Number(row.resolvedAt),
       ...(raw.version === 2 && row.resolvedAt === null && undo && validExecutionId(undo.executionId) &&
-        (undo.acknowledgedAt === null || validTimestamp(undo.acknowledgedAt)) &&
+        (undo.acknowledgedAt === null || validTimestamp(undo.acknowledgedAt) && Number(undo.acknowledgedAt) <= nowMs) &&
         (undo.silencedUntil === null || validTimestamp(undo.silencedUntil)) ? { undo: { executionId: undo.executionId,
           acknowledgedAt: undo.acknowledgedAt, silencedUntil: undo.silencedUntil } } : {}) });
     state.sequence = Math.max(state.sequence, Number(row.id.match(/-(\d+)$/)?.[1] || 0));
@@ -161,7 +162,7 @@ export function normalizeCapacityAlertState(input: unknown, nowMs = Date.now()):
     const row = value as Record<string, unknown>;
     const action = row.action as CapacityExecutionAction;
     const executionId = validExecutionId(row.id) ? Number(row.id.slice('execution-'.length)) : NaN;
-    if (!Number.isSafeInteger(executionId) || executionId < 1 || !validTimestamp(row.at) ||
+    if (!Number.isSafeInteger(executionId) || executionId < 1 || !validTimestamp(row.at) || Number(row.at) > nowMs ||
         typeof row.incidentId !== 'string' || !/^[a-z0-9_-]{1,96}$/.test(row.incidentId) ||
         !validResource(row.resource) || typeof action !== 'string' || !Object.hasOwn(executionOutcomes, action) ||
         row.outcome !== executionOutcomes[action] || seenExecutions.has(executionId)) continue;
@@ -380,6 +381,9 @@ function prepareCapacityChange(state: CapacityAlertState, action: CapacityAction
     else rollbackCapacityAction(state, id, nowMs);
     return;
   }
+  if (action === 'silence' && (!Number.isSafeInteger(value) || Number(value) < 1 || Number(value) > MAX_SILENCE_MINUTES)) {
+    throw new PublicError('容量告警静默时长无效');
+  }
   const index = state.incidents.findIndex(row => row.id === id && row.resolvedAt === null);
   if (index < 0) throw new PublicError('容量告警不存在或已恢复');
   const current = state.incidents[index];
@@ -387,7 +391,6 @@ function prepareCapacityChange(state: CapacityAlertState, action: CapacityAction
     if (current.acknowledgedAt !== null) throw new PublicError('容量告警已经确认');
     state.incidents[index] = { ...current, acknowledgedAt: nowMs, updatedAt: nowMs };
   } else if (action === 'silence') {
-    if (!Number.isSafeInteger(value) || Number(value) < 1 || Number(value) > MAX_SILENCE_MINUTES) throw new PublicError('容量告警静默时长无效');
     state.incidents[index] = { ...current, silencedUntil: nowMs + Number(value) * 60_000, updatedAt: nowMs };
   } else if (action === 'resume') {
     if (current.silencedUntil === null || current.silencedUntil <= nowMs) throw new PublicError('容量告警当前未静默');

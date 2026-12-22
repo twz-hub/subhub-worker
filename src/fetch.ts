@@ -9,6 +9,10 @@ const REMOTE_TIMEOUT_MS = 20_000;
 const MAX_REMOTE_TIMEOUT_MS = 60_000;
 const TRANSIENT_UPSTREAM_STATUSES = new Set([502, 503, 504]);
 
+export class InvalidUtf8Error extends PublicError {
+  constructor() { super('响应包含无效 UTF-8'); }
+}
+
 async function waitBeforeRetry(signal: AbortSignal, remaining: () => number): Promise<void> {
   const delay = Math.min(100, remaining());
   if (signal.aborted || delay <= 0) throw new PublicError('无法连接远程服务或请求超时');
@@ -75,52 +79,50 @@ function isDnsAddress(value: unknown, type: 'A' | 'AAAA'): value is string {
   } catch { return false; }
 }
 
-export async function readLimitedData(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal): Promise<{ text: string; bytes: Uint8Array }> {
+export async function readLimitedData(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal, strictUtf8 = true): Promise<{ text: string; bytes: Uint8Array }> {
   if (!body) return { text: '', bytes: new Uint8Array() };
-  const reader = body.getReader(), decoder = new TextDecoder();
-  let size = 0, text = '';
-  const chunks: Uint8Array[] = [];
+  const reader = body.getReader(), decoder = new TextDecoder('utf-8', { fatal: strictUtf8 });
+  const decode = (chunk?: Uint8Array, stream = false) => {
+    try { return decoder.decode(chunk, { stream }); }
+    catch { throw new InvalidUtf8Error(); }
+  };
+  let size = 0, text = '', bytes = new Uint8Array(), reads = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let interrupted: AppSignal | undefined;
-  let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
-  let abort: (() => void) | undefined;
-  const timeout = timeoutMs > 0 || signal ? new Promise<never>((_resolve, reject) => {
-    const interrupt = (code: 'REQUEST_BODY_TIMEOUT' | 'REQUEST_CANCELLED') => {
-      if (interrupted) return;
-      interrupted = new AppSignal(code);
-      // Cancel the source without waiting for an untrusted underlying cancel hook.
-      void reader.cancel().catch(() => {});
-      reject(interrupted);
-    };
-    abort = () => interrupt('REQUEST_CANCELLED');
+  const interrupt = (code: 'REQUEST_BODY_TIMEOUT' | 'REQUEST_CANCELLED') => {
+    if (interrupted) return;
+    interrupted = new AppSignal(code);
+    void reader.cancel().catch(() => {});
+  };
+  const abort = () => interrupt('REQUEST_CANCELLED');
+  try {
     if (timeoutMs > 0) timer = setTimeout(() => interrupt('REQUEST_BODY_TIMEOUT'), timeoutMs);
     if (signal?.aborted) abort();
     else signal?.addEventListener('abort', abort, { once: true });
-  }) : undefined;
-  try {
     for (;;) {
-      pendingRead = reader.read();
-      const chunk = await (timeout ? Promise.race([pendingRead, timeout]) : pendingRead);
-      pendingRead = undefined;
-      // Cancellation may settle the pending read before the control promise
-      // wins the race. Preserve its reason instead of accepting a partial body.
+      if ((timeoutMs > 0 || signal) && ++reads % 4096 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+      if (interrupted) throw interrupted;
+      const chunk = await reader.read();
       if (interrupted) throw interrupted;
       if (chunk.done) break;
-      size += chunk.value.byteLength;
-      if (size > limit) { void reader.cancel().catch(() => {}); throw new PublicError(`响应超过 ${limit / 1024 / 1024} MiB 限制`); }
-      chunks.push(chunk.value);
-      text += decoder.decode(chunk.value, { stream: true });
+      const nextSize = size + chunk.value.byteLength;
+      if (nextSize > limit) throw new PublicError(`响应超过 ${limit / 1024 / 1024} MiB 限制`);
+      if (nextSize > bytes.length) {
+        const expanded = new Uint8Array(Math.min(limit, Math.max(nextSize, bytes.length * 2, 1024)));
+        expanded.set(bytes);
+        bytes = expanded;
+      }
+      bytes.set(chunk.value, size);
+      size = nextSize;
+      text += decode(chunk.value, true);
     }
-    const bytes = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return { text: text + decoder.decode(), bytes };
+    return { text: text + decode(), bytes: size === bytes.length ? bytes : bytes.slice(0, size) };
+  } catch (error) {
+    if (!interrupted) void reader.cancel().catch(() => {});
+    throw interrupted ?? error;
   } finally {
-    if (timer) clearTimeout(timer);
-    if (abort) signal?.removeEventListener('abort', abort);
-    // Cancellation settles an outstanding read; release the lock only after
-    // doing so because ReadableStream forbids releasing it while reads pend.
-    if (interrupted && pendingRead) await pendingRead.catch(() => {});
+    if (timer !== undefined) clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
     reader.releaseLock();
   }
 }
@@ -182,7 +184,7 @@ async function assertPublicAddress(url: URL, signal: AbortSignal, remaining: () 
   if (records.some(isPrivateHost)) throw new PublicError('订阅服务器解析到了内网或保留地址');
 }
 
-export async function fetchSubscription(env: RemoteHttpPolicy, input: string, options: { headers?: HeadersInit; httpsOnly?: boolean; redirects?: boolean; timeout?: number } = {}) {
+export async function fetchSubscription(env: RemoteHttpPolicy, input: string, options: { headers?: HeadersInit; httpsOnly?: boolean; redirects?: boolean; timeout?: number; allowPartialUtf8?: boolean } = {}) {
   assertRemoteHttpEnabled(env);
   // The selected deployment transport owns the connection boundary. DNS
   // prechecks do not pin the address used by a later hostname connection.
@@ -235,13 +237,15 @@ export async function fetchSubscription(env: RemoteHttpPolicy, input: string, op
     if (!response.ok) { cancelBody(response.body); throw new PublicError(`远程服务返回 HTTP ${response.status}`); }
     if (Number(response.headers.get('Content-Length')) > MAX_BODY) { cancelBody(response.body); throw new PublicError('远程响应超过 8 MiB 限制'); }
     try {
-      const data = await readLimitedData(response.body, MAX_BODY, remaining(), signal);
+      // Range chunks may split a code point; resumable sync strict-decodes the assembled bytes.
+      const data = await readLimitedData(response.body, MAX_BODY, remaining(), signal, !options.allowPartialUtf8);
       return { ...data, headers: response.headers, status: response.status };
     }
     catch (error) {
       if (signal.aborted || error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') {
         throw new PublicError('无法连接远程服务或请求超时');
       }
+      if (error instanceof InvalidUtf8Error) throw new PublicError('远程响应包含无效 UTF-8');
       throw error;
     }
   }

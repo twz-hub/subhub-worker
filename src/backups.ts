@@ -516,6 +516,7 @@ export async function inspectRecoveryPoints(env: Env, page: RecoveryPointPageReq
         integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity, contentSha256: backup.contentSha256,
         reviewReasons: preview.reviewReasons, impact: preview.impact });
     } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
       const failure = error && typeof error === 'object' ? error as { integrityCode?: unknown; part?: unknown } : {};
       const code = typeof failure.integrityCode === 'string' && /^BACKUP_[A-Z_]+$/.test(failure.integrityCode)
         ? failure.integrityCode : 'BACKUP_RESTORE_VALIDATION_FAILED';
@@ -568,5 +569,8 @@ export async function restoreBackup(env: Env, payload: Record<string, any>, fina
   ];
   for (const [key, value] of Object.entries(patch)) statements.push(env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key, JSON.stringify(value)));
   await env.DB.batch([...statements, ...finalStatements]);
+  await env.CLOUD?.cancelStagedSync?.();
+  const resumableSourceId = await env.CLOUD?.resumableSyncSourceId?.();
+  if (resumableSourceId) await env.CLOUD?.discardResumableSyncSource?.(resumableSourceId);
   return impact;
 }

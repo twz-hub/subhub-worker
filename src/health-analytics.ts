@@ -21,8 +21,22 @@ function finiteNumber(value: unknown): number | null {
 
 function timestamp(value: unknown): number | null {
   if (typeof value !== 'string' || value.length > 64 || !value.trim()) return null;
-  const text = value.includes('T') ? value : value.replace(' ', 'T') + '+08:00';
-  const date = Date.parse(text);
+  const text = value.replace('t', 'T').replace(' ', 'T');
+  const normalized = /(?:[zZ]|[+-]\d{2}:\d{2})$/.test(text) ? text : text + '+08:00';
+  const parts = normalized.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(?:[zZ]|([+-])(\d{2}):(\d{2}))?$/);
+  if (!parts) return null;
+  const year = Number(parts[1]), month = Number(parts[2]), day = Number(parts[3]);
+  const hour = Number(parts[4]), minute = Number(parts[5]), second = Number(parts[6]);
+  const millisecond = Number((parts[7] || '').padEnd(3, '0') || 0);
+  const offsetHour = parts[9] ? Number(parts[9]) : 0, offsetMinute = parts[10] ? Number(parts[10]) : 0;
+  const calendar = new Date(0);
+  calendar.setUTCFullYear(year, month - 1, day);
+  calendar.setUTCHours(hour, minute, second, millisecond);
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59 ||
+      offsetHour > 23 || offsetMinute > 59 || calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 ||
+      calendar.getUTCDate() !== day || calendar.getUTCHours() !== hour || calendar.getUTCMinutes() !== minute ||
+      calendar.getUTCSeconds() !== second || calendar.getUTCMilliseconds() !== millisecond) return null;
+  const date = Date.parse(normalized);
   return Number.isFinite(date) ? date : null;
 }
 
@@ -254,8 +268,13 @@ export async function probeAnalytics(env: Env, days: number, group: ProbeAggrega
 export const healthAnalyticsRoutes: Record<string, Handler> = {
   'GET /api/analytics/health': async (ctx: Context) => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    const raw = ctx.url.searchParams.get('days') || '14';
-    if (!/^(7|14|30)$/.test(raw)) return fail('趋势周期只能为 7、14 或 30 天');
+    let invalidKey = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'days') invalidKey = true; });
+    const raw = ctx.url.searchParams.get('days') ?? '14';
+    const dayValues = ctx.url.searchParams.getAll('days');
+    if (invalidKey || dayValues.length > 1 || dayValues.length === 1 && !/^(7|14|30)$/.test(raw)) {
+      return fail('趋势周期只能为 7、14 或 30 天');
+    }
     return ok({ analytics: await healthAnalytics(ctx.env, Number(raw)) });
   },
   'GET /api/analytics/probes': async (ctx: Context) => {

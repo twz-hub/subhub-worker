@@ -596,7 +596,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
       const fairness = stored.get('probe-fairness');
       if (persistedScheduler?.version === 1 && !this.scheduler.probeFairness && fairness && typeof fairness === 'object') {
-        this.scheduler.probeFairness = normalizeProbeFairness({ ...fairness, sourceLedger: stored.get('probe-source-ledger') });
+        this.scheduler.probeFairness = normalizeProbeFairness({ ...fairness, sourceLedger: stored.get('probe-source-ledger') }, Date.now());
         this.savedProbeFairness = JSON.stringify(this.scheduler.probeFairness);
       }
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined, Date.now, () => capacityLimits(this.capacityState));
@@ -758,7 +758,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         stagedSyncHistoryExport: query => this.staged.historyExport(query),
         resumableSyncSourceId: async () => {
           await this.resumableSync.discardExpired();
-          const job = await ctx.storage.get<{ sourceId?: unknown; expiresAt?: unknown; phase?: unknown }>('remote-sync:job');
+          const stored = await ctx.storage.get<unknown>(['remote-sync:job']);
+          const job = stored.get('remote-sync:job') as { sourceId?: unknown; expiresAt?: unknown; phase?: unknown } | undefined;
           return typeof job?.sourceId === 'string' && Number.isSafeInteger(job.expiresAt) && Number(job.expiresAt) > Date.now() &&
             ['fetching', 'committing'].includes(String(job.phase)) ? job.sourceId : null;
         },
@@ -1149,6 +1150,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const targetRevision = Number(target), expectedRevision = Number(expected);
           try {
             const result = rollbackConfig(this.policyHistory, target, expected, this.policyBundle());
+            if (result.policies.retention.mode !== this.retention.mode) {
+              await this.assertRetentionPolicyChangeAllowed();
+            }
             this.policyHistory = result.state;
             this.applyPolicies(result.policies);
             this.configRollbackAudits = appendConfigRollbackAudit(this.configRollbackAudits,
@@ -1223,7 +1227,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
         setSmartGroups: policy => this.changePolicies({ ...this.policyBundle(), smartGroups: policy }),
         setDistributionOrder: policy => this.changePolicies({ ...this.policyBundle(), distributionOrder: policy }),
         retentionPolicy: () => ({ ...this.retention }),
-        setRetentionPolicy: policy => this.changePolicies({ ...this.policyBundle(), retention: policy }),
+        setRetentionPolicy: async policy => {
+          if (policy.mode === this.retention.mode) return;
+          await this.assertRetentionPolicyChangeAllowed();
+          this.changePolicies({ ...this.policyBundle(), retention: policy });
+        },
         auditRetentionPolicy: () => auditRetentionStatus(this.auditRetentionPolicy, this.auditLog),
         alertSubscriptions: async () => {
           const stored = await ctx.storage.get<unknown>(['alert-subscriptions']);
@@ -2203,7 +2211,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         replaySourceDeadLetter: id => replaySourceDeadLetter(database, id, this.syncObservations, this.persistInbox),
         probeDecisions: () => [...(this.scheduler.probeFairness?.recent ?? [])].reverse(),
-        probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness),
+        probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness, Date.now()),
         probeRecoveryReview: params => {
           const report = probeRecoveryReviewView(this.recoveryReviews, Date.now(), params);
           const audit = new Map(this.auditLog.entries.map(entry => [entry.id, entry]));
@@ -2310,8 +2318,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   private async previewRetentionCleanup() {
     const current = Date.now();
-    const pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
-    const preview = await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan');
+    let pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
+    let preview = await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan');
+    if (pending && pending.stage !== 'applying' && !this.retentionPlanUsesCurrentPolicy(pending)) {
+      await this.ctx.storage.delete('retention-pending-plan');
+      pending = undefined;
+    }
+    if (preview && preview.stage !== 'applying' && !this.retentionPlanUsesCurrentPolicy(preview)) {
+      await this.ctx.storage.delete('retention-preview-plan');
+      preview = undefined;
+    }
     if (pending?.stage === 'applying' || preview?.stage === 'applying') throw new PublicError('数据保留计划正在执行');
     if (preview?.stage === 'preview' && preview.expiresAt > current) return this.retentionPlanSummary(preview);
     if (pending?.stage === 'scheduled-pending' && pending.expiresAt > current) return this.retentionPlanSummary(pending);
@@ -2322,22 +2338,57 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   private async scheduleRetentionCleanup() {
     const current = Date.now();
-    const pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
-    if (pending && ['scheduled-pending', 'applying'].includes(pending.stage) && pending.expiresAt > current) return pending;
+    let pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
+    if (pending && pending.stage !== 'applying' && !this.retentionPlanUsesCurrentPolicy(pending)) {
+      await this.ctx.storage.delete('retention-pending-plan');
+      pending = undefined;
+    }
+    if (pending?.stage === 'applying') return pending;
+    if (pending?.stage === 'scheduled-pending' && pending.expiresAt > current) return pending;
     const stored = await this.buildRetentionPlan('scheduled-pending');
     await this.ctx.storage.put({ 'retention-pending-plan': stored });
     return stored;
   }
 
+  private retentionPlanUsesCurrentPolicy(stored: StoredRetentionPlan): boolean {
+    return stored?.plan?.policy?.mode === this.retention.mode;
+  }
+
+  private async assertRetentionPolicyChangeAllowed() {
+    const stored = await this.ctx.storage.get<unknown>(['retention-pending-plan', 'retention-preview-plan']);
+    for (const key of ['retention-pending-plan', 'retention-preview-plan']) {
+      if ((stored.get(key) as StoredRetentionPlan | undefined)?.stage === 'applying') {
+        throw new PublicError('数据保留计划正在执行，暂不能切换策略');
+      }
+    }
+  }
+
   private async buildRetentionPlan(stage: StoredRetentionPlan['stage']): Promise<StoredRetentionPlan> {
     const current = Date.now();
-    const rows = (await this.application.DB.prepare('SELECT id,CASE WHEN length(history)<=65536 THEN history ELSE NULL END AS history FROM nodes WHERE id>? ORDER BY id LIMIT ?')
+    const rows = (await this.application.DB.prepare('SELECT id,CASE WHEN length(history)<=65536 AND length(CAST(history AS BLOB))<=65536 THEN history ELSE NULL END AS history FROM nodes WHERE id>? ORDER BY id LIMIT ?')
       .bind(this.cleanupState.cursor, RETENTION_BATCH_SIZE).all<{ id: string; history: string | null }>()).results;
-    const usableRows = rows.filter((row): row is { id: string; history: string } => typeof row.history === 'string');
-    const plan = await createRetentionHistoryPlan(usableRows, this.retention, current);
+    let selectedRows = rows;
+    let plan: RetentionHistoryPlan;
+    for (;;) {
+      const usableRows = selectedRows.filter((row): row is { id: string; history: string } => typeof row.history === 'string');
+      try {
+        plan = await createRetentionHistoryPlan(usableRows, this.retention, current);
+        break;
+      } catch (error) {
+        if (!(error instanceof PublicError) || !error.message.includes('回滚快照超过 96 KiB 限制')) throw error;
+        if (selectedRows.length <= 1) {
+          plan = await createRetentionHistoryPlan([], this.retention, current);
+          return { plan, stage, createdAt: current, expiresAt: current + RETENTION_ROLLBACK_TTL_MS,
+            cursorBefore: this.cleanupState.cursor, cursorAfter: rows.length === 1 ? '' : selectedRows[0].id,
+            complete: rows.length === 1, scanned: 1 };
+        }
+        selectedRows = selectedRows.slice(0, Math.max(1, Math.floor(selectedRows.length / 2)));
+      }
+    }
+    const complete = selectedRows.length === rows.length && rows.length < RETENTION_BATCH_SIZE;
     return { plan, stage, createdAt: current, expiresAt: current + RETENTION_ROLLBACK_TTL_MS,
-      cursorBefore: this.cleanupState.cursor, cursorAfter: rows.length === RETENTION_BATCH_SIZE ? rows[rows.length - 1].id : '',
-      complete: rows.length < RETENTION_BATCH_SIZE, scanned: rows.length };
+      cursorBefore: this.cleanupState.cursor, cursorAfter: complete ? '' : selectedRows.length ? selectedRows[selectedRows.length - 1].id : '',
+      complete, scanned: selectedRows.length };
   }
 
   private retentionPlanSummary(stored: StoredRetentionPlan) {
@@ -2352,7 +2403,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       ['retention-preview-plan', await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan')],
     ] as const;
     const selected = candidates.find(([, value]) => value && ['preview', 'scheduled-pending', 'applying'].includes(value.stage) &&
-      value.expiresAt > current && value.plan.digest === digest);
+      (value.stage === 'applying' || value.expiresAt > current) && value.plan.digest === digest);
     if (!selected) {
       const rollback = await this.ctx.storage.get<StoredRetentionPlan>('retention-rollback-plan');
       if (rollback?.stage === 'applied' && rollback.expiresAt > current && rollback.plan.digest === digest) {
@@ -2362,6 +2413,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
     }
     const [sourceKey, pending] = selected;
     if (!pending) throw new PublicError('数据保留计划不存在');
+    if (pending.stage !== 'applying' && !this.retentionPlanUsesCurrentPolicy(pending)) {
+      await this.ctx.storage.delete(sourceKey);
+      throw new PublicError('数据保留策略已变化，请重新生成计划');
+    }
     if (pending.stage !== 'applying') await this.ctx.storage.put({ [sourceKey]: { ...pending, stage: 'applying' } });
     let result;
     try { result = await applyRetentionHistoryPlan(this.application.DB, pending.plan); }
@@ -3149,8 +3204,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
         const allowance = this.guard.view();
         const pendingPlan = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
         const previewPlan = await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan');
-        const applyPlan = pendingPlan && ['scheduled-pending', 'applying'].includes(pendingPlan.stage) && pendingPlan.expiresAt > current
-          ? pendingPlan : previewPlan?.stage === 'applying' && previewPlan.expiresAt > current ? previewPlan : null;
+        const applyPlan = pendingPlan && (pendingPlan.stage === 'applying' ||
+          pendingPlan.stage === 'scheduled-pending' && pendingPlan.expiresAt > current)
+          ? pendingPlan : previewPlan?.stage === 'applying' ? previewPlan : null;
         if (applyPlan) {
           try {
             const result = await this.applyRetentionCleanup(applyPlan.plan.digest);

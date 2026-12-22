@@ -44,6 +44,13 @@ test('healthy nodes follow base interval while a failure backs off exponentially
   assert.equal(result.due, 1);
 });
 
+test('future persisted check times are due immediately instead of suppressing probes', () => {
+  const plan = planHealthProbeBatch([candidate('future', { checkedAtMs: now + 60 * 60_000 })], 10, now, 1);
+  assert.deepEqual(plan.ids, ['future']);
+  assert.equal(plan.due, 1);
+  assert.equal(plan.nextDueAt, now);
+});
+
 test('manual disable provenance overrides an automatic isolation marker', () => {
   const history = markManualDisable([{ t: '2026-12-12', ok: 0, auto_disabled: true }]);
   assert.deepEqual(history, [{ t: '2026-12-12', ok: 0, auto_disabled: true, manual_disabled: true }]);
@@ -133,6 +140,22 @@ test('persistent probe ledger alerts on repeated or age-based source starvation'
   assert.deepEqual(cleared.alerts, []);
   const noDue = allocateProbes([], 2, now + 5 * 60_000, served).fairness;
   assert.deepEqual(noDue.sourceLedger, []);
+});
+
+test('future persisted fairness timestamps are discarded at the operational clock', () => {
+  const due = ['alpha', 'beta'].map(source => candidate(source, { sourceId: source }));
+  const initial = allocateProbes(due, 1, now).fairness;
+  const corrupted = structuredClone(initial);
+  corrupted.recent[0].at = now + 1;
+  for (const row of corrupted.sourceLedger) {
+    if (row.firstDeferredAt !== null) row.firstDeferredAt = now + 1;
+    if (row.lastSelectedAt !== null) row.lastSelectedAt = now + 1;
+  }
+  const report = probeFairnessAudit(corrupted, now);
+  assert.equal(report.metrics.decisionsRetained, 0);
+  assert.equal(report.waiting.length, 0);
+  const next = allocateProbes(due, 1, now, corrupted).fairness;
+  assert.equal(next.recent.length, 1);
 });
 
 test('fairness audit retains all sources in a 250-source round-robin sample', () => {
@@ -327,6 +350,16 @@ test('old weights remain valid while malformed evaluations cannot fabricate impr
   assert.equal(allocateProbes(due, 1, now + 2, corrected).fairness.sourceLedger[0].weight, 3);
 });
 
+test('probe fairness drops impossible persisted decision budgets', () => {
+  const base = allocateProbes([candidate('node')], 1, now).fairness;
+  const forged = structuredClone(base);
+  forged.recent[0].selected = forged.recent[0].budget + 1;
+  assert.equal(normalizeProbeFairness(forged, now).recent.length, 0);
+  const forgedRecovery = structuredClone(base);
+  forgedRecovery.recent[0].recoveryLimit = forgedRecovery.recent[0].budget + 1;
+  assert.equal(normalizeProbeFairness(forgedRecovery, now).recent.length, 0);
+});
+
 function unbalancedProbeRounds() {
   const backlog = (sourceId: string) => Array.from({ length: 8 }, (_, index) => candidate(`${sourceId}-${index}`, { sourceId }));
   const waiting = backlog('zulu');
@@ -503,7 +536,7 @@ test('legacy rollback history and invalid shadow evidence cannot claim recovery'
 test('a loss of exactly 0.10 clears the regression streak and corrupted persisted evidence cannot trigger fallback', () => {
   const { first, second, due, deadline } = unbalancedProbeRounds();
   const boundary = allocateProbes(due, 6, deadline + 1, first.fairness);
-  assert.deepEqual(probeFairnessAudit(boundary.fairness).weightRollback.latest, { weighting: 'adaptive_starvation',
+  assert.deepEqual(probeFairnessAudit(boundary.fairness, deadline + 1).weightRollback.latest, { weighting: 'adaptive_starvation',
     appliedFairnessIndex: 0.9, equalFairnessIndex: 1, regressionRounds: 0, rollbackRoundsRemaining: 0,
     adaptiveShadowFairnessIndex: null, rollbackCooldownUntil: 0, shadowRecoveryRounds: 0 });
   for (const corruption of [{ regressionRounds: 3 }, { equalFairnessIndex: 0.5 }, { appliedFairnessIndex: -1 },
@@ -523,7 +556,7 @@ test('rollback preserves the first opportunity for waiting sources, hard recover
   const live = Array.from({ length: 30 }, (_, index) => candidate(`live-${index}`, { sourceId: 'alpha' }));
   let fairness = second.fairness;
   for (let round = 0; round < 6; round++) fairness = allocateProbes(recovery, 0, deadline + 2 + round, fairness).fairness;
-  assert.equal(probeFairnessAudit(fairness).weightRollback.latest?.rollbackRoundsRemaining, 3);
+  assert.equal(probeFairnessAudit(fairness, deadline + 8).weightRollback.latest?.rollbackRoundsRemaining, 3);
   const result = allocateProbes([...live, ...recovery], 20, deadline + 8, fairness);
   assert.equal(result.selected[0].sourceId, 'zulu');
   assert.deepEqual(result.fairness.sourceLedger.map(row => [row.targetWeight, row.weight]), [[4, 1], [1, 1]]);

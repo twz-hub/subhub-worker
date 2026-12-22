@@ -1,9 +1,9 @@
 import type { Env, ParsedNode } from './types';
 import { fingerprint, parseSubscriptionResponse } from './parser';
-import { commitPreparedSubscription } from './store';
+import { commitPreparedSubscription, SubscriptionSyncStateError, unchangedSubscriptionResult } from './store';
 import { isQuotaError } from './scheduler';
 import { nextUtcDay } from './free-policy';
-import { id, parseJSON, PublicError, sha256, str, textEncoder } from './util';
+import { id, PublicError, sha256, str, textEncoder } from './util';
 
 export interface StagedSyncStorage {
   get<Value>(key: string): Promise<Value | undefined>;
@@ -41,6 +41,7 @@ interface Page { nodes: ParsedNode[]; fingerprints?: string[]; nodesHash?: strin
 const JOB_KEY = 'staged-sync:job';
 const HISTORY_KEY = 'staged-sync:history';
 const phases: readonly Phase[] = ['receiving', 'parsing', 'fingerprinting', 'committing', 'complete', 'failed', 'cancelled'];
+const MAX_TIMESTAMP = 8_640_000_000_000_000;
 const failureCodes = ['STAGED_SYNC_EXPIRED', 'STAGED_SYNC_SOURCE_MISSING', 'STAGED_SYNC_OVERSIZED',
   'STAGED_SYNC_SOURCE_CHANGED', 'STAGED_SYNC_INVALID_CONTENT', 'STAGED_SYNC_FAILED'] as const;
 const hashPattern = /^[a-f0-9]{64}$/;
@@ -161,6 +162,10 @@ function historyEntry(job: Job, finishedAt: number): StagedSyncHistoryEntry {
     ...(job.result ? { result: { added: job.result.added, removed: job.result.removed, skipped: job.result.skipped,
       ...(job.result.unchanged !== undefined ? { unchanged: job.result.unchanged } : {}),
       ...(job.result.retained !== undefined ? { retained: job.result.retained } : {}) } } : {}) };
+}
+
+function completionTimestamp(job: Job, nowMs: number): number {
+  return Number.isSafeInteger(nowMs) ? Math.min(MAX_TIMESTAMP, Math.max(job.createdAt, nowMs)) : job.createdAt;
 }
 
 function appendHistory(state: StagedSyncHistoryState, entry: StagedSyncHistoryEntry): StagedSyncHistoryState {
@@ -385,31 +390,38 @@ export class StagedSync {
         userinfo !== null && (typeof userinfo !== 'string' || userinfo.length > 4096)) throw new PublicError('分片同步输入无效或超过限制');
     const previous = await this.load();
     readHistory(await this.storage.get<unknown>(HISTORY_KEY));
-    if (previous && !terminal(previous) && previous.expiresAt > this.clock()) throw new PublicError('已有分片同步任务，请等待完成或取消');
-    if (previous && !terminal(previous)) await this.finish(previous, 'failed', 'STAGED_SYNC_EXPIRED');
+    const interruptedReceiving = previous?.phase === 'receiving';
+    if (previous && interruptedReceiving) await this.finish(previous, 'failed', 'STAGED_SYNC_FAILED');
+    else if (previous && !terminal(previous) && previous.expiresAt > this.clock()) throw new PublicError('已有分片同步任务，请等待完成或取消');
+    else if (previous && !terminal(previous)) await this.finish(previous, 'failed', 'STAGED_SYNC_EXPIRED');
     else if (previous) await this.recordHistory(previous);
-    if (previous) await this.cleanup(previous);
+    if (previous && !interruptedReceiving) await this.cleanup(previous);
     const createdAt = this.clock(), contentHash = await sha256(value);
     const job: Job = { version: 2, id: id(), sourceId: str(sub.id), baselineVersion: await sourceVersion(sub), phase: 'receiving', createdAt,
       expiresAt: createdAt + STAGED_SYNC_LIMITS.lifetimeMs, rawCount: Math.ceil(value.length / STAGED_SYNC_LIMITS.chunkCharacters),
       pageCount: 0, pageCursor: 0, processed: 0, total: 0, userinfo, bodyLength: value.length, contentHash, nextAt: createdAt + 1000 };
-    await this.storage.put({ [JOB_KEY]: job });
-    for (let start = 0; start < job.rawCount; start += 64) {
-      const values: Record<string, unknown> = {};
-      for (let index = start; index < Math.min(start + 64, job.rawCount); index++) {
-        values[rawKey(job, index)] = value.slice(index * STAGED_SYNC_LIMITS.chunkCharacters, (index + 1) * STAGED_SYNC_LIMITS.chunkCharacters);
+    try {
+      await this.storage.put({ [JOB_KEY]: job });
+      for (let start = 0; start < job.rawCount; start += 64) {
+        const values: Record<string, unknown> = {};
+        for (let index = start; index < Math.min(start + 64, job.rawCount); index++) {
+          values[rawKey(job, index)] = value.slice(index * STAGED_SYNC_LIMITS.chunkCharacters, (index + 1) * STAGED_SYNC_LIMITS.chunkCharacters);
+        }
+        await this.storage.put(values);
       }
-      await this.storage.put(values);
+      job.phase = 'parsing';
+      await this.storage.put({ [JOB_KEY]: job });
+    } catch (error) {
+      try { await this.finish(job, 'failed', 'STAGED_SYNC_FAILED'); } catch {}
+      throw error;
     }
-    job.phase = 'parsing';
-    await this.storage.put({ [JOB_KEY]: job });
     return this.statusUnlocked();
   }
 
   private async recordHistory(job: Job) {
     if (!terminal(job)) throw new StagedSyncStorageCorruptionError();
     const current = readHistory(await this.storage.get<unknown>(HISTORY_KEY));
-    const next = appendHistory(current, historyEntry(job, this.clock()));
+    const next = appendHistory(current, historyEntry(job, completionTimestamp(job, this.clock())));
     if (next !== current) await this.storage.put({ [HISTORY_KEY]: next });
   }
 
@@ -422,7 +434,7 @@ export class StagedSync {
   private async finish(job: Job, phase: 'complete' | 'failed' | 'cancelled', error?: string) {
     job.phase = phase; job.error = error; job.cleanupPending = true; job.userinfo = null;
     const current = readHistory(await this.storage.get<unknown>(HISTORY_KEY));
-    const history = appendHistory(current, historyEntry(job, this.clock()));
+    const history = appendHistory(current, historyEntry(job, completionTimestamp(job, this.clock())));
     await this.storage.put({ [JOB_KEY]: job, [HISTORY_KEY]: history });
     await this.cleanup(job);
     job.cleanupPending = false;
@@ -456,7 +468,6 @@ export class StagedSync {
       return { active: false, nextAt: null, changed: false };
     }
     if (job.nextAt > nowMs) return { active: true, nextAt: job.nextAt, changed: false };
-    let committed = false;
     try {
       if (job.phase === 'receiving') throw new Error('INCOMPLETE_STAGE');
       if (job.phase === 'parsing') {
@@ -484,9 +495,7 @@ export class StagedSync {
           return { active: false, nextAt: null, changed: false };
         }
         if (str(sub.content_hash) === job.contentHash) {
-          const members = parseJSON<unknown>(sub.node_ids, []);
-          job.result = { added: 0, removed: 0, skipped: Array.isArray(members) ? members.length : 0, unchanged: true };
-          env.CLOUD?.recordSourceSync?.(job.sourceId, 'unchanged');
+          job.result = await unchangedSubscriptionResult(env, sub);
           await this.finish(job, 'complete');
           return { active: false, nextAt: null, changed: false };
         }
@@ -560,13 +569,13 @@ export class StagedSync {
         }
         if (nodes.length !== job.total) throw new StagedSyncStorageCorruptionError();
         const { withDataLock } = await import('./api');
-        const result = await withDataLock(env, async () => {
+        const result = await withDataLock(env, async leaseToken => {
           const sub = await env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(job.sourceId).first<Record<string, any>>();
           if (!sub) throw new Error('STAGED_SOURCE_CONFLICT');
           if (str(sub.content_hash) !== job.contentHash && await sourceVersion(sub) !== job.baselineVersion) throw new Error('STAGED_SOURCE_CONFLICT');
-          return commitPreparedSubscription(env, sub, { nodes, fingerprints, contentHash: job.contentHash!, kind: job.kind! }, job.userinfo);
+          return commitPreparedSubscription(env, sub, { nodes, fingerprints, contentHash: job.contentHash!, kind: job.kind! }, job.userinfo,
+            undefined, leaseToken || undefined);
         }, true);
-        committed = true;
         job.result = { added: result.added, removed: result.removed, skipped: result.skipped,
           ...('unchanged' in result ? { unchanged: true } : {}), ...('retained' in result ? { retained: true } : {}) };
         await this.finish(job, 'complete');
@@ -576,16 +585,16 @@ export class StagedSync {
       await this.storage.put({ [JOB_KEY]: job });
       return { active: true, nextAt: job.nextAt, changed: false };
     } catch (error) {
-      if (committed) throw error;
-      if (error instanceof StagedSyncStorageCorruptionError) throw error;
+      if (terminal(job) || error instanceof StagedSyncStorageCorruptionError) throw error;
       if (isQuotaError(error)) {
         job.nextAt = nextUtcDay(nowMs);
         await this.storage.put({ [JOB_KEY]: job });
         return { active: true, nextAt: job.nextAt, changed: false };
       }
+      const invalidContent = error instanceof PublicError && !(error instanceof SubscriptionSyncStateError);
       const code = error instanceof Error && error.message === 'STAGED_SOURCE_CONFLICT' ? 'STAGED_SYNC_SOURCE_CHANGED'
-        : error instanceof PublicError ? 'STAGED_SYNC_INVALID_CONTENT' : 'STAGED_SYNC_FAILED';
-      env.CLOUD?.recordSourceSync?.(job.sourceId, error instanceof PublicError ? 'parse_failed' : 'sync_failed');
+        : invalidContent ? 'STAGED_SYNC_INVALID_CONTENT' : 'STAGED_SYNC_FAILED';
+      env.CLOUD?.recordSourceSync?.(job.sourceId, invalidContent ? 'parse_failed' : 'sync_failed');
       await this.finish(job, 'failed', code);
       return { active: false, nextAt: null, changed: false };
     }

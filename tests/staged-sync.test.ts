@@ -19,10 +19,17 @@ class StageStorage implements StagedSyncStorage {
   values = new Map<string, unknown>();
   maxValueBytes = 0;
   failComplete = false;
+  putCalls = 0;
+  failPutCall: number | null = null;
   async get<Value>(key: string): Promise<Value | undefined> {
     return structuredClone(this.values.get(key)) as Value | undefined;
   }
   async put(values: Record<string, unknown>) {
+    this.putCalls++;
+    if (this.failPutCall === this.putCalls) {
+      this.failPutCall = null;
+      throw new Error('SYNTHETIC_STORAGE_FAILURE');
+    }
     assert.ok(Object.keys(values).length <= 128);
     if (this.failComplete && (values['staged-sync:job'] as any)?.phase === 'complete') {
       this.failComplete = false;
@@ -179,6 +186,36 @@ test('duplicate enqueue, cancel, oversized input and interrupted receiving fail 
   assert.equal(view.mutations(), baseline);
 });
 
+test('a transient enqueue storage failure cleans the partial receipt and allows immediate retry', async context => {
+  const view = fixture(context), engine = view.engine();
+  view.storage.failPutCall = view.storage.putCalls + 2;
+
+  await assert.rejects(engine.enqueue(view.sub(), links(1)), /SYNTHETIC_STORAGE_FAILURE/);
+  const interrupted = await engine.status();
+  assert.equal(interrupted.job?.phase, 'failed');
+  assert.equal(interrupted.job?.error, 'STAGED_SYNC_FAILED');
+  assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
+  assert.deepEqual((await engine.history({ beforeId: null, limit: 10 })).entries.map(entry => entry.phase), ['failed']);
+
+  await engine.enqueue(view.sub(), links(2));
+  assert.equal((await engine.status()).job?.phase, 'parsing');
+  assert.deepEqual((await engine.history({ beforeId: null, limit: 10 })).entries.map(entry => entry.phase), ['failed']);
+  const current = view.storage.values.get('staged-sync:job') as any;
+  assert.equal([...view.storage.values.keys()].filter(key => key.includes(':raw:') && key.startsWith(`staged-sync:${current.id}:`)).length,
+    current.rawCount);
+});
+
+test('clock rollback never writes a completion before job creation', async context => {
+  const view = fixture(context), engine = view.engine();
+  await engine.enqueue(view.sub(), links(1));
+  const createdAt = view.clock();
+  view.setTime(createdAt - 1_000);
+  await engine.cancel();
+  const history = await engine.history({ beforeId: null, limit: 32 });
+  assert.equal(history.entries[0].createdAt, createdAt);
+  assert.equal(history.entries[0].finishedAt, createdAt);
+});
+
 test('corrupted persisted job is visible as an error and cannot be overwritten or cancelled', async context => {
   const view = fixture(context), engine = view.engine();
   await engine.enqueue(view.sub(), links(1));
@@ -332,6 +369,39 @@ test('a lost DO completion write retries the committed hash without a second bus
   assert.equal((await view.advance()).changed, false);
   assert.equal((await view.engine().status()).job?.phase, 'complete');
   assert.equal(view.mutations(), written);
+});
+
+test('matching staged content does not report success for invalid stored membership', async context => {
+  const body = links(1);
+  for (const membership of ['null', '[null]', 'malformed', '["node","node"]', '["node-missing"]', JSON.stringify(Array(5001).fill('node'))]) {
+    const view = fixture(context), engine = view.engine();
+    view.sqlite.prepare('UPDATE subscriptions SET content_hash=?,node_ids=?').run(await sha256(body), membership);
+    const before = view.mutations();
+    await engine.enqueue(view.sub(), body);
+    await view.advance();
+    assert.equal((await engine.status()).job?.phase, 'failed');
+    assert.deepEqual(view.observed, ['sync_failed']);
+    assert.equal(view.mutations(), before);
+    assert.equal(view.sub().node_ids, membership);
+  }
+});
+
+test('unchanged staged jobs retry interrupted cleanup without contradicting completed history', async context => {
+  const view = fixture(context), engine = view.engine(), body = links(1);
+  view.sqlite.prepare('UPDATE subscriptions SET content_hash=?').run(await sha256(body));
+  await engine.enqueue(view.sub(), body);
+  const remove = view.storage.delete.bind(view.storage);
+  view.storage.delete = async () => { throw new Error('SYNTHETIC_CLEANUP_FAILURE'); };
+  await assert.rejects(view.advance(), /SYNTHETIC_CLEANUP_FAILURE/);
+  view.storage.delete = remove;
+  await view.advance();
+  const job = (await engine.status()).job!;
+  assert.equal(job.phase, 'complete');
+  assert.equal(job.result?.unchanged, true);
+  const history = await engine.history({ beforeId: null, limit: 10 });
+  assert.deepEqual(history.entries.map(entry => entry.phase), [job.phase]);
+  assert.deepEqual(view.observed, ['unchanged']);
+  assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
 });
 
 test('UTF-8 bodies are chunked below the DO value limit and oversize node pages never publish', async context => {

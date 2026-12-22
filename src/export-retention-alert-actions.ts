@@ -109,9 +109,9 @@ function validIncidentSet(consecutiveFailures: unknown, incidents: unknown): inc
   return !parsed.degraded;
 }
 
-function validRecord(value: unknown): value is ExportRetentionAlertActionRecord {
+function validRecord(value: unknown, nowMs: number): value is ExportRetentionAlertActionRecord {
   if (!isRecord(value) || !exactKeys(value, ['id', 'at', 'operation', 'selection', 'before', 'after']) ||
-      !safeInteger(value.id) || value.id < 1 || !timestamp(value.at) ||
+      !safeInteger(value.id) || value.id < 1 || !timestamp(value.at) || value.at > nowMs ||
       (value.operation !== 'resolve' && value.operation !== 'rollback') || !Array.isArray(value.selection) ||
       value.selection.length > EXPORT_RETENTION_ALERT_ACTION_LIMITS.selection ||
       value.selection.some(selection => !validSelection(selection)) || !isRecord(value.before) || !isRecord(value.after) ||
@@ -129,7 +129,7 @@ export function readExportRetentionAlertActionState(input: unknown, nowMs = Date
   if (!isRecord(input) || !exactKeys(input, ['schema', 'version', 'revision', 'nextId', 'history']) ||
       input.schema !== schema || input.version !== 1 || !nonNegative(input.revision) || !safeInteger(input.nextId) ||
       input.nextId < 1 || !Array.isArray(input.history) || input.history.length > EXPORT_RETENTION_ALERT_ACTION_LIMITS.history ||
-      input.history.some(record => !validRecord(record)) || textEncoder.encode(JSON.stringify(input)).byteLength > EXPORT_RETENTION_ALERT_ACTION_LIMITS.stateBytes) {
+      input.history.some(record => !validRecord(record, nowMs)) || textEncoder.encode(JSON.stringify(input)).byteLength > EXPORT_RETENTION_ALERT_ACTION_LIMITS.stateBytes) {
     return fail();
   }
   const history = input.history as ExportRetentionAlertActionRecord[];

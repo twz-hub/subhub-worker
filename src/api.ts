@@ -230,11 +230,11 @@ async function parsedImport(ctx: Context, allowEmpty = false) {
     url: ctx.data.source_url ? publicURL(ctx.data.source_url).href : '', contentHash: await sha256(text) };
 }
 
-export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSerialized = false): Promise<T> {
-  if (allowSerialized && env.CLOUD?.dataWriteSerialized) return fn();
+export async function withDataLock<T>(env: Env, fn: (leaseToken: string) => Promise<T>, allowSerialized = false): Promise<T> {
+  if (allowSerialized && env.CLOUD?.dataWriteSerialized) return fn('');
   const lease = await acquireLease(env, 'data-write', 180);
   if (!lease) throw new AppSignal('BUSY_DATA_WRITE');
-  try { return await fn(); } finally { await releaseLease(env, 'data-write', lease); }
+  try { return await fn(lease); } finally { await releaseLease(env, 'data-write', lease); }
 }
 
 function previewRequest(plan: (input: unknown) => Record<string, unknown>): Handler {
@@ -2305,7 +2305,7 @@ const routes: Record<string, Handler> = {
     if (Object.keys(ctx.data).length !== 1 || ctx.data.action !== undefined) throw new PublicError('数据保留操作无效');
     if (!ctx.env.CLOUD?.setRetentionPolicy) return fail('数据保留策略需要云端协调器', 503);
     const policy = normalizeRetentionPolicy(ctx.data.policy);
-    ctx.env.CLOUD.setRetentionPolicy(policy);
+    await ctx.env.CLOUD.setRetentionPolicy(policy);
     return ok({ policy, limits: retentionLimits(policy) });
   },
   'GET /api/health/scores': async ctx => {
@@ -2867,6 +2867,13 @@ const routes: Record<string, Handler> = {
     if (selection.searchParams.getAll('preview').length > 1 || (preview !== '0' && preview !== '1')) {
       throw new PublicError('健康告警预览参数无效');
     }
+    if (preview === '0') {
+      const origin = ctx.request.headers.get('Origin');
+      const fetchSite = ctx.request.headers.get('Sec-Fetch-Site');
+      if (origin && origin !== ctx.url.origin || fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        return fail('不允许跨站请求', 403);
+      }
+    }
     selection.searchParams.delete('preview');
     let channelPolicy: ReturnType<typeof readConfiguredAlertChannelPolicy>;
     try { channelPolicy = readConfiguredAlertChannelPolicy(ctx.env.ALERT_CHANNEL_POLICY_JSON); }
@@ -3415,14 +3422,14 @@ const routes: Record<string, Handler> = {
       if (typeof ctx.data.value !== 'string' || ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') return fail('订阅正文与流量头需为文本');
       try {
         return ok(await syncSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null,
-          ctx.data.expectedFingerprint as string | undefined));
+          ctx.data.expectedFingerprint as string | undefined, ctx.dataWriteLeaseToken));
       } catch (error) {
         if (error instanceof SubscriptionSyncPreviewStaleError) return fail(error.message, 409);
         if (error instanceof SubscriptionSyncStateError) return fail(error.message, 503);
         throw error;
       }
     }
-    return ok(await syncSubscription(ctx.env, sub));
+    return ok(await syncSubscription(ctx.env, sub, ctx.dataWriteLeaseToken));
   },
   'POST /api/subs/update': async ctx => {
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first<any>();
@@ -3433,9 +3440,11 @@ const routes: Record<string, Handler> = {
     return ok({ name, url });
   },
   'POST /api/subs/delete': async ctx => {
-    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).run();
-    ctx.env.CLOUD?.forgetSourceSync?.(str(ctx.data.id));
-    ctx.env.CLOUD?.forgetSourceLabels?.(str(ctx.data.id));
+    const sourceId = str(ctx.data.id);
+    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(sourceId).run();
+    await ctx.env.CLOUD?.discardResumableSyncSource?.(sourceId);
+    ctx.env.CLOUD?.forgetSourceSync?.(sourceId);
+    ctx.env.CLOUD?.forgetSourceLabels?.(sourceId);
     return ok();
   },
   'GET /api/settings': async ctx => {
@@ -3955,5 +3964,9 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
-  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx),
+  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, async leaseToken => {
+    const previous = ctx.dataWriteLeaseToken;
+    ctx.dataWriteLeaseToken = leaseToken || undefined;
+    try { return await handler(ctx); } finally { ctx.dataWriteLeaseToken = previous; }
+  },
     key === 'POST /api/subs/sync' || key === 'POST /api/subs/sync/preview' || key === 'POST /api/nodes/import') : handler]));

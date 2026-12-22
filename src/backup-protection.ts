@@ -68,6 +68,7 @@ async function readRegistry(db: D1Database, nowMs = Date.now()): Promise<Protect
     return { revision: Number(stateRows[0].revision), protections: valid };
   } catch (error) {
     if (error instanceof PublicError && error.message.includes('持久状态损坏')) throw error;
+    if (!(error instanceof PublicError)) throw error;
     throw new PublicError('备份保护持久状态损坏，拒绝读取或覆盖');
   }
 }

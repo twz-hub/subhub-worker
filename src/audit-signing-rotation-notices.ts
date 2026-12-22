@@ -271,7 +271,8 @@ export function settleAuditSigningRotationNotice(input: unknown, noticeId: numbe
     throw new PublicError('签名轮换预告投递结果无效');
   }
   const notice = read.state.notices.find(entry => entry.id === noticeId);
-  if (!notice || notice.status !== 'leased' || notice.deliveryToken !== deliveryToken) {
+  if (!notice || notice.status !== 'leased' || notice.deliveryToken !== deliveryToken ||
+      notice.leaseUntil === null || notice.leaseUntil <= nowMs || notice.expiresAt <= nowMs) {
     throw new PublicError('签名轮换预告租约已失效');
   }
   if (!isRecord(outcome) || outcome.delivered === true && !exactKeys(outcome, ['delivered']) ||
