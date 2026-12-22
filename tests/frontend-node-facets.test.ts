@@ -27,6 +27,7 @@ function inventory() {
 
 const sorting = section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗');
 const facets = section('function applyLocalNodeFacet(', "$('#protocolFilter').addEventListener");
+const nodeTest = section('async function requestNodeTest(', 'async function runTestAll() {');
 
 test('protocol, source and quality are intersected and each facet invalidates the cached result', () => {
   const nodes = inventory();
@@ -104,7 +105,7 @@ test('select all and current-list probing use the exact protocol-source-quality 
   const posts: any[] = [];
   let polls = 0;
   runInNewContext([
-    quality, sorting,
+    quality, sorting, nodeTest,
     section("$('#cbAll').addEventListener", "$('#btnClearSelection').addEventListener"),
     section("$('#btnTestVisible').addEventListener", '/* 排序 */'),
   ].join('\n'), {

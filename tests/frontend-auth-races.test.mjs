@@ -41,7 +41,7 @@ function fixture(fetcher) {
   const state = { authMode: 'login' };
   let initCalls = 0;
   const actions = runInNewContext(`(() => {
-    let authEpoch = 0, setupRequired = true, authMaskCalls = 0;
+    let authEpoch = 0, setupRequired = true, authMaskCalls = 0, logoutPending = null;
     function showAuthMask(setup = false) {
       authMaskCalls++;
       authEpoch++;
@@ -50,7 +50,8 @@ function fixture(fetcher) {
     }
     ${section('async function api(path, opts) {', 'let setupRequired = false;')}
     ${section('async function tryLogin() {', "$('#authGo').addEventListener")}
-    return { api, tryLogin, get epoch() { return authEpoch; }, get authMaskCalls() { return authMaskCalls; } };
+    return { api, tryLogin, setLogoutPending(value) { logoutPending = value; },
+      get epoch() { return authEpoch; }, get authMaskCalls() { return authMaskCalls; } };
   })()`, {
     state, $: element, fetch: fetcher, AbortSignal,
     btnBusy() {}, setAuthPasswordVisible() {}, renderAuthMode() {},
@@ -86,4 +87,92 @@ test('an old startup 401 cannot invalidate an in-flight successful setup', async
   assert.equal(view.element('#authMask').hidden, true);
   assert.equal(view.actions.authMaskCalls, 0);
   assert.equal(view.initCalls, 1);
+});
+
+test('login submission stays blocked while logout busy state is active', async () => {
+  let requests = 0;
+  const view = fixture(() => {
+    requests++;
+    throw new Error('login must not start while logout is pending');
+  });
+  view.element('#authGo').disabled = true;
+  await view.actions.tryLogin();
+  assert.equal(requests, 0);
+  assert.equal(view.element('#authGo').disabled, true, 'busy state keeps submit disabled');
+});
+
+test('a delayed logout cannot reload over a newly started session', async () => {
+  const logoutSource = section("$('#topLogout').addEventListener", '\nlet userLoadRequest');
+  const loginSource = section('async function tryLogin()', "\n$('#authGo').addEventListener");
+  let finishLogout;
+  let reloads = 0;
+  let loginRequests = 0;
+  const handlers = new Map();
+  const state = { me: { authenticated: true } };
+  const elements = new Map([
+    ['#authGo', { disabled: false, setAttribute() {}, removeAttribute() {} }],
+    ['#authModeLogin', { disabled: false }], ['#authModeRegister', { disabled: false }],
+    ['#authNotice', { hidden: true, textContent: '' }],
+    ['#authUsername', { value: 'next-account' }], ['#authPassword', { value: 'synthetic-password' }],
+    ['#authConfirmPassword', { value: '' }], ['#authErr', { hidden: true, textContent: '' }],
+  ]);
+  const view = runInNewContext(`(() => {
+    let authEpoch = 0, setupRequired = false, logoutPending = null;
+    ${loginSource}
+    ${logoutSource}
+    return {
+      click: () => handlers.get('click')(),
+      submit: tryLogin,
+      enterNewSession: () => { authEpoch++; state.me.authenticated = true; },
+    };
+  })()`, {
+    state,
+    $: selector => selector === '#topLogout' ? {
+      addEventListener(type, handler) { handlers.set(type, handler); },
+    } : elements.get(selector),
+    handlers,
+    btnBusy(button, busy) { button.disabled = busy; },
+    post: () => new Promise((resolve, reject) => { finishLogout = { resolve, reject }; }),
+    showAuthMask: () => { state.me.authenticated = false; },
+    stopCheckPolling() {},
+    location: { reload() { reloads++; } },
+    fetch: () => { loginRequests++; return Promise.reject(new Error('unexpected login')); },
+    AbortSignal: { timeout() { return {}; } },
+  });
+
+  const pending = view.click();
+  await view.submit();
+  assert.equal(loginRequests, 0, 'the login guard must not submit during logout');
+  view.enterNewSession();
+  finishLogout.resolve({ ok: true });
+  await pending;
+  assert.equal(reloads, 0);
+
+  const failedHandlers = new Map();
+  const failedState = { me: { authenticated: true } };
+  const failed = runInNewContext(`(() => {
+    let authEpoch = 0, setupRequired = false, logoutPending = null;
+    ${loginSource}
+    ${logoutSource}
+    return { click: () => handlers.get('click')(), submit: tryLogin };
+  })()`, {
+    state: failedState,
+    $: selector => selector === '#topLogout' ? {
+      addEventListener(type, handler) { failedHandlers.set(type, handler); },
+    } : elements.get(selector),
+    handlers: failedHandlers,
+    btnBusy(button, busy) { button.disabled = busy; },
+    post: () => new Promise((resolve, reject) => { failedLogout = { resolve, reject }; }),
+    showAuthMask: () => { failedState.me.authenticated = false; },
+    stopCheckPolling() {}, location: { reload() { reloads++; } },
+    fetch: () => Promise.reject(new Error('unexpected login')), AbortSignal: { timeout() { return {}; } },
+  });
+  let failedLogout;
+  elements.get('#authGo').disabled = false;
+  const failedPending = failed.click();
+  assert.equal(elements.get('#authGo').disabled, true);
+  failedLogout.reject(new Error('network down'));
+  await failedPending;
+  assert.equal(elements.get('#authGo').disabled, false);
+  assert.match(elements.get('#authNotice').textContent, /退出请求未完成/);
 });

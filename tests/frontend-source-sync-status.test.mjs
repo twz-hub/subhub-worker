@@ -324,7 +324,37 @@ test('the SLA preview has a separate explicit lazy-load action and mounts into t
   assert.equal(mounting[0].value, view.panelDependencies);
   assert.equal(mounting[1].target.id, 'sourceSyncStatusPreviewMount');
   assert.equal(mounting[1].target.children[0].focused, true);
-  assert.equal(button.parentNode, null);
+  assert.equal(button.hidden, true);
+  assert.equal(button.parentNode, view.root.children.at(-1));
+});
+
+test('loaded SLA preview restores its lazy-load action after role loss and reauthentication', async () => {
+  const view = fixture();
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  const status = view.nodes.find(node => node.id === 'sourceSyncStatusPreviewStatus');
+  assert.equal(await button.click(), true);
+  assert.equal(button.hidden, true);
+  assert.equal(status.hidden, true);
+
+  view.changeRole(false);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /管理员登录/);
+
+  view.changeRole(true);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, false);
+  assert.match(status.textContent, /手动预演/);
+
+  view.setAuth(false);
+  view.panel.clear();
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, true);
+  view.setAuth(true, 9);
+  view.panel.update([]);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, false);
+  assert.match(status.textContent, /手动预演/);
 });
 
 test('failed preview asset loads remain retryable and do not leak error details', async () => {

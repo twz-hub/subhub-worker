@@ -273,10 +273,8 @@
       if (transferFocus && document.activeElement === previewButton) {
         previewHost.querySelector?.('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')?.focus?.({ preventScroll: true });
       }
-      previewButton.remove();
-      previewMessage.remove();
-      previewButton = null;
-      previewMessage = null;
+      previewButton.hidden = true;
+      previewMessage.hidden = true;
       return true;
     } catch {
       if (token === previewRequest && authorized()) {
@@ -344,12 +342,16 @@
     }
     if (pollMessage) pollMessage.textContent = '自动更新已停止，等待读取当前会话的来源。';
     if (previewButton) {
+      previewButton.hidden = false;
       previewButton.disabled = !authorized();
       previewButton.setAttribute('aria-busy', 'false');
     }
-    if (previewMessage) previewMessage.textContent = authorized()
-      ? '手动预演不保存门槛、不触发来源同步；点击后才加载工具。'
-      : '需要管理员登录以加载同步证据门槛预演台。';
+    if (previewMessage) {
+      previewMessage.hidden = false;
+      previewMessage.textContent = authorized()
+        ? '手动预演不保存门槛、不触发来源同步；点击后才加载工具。'
+        : '需要管理员登录以加载同步证据门槛预演台。';
+    }
   }
 
   function mount(parent, before = null) {

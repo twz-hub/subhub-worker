@@ -44,6 +44,9 @@ function fixture(pauseSummary = false) {
   const element = (selector: string) => {
     if (!elements.has(selector)) elements.set(selector, {
       value: '', hidden: true, disabled: false, textContent: '', innerHTML: '',
+      id: selector.slice(1), attributes: new Map<string, string>(),
+      setAttribute(name: string, value: string) { this.attributes.set(name, value); },
+      removeAttribute(name: string) { this.attributes.delete(name); },
       addEventListener(type: string, handler: any) { handlers.set(selector + ':' + type, handler); },
     });
     return elements.get(selector);
@@ -56,6 +59,7 @@ function fixture(pauseSummary = false) {
   const dialogs: Array<ReturnType<typeof deferred<any>>> = [];
   const summaryWait = deferred<void>();
   const messages: string[] = [], effects: string[] = [], renders: any[] = [];
+  let rowButton: any = null;
   let timer = 0;
   const timers = new Map<number, { handler: () => Promise<void>; delay: number }>();
   const actions = runInNewContext(`(() => {
@@ -70,6 +74,7 @@ function fixture(pauseSummary = false) {
     ${section("$('#detailTogglePin').addEventListener", "\n$('#detailClose').addEventListener")}
     ${section("$('#btnTestSelected').addEventListener", '/* 排序 */')}
     ${section("$('#btnWipe').addEventListener", '/* 备份恢复 */')}
+    ${section('async function requestNodeTest(', 'async function runTestAll() {')}
     ${section('async function runTestAll() {', '/* ---------------- 导入 ---------------- */')}
     return { api, expire: showAuthMask, runTestAll, ensureCheckPolling, pollChecks,
       setDetail(id) { detailNodeId = id; detailRequest++; }, closeDetail,
@@ -80,11 +85,16 @@ function fixture(pauseSummary = false) {
     isAdmin: () => state.me.authenticated && state.me.role === 'admin',
     confirmModal: () => { const pending = deferred<boolean>(); dialogs.push(pending); return pending.promise; },
     promptModal: () => { const pending = deferred<string | null>(); dialogs.push(pending); return pending.promise; },
-    btnBusy: (button: any, busy: boolean) => { button.disabled = busy; },
+    btnBusy: (button: any, busy: boolean) => {
+      button.disabled = busy;
+      if (busy) button.setAttribute?.('aria-busy', 'true');
+      else button.removeAttribute?.('aria-busy');
+    },
     toast: (message: string) => messages.push(message),
     loadNodes: async () => { effects.push('nodes'); }, loadCountries: () => effects.push('countries'),
     refreshSummary: async () => { effects.push('summary'); if (pauseSummary) await summaryWait.promise; },
     refreshPreview: () => effects.push('preview'),
+    startCheckPolling: () => { effects.push('poll'); state.runtime = { ...(state.runtime || {}), checking: true }; },
     renderRuntime: (runtime: any) => { renders.push(runtime); state.runtime = runtime; },
     sortedNodes: () => state.nodes,
     setTimeout(handler: () => Promise<void>, delay: number) { timers.set(++timer, { handler, delay }); return timer; },
@@ -99,14 +109,21 @@ function fixture(pauseSummary = false) {
       timers.delete(next[0]);
       return next[1].handler();
     },
-    click(selector: string) { return handlers.get(selector + ':click')!(); },
+    click(selector: string) { return handlers.get(selector + ':click')!({ currentTarget: element(selector) }); },
     row(kind: 'rename' | 'delete' | 'toggle' | 'test') {
       const attribute = { rename: 'rename', delete: 'del', toggle: 'toggle', test: 'test' }[kind];
-      const button = { dataset: { [attribute]: 'node-a' }, disabled: false };
+      const button = rowButton = { dataset: { [attribute]: 'node-a' }, disabled: false,
+        attributes: new Map<string, string>(), setAttribute(name: string, value: string) { this.attributes.set(name, value); },
+        removeAttribute(name: string) { this.attributes.delete(name); } };
+      return this.clickRow(kind, button);
+    },
+    clickRow(kind: 'rename' | 'delete' | 'toggle' | 'test', button = rowButton) {
+      const attribute = { rename: 'rename', delete: 'del', toggle: 'toggle', test: 'test' }[kind];
       return handlers.get('#nodeList:click')!({ target: {
         closest: (query: string) => query === `[data-${attribute}]` ? button : null,
       } });
     },
+    get rowButton() { return rowButton; },
     enterSession() {
       actions.expire();
       state.me = { id: 'admin-b', authenticated: true, role: 'admin' };
@@ -144,6 +161,71 @@ test('bulk deletion posts the captured confirmed selection instead of a later se
   assert.deepEqual(ids, ['node-a']);
   assert.deepEqual([...view.state.selected], ['different-node'], 'a later selection is preserved');
 });
+
+test('single-node probing suppresses duplicate clicks and unlocks after a current failure', async () => {
+  const view = fixture();
+  const pending = view.row('test');
+  const button = view.rowButton;
+  const duplicate = view.clickRow('test', button);
+  await flush();
+  assert.equal(view.requests.length, 1);
+  assert.equal(button.disabled, true);
+  assert.equal(button.attributes.get('aria-busy'), 'true');
+  view.requests[0].complete(response(500, { error: 'probe failed' }));
+  await Promise.all([pending, duplicate]);
+  assert.equal(button.disabled, false);
+  assert.equal(button.attributes.has('aria-busy'), false);
+  assert.deepEqual(view.messages, ['probe failed']);
+});
+
+test('single-node probing clears request busy after success but stays disabled during polling', async () => {
+  const view = fixture();
+  const pending = view.row('test');
+  const button = view.rowButton;
+  await flush();
+  view.requests[0].complete(response(200, { ok: true }));
+  await pending;
+  assert.equal(view.requests.length, 1);
+  assert.equal(button.disabled, true);
+  assert.equal(button.attributes.has('aria-busy'), false);
+  assert.equal(view.state.runtime?.checking, true);
+  assert.deepEqual(view.messages, ['测活任务已开始，正在检测节点…']);
+  await view.clickRow('test', button);
+  assert.equal(view.requests.length, 1);
+});
+
+for (const selector of ['#btnTestSelected', '#btnTestVisible', '#btnTestAll', '#btnQuickTest']) {
+  test(`${selector} suppresses duplicate probe submissions while the request is pending`, async () => {
+    const view = fixture();
+    const first = view.click(selector);
+    const duplicate = view.click(selector);
+    await flush();
+    if (selector === '#btnTestSelected') {
+      assert.equal(view.dialogs.length, 1);
+      view.dialogs[0].resolve(true);
+      await flush();
+    }
+    assert.equal(view.requests.length, 1);
+    assert.equal(view.state.nodeTestEpoch, 0);
+    view.requests[0].complete(response(500, { error: 'probe failed' }));
+    await Promise.all([first, duplicate]);
+    assert.equal(view.requests.length, 1);
+    assert.equal(view.state.nodeTestEpoch, null);
+    assert.deepEqual(view.messages, ['probe failed']);
+    const retry = view.click(selector);
+    await flush();
+    if (selector === '#btnTestSelected') {
+      assert.equal(view.dialogs.length, 2);
+      view.dialogs[1].resolve(true);
+      await flush();
+    }
+    assert.equal(view.requests.length, 2);
+    view.requests[1].complete(response(500, { error: 'probe failed again' }));
+    await retry;
+    assert.equal(view.state.nodeTestEpoch, null);
+    assert.deepEqual(view.messages, ['probe failed', 'probe failed again']);
+  });
+}
 
 for (const kind of ['rename', 'delete', 'toggle', 'test', 'selected-test', 'visible-test', 'all-test', 'pin', 'clear', 'wipe'] as const) {
   test(`${kind} completion cannot mutate another session after concurrent 401 cleanup`, async () => {

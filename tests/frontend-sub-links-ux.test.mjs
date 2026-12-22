@@ -80,6 +80,7 @@ test('link selection, local QR and guides work without extra reads and clear rem
   const view = fixture();
   view.api.update([{ id: 'one', remark: '<unsafe>', token: 'private-one' }, { id: 'two', token: 'private-two' }]);
   const [, picker, formats, urlBox, actions, status, qr, guide] = view.root.children;
+  assert.equal(urlBox.tabIndex, 0);
   assert.match(urlBox.textContent, /private-one/);
   formats.children[1].click();
   assert.match(urlBox.textContent, /target=singbox/);
@@ -98,6 +99,16 @@ test('link selection, local QR and guides work without extra reads and clear rem
   view.api.clear();
   assert.doesNotMatch(view.root.textContent + qr.innerHTML, /private-one|private-two/);
   assert.equal(qr.hidden, true);
+});
+
+test('empty token state keeps the guidance text out of the tab order', () => {
+  const view = fixture();
+  view.api.update([]);
+  const urlBox = view.root.children[3];
+  assert.equal(urlBox.tabIndex, -1);
+  assert.match(urlBox.textContent, /请先在上方生成一个订阅密钥/);
+  view.api.update([{ id: 'one', token: 'private-one' }]);
+  assert.equal(urlBox.tabIndex, 0);
 });
 
 test('late clipboard feedback cannot cross session or selected token changes', async () => {

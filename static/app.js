@@ -35,7 +35,6 @@ let cancelActiveModal = null;
 let cancelImportPreview = null;
 
 
-/* ---------------- 基础工具 ---------------- */
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g,
     c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -66,7 +65,7 @@ async function api(path, opts) {
       ? '请求超时（30 秒）' : ('网络错误：' + e.message));
   }
   let data = null;
-  try { data = await resp.json(); } catch (e) { /* 非 JSON（如反代错误页） */ }
+  try { data = await resp.json(); } catch (e) { }
   if (epoch !== authEpoch) throw new Error('登录状态已变更，请重试');
   if (data === null || typeof data !== 'object') {
     // 200 但非 JSON：绝不能当作成功继续传播 undefined
@@ -827,7 +826,6 @@ $('#btnRegionBreakdown').addEventListener('click', () => {
 });
 
 
-/* ---------------- 总览 ---------------- */
 let summaryRequest = null;
 let summaryFetchedAt = 0;
 async function refreshSummary(showError) {
@@ -910,7 +908,6 @@ function renderSummary(d) {
   globalThis.SubHubPanelOnboarding?.update();
 }
 
-/* 总览：订阅流量聚合卡（后端 summary.traffic） */
 function renderTraffic(t) {
   const box = $('#trafficList');
   const hint = $('#trafficHint');
@@ -936,7 +933,6 @@ function renderTraffic(t) {
     '</div>' + rows;
 }
 
-/* 状态筛选 chips 显示全局计数 */
 function renderChips(d) {
   const counts = { '': d.total, alive: d.alive, dead: d.dead, unknown: d.unknown };
   const labels = { '': '全部', alive: '存活', dead: '失效', unknown: '未检测' };
@@ -1147,7 +1143,7 @@ async function loadCountries() {
     }
     sel.value = cur;
     globalThis.SubHubI18n?.apply(sel);
-  } catch (e) { /* ignore */ }
+  } catch (e) { }
 }
 
 
@@ -1690,11 +1686,7 @@ $('#nodeList').addEventListener('click', async e => {
   const testBtn = e.target.closest('[data-test]');
   if (testBtn) {
     if (!current() || testBtn.disabled) return;
-    try {
-      await post('/api/nodes/test', { ids: [testBtn.dataset.test] });
-      if (!current()) return;
-      startCheckPolling();
-    } catch (err) { if (current()) toast(err.message, 'err'); }
+    await requestNodeTest([testBtn.dataset.test], testBtn);
     return;
   }
   const renameBtn = e.target.closest('[data-rename]');
@@ -1771,7 +1763,6 @@ $('#btnClearSelection').addEventListener('click', () => {
   updateBatchBar();
 });
 
-/* 筛选 */
 $('#nodeSearch').addEventListener('input', debounce(() => {
   const q = $('#nodeSearch').value.trim();
   if (q !== state.filters.q) applyNodeFilters({ q });
@@ -1865,17 +1856,10 @@ $('#btnTestSelected').addEventListener('click', async () => {
   if (!isAdmin()) return;
   const ids = globalThis.SubHubNodeBatch?.selectedIds?.() || Array.from(state.selected);
   if (!ids.length) return;
-  const epoch = authEpoch;
-  const current = () => epoch === authEpoch && isAdmin();
-  const confirmed = globalThis.SubHubNodeBatch?.confirmAction
-    ? await globalThis.SubHubNodeBatch.confirmAction('test', ids)
-    : await confirmModal('批量测活预览', '将为选中的 ' + ids.length + ' 个节点创建测活任务并消耗测活额度；任务可能分批执行。', '加入测活队列');
-  if (!confirmed || !current()) return;
-  try {
-    await post('/api/nodes/test', { ids });
-    if (!current()) return;
-    startCheckPolling();
-  } catch (err) { if (current()) toast(err.message, 'err'); }
+  const confirm = () => globalThis.SubHubNodeBatch?.confirmAction
+    ? globalThis.SubHubNodeBatch.confirmAction('test', ids)
+    : confirmModal('批量测活预览', '将为选中的 ' + ids.length + ' 个节点创建测活任务并消耗测活额度；任务可能分批执行。', '加入测活队列');
+  await requestNodeTest(ids, null, confirm);
 });
 
 $('#btnPinSelected').addEventListener('click', async () => {
@@ -1932,15 +1916,9 @@ $('#btnClearAll').addEventListener('click', clearAllNodes);
 
 $('#btnTestVisible').addEventListener('click', async () => {
   if (!isAdmin()) return;
-  const epoch = authEpoch;
-  const current = () => epoch === authEpoch && isAdmin();
   const nodes = sortedNodes();
   if (!nodes.length) { toast('当前列表没有节点', 'warn'); return; }
-  try {
-    await post('/api/nodes/test', { ids: nodes.map(n => n.id) });
-    if (!current()) return;
-    startCheckPolling();
-  } catch (err) { if (current()) toast(err.message, 'err'); }
+  await requestNodeTest(nodes.map(n => n.id));
 });
 
 /* 排序 */
@@ -1997,7 +1975,7 @@ $('#importUrlForm').addEventListener('submit', async e => {
     try {
       const host = new URL(url).hostname.replace(/^www\./, '');
       if (host) $('#subName').value = host;
-    } catch (e) { /* Non-URL text is handled by the server parser. */ }
+    } catch (e) { }
   }
   btnBusy(btn, true, '抓取中…');
   try {
@@ -2026,15 +2004,24 @@ function debounce(fn, ms) {
 
 
 /* ---------------- 测活 ---------------- */
-async function runTestAll() {
-  if (!isAdmin()) return;
-  const epoch = authEpoch;
-  const current = () => epoch === authEpoch && isAdmin();
+async function requestNodeTest(ids, button, confirm) {
+  if (!isAdmin() || state.runtime?.checking || state.nodeTestEpoch === authEpoch) return;
+  const epoch = state.nodeTestEpoch = authEpoch, current = () => epoch === authEpoch && isAdmin();
+  if (button) btnBusy(button, true, '测活中…');
   try {
-    await post('/api/nodes/test', {});
-    if (!current()) return;
-    startCheckPolling();
+    if (confirm && !await confirm() || !current()) return;
+    await post('/api/nodes/test', ids && { ids });
+    if (current()) startCheckPolling();
   } catch (err) { if (current()) toast(err.message, 'err'); }
+  finally {
+    if (state.nodeTestEpoch !== epoch) return;
+    state.nodeTestEpoch = null;
+    if (button && current()) { btnBusy(button, false); button.disabled = !!state.runtime?.checking; }
+  }
+}
+
+async function runTestAll() {
+  return requestNodeTest();
 }
 
 $('#btnQuickTest').addEventListener('click', runTestAll);
@@ -2099,10 +2086,7 @@ function startCheckPolling() {
   ensureCheckPolling();
 }
 
-
-
 /* ---------------- 导入 ---------------- */
-/* ---------------- 导入前预览 ---------------- */
 let importPreviewOpen = false;
 let importPreviewOwner = null;
 function importCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
@@ -2866,7 +2850,7 @@ async function loadTokens() {
     if (requestId !== tokenLoadRequest || epoch !== authEpoch || !isAdmin()) return;
     state.tokens = d.tokens;
     renderTokens();
-  } catch (e) { /* ignore */ }
+  } catch (e) { }
 }
 
 function renderTokens() {
@@ -3219,7 +3203,6 @@ $('#restoreFile').addEventListener('change', async e => {
 
 
 /* ---------------- 全局轮询 ---------------- */
-/* 主题切换 */
 function applyTheme() {
   if (globalThis.SubHubPanelPreferences) {
     globalThis.SubHubPanelPreferences.applyTheme();
@@ -3299,7 +3282,6 @@ document.addEventListener('visibilitychange', () => {
 });
 
 
-/* ---------------- 角色 / 用户管理 ---------------- */
 function isAdmin() { return state.me.authenticated && state.me.role === 'admin'; }
 
 async function loadMe() {
@@ -3408,11 +3390,20 @@ function applyRole() {
 }
 
 $('#topLogout').addEventListener('click', async () => {
+  if ($('#authGo').disabled) return;
   stopCheckPolling();
-  const logout = post('/api/logout', {});
   showAuthMask();
-  try { await logout; } catch (e) { /* ignore */ }
-  location.reload();
+  const logoutEpoch = authEpoch;
+  btnBusy($('#authGo'), true, '正在退出…');
+  try {
+    await post('/api/logout', {});
+    if (logoutEpoch === authEpoch && !state.me.authenticated) location.reload();
+  } catch {
+    if (logoutEpoch !== authEpoch || state.me.authenticated) return;
+    btnBusy($('#authGo'), false);
+    $('#authNotice').hidden = false;
+    $('#authNotice').textContent = '退出请求未完成；确认网络后可重新登录。';
+  }
 });
 
 let userLoadRequest = 0;
@@ -3437,7 +3428,7 @@ async function loadUsers() {
       ' · <button class="link-btn link-btn-danger" data-deluser="' + esc(u.id) + '">删除</button>' +
       '</span></div>'
     ).join('');
-  } catch (e) { /* 普通用户 403，忽略 */ }
+  } catch (e) { }
 }
 
 $('#btnCreateUser').addEventListener('click', async () => {

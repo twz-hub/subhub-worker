@@ -27,6 +27,7 @@ function inventory() {
 }
 
 const sorting = section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗');
+const nodeTest = section('async function requestNodeTest(', 'async function runTestAll() {');
 
 test('quality badges expose the displayed score to assistive technology and distinguish zero from unrated', () => {
   const render = runInNewContext([quality, sorting, section('function renderNodeRow(n)', 'function renderNodeRows(nodes)'), 'renderNodeRow'].join('\n'), {
@@ -152,7 +153,7 @@ test('select all and current-list checks only target the visible quality grade',
   const writes: Array<{ path: string; payload: { ids: string[] } }> = [];
   let polls = 0;
   runInNewContext([
-    quality, sorting,
+    quality, sorting, nodeTest,
     section("$('#cbAll').addEventListener", "$('#btnClearSelection').addEventListener"),
     section("$('#btnTestVisible').addEventListener", '/* 排序 */'),
   ].join('\n'), {
