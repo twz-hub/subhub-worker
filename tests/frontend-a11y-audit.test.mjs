@@ -55,6 +55,7 @@ test('static keyboard order avoids positive tabindex and icon-only buttons have 
     assert.ok(/\baria-label=|\btitle=/.test(attributes) || visibleText, `button requires an accessible name: ${match[0].slice(0, 120)}`);
   }
   assert.match(css, /:where\(a\[href\], button, input, select, textarea, summary, \[tabindex\]\):focus-visible\s*\{[^}]*outline:/);
+  assert.match(css, /\.card-foot > label\.btn:has\(> #restoreFile:focus-visible\)\s*\{[^}]*outline:/);
 });
 
 test('static tabs and tab panels have reciprocal accessible relationships', () => {

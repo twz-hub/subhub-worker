@@ -147,7 +147,7 @@
             : key === 'group' ? value.trim().length > 0
               : key === 'score' ? ['excellent', 'good', 'fair', 'poor', 'unknown'].includes(value)
                 : key === 'fresh' ? ['recent', 'stale', 'missing'].includes(value)
-                  : /^(?:[<>]=?|[0-9]{1,5}(?:-[0-9]{1,5})?)$/.test(value);
+                  : /^(?:[<>]=?[0-9]{1,5}|[0-9]{1,5}(?:-[0-9]{1,5})?)$/.test(value);
         if (!valid) return { error: label('无效的 ' + key + ' 筛选值。', 'Invalid ' + key + ' filter value.') };
         if (filters[key] && filters[key] !== value) return { error: label('同一筛选条件只能指定一个值。', 'Use only one value per filter.') };
         if (key === 'latency') {
@@ -180,8 +180,8 @@
       if ((scored?.grade || 'unknown') !== filters.score) return -1;
     }
     if (filters.latency) {
-      const latency = Number(node.latency_ms), rule = filters.latency;
-      if (!Number.isFinite(latency)) return -1;
+      const latency = node.latency_ms, rule = filters.latency;
+      if (typeof latency !== 'number' || !Number.isFinite(latency) || latency < 0) return -1;
       if (rule.operator === 'lt' && !(latency < rule.value)) return -1;
       if (rule.operator === 'lte' && !(latency <= rule.value)) return -1;
       if (rule.operator === 'gt' && !(latency > rule.value)) return -1;

@@ -474,22 +474,26 @@
       }
       captureButton.disabled = !canCapture;
       if (focusHistoryAfterRender) {
+        const restoreFocus = focusHistoryAfterRender;
         focusHistoryAfterRender = false;
         const focusTarget = canCapture ? captureButton : clearButton.hidden ? heading : clearButton;
         if (focusTarget === heading) heading.setAttribute('tabindex', '-1');
-        focusTarget.focus?.();
+        const active = document.activeElement;
+        const focusReleased = !active || active === document.body || active === document.documentElement || active.isConnected === false;
+        if (restoreFocus && focusReleased) focusTarget.focus?.({ preventScroll: true });
       }
     }
 
     captureButton.addEventListener('click', async () => {
       const action = ++actionVersion;
+      const restoreFocus = document.activeElement === captureButton;
       captureButton.disabled = true;
       status.textContent = statusText('reading');
       const result = await capture();
       if (!stillOwnsHistory(version, authOwner) || action !== actionVersion) return;
       if (result.saved) {
         status.textContent = statusText('saved');
-        focusHistoryAfterRender = true;
+        focusHistoryAfterRender = restoreFocus;
         update();
       } else {
         status.textContent = statusText(result.state === 'no-valid-samples' ? 'noValid' : result.state === 'duplicate' ? 'duplicate' :
@@ -500,6 +504,7 @@
     });
 
     clearButton.addEventListener('click', async () => {
+      const restoreFocus = document.activeElement === clearButton;
       const confirmClear = dependencies.confirm || globalThis.confirm;
       if (typeof confirmClear === 'function' && !confirmClear(text('清除当前账号在此浏览器保存的订阅流量历史？', 'Clear this account’s subscription traffic history from this browser?'))) return;
       const action = ++actionVersion;
@@ -509,7 +514,7 @@
       if (action !== actionVersion) { clearButton.disabled = false; return; }
       if (result.cleared) {
         status.textContent = text('已清除本账号的本机历史。', 'This account’s local history was cleared.');
-        focusHistoryAfterRender = true;
+        focusHistoryAfterRender = restoreFocus;
         update();
       } else {
         status.textContent = statusText(result.state === 'unavailable' ? 'unavailable' : result.state);

@@ -1481,6 +1481,7 @@
     }
     const token = ++requestVersion;
     const owner = epoch();
+    const restoreFocus = document.activeElement === previewButton;
     pending = true;
     preview = null;
     previewPage = 0;
@@ -1515,7 +1516,9 @@
         refreshButton.disabled = !authorized();
         setPolicyInputsDisabled(!authorized());
         previewButton.setAttribute('aria-busy', 'false');
-        previewButton.focus?.({ preventScroll: true });
+        const active = document.activeElement;
+        const focusReleased = !active || active === document.body || active === document.documentElement || active.isConnected === false;
+        if (restoreFocus && authorized() && !previewButton.disabled && focusReleased) previewButton.focus?.({ preventScroll: true });
       }
     }
   }

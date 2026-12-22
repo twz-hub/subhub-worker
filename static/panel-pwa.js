@@ -23,6 +23,7 @@
   async function operate(enable) {
     if (!authorized() || owner !== dependencies.epoch?.() || busy || !supported()) return false;
     const captured = owner, version = revision;
+    const restoreFocus = root.contains?.(document.activeElement) && document.activeElement?.dataset?.pwaAction === (enable ? 'enable' : 'disable');
     busy = true; message = text('正在处理…', 'Working…'); render();
     try {
       const registration = await navigator.serviceWorker.getRegistration('/');
@@ -49,10 +50,14 @@
         : text('未能完成。请检查网络、浏览器站点权限后重试；不会重放管理操作。', 'Could not finish. Check your connection and site permissions, then retry. Management actions are never replayed.');
       return false;
     } finally {
-      if (current(captured, version)) { busy = false; render(); }
+      if (current(captured, version)) {
+        const active = document.activeElement;
+        const focusReleased = !active || active === document.body || active === document.documentElement || active.isConnected === false;
+        busy = false; render(restoreFocus && focusReleased ? enable : undefined);
+      }
     }
   }
-  function render() {
+  function render(focusAction) {
     if (!root) return;
     if (!authorized() || owner !== dependencies.epoch?.()) { clear(); return; }
     root.replaceChildren(); root.hidden = false;
@@ -62,13 +67,17 @@
     root.appendChild(create('p', text('启用仅安装本地离线服务，不保证浏览器支持应用安装；无需接管当前页面，重新打开后生效。', 'Enabling installs an offline service only; app installation depends on your browser. It does not take over this page; reopen to activate.')));
     const actions = create('div'); actions.className = 'panel-pwa-actions';
     const captured = owner, version = revision;
+    let focusTarget;
     for (const [enable, label] of [[true, text('启用离线说明', 'Enable offline help')], [false, text('停用并清理缓存', 'Disable and clear cache')]]) {
       const button = create('button', label); button.type = 'button'; button.className = 'btn btn-ghost'; button.disabled = busy || !supported();
+      button.dataset.pwaAction = enable ? 'enable' : 'disable';
+      if (focusAction === enable) focusTarget = button;
       button.addEventListener('click', () => { if (current(captured, version)) void operate(enable); }); actions.appendChild(button);
     }
     root.appendChild(actions);
     const status = create('p', supported() ? message : text('此环境不支持安全离线服务。请保持联网使用面板。', 'Secure offline services are unavailable here. Keep the panel online.'));
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true'); root.appendChild(status);
+    if (!focusTarget?.disabled) focusTarget?.focus?.({ preventScroll: true });
   }
   function update() {
     if (!authorized()) { clear(); return; }

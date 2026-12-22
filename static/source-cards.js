@@ -98,6 +98,14 @@
   const BULK_HISTORY_SCHEMA = 'subhub.report-template-bulk-history.v1';
   const BULK_HISTORY_LIMIT = 10;
   const BULK_HISTORY_SIZE = 24 * 1024;
+
+  function restoreClipboardFocus(trigger, target, shouldRestore) {
+    if (!shouldRestore) return;
+    const active = document.activeElement;
+    if (active && active !== trigger && active !== document.body && active !== document.documentElement && active.isConnected !== false) return;
+    target.focus();
+    target.select?.();
+  }
   const UNDO_STATS_SCHEMA = 'subhub.report-template-undo-stats.v1';
   const UNDO_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-undo-export-history.v3';
   const UNDO_EXPORT_TREND_SCHEMA = 'subhub.report-template-undo-export-trend.v3';
@@ -3383,13 +3391,14 @@
     preferenceSyncCopy.addEventListener('click', async () => {
       const code = preferenceSyncOutput.value;
       if (!canEdit(preferenceSyncCopy) || !code || code !== reminderSettingsCode(draft)) return;
+      const restoreFocus = !document.activeElement || document.activeElement === preferenceSyncCopy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
         await globalThis.navigator.clipboard.writeText(code);
         if (canEdit(preferenceSyncCopy) && preferenceSyncOutput.value === code) preferenceSyncStatus.textContent = '已复制同步码。复制不会保存或发送偏好。';
       } catch {
         if (!canEdit(preferenceSyncCopy) || preferenceSyncOutput.value !== code) return;
-        preferenceSyncOutput.focus();
-        preferenceSyncOutput.select?.();
+        restoreClipboardFocus(preferenceSyncCopy, preferenceSyncOutput, restoreFocus);
         preferenceSyncStatus.textContent = '剪贴板不可用，请手动复制已选中的同步码。';
       }
     });
@@ -4163,13 +4172,14 @@
     copy.addEventListener('click', async () => {
       if (!ready(copy) || !outgoing || output.value !== outgoing || !unchanged()) return;
       const request = ++sequence;
+      const restoreFocus = !document.activeElement || document.activeElement === copy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
         await globalThis.navigator.clipboard.writeText(outgoing);
         if (request === sequence && ready(copy)) status.textContent = '已复制筛选预设分享码。';
       } catch {
         if (request !== sequence || !ready(copy)) return;
-        output.focus();
-        output.select?.();
+        restoreClipboardFocus(copy, output, restoreFocus);
         status.textContent = '剪贴板不可用，请手动复制已选中的分享码。';
       }
     });
@@ -5498,13 +5508,14 @@
       if (!ready(shareBundleCopy) || !shareBundleCode || shareBundleOutput.value !== shareBundleCode || !unchanged()) return;
       const code = shareBundleCode;
       const currentCopy = () => ready(shareBundleCopy) && shareBundleCode === code && shareBundleOutput.value === code;
+      const restoreFocus = !document.activeElement || document.activeElement === shareBundleCopy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
         await globalThis.navigator.clipboard.writeText(code);
         if (currentCopy()) transferStatus.textContent = '已复制多预设分享码；接收方仍需预览并确认导入。';
       } catch {
         if (!currentCopy()) return;
-        shareBundleOutput.focus();
-        shareBundleOutput.select?.();
+        restoreClipboardFocus(shareBundleCopy, shareBundleOutput, restoreFocus);
         transferStatus.textContent = '剪贴板不可用，请手动复制已选中的多预设分享码。';
       }
     });
@@ -5939,7 +5950,7 @@
         }
         const entry = selected();
         if (kind.startsWith('library-') && !entry) return;
-        callback(entry);
+        callback(entry, button);
       });
       return button;
     };
@@ -5947,7 +5958,7 @@
       apply(entry.template);
       status.textContent = `已应用“${entry.name}”，报告已按当前快照重新计算。`;
     });
-    const share = action('library-copy', '复制所选模板码', entry => copy(entry.template));
+    const share = action('library-copy', '复制所选模板码', (entry, button) => copy(entry.template, button));
     const favorite = action('library-favorite', '', entry => {
       const updated = { name: entry.name, template: entry.template };
       if (!entry.favorite) updated.favorite = true;
@@ -8143,6 +8154,8 @@
     const copy = makeButton('copy', '复制所选分享码', async () => {
       const entry = selected();
       if (!ready(copy) || !entry || entry.inactive || !unchangedSnapshot()) return;
+      const restoreFocus = !document.activeElement || document.activeElement === copy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       const age = shareRegistryAgeDays(entry);
       if (age !== null && age >= REPORT_SHARE_AGE_NOTICE_DAYS && pendingOldShareAction !== `copy:${entry.name}`) {
         pendingOldShareAction = `copy:${entry.name}`;
@@ -8158,8 +8171,7 @@
         }
       } catch {
         if (!ready(copy) || selected() !== entry) return;
-        codeView.focus();
-        codeView.select?.();
+        restoreClipboardFocus(copy, codeView, restoreFocus);
         status.textContent = '剪贴板不可用，请手动复制已选中的分享码。';
       }
     });
@@ -14581,6 +14593,8 @@
           trendPresetShareOutput.value !== trendPresetShareCode) return;
       const code = trendPresetShareCode;
       const currentCopy = () => ready(trendPresetShareCopy) && trendPresetShareCode === code && trendPresetShareOutput.value === code;
+      const restoreFocus = !document.activeElement || document.activeElement === trendPresetShareCopy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
         await globalThis.navigator.clipboard.writeText(code);
         if (currentCopy()) {
@@ -14588,8 +14602,7 @@
         }
       } catch {
         if (!currentCopy()) return;
-        trendPresetShareOutput.focus();
-        trendPresetShareOutput.select?.();
+        restoreClipboardFocus(trendPresetShareCopy, trendPresetShareOutput, restoreFocus);
         trendPresetShareStatus.textContent = '剪贴板不可用，请手动复制已选中的趋势预设分享码。';
       }
     });
@@ -16750,13 +16763,14 @@
       const generation = snapshotGeneration;
       if (!ready(copySnapshot) || !entry || !shareReview.checked || !historyUnchanged() ||
           generatedSnapshot !== JSON.stringify(snapshotPayload(entry)) || code !== HEALTH_SNAPSHOT_PREFIX + encodeURIComponent(generatedSnapshot)) return;
+      const restoreFocus = !document.activeElement || document.activeElement === copySnapshot ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
         await globalThis.navigator.clipboard.writeText(code);
         if (ready(copySnapshot) && snapshotCode.value === code && generation === snapshotGeneration) snapshotStatus.textContent = '已复制快照码；复制成功不代表对方已接收。';
       } catch {
         if (!ready(copySnapshot) || snapshotCode.value !== code || generation !== snapshotGeneration) return;
-        snapshotCode.focus();
-        snapshotCode.select?.();
+        restoreClipboardFocus(copySnapshot, snapshotCode, restoreFocus);
         snapshotStatus.textContent = '剪贴板不可用，请手动复制已选中的快照码。';
       }
     });
@@ -17352,10 +17366,12 @@
       importedTemplate = null;
       syncSharing();
     }
-    async function copyTemplateCode(templateKey) {
+    async function copyTemplateCode(templateKey, trigger = copyShare) {
       if (!current() || pending || !layout.trendFile || !REPORT_TEMPLATES.has(templateKey)) return;
       const code = reportTemplateShareCode(templateKey);
       if (!code) return;
+      const restoreFocus = !document.activeElement || document.activeElement === trigger ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       shareCodeTemplate = templateKey;
       shareCode.value = code;
       copyShare.disabled = false;
@@ -17365,8 +17381,7 @@
         if (current() && code === shareCode.value) shareStatus.textContent = '已复制模板分享码。';
       } catch {
         if (!current() || code !== shareCode.value) return;
-        shareCode.focus();
-        shareCode.select?.();
+        restoreClipboardFocus(trigger, shareCode, restoreFocus);
         shareStatus.textContent = '无法自动复制，请手动复制已选中的模板码。';
       }
     }

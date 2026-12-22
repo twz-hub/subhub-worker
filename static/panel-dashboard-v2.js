@@ -27,6 +27,8 @@
   let aggregateSnapshotTrendMetricId = 'nodes';
   let dashboardGroupDimension = 'source', dashboardGroupLeft = '', dashboardGroupRight = '';
   let dashboardGroupControls = new Map();
+  let summaryCopyRevision = 0;
+  let profileShareRevision = 0;
   const layoutKey = 'subhub_dashboard_layout_v1';
   const layoutProfileKey = 'subhub_dashboard_layout_profiles_v1:';
   const layoutProfileSchema = 'subhub.dashboard-layout-profiles.v3';
@@ -423,6 +425,7 @@
         : profileEntries.indexOf(left) - profileEntries.indexOf(right)));
   }
   function selectLayoutProfile(name) {
+    profileShareRevision++;
     profileFileReadToken++;
     profileList.value = visibleLayoutProfiles().some(profile => profile.name === name) ? name : '';
     selectedProfileName = name;
@@ -1033,6 +1036,7 @@
     } else if (activeControl === 'list' && active === profileList) profileList.focus?.({ preventScroll: true });
   }
   function readLayoutProfiles(message = '') {
+    profileShareRevision++;
     const owner = profileOwner;
     if (!owner || owner !== currentProfileOwner()) return false;
     profileFileReadToken++;
@@ -1116,6 +1120,7 @@
     return base.map(id => visibleSet.has(id) ? visibleOrder[nextVisible++] : id);
   }
   function writeLayoutProfiles(next, selectedName, message, options = {}) {
+    profileShareRevision++;
     if (!profileStorageUnchanged()) return false;
     const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 3, profiles: next.map(copyLayoutProfile) });
     const parsed = utf8ByteLength(serialized) <= layoutProfileStorageByteLimit ? parseLayoutProfiles(serialized) : null;
@@ -1232,20 +1237,29 @@
     }
     profileJson.value = serialized;
     const owner = profileOwner, name = selected.name;
+    const target = profileShare, mounted = root, capturedEpoch = dependencies.epoch?.(), request = ++profileShareRevision;
+    const current = () => request === profileShareRevision && root === mounted && target === profileShare &&
+      dependencies.authorized?.() === true && owner === profileOwner && owner === currentProfileOwner() && capturedEpoch === dependencies.epoch?.();
+    const restoreFocus = document.activeElement === target;
     try {
       const writeText = globalThis.navigator?.clipboard?.writeText;
       if (typeof writeText !== 'function') throw new Error('clipboard unavailable');
       await writeText.call(globalThis.navigator.clipboard, serialized);
-      if (owner !== profileOwner || owner !== currentProfileOwner()) return false;
+      if (!current()) return false;
       profileStatus.textContent = text(`已复制“${name}”的分享 JSON；内容包含方案名、组件顺序和标签，不含账号或面板数据。`,
         `Copied the share JSON for “${name}”; it contains the profile name, widget order, and tags, not account or dashboard data.`);
+      const active = document.activeElement;
+      if (restoreFocus && (active === target || !active || active === document.body || active === document.documentElement || active.isConnected === false)) target.focus?.({ preventScroll: true });
       return true;
     } catch {
-      if (owner !== profileOwner || owner !== currentProfileOwner()) return false;
-      profileJson.focus?.({ preventScroll: true });
-      profileJson.select?.();
-      profileStatus.textContent = text('剪贴板不可用；分享 JSON 已填入文本框并选中，可手动复制。',
-        'Clipboard access is unavailable; the share JSON is selected in the text box for manual copying.');
+      if (!current()) return false;
+      const active = document.activeElement;
+      if (restoreFocus && (active === target || !active || active === document.body || active === document.documentElement || active.isConnected === false)) {
+        profileJson.focus?.({ preventScroll: true });
+        profileJson.select?.();
+      }
+      profileStatus.textContent = text('剪贴板不可用；分享 JSON 已填入文本框，可手动复制。',
+        'Clipboard access is unavailable; the share JSON is in the text box for manual copying.');
       return false;
     }
   }
@@ -2521,6 +2535,9 @@
 
   async function copySummary() {
     if (!copyButton || dependencies.authorized?.() !== true) return false;
+    const target = copyButton, mounted = root, owner = dependencies.epoch?.(), request = ++summaryCopyRevision;
+    const current = () => request === summaryCopyRevision && root === mounted && target === copyButton && dependencies.authorized?.() === true && owner === dependencies.epoch?.();
+    const restoreFocus = document.activeElement === target;
     const data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.());
     const value = summaryText(data);
     let copied = false;
@@ -2530,14 +2547,17 @@
         copied = true;
       } else if (globalThis.document?.execCommand) {
         const area = document.createElement('textarea'); area.value = value; area.setAttribute('readonly', '');
-        area.style.position = 'fixed'; area.style.opacity = '0'; document.body?.appendChild(area); area.select();
-        copied = document.execCommand('copy'); area.remove();
+        area.style.position = 'fixed'; area.style.opacity = '0';
+        try { document.body?.appendChild(area); area.select(); copied = document.execCommand('copy'); }
+        finally { area.remove(); }
       }
     } catch { copied = false; }
+    if (!current()) return false;
     status.textContent = copied
       ? text('已复制安全摘要（不包含节点地址或订阅内容）。', 'Safe summary copied (no node addresses or subscription content).')
       : text('无法访问剪贴板；请检查浏览器权限。', 'Clipboard unavailable; check browser permissions.');
-    copyButton.focus?.({ preventScroll: true });
+    const active = document.activeElement;
+    if (restoreFocus && (active === target || !active || active === document.body || active === document.documentElement || active.isConnected === false)) target.focus?.({ preventScroll: true });
     return copied;
   }
 
@@ -3344,6 +3364,8 @@
   }
 
   function clear() {
+    summaryCopyRevision++;
+    profileShareRevision++;
     if (!root) return;
     profileFileReadToken++;
     if (keyboardReorder) cancelKeyboardReorder();

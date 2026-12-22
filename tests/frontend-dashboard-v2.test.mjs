@@ -86,6 +86,74 @@ test('safe dashboard summary exposes aggregate counts without node or source det
   assert.doesNotMatch(summary, /SECRET_NODE|private\.example|SECRET_SOURCE/);
 });
 
+test('pending dashboard summary copies cannot update or focus a later session', async () => {
+  for (const failed of [false, true]) {
+    let finish, reject, authorized = true, epoch = 1;
+    const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise((resolve, fail) => { finish = resolve; reject = fail; }) });
+    api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => 'admin', getNodes: () => [], getSubs: () => [] });
+    const root = api.mount(new Element());
+    root.children[2].children[1].focus();
+    const pending = api.copySummary();
+    authorized = false; epoch++; api.clear();
+    authorized = true; api.update();
+    const status = root.children[3], outside = new Element();
+    status.textContent = 'New session status'; outside.focus();
+    if (failed) reject(new Error('permission denied')); else finish();
+    assert.equal(await pending, false);
+    assert.equal(status.textContent, 'New session status');
+    assert.equal(api.document.activeElement, outside);
+  }
+});
+
+test('clearing the dashboard invalidates a summary copy even without an epoch change', async () => {
+  let finish;
+  const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise(resolve => { finish = resolve; }) });
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element());
+  const pending = api.copySummary();
+  api.clear(); api.update(); root.children[3].textContent = 'After clear';
+  finish();
+  assert.equal(await pending, false);
+  assert.equal(root.children[3].textContent, 'After clear');
+});
+
+test('dashboard summary copies preserve focus moved elsewhere and ignore superseded failures', async () => {
+  const requests = [];
+  const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise((resolve, reject) => requests.push({ resolve, reject })) });
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), copy = root.children[2].children[1], outside = new Element();
+  copy.focus(); const first = api.copySummary(), second = api.copySummary(); outside.focus();
+  requests[1].resolve(); assert.equal(await second, true);
+  assert.equal(api.document.activeElement, outside);
+  assert.match(root.children[3].textContent, /已复制安全摘要/);
+  requests[0].reject(new Error('late failure')); assert.equal(await first, false);
+  assert.match(root.children[3].textContent, /已复制安全摘要/);
+  assert.equal(api.document.activeElement, outside);
+});
+
+test('dashboard summary legacy clipboard cleanup releases its temporary field after success or failure', async () => {
+  for (const failed of [false, true]) {
+    const document = { body: new Element('body'), execCommand() { if (failed) throw new Error('copy denied'); return true; } };
+    document.createElement = tag => {
+      const element = new Element(tag);
+      element.select = () => { document.activeElement = element; };
+      element.remove = () => {
+        if (element.parentNode) element.parentNode.children.splice(element.parentNode.children.indexOf(element), 1);
+        element.parentNode = null;
+        if (document.activeElement === element) document.activeElement = document.body;
+      };
+      return element;
+    };
+    const api = fixture(() => 'zh-CN', new Map(), null, null, { document });
+    api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [], getSubs: () => [] });
+    const root = api.mount(new Element()), copy = root.children[2].children[1];
+    copy.focus();
+    assert.equal(await api.copySummary(), !failed);
+    assert.equal(document.body.children.length, 0);
+    assert.equal(document.activeElement, copy);
+  }
+});
+
 test('quota snapshots format exact byte amounts with readable binary units', () => {
   const api = fixture();
   assert.equal(api.formatBytes(0), '0 B');
@@ -737,10 +805,71 @@ test('layout share copies tagged allowlisted JSON and keeps a manual-copy fallba
   fallback.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
   const fallbackRoot = fallback.mount(new Element()), fallbackName = layoutProfileControl(fallbackRoot, 'name');
   fallbackName.value = 'Manual copy'; fallbackName.events.input(); layoutProfileControl(fallbackRoot, 'save').events.click();
+  const fallbackJson = layoutProfileControl(fallbackRoot, 'json');
+  let selected = false;
+  fallbackJson.select = () => { selected = true; };
+  layoutProfileControl(fallbackRoot, 'share').focus();
   layoutProfileControl(fallbackRoot, 'share').events.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.match(layoutProfileControl(fallbackRoot, 'status').textContent, /剪贴板不可用.*手动复制/);
   assert.equal(JSON.parse(layoutProfileControl(fallbackRoot, 'json').value).profile.name, 'Manual copy');
+  assert.equal(fallback.document.activeElement, fallbackJson);
+  assert.equal(selected, true);
+});
+
+test('layout share clipboard completions preserve focus moved to another control', async () => {
+  for (const failed of [false, true]) {
+    let finish, reject;
+    const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise((resolve, fail) => { finish = resolve; reject = fail; }) });
+    api.bind({ authorized: () => true, epoch: () => 1, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+    const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+    name.value = 'Shareable'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+    const share = layoutProfileControl(root, 'share'), outside = new Element();
+    share.focus(); share.events.click(); outside.focus();
+    if (failed) reject(new Error('permission denied')); else finish();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(api.document.activeElement, outside);
+    assert.match(layoutProfileControl(root, 'status').textContent, failed ? /剪贴板不可用.*手动复制/ : /已复制.*不含账号或面板数据/);
+    assert.doesNotMatch(layoutProfileControl(root, 'status').textContent, /并选中/);
+  }
+});
+
+test('layout share completions cannot report an older profile after selection changes', async () => {
+  let finish;
+  const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise(resolve => { finish = resolve; }) });
+  api.bind({ authorized: () => true, epoch: () => 1, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+  const save = layoutProfileControl(root, 'save');
+  name.value = 'First'; name.events.input(); save.events.click();
+  name.value = 'Second'; name.events.input(); save.events.click();
+  const list = layoutProfileControl(root, 'list'); list.value = 'First'; list.events.change();
+  const share = layoutProfileControl(root, 'share'); share.focus(); share.events.click();
+  list.value = 'Second'; list.events.change();
+  const status = layoutProfileControl(root, 'status');
+  assert.match(status.textContent, /已选择本机布局方案/);
+  finish(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(status.textContent, /已选择本机布局方案/);
+  assert.doesNotMatch(status.textContent, /已复制/);
+});
+
+test('layout share clipboard completions cannot write status or steal focus after same-account re-login', async () => {
+  for (const failed of [false, true]) {
+    let finish, reject, authorized = true, epoch = 1;
+    const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise((resolve, fail) => { finish = resolve; reject = fail; }) });
+    api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+    const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+    name.value = 'Shareable'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+    const share = layoutProfileControl(root, 'share');
+    share.focus(); share.events.click();
+    authorized = false; epoch++; api.clear();
+    authorized = true; epoch++; api.update();
+    const status = layoutProfileControl(root, 'status'), outside = new Element();
+    status.textContent = 'New session status'; outside.focus();
+    if (failed) reject(new Error('permission denied')); else finish();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(status.textContent, 'New session status');
+    assert.equal(api.document.activeElement, outside);
+  }
 });
 
 test('dashboard layout profiles preserve hidden widget slots when visible widgets are reordered', () => {

@@ -12,3 +12,4 @@
 .panel-health-calendar table { width:100%; font-size:.875rem; border-collapse:collapse; }
 .panel-health-calendar :is(th,td) { padding:6px 4px; text-align:start; border-bottom:1px solid var(--border); }
 @media(max-width:480px) { .panel-health-calendar { padding:12px; } .panel-health-calendar-grid { gap:3px; } .panel-health-calendar-day { font-size:.7rem; } }
+@media (pointer: coarse) { .panel-health-calendar-grid { grid-template-columns: repeat(7, minmax(44px, 1fr)); overflow-x: auto; } }

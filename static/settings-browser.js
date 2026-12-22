@@ -56,6 +56,14 @@
   const reminderDescription = seconds => seconds === '0' ? '关闭' : `提前 ${seconds} 秒`;
   const retentionDays = [1, 7, 30, 90];
   const auditLabels = new Set(['设置已保存', 'Clash 配置已保存', '恢复历史设置', '恢复结果与目标不同']);
+
+  function restoreClipboardFocus(trigger, target, shouldRestore) {
+    if (!shouldRestore) return;
+    const active = document.activeElement;
+    if (active && active !== trigger && active !== document.body && active !== document.documentElement && active.isConnected !== false) return;
+    target.focus();
+    target.select?.();
+  }
   let policy = null, cleanupTimer = null, cleanupList, alertLog;
   const safeRanges = { check_interval_min: [0, 1440], check_timeout_s: [1, 10], auto_disable_n: [0, 99],
     auto_sync_min: [0, 1440], clash_sync_min: [0, 1440] };
@@ -1834,7 +1842,7 @@
     }
     reset();
     input.addEventListener('input', () => reset());
-    async function copyCode(code, source = 'current', generated = false) {
+    async function copyCode(code, source = 'current', generated = false, trigger = copy) {
       if (!ready()) return;
       reset();
       panel.open = true;
@@ -1843,6 +1851,8 @@
         return;
       }
       const pending = ticket;
+      const restoreFocus = !document.activeElement || document.activeElement === trigger ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       output.value = code;
       output.hidden = discard.disabled = false;
       if (generated) recordMetric('generated');
@@ -1854,8 +1864,7 @@
         if (ticket === pending) feedback.textContent = '已复制图表模板分享码。';
       } catch {
         if (ticket !== pending || !ready()) return;
-        output.focus();
-        output.select();
+        restoreClipboardFocus(trigger, output, restoreFocus);
         feedback.textContent = '请手动复制已选中的分享码。';
       }
     }
@@ -2073,7 +2082,7 @@
     copy.addEventListener('click', () => {
       const entry = selected();
       if (!entry || !live(copy)) return;
-      const copying = sharing.copyCode(entry.code, 'library');
+      const copying = sharing.copyCode(entry.code, 'library', false, copy);
       status.textContent = `已准备复制“${entry.name}”的分享码。`;
       return copying;
     });
@@ -3922,7 +3931,7 @@
     });
     copy.addEventListener('click', () => {
       const item = selected();
-      if (item && ready()) return copyCode(item, item.source);
+      if (item && ready()) return copyCode(item, item.source, copy);
     });
     function requestRemoval(all) {
       if (!ready() || !items.length) return;
@@ -4019,10 +4028,12 @@
       if (clear) incoming.value = '';
       read.disabled = discard.disabled = !incoming.value;
     }
-    async function copyCode(item, source) {
+    async function copyCode(item, source, trigger = copy) {
       reset('', true);
       const ticket = request;
       const code = alertPresetCode(item);
+      const restoreFocus = !document.activeElement || document.activeElement === trigger ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       outgoing.value = code;
       outgoing.hidden = false;
       discard.disabled = false;
@@ -4032,15 +4043,14 @@
         if (request === ticket && current()) preview.textContent = '已复制分享码，仅包含字段标识。';
       } catch {
         if (request !== ticket || !current()) return;
-        outgoing.focus();
-        outgoing.select();
+        restoreClipboardFocus(trigger, outgoing, restoreFocus);
         preview.textContent = '浏览器未允许复制，请手动复制已选中的分享码。';
       }
     }
     copy.addEventListener('click', () => {
       if (!ready()) return;
       const item = selected();
-      if (item) return copyCode(item, 'generated');
+      if (item) return copyCode(item, 'generated', copy);
     });
     incoming.addEventListener('input', () => reset());
     discard.addEventListener('click', () => {

@@ -102,6 +102,42 @@ test('advanced node filters enforce latency and freshness boundaries', () => {
   assert.equal(view.api.nodeMatchScore({ id: 'd', name: 'D', latency_ms: 200 }, view.api.parseQuery('fresh:missing')), 0);
 });
 
+test('latency filters accept each comparison operator and reject malformed combinations', () => {
+  const view = fixture();
+  for (const [prefix, operator] of [['<', 'lt'], ['<=', 'lte'], ['>', 'gt'], ['>=', 'gte']]) {
+    const parsed = view.api.parseQuery('latency:' + prefix + '300');
+    assert.equal(parsed.error, undefined, prefix);
+    assert.equal(parsed.filters.latency.operator, operator, prefix);
+    assert.equal(parsed.filters.latency.value, 300, prefix);
+  }
+  for (const value of ['<', '<=', '>', '>=', '<100-300', '>=100-300', '=>300', '-1', 'Infinity']) {
+    assert.match(view.api.parseQuery('latency:' + value).error, /无效|Invalid/, value);
+  }
+});
+
+test('latency comparison filters keep their inclusive and exclusive boundaries in search results', () => {
+  const view = fixture();
+  view.setNodes([299, 300, 301].map(latency => ({ id: 'node-' + latency, name: 'Latency ' + latency, latency_ms: latency })));
+  view.api.open();
+  for (const [prefix, names] of [['<', ['Latency 299']], ['<=', ['Latency 299', 'Latency 300']], ['>', ['Latency 301']], ['>=', ['Latency 300', 'Latency 301']]]) {
+    view.search('latency:' + prefix + '300');
+    assert.deepEqual(view.results.children.map(row => row.children[0].textContent), names, prefix);
+  }
+});
+
+test('latency filters exclude missing and invalid measurements without excluding a measured zero', () => {
+  const view = fixture();
+  for (const queryText of ['latency:300', 'latency:0-300', 'latency:<300', 'latency:<=300', 'latency:>0', 'latency:>=0']) {
+    const query = view.api.parseQuery(queryText);
+    for (const latency of [undefined, null, '', false, true, '10', -1, NaN, Infinity, {}]) {
+      assert.equal(view.api.nodeMatchScore({ id: 'invalid', name: 'Invalid', latency_ms: latency }, query), -1, queryText + ': ' + String(latency));
+    }
+  }
+  view.setNodes([{ id: 'missing', name: 'Missing', latency_ms: null }, { id: 'measured', name: 'Measured zero', latency_ms: 0 }]);
+  view.api.open(); view.search('latency:300');
+  assert.deepEqual(view.results.children.map(row => row.children[0].textContent), ['Measured zero']);
+});
+
 test('global search shortcut leaves editable controls and contenteditable regions alone', () => {
   const view = fixture();
   for (const tagName of ['input', 'textarea', 'select']) {

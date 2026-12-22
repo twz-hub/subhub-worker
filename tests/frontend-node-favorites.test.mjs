@@ -144,3 +144,28 @@ test('favorites redraw preserves focused clear confirmation and rejects detached
   confirmation.events.click();
   assert.equal(view.api.isFavorite('node-1'), false);
 });
+
+test('removing one favorite restores focus to the next favorite instead of a duplicate action key', () => {
+  const view = fixture();
+  for (const id of ['node-1', 'node-2', 'node-3']) view.api.toggle(id);
+  const list = view.root.children[1].children.find(child => child.className === 'node-favorites-list');
+  const firstRemove = buttons(list.children[0])[1];
+  firstRemove.focus();
+  firstRemove.events.click();
+  const updated = view.root.children[1].children.find(child => child.className === 'node-favorites-list');
+  assert.equal(view.document.activeElement, buttons(updated.children[0])[1]);
+  assert.equal(view.document.activeElement.attributes['aria-label'], '取消收藏：Edge 2');
+  assert.equal(view.api.isFavorite('node-1'), false);
+  assert.equal(view.api.isFavorite('node-2'), true);
+});
+
+test('favorites redraw keeps the same node focused when loaded nodes change order', () => {
+  const view = fixture();
+  for (const id of ['node-1', 'node-2', 'node-3']) view.api.toggle(id);
+  const list = view.root.children[1].children.find(child => child.className === 'node-favorites-list');
+  buttons(list.children[0])[1].focus();
+  view.nodes.reverse(); view.api.update();
+  const updated = view.root.children[1].children.find(child => child.className === 'node-favorites-list');
+  assert.equal(view.document.activeElement, buttons(updated.children[2])[1]);
+  assert.equal(view.document.activeElement.attributes['aria-label'], '取消收藏：Edge 1');
+});

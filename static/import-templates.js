@@ -49,6 +49,14 @@
     ['off', '关闭提醒'], ['0', '仅就绪时'], ['1', '提前 1 分钟'], ['5', '提前 5 分钟'], ['15', '提前 15 分钟'], ['60', '提前 1 小时'],
   ]);
 
+  function restoreClipboardFocus(trigger, target, shouldRestore) {
+    if (!shouldRestore) return;
+    const active = document.activeElement;
+    if (active && active !== trigger && active !== document.body && active !== document.documentElement && active.isConnected !== false) return;
+    target.focus();
+    target.select?.();
+  }
+
   function validText(value, length) {
     return typeof value === 'string' && value.length <= length &&
       !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]|:\/\/|(?:token|key|password|secret)\s*[:=]|\bbearer\s+/i.test(value);
@@ -2312,6 +2320,10 @@
     const operation = beginClipboardOperation();
     if (operation === null) return;
     const request = ++copySequence;
+    const trigger = plan ? controls.BatchGroupConfirm : controls.BatchCopy;
+    const restoreTrigger = plan ? controls.BatchGroupCancel : trigger;
+    const restoreFocus = !document.activeElement || document.activeElement === trigger || document.activeElement === restoreTrigger ||
+      document.activeElement === document.body || document.activeElement === document.documentElement;
     const output = controls.BatchOutput;
     const scope = plan ? `「${plan.name}」整组续期 · ` : '';
     batchGroupPlan = plan;
@@ -2327,8 +2339,7 @@
     } catch {
       if (request !== copySequence) return;
       controls.BatchResult.textContent = `${scope}无法自动复制，请手动复制 ${codes.length} 个续期新码，每行一个。`;
-      output.focus();
-      output.select();
+      restoreClipboardFocus(restoreTrigger, output, restoreFocus);
     } finally {
       finishClipboardOperation(operation);
     }
@@ -2361,6 +2372,9 @@
     generatedShare = { template: row, expiresAt, note };
     rememberTimedShare(generatedShare);
     const request = ++copySequence;
+    const trigger = renewed ? controls.RenewCopy : controls.ShareExport;
+    const restoreFocus = !document.activeElement || document.activeElement === trigger ||
+      document.activeElement === document.body || document.activeElement === document.documentElement;
     controls.ShareOutput.value = code;
     controls.ShareGenerated.hidden = false;
     refreshDeadlines();
@@ -2371,8 +2385,7 @@
     } catch {
       if (request !== copySequence) return;
       controls.Status.textContent = '无法自动复制，请手动复制已生成的分享码。';
-      controls.ShareOutput.focus();
-      controls.ShareOutput.select();
+      restoreClipboardFocus(trigger, controls.ShareOutput, restoreFocus);
     } finally {
       finishClipboardOperation(operation);
     }

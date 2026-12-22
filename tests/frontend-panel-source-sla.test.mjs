@@ -6,8 +6,9 @@ import { runInNewContext } from 'node:vm';
 const script = readFileSync(new URL('../static/panel-source-sla.js', import.meta.url), 'utf8');
 
 class Element {
-  constructor(tag = 'div') {
+  constructor(tag = 'div', ownerDocument = null) {
     this.tagName = tag;
+    this.ownerDocument = ownerDocument;
     this.children = [];
     this.attributes = {};
     this.dataset = {};
@@ -30,7 +31,7 @@ class Element {
   getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(name, callback) { this.events[name] = callback; }
   click() { this.clicked = true; return this.events.click?.({ target: this }); }
-  focus() { this.focused = true; }
+  focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   remove() {
     this.removed = true;
     if (this.parentNode) {
@@ -53,7 +54,6 @@ function deferred() {
 }
 
 function fixture({ admin = true } = {}) {
-  const parent = new Element('main');
   const calls = [];
   const downloads = [];
   const downloadUrls = new Map();
@@ -62,7 +62,10 @@ function fixture({ admin = true } = {}) {
   let allowed = admin;
   let owner = 4;
   let accountId = 'admin-1';
-  const document = { createElement: tag => new Element(tag) };
+  const document = { activeElement: null };
+  document.body = new Element('body', document);
+  document.createElement = tag => new Element(tag, document);
+  const parent = new Element('main', document);
   const URL = {
     createObjectURL(blob) {
       const url = `blob:source-sla-${nextUrl++}`;
@@ -93,7 +96,7 @@ function fixture({ admin = true } = {}) {
   let root = panel.mount(parent);
   const all = () => [root, ...root.children.flatMap(walkChildren)];
   return {
-    panel, parent, get root() { return root; }, calls, all,
+    panel, parent, document, get root() { return root; }, calls, all,
     downloads, downloadUrls,
     control(name) { return all().find(item => item.dataset.sourceSlaInput === name); },
     filter(name) { return all().find(item => item.dataset.sourceSlaFilter === name); },
@@ -273,6 +276,38 @@ test('candidate inputs send no request until explicit preview and show row-level
   assert.match(output, /未知.*超出门槛/);
   assert.match(output, /最近成功时间超过候选新鲜度门槛/);
   assert.doesNotMatch(output, /opaque-c/);
+});
+
+test('preview completion preserves focus moved outside the panel on success or failure', async () => {
+  for (const failed of [false, true]) {
+    const view = fixture();
+    const reading = view.button('读取当前证据').events.click();
+    view.calls[0].resolve(rawReport);
+    await reading;
+    const previewButton = view.button('手动预演');
+    previewButton.focus();
+    const loading = previewButton.events.click();
+    const outside = new Element('button', view.document);
+    outside.focus();
+    if (failed) view.calls[1].reject(new Error('preview unavailable')); else view.calls[1].resolve(rawPreview());
+    assert.equal(await loading, failed ? false : true);
+    assert.equal(view.document.activeElement, outside);
+  }
+});
+
+test('preview completion restores focus when the initiating focus was released', async () => {
+  const view = fixture();
+  const reading = view.button('读取当前证据').events.click();
+  view.calls[0].resolve(rawReport);
+  await reading;
+  const previewButton = view.button('手动预演');
+  previewButton.focus();
+  const loading = previewButton.events.click();
+  view.document.activeElement = view.document.body;
+  view.calls[1].resolve(rawPreview());
+  assert.equal(await loading, true);
+  assert.equal(view.document.activeElement, previewButton);
+  assert.equal(previewButton.focused, true);
 });
 
 test('editing a candidate threshold clears stale previews and invalid inputs do not POST', async () => {

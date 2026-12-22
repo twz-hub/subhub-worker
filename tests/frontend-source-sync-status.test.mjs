@@ -79,6 +79,14 @@ function fixture({ admin = true, loadPreviewAsset = async () => true } = {}) {
   const originalCreate = document.createElement;
   document.createElement = tag => {
     const node = originalCreate(tag);
+    let disabled = node.disabled;
+    Object.defineProperty(node, 'disabled', {
+      get() { return disabled; },
+      set(value) {
+        disabled = value;
+        if (value && document.activeElement === node) document.activeElement = document.body;
+      },
+    });
     node.getClientRects = () => panelVisible ? [{}] : [];
     node.closest = () => page;
     return node;
@@ -388,12 +396,40 @@ test('preview loading does not steal focus after the administrator moves elsewhe
   const pending = deferred();
   const view = fixture({ loadPreviewAsset: () => pending.promise });
   const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  view.document.activeElement = button;
   const loading = button.click();
+  assert.equal(view.document.activeElement, view.document.body);
   const nextFocus = new ElementStub('input');
   view.document.activeElement = nextFocus;
   pending.resolve(true);
   assert.equal(await loading, true);
   assert.equal(nextFocus.focused, undefined);
+  assert.equal(view.previewCalls.at(-1).target.children[0].focused, undefined);
+});
+
+test('preview loading transfers focus after disabling the focused loader blurs it to the body', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  view.document.activeElement = button;
+  const loading = button.click();
+  assert.equal(button.disabled, true);
+  assert.equal(view.document.activeElement, view.document.body);
+  pending.resolve(true);
+  assert.equal(await loading, true);
+  assert.equal(view.previewCalls.at(-1).target.children[0].focused, true);
+  assert.equal(button.hidden, true);
+});
+
+test('preview loading does not move focus into a page hidden while the asset loads', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  view.document.activeElement = button;
+  const loading = button.click();
+  view.setPanelVisible(false);
+  pending.resolve(true);
+  assert.equal(await loading, true);
   assert.equal(view.previewCalls.at(-1).target.children[0].focused, undefined);
 });
 

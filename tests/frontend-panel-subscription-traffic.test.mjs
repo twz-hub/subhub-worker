@@ -10,17 +10,21 @@ const stylesheet = readFileSync(new URL('../static/panel-subscription-traffic.cs
 class Element {
   children = []; events = {}; attributes = {}; hidden = false; content = ''; style = {}; classes = new Set();
   classList = { add: value => this.classes.add(value) };
-  constructor(tag) { this.tag = tag; }
+  constructor(tag, ownerDocument = null) { this.tag = tag; this.ownerDocument = ownerDocument; }
   set className(value) { this.classes = new Set(String(value).split(/\s+/).filter(Boolean)); }
   get className() { return [...this.classes].join(' '); }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
   append(...values) { this.children.push(...values); }
   appendChild(value) { this.children.push(value); return value; }
-  replaceChildren(...values) { this.children = values; this.content = ''; }
+  contains(node) { return this === node || this.children.some(child => child.contains?.(node)); }
+  replaceChildren(...values) {
+    if (this.ownerDocument?.activeElement && this.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
+    this.children = values; this.content = '';
+  }
   setAttribute(key, value) { this.attributes[key] = value; }
   addEventListener(key, value) { this.events[key] = value; }
-  focus() { this.focused = true; }
+  focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   remove() {}
 }
 
@@ -37,24 +41,26 @@ function fixture(subs = [], options = {}) {
     setItem(key, value) { storage.set(key, String(value)); },
     removeItem(key) { storage.delete(key); },
   };
-  const window = {}, context = {
+  const window = {}, document = { activeElement: null }, context = {
     window,
-    document: { createElement: tag => new Element(tag) },
+    document,
     localStorage,
     crypto: options.crypto || webcrypto,
     TextEncoder,
     confirm: () => options.confirmed !== false,
     fetch() { assert.fail('traffic panel must not fetch'); },
   };
+  document.body = new Element('body', document);
+  document.createElement = tag => new Element(tag, document);
   runInNewContext(script, context);
   let authorized = true, epoch = 1, accountId = options.accountId || 'admin-account';
   const api = window.SubHubPanelSubscriptionTraffic;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => accountId, getSubs: () => subs,
     confirm: message => { assert.match(message, /清除|Clear/); return options.confirmed !== false; } });
-  const parent = new Element('main'), root = api.mount(parent);
+  const parent = new Element('main', document), root = api.mount(parent);
   return { api, root, parent, storage, setSubs(value) { subs = value; },
     setAccount(value) { accountId = value; epoch++; api.update(); },
-    logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; api.update(); }, context };
+    logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; api.update(); }, context, document };
 }
 function gatedCrypto() {
   const gates = [];
@@ -388,6 +394,7 @@ test('accessible controls record and render only a qualified provider-counter de
   assert.equal(firstCapture.type, 'button');
   const historyStatus = descendants(view.root).find(node => node.id === 'panel-subscription-traffic-history-status');
   assert.equal(historyStatus.attributes['aria-live'], 'polite');
+  firstCapture.focus();
   await firstCapture.events.click();
   assert.equal(view.storage.size, 2);
   const focusedCapture = findCapture();
@@ -400,6 +407,31 @@ test('accessible controls record and render only a qualified provider-counter de
   await waitFor(() => view.root.textContent.includes('记录间增加 150 B'));
   assert.doesNotMatch(view.root.textContent, /source-private|hidden name/);
   assert.match(view.root.textContent, /不是速率/);
+});
+
+test('capture and clear history do not reclaim focus moved outside during async storage work', async () => {
+  const source = { id: 'focus-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const view = fixture([source]);
+  const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+  const findClear = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('清除本账号历史'));
+  await waitFor(() => findCapture() && !findCapture().disabled);
+  const capture = findCapture();
+  capture.focus();
+  const outsideCapture = new Element('button', view.document);
+  const captureWork = capture.events.click();
+  outsideCapture.focus();
+  await captureWork;
+  await waitFor(() => findClear() && !findClear().hidden && findCapture() && !findCapture().disabled);
+  assert.equal(view.document.activeElement, outsideCapture);
+
+  const clear = findClear();
+  clear.focus();
+  const outsideClear = new Element('button', view.document);
+  const clearWork = clear.events.click();
+  outsideClear.focus();
+  await clearWork;
+  await waitFor(() => findClear() && findClear().hidden);
+  assert.equal(view.document.activeElement, outsideClear);
 });
 
 test('capture controls require the same complete observation as storage without hiding retained history', async () => {
@@ -436,6 +468,7 @@ test('capture controls require the same complete observation as storage without 
   assert.equal(findClear().hidden, false);
   assert.match(view.root.textContent, /本机保存 1 次快照/);
   assert.match(view.root.textContent, /没有可记录的完整快照/);
+  findClear().focus();
   await findClear().events.click();
   await waitFor(() => descendants(view.root).some(node => node.tag === 'h3' && node.focused));
   assert.equal(findCapture().disabled, true);

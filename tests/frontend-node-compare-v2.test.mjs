@@ -127,6 +127,29 @@ test('copy keeps the displayed column order and reference after the loaded list 
   assert.match(writes[0], /TCP latency:\n- <alpha> · 40 ms · 60 ms lower than reference\n- Beta · 100 ms\n- Gamma · Unknown/);
 });
 
+test('pending copy cannot report an old summary after comparison refresh rerenders', async () => {
+  let finish;
+  const clipboard = { writeText() { return new Promise(resolve => { finish = resolve; }); } };
+  const view = fixture('zh-CN', clipboard);
+  let nodes = view.nodes;
+  view.api.bind({ authorized: () => true, epoch: () => 1, getSelected: () => ['a', 'b'], getNodes: () => nodes });
+  view.api.mount(view.document.createElement('div'));
+  view.api.open();
+  const dialog = view.document.body.children[0].children[0];
+  const copy = descendants(dialog).find(node => node.tagName === 'button' && node.textContent === '复制对比摘要');
+  const pending = copy.events.click();
+  assert.equal(copy.disabled, true);
+  nodes = [{ ...nodes[1], latency_ms: 100 }, nodes[0]];
+  view.api.update();
+  assert.equal(copy.disabled, false);
+  const status = descendants(dialog).find(node => node.className === 'node-compare-v2-status');
+  assert.doesNotMatch(status.textContent, /对比摘要已复制/);
+  finish();
+  await pending;
+  assert.equal(copy.disabled, false);
+  assert.doesNotMatch(status.textContent, /对比摘要已复制/);
+});
+
 test('copy rejects a changed selection or lost access before the next update', async () => {
   for (const changeSelection of [true, false]) {
     const writes = [];

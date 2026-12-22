@@ -270,7 +270,7 @@
       globalThis.SubHubPanelSourceSla.bind(dependencies);
       const mounted = globalThis.SubHubPanelSourceSla.mount(previewHost);
       if (!mounted) throw new Error('preview_unavailable');
-      if (transferFocus && document.activeElement === previewButton) {
+      if (transferFocus && visible() && (document.activeElement === previewButton || document.activeElement === document.body)) {
         previewHost.querySelector?.('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')?.focus?.({ preventScroll: true });
       }
       previewButton.hidden = true;

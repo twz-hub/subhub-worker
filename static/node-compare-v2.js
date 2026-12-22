@@ -151,6 +151,7 @@
     filter.setAttribute('aria-label', text('只显示不同项', 'Show differences only'));
     const rerender = (next, focusClass) => {
       if (container === content) viewOptions = next;
+      if (container === content) invalidateCopy();
       const rendered = render(container, nodes, next);
       const control = focusClass === 'filter' ? rendered?.querySelector?.('input') : rendered?.querySelector?.('select');
       control?.focus();
@@ -264,8 +265,7 @@
 
   function close(restore = true) {
     if (!panel) return;
-    copyRequest++;
-    if (copyButton) copyButton.disabled = false;
+    invalidateCopy();
     const canRestore = restore && authorized() && owner === epoch();
     panel.hidden = true; owner = null; viewOptions = {}; content?.replaceChildren(); status && (status.textContent = '');
     dependencies.closeDialogFocus?.(panel);
@@ -277,6 +277,11 @@
     if (list.length !== viewOptions.columnIds.length) return null;
     const columns = viewOptions.columnIds.map(id => list.find(node => node.id === id));
     return columns.includes(undefined) ? null : columns;
+  }
+
+  function invalidateCopy() {
+    copyRequest++;
+    if (copyButton) copyButton.disabled = false;
   }
 
   function update() {
@@ -299,6 +304,7 @@
     if (trigger.hidden || owner !== epoch()) return close(false);
     const columns = orderedColumns(list);
     if (!columns) return close();
+    invalidateCopy();
     const focused = ['input', 'select'].find(tag => content.querySelector(tag) === document.activeElement);
     render(content, columns, viewOptions);
     if (focused) content.querySelector(focused)?.focus();

@@ -7,6 +7,17 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/source-cards.js', import.meta.url), 'utf8');
 const stylesheet = readFileSync(new URL('../static/source-cards.css', import.meta.url), 'utf8');
 
+test('clipboard fallbacks do not steal focus after the user moves elsewhere', () => {
+  assert.match(source, /function restoreClipboardFocus\(trigger, target, shouldRestore\)/);
+  const guardedFallbacks = [
+    'preferenceSyncOutput', 'output', 'shareBundleOutput', 'codeView',
+    'trendPresetShareOutput', 'snapshotCode', 'shareCode',
+  ];
+  for (const target of guardedFallbacks) {
+    assert.match(source, new RegExp(`restoreClipboardFocus\\([^,]+, ${target.replace(/[.*+?^${}()|[\\]\\]/g, '\\\\$&')}, restoreFocus\\)`), target);
+  }
+});
+
 test('coarse-pointer source card actions and disclosures keep full touch targets', () => {
   assert.match(stylesheet, /@media\s*\(pointer:\s*coarse\)[\s\S]*?\.source-card-trend-statistics summary[\s\S]*?\.source-card-pick,\s*\.source-card-group-select,\s*\.source-card-move\s*\{\s*min-height:\s*44px;/);
   const coarse = stylesheet.slice(stylesheet.indexOf('@media (pointer: coarse)'));
@@ -6549,9 +6560,14 @@ test('report template library fails closed on invalid storage and keeps saved co
   assert.match(invalidView.body.querySelector('.source-card-template-library').textContent, /格式无效，已锁定/);
 
   const storage = new Map();
+  let rejectCopy, copyCalls = 0;
   const deniedView = trendDownloads({
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
-    navigator: { clipboard: { writeText: async () => { throw new Error('clipboard denied'); } } },
+    navigator: { clipboard: { writeText: () => {
+      copyCalls++;
+      if (copyCalls === 1) return Promise.reject(new Error('clipboard denied'));
+      return new Promise((resolve, reject) => { rejectCopy = reject; });
+    } } },
   });
   const box = sourceRows(deniedView, ['copy-source']);
   const reader = trendReader(deniedView);
@@ -6568,6 +6584,13 @@ test('report template library fails closed on invalid storage and keeps saved co
   assert.ok(codeField.value.startsWith('subhub-report-template.v1:'));
   assert.equal(deniedView.document.activeElement, codeField);
   assert.match(reader.control('share-template-copy').parentNode.textContent, /无法自动复制，请手动复制已选中的模板码/);
+  const copyButton = reader.control('share-template-copy');
+  copyButton.focus();
+  const pendingCopy = copyButton.events.click();
+  name.focus();
+  rejectCopy(new Error('clipboard denied'));
+  await pendingCopy;
+  assert.equal(deniedView.document.activeElement, name, 'template fallback preserves focus moved during clipboard failure');
 });
 
 test('comparison CSV neutralizes formula-like group names and distinguishes zero from unknown or missing samples', async () => {

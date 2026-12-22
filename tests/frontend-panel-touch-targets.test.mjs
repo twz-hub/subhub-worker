@@ -15,6 +15,9 @@ const files = {
   subHealth: readFileSync(new URL('../static/panel-sub-health.css', import.meta.url), 'utf8'),
   layout: readFileSync(new URL('../static/panel-layout.css', import.meta.url), 'utf8'),
   userWorkspace: readFileSync(new URL('../static/user-workspace.css', import.meta.url), 'utf8'),
+  healthCalendar: readFileSync(new URL('../static/panel-health-calendar.css', import.meta.url), 'utf8'),
+  subCalendar: readFileSync(new URL('../static/panel-sub-calendar.css', import.meta.url), 'utf8'),
+  sourceSla: readFileSync(new URL('../static/panel-source-sla.css', import.meta.url), 'utf8'),
 };
 
 function coarseRules(css) {
@@ -73,6 +76,7 @@ test('coarse-pointer interactive panel controls meet the 44px target size', () =
     ['.source-card-group-name', ['sourceCards']],
     ['.source-card-trend-reader input::file-selector-button', ['sourceCards']],
     ['.source-card-template-trend-share-choice', ['sourceCards']],
+    ['.source-card-comparison-history label:has(> input[type="checkbox"])', ['sourceCards']],
     ['.source-card-undo-exports > ol > li > input[type="checkbox"]', ['sourceCards'], 'min-width'],
     ['.source-card-undo-exports > ol > li > input[type="checkbox"]', ['sourceCards']],
     ['.panel-share-v2-actions .btn', ['sharePage']],
@@ -82,7 +86,15 @@ test('coarse-pointer interactive panel controls meet the 44px target size', () =
     ['.panel-sub-health-batch-prefix input', ['subHealth']],
     ['.panel-layout-library-item input[type="checkbox"]', ['layout']],
     ['.user-country-row', ['userWorkspace']],
+    ['.panel-source-sla-consent', ['sourceSla']],
+    ['.panel-source-sla-import-include', ['sourceSla']],
   ]) {
     assert.ok(ruleHas(filesToCheck, selector, property, 44), `${selector} must have ${property}: 44px in a coarse-pointer rule`);
+  }
+  for (const [file, selector] of [['healthCalendar', '.panel-health-calendar-grid'], ['subCalendar', '.sub-calendar-days']]) {
+    const rule = coarseRules(files[file]).find(([selectors]) => selectors.split(',').some(item => item.trim() === selector));
+    assert.ok(rule, `${selector} must retain a coarse-pointer rule`);
+    assert.match(rule[1], /grid-template-columns:\s*repeat\(7,\s*minmax\(44px,\s*1fr\)\)/);
+    assert.match(rule[1], /overflow-x:\s*auto/);
   }
 });

@@ -677,6 +677,7 @@
   .source-card-move { min-height: 44px; }
 }
 @media (pointer: coarse) {
+  .source-card-comparison-history label:has(> input[type="checkbox"]) { display: flex; align-items: center; gap: 8px; min-height: 44px; }
   .source-card-layout summary, .sub-source summary, .source-card-layout-select,
   .source-card-group-title, .source-card-menu-trigger, .source-card-menu-item { min-height: 44px; }
   .source-card-overview summary, .source-card-trend-report details > summary, .source-card-report-sharing > summary,
