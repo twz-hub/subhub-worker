@@ -21,7 +21,7 @@ const { applicationFetch } = await import('../src/application');
 
 const secret = 'synthetic-health-report-profiles-secret-at-least-32-characters';
 const now = Date.parse('2026-12-16T12:00:00.000Z');
-const sampleAt = new Date(Math.max(Date.now() - 1000, Math.floor(Date.now() / 86_400_000) * 86_400_000)).toISOString();
+const sampleAt = new Date(now - 1000).toISOString();
 
 function fixture(role: 'admin' | 'user') {
   let state: unknown;
@@ -82,7 +82,8 @@ function fixture(role: 'admin' | 'user') {
   return { request, read };
 }
 
-test('health report definitions are admin-managed and run against live selected inventory', async () => {
+test('health report definitions are admin-managed and run against live selected inventory', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now });
   const admin = fixture('admin');
   const user = fixture('user');
   assert.equal((await admin.read('/api/health/report/profiles', false)).status, 401);
@@ -136,7 +137,8 @@ test('health report definitions are admin-managed and run against live selected 
   assert.equal(filteredReport.statistics.successes, 1);
 });
 
-test('health report definition mutations reject stale revisions and invalid query state', async () => {
+test('health report definition mutations reject stale revisions and invalid query state', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now });
   const admin = fixture('admin');
   assert.equal((await admin.request('/api/health/report/profiles', { action: 'create', expectedStateRevision: 0,
     id: 'daily', name: 'Daily', query: { from: '2026-12-10', through: '2026-12-12', days: 7 } })).status, 400);

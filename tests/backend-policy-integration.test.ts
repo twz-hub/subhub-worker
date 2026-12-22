@@ -3068,8 +3068,10 @@ test('configuration rollback and its audit commit together and recover after sto
   const policy = { version: 1, enabled: true, target: 'clash', includeCountries: ['US'], includeProtocols: [], namePrefix: 'Changed · ' };
   assert.equal((await view.call('/api/distribution/template', 'admin', { policy })).status, 200);
   view.failRollbackAuditWrite();
-  const failed = await view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 1 }).catch(() => null);
-  assert.ok(!failed || failed.status >= 500);
+  await assert.rejects(
+    () => view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 1 }),
+    /ROLLBACK_AUDIT_UNAVAILABLE/,
+  );
 
   view.restart();
   assert.equal((await (await view.call('/api/config/history', 'admin')).json() as any).revision, 1);

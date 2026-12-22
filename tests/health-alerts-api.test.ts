@@ -488,7 +488,8 @@ test('administrator can distinguish an empty alert page from confirmed recovery'
   assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
 });
 
-test('policy disable closes the old inbox incident and re-enable starts a distinct incident', async () => {
+test('policy disable closes the old inbox incident and re-enable starts a distinct incident', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-21T12:00:00.000Z') });
   const view = fixture('admin');
   const opened = await (await view.request()).json() as any;
   assert.equal(opened.evaluations[0].incidentStatus, 'opened');

@@ -90,6 +90,8 @@ function fixture(t: TestContext) {
 }
 
 test('successful imports feed admin-only, filtered import statistics without persisting source details', async t => {
+  const now = Date.UTC(2026, 11, 21, 12);
+  t.mock.method(Date, 'now', () => now);
   const view = fixture(t);
   const imported = await view.request('/api/nodes/import', { method: 'POST', body: { mode: 'text',
     value: 'trojan://synthetic-password@private-node.example.invalid:443#Private-node' } });
@@ -109,7 +111,7 @@ test('successful imports feed admin-only, filtered import statistics without per
   assert.equal(report.entries[0].sourceType, 'manual');
   assert.doesNotMatch(JSON.stringify({ report, state: view.state() }), /synthetic-password|private-node|example\.invalid|Private-node/);
 
-  const day = new Date().toISOString().slice(0, 10);
+  const day = new Date(now).toISOString().slice(0, 10);
   const exactWindow = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&outcome=clean`);
   assert.equal(exactWindow.status, 200);
   const exactReport = await exactWindow.json() as any;
@@ -139,12 +141,14 @@ test('successful imports feed admin-only, filtered import statistics without per
 });
 
 test('import statistics API cursor pages exclude batches committed after the first page', async t => {
+  const now = Date.UTC(2026, 11, 21, 12);
+  t.mock.method(Date, 'now', () => now);
   const view = fixture(t);
   for (const value of ['trojan://first@first.example.invalid:443', 'trojan://second@second.example.invalid:443']) {
     const imported = await view.request('/api/nodes/import', { method: 'POST', body: { mode: 'text', value } });
     assert.equal(imported.status, 200);
   }
-  const day = new Date().toISOString().slice(0, 10);
+  const day = new Date(now).toISOString().slice(0, 10);
   const firstResponse = await view.request(`/api/nodes/import/statistics?from=${day}&through=${day}&limit=1`);
   assert.equal(firstResponse.status, 200);
   const firstPage = await firstResponse.json() as any;

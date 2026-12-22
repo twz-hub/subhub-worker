@@ -131,8 +131,13 @@ test('target change discards old deliveries and bounded retry exhaustion expires
       queue = JSON.parse(await readFile(path, 'utf8'));
     }
     assert.equal(queue.entries[0].attempts, 5);
-    assert.equal(await deliverQueuedWebhook({ ...report, checkedAt: '2026-12-12T00:01:00Z' },
-      { ...options, url: 'https://hooks.invalid/two', now: queue.entries[0].nextAt, send: () => assert.fail('sixth attempt') }), 'failed');
+    const deliveries = [];
+    assert.equal(await deliverQueuedWebhook({ ...report, checkedAt: '2026-12-12T00:01:00Z', alerts: [] },
+      { ...options, url: 'https://hooks.invalid/two', now: queue.entries[0].nextAt,
+        send: async value => { deliveries.push(value); return 'sent'; } }), 'failed');
+    assert.equal(deliveries.length, 1);
+    assert.deepEqual(deliveries[0].alerts, []);
+    assert.equal(deliveries[0].alertSeverity, 'notice');
     assert.equal(await deliverQueuedWebhook({ ...report, checkedAt: '2026-12-12T23:59:00Z' },
       { ...options, now: baseNow + 86400000, send: async () => 'sent' }), 'sent');
     assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).entries, []);
@@ -170,7 +175,9 @@ test('concurrent monitor processes share an exclusive queue lock', async () => {
     const options = { enabled: 'true', url: 'https://hooks.invalid/', path, now };
     const pending = deliverQueuedWebhook(report, { ...options, send: async () => { entered(); await paused; return 'sent'; } });
     await enteredSend;
-    assert.equal(await deliverQueuedWebhook(report, { ...options, send: () => assert.fail('concurrent send') }), 'failed');
+    let concurrentAttempts = 0;
+    assert.equal(await deliverQueuedWebhook(report, { ...options, send: () => { concurrentAttempts++; return 'sent'; } }), 'failed');
+    assert.equal(concurrentAttempts, 0);
     release();
     assert.equal(await pending, 'sent');
   });

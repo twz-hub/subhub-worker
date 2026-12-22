@@ -45,8 +45,9 @@ test('duplicate source suggestions are bounded, canonicalized and require a sign
   assert.equal(plan.keepId, 'source-a');
   assert.equal(plan.removeId, 'source-b');
   assert.equal(plan.afterKeep, '["node-a","node-b"]');
-  await assert.rejects(readDuplicateSourcePlan(token, 'wrong-secret-that-is-long-enough-to-pass-validation', 1_800_000_000_001));
-  await assert.rejects(readDuplicateSourcePlan(token, secret, plan.expiresAt));
+  await assert.rejects(readDuplicateSourcePlan(token, 'wrong-secret-that-is-long-enough-to-pass-validation', 1_800_000_000_001),
+    /重复来源计划签名无效/);
+  await assert.rejects(readDuplicateSourcePlan(token, secret, plan.expiresAt), /重复来源计划过期或无效/);
   await assert.rejects(readDuplicateSourcePlan(token.split('.')[0] + '.%', secret, 1_800_000_000_001), /签名无效/);
 });
 

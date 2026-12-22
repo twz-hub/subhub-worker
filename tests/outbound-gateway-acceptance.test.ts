@@ -110,9 +110,11 @@ test('Gateway acceptance runner cannot target production, local servers or arbit
   for (const target of ['https://proxy.tangwz.cn', 'http://127.0.0.1:8802',
     'https://subhub-gateway-acceptance.synthetic.workers.dev.attacker.invalid', origin + '/case/public',
     origin + '?url=http://127.0.0.1', origin + '#fragment', 'https://user:pass@' + cloudHost]) {
-    await assert.rejects(runGatewayAcceptance(target, { remote: true, request() { assert.fail('invalid target must not fetch'); } }));
+    await assert.rejects(runGatewayAcceptance(target, { remote: true, request() { assert.fail('invalid target must not fetch'); } }),
+      /Only an explicitly selected isolated Gateway acceptance workers\.dev deployment is permitted|Supply the fixture origin only/);
   }
-  await assert.rejects(runGatewayAcceptance(origin, { request() { assert.fail('explicit remote switch required'); } }));
+  await assert.rejects(runGatewayAcceptance(origin, { request() { assert.fail('explicit remote switch required'); } }),
+    /Only an explicitly selected isolated Gateway acceptance workers\.dev deployment is permitted/);
 });
 
 test('Gateway acceptance runner preserves incomplete status even with expected public and rebind observations', async () => {
@@ -138,5 +140,12 @@ test('Gateway acceptance runner preserves incomplete status even with expected p
 test('Gateway acceptance runner rejects an endpoint that claims enforcement proof without log correlation', async () => {
   await assert.rejects(runGatewayAcceptance(origin, { remote: true, request: async () => Response.json({
     fixture: GATEWAY_FIXTURE_MARKER, cloudAcceptanceComplete: true, probesEnabled: true, egressBindingPresent: true,
-  }) }));
+  }) }), /Fixture must not claim cloud enforcement proof/);
+});
+
+test('Gateway acceptance runner does not echo untrusted response fields on failure', async () => {
+  const secret = 'synthetic-secret-token';
+  await assert.rejects(runGatewayAcceptance(origin, { remote: true,
+    request: async () => Response.json({ fixture: secret, cloudAcceptanceComplete: false }) }),
+  error => !String(error).includes(secret));
 });

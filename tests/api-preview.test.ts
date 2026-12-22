@@ -284,3 +284,27 @@ for (const change of ['dead', 'disabled'] as const) {
     assert.match(links, /^trojan:\/\//);
   });
 }
+
+test('protocol distribution endpoint restricts access and reports enabled normalized types', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  db.addNode('vless-a', { type: 'VLESS', server: 'vless-a.example.test', port: 443 });
+  db.addNode('vless-b', { type: 'vless', server: 'vless-b.example.test', port: 443 });
+  db.addNode('hysteria', { type: 'hysteria2', server: 'hysteria.example.test', port: 443 });
+  db.addNode('disabled', { type: 'trojan', server: 'disabled.example.test', port: 443 }, { disabled: 1 });
+  const env = { DB: db } as unknown as Env;
+  const context = (role: 'admin' | 'user' | null) => {
+    const url = new URL('https://overview.example.test/api/overview/protocol-distribution');
+    return { env, url, request: new Request(url), data: {},
+      session: role ? { id: 'synthetic-user', username: 'synthetic', role, version: 'synthetic-version' } : undefined } as Context;
+  };
+
+  assert.equal((await apiRoutes['GET /api/overview/protocol-distribution'](context(null))).status, 401);
+  assert.equal((await apiRoutes['GET /api/overview/protocol-distribution'](context('user'))).status, 403);
+  const response = await apiRoutes['GET /api/overview/protocol-distribution'](context('admin'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, total: 3, protocols: [
+    { type: 'vless', count: 2, share: 0.667 },
+    { type: 'hysteria2', count: 1, share: 0.333 },
+  ] });
+});

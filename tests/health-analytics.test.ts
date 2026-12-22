@@ -192,7 +192,8 @@ test('probe aggregation reports bounded day, country and reason buckets without 
   assert.doesNotMatch(JSON.stringify(days), /name|server|detail|password/);
 });
 
-test('probe aggregate route is admin-only, bounded and validates grouping parameters', async () => {
+test('probe aggregate route is admin-only, bounded and validates grouping parameters', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: NOW });
   const rows = [{ country: 'JP', history: '[{"t":"2026-12-04 08:00:00","ok":1,"ms":25}]' }];
   const env = { DB: { prepare: () => ({ all: async () => ({ results: rows }) }) } } as unknown as Env;
   const url = new URL('https://panel.example.invalid/api/analytics/probes?days=7&group=country');
@@ -207,6 +208,11 @@ test('probe aggregate route is admin-only, bounded and validates grouping parame
   assert.deepEqual(payload, { ok: true, probes: payload.probes });
   assert.equal(payload.probes.group, 'country');
   assert.ok(Array.isArray(payload.probes.buckets));
+  assert.equal(payload.probes.buckets.length, 1);
+  assert.deepEqual(payload.probes.buckets[0], {
+    key: 'JP', probes: 1, alive: 1, dead: 0, skipped: 0, alive_pct: 100,
+    avg_latency_ms: 25, p95_latency_ms: 25, reasons: [{ reason: 'success', count: 1 }],
+  });
   for (const query of ['raw=1', 'days=7&days=7', 'group=day&group=country', 'group=', 'days=', 'days=1']) {
     const invalid = { ...admin, url: new URL('?' + query, url) } as Context;
     assert.equal((await healthAnalyticsRoutes['GET /api/analytics/probes'](invalid)).status, 400);

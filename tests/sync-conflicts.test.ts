@@ -32,11 +32,14 @@ test('conflict preview reports current shared ownership and field decisions with
 
 test('preview refuses malformed query, corrupt memberships and oversized inventories', async () => {
   for (const suffix of ['?sourceId=', '?sourceId=../bad', '?sourceId=first&sourceId=second', '?password=secret', '?sourceId=unknown', '?limit=101', '?limit=', '?after=', '?limit=1&limit=2']) {
-    await assert.rejects(previewSyncConflicts(fixture().env, new URL('https://example.invalid/' + suffix)));
+    await assert.rejects(previewSyncConflicts(fixture().env, new URL('https://example.invalid/' + suffix)),
+      /同步冲突查询参数无效|订阅源不存在/);
   }
   for (const sources of [[{ id: 'first', node_ids: null }], [{ id: 'first', node_ids: '{}' }], [{ id: 'first', node_ids: '["../bad"]' }],
     Array.from({ length: 101 }, (_, index) => ({ id: String(index), node_ids: '[]' }))]) {
-    await assert.rejects(previewSyncConflicts(fixture({ sources }).env, new URL('https://example.invalid/')));
+    await assert.rejects(previewSyncConflicts(fixture({ sources }).env, new URL('https://example.invalid/')),
+      /订阅源节点列表无效|同步冲突成员关系超过预览上限|同步冲突库存超过预览上限/);
   }
-  await assert.rejects(previewSyncConflicts(fixture({ nodes: Array(5001).fill({ id: 'a' }) }).env, new URL('https://example.invalid/')));
+  await assert.rejects(previewSyncConflicts(fixture({ nodes: Array(5001).fill({ id: 'a' }) }).env, new URL('https://example.invalid/')),
+    /同步冲突库存超过预览上限/);
 });

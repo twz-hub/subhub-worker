@@ -15,7 +15,9 @@ left unchanged. No automatic cleanup or installation is performed.
 
 The tool copies current files from the explicit `src`, `static`, `migrations`,
 `scripts`, `tests`, and `qa` directories, plus `package.json`,
-`package-lock.json`, `tsconfig.json`, and `README.md`. It excludes hidden entries,
+`package-lock.json`, `tsconfig.json`, and `README.md`. It also copies `docs/` and
+`.github/workflows/verify.yml` when present because regression tests read those
+files directly; if either is absent, those tests fail rather than skip. It excludes hidden entries,
 dotenv files, dependency/state directories, private-key and database files,
 common secrets/credentials documents, and nested symlinks. `README.md` is needed
 by the existing documentation regression tests. Source roots and required root
