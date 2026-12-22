@@ -452,6 +452,27 @@ test('restore final statements share the business transaction and roll back as o
   assert.deepEqual(db.rows('SELECT id,name,status FROM nodes ORDER BY id'), before);
 });
 
+test('restore only clears coordinator sync state after the D1 transaction commits', async context => {
+  const { db, env } = fixture(context), events: string[] = [];
+  const snapshot = () => db.rows('SELECT id FROM nodes ORDER BY id').map(row => row.id).join(',');
+  env.CLOUD = {
+    cancelStagedSync: async () => { events.push(`cancel:${snapshot()}`); },
+    resumableSyncSourceId: async () => { events.push(`read-resumable:${snapshot()}`); return 'source-1'; },
+    discardResumableSyncSource: async sourceId => { events.push(`discard:${sourceId}:${snapshot()}`); return true; },
+  } as unknown as Env['CLOUD'];
+  await restoreBackup(env, payload([node(1)]));
+  events.length = 0;
+
+  await assert.rejects(restoreBackup(env, payload([node(2)]), [
+    env.DB.prepare('UPDATE missing_restore_table SET id=?').bind('forced_failure'),
+  ]));
+  assert.deepEqual(db.rows('SELECT id FROM nodes ORDER BY id'), [{ id: 'node-1' }]);
+  assert.deepEqual(events, []);
+
+  await restoreBackup(env, payload([node(3)]));
+  assert.deepEqual(events, ['cancel:node-3', 'read-resumable:node-3', 'discard:source-1:node-3']);
+});
+
 test('preview rejects the same invalid business payloads as restore', async context => {
   const { env, db } = fixture(context);
   for (const input of [{ nodes: [null] }, { nodes: [], version: 4 }, { nodes: [], tokens: [{ token: 'PRIVATE' }] },

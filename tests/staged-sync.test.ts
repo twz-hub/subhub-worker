@@ -19,10 +19,17 @@ class StageStorage implements StagedSyncStorage {
   values = new Map<string, unknown>();
   maxValueBytes = 0;
   failComplete = false;
+  putCalls = 0;
+  failPutCall: number | null = null;
   async get<Value>(key: string): Promise<Value | undefined> {
     return structuredClone(this.values.get(key)) as Value | undefined;
   }
   async put(values: Record<string, unknown>) {
+    this.putCalls++;
+    if (this.failPutCall === this.putCalls) {
+      this.failPutCall = null;
+      throw new Error('SYNTHETIC_STORAGE_FAILURE');
+    }
     assert.ok(Object.keys(values).length <= 128);
     if (this.failComplete && (values['staged-sync:job'] as any)?.phase === 'complete') {
       this.failComplete = false;
@@ -177,6 +184,25 @@ test('duplicate enqueue, cancel, oversized input and interrupted receiving fail 
   await view.advance();
   assert.equal((await view.engine().status()).job?.error, 'STAGED_SYNC_FAILED');
   assert.equal(view.mutations(), baseline);
+});
+
+test('a transient enqueue storage failure cleans the partial receipt and allows immediate retry', async context => {
+  const view = fixture(context), engine = view.engine();
+  view.storage.failPutCall = view.storage.putCalls + 2;
+
+  await assert.rejects(engine.enqueue(view.sub(), links(1)), /SYNTHETIC_STORAGE_FAILURE/);
+  const interrupted = await engine.status();
+  assert.equal(interrupted.job?.phase, 'failed');
+  assert.equal(interrupted.job?.error, 'STAGED_SYNC_FAILED');
+  assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
+  assert.deepEqual((await engine.history({ beforeId: null, limit: 10 })).entries.map(entry => entry.phase), ['failed']);
+
+  await engine.enqueue(view.sub(), links(2));
+  assert.equal((await engine.status()).job?.phase, 'parsing');
+  assert.deepEqual((await engine.history({ beforeId: null, limit: 10 })).entries.map(entry => entry.phase), ['failed']);
+  const current = view.storage.values.get('staged-sync:job') as any;
+  assert.equal([...view.storage.values.keys()].filter(key => key.includes(':raw:') && key.startsWith(`staged-sync:${current.id}:`)).length,
+    current.rawCount);
 });
 
 test('clock rollback never writes a completion before job creation', async context => {

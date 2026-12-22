@@ -554,9 +554,6 @@ export async function restoreBackup(env: Env, payload: Record<string, any>, fina
   serializeBackup(payload);
   const compatiblePayload = normalizeBackupForRestore(payload);
   const { nodes, restoredTokens, restoredSubs, patch, impact } = await prepareRestore(compatiblePayload, env);
-  await env.CLOUD?.cancelStagedSync?.();
-  const resumableSourceId = await env.CLOUD?.resumableSyncSourceId?.();
-  if (resumableSourceId) await env.CLOUD?.discardResumableSyncSource?.(resumableSourceId);
   const statements: D1PreparedStatement[] = [
     env.DB.prepare("UPDATE health_jobs SET state='cancelled',lease_token=NULL,lease_until=0 WHERE state='running'"),
     env.DB.prepare('DELETE FROM nodes'), ...nodeInsertStatements(env, nodes),
@@ -572,5 +569,8 @@ export async function restoreBackup(env: Env, payload: Record<string, any>, fina
   ];
   for (const [key, value] of Object.entries(patch)) statements.push(env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key, JSON.stringify(value)));
   await env.DB.batch([...statements, ...finalStatements]);
+  await env.CLOUD?.cancelStagedSync?.();
+  const resumableSourceId = await env.CLOUD?.resumableSyncSourceId?.();
+  if (resumableSourceId) await env.CLOUD?.discardResumableSyncSource?.(resumableSourceId);
   return impact;
 }

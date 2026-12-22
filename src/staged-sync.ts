@@ -390,24 +390,31 @@ export class StagedSync {
         userinfo !== null && (typeof userinfo !== 'string' || userinfo.length > 4096)) throw new PublicError('分片同步输入无效或超过限制');
     const previous = await this.load();
     readHistory(await this.storage.get<unknown>(HISTORY_KEY));
-    if (previous && !terminal(previous) && previous.expiresAt > this.clock()) throw new PublicError('已有分片同步任务，请等待完成或取消');
-    if (previous && !terminal(previous)) await this.finish(previous, 'failed', 'STAGED_SYNC_EXPIRED');
+    const interruptedReceiving = previous?.phase === 'receiving';
+    if (previous && interruptedReceiving) await this.finish(previous, 'failed', 'STAGED_SYNC_FAILED');
+    else if (previous && !terminal(previous) && previous.expiresAt > this.clock()) throw new PublicError('已有分片同步任务，请等待完成或取消');
+    else if (previous && !terminal(previous)) await this.finish(previous, 'failed', 'STAGED_SYNC_EXPIRED');
     else if (previous) await this.recordHistory(previous);
-    if (previous) await this.cleanup(previous);
+    if (previous && !interruptedReceiving) await this.cleanup(previous);
     const createdAt = this.clock(), contentHash = await sha256(value);
     const job: Job = { version: 2, id: id(), sourceId: str(sub.id), baselineVersion: await sourceVersion(sub), phase: 'receiving', createdAt,
       expiresAt: createdAt + STAGED_SYNC_LIMITS.lifetimeMs, rawCount: Math.ceil(value.length / STAGED_SYNC_LIMITS.chunkCharacters),
       pageCount: 0, pageCursor: 0, processed: 0, total: 0, userinfo, bodyLength: value.length, contentHash, nextAt: createdAt + 1000 };
-    await this.storage.put({ [JOB_KEY]: job });
-    for (let start = 0; start < job.rawCount; start += 64) {
-      const values: Record<string, unknown> = {};
-      for (let index = start; index < Math.min(start + 64, job.rawCount); index++) {
-        values[rawKey(job, index)] = value.slice(index * STAGED_SYNC_LIMITS.chunkCharacters, (index + 1) * STAGED_SYNC_LIMITS.chunkCharacters);
+    try {
+      await this.storage.put({ [JOB_KEY]: job });
+      for (let start = 0; start < job.rawCount; start += 64) {
+        const values: Record<string, unknown> = {};
+        for (let index = start; index < Math.min(start + 64, job.rawCount); index++) {
+          values[rawKey(job, index)] = value.slice(index * STAGED_SYNC_LIMITS.chunkCharacters, (index + 1) * STAGED_SYNC_LIMITS.chunkCharacters);
+        }
+        await this.storage.put(values);
       }
-      await this.storage.put(values);
+      job.phase = 'parsing';
+      await this.storage.put({ [JOB_KEY]: job });
+    } catch (error) {
+      try { await this.finish(job, 'failed', 'STAGED_SYNC_FAILED'); } catch {}
+      throw error;
     }
-    job.phase = 'parsing';
-    await this.storage.put({ [JOB_KEY]: job });
     return this.statusUnlocked();
   }
 
