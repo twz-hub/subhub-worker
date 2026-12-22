@@ -13,7 +13,7 @@ register('data:text/javascript,' + encodeURIComponent(`
     return nextResolve(specifier, context);
   }
 `), import.meta.url);
-const { advanceChecks, planScheduledHealthChecks, queueScheduledHealthChecks } = await import('../src/health.ts');
+const { advanceChecks, planScheduledHealthChecks, queueScheduledHealthChecks, runtime } = await import('../src/health.ts');
 
 class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');
@@ -166,6 +166,7 @@ test('a superseded batch cannot update nodes, progress, summary, or another owne
     }
   };
   const result = await advanceChecks(view.env);
+  assert.equal(result.advanced, false);
   assert.equal(result.progress, null);
   const job = view.database.sqlite.prepare("SELECT * FROM health_jobs WHERE id='job'").get()!;
   assert.equal(job.done, 0);
@@ -185,6 +186,7 @@ test('an expired lease fences writes even when the token was not replaced', asyn
     }
   };
   const result = await advanceChecks(view.env);
+  assert.equal(result.advanced, false);
   assert.equal(result.progress, null);
   const job = view.database.sqlite.prepare("SELECT * FROM health_jobs WHERE id='job'").get()!;
   assert.equal(job.done, 0);
@@ -192,4 +194,32 @@ test('an expired lease fences writes even when the token was not replaced', asyn
   assert.equal(view.database.sqlite.prepare('SELECT COUNT(*) AS n FROM health_items WHERE done=1').get()!.n, 0);
   assert.equal(view.database.sqlite.prepare('SELECT COUNT(*) AS n FROM settings').get()!.n, 0);
   assert.equal(view.database.sqlite.prepare("SELECT COUNT(*) AS n FROM nodes WHERE last_check <> '2026-12-01 08:00:00'").get()!.n, 0);
+});
+
+test('lease loss during final health summary does not report a completed batch', async t => {
+  const view = fixture(3);
+  t.after(() => view.database.sqlite.close());
+  let batches = 0;
+  view.database.beforeBatch = () => {
+    batches++;
+    if (batches === 2) view.database.sqlite.exec("UPDATE health_jobs SET lease_until=0 WHERE id='job'");
+  };
+  const result = await advanceChecks(view.env);
+  assert.equal(result.advanced, false);
+  assert.equal(result.progress, null);
+  const job = view.database.sqlite.prepare("SELECT state,done,lease_token,lease_until FROM health_jobs WHERE id='job'").get()!;
+  assert.equal(job.state, 'running');
+  assert.equal(job.done, 3);
+  assert.equal(job.lease_token, null);
+  assert.equal(job.lease_until, 0);
+  assert.equal(view.database.sqlite.prepare('SELECT COUNT(*) AS n FROM settings').get()!.n, 0);
+});
+
+test('runtime clamps negative persisted health timestamps to an immediate schedule', async context => {
+  const database = new MemoryD1();
+  context.after(() => database.sqlite.close());
+  database.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('last_check', JSON.stringify('1960-01-01 00:00:00'));
+  const status = await runtime({ DB: database } as unknown as Env);
+  assert.ok((status.next_check_ts ?? -1) > 0);
+  assert.equal(status.next_check, '下次调度时执行');
 });

@@ -131,7 +131,7 @@ const productionDependencies: SchedulerDependencies = {
       const result = env.CLOUD?.syncSubscriptionResumable
         ? await env.CLOUD.syncSubscriptionResumable(env, due)
         : await syncSubscription(env, due, leaseToken || undefined);
-      changed = !('unchanged' in result) && !('retained' in result);
+      changed = syncResultChanged(result);
     }, true);
     // Selection is ordered by last attempt; give the next subscription its turn.
     return { nextAt: nowMs + MINUTE, changed };
@@ -154,8 +154,8 @@ export async function cleanupExpiredRows(env: Env, nowMs: number): Promise<boole
   const results = await env.DB.batch([
     env.DB.prepare(`DELETE FROM login_attempts WHERE rowid IN (
       SELECT rowid FROM login_attempts
-      WHERE (username LIKE 'register:%' AND locked_until <= ?)
-        OR (username NOT LIKE 'register:%' AND updated_at < ?)
+      WHERE (username LIKE 'register-attempt:%' AND locked_until <= ?)
+        OR (username NOT LIKE 'register-attempt:%' AND updated_at < ?)
       ORDER BY updated_at, username LIMIT ?)`)
       .bind(current, current - 3600, CLEANUP_BATCH_SIZE),
     env.DB.prepare(`DELETE FROM health_jobs WHERE rowid IN (
@@ -342,11 +342,20 @@ export function isQuotaError(error: unknown): boolean {
   return /FREE_D1_(?:BUDGET|QUOTA)|D1[^\n]*(?:daily|quota|read limit|write limit)|daily[^\n]*(?:limit|quota)/i.test(text);
 }
 
+export function syncResultChanged(result: unknown): boolean {
+  return isRecord(result) && Object.hasOwn(result, 'change');
+}
+
 function nextAlarm(state: SchedulerState, nowMs: number): number {
   if (state.quotaPausedUntil > nowMs) return state.quotaPausedUntil;
   const due = PHASES.map(phase => phase === 'health'
     ? Math.max(state.due[phase], state.healthPausedUntil) : state.due[phase]);
   return Math.max(nowMs + 1000, Math.min(...due));
+}
+
+function persistedTimestampMs(value: unknown, nowMs: number): number {
+  const parsed = timestamp(str(value)) * 1000;
+  return parsed > nowMs ? 0 : parsed;
 }
 
 export interface ScheduledStepResult {
@@ -411,11 +420,11 @@ export async function runScheduledStep(
             state.due.health = nowMs + (result.advanced ? HEALTH_BATCH_INTERVAL : 15_000);
             if (result.progress && result.progress.done >= result.progress.total) {
               state.due.health = Math.max(nowMs + HEALTH_BATCH_INTERVAL,
-                timestamp(str(settings.last_check)) * 1000 + policy.effective_check_interval_min * MINUTE);
+                persistedTimestampMs(settings.last_check, nowMs) + policy.effective_check_interval_min * MINUTE);
             }
           }
         } else {
-          const dueAt = timestamp(str(settings.last_check)) * 1000 + policy.effective_check_interval_min * MINUTE;
+          const dueAt = persistedTimestampMs(settings.last_check, nowMs) + policy.effective_check_interval_min * MINUTE;
           if (!policy.effective_check_interval_min || !state.nodeCount) state.due.health = nowMs + IDLE_INTERVAL;
           else if (dueAt > nowMs) state.due.health = dueAt;
           else {
@@ -462,7 +471,7 @@ export async function runScheduledStep(
         state.due.backup = nextBackupDay(nowMs);
       } else if (phase === 'clash') {
         const intervalMin = Math.max(FREE_CLASH_SYNC_MINUTES, Number(settings.clash_sync_min) || 0);
-        const dueAt = timestamp(str(settings.last_clash_sync)) * 1000 + intervalMin * MINUTE;
+        const dueAt = persistedTimestampMs(settings.last_clash_sync, nowMs) + intervalMin * MINUTE;
         if (!settings.clash_api_url || !settings.clash_sync_min) state.due.clash = nowMs + IDLE_INTERVAL;
         else if (dueAt > nowMs) state.due.clash = dueAt;
         else { await deps.clash(env); changed = true; state.due.clash = nowMs + intervalMin * MINUTE; }

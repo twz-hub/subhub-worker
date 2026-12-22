@@ -2867,6 +2867,13 @@ const routes: Record<string, Handler> = {
     if (selection.searchParams.getAll('preview').length > 1 || (preview !== '0' && preview !== '1')) {
       throw new PublicError('健康告警预览参数无效');
     }
+    if (preview === '0') {
+      const origin = ctx.request.headers.get('Origin');
+      const fetchSite = ctx.request.headers.get('Sec-Fetch-Site');
+      if (origin && origin !== ctx.url.origin || fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        return fail('不允许跨站请求', 403);
+      }
+    }
     selection.searchParams.delete('preview');
     let channelPolicy: ReturnType<typeof readConfiguredAlertChannelPolicy>;
     try { channelPolicy = readConfiguredAlertChannelPolicy(ctx.env.ALERT_CHANNEL_POLICY_JSON); }

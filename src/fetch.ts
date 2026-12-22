@@ -86,49 +86,43 @@ export async function readLimitedData(body: ReadableStream<Uint8Array> | null, l
     try { return decoder.decode(chunk, { stream }); }
     catch { throw new InvalidUtf8Error(); }
   };
-  let size = 0, text = '';
-  const chunks: Uint8Array[] = [];
+  let size = 0, text = '', bytes = new Uint8Array(), reads = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let interrupted: AppSignal | undefined;
-  let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
-  let abort: (() => void) | undefined;
-  const timeout = timeoutMs > 0 || signal ? new Promise<never>((_resolve, reject) => {
-    const interrupt = (code: 'REQUEST_BODY_TIMEOUT' | 'REQUEST_CANCELLED') => {
-      if (interrupted) return;
-      interrupted = new AppSignal(code);
-      // Cancel the source without waiting for an untrusted underlying cancel hook.
-      void reader.cancel().catch(() => {});
-      reject(interrupted);
-    };
-    abort = () => interrupt('REQUEST_CANCELLED');
+  const interrupt = (code: 'REQUEST_BODY_TIMEOUT' | 'REQUEST_CANCELLED') => {
+    if (interrupted) return;
+    interrupted = new AppSignal(code);
+    void reader.cancel().catch(() => {});
+  };
+  const abort = () => interrupt('REQUEST_CANCELLED');
+  try {
     if (timeoutMs > 0) timer = setTimeout(() => interrupt('REQUEST_BODY_TIMEOUT'), timeoutMs);
     if (signal?.aborted) abort();
     else signal?.addEventListener('abort', abort, { once: true });
-  }) : undefined;
-  try {
     for (;;) {
-      pendingRead = reader.read();
-      const chunk = await (timeout ? Promise.race([pendingRead, timeout]) : pendingRead);
-      pendingRead = undefined;
-      // Cancellation may settle the pending read before the control promise
-      // wins the race. Preserve its reason instead of accepting a partial body.
+      if ((timeoutMs > 0 || signal) && ++reads % 4096 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+      if (interrupted) throw interrupted;
+      const chunk = await reader.read();
       if (interrupted) throw interrupted;
       if (chunk.done) break;
-      size += chunk.value.byteLength;
-      if (size > limit) { void reader.cancel().catch(() => {}); throw new PublicError(`响应超过 ${limit / 1024 / 1024} MiB 限制`); }
-      chunks.push(chunk.value);
+      const nextSize = size + chunk.value.byteLength;
+      if (nextSize > limit) throw new PublicError(`响应超过 ${limit / 1024 / 1024} MiB 限制`);
+      if (nextSize > bytes.length) {
+        const expanded = new Uint8Array(Math.min(limit, Math.max(nextSize, bytes.length * 2, 1024)));
+        expanded.set(bytes);
+        bytes = expanded;
+      }
+      bytes.set(chunk.value, size);
+      size = nextSize;
       text += decode(chunk.value, true);
     }
-    const bytes = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return { text: text + decode(), bytes };
+    return { text: text + decode(), bytes: size === bytes.length ? bytes : bytes.slice(0, size) };
+  } catch (error) {
+    if (!interrupted) void reader.cancel().catch(() => {});
+    throw interrupted ?? error;
   } finally {
-    if (timer) clearTimeout(timer);
-    if (abort) signal?.removeEventListener('abort', abort);
-    // Cancellation settles an outstanding read; release the lock only after
-    // doing so because ReadableStream forbids releasing it while reads pend.
-    if (interrupted && pendingRead) await pendingRead.catch(() => {});
+    if (timer !== undefined) clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
     reader.releaseLock();
   }
 }

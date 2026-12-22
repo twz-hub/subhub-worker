@@ -210,6 +210,17 @@ test('automatic schedule uses effective interval rather than the unsafe requeste
   assert.ok(result.state.due.health > START + 24 * 3600_000);
 });
 
+test('future persisted health timestamps do not block automatic checks', async () => {
+  let queues = 0;
+  const deps = dependencies({
+    settings: async () => ({ ...defaults, last_check: '2099-01-01T00:00:00Z' }),
+    queueHealth: async () => { queues++; return { queued: true, checking: true }; },
+  });
+  const result = await runScheduledStep(env, only('health', { nodeCount: 1 }), { nowMs: START, dependencies: deps });
+  assert.equal(queues, 1);
+  assert.equal(result.changed, true);
+});
+
 test('sync and Clash use Free minimum intervals', async () => {
   let syncInterval = 0, clashes = 0;
   const deps = dependencies({
@@ -224,6 +235,18 @@ test('sync and Clash use Free minimum intervals', async () => {
   const clashResult = await runScheduledStep(env, only('clash'), { nowMs: START, dependencies: deps });
   assert.equal(clashes, 0);
   assert.equal(clashResult.state.due.clash, Date.parse('2026-11-19T01:45:00Z'));
+});
+
+test('future persisted Clash timestamps do not block remote sync', async () => {
+  let clashes = 0;
+  const deps = dependencies({
+    settings: async () => ({ ...defaults, clash_api_url: 'https://example.com', clash_sync_min: 60,
+      last_clash_sync: '2099-01-01T00:00:00Z' }),
+    clash: async () => { clashes++; },
+  });
+  const result = await runScheduledStep(env, only('clash'), { nowMs: START, dependencies: deps });
+  assert.equal(clashes, 1);
+  assert.equal(result.changed, true);
 });
 
 test('manual deployment skips remote phases before settings or remote work is read', async () => {
@@ -365,6 +388,30 @@ test('cleanup deletes bounded batches and signals that another pass is due', asy
   assert.equal(await cleanupExpiredRows(env, nowMs), false);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM login_attempts').get()!.count, 0);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM health_jobs').get()!.count, 0);
+});
+
+test('cleanup removes expired registration throttles but retains live ones', async context => {
+  const sqlite = new DatabaseSync(':memory:');
+  context.after(() => sqlite.close());
+  sqlite.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'));
+  const nowMs = Date.parse('2026-12-12T12:00:00Z'), now = Math.floor(nowMs / 1000);
+  const insert = sqlite.prepare('INSERT INTO login_attempts(username,failures,locked_until,updated_at) VALUES(?,?,?,?)');
+  insert.run('register-attempt:expired', 30, now - 1, now);
+  insert.run('register-attempt:live', 30, now + 300, now - 7200);
+  const env = { DB: { prepare(sql: string) {
+    let bindings: unknown[] = [];
+    const statement = { bind(...values: unknown[]) { bindings = values; return statement; }, async run() {
+      const result = sqlite.prepare(sql).run(...bindings as any[]);
+      return { meta: { changes: Number(result.changes) } };
+    } };
+    return statement;
+  }, async batch(statements: Array<{ run(): Promise<unknown> }>) {
+    return Promise.all(statements.map(statement => statement.run()));
+  } } } as unknown as Env;
+
+  assert.equal(await cleanupExpiredRows(env, nowMs), false);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM login_attempts WHERE username='register-attempt:expired'").get()!.count, 0);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM login_attempts WHERE username='register-attempt:live'").get()!.count, 1);
 });
 
 test('cleanup schedules a short retry while bounded work remains', async () => {

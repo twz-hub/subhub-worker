@@ -31,6 +31,23 @@ test('unknown, duplicated, escaped and oversized backup root fields reject befor
   }
 });
 
+test('decoded duplicate keys reject within each object but not in its siblings', () => {
+  assert.throws(() => assertJsonTextLimits('{"limit":1,"l\\u0069mit":2}', API_JSON_LIMITS), /重复/);
+  assert.throws(() => parseBackup('{"nodes":[{"detail":{"port":80,"p\\u006frt":443}}]}'), /重复/);
+  assert.doesNotThrow(() => parseBackup('{"nodes":[{"id":"a"},{"id":"b"}],"settings":{"id":1}}'));
+});
+
+test('JSON numbers that would be stored as null cannot silently replace backup values', () => {
+  for (const raw of ['1e309', '-1E+309', '9'.repeat(400)]) {
+    assert.throws(() => parseBackup(`{"nodes":[],"settings":{"check_timeout_s":${raw}}}`), /JSON/);
+    assert.throws(() => assertJsonTextLimits(`{"count":${raw}}`, API_JSON_LIMITS), /JSON/);
+  }
+  for (const count of [NaN, Infinity, -Infinity]) {
+    assert.throws(() => serializeBackup({ nodes: [], settings: { count } }), /JSON/);
+  }
+  assert.doesNotThrow(() => parseBackup('{"nodes":[],"settings":{"ratio":1e-3,"text":"1e309"}}'));
+});
+
 test('a small but allocation-heavy backup under a recognized field is rejected before graph allocation', t => {
   const text = '{"nodes":[],"settings":{"unused":[' + '{},'.repeat(2_000_000 - 1) + '{}]}}';
   assert.ok(Buffer.byteLength(text) < 8 * 1024 * 1024);

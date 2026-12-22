@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { estimateSyncWrites, selectSyncSource } from '../src/sync-queue.ts';
 import { nextUtcDay } from '../src/free-policy.ts';
-import { createSchedulerState, normalizeSchedulerState, runScheduledStep } from '../src/scheduler.ts';
+import { createSchedulerState, normalizeSchedulerState, runScheduledStep, syncResultChanged } from '../src/scheduler.ts';
 import type { Env } from '../src/types.ts';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
@@ -163,4 +163,10 @@ for (const membership of [JSON.stringify(Array(5000).fill('node')), 'null', '{}'
   assert.equal(result.state.due.sync, nextUtcDay(now));
   assert.deepEqual(result.state.syncAttempts, {});
   assert.ok(statements.every(sql => sql.startsWith('SELECT')));
+});
+
+test('resumable fetch progress is not reported as a subscription change', () => {
+  assert.equal(syncResultChanged({ added: 0, removed: 0, skipped: 0 }), false);
+  assert.equal(syncResultChanged({ added: 1, removed: 0, skipped: 0, change: { type: 'source_content_changed' } }), true);
+  assert.equal(syncResultChanged(Object.create({ change: {} })), false);
 });

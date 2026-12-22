@@ -194,6 +194,17 @@ test('corrupt checkpoints beyond the body limit restart without requesting an ou
   assert.ok(view.ranges[0].startsWith('bytes=0-'));
 });
 
+test('checkpoints with an offset but no persisted parts restart before fetching a later range', async context => {
+  const view = fixture(context, body), now = Date.parse('2026-12-12T12:00:00Z'), source = view.source();
+  view.storage.values.set('remote-sync:job', { version: 1, sourceId: 'source', createdAt: now,
+    expiresAt: now + RESUMABLE_SYNC_LIMITS.lifetimeMs, urlHash: await sha256(source.url),
+    baselineHash: await sha256(JSON.stringify([source.content_hash, source.node_ids])), offset: RESUMABLE_SYNC_LIMITS.chunkBytes,
+    total: new TextEncoder().encode(body).byteLength, parts: 0, userinfo: null, phase: 'fetching' });
+
+  await new ResumableSubscriptionSync(view.storage, () => now).advance(view.env, source);
+  assert.ok(view.ranges[0].startsWith('bytes=0-'));
+});
+
 test('a checkpoint at the body limit restarts and records fetch failures for source governance', async context => {
   const view = fixture(context, body), now = Date.parse('2026-12-12T12:00:00Z');
   view.storage.values.set('remote-sync:job', { version: 1, sourceId: 'source', createdAt: now,
@@ -262,6 +273,73 @@ test('missing validators abandon ranged continuation and explicitly retry the wh
   assert.equal((view.storage.values.get('remote-sync:job') as any).phase, 'committing');
   assert.equal((await engine.advance(view.env, view.source())).added, 1800);
   assert.equal(view.source().content_hash, await sha256(body));
+});
+
+test('a late or weak ETag cannot establish byte identity for parts already fetched', async context => {
+  for (const firstTag of [null, 'W/"v1"']) {
+    const view = fixture(context, body), encoded = new TextEncoder().encode(body);
+    const engine = new ResumableSubscriptionSync(view.storage);
+    view.setResponder((start, end) => {
+      const etag = firstTag ?? (start > 0 ? '"v2"' : null);
+      return new Response(encoded.slice(start, end + 1), { status: 206, headers: {
+        'Content-Range': `bytes ${start}-${end}/${encoded.length}`, ...(etag && { ETag: etag }),
+      } });
+    });
+    await engine.advance(view.env, view.source());
+    await engine.advance(view.env, view.source());
+    const job = view.storage.values.get('remote-sync:job') as any;
+    assert.equal(job.fullFetch, true);
+    assert.equal(job.offset, 0);
+    assert.equal(view.storage.values.has('remote-sync:part:0'), false);
+    assert.equal(view.source().content_hash, null);
+  }
+});
+
+test('a weak ETag still falls back to a valid Last-Modified validator', async context => {
+  const view = fixture(context, body), encoded = new TextEncoder().encode(body);
+  const modified = 'Wed, 21 Oct 2015 07:28:00 GMT';
+  const engine = new ResumableSubscriptionSync(view.storage);
+  view.setResponder((start, end) => new Response(encoded.slice(start, end + 1), { status: 206, headers: {
+    'Content-Range': `bytes ${start}-${end}/${encoded.length}`, ETag: 'W/"v1"', 'Last-Modified': modified,
+  } }));
+  await engine.advance(view.env, view.source());
+  await engine.advance(view.env, view.source());
+  const job = view.storage.values.get('remote-sync:job') as any;
+  assert.equal(job.fullFetch, undefined);
+  assert.equal(job.lastModified, modified);
+  assert.equal(job.phase, 'committing');
+  assert.equal((await engine.advance(view.env, view.source())).added, 1800);
+  assert.equal(view.source().content_hash, await sha256(body));
+});
+
+test('oversized optional traffic metadata cannot put resumable fetches into a restart loop', async context => {
+  const single = 'trojan://synthetic@edge.example:443#one';
+  for (const status of [200, 206]) {
+    const view = fixture(context, single), engine = new ResumableSubscriptionSync(view.storage);
+    view.setResponder(() => new Response(single, { status, headers: {
+      'subscription-userinfo': 'total=1000;' + 'x'.repeat(4096),
+      ...(status === 206 && { 'Content-Range': `bytes 0-${single.length - 1}/${single.length}` }),
+    } }));
+    await engine.advance(view.env, view.source());
+    assert.equal((await engine.advance(view.env, view.source())).added, 1);
+    assert.equal(view.ranges.length, 1);
+    assert.equal(view.source().traffic, '{}');
+  }
+});
+
+test('a pending remote commit cannot replace a newer local sync for the same URL', async context => {
+  const view = fixture(context, 'trojan://synthetic@old.example:443#old');
+  const engine = new ResumableSubscriptionSync(view.storage);
+  await engine.advance(view.env, view.source());
+  assert.equal((view.storage.values.get('remote-sync:job') as any).phase, 'committing');
+  const updated = await sha256('newer-local-content');
+  view.sqlite.prepare('UPDATE subscriptions SET content_hash=?').run(updated);
+  const before = view.mutations();
+  await engine.advance(view.env, view.source());
+  assert.equal(view.mutations(), before);
+  assert.equal(view.source().content_hash, updated);
+  assert.equal(view.ranges.length, 2);
+  assert.ok(view.ranges[1].startsWith('bytes=0-'));
 });
 
 test('truncated 206 responses discard the checkpoint and never mutate source data', async context => {

@@ -1,9 +1,9 @@
 import type { Env, ParsedNode } from './types';
 import { fingerprint, parseSubscriptionResponse } from './parser';
-import { commitPreparedSubscription } from './store';
+import { commitPreparedSubscription, SubscriptionSyncStateError, unchangedSubscriptionResult } from './store';
 import { isQuotaError } from './scheduler';
 import { nextUtcDay } from './free-policy';
-import { id, parseJSON, PublicError, sha256, str, textEncoder } from './util';
+import { id, PublicError, sha256, str, textEncoder } from './util';
 
 export interface StagedSyncStorage {
   get<Value>(key: string): Promise<Value | undefined>;
@@ -461,7 +461,6 @@ export class StagedSync {
       return { active: false, nextAt: null, changed: false };
     }
     if (job.nextAt > nowMs) return { active: true, nextAt: job.nextAt, changed: false };
-    let committed = false;
     try {
       if (job.phase === 'receiving') throw new Error('INCOMPLETE_STAGE');
       if (job.phase === 'parsing') {
@@ -489,9 +488,7 @@ export class StagedSync {
           return { active: false, nextAt: null, changed: false };
         }
         if (str(sub.content_hash) === job.contentHash) {
-          const members = parseJSON<unknown>(sub.node_ids, []);
-          job.result = { added: 0, removed: 0, skipped: Array.isArray(members) ? members.length : 0, unchanged: true };
-          env.CLOUD?.recordSourceSync?.(job.sourceId, 'unchanged');
+          job.result = await unchangedSubscriptionResult(env, sub);
           await this.finish(job, 'complete');
           return { active: false, nextAt: null, changed: false };
         }
@@ -572,7 +569,6 @@ export class StagedSync {
           return commitPreparedSubscription(env, sub, { nodes, fingerprints, contentHash: job.contentHash!, kind: job.kind! }, job.userinfo,
             undefined, leaseToken || undefined);
         }, true);
-        committed = true;
         job.result = { added: result.added, removed: result.removed, skipped: result.skipped,
           ...('unchanged' in result ? { unchanged: true } : {}), ...('retained' in result ? { retained: true } : {}) };
         await this.finish(job, 'complete');
@@ -582,16 +578,16 @@ export class StagedSync {
       await this.storage.put({ [JOB_KEY]: job });
       return { active: true, nextAt: job.nextAt, changed: false };
     } catch (error) {
-      if (committed) throw error;
-      if (error instanceof StagedSyncStorageCorruptionError) throw error;
+      if (terminal(job) || error instanceof StagedSyncStorageCorruptionError) throw error;
       if (isQuotaError(error)) {
         job.nextAt = nextUtcDay(nowMs);
         await this.storage.put({ [JOB_KEY]: job });
         return { active: true, nextAt: job.nextAt, changed: false };
       }
+      const invalidContent = error instanceof PublicError && !(error instanceof SubscriptionSyncStateError);
       const code = error instanceof Error && error.message === 'STAGED_SOURCE_CONFLICT' ? 'STAGED_SYNC_SOURCE_CHANGED'
-        : error instanceof PublicError ? 'STAGED_SYNC_INVALID_CONTENT' : 'STAGED_SYNC_FAILED';
-      env.CLOUD?.recordSourceSync?.(job.sourceId, error instanceof PublicError ? 'parse_failed' : 'sync_failed');
+        : invalidContent ? 'STAGED_SYNC_INVALID_CONTENT' : 'STAGED_SYNC_FAILED';
+      env.CLOUD?.recordSourceSync?.(job.sourceId, invalidContent ? 'parse_failed' : 'sync_failed');
       await this.finish(job, 'failed', code);
       return { active: false, nextAt: null, changed: false };
     }

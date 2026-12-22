@@ -98,6 +98,17 @@ test('gateway HEAD responses preserve status and headers with no response body',
   }
 });
 
+test('gateway HEAD cancels the discarded response stream without awaiting it', async () => {
+  let cancelled = false;
+  const upstream = new Response(new ReadableStream<Uint8Array>({
+    cancel() { cancelled = true; return new Promise<void>(() => {}); },
+  }));
+  const env = { ASSETS: { async fetch() { return upstream; } } } as never;
+  const response = await gateway.fetch(new Request('https://panel.example.invalid/', { method: 'HEAD' }), env);
+  assert.equal(response.body, null);
+  assert.equal(cancelled, true);
+});
+
 test('HTTPS backend and asset failures receive protected 503 responses without exposing internals', async () => {
   const view = fixture();
   view.unavailable();

@@ -14,7 +14,7 @@ export async function runtime(env: Env) {
   const job = await env.DB.prepare("SELECT * FROM health_jobs WHERE state='running' LIMIT 1").first<any>();
   const observedLast = timestamp(str(st.last_check));
   const currentSecond = Math.floor(Date.now() / 1000);
-  const last = Math.min(observedLast, currentSecond);
+  const last = Math.max(0, Math.min(observedLast, currentSecond));
   const cloud = env.CLOUD?.status(st);
   const effective = cloud ? Number(cloud.effective_check_interval_min) : st.check_interval_min;
   return { remote_http_enabled: remoteHttpEnabled(env), checking: Boolean(job), check_interval_min: effective, check_timeout_s: st.check_timeout_s,
@@ -133,20 +133,24 @@ export async function advanceChecks(env: Env) {
       .bind(items.length, alive, dead, skipped, disabled, leaseNow, items.length, items.length, job.id, token, leaseNow));
     const batch = await env.DB.batch(statements);
     const updated = batch[batch.length - 1].results[0] as any;
+    if (!updated) return { advanced: false, progress: null };
     if (updated && updated.done < updated.total) leaseReleased = true;
     if (updated && updated.done >= updated.total) {
       const summary = { alive: updated.alive, dead: updated.dead, skipped: updated.skipped, total: updated.total, newly_disabled: updated.newly_disabled, reason: updated.reason, at: now() };
       const summaryLeaseNow = Math.floor(Date.now() / 1000);
-      await env.DB.batch([
+      const summaryBatch = await env.DB.batch([
         env.DB.prepare(`INSERT INTO settings(key,value) SELECT 'last_summary',?
           WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=? AND lease_until>=?)
           ON CONFLICT(key) DO UPDATE SET value=excluded.value`).bind(JSON.stringify(summary), job.id, token, summaryLeaseNow),
         env.DB.prepare("UPDATE health_jobs SET state='done',lease_token=NULL,lease_until=0 WHERE id=? AND state='running' AND lease_token=? AND lease_until>=?")
           .bind(job.id, token, summaryLeaseNow),
       ]);
+      if (Number(summaryBatch[0]?.meta?.changes) < 1 || Number(summaryBatch[1]?.meta?.changes) < 1) {
+        return { advanced: false, progress: null };
+      }
       leaseReleased = true;
     }
-    return { advanced: true, progress: updated ? { done: updated.done, total: updated.total } : null };
+    return { advanced: true, progress: { done: updated.done, total: updated.total } };
   } finally {
     if (!leaseReleased) await env.DB.prepare('UPDATE health_jobs SET lease_token=NULL,lease_until=0 WHERE id=? AND lease_token=?').bind(job.id, token).run();
   }

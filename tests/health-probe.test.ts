@@ -99,6 +99,23 @@ test('bounds DoH response bytes before JSON parsing and cancels oversized bodies
   assert.ok(cancelled > 0);
 });
 
+test('a failed probe lookup immediately cancels its unfinished sibling', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  let cancelled = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
+    if (url.searchParams.get('type') === 'AAAA') return new Response(null, { status: 503 });
+    return new Response(new ReadableStream<Uint8Array>({
+      cancel() { cancelled = true; return new Promise<void>(() => {}); },
+    }));
+  };
+  try {
+    await assert.rejects(resolvePublicProbeAddresses('edge.example.test'), /DNS_LOOKUP_FAILED/);
+    assert.equal(cancelled, true);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('connects to the checked numeric address instead of re-resolving a hostname', async () => {
   const connected: Array<{ hostname: string; port: number }> = [];
   const socket = new FakeSocket(Promise.resolve());

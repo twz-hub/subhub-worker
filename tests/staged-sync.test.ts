@@ -345,6 +345,39 @@ test('a lost DO completion write retries the committed hash without a second bus
   assert.equal(view.mutations(), written);
 });
 
+test('matching staged content does not report success for invalid stored membership', async context => {
+  const body = links(1);
+  for (const membership of ['null', '[null]', 'malformed', '["node","node"]', '["node-missing"]', JSON.stringify(Array(5001).fill('node'))]) {
+    const view = fixture(context), engine = view.engine();
+    view.sqlite.prepare('UPDATE subscriptions SET content_hash=?,node_ids=?').run(await sha256(body), membership);
+    const before = view.mutations();
+    await engine.enqueue(view.sub(), body);
+    await view.advance();
+    assert.equal((await engine.status()).job?.phase, 'failed');
+    assert.deepEqual(view.observed, ['sync_failed']);
+    assert.equal(view.mutations(), before);
+    assert.equal(view.sub().node_ids, membership);
+  }
+});
+
+test('unchanged staged jobs retry interrupted cleanup without contradicting completed history', async context => {
+  const view = fixture(context), engine = view.engine(), body = links(1);
+  view.sqlite.prepare('UPDATE subscriptions SET content_hash=?').run(await sha256(body));
+  await engine.enqueue(view.sub(), body);
+  const remove = view.storage.delete.bind(view.storage);
+  view.storage.delete = async () => { throw new Error('SYNTHETIC_CLEANUP_FAILURE'); };
+  await assert.rejects(view.advance(), /SYNTHETIC_CLEANUP_FAILURE/);
+  view.storage.delete = remove;
+  await view.advance();
+  const job = (await engine.status()).job!;
+  assert.equal(job.phase, 'complete');
+  assert.equal(job.result?.unchanged, true);
+  const history = await engine.history({ beforeId: null, limit: 10 });
+  assert.deepEqual(history.entries.map(entry => entry.phase), [job.phase]);
+  assert.deepEqual(view.observed, ['unchanged']);
+  assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
+});
+
 test('UTF-8 bodies are chunked below the DO value limit and oversize node pages never publish', async context => {
   const view = fixture(context), baseline = view.mutations();
   const body = links(1) + '\n' + Array.from({ length: 110 }, () => '#' + '中'.repeat(20_000)).join('\n');

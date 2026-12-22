@@ -29,7 +29,63 @@ export function countryLabel(code: string): [string, string] {
 
 const types = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'socks5', 'http', 'snell']);
 const MAX_IMPORT_NODES = 5000;
+const MAX_IMPORT_OUTBOUNDS = MAX_IMPORT_NODES * 2 + 100;
 const decode = (s: string) => decodeURIComponent(s);
+const decodeBase64Utf8 = (value: string): string | null => {
+  const decoded = base64Decode(value);
+  return decoded === null || invalidBase64Utf8(value, decoded) ? null : decoded;
+};
+
+const MAX_SUBSCRIPTION_JSON_DEPTH = 64;
+function withinSubscriptionJsonDepth(value: string): boolean {
+  let depth = 0, inString = false, escaped = false;
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (code === 92) escaped = true;
+      else if (code === 34) inString = false;
+      continue;
+    }
+    if (code === 34) { inString = true; continue; }
+    if (code === 123 || code === 91) {
+      if (++depth > MAX_SUBSCRIPTION_JSON_DEPTH) return false;
+    } else if (code === 125 || code === 93) {
+      if (--depth < 0) return false;
+    }
+  }
+  return !inString && depth === 0;
+}
+
+function parseStrictJSON(value: string): any {
+  try {
+    if (!withinSubscriptionJsonDepth(value)) return null;
+    const document = parseDocument(value, { uniqueKeys: true, customTags: [] });
+    if (document.errors.length) return null;
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function parseSingboxPluginOptions(plugin: unknown, options: unknown): { plugin: string; 'plugin-opts': Record<string, string | boolean> } | null {
+  if (typeof plugin !== 'string' || !plugin || options != null && typeof options !== 'string') return null;
+  const name = plugin === 'obfs-local' ? 'obfs' : plugin;
+  const parsed: Record<string, string | boolean> = {};
+  if (options == null || options === '') return { plugin: name, 'plugin-opts': parsed };
+  for (const token of options.split(';')) {
+    if (!token) return null;
+    const equals = token.indexOf('=');
+    const rawKey = equals < 0 ? token : token.slice(0, equals);
+    if (!rawKey) return null;
+    const key = plugin === 'obfs-local'
+      ? rawKey.replace(/^obfs-/, '').replace(/^obfs$/, 'mode')
+      : rawKey;
+    if (!key) return null;
+    parsed[key] = equals < 0 ? true : token.slice(equals + 1);
+  }
+  return { plugin: name, 'plugin-opts': parsed };
+}
 
 export function hasValidTlsFlags(detail: Record<string, any>): boolean {
   const booleanOrAbsent = (value: unknown) => value == null || typeof value === 'boolean';
@@ -141,10 +197,20 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       return normalize(d, base64Decode(q.get('remarks') || '') || '');
     }
     if (scheme === 'vmess') {
-      const j = JSON.parse(base64Decode(uri.slice(8)) || '{}');
+      const decoded = decodeBase64Utf8(uri.slice(8));
+      if (decoded === null) return null;
+      const j = parseStrictJSON(decoded || '{}');
+      if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
       if (j.port != null && !['number', 'string'].includes(typeof j.port)) return null;
+      if (typeof j.id !== 'string' || !j.id) return null;
+      if (j.scy !== undefined && typeof j.scy !== 'string') return null;
+      if (j.aid !== undefined) {
+        const aid = typeof j.aid === 'number' ? j.aid
+          : typeof j.aid === 'string' && /^\d+$/.test(j.aid) ? Number(j.aid) : NaN;
+        if (!Number.isSafeInteger(aid) || aid < 0) return null;
+      }
       const numericPort = Number(j.port ?? 443);
-      const d: Record<string, any> = { type: 'vmess', server: j.add, port: numericPort, uuid: str(j.id), alterId: Number(j.aid || 0), cipher: j.scy || 'auto', udp: true };
+      const d: Record<string, any> = { type: 'vmess', server: j.add, port: numericPort, uuid: j.id, alterId: j.aid === undefined ? 0 : j.aid, cipher: j.scy || 'auto', udp: true };
       if (['tls', 'true', true, 1].includes(j.tls)) d.tls = true;
       if (j.sni || (j.sni == null && d.tls && j.host)) d.servername = j.sni || j.host;
       if (j.net && str(j.net).toLowerCase() !== 'tcp') netOptions(new URLSearchParams({ type: str(j.net), path: j.path || '/', host: j.host || '', serviceName: j.path || '' }), d);
@@ -224,33 +290,47 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
     }
   }
   function singbox(raw: string) {
-    let value: unknown;
-    try { value = JSON.parse(raw); } catch { return null; }
+    const value = parseStrictJSON(raw);
     if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray((value as any).outbounds)) return null;
     const outbounds = (value as any).outbounds as unknown[];
-    if (outbounds.length > MAX_IMPORT_NODES + 100) throw new PublicError('一次最多导入 5000 个节点');
+    if (outbounds.length > MAX_IMPORT_OUTBOUNDS) throw new PublicError('一次最多导入 5000 个节点');
     const nodes: ParsedNode[] = [], errors: string[] = [];
     for (let index = 0; index < outbounds.length; index++) {
       const outbound = outbounds[index];
-      if (!outbound || typeof outbound !== 'object' || Array.isArray(outbound)) continue;
-      const item = outbound as Record<string, any>;
-      const type = item.type === 'shadowsocks' ? 'ss' : item.type === 'socks' ? 'socks5' : item.type;
-      if (!types.has(type)) continue;
+      const candidateType = outbound && typeof outbound === 'object' && !Array.isArray(outbound) &&
+        typeof (outbound as Record<string, unknown>).type === 'string'
+        ? (outbound as Record<string, string>).type === 'shadowsocks' ? 'ss'
+          : (outbound as Record<string, string>).type === 'socks' ? 'socks5' : (outbound as Record<string, string>).type
+        : null;
+      if (candidateType && types.has(candidateType) && nodes.length >= MAX_IMPORT_NODES) {
+        throw new PublicError('一次最多导入 5000 个节点');
+      }
       try {
+        if (!outbound || typeof outbound !== 'object' || Array.isArray(outbound)) throw new Error();
+        const item = outbound as Record<string, any>;
+        if (typeof item.type !== 'string' || !item.type.trim()) throw new Error();
+        const type = item.type === 'shadowsocks' ? 'ss' : item.type === 'socks' ? 'socks5' : item.type;
+        if (!types.has(type)) continue;
+        if (['multiplex', 'packet_encoding', 'udp_over_tcp'].some(field => item[field] != null)) throw new Error();
         const tls = item.tls;
         if (tls != null && (typeof tls !== 'object' || Array.isArray(tls))) throw new Error();
         if (tls?.enabled != null && typeof tls.enabled !== 'boolean' || tls?.insecure != null && typeof tls.insecure !== 'boolean') throw new Error();
         const detail: Record<string, any> = { type, server: item.server, port: item.server_port };
-        if (type === 'ss') Object.assign(detail, { cipher: item.method, password: item.password,
-          ...(item.plugin ? { plugin: item.plugin } : {}), ...(item.plugin_opts ? { 'plugin-opts': item.plugin_opts } : {}) });
+        if (type === 'ss') {
+          const plugin = item.plugin != null || item.plugin_opts != null
+            ? parseSingboxPluginOptions(item.plugin, item.plugin_opts)
+            : null;
+          if ((item.plugin != null || item.plugin_opts != null) && !plugin) throw new Error();
+          Object.assign(detail, { cipher: item.method, password: item.password, ...(plugin || {}) });
+        }
         else if (type === 'vmess') Object.assign(detail, { uuid: item.uuid, cipher: item.security || 'auto', alterId: item.alter_id ?? 0 });
         else if (type === 'vless' || type === 'tuic') Object.assign(detail, { uuid: item.uuid,
           ...(item.flow ? { flow: item.flow } : {}), ...(type === 'tuic' ? { password: item.password,
             ...(item.congestion_control ? { 'congestion-controller': item.congestion_control } : {}),
             ...(item.udp_relay_mode ? { 'udp-relay-mode': item.udp_relay_mode } : {}) } : {}) });
         else if (type === 'hysteria') Object.assign(detail, { 'auth-str': item.auth_str,
-          ...(item.up_mbps != null ? { up: item.up_mbps } : item.up != null ? { up: Number.parseInt(item.up, 10) } : {}),
-          ...(item.down_mbps != null ? { down: item.down_mbps } : item.down != null ? { down: Number.parseInt(item.down, 10) } : {}) });
+          ...(item.up_mbps != null ? { up: item.up_mbps } : item.up != null ? { up: item.up } : {}),
+          ...(item.down_mbps != null ? { down: item.down_mbps } : item.down != null ? { down: item.down } : {}) });
         else if (type === 'http' || type === 'socks5') Object.assign(detail, { ...(item.username != null ? { username: item.username } : {}),
           ...(item.password != null ? { password: item.password } : {}) });
         else Object.assign(detail, { password: item.password });

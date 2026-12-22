@@ -20,7 +20,6 @@ export function scanJsonText(text, limits, ErrorType = Error) {
   const complexityError = () => new ErrorType('请求 JSON 结构过于复杂，请减少嵌套或条目数量');
   const fieldError = () => new ErrorType('备份包含未知或重复的顶层字段');
   const stack = [];
-  const rootKeys = new Set();
   const checkKey = keyBudget(limits, ErrorType);
   let containers = 0, values = 0;
   const countValue = () => {
@@ -46,11 +45,10 @@ export function scanJsonText(text, limits, ErrorType = Error) {
         let key;
         try { key = escaped ? JSON.parse(text.slice(start, index + 1)) : text.slice(start + 1, index); }
         catch { throw new ErrorType('请求 JSON 无效'); }
-        if (stack.length === 1 && limits.rootKeys) {
-          if (typeof key !== 'string' || !limits.rootKeys.has(key) || rootKeys.has(key)) throw fieldError();
-          rootKeys.add(key);
-        }
         if (typeof key !== 'string') throw new ErrorType('请求 JSON 无效');
+        if (stack.length === 1 && limits.rootKeys && (!limits.rootKeys.has(key) || parent.keys.has(key))) throw fieldError();
+        if (parent.keys.has(key)) throw new ErrorType('请求 JSON 包含重复字段');
+        parent.keys.add(key);
         checkKey(key);
         if (++parent.members > (limits.properties ?? 512)) throw complexityError();
         parent.key = false;
@@ -58,7 +56,7 @@ export function scanJsonText(text, limits, ErrorType = Error) {
     } else if (code === 123 || code === 91) {
       countValue();
       if (++containers > limits.containers || stack.length >= limits.depth) throw complexityError();
-      stack.push({ type: code, members: 0, key: code === 123 });
+      stack.push({ type: code, members: 0, key: code === 123, keys: code === 123 ? new Set() : null });
     } else if (code === 125 || code === 93) {
       if (stack.pop()?.type !== (code === 125 ? 123 : 91)) throw new ErrorType('请求 JSON 无效');
     } else if (code === 44) {
@@ -66,7 +64,11 @@ export function scanJsonText(text, limits, ErrorType = Error) {
       if (parent?.type === 123) parent.key = true;
     } else if (code !== 58) {
       countValue();
+      const start = index;
       while (index + 1 < text.length && !/[\s,\[\]{}:"]/.test(text[index + 1])) index++;
+      if ((code === 45 || code >= 48 && code <= 57) && !Number.isFinite(Number(text.slice(start, index + 1)))) {
+        throw new ErrorType('请求 JSON 数值无效');
+      }
     }
   }
 }

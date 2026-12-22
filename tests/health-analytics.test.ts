@@ -49,6 +49,16 @@ test('health trends group checks by Beijing date, exclude old and future samples
   assert.equal(report.trend.at(-1)?.alive_pct, null);
 });
 
+test('health analytics rejects non-canonical timestamps instead of Date.parse coercion', () => {
+  const report = buildHealthAnalytics([{ history: [
+    { t: '2026-12-04T08:00', ok: 1, ms: 10 },
+    { t: '2026-12-04T08:00:00.1234', ok: 1, ms: 10 },
+    { t: '2026-12-04T08:00:00', ok: 1, ms: 10 },
+  ] }], 7, NOW);
+  const day = report.trend.find(item => item.day === '2026-12-04');
+  assert.deepEqual(day && { checks: day.checks, alive: day.alive }, { checks: 1, alive: 1 });
+});
+
 test('malformed histories and attacker-controlled metadata are safely bounded and reduced', () => {
   const report = buildHealthAnalytics([
     { name: '<script>alert(1)</script>', country: '<img src=x>', status: '<script>', latency_ms: -1,
@@ -119,6 +129,21 @@ test('health endpoint returns a complete response for database histories with va
     assert.equal(body.analytics.trend.length, 7, history);
     assert.equal(body.analytics.trend.reduce((sum: number, point: any) => sum + point.checks, 0), 0, history);
   }
+});
+
+test('health analytics route rejects duplicate or unknown period parameters', async () => {
+  const env = { DB: { prepare: () => ({ all: async () => ({ results: [] }) }) } } as unknown as Env;
+  const session = { id: 'admin-id', username: 'admin', role: 'admin', version: 'synthetic-version' } as const;
+  for (const query of ['days=7&days=30', 'period=7', 'days=']) {
+    const url = new URL('https://panel.example.invalid/api/analytics/health?' + query);
+    const response = await healthAnalyticsRoutes['GET /api/analytics/health']({ env, url,
+      request: new Request(url), data: {}, session } as Context);
+    assert.equal(response.status, 400, query);
+  }
+  const defaultUrl = new URL('https://panel.example.invalid/api/analytics/health');
+  const defaultResponse = await healthAnalyticsRoutes['GET /api/analytics/health']({ env, url: defaultUrl,
+    request: new Request(defaultUrl), data: {}, session } as Context);
+  assert.equal(defaultResponse.status, 200);
 });
 
 test('health analytics never processes more than the inventory safety bound', () => {

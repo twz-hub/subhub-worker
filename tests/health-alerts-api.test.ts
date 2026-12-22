@@ -87,10 +87,11 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   } as Env['CLOUD'];
   const payload = Buffer.from(JSON.stringify({ id: 'account', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
   const signature = createHmac('sha256', secret).update(payload).digest('hex');
-  const request = (authorized = true, query = '', prefix = '/api', method = 'GET', body?: unknown) => applicationFetch(new Request(`https://panel.example.invalid${prefix}/health/alerts${query}`, {
+  const request = (authorized = true, query = '', prefix = '/api', method = 'GET', body?: unknown, fetchSite?: string, origin?: string) => applicationFetch(new Request(`https://panel.example.invalid${prefix}/health/alerts${query}`, {
     method,
     headers: { ...(authorized ? { Cookie: `__Host-subhub_panel=${payload}.${signature}` } : {}),
-      ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
+      ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}), ...(fetchSite ? { 'Sec-Fetch-Site': fetchSite } : {}),
+      ...(origin ? { Origin: origin } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }), env);
   const requestPath = (path: string, authorized = true, method = 'GET', body?: unknown) => applicationFetch(new Request(`https://panel.example.invalid${path}`, {
@@ -446,6 +447,19 @@ test('administrator alert evaluation persists suppression without exposing nodes
   assert.equal(view.state()?.rules.length, 1);
   assert.doesNotMatch(JSON.stringify([firstBody, second, view.state()]), /PRIVATE|password|server/);
   assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
+});
+
+test('stateful health alert evaluation rejects cross-site requests before changing suppression or inbox state', async () => {
+  const view = fixture('admin');
+  const sameSite = await view.request(true, '?preview=0', '/api', 'GET', undefined, 'same-site');
+  assert.equal(sameSite.status, 403);
+  assert.equal(view.state(), undefined);
+  assert.equal(view.inboxState(), undefined);
+  assert.equal(view.reads(), 0);
+  const crossOrigin = await view.request(true, '?preview=0', '/api', 'GET', undefined, undefined, 'https://attacker.example.invalid');
+  assert.equal(crossOrigin.status, 403);
+  const sameOrigin = await view.request(true, '?preview=0', '/api', 'GET', undefined, 'same-origin');
+  assert.equal(sameOrigin.status, 200);
 });
 
 test('administrator can distinguish an empty alert page from confirmed recovery', async () => {

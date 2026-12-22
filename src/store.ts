@@ -180,16 +180,33 @@ export class SubscriptionSyncStateError extends PublicError {}
 export const SUBSCRIPTION_SYNC_PREVIEW_LIMITS = Object.freeze({ maxItems: 100, maxMembershipBytes: 128 * 1024,
   maxSources: 100, maxNodes: 5000 });
 
-function sourceNodeIds(value: unknown): string[] {
+function sourceNodeIds(value: unknown, rejectDuplicates = true): string[] {
   if (typeof value !== 'string' || new TextEncoder().encode(value).byteLength > SUBSCRIPTION_SYNC_PREVIEW_LIMITS.maxMembershipBytes) {
     throw new SubscriptionSyncStateError('订阅来源节点关联损坏或超限，拒绝预览或同步');
   }
   const parsed = parseJSON<unknown>(value, null);
   if (!Array.isArray(parsed) || parsed.length > SUBSCRIPTION_SYNC_PREVIEW_LIMITS.maxNodes ||
-      parsed.some(nodeId => typeof nodeId !== 'string' || !/^[\w-]{1,128}$/.test(nodeId))) {
+      parsed.some(nodeId => typeof nodeId !== 'string' || !/^[\w-]{1,128}$/.test(nodeId)) ||
+      rejectDuplicates && new Set(parsed).size !== parsed.length) {
     throw new SubscriptionSyncStateError('订阅来源节点关联损坏，拒绝预览或同步');
   }
   return parsed;
+}
+
+async function assertSourceNodeIdsExist(env: Env, nodeIds: string[]): Promise<void> {
+  if (!nodeIds.length) return;
+  const rows = await env.DB.prepare('SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?))')
+    .bind(JSON.stringify(nodeIds)).all<{ id: string }>();
+  if (rows.results.length !== nodeIds.length) {
+    throw new SubscriptionSyncStateError('订阅来源节点关联损坏，拒绝预览或同步');
+  }
+}
+
+export async function unchangedSubscriptionResult(env: Env, sub: Record<string, any>) {
+  const ids = sourceNodeIds(sub.node_ids);
+  await assertSourceNodeIdsExist(env, ids);
+  env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
+  return { added: 0, removed: 0, skipped: ids.length, unchanged: true };
 }
 
 function exactDiffList<T>(items: T[]) {
@@ -246,7 +263,7 @@ async function buildSubscriptionSyncPlan(env: Env, sub: Record<string, any>, pre
   }
   const sourceId = str(sub.id);
   if (!/^[\w-]{1,128}$/.test(sourceId)) throw new SubscriptionSyncStateError('订阅来源状态损坏，拒绝预览或同步');
-  const oldIds = sourceNodeIds(sub.node_ids);
+  const oldIds = sourceNodeIds(sub.node_ids, false);
   const { parseTraffic } = await import('./fetch');
   const traffic = parseTraffic(userinfo);
   const contentHashMatches = sub.content_hash === contentHash;
@@ -255,6 +272,7 @@ async function buildSubscriptionSyncPlan(env: Env, sub: Record<string, any>, pre
   const oldByFingerprint = new Map<string, Record<string, unknown>>();
   const emptyDelta = subscriptionDelta(oldIds, oldIds, [], [], new Set());
   if (contentHashMatches) {
+    await assertSourceNodeIdsExist(env, oldIds);
     const previewFingerprint = await sha256(JSON.stringify(['subscription-sync-preview-v1', baseSnapshot, inputSnapshot]));
     return { fingerprint: previewFingerprint, action: 'unchanged', prepared, userinfo, traffic, oldIds, oldByFingerprint,
       result: null, removed: [], nodeById: new Map(), updates: [], renamed: new Set(), conflicts: [], conflictsTruncated: 0,
@@ -268,6 +286,7 @@ async function buildSubscriptionSyncPlan(env: Env, sub: Record<string, any>, pre
     previousCount: new Set(oldIds).size, kind }, preflightPolicy);
   if (preflight.decision === 'reject') throw new PublicError('订阅源健康预检失败，已保留上次有效节点');
   if (preflight.decision === 'retain-last-good') {
+    await assertSourceNodeIdsExist(env, oldIds);
     const previewFingerprint = await sha256(JSON.stringify(['subscription-sync-preview-v1', baseSnapshot, inputSnapshot,
       preflightPolicy, preflight]));
     return { fingerprint: previewFingerprint, action: 'retain-last-good', prepared, userinfo, traffic, oldIds, oldByFingerprint,
@@ -392,9 +411,7 @@ async function applySubscriptionContent(env: Env, sub: Record<string, any>, text
   expectedFingerprint?: string, leaseToken?: string) {
   const contentHash = await sha256(text);
   if (sub.content_hash === contentHash && expectedFingerprint === undefined) {
-    const ids = sourceNodeIds(sub.node_ids);
-    env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
-    return { added: 0, removed: 0, skipped: ids.length, unchanged: true };
+    return unchangedSubscriptionResult(env, sub);
   }
   return commitPreparedSubscription(env, sub, await prepareSyncInput(text), userinfo, expectedFingerprint, leaseToken);
 }

@@ -35,6 +35,7 @@ export default {
         status: 503, headers: { 'Cache-Control': 'no-store, private' },
       });
     }
+    if (request.method === 'HEAD') void response.body?.cancel().catch(() => {});
     return new Response(request.method === 'HEAD' ? null : response.body, {
       status: response.status, statusText: response.statusText,
       headers: secureHeaders(response.headers, request.url),
