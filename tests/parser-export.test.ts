@@ -179,6 +179,17 @@ test('sing-box subscription JSON imports exported proxy outbounds and rejects ma
   assert.equal(parsePayload('{"outbounds":[{"type":"vless","tag":"bad","server":"","server_port":443,"uuid":"x"}]}').nodes.length, 0);
 });
 
+test('sing-box rejects Hysteria2 obfs passwords without an obfs type', () => {
+  const detail = { ...endpoint, type: 'hysteria2', password: 'synthetic-password', 'obfs-password': 'orphan-secret' };
+  const node = asNode(detail);
+  assert.equal(toSingboxConfig([node]).info.proxy_count, 0);
+  assert.equal(toSingboxConfig([node]).info.skipped, 1);
+  assert.equal(buildConfig([node]).info.proxy_count, 1);
+  assert.equal(exportLinks([node]).proxy_count, 1);
+  const parsed = parseURI(toLink(detail, 'orphan-obfs')!);
+  assert.deepEqual(parsed?.detail, { ...detail, udp: true });
+});
+
 test('malformed sing-box TLS fingerprints and ECH fields are rejected instead of dropped', () => {
   const invalid = [
     { type: 'vless', server: endpoint.server, server_port: 443, uuid, tls: { enabled: true, utls: { enabled: true, fingerprint: { name: 'chrome' } } } },

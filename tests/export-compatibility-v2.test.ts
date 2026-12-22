@@ -324,6 +324,15 @@ test('covers pinSHA256 and unsupported native link protocols', () => {
   assert.equal(diagnoseExportCompatibility(http, 'links').status, 'unsupported');
 });
 
+test('marks standalone Hysteria2 obfs passwords unsupported by sing-box', () => {
+  const detail = { type: 'hysteria2', server: 'edge', port: 443, password: 'secret', 'obfs-password': 'orphan-secret' };
+  const singbox = diagnoseExportCompatibility({ id: 'orphan-obfs', detail }, 'singbox');
+  assert.equal(singbox.status, 'unsupported');
+  assert.deepEqual(singbox.codes, ['FIELDS_NOT_ENCODABLE']);
+  assert.ok(singbox.droppedFields.includes('obfs-password'));
+  assert.equal(diagnoseExportCompatibility({ id: 'orphan-obfs', detail }, 'links').status, 'lossless');
+});
+
 test('reports transport support codes only for link formats', () => {
   const xhttp = { id: 'xhttp', detail: { type: 'vless', server: 'edge', port: 443, uuid: 'private', network: 'xhttp',
     'xhttp-opts': { path: '/' } } };

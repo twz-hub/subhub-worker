@@ -253,6 +253,7 @@ export function supportedConnectionFields(d: Record<string, any>, format: 'singb
   if (d.type === 'anytls') return supportedAnyTlsFields(d);
   const fields = CONNECTION_FIELDS[d.type];
   if (!fields) return false;
+  if (format === 'singbox' && d.type === 'hysteria2' && d['obfs-password'] && !d.obfs) return false;
   if (d.type === 'ss') {
     if (d.plugin != null && (typeof d.plugin !== 'string' || !d.plugin || /[;=]/.test(d.plugin))) return false;
     if (d['plugin-opts'] != null && (!d.plugin || !record(d['plugin-opts']) ||
