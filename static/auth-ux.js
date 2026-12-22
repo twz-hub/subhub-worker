@@ -143,4 +143,6 @@
   }
 
   globalThis.SubHubAuthUx = { activate, invalid, reset, failure, markRejected, afterRequest };
+
+  if(!globalThis.SubHubAuth){const a=e=>document.getElementById(e),u=a('authBootPanel'),i=a('authBootTitle'),n=a('authBootRetry'),l=a('panelTopbar'),o=a('panelShell');if(u&&i&&n&&l&&o){const e=t=>{const s=t==='authenticated';return document.body.dataset.authState=t,l.hidden=o.hidden=!s,u.hidden=s||t==='unauthenticated',u.setAttribute('aria-busy',t==='checking'),n.hidden=t!=='unavailable',!0},c=()=>{e('unavailable')},d=t=>t?.focus?.(),h=async()=>{if(document.body.dataset.authState!=='unavailable')return!1;e('checking'),d(i);try{await(globalThis.SubHubPanelApp?.init?.()??globalThis.init?.())}catch{c()}document.body.dataset.authState==='checking'&&c();const t=document.body.dataset.authState;return d(t==='unavailable'?n:t==='authenticated'?a('btnTheme'):null),t==='authenticated'};n.addEventListener('click',h),globalThis.SubHubAuth={unauthenticated:()=>{globalThis.SubHubPanelDeferredAssets?.reset?.(),e('unauthenticated')},failed:c,ready:()=>e('authenticated'),retry:h}}}
 })();

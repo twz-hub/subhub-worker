@@ -188,7 +188,7 @@
         if (error.status >= 500) title.textContent = '服务暂不可用';
         else if (error.message.includes('超时')) title.textContent = '检查超时';
       },
-      unauthenticated: () => setPhase('unauthenticated'),
+      unauthenticated: () => { globalThis.SubHubPanelDeferredAssets?.reset?.(); return setPhase('unauthenticated'); },
       async authenticated() {
         const generation = ++phaseGeneration;
         await loadMobileEnhancements();

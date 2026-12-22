@@ -155,6 +155,7 @@ function fixture({ lazyRecovery = false, recoveryLoads = true } = {}) {
     setInterval(callback) { const id = nextInterval++; intervals.set(id, callback); return id; },
     clearInterval(id) { intervals.delete(id); },
     tryLogin() { submits++; },
+    SubHubAuth: { unauthenticated() {}, checking() {} },
     SubHubPanelDeferredAssets: null,
   };
   const context = createContext(sandbox);

@@ -328,24 +328,30 @@
       const map = svgElement('svg', { viewBox: '0 0 520 260', class: 'panel-node-map-svg', role: 'group', 'aria-label': text('节点地区标签示意图；匹配数据见后方表格', 'Schematic node region labels; matching data follows in the table'), focusable: 'false' });
       for (const latitude of [65, 130, 195]) map.appendChild(svgElement('path', { d: 'M 10 ' + latitude + ' H 510', class: 'panel-node-map-grid' }));
       for (const longitude of [130, 260, 390]) map.appendChild(svgElement('path', { d: 'M ' + longitude + ' 10 V 250', class: 'panel-node-map-grid' }));
+      const hitLayer = svgElement('g', { 'aria-hidden': 'true' }); map.appendChild(hitLayer);
       const largestVisible = Math.max(1, ...visible.map(row => row.total));
+      const selectRegion = code => { if (current()) dependencies.onCountry?.(code); };
+      const selectNearestHit = (event, fallback) => {
+        const rect = map.getBoundingClientRect?.(), matrix = map.getScreenCTM?.(), position = matrix?.inverse && map.createSVGPoint ? Object.assign(map.createSVGPoint(), { x: event?.clientX, y: event?.clientY }).matrixTransform(matrix.inverse()) : rect?.width ? { x: (event?.clientX - rect.left) * 520 / rect.width, y: (event?.clientY - rect.top) * 260 / rect.height } : null;
+        let code = fallback, distance = Infinity;
+        for (const row of visible) { const [x, y] = anchors[row.code], next = position && (x - position.x) ** 2 + (y - position.y) ** 2; if (next < distance) { distance = next; code = row.code; } }
+        selectRegion(code);
+      };
       for (const row of visible) {
         const [horizontal, vertical] = anchors[row.code];
         const band = row.averageScore === null ? 'unknown' : row.averageScore >= 80 ? 'excellent' : row.averageScore >= 60 ? 'good' : 'watch';
         const regionName = regionLabel(row.code);
-        const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / largestVisible), class: 'panel-node-map-point quality-' + band,
+        const radius = 3 + 7 * Math.sqrt(row.total / largestVisible);
+        const point = svgElement('circle', { cx: horizontal, cy: vertical, r: radius, class: 'panel-node-map-point quality-' + band,
           role: 'button', tabindex: '0', 'data-map-region': row.code, 'data-map-kind': 'point',
           'aria-label': text('筛选地区：', 'Filter region: ') + regionName + ' (' + row.code + ') · ' + row.total + text(' 个节点', ' nodes') });
         if (focus?.kind === 'point' && focus.region === row.code) regionTarget = point;
         let spacePressed = false;
-        const selectRegion = () => {
-          if (authorized() && owner === dependencies.epoch?.() && revision === generation) dependencies.onCountry?.(row.code);
-        };
-        point.addEventListener('click', selectRegion);
+        point.addEventListener('click', () => selectRegion(row.code));
         point.addEventListener('keydown', event => {
           if (event.key === 'Enter') {
             event.preventDefault();
-            if (!event.repeat) selectRegion();
+            if (!event.repeat) selectRegion(row.code);
           } else if (event.key === ' ') {
             event.preventDefault();
             if (!event.repeat) spacePressed = true;
@@ -356,10 +362,12 @@
           event.preventDefault();
           if (!spacePressed) return;
           spacePressed = false;
-          selectRegion();
+          selectRegion(row.code);
         });
         point.addEventListener('blur', () => { spacePressed = false; });
         const title = svgElement('title', {}); title.textContent = regionName + ' (' + row.code + '): ' + row.total + (row.averageScore === null ? '' : ' · ' + row.averageScore); point.appendChild(title); map.appendChild(point);
+        const hit = svgElement('circle', { cx: horizontal, cy: vertical, r: radius, class: 'panel-node-map-hit', 'aria-hidden': 'true', focusable: 'false' });
+        hit.addEventListener('click', event => selectNearestHit(event, row.code)); hitLayer.appendChild(hit);
         const label = svgElement('text', { x: horizontal + 8, y: vertical - 7, class: 'panel-node-map-label', 'aria-hidden': 'true' }); label.textContent = row.code; map.appendChild(label);
       }
       body.appendChild(map);

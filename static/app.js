@@ -284,7 +284,6 @@ async function tryLogin() {
       btnBusy(loginButton, false);
       err.hidden = true;
       $('#authNotice').hidden = true;
-      globalThis.SubHubAuth?.checking();
       const authMask = $('#authMask');
       if (typeof closeDialogFocus === 'function') closeDialogFocus(authMask);
       else authMask.hidden = true;
@@ -3290,7 +3289,7 @@ function isAdmin() { return state.me.authenticated && state.me.role === 'admin';
 
 async function loadMe() {
   const epoch = authEpoch;
-  const data = await api('/api/me').catch(error => epoch === authEpoch && globalThis.SubHubAuth.failed(error));
+  const data = await api('/api/me').catch(error => epoch === authEpoch && globalThis.SubHubAuth?.failed(error));
   if (epoch !== authEpoch || !data) return false;
   state.me = { id: typeof data.id === 'string' ? data.id : '', authenticated: !!data.authenticated, username: data.username || '',
     role: data.role || 'user', protected: !!data.protected };
@@ -3299,7 +3298,7 @@ async function loadMe() {
     return false;
   }
   applyRole();
-  return globalThis.SubHubAuth?.ready() || true;
+  return globalThis.SubHubAuth?.ready?.() || false;
 }
 
 function applyRole() {

@@ -3395,9 +3395,9 @@
         document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
         await globalThis.navigator.clipboard.writeText(code);
-        if (canEdit(preferenceSyncCopy) && preferenceSyncOutput.value === code) preferenceSyncStatus.textContent = '已复制同步码。复制不会保存或发送偏好。';
+        if (canEdit(preferenceSyncCopy) && preferenceSyncOutput.value === code && code === reminderSettingsCode(draft)) preferenceSyncStatus.textContent = '已复制同步码。复制不会保存或发送偏好。';
       } catch {
-        if (!canEdit(preferenceSyncCopy) || preferenceSyncOutput.value !== code) return;
+        if (!canEdit(preferenceSyncCopy) || preferenceSyncOutput.value !== code || code !== reminderSettingsCode(draft)) return;
         restoreClipboardFocus(preferenceSyncCopy, preferenceSyncOutput, restoreFocus);
         preferenceSyncStatus.textContent = '剪贴板不可用，请手动复制已选中的同步码。';
       }

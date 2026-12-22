@@ -2530,6 +2530,33 @@ test('manual batch copy and pending clipboard completions respect edits, clearin
   assert.doesNotMatch(JSON.stringify([...storage]), /SHT2|第一项|第二项|本机/);
 });
 
+test('clearing an account releases a pending clipboard operation before the next account copies', async () => {
+  const { api, fields, save, issue, clipboard } = batchFixture();
+  api.mount('alice');
+  save();
+  const writes = [];
+  clipboard.writeText = text => {
+    const deferred = Promise.withResolvers();
+    writes.push({ text, ...deferred });
+    return deferred.promise;
+  };
+
+  const first = issue('24');
+  assert.equal(writes.length, 1);
+  api.clear();
+  api.mount('bob');
+  save({ ...template, name: '新账号模板' });
+  const second = issue('24');
+  assert.equal(writes.length, 2, 'the new account can start copying while the old promise is pending');
+
+  writes[0].resolve();
+  await first;
+  assert.equal(fields.templateShareExport.disabled, true, 'the stale completion cannot unlock the new operation');
+  writes[1].resolve();
+  await second;
+  assert.equal(fields.templateShareExport.disabled, false);
+});
+
 test('sender can extend a timed code from its deadline, then reissue from the local clock after expiry', async () => {
   const clock = shareClock();
   const copies = [];

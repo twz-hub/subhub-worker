@@ -43,6 +43,13 @@ test('static ARIA ID references resolve to unique nonempty elements', () => {
   }
 });
 
+test('shared prompt input is named and described by its current dialog content', () => {
+  const prompt = html.match(/<input\b[^>]*\bid="modalInput"[^>]*>/)?.[0];
+  assert.ok(prompt);
+  assert.match(prompt, /\baria-labelledby="modalTitle"/);
+  assert.match(prompt, /\baria-describedby="modalBody"/);
+});
+
 test('base stylesheet omits unused legacy status and icon selectors', () => {
   assert.doesNotMatch(css, /\.(?:ok-text|bad-text|ic-lg|auth-logo)(?![\w-])/);
 });

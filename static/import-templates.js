@@ -2624,6 +2624,8 @@
   }
 
   function clear() {
+    clipboardOperationSequence++;
+    clipboardOperation = null;
     storageKey = null;
     trendPreferencePrefix = '';
     storedText = undefined;

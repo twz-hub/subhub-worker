@@ -145,7 +145,7 @@ test('unmapped results retain their table and comparison controls without an emp
 
   nodes.push({ country: 'JP' }); api.update();
   assert.equal(find().filter(element => element.tag === 'svg').length, 1);
-  assert.equal(find().filter(element => element.tag === 'circle').length, 1);
+  assert.equal(find().filter(element => element.getAttribute('data-map-kind') === 'point').length, 1);
   const search = find().find(element => element.type === 'search');
   search.value = 'ZZ'; search.events.input();
   assert.equal(find().some(element => element.tag === 'svg'), false);
@@ -153,7 +153,7 @@ test('unmapped results retain their table and comparison controls without an emp
   assert.equal(find().filter(element => element.tag === 'caption').length, 1);
   const filteredSearch = find().find(element => element.type === 'search');
   filteredSearch.value = ''; filteredSearch.events.input();
-  assert.equal(find().filter(element => element.tag === 'circle').length, 1);
+  assert.equal(find().filter(element => element.getAttribute('data-map-kind') === 'point').length, 1);
 
   nodes = []; api.update();
   assert.equal(find().some(element => element.tag === 'svg'), false);
@@ -195,7 +195,7 @@ test('map points act as accessible keyboard and pointer region filters', () => {
   const selected = [];
   api.bind({ authorized: () => true, epoch: () => owner, getNodes: () => [{ country: 'JP', status: 'alive' }], onCountry: code => selected.push(code) });
   const root = api.mount(parent);
-  const point = descendants(root).find(element => element.tag === 'circle');
+  const point = descendants(root).find(element => element.getAttribute('data-map-kind') === 'point');
   assert.equal(point.attributes.role, 'button');
   assert.equal(point.attributes.tabindex, '0');
   assert.match(point.attributes['aria-label'], /筛选地区：日本 \(JP\)/);
@@ -217,6 +217,64 @@ test('map points act as accessible keyboard and pointer region filters', () => {
   owner++;
   point.events.click({ type: 'click' });
   assert.equal(selected.length, 3);
+});
+
+test('coarse-pointer map hit targets preserve visual points and reject stale session clicks', () => {
+  const api = fixture(), selected = [];
+  let allowed = true, epoch = 1;
+  api.bind({ authorized: () => allowed, epoch: () => epoch,
+    getNodes: () => [{ country: 'JP', status: 'alive' }, { country: 'KR', status: 'alive' }], onCountry: code => selected.push(code) });
+  const root = api.mount(new Element('main'));
+  const find = className => descendants(root).find(element => element.getAttribute('class') === className);
+  const point = descendants(root).find(element => element.getAttribute('data-map-kind') === 'point');
+  const hit = find('panel-node-map-hit');
+  const map = descendants(root).find(element => element.tag === 'svg');
+  const hitLayer = map.children.find(element => element.tag === 'g');
+  assert.equal(hitLayer.children.length, 2);
+  assert.ok(hitLayer.children.includes(hit));
+  assert.ok(map.children.filter(element => element.getAttribute('data-map-kind') === 'point')
+    .every(element => map.children.indexOf(element) > map.children.indexOf(hitLayer)));
+  assert.equal(point.getAttribute('r'), '10');
+  for (const attribute of ['cx', 'cy', 'r']) assert.equal(hit.getAttribute(attribute), point.getAttribute(attribute));
+  assert.equal(hit.getAttribute('aria-hidden'), 'true');
+  assert.equal(hit.getAttribute('focusable'), 'false');
+  assert.equal(hit.getAttribute('tabindex'), null);
+  assert.equal(hit.getAttribute('role'), null);
+  hit.events.click();
+  assert.deepEqual(selected, ['JP']);
+  epoch++;
+  hit.events.click();
+  assert.deepEqual(selected, ['JP']);
+  api.update();
+  const currentHit = find('panel-node-map-hit');
+  hit.events.click();
+  currentHit.events.click();
+  assert.deepEqual(selected, ['JP', 'JP']);
+  allowed = false;
+  currentHit.events.click();
+  assert.deepEqual(selected, ['JP', 'JP']);
+  const css = readFileSync(new URL('../static/panel-node-map.css', import.meta.url), 'utf8');
+  assert.match(css, /\.panel-node-map-hit\{[^}]*fill:transparent;[^}]*stroke:transparent;[^}]*stroke-width:44px;[^}]*vector-effect:non-scaling-stroke;[^}]*pointer-events:none;[^}]*forced-color-adjust:none\}/);
+  assert.match(css, /@media\(pointer:coarse\)\{\.panel-node-map-hit\{pointer-events:all\}\.panel-node-map-svg\{overflow:visible\}\}/);
+  assert.match(css, /\.panel-node-map-label\{[^}]*pointer-events:none\}/);
+});
+
+test('overlapping coarse-pointer hit targets choose the nearest visible region', () => {
+  const api = fixture(), selected = [];
+  api.bind({ authorized: () => true, epoch: () => 1,
+    getNodes: () => [{ country: 'JP', status: 'alive' }, { country: 'KR', status: 'alive' }], onCountry: code => selected.push(code) });
+  const root = api.mount(new Element('main'));
+  const map = descendants(root).find(element => element.tag === 'svg');
+  const hits = descendants(root).filter(element => element.getAttribute('class') === 'panel-node-map-hit');
+  assert.equal(hits.length, 2);
+  const rect = { left: 100, top: 40, width: 1040, height: 360 };
+  map.getBoundingClientRect = () => rect;
+  map.createSVGPoint = () => ({ matrixTransform(matrix) { return matrix.transform(this.x, this.y); } });
+  map.getScreenCTM = () => ({ inverse: () => ({ transform(x, y) { return { x: (x - rect.left - 140) * 260 / 360, y: (y - rect.top) * 260 / 360 }; } }) });
+  const screen = (x, y) => ({ clientX: rect.left + 140 + x * 360 / 260, clientY: rect.top + y * 360 / 260 });
+  hits[1].events.click(screen(443, 98));
+  hits[0].events.click(screen(438, 99));
+  assert.deepEqual(selected, ['JP', 'KR']);
 });
 
 test('coverage sorting surfaces regions with the least rated evidence first', () => {
@@ -437,7 +495,8 @@ test('map focus follows an omitted point to its table row, then falls back when 
   api.bind({ authorized: () => true, getNodes: () => nodes });
   const root = api.mount(new Element('main'));
   const find = tag => descendants(root).find(element => element.tag === tag);
-  find('circle').focus();
+  const focusPoint = () => descendants(root).find(element => element.getAttribute('data-map-kind') === 'point').focus();
+  focusPoint();
   const countries = ['CA', 'MX', 'BR', 'AR', 'CL', 'GB', 'FR', 'DE', 'NL', 'ES', 'IT', 'CH', 'SE', 'NO', 'FI', 'PL', 'UA', 'RU', 'TR', 'IL'];
   nodes.push(...countries.map(country => ({ country })));
   api.update();
@@ -448,7 +507,7 @@ test('map focus follows an omitted point to its table row, then falls back when 
   api.update();
   assert.equal(activeElement, find('input'));
   find('input').value = 'jp'; find('input').events.input();
-  find('circle').focus();
+  focusPoint();
   nodes = [{ country: 'US' }];
   api.update();
   assert.equal(activeElement, find('input'));

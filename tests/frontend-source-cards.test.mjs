@@ -5630,6 +5630,33 @@ test('undo reminder preferences sync through reviewed portable codes without imp
   assert.deepEqual(JSON.parse(localStorage.getItem(key)), stored);
 });
 
+test('late reminder-code clipboard results cannot describe or refocus an edited draft', async () => {
+  for (const reject of [false, true]) {
+    let resolveCopy, rejectCopy;
+    const clipboard = new Promise((resolve, rejectPromise) => { resolveCopy = resolve; rejectCopy = rejectPromise; });
+    const { control, view } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }], false, webcrypto, Date,
+      { navigator: { clipboard: { writeText: () => clipboard } } });
+    moveAllFavorites(control, '归档');
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+    const trend = kind => control(`bulk-history-trend-${kind}`);
+    const syncControl = kind => control(`bulk-history-trend-preference-${kind}`);
+    syncControl('export').click();
+    const output = syncControl('output');
+    const status = syncControl('status');
+    syncControl('copy').focus();
+    syncControl('copy').click();
+    trend('threshold').value = '2';
+    trend('threshold').dispatch('change');
+    view.document.activeElement = view.document.body;
+    if (reject) rejectCopy(new Error('clipboard denied'));
+    else resolveCopy();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.doesNotMatch(status.textContent, reject ? /无法自动复制/ : /已复制同步码/);
+    assert.equal(view.document.activeElement, view.document.body);
+  }
+});
+
 test('bulk undo statistics follow retained history, successful clearing and the current account panel', async () => {
   const { control, localStorage, switchUser } = await templateLibraryFixture([{ name: '日报', template: 'full', favorite: true }]);
   const stats = () => control('bulk-history-undo-stats').textContent;
