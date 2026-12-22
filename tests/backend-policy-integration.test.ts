@@ -3192,6 +3192,23 @@ test('compatibility issue view keeps sample totals and includes only affected no
   assert.equal(view.changes(), before);
 });
 
+test('compatibility API includes persisted invalid endpoints in diagnostics and assignments', async context => {
+  const view = fixture(context);
+  const invalid = { type: 'ss', server: '', port: 0, cipher: 'aes-128-gcm', password: 'PRIVATE' };
+  view.sqlite.prepare('UPDATE nodes SET type=?,detail=? WHERE id=?').run(invalid.type, JSON.stringify(invalid), 'node-us');
+  const result = await (await view.call('/api/export/compatibility?format=clash&limit=10', 'admin')).json() as any;
+  const report = result.byFormat[0];
+  assert.equal(report.selectedNodes, 2);
+  assert.equal(report.evaluatedNodes, 2);
+  assert.equal(report.unsupported, 1);
+  assert.equal(report.unsupportedPercent, 50);
+  assert.ok(result.nodes.some((node: any) => node.id === 'node-us' && node.diagnostics[0].codes.includes('HOST_INVALID')));
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+
+  const assignment = await (await view.call('/api/export/compatibility?assignment=1&formatOrder=links,clash&limit=10', 'admin')).json() as any;
+  assert.ok(assignment.assignmentPlan.unassignedNodeIds.includes('node-us'));
+});
+
 test('an otherwise lossless node with missing credentials is included once per affected format', async context => {
   const view = fixture(context);
   const detail = { type: 'snell', server: 'endpoint.private.invalid', port: 443 };

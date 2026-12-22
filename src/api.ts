@@ -53,7 +53,7 @@ import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
-import { aggregateSubscriptionUserinfo, matchesSubscriptionETag, profileTitleHeader, protocolDistribution, subscriptionTarget, type SubscriptionTarget } from './subscription-distribution';
+import { aggregateSubscriptionUserinfo, matchesSubscriptionETag, profileTitleHeader, protocolDistribution, subscriptionTarget, summarizeSubscriptionTraffic, type SubscriptionTarget } from './subscription-distribution';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
 import { predictSourceQuality } from './source-quality-prediction';
@@ -201,12 +201,10 @@ async function summary(ctx: Context) {
     const countryTotal = countryStats[country] ||= { alive: 0, dead: 0, unknown: 0, total: 0 };
     countryTotal.total += n; countryTotal[status] = (countryTotal[status] || 0) + n;
   }
-  const items = subs.filter(s => Number(s.traffic.total) > 0).map(s => ({ id: s.id, name: s.name, used: Number(s.traffic.upload || 0) + Number(s.traffic.download || 0), total: Number(s.traffic.total), expire: Number(s.traffic.expire || 0) }));
-  const used = items.reduce((n, s) => n + s.used, 0), total = items.reduce((n, s) => n + s.total, 0);
-  const expires = items.map(i => i.expire).filter(i => i > 0);
+  const traffic = summarizeSubscriptionTraffic(subs);
   return { ...totals, countries: Object.keys(countryStats).length, country_stats: countryStats, tokens: tokenCount.n, subs: subs.length,
     version: ctx.env.APP_VERSION || '3.1.0-cf-free', lan_ip: '',
-    traffic: { subs: subs.length, tracked: items.length, used, total, pct: total ? Math.floor(used * 100 / total) : 0, expire: expires.length ? Math.min(...expires) : 0, items } };
+    traffic: { subs: subs.length, tracked: traffic.items.length, ...traffic } };
   };
   const value = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('summary', 300_000, load) : await load();
   return ok({ ...value, runtime: await runtime(ctx.env) });
@@ -1497,8 +1495,8 @@ const routes: Record<string, Handler> = {
     const assignmentBase = smartGroups ? applySmartGroups(inventory, smartGroups) : inventory;
     const assignmentTarget = formatOrder[0] === 'mihomo' ? 'clash' : formatOrder[0];
     const assignmentInventory = template ? applyExportTemplate(assignmentBase, template, assignmentTarget as ExportTemplateTarget) : assignmentBase;
-    const assignmentSelection = assignmentInventory.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
-      !!node.detail?.server && !!node.detail?.port).slice(0, limit);
+    const assignmentSelection = assignmentInventory.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'))
+      .slice(0, limit);
     const assignmentPlan = assignmentOnly ? planExportFormatAssignments(assignmentSelection.map(node => ({ id: node.id, detail: node.detail })),
       formatOrder as ExportCompatibilityFormat[]) : undefined;
     const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
@@ -1506,8 +1504,7 @@ const routes: Record<string, Handler> = {
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
     const byFormat = formats.map(target => {
       const grouped = selectExportNodes(inventory, target, template, smartGroups);
-      const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
-        !!node.detail?.server && !!node.detail?.port);
+      const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
       const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
       if (formats.length > 1) samples.push({ format: target,
         ready: new Map(plan.nodes.map(node => [node.id, !hasExportIssue(node.diagnostics[0])])) });
@@ -3842,12 +3839,13 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const text = serializeExport(nodes, target as ExportTemplateTarget, st, { clashDownload: target === 'clash' });
   const trafficRows = (await ctx.env.DB.prepare('SELECT traffic FROM subscriptions LIMIT 500').all<{ traffic: string }>()).results
     .map(row => { try { return JSON.parse(row.traffic || '{}'); } catch { return null; } });
-  return { userinfo: aggregateSubscriptionUserinfo(trafficRows), text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
+  const userinfo = aggregateSubscriptionUserinfo(trafficRows);
+  return { userinfo, text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + (userinfo || '') + '\n' + text) + '"',
     bytes: textEncoder.encode(text).byteLength, excluded: readiness?.excluded ?? null };
   };
   const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target + (readyOnly ? ':ready-only' : ''), 300_000, load) : await load();
   const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
-    ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', 'subhub-links.txt'];
+    ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', target === 'base64' ? 'subhub-base64.txt' : 'subhub-links.txt'];
   const response = textResponse(ctx, representation.text, kind[0], kind[1]);
   response.headers.set('ETag', representation.etag);
   response.headers.set('Content-Length', String(representation.bytes));

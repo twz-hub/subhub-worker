@@ -1,6 +1,7 @@
 import { PublicError } from './util';
-import { normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig } from './exporter';
-import { hasValidTlsFlags } from './parser';
+import { hasValidRealityOptions, invalidHysteriaBandwidthFields, normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig,
+  validExportServer, validRequiredFields, validTlsAndTransportFields } from './exporter';
+import { hasValidTlsFlags, hasValidUdpFlag } from './parser';
 import { EXPORT_COMPATIBILITY_FORMATS, protocolCompatibilityMatrix } from './protocol-matrix';
 
 export const EXPORT_COMPATIBILITY_LIMITS = Object.freeze({ nodes: 500, fields: 80 });
@@ -128,11 +129,18 @@ function droppedFieldCategory(field: string): DroppedFieldCategory {
   return 'other';
 }
 
+function isMissingCredentialField(detail: Record<string, unknown>, field: string): boolean {
+  const value = detail[field];
+  return typeof value !== 'string' || !value.length && !(detail.type === 'ss' && field === 'password');
+}
+
 function issueFields(code: string, detail: Record<string, unknown>, requiredCredentials: string[], dropped: string[]) {
-  if (code === 'AUTHENTICATION_FIELD_EMPTY') return requiredCredentials.filter(field => typeof detail[field] !== 'string' || !detail[field].trim());
+  if (code === 'AUTHENTICATION_FIELD_EMPTY') return requiredCredentials.filter(field => isMissingCredentialField(detail, field));
   if (code === 'EMPTY_FIELDS_OMITTED') return dropped;
   if (code === 'HOST_INVALID') return ['server'];
   if (code === 'PORT_INVALID') return ['port'];
+  if (code === 'UDP_FLAG_INVALID') return ['udp'];
+  if (code === 'REALITY_FIELDS_INVALID') return ['reality-opts'];
   if (code === 'TLS_FLAGS_INVALID') return ['tls', 'skip-cert-verify'].filter(field =>
     detail[field] !== undefined && typeof detail[field] !== 'boolean');
   if (code === 'NODE_UNEXPORTABLE' || code === 'PROTOCOL_UNSUPPORTED') return ['type'];
@@ -179,8 +187,7 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
   const protocol = protocols.get(type);
   if (!protocol) return result(format, 'unsupported', fields, [], ['NODE_UNEXPORTABLE'], 0, null, detail, []);
   const requiredCredentials = requiredCredentialFields[type] ?? [];
-  const missingCredentialCount = requiredCredentials.filter(field =>
-    typeof detail[field] !== 'string' || !detail[field].trim()).length;
+  const missingCredentialCount = requiredCredentials.filter(field => isMissingCredentialField(detail, field)).length;
   const credentialCoveragePercent = requiredCredentials.length
     ? Math.round((requiredCredentials.length - missingCredentialCount) * 1000 / requiredCredentials.length) / 10 : null;
   const credentialCodes = missingCredentialCount ? ['AUTHENTICATION_FIELD_EMPTY'] : [];
@@ -188,22 +195,32 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
     result(format, status, fields, preserved, [...codes, ...credentialCodes], missingCredentialCount, credentialCoveragePercent,
       detail, requiredCredentials);
   if (!hasValidTlsFlags(detail)) return report('unsupported', [], ['TLS_FLAGS_INVALID']);
-  if (typeof detail.server !== 'string' || !detail.server.trim()) {
+  if (!hasValidUdpFlag(detail)) return report('unsupported', [], ['UDP_FLAG_INVALID']);
+  if (!hasValidRealityOptions(detail)) return report('unsupported', [], ['REALITY_FIELDS_INVALID']);
+  if (!validExportServer(detail.server)) {
     return report('unsupported', [], ['HOST_INVALID']);
   }
   if (normalizeExportPort(detail.port) === null) {
     return report('unsupported', [], ['PORT_INVALID']);
   }
   if (!protocol[format === 'mihomo' ? 'clash' : format]) return report('unsupported', [], ['PROTOCOL_UNSUPPORTED']);
+  const invalidBandwidth = invalidHysteriaBandwidthFields(detail);
   if (format === 'clash' || format === 'mihomo') {
-    const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
+    if (!validRequiredFields(detail, true) || !validTlsAndTransportFields(detail)) {
+      return report('unsupported', [], ['FIELDS_NOT_ENCODABLE']);
+    }
+    const dropped = fields.filter(field => invalidBandwidth.includes(field) || detail[field] == null || detail[field] === '' && field !== 'password');
     const preserved = fields.filter(field => !dropped.includes(field));
-    return report(dropped.length ? 'partial' : 'lossless', preserved, dropped.length ? ['EMPTY_FIELDS_OMITTED'] : []);
+    const codes = [...(dropped.some(field => !invalidBandwidth.includes(field)) ? ['EMPTY_FIELDS_OMITTED'] : []),
+      ...(invalidBandwidth.length ? ['FIELDS_NOT_ENCODABLE'] : [])];
+    return report(dropped.length ? 'partial' : 'lossless', preserved, codes);
   }
   const target = format === 'singbox' ? 'singbox' : 'link';
-  if (!supportedConnectionFields(detail, target)) return report('unsupported', [],
+  if (target === 'link' && Array.isArray(detail.alpn) && detail.alpn.some(value =>
+      typeof value === 'string' && value.includes(','))) return report('unsupported', [], ['LINK_ALPN_UNSUPPORTED']);
+  if (!supportedConnectionFields(detail, target, true)) return report('unsupported', [],
     [type === 'vless' && detail.network === 'xhttp' && target === 'singbox' ? 'TRANSPORT_UNSUPPORTED' : 'FIELDS_NOT_ENCODABLE']);
-  if (target === 'link' && toLink(detail, 'compatibility-preview') === null) {
+  if (target === 'link' && toLink(detail, 'compatibility-preview', true) === null) {
     const codes: string[] = [];
     if (type === 'anytls') {
       if (detail['ech-opts'] && (detail['ech-opts'] as Record<string, unknown>).enable) codes.push('LINK_ECH_UNSUPPORTED');
@@ -217,7 +234,8 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
     return report('unsupported', [], codes.length ? codes : ['LINK_EXPORTER_SKIPS_NODE']);
   }
   if (target === 'singbox' && type === 'anytls' && detail['ech-opts'] != null) {
-    const probe = { id: 'compatibility-preview', name: 'compatibility-preview', detail, type, server: String(detail.server),
+    const probeDetail = missingCredentialCount > 0 ? { ...detail, password: 'compatibility-diagnostic' } : detail;
+    const probe = { id: 'compatibility-preview', name: 'compatibility-preview', detail: probeDetail, type, server: String(detail.server),
       port: Number(detail.port), fingerprint: '', country: '', status: 'unknown' as const, latency_ms: null, fail_reason: null,
       last_check: null, history: [], fail_streak: 0, disabled: false, pinned: false, node_group: '',
       clash_delay_ms: null, clash_delay_at: null, source: '', created: '' };
@@ -225,8 +243,11 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
       return report('unsupported', [], ['SINGBOX_ECH_CONFIG_INVALID']);
     }
   }
-  const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
-  const codes = dropped.length ? ['EMPTY_FIELDS_OMITTED'] : [];
+  const dropped = fields.filter(field => invalidBandwidth.includes(field) || detail[field] == null || detail[field] === '' && field !== 'password' ||
+    field === 'udp' && detail.udp === false);
+  const codes = [...(dropped.some(field => !invalidBandwidth.includes(field) && !(field === 'udp' && detail.udp === false))
+    ? ['EMPTY_FIELDS_OMITTED'] : []),
+    ...(invalidBandwidth.length || detail.udp === false ? ['FIELDS_NOT_ENCODABLE'] : [])];
   if (target === 'link' && type === 'vless' && detail.network === 'xhttp') codes.push('XHTTP_LINK_SUPPORTED');
   if (target === 'link' && type === 'hysteria2' && detail.fingerprint != null) codes.push('PIN_SHA256_SUPPORTED');
   const preserved = fields.filter(field => !dropped.includes(field));

@@ -31,11 +31,12 @@ export function checkImportTextBounds(text: string, base64Envelope = false): voi
   const maxLineLength = base64Envelope ? MAX_BASE64_ENVELOPE_LENGTH : MAX_IMPORT_LINE_LENGTH;
   for (let index = 0; index < text.length; index++) {
     const code = text.charCodeAt(index);
-    if (code === 10) {
+    if (code === 13 || code === 10) {
+      if (code === 13 && text.charCodeAt(index + 1) === 10) index++;
       lines++;
       lineLength = 0;
       if (lines > MAX_IMPORT_LINES) throw new PublicError(`导入内容超过 ${MAX_IMPORT_LINES} 行限制`);
-    } else if (code !== 13) {
+    } else {
       lineLength++;
       if (lineLength > maxLineLength) {
         const label = base64Envelope ? 'Base64 内容' : '单行导入内容';
