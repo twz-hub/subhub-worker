@@ -1,6 +1,6 @@
 import { stringify } from 'yaml';
 import type { NodeRecord } from './types';
-import { assertValidTlsFlags, countryLabel, hasValidTlsFlags, regionOrder } from './parser';
+import { assertValidTlsFlags, countryLabel, hasValidTlsFlags, normalizeSubscriptionServer, regionOrder } from './parser';
 import { base64Encode, PublicError, str } from './util';
 
 export const MAX_EXPORT_GROUP_MEMBERSHIPS = 20_000;
@@ -13,9 +13,7 @@ export function normalizeExportPort(value: unknown): number | null {
 }
 
 export function validExportServer(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  const server = value.replace(/^\[|\]$/g, '');
-  return server.length > 0 && server.length <= 253 && !/[\s/@?#]/.test(server);
+  return normalizeSubscriptionServer(value) !== null;
 }
 
 export function validRequiredFields(detail: Record<string, any>, allowMissingCredentials = false): boolean {
@@ -113,14 +111,15 @@ export function collect(nodes: NodeRecord[], excludeDead = false, skipInvalidTls
   for (const node of [...nodes].sort((a, b) => Number(b.pinned) - Number(a.pinned))) {
     if (node.disabled || (excludeDead && node.status === 'dead')) continue;
     const port = normalizeExportPort(node.detail?.port);
-    const server = node.detail?.server;
-    if (!validExportServer(server) || port === null || !validRequiredFields(node.detail) ||
+    const server = normalizeSubscriptionServer(node.detail?.server);
+    if (!server || port === null || !validRequiredFields(node.detail) ||
         !validTlsAndTransportFields(node.detail)) continue;
     if (!hasValidTlsFlags(node.detail)) {
       if (skipInvalidTls) continue;
       assertValidTlsFlags(node.detail);
     }
     const d = structuredClone(node.detail);
+    d.server = server;
     const invalidBandwidthFields = invalidHysteriaBandwidthFields(d);
     for (const field of invalidBandwidthFields) delete d[field];
     for (const k of Object.keys(d)) if (d[k] == null || (d[k] === '' && k !== 'password')) delete d[k];

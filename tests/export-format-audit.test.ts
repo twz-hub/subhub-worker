@@ -207,7 +207,9 @@ test('Clash retains unknown transport strings while every format rejects explici
 
 test('legacy stored hosts cannot inject URI authority or configuration delimiters', () => {
   for (const server of ['', ' ', 123, null, 'a'.repeat(254), 'good@evil.example', 'edge.example/path',
-    'edge.example?query', 'edge.example#fragment', 'edge.example other', 'edge.example\r\nX-Injected: yes']) {
+    'edge.example?query', 'edge.example#fragment', 'edge.example other', 'edge.example\r\nX-Injected: yes',
+    'edge.example[', 'edge.example]', '[edge.example', 'edge.example\\path', 'edge.\u0000example',
+    'edge.example%ZZ', 'edge.example:8443']) {
     const detail = { ...endpoint, type: 'vless', uuid, server };
     const node = asNode(detail);
     assert.equal(toLink(detail, 'host'), null, String(server));
@@ -215,12 +217,19 @@ test('legacy stored hosts cannot inject URI authority or configuration delimiter
     assert.equal(toSingboxConfig([node]).info.proxy_count, 0, String(server));
     assert.equal(exportLinks([node]).proxy_count, 0, String(server));
   }
-  for (const server of ['2001:db8::1', '[2001:db8::1]']) {
+  for (const [server, normalizedServer, linkServer] of [
+    ['2001:db8::1', '2001:db8::1', '[2001:db8::1]'],
+    ['[2001:db8::1]', '2001:db8::1', '[2001:db8::1]'],
+    ['edge.example.invalid', 'edge.example.invalid', 'edge.example.invalid'],
+  ] as const) {
     const detail = { ...endpoint, type: 'vless', uuid, server };
     const node = asNode(detail);
     assert.equal(buildConfig([node]).info.proxy_count, 1, server);
     assert.equal(toSingboxConfig([node]).info.proxy_count, 1, server);
-    assert.match(toLink(detail, 'IPv6')!, /@\[2001:db8::1\]:443/);
+    assert.equal(buildConfig([node]).config.proxies[0].server, normalizedServer, server);
+    assert.equal(toSingboxConfig([node]).config.outbounds.find(outbound => outbound.type === 'vless')?.server,
+      normalizedServer, server);
+    assert.ok(toLink(detail, 'host')?.includes(`@${linkServer}:443`), server);
   }
 });
 

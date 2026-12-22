@@ -56,6 +56,34 @@ test('export port validation rejects malformed and out-of-range endpoints consis
   assert.equal(toSingboxConfig([asNode(detail)]).info.proxy_count, 0);
 });
 
+test('shared host validation rejects malformed imported authorities', () => {
+  const invalidServers = [
+    'edge.example[', 'edge.example]', '[edge.example', 'edge.example\\path',
+    'edge.\u0000example', 'edge.example%ZZ', 'edge.example:8443',
+  ];
+  for (const server of invalidServers) {
+    const proxy = { type: 'vless', server, port: 443, uuid };
+    const clash = parsePayload(JSON.stringify({ proxies: [proxy] }));
+    assert.deepEqual(clash.nodes, [], server);
+    assert.equal(clash.errors.length, 1, server);
+    const singbox = parsePayload(JSON.stringify({ outbounds: [{ ...proxy, server_port: proxy.port }] }));
+    assert.deepEqual(singbox.nodes, [], server);
+    assert.equal(singbox.errors.length, 1, server);
+  }
+});
+
+test('imports reject non-string server values without coercion', () => {
+  for (const server of [123, true, []]) {
+    const proxy = { type: 'vless', server, port: 443, uuid };
+    const clash = parsePayload(JSON.stringify({ proxies: [proxy] }));
+    assert.deepEqual(clash.nodes, [], JSON.stringify(server));
+    assert.equal(clash.errors.length, 1, JSON.stringify(server));
+    const singbox = parsePayload(JSON.stringify({ outbounds: [{ ...proxy, server_port: proxy.port }] }));
+    assert.deepEqual(singbox.nodes, [], JSON.stringify(server));
+    assert.equal(singbox.errors.length, 1, JSON.stringify(server));
+  }
+});
+
 test('large exports disambiguate repeated names and existing suffixes consistently', () => {
   const sample = asNode({ ...endpoint, type: 'trojan', password: 'synthetic-password' });
   const nodes = Array.from({ length: 5000 }, (_, index) => ({

@@ -30,6 +30,20 @@ export function countryLabel(code: string): [string, string] {
 const types = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'socks5', 'http', 'snell']);
 const MAX_IMPORT_NODES = 5000;
 const decode = (s: string) => decodeURIComponent(s);
+export function normalizeSubscriptionServer(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const raw = value;
+  if (!raw || raw.length > 253 || /[\u0000-\u001f\u007f\\]/.test(raw)) return null;
+  if (/[\[\]]/.test(raw) && !/^\[[^\[\]]+\]$/.test(raw)) return null;
+  const server = raw.replace(/^\[|\]$/g, '');
+  if (!server || /[\s/@?#\[\]]/.test(server)) return null;
+  try {
+    new URL(`http://${server.includes(':') ? `[${server}]` : server}/`);
+  } catch {
+    return null;
+  }
+  return server;
+}
 const decodeBase64Utf8 = (value: string): string | null => {
   const decoded = base64Decode(value);
   return decoded === null || invalidBase64Utf8(value, decoded) ? null : decoded;
@@ -113,9 +127,9 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) throw new PublicError('节点配置无效');
   assertValidTlsFlags(detail);
   const type = str(detail.type).toLowerCase();
-  const server = str(detail.server).replace(/^\[|\]$/g, '').trim();
+  const server = typeof detail.server === 'string' ? normalizeSubscriptionServer(detail.server.trim()) : null;
   const port = typeof detail.port === 'number' || typeof detail.port === 'string' ? Number(detail.port) : NaN;
-  if (!types.has(type) || !server || server.length > 253 || /[\s/@?#]/.test(server) || !Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!types.has(type) || !server || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new PublicError('节点类型、主机或端口无效');
   }
   const clean: Record<string, any> = { ...detail, type, server, port };
