@@ -355,7 +355,8 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       if (decoded === null) return null;
       const j = parseStrictJSON(decoded || '{}');
       if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
-      if (['net', 'path', 'host', 'alpn', 'sni', 'scy'].some(field => j[field] != null && typeof j[field] !== 'string')) return null;
+      if (['net', 'path', 'host', 'alpn', 'sni', 'scy', 'type'].some(field => j[field] != null && typeof j[field] !== 'string') ||
+          typeof j.type === 'string' && j.type !== '' && j.type.toLowerCase() !== 'none') return null;
       if (j.tls != null && typeof j.tls !== 'string' && typeof j.tls !== 'boolean' && j.tls !== 0 && j.tls !== 1) return null;
       if (j.port != null && !['number', 'string'].includes(typeof j.port)) return null;
       const numericPort = normalizeSubscriptionPort(j.port ?? 443);
@@ -384,6 +385,7 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       d.uuid = user;
       if (q.get('flow')) d.flow = q.get('flow');
       const security = (q.get('security') || '').toLowerCase();
+      if (!['', 'none', 'tls', 'reality'].includes(security)) return null;
       if (['tls', 'reality'].includes(security)) d.tls = true;
       if (security === 'reality') {
         if (!q.get('pbk')) throw new PublicError('Reality 分享链接缺少公钥');

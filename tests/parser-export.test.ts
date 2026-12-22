@@ -132,6 +132,39 @@ test('VMess and SSR URI ports reject non-decimal strings and retain valid bounda
   }
 });
 
+test('VMess links reject unsupported header types instead of importing them as TCP', () => {
+  const encode = (fields: Record<string, unknown>) => `vmess://${Buffer.from(JSON.stringify({
+    add: endpoint.server, port: 443, id: uuid, net: 'tcp', ...fields,
+  })).toString('base64')}`;
+  for (const type of ['http', 'future', 1, {}]) {
+    const uri = encode({ type });
+    assert.equal(parseURI(uri), null, String(type));
+    const parsed = parsePayload(uri);
+    assert.deepEqual(parsed.nodes, [], String(type));
+    assert.equal(parsed.errors.length, 1, String(type));
+  }
+  for (const type of [undefined, '', 'none', 'NONE']) {
+    const uri = encode(type === undefined ? {} : { type });
+    assert.equal(parseURI(uri)?.detail.network, undefined, String(type));
+    assert.deepEqual(parsePayload(uri).errors, [], String(type));
+  }
+  const websocketHeader = encode({ net: 'ws', type: 'http', path: '/ws', host: 'cdn.example' });
+  assert.equal(parseURI(websocketHeader), null);
+});
+
+test('VLESS links reject unknown security values instead of downgrading to plain transport', () => {
+  for (const security of ['xtls', 'future']) {
+    const uri = `vless://${uuid}@${endpoint.server}:443?security=${security}`;
+    assert.equal(parseURI(uri), null, security);
+    const parsed = parsePayload(uri);
+    assert.deepEqual(parsed.nodes, [], security);
+    assert.equal(parsed.errors.length, 1, security);
+  }
+  assert.equal(parseURI(`vless://${uuid}@${endpoint.server}:443?security=none`)?.detail.tls, undefined);
+  assert.equal(parseURI(`vless://${uuid}@${endpoint.server}:443?security=tls`)?.detail.tls, true);
+  assert.equal(parseURI(`vless://${uuid}@${endpoint.server}:443?security=REALITY&pbk=synthetic-key`)?.detail.tls, true);
+});
+
 test('large exports disambiguate repeated names and existing suffixes consistently', () => {
   const sample = asNode({ ...endpoint, type: 'trojan', password: 'synthetic-password' });
   const nodes = Array.from({ length: 5000 }, (_, index) => ({
