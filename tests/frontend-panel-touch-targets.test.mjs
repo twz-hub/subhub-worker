@@ -38,6 +38,7 @@ test('coarse-pointer interactive panel controls meet the 44px target size', () =
     ['.dist-row', ['style']],
     ['.switch-row', ['style']],
     ['.nav-item.active', ['style']],
+    ['#page-nodes .input', ['style']],
     ['#page-nodes .btn', ['style']],
     ['#page-nodes .choice-strip .chip', ['style']],
     ['#nodeBatch .cb-label', ['style']],
