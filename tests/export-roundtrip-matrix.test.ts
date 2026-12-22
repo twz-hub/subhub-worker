@@ -132,6 +132,29 @@ for (const type of ['vmess', 'vless', 'trojan']) {
   });
 }
 
+test('link exports reject H2 and HTTP hosts containing the list delimiter', () => {
+  const nodes = [
+    matrixNode('h2-host-string', { type: 'vless', uuid: detail.uuid, network: 'h2', 'h2-opts': { host: 'edge.example,other.example' } }),
+    matrixNode('h2-host-list', { type: 'vless', uuid: detail.uuid, network: 'h2', 'h2-opts': { host: ['edge.example,other.example'] } }),
+    matrixNode('http-host-string', { type: 'vless', uuid: detail.uuid, network: 'http', 'http-opts': { headers: { Host: 'edge.example,other.example' } } }),
+    matrixNode('http-host-list', { type: 'vless', uuid: detail.uuid, network: 'http', 'http-opts': { headers: { Host: ['edge.example,other.example'] } } }),
+  ];
+  for (const format of ['links', 'base64'] as const) {
+    for (const item of nodes) {
+      assert.equal(diagnoseExportCompatibility(item, format).status, 'unsupported', `${format}/${item.id}`);
+      assert.equal(exportLinks([item], false, format === 'base64').proxy_count, 0, `${format}/${item.id}`);
+      const check = checkExportPage([item], format, settings)[0];
+      assert.equal(check.status, 'blocked', `${format}/${item.id}`);
+      assert.ok(check.codes.includes('FIELDS_NOT_ENCODABLE'), `${format}/${item.id}`);
+    }
+  }
+
+  const supported = matrixNode('h2-host-list', { type: 'vless', uuid: detail.uuid, network: 'h2',
+    'h2-opts': { host: ['edge.example', 'other.example'] } });
+  assert.equal(diagnoseExportCompatibility(supported, 'links').status, 'lossless');
+  assert.equal(exportLinks([supported]).proxy_count, 1);
+});
+
 test('Hysteria preflight compares exact byte bandwidths and limits omitted defaults to sing-box', async () => {
   const nodes = [
     matrixNode('omitted', { type: 'hysteria' }),

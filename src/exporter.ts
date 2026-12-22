@@ -322,6 +322,9 @@ export function supportedConnectionFields(d: Record<string, any>, format: 'singb
     if (options?.host != null && !textList(options.host)) return false;
     if (options?.headers != null && (!onlyKeys(options.headers, ['Host']) ||
         (options.headers.Host != null && !textList(options.headers.Host)))) return false;
+    const hosts = network === 'h2' ? options?.host : options?.headers?.Host;
+    const hostValues = typeof hosts === 'string' ? [hosts] : hosts;
+    if (format === 'link' && Array.isArray(hostValues) && hostValues.some(host => host.includes(','))) return false;
   }
   // Whitelist what this encoder actually represents. Unknown fields can carry
   // certificate pins, ECH, client keys or a required transport extension.
