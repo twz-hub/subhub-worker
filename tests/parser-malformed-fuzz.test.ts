@@ -185,6 +185,31 @@ test('VMess URI IDs must remain nonempty strings instead of coercing arbitrary v
   assert.equal(parseURI(uri)?.detail.alterId, 0);
 });
 
+test('VMess URI rejects malformed optional connection fields before coercion', () => {
+  const base = { add: 'edge.example.invalid', port: 443, id: 'synthetic-uuid', net: 'ws', tls: 'tls',
+    host: 'front.example.invalid', path: '/required', sni: 'tls.example.invalid', alpn: 'h2', scy: 'auto' };
+  const uriFor = (fields: Record<string, unknown>) => 'vmess://' + encoded(JSON.stringify({ ...base, ...fields }));
+  for (const field of ['net', 'path', 'host', 'alpn', 'sni', 'scy']) {
+    for (const value of [false, true, 0, 1, [], ['synthetic'], { value: 'synthetic' }]) {
+      const uri = uriFor({ [field]: value });
+      assert.equal(parseURI(uri), null, `${field}: ${JSON.stringify(value)}`);
+      const parsed = parsePayload(uri);
+      assert.deepEqual(parsed.nodes, []);
+      assert.equal(parsed.errors.length, 1);
+    }
+    for (const value of [undefined, null, '']) assert.ok(parseURI(uriFor({ [field]: value })), field);
+  }
+  for (const tls of [[], ['tls'], {}, 2, -1]) assert.equal(parseURI(uriFor({ tls })), null, JSON.stringify(tls));
+  for (const tls of ['tls', 'true', true, 1, '', 'false', false, 0]) {
+    assert.equal(parseURI(uriFor({ tls }))?.detail.tls === true, ['tls', 'true', true, 1].includes(tls));
+  }
+  const parsed = parseURI(uriFor({ path: '/路径 + %', host: 'front.example.invalid', alpn: 'h2,http/1.1' }));
+  assert.ok(parsed);
+  assert.equal(parsed.detail['ws-opts'].path, '/路径 + %');
+  assert.equal(parsed.detail['ws-opts'].headers.Host, 'front.example.invalid');
+  assert.deepEqual(parsed.detail.alpn, ['h2', 'http/1.1']);
+});
+
 test('VMess URI and structured alter IDs accept only nonnegative safe integer values', () => {
   const base = { type: 'vmess', server: 'edge.example.invalid', port: 443, uuid: 'synthetic-uuid' };
   for (const alterId of [null, '', ' ', '-1', '1.5', '1e2', 'NaN', 'Infinity', true, false, [], [1], {},

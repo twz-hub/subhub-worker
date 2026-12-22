@@ -44,6 +44,11 @@ export function normalizeSubscriptionServer(value: unknown): string | null {
   }
   return server;
 }
+function normalizeSubscriptionPort(value: unknown): number | null {
+  const port = typeof value === 'number' ? value
+    : typeof value === 'string' && /^\d{1,5}$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
 const decodeBase64Utf8 = (value: string): string | null => {
   const decoded = base64Decode(value);
   return decoded === null || invalidBase64Utf8(value, decoded) ? null : decoded;
@@ -110,6 +115,11 @@ function validHysteriaBandwidth(value: unknown): boolean {
   const bytes = (match[3] ?? 'b') === 'b' ? amount / 8n : amount;
   return amount <= 18446744073709551615n && bytes >= 16384n;
 }
+function parseHysteriaUriBandwidth(value: string): number | null {
+  if (!/^\d{1,20}$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
 
 export function hasValidTlsFlags(detail: Record<string, any>): boolean {
   const booleanOrAbsent = (value: unknown) => value == null || typeof value === 'boolean';
@@ -142,8 +152,8 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   if (!hasValidUdpFlag(detail)) throw new PublicError('节点 UDP 开关无效');
   const type = str(detail.type).toLowerCase();
   const server = typeof detail.server === 'string' ? normalizeSubscriptionServer(detail.server.trim()) : null;
-  const port = typeof detail.port === 'number' || typeof detail.port === 'string' ? Number(detail.port) : NaN;
-  if (!types.has(type) || !server || !Number.isInteger(port) || port < 1 || port > 65535) {
+  const port = normalizeSubscriptionPort(detail.port);
+  if (!types.has(type) || !server || port === null) {
     throw new PublicError('节点类型、主机或端口无效');
   }
   const clean: Record<string, any> = { ...detail, type, server, port };
@@ -300,7 +310,9 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       const colon = credentials.indexOf(':');
       if (colon < 1) return null;
       const address = new URL('ss://' + body.slice(at + 1));
-      const detail: Record<string, any> = { type: 'ss', server: address.hostname, port: Number(address.port), cipher: credentials.slice(0, colon), password: credentials.slice(colon + 1), udp: true };
+      const port = normalizeSubscriptionPort(address.port);
+      if (port === null) return null;
+      const detail: Record<string, any> = { type: 'ss', server: address.hostname, port, cipher: credentials.slice(0, colon), password: credentials.slice(colon + 1), udp: true };
       const plugin = new URLSearchParams(query).get('plugin');
       if (plugin) {
         const [pluginName, ...opts] = plugin.split(';');
@@ -324,7 +336,9 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       const q = new URLSearchParams(query);
       const decodedPassword = decodeBase64Utf8(password);
       if (decodedPassword === null) return null;
-      const d: Record<string, any> = { type: 'ssr', server: parts.join(':'), port: Number(port), protocol, cipher, obfs, password: decodedPassword, udp: true };
+      const numericPort = normalizeSubscriptionPort(port);
+      if (numericPort === null) return null;
+      const d: Record<string, any> = { type: 'ssr', server: parts.join(':'), port: numericPort, protocol, cipher, obfs, password: decodedPassword, udp: true };
       for (const [src, dest] of [['protoparam', 'protocol-param'], ['obfsparam', 'obfs-param']]) {
         if (q.has(src)) {
           const value = decodeBase64Utf8(q.get(src) || '');
@@ -341,8 +355,11 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       if (decoded === null) return null;
       const j = parseStrictJSON(decoded || '{}');
       if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+      if (['net', 'path', 'host', 'alpn', 'sni', 'scy'].some(field => j[field] != null && typeof j[field] !== 'string')) return null;
+      if (j.tls != null && typeof j.tls !== 'string' && typeof j.tls !== 'boolean' && j.tls !== 0 && j.tls !== 1) return null;
       if (j.port != null && !['number', 'string'].includes(typeof j.port)) return null;
-      const numericPort = Number(j.port ?? 443);
+      const numericPort = normalizeSubscriptionPort(j.port ?? 443);
+      if (numericPort === null) return null;
       const d: Record<string, any> = { type: 'vmess', server: j.add, port: numericPort, uuid: j.id, alterId: j.aid === undefined ? 0 : j.aid, cipher: j.scy || 'auto', udp: true };
       if (['tls', 'true', true, 1].includes(j.tls)) d.tls = true;
       if (j.sni || (j.sni == null && d.tls && j.host)) d.servername = j.sni || j.host;
@@ -352,7 +369,9 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
     }
     if (!['vless', 'trojan', 'hysteria', 'hysteria2', 'hy2', 'tuic', 'anytls'].includes(scheme)) return null;
     const u = new URL(uri), q = u.searchParams, type = scheme === 'hy2' ? 'hysteria2' : scheme;
-    const d: Record<string, any> = { type, server: u.hostname, port: Number(u.port || 443), udp: true };
+    const port = normalizeSubscriptionPort(u.port || 443);
+    if (port === null) return null;
+    const d: Record<string, any> = { type, server: u.hostname, port, udp: true };
     if (type === 'hysteria2' && q.has('pinSHA256')) {
       const pins = q.getAll('pinSHA256');
       if (pins.length !== 1 || !/^(?:[a-f\d]{64}|(?:[a-f\d]{2}:){31}[a-f\d]{2})$/i.test(pins[0])) {
@@ -376,7 +395,13 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       if (q.get('udp_relay_mode')) d['udp-relay-mode'] = q.get('udp_relay_mode');
     } else if (type === 'hysteria') {
       d['auth-str'] = q.get('auth') || user;
-      for (const [from, to] of [['upmbps', 'up'], ['downmbps', 'down']]) if (q.get(from)) d[to] = Number(q.get(from));
+      for (const [from, to] of [['upmbps', 'up'], ['downmbps', 'down']]) {
+        const value = q.get(from);
+        if (!value) continue;
+        const bandwidth = parseHysteriaUriBandwidth(value);
+        if (bandwidth === null) return null;
+        d[to] = bandwidth;
+      }
     } else d.password = (password ? `${user}:${password}` : user) || q.get('auth') || '';
     if (type === 'hysteria2' && d.fingerprint && !d.password) throw new PublicError('Hysteria2 分享链接缺少密码');
     if (type === 'trojan' || type === 'anytls') d.tls = true;

@@ -85,6 +85,53 @@ test('imports reject non-string server values without coercion', () => {
   }
 });
 
+test('imports reject non-decimal port strings without coercion', () => {
+  const invalidPorts = ['4.43e2', '0x1bb', ' 443 ', '1e0', '0x1'];
+  for (const port of invalidPorts) {
+    const proxy = { type: 'vless', server: endpoint.server, port, uuid };
+    const clash = parsePayload(JSON.stringify({ proxies: [proxy] }));
+    assert.deepEqual(clash.nodes, [], port);
+    assert.equal(clash.errors.length, 1, port);
+    const singbox = parsePayload(JSON.stringify({ outbounds: [{ type: proxy.type, server: proxy.server,
+      server_port: port, uuid: proxy.uuid }] }));
+    assert.deepEqual(singbox.nodes, [], port);
+    assert.equal(singbox.errors.length, 1, port);
+  }
+  for (const port of [1, 443, 65535, '1', '443', '65535', '0443']) {
+    const proxy = { type: 'vless', server: endpoint.server, port, uuid };
+    const clash = parsePayload(JSON.stringify({ proxies: [proxy] }));
+    assert.deepEqual(clash.errors, [], String(port));
+    assert.equal(clash.nodes[0].detail.port, Number(port), String(port));
+    const singbox = parsePayload(JSON.stringify({ outbounds: [{ type: proxy.type, server: proxy.server,
+      server_port: port, uuid: proxy.uuid }] }));
+    assert.deepEqual(singbox.errors, [], String(port));
+    assert.equal(singbox.nodes[0].detail.port, Number(port), String(port));
+  }
+});
+
+test('VMess and SSR URI ports reject non-decimal strings and retain valid boundaries', () => {
+  const linksForPort = (port: number | string) => [
+    'vmess://' + Buffer.from(JSON.stringify({ add: endpoint.server, port, id: uuid })).toString('base64'),
+    'ssr://' + Buffer.from(`${endpoint.server}:${port}:origin:aes-128-cfb:plain:${Buffer.from('synthetic-password').toString('base64')}`).toString('base64'),
+  ];
+  for (const port of ['4.43e2', '0x1bb', ' 443 ', '1e0', '0x1', '', 0, 65536, 443.5]) {
+    for (const uri of linksForPort(port)) {
+      assert.equal(parseURI(uri), null, String(port));
+      const parsed = parsePayload(uri);
+      assert.deepEqual(parsed.nodes, [], String(port));
+      assert.equal(parsed.errors.length, 1, String(port));
+    }
+  }
+  for (const port of [1, 443, 65535, '1', '443', '65535', '0443']) {
+    for (const uri of linksForPort(port)) {
+      assert.equal(parseURI(uri)?.detail.port, Number(port), String(port));
+      const parsed = parsePayload(uri);
+      assert.deepEqual(parsed.errors, [], String(port));
+      assert.equal(parsed.nodes[0].detail.port, Number(port), String(port));
+    }
+  }
+});
+
 test('large exports disambiguate repeated names and existing suffixes consistently', () => {
   const sample = asNode({ ...endpoint, type: 'trojan', password: 'synthetic-password' });
   const nodes = Array.from({ length: 5000 }, (_, index) => ({

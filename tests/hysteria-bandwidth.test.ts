@@ -118,3 +118,20 @@ test('omitted Hysteria bandwidth keeps existing sing-box defaults and omitted UR
     assert.equal(reparsed?.detail.down, undefined);
   }
 });
+
+test('Hysteria URI bandwidth queries require strict decimal integers', () => {
+  for (const value of ['4.43e2', '0x1bb', ' 443 ', '1e0', '0x1', '+30']) {
+    const encoded = encodeURIComponent(value);
+    assert.equal(parseURI(`hysteria://synthetic@synthetic.example.invalid:443?upmbps=${encoded}&downmbps=${encoded}`), null, value);
+  }
+  for (const value of ['1', '30', '000030', '65535']) {
+    const parsed = parseURI(`hysteria://synthetic@synthetic.example.invalid:443?upmbps=${value}&downmbps=${value}`);
+    assert.ok(parsed, value);
+    assert.equal(parsed.detail.up, Number(value), value);
+    assert.equal(parsed.detail.down, Number(value), value);
+  }
+  const omitted = parseURI('hysteria://synthetic@synthetic.example.invalid:443?upmbps=&downmbps=');
+  assert.ok(omitted);
+  assert.equal(omitted.detail.up, undefined);
+  assert.equal(omitted.detail.down, undefined);
+});
