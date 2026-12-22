@@ -399,3 +399,8 @@ body.light .template-warning { color: #814200; }
   .template-transfer-choice { flex-basis: 100%; }
   :is(.template-transfer, .template-versions) :is(select, button), .template-transfer input::file-selector-button { min-height: 44px; }
 }
+
+@media (pointer: coarse) {
+  .import-templates summary, .template-share-registry summary,
+  .template-transfer input::file-selector-button { min-height: 44px; }
+}

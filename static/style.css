@@ -1522,3 +1522,14 @@ body.light .s-alive .status-dot { box-shadow: none; }
   .node-filters, .node-saved-views { grid-template-columns: minmax(0, 1fr); }
   .node-filter-footer { grid-column: 1; }
 }
+
+@media (pointer: coarse) {
+  .auth-modes button, .link-btn, #page-nodes .link-btn,
+  .inventory-maintenance summary, .dist-row, .switch-row {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .link-btn { display: inline-flex; align-items: center; justify-content: center; }
+  .pw-toggle { width: 44px; height: 44px; right: 0; }
+  .pw-wrap .input { padding-right: 48px; }
+}

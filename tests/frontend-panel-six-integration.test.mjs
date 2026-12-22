@@ -35,7 +35,7 @@ test('token rendering propagates empty and populated snapshots to link managemen
 });
 
 test('closing node details clears both enhanced and legacy sensitive DOM', () => {
-  const elements = new Map(['#nodeDetailMount', '#detailMask', '#detailCopyJson', '#detailCopy', '#detailPre', '#detailGroup']
+  const elements = new Map(['#nodeDetailMount', '#detailMask', '#detailCopyJson', '#detailCopy', '#detailPre', '#detailGroup', '#detailSaveGroup', '#detailTogglePin']
     .map(key => [key, { textContent: 'sensitive', value: 'private', onclick() {} }]));
   let cleared;
   runInNewContext(app.slice(app.indexOf('let detailNodeId = null;'), app.indexOf('async function openDetail(')) + ';closeDetail()', {

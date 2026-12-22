@@ -183,11 +183,21 @@
       hint.textContent = text;
       points.forEach(item => item.circle.classList.toggle('is-selected', item.point === point));
     };
-    points.forEach(({ circle, point }) => {
+    points.forEach(({ circle, point }, index) => {
       circle.addEventListener('mouseenter', () => show(point));
       circle.addEventListener('focus', () => show(point));
       circle.addEventListener('click', () => show(point));
       circle.addEventListener('keydown', event => {
+        const movement = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -1, ArrowDown: 1 }[event.key];
+        if (movement !== undefined) {
+          const next = Math.max(0, Math.min(points.length - 1, index + movement));
+          if (next !== index) {
+            event.preventDefault();
+            points.forEach((item, itemIndex) => item.circle.setAttribute('tabindex', String(itemIndex === next ? 0 : -1)));
+            points[next].circle.focus();
+          }
+          return;
+        }
         if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); show(point); }
       });
     });
@@ -218,7 +228,7 @@
       pathSegments.push(`${pathSegments.length && data.buckets[index - 1]?.latency !== null ? 'L' : 'M'}${x} ${y}`);
       const circle = document.createElementNS(namespace, 'circle');
       circle.setAttribute('cx', String(x)); circle.setAttribute('cy', String(y)); circle.setAttribute('r', '4');
-      circle.setAttribute('tabindex', '0');
+      circle.setAttribute('tabindex', String(points.length ? -1 : 0));
       circle.setAttribute('aria-label', latencyPointDescription(bucket));
       const title = document.createElementNS(namespace, 'title');
       title.textContent = latencyPointDescription(bucket);
@@ -275,7 +285,7 @@
       const vertical = 140 - bucket.rate * 1.2;
       const point = document.createElementNS(namespace, 'circle');
       point.setAttribute('cx', String(horizontal)); point.setAttribute('cy', String(vertical)); point.setAttribute('r', '4');
-      point.setAttribute('tabindex', '0');
+      point.setAttribute('tabindex', String(points.length ? -1 : 0));
       point.setAttribute('aria-label', bucket.day + ' · ' + bucket.rate + '% · ' + bucket.samples + label(' 个样本，失败 ', ' samples, failed ') + bucket.failures);
       const title = document.createElementNS(namespace, 'title');
       title.textContent = bucket.day + ' · ' + bucket.rate + '% · ' + bucket.samples + label(' 个样本，失败 ', ' samples, failed ') + bucket.failures;

@@ -168,11 +168,34 @@ test('latency chart keeps gaps, zero latency and millisecond ticks separate from
   const chart = view.root.children[3].children.find(node => node.tag === 'svg' && /延迟中位数趋势/.test(node.attributes['aria-label'] || ''));
   assert.ok(chart);
   assert.deepEqual(chart.children.filter(node => node.tag === 'text').map(node => node.textContent), ['25 ms', '0 ms']);
-  assert.ok(chart.children.filter(node => node.tag === 'circle').every(node => node.attributes.tabindex === '0' && /ms$/.test(node.attributes['aria-label'])));
+  const points = chart.children.filter(node => node.tag === 'circle');
+  assert.deepEqual(points.map(node => node.attributes.tabindex), ['0', '-1']);
+  assert.ok(points.every(node => /ms$/.test(node.attributes['aria-label'])));
+  const move = { key: 'ArrowRight', prevented: false, preventDefault() { this.prevented = true; } };
+  points[0].events.keydown(move);
+  assert.equal(move.prevented, true);
+  assert.equal(view.root.children[3].ownerDocument.activeElement, points[1]);
+  assert.deepEqual(points.map(node => node.attributes.tabindex), ['-1', '0']);
   const path = chart.children.find(node => node.tag === 'path').attributes.d;
   assert.equal((path.match(/M/g) || []).length, 2);
   assert.equal(path.includes('L'), false);
   assert.equal(chart.children.filter(node => node.tag === 'circle').length, 2);
+});
+
+test('trend point groups expose one tab stop and arrow among measured days', async () => {
+  const response = payload();
+  response.buckets[1] = { ...response.buckets[1], samples: 1, successes: 0, failures: 1, successRatePercent: 0, medianLatencyMs: null };
+  response.summary = { ...response.summary, samples: 2, successes: 1, failures: 1, successRatePercent: 50 };
+  const view = fixture(response);
+  assert.equal(await view.api.refresh(), true);
+  const chart = view.root.children[3].children.find(node => node.tag === 'svg' && node.children.some(child => child.tag === 'circle'));
+  const points = chart.children.filter(node => node.tag === 'circle');
+  assert.deepEqual(points.map(node => node.attributes.tabindex), ['0', '-1']);
+  const move = { key: 'ArrowRight', prevented: false, preventDefault() { this.prevented = true; } };
+  points[0].events.keydown(move);
+  assert.equal(move.prevented, true);
+  assert.equal(view.root.children[3].ownerDocument.activeElement, points[1]);
+  assert.deepEqual(points.map(node => node.attributes.tabindex), ['-1', '0']);
 });
 
 test('missing endpoints and stale sessions cannot expose errors or repaint', async () => {

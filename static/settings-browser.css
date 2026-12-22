@@ -680,6 +680,11 @@
 }
 .settings-alert-overview h3 { margin: 0; font-size: 1rem; }
 .settings-alert-overview button { white-space: normal; min-height: 44px; }
+
+@media (pointer: coarse) {
+  .settings-decision-preview summary, .settings-share-batch summary,
+  .settings-alert-template summary { min-height: 44px; }
+}
 .settings-alert-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));

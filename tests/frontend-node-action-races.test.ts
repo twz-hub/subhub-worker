@@ -71,7 +71,7 @@ function fixture(pauseSummary = false) {
     ${section('function hasAnyNode()', 'function renderNodeSummary(')}
     ${section("$('#nodeList').addEventListener('click'", "$('#nodeList').addEventListener('change'")}
     ${section('let detailNodeId = null;', 'async function openDetail(nodeId) {')}
-    ${section("$('#detailTogglePin').addEventListener", "\n$('#detailClose').addEventListener")}
+    ${section("for (const [selector, action] of [['#detailSaveGroup'", "\n$('#detailClose').addEventListener")}
     ${section("$('#btnTestSelected').addEventListener", '/* 排序 */')}
     ${section("$('#btnWipe').addEventListener", '/* 备份恢复 */')}
     ${section('async function requestNodeTest(', 'async function runTestAll() {')}
@@ -263,6 +263,47 @@ test('detail pin rejects duplicate clicks while its captured request is pending'
   await Promise.all([first, duplicate]);
   assert.deepEqual(view.effects, ['nodes', 'preview']);
 });
+
+test('detail group save blocks repeated saves and pinning until failure unlocks both actions', async () => {
+  const view = fixture();
+  view.actions.setDetail('node-a');
+  view.element('#detailGroup').value = 'first';
+  const saving = view.click('#detailSaveGroup');
+  view.element('#detailGroup').value = 'second';
+  await view.click('#detailSaveGroup');
+  await view.click('#detailTogglePin');
+  assert.equal(view.requests.length, 1);
+  assert.equal(view.requests[0].path, '/api/nodes/set-group');
+  assert.deepEqual(JSON.parse(view.requests[0].options.body), { id: 'node-a', group: 'first' });
+  for (const selector of ['#detailSaveGroup', '#detailTogglePin']) assert.equal(view.element(selector).disabled, true);
+  view.requests[0].complete(response(500, { error: 'save failed' }));
+  await saving;
+  for (const selector of ['#detailSaveGroup', '#detailTogglePin']) assert.equal(view.element(selector).disabled, false);
+  const retry = view.click('#detailSaveGroup');
+  view.requests[1].complete(response(200, { ok: true }));
+  await retry;
+  assert.deepEqual(view.messages, ['save failed', '分组已保存']);
+  assert.deepEqual(view.effects, ['countries', 'summary', 'nodes', 'preview']);
+});
+
+for (const staleFailure of [false, true]) {
+  test(`a stale group ${staleFailure ? 'failure' : 'success'} cannot affect a newly opened detail action`, async () => {
+    const view = fixture();
+    view.actions.setDetail('node-a');
+    const older = view.click('#detailSaveGroup');
+    view.actions.closeDetail();
+    view.actions.setDetail('node-b');
+    const newer = view.click('#detailSaveGroup');
+    view.requests[0].complete(response(staleFailure ? 500 : 200, staleFailure ? { error: 'old save failed' } : { ok: true }));
+    await older;
+    for (const selector of ['#detailSaveGroup', '#detailTogglePin']) assert.equal(view.element(selector).disabled, true);
+    assert.deepEqual(view.messages, staleFailure ? [] : ['分组已保存']);
+    assert.deepEqual(view.effects, staleFailure ? [] : ['countries', 'summary', 'nodes', 'preview']);
+    view.requests[1].complete(response(200, { ok: true }));
+    await newer;
+    assert.deepEqual(view.messages, staleFailure ? ['分组已保存'] : ['分组已保存', '分组已保存']);
+  });
+}
 
 test('old detail pin completion cannot unlock or report over a newly opened detail', async () => {
   const view = fixture();

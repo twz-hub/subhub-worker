@@ -154,22 +154,29 @@ test('a failed earlier toggle does not stop the next queued save', async () => {
 });
 
 function backupHarness() {
-  const elements = new Map<string, { hidden: boolean; innerHTML: string }>([
-    ['#backupMask', { hidden: true, innerHTML: '' }],
-    ['#backupList', { hidden: false, innerHTML: '' }],
-  ]);
-  const request = deferred<{ backups: Array<{ name: string; size: number; mtime: string }> }>();
+  const elements = new Map<string, { hidden: boolean; innerHTML: string; disabled: boolean; listeners: Map<string, (event: any) => void> }>();
+  for (const id of ['#backupMask', '#backupList', '#backupClose', '#btnManageBackups']) {
+    elements.set(id, { hidden: id === '#backupMask', innerHTML: '', disabled: false, listeners: new Map() });
+  }
+  for (const element of elements.values()) element.addEventListener = (type: string, handler: (event: any) => void) => element.listeners.set(type, handler);
+  const reads: ReturnType<typeof deferred<{ backups: Array<{ name: string; size: number; mtime: string }> }>>[] = [];
+  const confirmations: ReturnType<typeof deferred<boolean>>[] = [];
+  const writes: ReturnType<typeof deferred<void>>[] = [];
   const messages: string[] = [];
   let authEpoch = 0;
   let admin = true;
-  const source = section('async function openBackupManager() {', "\n$('#btnManageBackups'");
+  const source = section('let backupRequest = 0;', "$('#setAutoSync').addEventListener");
   const context = {
     $: (selector: string) => elements.get(selector),
-    api: () => request.promise,
+    api: () => { const request = deferred<{ backups: Array<{ name: string; size: number; mtime: string }> }>(); reads.push(request); return request.promise; },
+    post: () => { const request = deferred<void>(); writes.push(request); return request.promise; },
+    confirmModal: () => { const request = deferred<boolean>(); confirmations.push(request); return request.promise; },
+    btnBusy: (button: { disabled: boolean }, busy: boolean) => { button.disabled = busy; },
     authEpoch,
     isAdmin: () => admin,
     document: { activeElement: null },
-    openDialogFocus() {},
+    openDialogFocus(mask: { hidden: boolean }) { mask.hidden = false; },
+    closeDialogFocus(mask: { hidden: boolean }) { mask.hidden = true; },
     toast: (message: string) => messages.push(message),
     esc: (value: string) => value,
     fmtBytes: (value: number) => value + ' B',
@@ -178,9 +185,11 @@ function backupHarness() {
   const vmContext = {
     ...context,
   };
-  const openBackupManager = runInNewContext('(() => { ' + source + ' return openBackupManager; })()', vmContext) as () => Promise<void>;
+  const actions = runInNewContext('(() => { ' + source + ' return { openBackupManager, closeBackupManager }; })()', vmContext) as {
+    openBackupManager: () => Promise<void>; closeBackupManager: () => void;
+  };
   return {
-    openBackupManager, request, elements, messages,
+    ...actions, reads, confirmations, writes, elements, messages,
     get authEpoch() { return authEpoch; }, set authEpoch(value: number) { authEpoch = value; vmContext.authEpoch = value; },
     set admin(value: boolean) { admin = value; },
   };
@@ -190,7 +199,7 @@ test('backup manager ignores stale responses after logout and reports current fa
   const stale = backupHarness();
   const pending = stale.openBackupManager();
   stale.authEpoch = 1;
-  stale.request.resolve({ backups: [{ name: 'old', size: 1, mtime: 'old' }] });
+  stale.reads[0].resolve({ backups: [{ name: 'old', size: 1, mtime: 'old' }] });
   await pending;
   assert.equal(stale.elements.get('#backupMask')!.hidden, true);
   assert.equal(stale.elements.get('#backupList')!.innerHTML, '');
@@ -198,7 +207,37 @@ test('backup manager ignores stale responses after logout and reports current fa
 
   const current = backupHarness();
   const currentRequest = current.openBackupManager();
-  current.request.reject(new Error('backup unavailable'));
+  current.reads[0].reject(new Error('backup unavailable'));
   await currentRequest;
   assert.deepEqual(current.messages, ['backup unavailable']);
+});
+
+test('a newer backup-list request wins when an older GET completes last', async () => {
+  const view = backupHarness();
+  const older = view.openBackupManager(), newer = view.openBackupManager();
+  view.reads[1].resolve({ backups: [{ name: 'current.json', size: 2, mtime: 'new' }] });
+  await newer;
+  view.reads[0].resolve({ backups: [{ name: 'stale.json', size: 1, mtime: 'old' }] });
+  await older;
+  assert.match(view.elements.get('#backupList')!.innerHTML, /current\.json/);
+  assert.doesNotMatch(view.elements.get('#backupList')!.innerHTML, /stale\.json/);
+});
+
+test('closing backup management while deletion is pending suppresses its late reopen', async () => {
+  const view = backupHarness();
+  const opening = view.openBackupManager();
+  view.reads[0].resolve({ backups: [{ name: 'daily.json', size: 1, mtime: 'old' }] });
+  await opening;
+  const deleted = { disabled: false, dataset: { delbackup: 'daily.json' } };
+  const handler = view.elements.get('#backupList')!.listeners.get('click')!;
+  const pending = handler({ target: { closest: () => deleted } });
+  view.confirmations[0].resolve(true);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(view.writes.length, 1);
+  view.closeBackupManager();
+  view.writes[0].resolve();
+  await pending;
+  assert.equal(view.elements.get('#backupMask')!.hidden, true);
+  assert.equal(view.reads.length, 1);
+  assert.deepEqual(view.messages, []);
 });

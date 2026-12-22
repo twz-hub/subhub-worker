@@ -139,6 +139,16 @@ test('skip control has visible focus, touch dimensions and reduced-motion suppor
   assert.match(css, /min-height:44px/); assert.match(css, /:focus\{transform:none/); assert.match(css, /prefers-reduced-motion/);
 });
 
+test('skip visibility uses focus but its outlines require focus-visible, including forced colors', () => {
+  const css = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
+  assert.match(css, /\.panel-accessibility-skip:focus\{transform:none\}/);
+  assert.match(css, /\.panel-accessibility-skip:focus-visible\{outline:3px solid/);
+  assert.match(css, /@media\(forced-colors:active\)\{[^@]*\.panel-accessibility-skip:focus-visible[^{}]*\{outline:2px solid Highlight/);
+  for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (/(?:^|;)\s*outline(?:-[\w-]+)?\s*:/.test(rule[2])) assert.doesNotMatch(rule[1], /:focus(?![\w-])/);
+  }
+});
+
 test('programmatically focused panel targets only show outlines for keyboard focus', () => {
   const accessibilityCss = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
   const settingsCss = readFileSync(new URL('../static/settings-browser.css', import.meta.url), 'utf8');

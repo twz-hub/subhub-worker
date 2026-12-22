@@ -281,6 +281,7 @@ async function tryLogin() {
         return;
       }
       authEpoch++;
+      btnBusy(loginButton, false);
       err.hidden = true;
       $('#authNotice').hidden = true;
       globalThis.SubHubAuth?.checking();
@@ -1307,13 +1308,13 @@ function sortedNodes() {
 /* ---------------- 节点详情弹窗 ---------------- */
 let detailNodeId = null;
 let detailRequest = 0;
-let detailPinRequest = null;
+let detailActionBusy = false;
 
 function closeDetail() {
   detailRequest++;
-  detailPinRequest = null;
+  detailActionBusy = false;
+  $('#detailSaveGroup').disabled = $('#detailTogglePin').disabled = false;
   detailNodeId = null;
-  const pin = $('#detailTogglePin'); if (pin) pin.disabled = false;
   globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
   closeDialogFocus($('#detailMask'));
   $('#detailCopyJson').onclick = null;
@@ -1379,34 +1380,28 @@ async function openDetail(nodeId) {
     () => $$('#nodeList .node-row').find(row => row.dataset.id === nodeId)?.querySelector('.node-name'));
 }
 
-$('#detailSaveGroup').addEventListener('click', async () => {
-  if (!detailNodeId) return;
-  const nodeId = detailNodeId, requestId = detailRequest, epoch = authEpoch;
-  try {
-    await post('/api/nodes/set-group', { id: nodeId, group: $('#detailGroup').value.trim() });
-    if (epoch !== authEpoch) return;
-    toast('分组已保存');
-    if (detailNodeId === nodeId && detailRequest === requestId) closeDetail();
-    loadNodes(); loadCountries(); refreshSummary(); refreshPreview();
-  } catch (e) { if (epoch === authEpoch) toast(e.message, 'err'); }
-});
-
-$('#detailTogglePin').addEventListener('click', async () => {
-  if (!detailNodeId || !isAdmin() || detailPinRequest) return;
-  const nodeId = detailNodeId, requestId = detailRequest, epoch = authEpoch;
-  const owner = detailPinRequest = {};
-  const button = $('#detailTogglePin');
-  button.disabled = true;
-  const current = () => detailPinRequest === owner && detailNodeId === nodeId && detailRequest === requestId && epoch === authEpoch && isAdmin();
-  try {
-    const d = await post('/api/nodes/toggle-pin', { id: nodeId });
-    if (!current()) return;
-    toast(d.pinned ? '已置顶，该节点在分组内排最前' : '已取消置顶');
-    closeDetail();
-    loadNodes(); refreshPreview();
-  } catch (e) { if (current()) toast(e.message, 'err'); }
-  finally { if (detailPinRequest === owner) { detailPinRequest = null; button.disabled = false; } }
-});
+for (const [selector, action] of [['#detailSaveGroup', 'set-group'], ['#detailTogglePin', 'toggle-pin']]) {
+  $(selector).addEventListener('click', async () => {
+    if (!detailNodeId || !isAdmin() || detailActionBusy) return;
+    const nodeId = detailNodeId, requestId = detailRequest, epoch = authEpoch;
+    const group = action === 'set-group';
+    const sessionCurrent = () => epoch === authEpoch && isAdmin();
+    const current = () => detailRequest === requestId && sessionCurrent();
+    detailActionBusy = true;
+    $('#detailSaveGroup').disabled = $('#detailTogglePin').disabled = true;
+    try {
+      const d = await post('/api/nodes/' + action, group ? { id: nodeId, group: $('#detailGroup').value.trim() } : { id: nodeId });
+      if (!sessionCurrent()) return;
+      const detailCurrent = current();
+      if (!group && !detailCurrent) return;
+      if (detailCurrent) closeDetail();
+      toast(group ? '分组已保存' : d.pinned ? '已置顶，该节点在分组内排最前' : '已取消置顶');
+      if (group) { loadCountries(); refreshSummary(); }
+      loadNodes(); refreshPreview();
+    } catch (e) { if (current()) toast(e.message, 'err'); }
+    finally { if (current()) { detailActionBusy = false; $('#detailSaveGroup').disabled = $('#detailTogglePin').disabled = false; } }
+  });
+}
 
 $('#detailClose').addEventListener('click', closeDetail);
 $('#detailMask').addEventListener('click', e => { if (e.target === $('#detailMask')) closeDetail(); });
@@ -2030,7 +2025,6 @@ async function pollChecks() {
   const current = () => checkPollBusy === owner && owner.epoch === authEpoch && isAdmin();
   checkPollBusy = owner;
   try {
-    // The cloud job runs independently; browser only reads progress.
     const d = await api('/api/runtime');
     if (!current() || !checkPolling || checkPollBusy !== owner) return;
     renderRuntime(d.runtime);
@@ -2371,7 +2365,6 @@ $('#importFile').addEventListener('change', async e => {
     text = text.trim();
     if (!text) throw new Error('文件内容为空');
     const payload = { mode: 'text', value: text };
-    // Allow for JSON escaping in the body and the optional 40-character group on confirmation.
     if (new Blob([JSON.stringify({ ...payload, group: '\0'.repeat(40) })]).size > IMPORT_FILE_MAX_BYTES) {
       throw new Error('文件编码后的导入请求超过 8 MiB，请拆分后导入');
     }
@@ -2790,13 +2783,15 @@ $('#optAutoBackup').addEventListener('change', async e => {
 
 
 /* ---------------- 自动备份管理 ---------------- */
+let backupRequest = 0;
 async function openBackupManager() {
   const mask = $('#backupMask');
-  const epoch = authEpoch;
+  const request = ++backupRequest, epoch = authEpoch;
+  const current = () => request === backupRequest && epoch === authEpoch && isAdmin();
   const origin = document.activeElement;
   try {
     const d = await api('/api/backups');
-    if (epoch !== authEpoch || !isAdmin()) return;
+    if (!current()) return;
     const box = $('#backupList');
     if (!d.backups.length) {
       box.innerHTML = '<div class="empty-mini">还没有自动备份文件，等每日任务生成或先手动导出一份</div>';
@@ -2809,18 +2804,23 @@ async function openBackupManager() {
       ).join('');
     }
     mask.hidden = false;
-    openDialogFocus(mask, $('#backupClose'), origin);
-  } catch (e) { if (epoch === authEpoch && isAdmin()) toast(e.message, 'err'); }
+    openDialogFocus(mask, $('#backupClose'), origin, closeBackupManager);
+  } catch (e) { if (current()) toast(e.message, 'err'); }
+}
+
+function closeBackupManager() {
+  backupRequest++;
+  closeDialogFocus($('#backupMask'));
 }
 
 $('#btnManageBackups').addEventListener('click', openBackupManager);
-$('#backupClose').addEventListener('click', () => { closeDialogFocus($('#backupMask')); });
-$('#backupMask').addEventListener('click', e => { if (e.target === $('#backupMask')) closeDialogFocus($('#backupMask')); });
+$('#backupClose').addEventListener('click', closeBackupManager);
+$('#backupMask').addEventListener('click', e => { if (e.target === $('#backupMask')) closeBackupManager(); });
 $('#backupList').addEventListener('click', async e => {
   const del = e.target.closest('[data-delbackup]');
   if (!del || del.disabled || !isAdmin()) return;
-  const epoch = authEpoch;
-  const current = () => epoch === authEpoch && isAdmin();
+  const request = backupRequest, epoch = authEpoch;
+  const current = () => request === backupRequest && epoch === authEpoch && isAdmin();
   const name = del.dataset.delbackup;
   const yes = await confirmModal('删除备份', '确定删除备份文件「' + name + '」吗？', '删除');
   if (!yes || !current()) return;
@@ -2831,7 +2831,7 @@ $('#backupList').addEventListener('click', async e => {
     toast('备份已删除');
     openBackupManager();
   } catch (err) { if (current()) toast(err.message, 'err'); }
-  finally { if (current()) btnBusy(del, false); }
+  finally { btnBusy(del, false); }
 });
 
 $('#setAutoSync').addEventListener('change', async e => {
@@ -3186,7 +3186,6 @@ $('#restoreFile').addEventListener('change', async e => {
     const yes = await confirmModal('恢复备份',
       '将用「' + file.name + '」中的数据覆盖当前节点/密钥/订阅源/设置。确定继续吗？', '恢复');
     if (!current() || !yes) return;
-    // Upload original bytes; server validates within its request limits.
     const d = await api('/api/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

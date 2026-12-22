@@ -81,6 +81,10 @@
   cursor: not-allowed;
 }
 
+@media (pointer: coarse) {
+  .batch-undo-history > summary { min-height: 44px; }
+}
+
 @media (max-width: 600px) {
   #nodeBatch {
     display: flex;

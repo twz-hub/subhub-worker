@@ -22,6 +22,7 @@ function response(status, body) {
 }
 
 function fixture(fetcher) {
+  const handlers = new Map();
   const elements = new Map([
     ['#authGo', { disabled: false, textContent: '创建并登录' }],
     ['#authUsername', { value: 'synthetic-admin' }],
@@ -34,11 +35,12 @@ function fixture(fetcher) {
     ['#authMask', { hidden: false }],
     ['#authConfirmPassword', { value: '' }],
   ]);
+  for (const [selector, item] of elements) item.addEventListener = (type, handler) => handlers.set(selector + ':' + type, handler);
   const element = selector => {
-    if (!elements.has(selector)) elements.set(selector, { value: '', hidden: true, disabled: false, textContent: '' });
+    if (!elements.has(selector)) elements.set(selector, { value: '', hidden: true, disabled: false, textContent: '', addEventListener(type, handler) { handlers.set(selector + ':' + type, handler); } });
     return elements.get(selector);
   };
-  const state = { authMode: 'login' };
+  const state = { authMode: 'login', me: { authenticated: false } };
   let initCalls = 0;
   const actions = runInNewContext(`(() => {
     let authEpoch = 0, setupRequired = true, authMaskCalls = 0, logoutPending = null;
@@ -46,29 +48,34 @@ function fixture(fetcher) {
       authMaskCalls++;
       authEpoch++;
       setupRequired = setup;
+      state.me.authenticated = false;
       $('#authMask').hidden = false;
     }
     ${section('async function api(path, opts) {', 'let setupRequired = false;')}
+    ${section('function post(path, body) {', 'function toast(')}
     ${section('async function tryLogin() {', "$('#authGo').addEventListener")}
-    return { api, tryLogin, setLogoutPending(value) { logoutPending = value; },
+    ${section("$('#topLogout').addEventListener", '\nlet userLoadRequest')}
+    return { api, tryLogin, logout: () => handlers.get('#topLogout:click')(), setLogoutPending(value) { logoutPending = value; },
       get epoch() { return authEpoch; }, get authMaskCalls() { return authMaskCalls; } };
   })()`, {
-    state, $: element, fetch: fetcher, AbortSignal,
-    btnBusy() {}, setAuthPasswordVisible() {}, renderAuthMode() {},
+    state, handlers, $: element, fetch: fetcher, AbortSignal, stopCheckPolling() {}, location: { reload() {} },
+    btnBusy(button, busy) { button.disabled = busy; }, setAuthPasswordVisible() {}, renderAuthMode() {},
     closeDialogFocus(mask) { mask.hidden = true; },
-    toast() {}, init: async () => { initCalls++; },
+    toast() {}, init: async () => { initCalls++; state.me.authenticated = true; },
   });
-  return { actions, element, get initCalls() { return initCalls; } };
+  return { actions, element, state, get initCalls() { return initCalls; } };
 }
 
 test('an old startup 401 cannot invalidate an in-flight successful setup', async () => {
   const staleResponse = deferred(), setupResponse = deferred(), setupStarted = deferred();
+  const logoutResponse = deferred(), logoutStarted = deferred();
   const view = fixture(path => {
     if (path === '/api/me') return staleResponse.promise;
     if (path === '/api/setup') {
       setupStarted.resolve();
       return setupResponse.promise;
     }
+    if (path === '/api/logout') { logoutStarted.resolve(); return logoutResponse.promise; }
     throw new Error('Unexpected synthetic request');
   });
 
@@ -85,8 +92,15 @@ test('an old startup 401 cannot invalidate an in-flight successful setup', async
   setupResponse.resolve(response(200, { ok: true, username: 'synthetic-admin', role: 'admin' }));
   await setup;
   assert.equal(view.element('#authMask').hidden, true);
+  assert.equal(view.element('#authGo').disabled, false, 'successful login must release the shared logout control');
   assert.equal(view.actions.authMaskCalls, 0);
   assert.equal(view.initCalls, 1);
+  const logout = view.actions.logout();
+  await logoutStarted.promise;
+  assert.equal(view.element('#authGo').disabled, true);
+  logoutResponse.resolve(response(200, { ok: true }));
+  await logout;
+  assert.equal(view.state.me.authenticated, false);
 });
 
 test('login submission stays blocked while logout busy state is active', async () => {

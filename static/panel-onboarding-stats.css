@@ -30,3 +30,7 @@
 .onboarding-stats-trend :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 .onboarding-stats .btn { min-height: 44px; }
 .onboarding-stats :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+
+@media (pointer: coarse) {
+  .onboarding-stats summary { min-height: 44px; }
+}

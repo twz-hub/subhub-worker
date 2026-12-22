@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+const files = {
+  style: readFileSync(new URL('../static/style.css', import.meta.url), 'utf8'),
+  batch: readFileSync(new URL('../static/node-batch.css', import.meta.url), 'utf8'),
+  onboarding: readFileSync(new URL('../static/panel-onboarding-stats.css', import.meta.url), 'utf8'),
+  templates: readFileSync(new URL('../static/import-templates.css', import.meta.url), 'utf8'),
+  settings: readFileSync(new URL('../static/settings-browser.css', import.meta.url), 'utf8'),
+  dashboard: readFileSync(new URL('../static/panel-dashboard-v2.css', import.meta.url), 'utf8'),
+};
+
+function coarseRules(css) {
+  return [...css.matchAll(/@media\s*\(pointer:\s*coarse\)\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g)]
+    .flatMap(match => [...match[1].matchAll(/([^{}]+)\{([^{}]*)\}/g)])
+    .map(match => [match[1].trim(), match[2]]);
+}
+
+function ruleHas(filesToCheck, selector, property, value) {
+  return filesToCheck.some(file => coarseRules(files[file]).some(([selectors, declarations]) =>
+    selectors.split(',').some(item => item.trim() === selector) &&
+    new RegExp(`(?:^|;)\\s*${property}:\\s*${value}(?:px)?\\s*(?:;|$)`).test(declarations)));
+}
+
+test('coarse-pointer interactive panel controls meet the 44px target size', () => {
+  for (const [selector, filesToCheck, property = 'min-height'] of [
+    ['.auth-modes button', ['style']],
+    ['.link-btn', ['style']],
+    ['#page-nodes .link-btn', ['style']],
+    ['.inventory-maintenance summary', ['style']],
+    ['.dist-row', ['style']],
+    ['.switch-row', ['style']],
+    ['.pw-toggle', ['style'], 'width'],
+    ['.pw-toggle', ['style'], 'height'],
+    ['.batch-undo-history > summary', ['batch']],
+    ['.onboarding-stats summary', ['onboarding']],
+    ['.import-templates summary', ['templates']],
+    ['.template-share-registry summary', ['templates']],
+    ['.template-transfer input::file-selector-button', ['templates']],
+    ['.settings-decision-preview summary', ['settings']],
+    ['.settings-share-batch summary', ['settings']],
+    ['.settings-alert-template summary', ['settings']],
+    ['.panel-dashboard-v2-actions .btn', ['dashboard']],
+    ['.panel-dashboard-v2-trend li > button', ['dashboard']],
+    ['.panel-dashboard-v2-widget-controls button', ['dashboard'], 'min-width'],
+    ['.panel-dashboard-v2-profile-version-actions button', ['dashboard'], 'min-width'],
+    ['.panel-dashboard-v2-profile-transfer-actions button', ['dashboard'], 'min-width'],
+    ['.panel-dashboard-v2-widget-controls button', ['dashboard']],
+    ['.panel-dashboard-v2-profile-version-actions button', ['dashboard']],
+    ['.panel-dashboard-v2-profile-transfer-actions button', ['dashboard']],
+  ]) {
+    assert.ok(ruleHas(filesToCheck, selector, property, 44), `${selector} must have ${property}: 44px in a coarse-pointer rule`);
+  }
+});
