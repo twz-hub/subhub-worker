@@ -1495,8 +1495,8 @@ const routes: Record<string, Handler> = {
     const assignmentBase = smartGroups ? applySmartGroups(inventory, smartGroups) : inventory;
     const assignmentTarget = formatOrder[0] === 'mihomo' ? 'clash' : formatOrder[0];
     const assignmentInventory = template ? applyExportTemplate(assignmentBase, template, assignmentTarget as ExportTemplateTarget) : assignmentBase;
-    const assignmentSelection = assignmentInventory.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
-      !!node.detail?.server && !!node.detail?.port).slice(0, limit);
+    const assignmentSelection = assignmentInventory.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'))
+      .slice(0, limit);
     const assignmentPlan = assignmentOnly ? planExportFormatAssignments(assignmentSelection.map(node => ({ id: node.id, detail: node.detail })),
       formatOrder as ExportCompatibilityFormat[]) : undefined;
     const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
@@ -1504,8 +1504,7 @@ const routes: Record<string, Handler> = {
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
     const byFormat = formats.map(target => {
       const grouped = selectExportNodes(inventory, target, template, smartGroups);
-      const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
-        !!node.detail?.server && !!node.detail?.port);
+      const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
       const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
       if (formats.length > 1) samples.push({ format: target,
         ready: new Map(plan.nodes.map(node => [node.id, !hasExportIssue(node.diagnostics[0])])) });

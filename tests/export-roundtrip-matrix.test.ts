@@ -98,3 +98,139 @@ test('preflight rejects missing credentials and sanitizes user-defined field nam
   assert.ok(checks[0].codes.includes('AUTHENTICATION_FIELD_EMPTY'));
   assert.doesNotMatch(JSON.stringify(checks), /PRIVATE|example\.invalid|11111111/);
 });
+
+const settings = { exclude_dead_in_sub: false, clash_dns: false };
+const convertedFormats = ['singbox', 'links', 'base64'] as const;
+
+function matrixNode(id: string, fields: Record<string, any>): NodeRecord {
+  const nextDetail = { server: detail.server, port: detail.port, ...fields };
+  return { ...node, id, name: `Matrix ${id}`, detail: nextDetail, type: fields.type };
+}
+
+function assertVerified(nodes: NodeRecord[], format: typeof EXPORT_COMPATIBILITY_FORMATS[number]) {
+  const snapshot = structuredClone(nodes);
+  for (const item of nodes) assert.equal(diagnoseExportCompatibility(item, format).status, 'lossless', `${format}/${item.id}`);
+  const checks = checkExportPage(nodes, format, settings);
+  assert.deepEqual(checks, nodes.map(item => ({ id: item.id, status: 'verified', codes: [], fields: [] })), format);
+  assert.deepEqual(nodes, snapshot, format);
+}
+
+for (const type of ['vmess', 'vless', 'trojan']) {
+  test(`${type}: sing-box preflight recognizes H2 and HTTP transport representations without changing global identity`, async () => {
+    const nodes = [undefined, { path: '/client', host: 'cdn.example.invalid' },
+      { path: ['/client'], host: ['first.example.invalid', 'second.example.invalid'] }, { path: '', host: [] }]
+      .map((options, index) => matrixNode(`h2-${index}`, { type, tls: true, network: 'h2',
+        ...(type === 'trojan' ? { password: 'synthetic-password' } : { uuid: detail.uuid }),
+        ...(options === undefined ? {} : { 'h2-opts': options }) }));
+    assertVerified(nodes, 'singbox');
+    const parsed = parsePayload(JSON.stringify(toSingboxConfig(nodes).config));
+    assert.deepEqual(parsed.errors, []);
+    for (const [index, item] of nodes.entries()) {
+      assert.equal(parsed.nodes[index].detail.network, 'http');
+      assert.notEqual(await fingerprint(item.detail), await fingerprint(parsed.nodes[index].detail));
+    }
+  });
+}
+
+test('Hysteria preflight compares exact byte bandwidths and limits omitted defaults to sing-box', async () => {
+  const nodes = [
+    matrixNode('omitted', { type: 'hysteria' }),
+    matrixNode('units', { type: 'hysteria', up: '640 KBps', down: '30 Mbps' }),
+    matrixNode('integral', { type: 'hysteria', up: '125 KBps', down: '2 Gbps' }),
+    matrixNode('large', { type: 'hysteria', up: '18446744073709551615 Bps', down: '131072 bps' }),
+  ];
+  assertVerified(nodes, 'singbox');
+  for (const format of ['links', 'base64'] as const) {
+    assertVerified([nodes[0], nodes[2]], format);
+    assert.equal(checkExportPage([nodes[1]], format, settings)[0].status, 'blocked');
+  }
+  const parsed = parsePayload(JSON.stringify(toSingboxConfig([nodes[0]]).config));
+  assert.equal(parsed.nodes[0].detail.up, 100);
+  assert.equal(parsed.nodes[0].detail.down, 100);
+  assert.notEqual(await fingerprint(nodes[0].detail), await fingerprint(parsed.nodes[0].detail));
+  assert.notEqual(await fingerprint(nodes[0].detail), await fingerprint({ ...nodes[0].detail, up: 101, down: 100 }));
+  assertVerified(nodes, 'clash');
+  assertVerified(nodes, 'mihomo');
+});
+
+test('sing-box preflight reports bit rates that cannot be represented as whole bytes', () => {
+  const node = matrixNode('fractional-bit-rate', { type: 'hysteria', up: '131073 bps', down: '30 Mbps' });
+  assert.deepEqual(checkExportPage([node], 'singbox', settings)[0],
+    { id: node.id, status: 'lossy', codes: ['FIELDS_NOT_ENCODABLE'], fields: ['up'] });
+  const exported = toSingboxConfig([node]).config.outbounds.find(item => item.type === 'hysteria');
+  assert.ok(exported);
+  assert.equal(exported.up, undefined);
+  assert.equal(exported.up_mbps, undefined);
+  assert.equal(exported.down_mbps, 30);
+});
+
+test('sing-box preflight treats enabled UDP as the target default without accepting an explicit disabled policy', () => {
+  const parsed = parsePayload(`vless://${detail.uuid}@${detail.server}:443?security=tls`);
+  assert.equal(parsed.nodes[0].detail.udp, true);
+  const imported = matrixNode('udp-default', parsed.nodes[0].detail);
+  assertVerified([imported], 'singbox');
+  const disabled = { ...imported, id: 'udp-disabled', detail: { ...imported.detail, udp: false } };
+  assert.deepEqual(checkExportPage([disabled], 'singbox', settings)[0],
+    { id: 'udp-disabled', status: 'lossy', codes: ['FIELDS_NOT_ENCODABLE'], fields: ['udp'] });
+});
+
+test('AnyTLS sing-box preflight recognizes equivalent ECH encodings and retains distinct config contents', async () => {
+  const pem = '-----BEGIN ECH CONFIGS-----\nAQ==\n-----END ECH CONFIGS-----';
+  const configs = ['AQ==', ['AQ=='], pem, [pem], ['AQ==', 'Ag=='], ['Ag==', 'AQ=='], '-_8'] as const;
+  const nodes = configs.map((config, index) => matrixNode(`ech-${index}`, { type: 'anytls', tls: true,
+    password: 'synthetic-password', 'ech-opts': { enable: true, config, 'query-server-name': 'resolver.example.invalid' } }));
+  assertVerified(nodes, 'singbox');
+  const outbounds = toSingboxConfig(nodes).config.outbounds.filter(item => item.type === 'anytls');
+  assert.equal(outbounds[0].tls.ech.config[0], outbounds[1].tls.ech.config[0]);
+  assert.equal(outbounds[0].tls.ech.config[0], outbounds[2].tls.ech.config[0]);
+  assert.notDeepEqual(outbounds[4].tls.ech.config, outbounds[5].tls.ech.config);
+  assert.notEqual(outbounds[4].tls.ech.config[0], outbounds[4].tls.ech.config[1]);
+  assert.equal(outbounds[4].tls.ech.query_server_name, 'resolver.example.invalid');
+  assert.notEqual(await fingerprint(nodes[0].detail), await fingerprint(nodes[2].detail));
+  assert.notEqual(await fingerprint(nodes[4].detail), await fingerprint(nodes[5].detail));
+});
+
+for (const format of convertedFormats) {
+  test(`${format}: preflight ignores only disabled TCP optimizations and inactive AnyTLS ECH`, async () => {
+    const nodes = [matrixNode('disabled-tcp', { type: 'vless', uuid: detail.uuid, tfo: false, mptcp: false }),
+      matrixNode('disabled-ech', { type: 'anytls', password: 'synthetic-password', 'ech-opts': { enable: false,
+        config: 'AQ==', 'query-server-name': 'resolver.example.invalid' } }),
+      matrixNode('default-ech', { type: 'anytls', password: 'synthetic-password', 'ech-opts': { config: 'AQ==' } })];
+    assertVerified(nodes, format);
+    const { tfo: _tfo, mptcp: _mptcp, ...withoutDisabledTcp } = nodes[0].detail;
+    assert.notEqual(await fingerprint(nodes[0].detail), await fingerprint(withoutDisabledTcp));
+    for (const fields of [{ tfo: true }, { mptcp: true }, { tfo: false, 'future-tcp-option': false }]) {
+      const unsupported = matrixNode('enabled-tcp', { type: 'vless', uuid: detail.uuid, ...fields });
+      assert.equal(checkExportPage([unsupported], format, settings)[0].status, 'blocked');
+    }
+    const unknownEch = matrixNode('unknown-ech', { type: 'anytls', password: 'synthetic-password',
+      'ech-opts': { enable: false, 'future-ech-option': true } });
+    assert.equal(checkExportPage([unknownEch], format, settings)[0].status, 'blocked');
+  });
+}
+
+for (const format of ['links', 'base64'] as const) {
+  test(`${format}: preflight recognizes XHTTP and SSR defaults without merging actual option values`, async () => {
+    const xhttp = [undefined, {}, { path: '/client' }, { path: '', host: '' },
+      { path: '/client', mode: 'packet-up', host: 'cdn.example.invalid', extra: { headers: { 'X-Required': 'one' } } }]
+      .map((options, index) => matrixNode(`xhttp-${index}`, { type: 'vless', uuid: detail.uuid, network: 'xhttp',
+        ...(options === undefined ? {} : { 'xhttp-opts': options }) }));
+    const ssr = matrixNode('ssr', { type: 'ssr', cipher: 'aes-128-cfb', password: 'synthetic-password' });
+    assertVerified([...xhttp, ssr], format);
+    const parsed = parsePayload(exportLinks([xhttp[0], ssr], false, format === 'base64').text);
+    assert.notEqual(await fingerprint(xhttp[0].detail), await fingerprint(parsed.nodes[0].detail));
+    assert.notEqual(await fingerprint(ssr.detail), await fingerprint(parsed.nodes[1].detail));
+    assert.notEqual(await fingerprint(xhttp[0].detail), await fingerprint(xhttp[4].detail));
+    assert.notEqual(await fingerprint(ssr.detail), await fingerprint({ ...ssr.detail, protocol: 'auth_sha1_v4', obfs: 'http_simple' }));
+    const disabledUdp = { ...xhttp[0], id: 'udp-disabled', detail: { ...xhttp[0].detail, udp: false } };
+    assert.deepEqual(checkExportPage([disabledUdp], format, settings)[0],
+      { id: 'udp-disabled', status: 'lossy', codes: ['FIELDS_NOT_ENCODABLE'], fields: ['udp'] });
+    const certificatePin = 'AB'.repeat(32).match(/../g)!.join(':');
+    const pinned = matrixNode('pinned', { type: 'hysteria2', password: 'synthetic-password', fingerprint: certificatePin });
+    assertVerified([pinned], format);
+    assert.equal(parsePayload(exportLinks([pinned], false, format === 'base64').text).nodes[0].detail.fingerprint, 'ab'.repeat(32));
+    const activeEch = matrixNode('active-ech', { type: 'anytls', password: 'synthetic-password',
+      'ech-opts': { enable: true, config: 'AQ==' } });
+    assert.equal(checkExportPage([activeEch], format, settings)[0].status, 'blocked');
+  });
+}

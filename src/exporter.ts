@@ -12,13 +12,13 @@ export function normalizeExportPort(value: unknown): number | null {
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
 }
 
-function validExportServer(value: unknown): value is string {
+export function validExportServer(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const server = value.replace(/^\[|\]$/g, '');
   return server.length > 0 && server.length <= 253 && !/[\s/@?#]/.test(server);
 }
 
-function validRequiredFields(detail: Record<string, any>, allowMissingCredentials = false): boolean {
+export function validRequiredFields(detail: Record<string, any>, allowMissingCredentials = false): boolean {
   const hasText = (value: unknown) => typeof value === 'string' && value.length > 0;
   const optionalText = (value: unknown) => value == null || typeof value === 'string';
   const requiredText = (value: unknown) => allowMissingCredentials ? optionalText(value) : hasText(value);
@@ -47,7 +47,7 @@ function validRequiredFields(detail: Record<string, any>, allowMissingCredential
   }
 }
 
-function validTlsAndTransportFields(detail: Record<string, any>): boolean {
+export function validTlsAndTransportFields(detail: Record<string, any>): boolean {
   const textOrAbsent = (value: unknown) => value == null || typeof value === 'string';
   if (['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(detail.type) && detail.tls === false) return false;
   if (!textOrAbsent(detail.sni) || !textOrAbsent(detail.servername)) return false;
@@ -229,7 +229,7 @@ const record = (value: unknown): value is Record<string, any> => !!value && type
 const onlyKeys = (value: unknown, keys: string[]) => value == null || (record(value) && Object.keys(value).every(key => keys.includes(key)));
 const textList = (value: unknown) => typeof value === 'string' || (Array.isArray(value) && value.every(item => typeof item === 'string'));
 
-function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null } | undefined | null {
+export function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null } | undefined | null {
   if (value == null || value === '') return undefined;
   if (typeof value !== 'string' && (typeof value !== 'number' || !Number.isSafeInteger(value))) return null;
   const match = /^(\d{1,20})(?:\s*([KMGT]?)([Bb])ps)?$/.exec(String(value));
@@ -239,6 +239,7 @@ function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null
   const scales: Record<string, bigint> = { '': 1n, K: 1000n, M: 1000000n, G: 1000000000n, T: 1000000000000n };
   const amount = BigInt(match[1]) * scales[match[2] ?? 'M'];
   if (amount > 18446744073709551615n) return null;
+  if ((match[3] ?? 'b') === 'b' && amount % 8n !== 0n) return null;
   const bytes = (match[3] ?? 'b') === 'b' ? amount / 8n : amount;
   if (bytes < 16384n) return null;
   return { bytes, mbps: bytes % 125000n === 0n ? Number(bytes / 125000n) : null };

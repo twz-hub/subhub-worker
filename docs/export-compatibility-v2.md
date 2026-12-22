@@ -4,6 +4,16 @@
 
 The preview is advisory: it does not export credentials, servers, URLs, or raw option values, and it does not mutate nodes. Clash/Mihomo preserve the structured node fields; sing-box and URI formats report protocol or field limitations before export. Base64 uses the same compatibility rules as links. XHTTP VLESS links and Hysteria2 `pinSHA256` links are called out explicitly.
 
+The export preflight checks serialized output by importing it again and compares
+target-specific canonical projections, so equivalent encodings and target
+defaults do not appear as field loss. This comparison does not change the
+global connection identity or persisted deduplication fingerprints.
+
+The subscription parser also accepts supported sing-box node outbounds. It does
+not import routing or selector behavior as node inventory, and rejects unknown
+outbound fields or connection settings it cannot retain rather than silently
+discarding them.
+
 Diagnostic field names are limited to 64 ASCII letters, digits, underscores, or hyphens (starting with a letter). Malformed names are rejected with the fixed input error rather than reflected in the response; this bounds metadata and prevents values embedded in attacker-controlled object keys from appearing in diagnostics.
 
 Each node/format diagnostic includes `fieldCoveragePercent`: the percentage of that node's supplied detail keys that the target exporter is expected to preserve, rounded to one decimal place. It is `null` if there are no detail keys. Unsupported nodes report zero when fields are present. This key-count summary supplements the explicit field lists; it is not a semantic-equivalence or client-compatibility guarantee.
@@ -34,9 +44,11 @@ unchanged.
 ## Phase 14 credential presence diagnostic
 
 `AUTHENTICATION_FIELD_EMPTY` reports when a recognized protocol is missing a
-non-empty required credential field (for example, a VLESS/VMess UUID or a
-password for password-authenticated protocols). It is advisory only: the
-existing compatibility status and export behavior do not change, and no
+required credential field (for example, a VLESS/VMess UUID or a password for
+password-authenticated protocols). It checks for a string with nonzero length
+without trimming it, because whitespace can be literal credential data. An
+empty Shadowsocks password is supported and is not reported missing. The
+diagnostic is advisory only: it does not change export behavior, and no
 credential values are returned.
 
 Phase 15 adds `missingCredentialCount`, the count of empty required credential
@@ -46,9 +58,9 @@ not identify fields or expose values, and does not change compatibility status
 or exporter behavior.
 
 Phase 16 adds `credentialCoveragePercent`, the percentage of known required
-credential fields that are non-empty (one decimal place). It is `null` for
-protocols without a defined credential requirement and does not affect status
-or export behavior.
+credential fields present under the diagnostic's credential rules (one decimal
+place). It is `null` for protocols without a defined credential requirement
+and does not affect status or export behavior.
 
 ## Phase 17 per-format summaries
 

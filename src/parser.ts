@@ -402,6 +402,14 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
     if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray((value as any).outbounds)) return null;
     const outbounds = (value as any).outbounds as unknown[];
     if (outbounds.length > MAX_IMPORT_NODES + 100) throw new PublicError('一次最多导入 5000 个节点');
+    const protocolFields: Record<string, string[]> = {
+      ss: ['method', 'password', 'plugin', 'plugin_opts'],
+      vmess: ['uuid', 'security', 'alter_id', 'tls', 'transport'],
+      vless: ['uuid', 'flow', 'tls', 'transport'], trojan: ['password', 'tls', 'transport'],
+      hysteria: ['auth_str', 'up_mbps', 'down_mbps', 'up', 'down', 'obfs', 'tls'],
+      hysteria2: ['password', 'obfs', 'tls'], tuic: ['uuid', 'password', 'congestion_control', 'udp_relay_mode', 'tls'],
+      anytls: ['password', 'tls'], http: ['username', 'password', 'tls'], socks5: ['version', 'username', 'password'],
+    };
     const nodes: ParsedNode[] = [], errors: string[] = [];
     for (let index = 0; index < outbounds.length; index++) {
       const outbound = outbounds[index];
@@ -411,10 +419,16 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
       if (!types.has(type)) continue;
       if (nodes.length >= MAX_IMPORT_NODES) throw new PublicError('一次最多导入 5000 个节点');
       try {
-        if (['multiplex', 'packet_encoding', 'udp_over_tcp'].some(field => item[field] != null)) throw new Error();
+        const fields = protocolFields[type];
+        if (!fields || Object.keys(item).some(field => item[field] != null &&
+            !['type', 'tag', 'server', 'server_port', ...fields].includes(field))) throw new Error();
+        if (type === 'socks5' && item.version != null && item.version !== '5') throw new Error();
         const tls = item.tls;
         if (tls != null && (typeof tls !== 'object' || Array.isArray(tls))) throw new Error();
+        if (tls != null && Object.keys(tls).some(field => tls[field] != null &&
+            !['enabled', 'server_name', 'insecure', 'alpn', 'utls', 'reality', 'ech'].includes(field))) throw new Error();
         if (tls?.enabled != null && typeof tls.enabled !== 'boolean' || tls?.insecure != null && typeof tls.insecure !== 'boolean') throw new Error();
+        if (tls?.enabled === false && ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(type)) throw new Error();
         const utls = tls?.utls, reality = tls?.reality, ech = tls?.ech;
         if (utls != null && (!utls || typeof utls !== 'object' || Array.isArray(utls) ||
             utls.enabled != null && typeof utls.enabled !== 'boolean' ||
@@ -438,11 +452,11 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
           if ((item.plugin != null || item.plugin_opts != null) && !plugin) throw new Error();
           Object.assign(detail, { cipher: item.method, password: item.password, ...(plugin || {}) });
         }
-        else if (type === 'vmess') Object.assign(detail, { uuid: item.uuid, cipher: item.security || 'auto', alterId: item.alter_id === undefined ? 0 : item.alter_id });
+        else if (type === 'vmess') Object.assign(detail, { uuid: item.uuid, cipher: item.security ?? 'auto', alterId: item.alter_id === undefined ? 0 : item.alter_id });
         else if (type === 'vless' || type === 'tuic') Object.assign(detail, { uuid: item.uuid,
-          ...(item.flow ? { flow: item.flow } : {}), ...(type === 'tuic' ? { password: item.password,
-            ...(item.congestion_control ? { 'congestion-controller': item.congestion_control } : {}),
-            ...(item.udp_relay_mode ? { 'udp-relay-mode': item.udp_relay_mode } : {}) } : {}) });
+          ...(item.flow != null ? { flow: item.flow } : {}), ...(type === 'tuic' ? { password: item.password,
+            ...(item.congestion_control != null ? { 'congestion-controller': item.congestion_control } : {}),
+            ...(item.udp_relay_mode != null ? { 'udp-relay-mode': item.udp_relay_mode } : {}) } : {}) });
         else if (type === 'hysteria') Object.assign(detail, { 'auth-str': item.auth_str,
           ...(item.up_mbps != null ? { up: item.up_mbps } : item.up != null ? { up: item.up } : {}),
           ...(item.down_mbps != null ? { down: item.down_mbps } : item.down != null ? { down: item.down } : {}) });
@@ -451,7 +465,7 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
         else Object.assign(detail, { password: item.password });
         if (tls?.enabled === true || ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(type)) {
           detail.tls = true;
-          if (tls?.server_name) detail.servername = tls.server_name;
+          if (tls?.server_name != null) detail.servername = tls.server_name;
           if (tls?.insecure === true) detail['skip-cert-verify'] = true;
           if (tls?.alpn != null) detail.alpn = tls.alpn;
           if (utls?.fingerprint && utls.enabled !== false) detail['client-fingerprint'] = utls.fingerprint;
@@ -468,14 +482,23 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
             ...(ech.config?.length ? { config: ech.config.length === 1 ? ech.config[0] : ech.config } : {}),
             ...(ech.query_server_name ? { 'query-server-name': ech.query_server_name } : {}) };
         }
-        if (item.obfs && typeof item.obfs === 'object') { detail.obfs = item.obfs.type; detail['obfs-password'] = item.obfs.password; }
-        else if (item.obfs) detail.obfs = item.obfs;
+        if (item.obfs != null) {
+          if (type === 'hysteria2') {
+            if (!item.obfs || typeof item.obfs !== 'object' || Array.isArray(item.obfs) ||
+                typeof item.obfs.type !== 'string' || !item.obfs.type ||
+                Object.keys(item.obfs).some(field => item.obfs[field] != null && !['type', 'password'].includes(field))) throw new Error();
+            detail.obfs = item.obfs.type; detail['obfs-password'] = item.obfs.password;
+          } else detail.obfs = item.obfs;
+        }
         const transport = item.transport;
         if (transport != null) {
           if (!transport || typeof transport !== 'object' || Array.isArray(transport)) throw new Error();
-          if (transport.type === 'ws') { detail.network = 'ws'; detail['ws-opts'] = { path: transport.path || '/', ...(transport.headers ? { headers: transport.headers } : {}) }; }
-          else if (transport.type === 'grpc') { detail.network = 'grpc'; detail['grpc-opts'] = { 'grpc-service-name': transport.service_name || '' }; }
-          else if (transport.type === 'http') { detail.network = 'http'; detail['http-opts'] = { path: transport.path || '/', ...(transport.host ? { headers: { Host: transport.host } } : {}) }; }
+          const transportFields: Record<string, string[]> = { ws: ['path', 'headers'], grpc: ['service_name'], http: ['path', 'host'] };
+          const fields = transportFields[transport.type];
+          if (!fields || Object.keys(transport).some(field => transport[field] != null && field !== 'type' && !fields.includes(field))) throw new Error();
+          if (transport.type === 'ws') { detail.network = 'ws'; detail['ws-opts'] = { path: transport.path ?? '/', ...(transport.headers != null ? { headers: transport.headers } : {}) }; }
+          else if (transport.type === 'grpc') { detail.network = 'grpc'; detail['grpc-opts'] = { 'grpc-service-name': transport.service_name ?? '' }; }
+          else if (transport.type === 'http') { detail.network = 'http'; detail['http-opts'] = { path: transport.path ?? '/', ...(transport.host != null ? { headers: { Host: transport.host } } : {}) }; }
           else throw new Error();
         }
         nodes.push(normalize(detail, str(item.tag)));

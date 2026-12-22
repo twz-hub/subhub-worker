@@ -174,6 +174,108 @@ test('malformed sing-box TLS fingerprints and ECH fields are rejected instead of
   assert.equal(toSingboxConfig([asNode(extendedUtls.nodes[0].detail)]).info.skipped, 1);
 });
 
+test('sing-box imports reject explicitly disabled mandatory TLS without changing neighboring nodes', () => {
+  const neighbor = { type: 'http', tag: 'keep', server: endpoint.server, server_port: 443 };
+  const credentials: Record<string, Record<string, string>> = {
+    trojan: { password: 'synthetic-password' }, hysteria: { auth_str: 'synthetic-auth' },
+    hysteria2: { password: 'synthetic-password' }, tuic: { uuid, password: 'synthetic-password' },
+    anytls: { password: 'synthetic-password' },
+  };
+  for (const [type, fields] of Object.entries(credentials)) {
+    const outbound = { type, server: endpoint.server, server_port: 443, ...fields,
+      tls: { enabled: false } };
+    const parsed = parsePayload(JSON.stringify({ outbounds: [outbound, neighbor] }));
+    assert.equal(parsed.kind, 'singbox');
+    assert.deepEqual(parsed.nodes.map(node => node.name), ['keep'], type);
+    assert.deepEqual(parsed.errors, ['第 1 项 sing-box 出站配置无效'], type);
+  }
+  for (const outbound of [
+    { type: 'trojan', password: 'synthetic-password' },
+    { type: 'hysteria', auth_str: 'synthetic-auth' },
+    { type: 'hysteria2', password: 'synthetic-password' },
+    { type: 'tuic', uuid, password: 'synthetic-password' },
+    { type: 'anytls', password: 'synthetic-password' },
+  ]) {
+    const parsed = parsePayload(JSON.stringify({ outbounds: [{ ...outbound,
+      server: endpoint.server, server_port: 443, tls: { enabled: true } }] }));
+    assert.deepEqual(parsed.errors, [], outbound.type);
+    assert.equal(parsed.nodes[0].detail.tls, true, outbound.type);
+  }
+  const optional = parsePayload(JSON.stringify({ outbounds: [{ type: 'vless', server: endpoint.server,
+    server_port: 443, uuid, tls: { enabled: false } }] }));
+  assert.deepEqual(optional.errors, []);
+  assert.notEqual(optional.nodes[0].detail.tls, true);
+});
+
+test('sing-box imports do not replace malformed falsy protocol and transport fields with defaults', () => {
+  const base = { type: 'vless', server: endpoint.server, server_port: 443, uuid };
+  for (const value of [false, 0]) {
+    const outbounds = [
+      { ...base, type: 'vmess', security: value },
+      { ...base, flow: value },
+      { ...base, type: 'tuic', password: 'synthetic-password', congestion_control: value },
+      { ...base, type: 'tuic', password: 'synthetic-password', udp_relay_mode: value },
+      { ...base, tls: { enabled: true, server_name: value } },
+      { ...base, transport: { type: 'ws', path: value } },
+      { ...base, transport: { type: 'ws', headers: value } },
+      { ...base, transport: { type: 'grpc', service_name: value } },
+      { ...base, transport: { type: 'http', path: value } },
+      { ...base, transport: { type: 'http', host: value } },
+      { type: 'hysteria', server: endpoint.server, server_port: 443, obfs: value },
+    ];
+    for (const outbound of outbounds) {
+      const parsed = parsePayload(JSON.stringify({ outbounds: [outbound] }));
+      assert.deepEqual(parsed.nodes, [], JSON.stringify(outbound));
+      assert.deepEqual(parsed.errors, ['第 1 项 sing-box 出站配置无效'], JSON.stringify(outbound));
+    }
+  }
+  const valid = parsePayload(JSON.stringify({ outbounds: [{ ...base, flow: '', tls: { enabled: true, server_name: '' },
+    transport: { type: 'ws', path: '', headers: {} } }] }));
+  assert.deepEqual(valid.errors, []);
+  assert.equal(valid.nodes[0].detail['ws-opts'].path, '');
+});
+
+test('sing-box imports reject connection protections and extensions that cannot be retained', () => {
+  const base = { type: 'vless', server: endpoint.server, server_port: 443, uuid };
+  const outbounds = [
+    ...['certificate_public_key_sha256', 'certificate', 'certificate_path', 'client_certificate',
+      'client_certificate_path', 'client_key', 'client_key_path', 'min_version'].map(field =>
+      ({ ...base, tls: { enabled: true, [field]: 'synthetic-protection' } })),
+    { ...base, detour: 'required-upstream' },
+    { ...base, transport: { type: 'ws', max_early_data: 1024, early_data_header_name: 'Sec-WebSocket-Protocol' } },
+    { ...base, transport: { type: 'http', method: 'PUT' } },
+    { ...base, transport: { type: 'grpc', permit_without_stream: true } },
+    { type: 'hysteria', server: endpoint.server, server_port: 443, auth: 'c3ludGhldGlj' },
+    { type: 'hysteria2', server: endpoint.server, server_port: 443, password: 'synthetic-password',
+      obfs: { type: 'salamander', password: 'synthetic-obfs', 'future-protection': true } },
+  ];
+  const neighbor = { type: 'http', tag: 'keep', server: endpoint.server, server_port: 443 };
+  for (const outbound of outbounds) {
+    const parsed = parsePayload(JSON.stringify({ outbounds: [outbound, neighbor] }));
+    assert.deepEqual(parsed.nodes.map(node => node.name), ['keep'], JSON.stringify(outbound));
+    assert.deepEqual(parsed.errors, ['第 1 项 sing-box 出站配置无效'], JSON.stringify(outbound));
+    assert.doesNotMatch(parsed.errors.join(' '), /synthetic|upstream|WebSocket/);
+  }
+  const nullOptions = parsePayload(JSON.stringify({ outbounds: [{ ...base, unused: null,
+    tls: { enabled: true, certificate: null }, transport: { type: 'ws', max_early_data: null } }] }));
+  assert.deepEqual(nullOptions.errors, []);
+});
+
+test('sing-box SOCKS imports never reinterpret SOCKS4 as SOCKS5', () => {
+  const base = { type: 'socks', server: endpoint.server, server_port: 1080, username: 'reader', password: 'synthetic-password' };
+  for (const version of ['4', '4a', 'invalid', 4, 5, false]) {
+    const parsed = parsePayload(JSON.stringify({ outbounds: [{ ...base, version }] }));
+    assert.deepEqual(parsed.nodes, [], String(version));
+    assert.deepEqual(parsed.errors, ['第 1 项 sing-box 出站配置无效'], String(version));
+  }
+  for (const version of [undefined, '5']) {
+    const parsed = parsePayload(JSON.stringify({ outbounds: [{ ...base, version }] }));
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(parsed.nodes[0].detail.type, 'socks5');
+    assert.equal(parsed.nodes[0].detail.password, base.password);
+  }
+});
+
 test('sing-box ECH config arrays round-trip and unsupported protocol ECH remains visible', () => {
   const anytls = { type: 'anytls', server: endpoint.server, server_port: 443, password: 'synthetic-password',
     tls: { enabled: true, ech: { enabled: true, config: ['AQ==', 'Ag=='], query_server_name: 'resolver.example' } } };

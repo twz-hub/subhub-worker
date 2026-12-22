@@ -1,5 +1,6 @@
 import { PublicError } from './util';
-import { invalidHysteriaBandwidthFields, normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig } from './exporter';
+import { invalidHysteriaBandwidthFields, normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig,
+  validExportServer, validRequiredFields, validTlsAndTransportFields } from './exporter';
 import { hasValidTlsFlags } from './parser';
 import { EXPORT_COMPATIBILITY_FORMATS, protocolCompatibilityMatrix } from './protocol-matrix';
 
@@ -128,8 +129,13 @@ function droppedFieldCategory(field: string): DroppedFieldCategory {
   return 'other';
 }
 
+function isMissingCredentialField(detail: Record<string, unknown>, field: string): boolean {
+  const value = detail[field];
+  return typeof value !== 'string' || !value.length && !(detail.type === 'ss' && field === 'password');
+}
+
 function issueFields(code: string, detail: Record<string, unknown>, requiredCredentials: string[], dropped: string[]) {
-  if (code === 'AUTHENTICATION_FIELD_EMPTY') return requiredCredentials.filter(field => typeof detail[field] !== 'string' || !detail[field].trim());
+  if (code === 'AUTHENTICATION_FIELD_EMPTY') return requiredCredentials.filter(field => isMissingCredentialField(detail, field));
   if (code === 'EMPTY_FIELDS_OMITTED') return dropped;
   if (code === 'HOST_INVALID') return ['server'];
   if (code === 'PORT_INVALID') return ['port'];
@@ -179,8 +185,7 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
   const protocol = protocols.get(type);
   if (!protocol) return result(format, 'unsupported', fields, [], ['NODE_UNEXPORTABLE'], 0, null, detail, []);
   const requiredCredentials = requiredCredentialFields[type] ?? [];
-  const missingCredentialCount = requiredCredentials.filter(field =>
-    typeof detail[field] !== 'string' || !detail[field].trim()).length;
+  const missingCredentialCount = requiredCredentials.filter(field => isMissingCredentialField(detail, field)).length;
   const credentialCoveragePercent = requiredCredentials.length
     ? Math.round((requiredCredentials.length - missingCredentialCount) * 1000 / requiredCredentials.length) / 10 : null;
   const credentialCodes = missingCredentialCount ? ['AUTHENTICATION_FIELD_EMPTY'] : [];
@@ -188,7 +193,7 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
     result(format, status, fields, preserved, [...codes, ...credentialCodes], missingCredentialCount, credentialCoveragePercent,
       detail, requiredCredentials);
   if (!hasValidTlsFlags(detail)) return report('unsupported', [], ['TLS_FLAGS_INVALID']);
-  if (typeof detail.server !== 'string' || !detail.server.trim()) {
+  if (!validExportServer(detail.server)) {
     return report('unsupported', [], ['HOST_INVALID']);
   }
   if (normalizeExportPort(detail.port) === null) {
@@ -197,6 +202,9 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
   if (!protocol[format === 'mihomo' ? 'clash' : format]) return report('unsupported', [], ['PROTOCOL_UNSUPPORTED']);
   const invalidBandwidth = invalidHysteriaBandwidthFields(detail);
   if (format === 'clash' || format === 'mihomo') {
+    if (!validRequiredFields(detail, true) || !validTlsAndTransportFields(detail)) {
+      return report('unsupported', [], ['FIELDS_NOT_ENCODABLE']);
+    }
     const dropped = fields.filter(field => invalidBandwidth.includes(field) || detail[field] == null || detail[field] === '' && field !== 'password');
     const preserved = fields.filter(field => !dropped.includes(field));
     const codes = [...(dropped.some(field => !invalidBandwidth.includes(field)) ? ['EMPTY_FIELDS_OMITTED'] : []),

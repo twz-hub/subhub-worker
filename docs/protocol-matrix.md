@@ -8,9 +8,12 @@ capabilities for Clash, sing-box, links and Base64. A true capability is subject
 to option-level conversion guards; it does not promise every combination of
 fields or any particular client version works.
 
-Clash retains imported detail fields. sing-box is export-only; its output cannot
-be re-imported as sing-box JSON by this application. Sharing links with
-Shadowrocket or v2rayN does not imply native Surge/Quantumult X output support.
+Clash retains imported detail fields. sing-box JSON import is limited to
+supported node outbounds; routing and selector behavior is not imported as
+inventory. Unknown outbound fields or connection-protection settings that
+cannot be retained reject the affected item instead of being silently dropped.
+Sharing links with Shadowrocket or v2rayN does not imply native Surge/Quantumult
+X output support.
 XHTTP and Hysteria2 certificate pins remain link/Clash capabilities; the current
 sing-box converter skips those nodes rather than dropping their protections.
 

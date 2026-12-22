@@ -5,14 +5,14 @@
 | 消费端 / 格式 | 本项目实际输出 | 兼容边界 |
 | --- | --- | --- |
 | Clash / Mihomo | 原生 YAML | 保留节点详情字段；具体协议、XHTTP、AnyTLS、ECH、pin 等能力取决于客户端内核版本 |
-| sing-box | 原生 JSON | 仅转换可表示的字段；返回 `proxy_count` 与 `skipped`，不完整转换的节点会跳过 |
+| sing-box | 原生 JSON | 仅转换可表示的字段；返回 `proxy_count` 与 `skipped`，不完整转换的节点会跳过。导入器也接受受限的 sing-box 节点 outbound |
 | Shadowrocket / v2rayN | `links` / `base64` 分享链接订阅 | 客户端需支持对应 URI 协议与扩展；不是专用客户端配置文件 |
 | Surge | 无原生配置导出 | 未实现 Surge 配置语法，不承诺分享链接导入兼容性 |
 | Quantumult X | 无原生配置导出 | 未实现 Quantumult X 配置语法，不承诺分享链接导入兼容性 |
 
 ## 协议矩阵
 
-下表的“支持”指转换器已实现映射；未知连接字段或无法表示的保护参数仍会使转换跳过节点。Clash YAML 保存原始字段，不为目标客户端验证运行时协议支持。
+下表的“支持”指转换器已实现映射；未知连接字段或无法表示的保护参数仍会使转换跳过节点。导入已识别的 sing-box 节点 outbound 时，未知或无法保留的连接字段会使该项报无效，不会静默丢弃；路由和 selector 不是节点导入内容。Clash YAML 保存原始字段，不为目标客户端验证运行时协议支持。
 
 | 协议 | Clash / Mihomo 字段保留 | sing-box | 分享链接 |
 | --- | --- | --- | --- |
@@ -39,6 +39,6 @@
 
 ## 验证范围
 
-`tests/export-format-audit.test.ts` 检查 YAML、链接、Base64 的连接指纹往返及名称编码，并逐项验证 sing-box 结构中的 TLS、Reality、transport 与认证字段；sing-box 配置目前没有导入器，因此使用目标字段断言，不宣称实现 JSON 配置往返。`tests/protocol-roundtrip.test.ts` 另以固定种子生成合法链接覆盖多协议编码组合。
+`tests/export-format-audit.test.ts` 检查 YAML、链接、Base64 的连接指纹往返及名称编码，并验证 sing-box 结构中的 TLS、Reality、transport 与认证字段；`tests/parser-export.test.ts` 覆盖受限的 sing-box 节点 outbound 导入和支持字段往返。`tests/protocol-roundtrip.test.ts` 另以固定种子生成合法链接覆盖多协议编码组合。
 
 这些测试校验项目内转换逻辑，不替代具体客户端版本的配置加载和联网测试。
