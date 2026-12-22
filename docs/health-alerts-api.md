@@ -112,7 +112,7 @@ UDP 不支持、平台限制和无效历史不参与测量，样本不足不触�
 
 ## 十九期 · 预览告警与恢复
 
-管理员可用 `GET /api/health/alerts?preview=1&days=7&ids=node-a,node-b` 试算一次正式评估。预览沿用当前规则、协调器中的事件和抑制时间，以及同一节点选择的趋势缓存。它不会开启或关闭事件，也不会消费或延长通知抑制窗口。普通请求和 `preview=0` 保留正式评估行为。`/api/v1/health/alerts` 同样支持这两种用法。
+管理员可用 `GET /api/health/alerts?preview=1&days=7&ids=node-a,node-b` 试算一次正式评估。预览沿用当前规则、协调器中的事件和抑制时间，以及同一节点选择的趋势缓存。它不会开启或关闭事件，也不会消费或延长通知抑制窗口。普通请求（省略 `preview`）和 `preview=0` 保留正式评估行为；为避免跨站触发正式评估，这两种请求若带有不匹配的 `Origin` 或非 `same-origin`/`none` 的 `Sec-Fetch-Site` 会被拒绝。`/api/v1/health/alerts` 同样支持这两种用法。
 
 - `preview` 为 `true` 时，`notifications` 固定为空数组，`active[].notify` 固定为 `false`。`wouldNotify` 列出预计生成的问题或恢复码，相同码只出现一次。`active[].wouldNotify` 表示对应的命中规则是否会生成问题通知。
 - `evaluations[]` 显示假设此刻正式评估后的事件状态和通知时间。例如，活动事件在所选页证据完整且全部恢复时，预览显示 `recovered` 并列出预计恢复码。下一次正式评估仍会读取原活动事件，并根据当时的证据重新判定。

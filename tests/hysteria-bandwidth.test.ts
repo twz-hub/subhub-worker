@@ -68,7 +68,7 @@ test('nonintegral Mbps uses exact bytes in sing-box and is counted as skipped fo
   }
 });
 
-test('explicit invalid Hysteria bandwidth is skipped without inventing defaults or invalid numeric output', () => {
+test('invalid Hysteria bandwidth is omitted without dropping the node or inventing defaults', () => {
   for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER, false, true, [], {},
     '0', '-1', '1.5', '1.5 Mbps', 'invalid', '30 mbps', '30 MBPS', '1 MiBps', ' ',
     '16383 Bps', '131071 bps', '18446744073710', '18446744073709551616 Bps', '9'.repeat(10000)]) {

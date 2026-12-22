@@ -662,7 +662,7 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 
 ## 路由表外的入口
 
-`GET /healthz` 在 Worker 层处理，无面板登录且不访问 D1/DO。`GET /sub/<token>` 是 bearer 授权入口，不依赖面板 Cookie；个人密钥必须仍被批准且账号角色为普通用户。签名参数存在时还须验签、未过期且 DO nonce 有效。成功导出响应设置 `profile-title`（固定订阅标题，线上值为 UTF-8 字节），并在最多 500 个来源中存在正 `total` 配额时设置 `subscription-userinfo`；只聚合正配额来源的 upload/download/total，负使用量按零计，过期时间取最早正值。没有正配额时省略 `subscription-userinfo`。304 保留这两个表示头（配额头仅在有数据时出现）。删掉签名参数仍可使用兼容的 bearer URL；彻底撤销要停用或轮换原密钥。非 GET 订阅请求为 405。
+`GET /healthz` 在 Worker 层处理，无面板登录且不访问 D1/DO。`GET /sub/<token>` 是 bearer 授权入口，不依赖面板 Cookie；个人密钥必须仍被批准且账号角色为普通用户。签名参数存在时还须验签、未过期且 DO nonce 有效。成功导出响应设置 `profile-title`（固定订阅标题，线上值为 UTF-8 字节），并在最多 500 个来源中存在正 `total` 配额时设置 `subscription-userinfo`；只聚合计数完整且为安全非负整数的正配额来源，负数、缺失或非法计数的来源会被忽略（不会按零修正），过期时间取最早正值；聚合后的计数若超出安全整数范围则省略该头。没有正配额时省略 `subscription-userinfo`。304 保留这两个表示头（配额头仅在有数据时出现）。删掉签名参数仍可使用兼容的 bearer URL；彻底撤销要停用或轮换原密钥。非 GET 订阅请求为 405。
 
 不存在的 API 路径返回 404，已知路径错误方法返回 405。未知路径在鉴权前识别，不能依赖 401 判断接口是否存在。出站策略仍关闭；本文不执行迁移、部署或启用远程抓取。
 

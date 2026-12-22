@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   ApplicationCache, D1UsageGuard, freshUsage, invalidateHealthViews, meteredDatabase, READ_SOFT_LIMIT, WRITE_SOFT_LIMIT,
 } from '../src/cloud-runtime.ts';
+import type { CloudRuntime } from '../src/cloud-runtime.ts';
 import { nextUtcDay } from '../src/free-policy.ts';
 import { AppSignal } from '../src/util.ts';
 
@@ -101,6 +102,14 @@ test('malformed same-day persisted usage fails closed at hard limits', () => {
     writeGuard.essential = true;
     assert.throws(() => writeGuard.check(true), /FREE_D1_BUDGET/);
   }
+});
+
+test('retention policy runtime contract remains awaitable', async () => {
+  const runtime: Pick<CloudRuntime, 'setRetentionPolicy'> = {
+    setRetentionPolicy: async () => undefined,
+  };
+  const result: Promise<void> = runtime.setRetentionPolicy!({ mode: 'compact' });
+  await result;
 });
 
 test('read limit blocks reads and writes before native operations run', async () => {

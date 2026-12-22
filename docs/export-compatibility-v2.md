@@ -11,8 +11,8 @@ global connection identity or persisted deduplication fingerprints.
 
 The subscription parser also accepts supported sing-box node outbounds. It does
 not import routing or selector behavior as node inventory, and rejects unknown
-outbound fields or connection settings it cannot retain rather than silently
-discarding them.
+outbound fields or connection settings with non-null values it cannot retain
+rather than silently discarding them; null values are treated as absent.
 
 Diagnostic field names are limited to 64 ASCII letters, digits, underscores, or hyphens (starting with a letter). Malformed names are rejected with the fixed input error rather than reflected in the response; this bounds metadata and prevents values embedded in attacker-controlled object keys from appearing in diagnostics.
 
@@ -24,7 +24,7 @@ top-level detail-key lists and let clients summarize coverage without
 recounting them. They do not imply that nested values or runtime semantics are
 equivalent across targets.
 
-The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagnoses at most 500 nodes per format and optionally accepts one `format` from the documented set. It applies current templates, smart groups, disabled/dead filtering, and endpoint selection before analyzing each target; `limits.truncated` identifies inventory overflow. The response is a compatibility report, not byte-for-byte export output or a guarantee of client runtime compatibility. VLESS XHTTP is marked unsupported for sing-box because the current exporter skips that node entirely. Field representability is delegated to the exporter's own whitelist to keep protocol-specific Reality and transport rules aligned.
+The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagnoses at most 500 nodes per format and optionally accepts one `format` from the documented set. It applies current templates, smart groups, and disabled/dead filtering before analyzing each target; nodes with malformed or missing `server`/`port` remain in the bounded selection so endpoint problems appear in diagnostics and assignments instead of being hidden by pre-filtering. `limits.truncated` identifies inventory overflow. The response is a compatibility report, not byte-for-byte export output or a guarantee of client runtime compatibility. VLESS XHTTP is marked unsupported for sing-box because the current exporter skips that node entirely. Field representability is delegated to the exporter's own whitelist to keep protocol-specific Reality and transport rules aligned.
 
 ## Phase 11 TLS validation diagnostic
 

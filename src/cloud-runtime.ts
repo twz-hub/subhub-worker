@@ -482,7 +482,7 @@ export interface CloudRuntime {
   distributionOrder?(): DistributionOrderPolicy;
   setDistributionOrder?(policy: DistributionOrderPolicy): void;
   retentionPolicy?(): RetentionPolicy;
-  setRetentionPolicy?(policy: RetentionPolicy): void;
+  setRetentionPolicy?(policy: RetentionPolicy): Promise<void>;
   auditRetentionPolicy?(): ReturnType<typeof auditRetentionStatus>;
   verifyAuditRetentionHistory?(): Promise<AuditRetentionIntegrity>;
   auditRetentionHistory?(query: AuditRetentionHistoryQuery): Promise<ReturnType<typeof queryAuditRetentionHistory>>;

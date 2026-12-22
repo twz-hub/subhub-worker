@@ -10,8 +10,9 @@ fields or any particular client version works.
 
 Clash retains imported detail fields. sing-box JSON import is limited to
 supported node outbounds; routing and selector behavior is not imported as
-inventory. Unknown outbound fields or connection-protection settings that
-cannot be retained reject the affected item instead of being silently dropped.
+inventory. Unknown outbound fields or connection-protection settings with
+non-null values that cannot be retained reject the affected item instead of
+being silently dropped; null values are treated as absent for compatibility.
 Sharing links with Shadowrocket or v2rayN does not imply native Surge/Quantumult
 X output support.
 XHTTP and Hysteria2 certificate pins remain link/Clash capabilities; the current
