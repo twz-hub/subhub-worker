@@ -206,12 +206,16 @@ test('custom groups can be created, renamed, assigned and removed with persisted
   first.api.update(box, sources, { user: 'alice' });
   const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
   const newGroup = toolbar.querySelector('[data-source-card-new-group]');
+  const cardGroup = box.querySelector('[data-id="a"]').querySelector('[data-source-card-group-select]');
+  assert.equal(cardGroup.children.length, 1);
+  assert.equal(cardGroup.disabled, true);
   newGroup.value = '稍后处理';
   toolbar.querySelector('[data-source-card-create-group]').click();
   let saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
   assert.deepEqual(saved.groups, ['稍后处理']);
   assert.equal(toolbar.querySelectorAll('[data-source-card-rename]').length, 1);
-  const cardGroup = box.querySelector('[data-id="a"]').querySelector('[data-source-card-group-select]');
+  assert.equal(cardGroup.disabled, false);
+  assert.equal(cardGroup.children.length, 2);
   cardGroup.value = '稍后处理';
   cardGroup.dispatch('change', { target: cardGroup });
   saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
@@ -251,6 +255,9 @@ test('custom groups can be created, renamed, assigned and removed with persisted
   saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
   assert.deepEqual(saved.groups, []);
   assert.deepEqual(saved.assignments, {});
+  assert.equal(cardGroup.disabled, true);
+  assert.equal(cardGroup.children.length, 1);
+  assert.equal(first.document.activeElement, newGroup);
 
   const second = make();
   const secondBox = sourceRows(second, ['a', 'b']);

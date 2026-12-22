@@ -39,8 +39,7 @@
     }
     return score;
   };
-  const loadRecent = () => { try { const value = JSON.parse(localStorage.getItem(recentKey) || '[]'); return Array.isArray(value) ? value.slice(0, 12) : []; } catch { return []; } };
-  const saveRecent = () => { try { localStorage.setItem(recentKey, JSON.stringify(recent.slice(0, 12))); } catch {} };
+  const discardStoredRecent = () => { try { localStorage.removeItem(recentKey); } catch {} };
   const allowed = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const current = () => allowed() && owner === epoch();
@@ -84,7 +83,6 @@
     const item = matches[index];
     if (!item) return;
     recent = [{ kind: item.kind, id: item.id }, ...recent.filter(entry => entry.kind !== item.kind || entry.id !== item.id)].slice(0, 8);
-    saveRecent();
     close();
     if (item.kind === 'page') dependencies.goto?.(item.id);
     else if (item.kind === 'action') dependencies.onAction?.(item.id);
@@ -368,8 +366,8 @@
   }
 
   window.SubHubCommandPalette = Object.freeze({
-    bind(value) { close(false); const stored = loadRecent(); if (stored.length) recent = stored; dependencies = value || {}; sync(); }, mount, open, sync,
-    clear() { close(false); recent = []; sync(); }, isOpen: () => !!mask && !mask.hidden,
+    bind(value) { close(false); recent = []; discardStoredRecent(); dependencies = value || {}; sync(); }, mount, open, sync,
+    clear() { close(false); recent = []; discardStoredRecent(); sync(); }, isOpen: () => !!mask && !mask.hidden,
     parseQuery, nodeMatchScore,
   });
 })();

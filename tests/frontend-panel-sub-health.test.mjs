@@ -20,11 +20,12 @@ class Element {
     return this.children.flatMap(child => [child, ...child.querySelectorAll(selector)]).filter(matches);
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-  focus() { this.focused = true; }
+  focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   remove() {}
 }
 function fixture(subs = [], updateSource) {
-  const window = {}, context = { window, document: { createElement: tag => new Element(tag) },
+  const window = {}, document = { activeElement: null, createElement: tag => { const element = new Element(tag); element.ownerDocument = document; return element; } };
+  const context = { window, document,
     fetch() { assert.fail('no network'); }, localStorage: { getItem() { assert.fail('no storage'); }, setItem() { assert.fail('no storage'); } } };
   runInNewContext(script, context);
   const api = window.SubHubPanelSubHealth;
@@ -245,4 +246,15 @@ test('a stale batch save cannot release or redraw a later account operation', as
   newRequest.resolve();
   await currentSave;
   assert.match(newRoot.textContent, /已逐项保存 1 个来源/);
+});
+
+test('a source refresh restores focus to the batch status after rebuilding the panel', () => {
+  const sources = [{ ...complete, id: 'one', name: 'Alpha' }];
+  const view = fixture(sources, async () => {});
+  const status = view.root.querySelector('.panel-sub-health-batch-status');
+  status.focus();
+  view.api.update();
+  const replacement = view.root.querySelector('.panel-sub-health-batch-status');
+  assert.notEqual(replacement, status);
+  assert.equal(replacement.focused, true);
 });

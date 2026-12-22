@@ -457,6 +457,9 @@ test('dashboard widget order supports keyboard moves, drag drops, persistence an
   before.querySelector('[data-layout-move="earlier"]').events.click();
   assert.deepEqual(order().slice(0, 3), ['attention', 'metrics', 'generated']);
   assert.match(root.children[3].textContent, /优先关注 已移至第 1 项，共 6 项/);
+  assert.equal(before.querySelector('[data-layout-move="earlier"]').disabled, true);
+  assert.equal(api.document.activeElement, before.querySelector('[data-layout-move="later"]'),
+    'moving to the first position restores focus to the available opposite move button');
   assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), ['scope-nodes', 'scope-sources', 'empty', 'attention', 'limit', 'metrics', 'generated', 'distribution', 'evidence', 'origins']);
 
   const first = content.children[0], target = content.children[2];
@@ -469,6 +472,8 @@ test('dashboard widget order supports keyboard moves, drag drops, persistence an
   assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
   assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
   assert.equal(reset.disabled, true);
+  assert.equal(api.document.activeElement, root.children[2].children[0],
+    'reset returns focus to the available refresh action instead of its now-disabled button');
 });
 
 test('named dashboard layout profiles save, rename, apply and delete local widget orders', () => {
@@ -491,13 +496,14 @@ test('named dashboard layout profiles save, rename, apply and delete local widge
   const remove = layoutProfileControl(root, 'delete');
   const previewSummary = layoutProfileControl(root, 'preview-summary');
 
-  assert.equal(list.disabled, false);
+  assert.equal(list.disabled, true, 'an empty profile selector is not an action target');
   name.value = '运维看板'; name.events.input();
   save.events.click();
   let stored = JSON.parse(api.storage.get(key));
   assert.equal(stored.schema, 'subhub.dashboard-layout-profiles.v3');
   assert.equal(stored.version, 3);
   assert.deepEqual(stored.profiles[0], { name: '运维看板', order: completeOrder(), versions: [], tags: [], favorite: false });
+  assert.equal(list.disabled, false, 'saving the first profile restores the selector');
   const initialOrder = stored.profiles[0].order;
   assert.equal(list.value, '运维看板');
   assert.equal(apply.disabled, false);
@@ -536,6 +542,8 @@ test('named dashboard layout profiles save, rename, apply and delete local widge
   remove.events.click();
   assert.deepEqual(JSON.parse(api.storage.get(key)).profiles, []);
   assert.deepEqual(order(), beforeDeleteOrder, 'deleting a profile does not change the active layout');
+  assert.equal(list.disabled, true, 'deleting the final profile disables the empty selector');
+  assert.equal(api.document.activeElement, name, 'deleting the final profile restores focus to the usable name field');
 });
 
 test('layout profile tags normalize, search, favorite-pin, and survive updates', () => {
@@ -1127,28 +1135,37 @@ test('layout file import rejects declared and actual UTF-8 size before storage c
   assert.match(layoutProfileControl(root, 'status').textContent, /实际 UTF-8 内容超过 8 KiB/);
   assert.deepEqual([...api.storage.entries()], before);
 
-  const transfer = JSON.stringify({ schema: 'subhub.dashboard-layout-profile-transfer.v1', version: 1,
-    profile: { name: 'Alice draft', order: ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'] } });
-  fileInput.files = [{ size: Buffer.byteLength(transfer), text: () => transfer }];
+  const transfer = name => JSON.stringify({ schema: 'subhub.dashboard-layout-profile-transfer.v1', version: 1,
+    profile: { name, order: ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'] } });
+  fileInput.files = [{ size: Buffer.byteLength(transfer('Alice draft')), text: () => transfer('Alice draft') }];
   fileInput.events.change();
   await new Promise(resolve => setImmediate(resolve));
   assert.match(layoutProfileControl(root, 'preview-summary').textContent, /导入预览/);
   assert.deepEqual([...api.storage.entries()], before, 'a valid file is previewed without committing it');
 
   let resolveFile;
-  fileInput.files = [{ size: Buffer.byteLength(transfer), text: () => new Promise(resolve => { resolveFile = resolve; }) }];
+  fileInput.files = [{ size: Buffer.byteLength(transfer('Alice pending')), text: () => new Promise(resolve => { resolveFile = resolve; }) }];
   fileInput.events.change();
   await Promise.resolve();
   user = 'bob'; api.update();
-  resolveFile(transfer);
+  const bobDraft = transfer('Bob draft');
+  const json = layoutProfileControl(root, 'json');
+  json.value = bobDraft; json.events.input();
+  layoutProfileControl(root, 'import-preview').events.click();
+  assert.match(layoutProfileControl(root, 'preview-summary').textContent, /Bob draft/);
+  resolveFile(transfer('Alice pending'));
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(layoutProfileControl(root, 'status').textContent, /账号已切换/);
+  assert.doesNotMatch(layoutProfileControl(root, 'status').textContent, /账号已切换/,
+    'a stale file completion does not report over the new account');
+  assert.equal(json.value, bobDraft, 'a stale file completion does not clear the new account’s draft');
+  assert.match(layoutProfileControl(root, 'preview-summary').textContent, /Bob draft/,
+    'a stale file completion does not cancel the new account’s staged preview');
   assert.equal(api.storage.has('subhub_dashboard_layout_profiles_v1:alice'), false);
   assert.equal(api.storage.has('subhub_dashboard_layout_profiles_v1:bob'), false);
   assert.deepEqual([...api.storage.entries()].filter(([key]) => key.startsWith('subhub_dashboard_layout_profiles_v1:')), []);
 });
 
-test('newer file or pasted layout imports invalidate older pending reads', async () => {
+test('newer file, pasted data and account changes invalidate older pending reads', async () => {
   const api = fixture();
   api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
   const root = api.mount(new Element()), fileInput = layoutProfileControl(root, 'file'), json = layoutProfileControl(root, 'json');

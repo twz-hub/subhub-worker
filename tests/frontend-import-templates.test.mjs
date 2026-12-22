@@ -2120,6 +2120,47 @@ test('whole-group renewal previews the filtered group, preserves individual pick
   assert.deepEqual([...storage], before);
 });
 
+test('blocks overlapping copy actions until a deferred clipboard write settles', async () => {
+  const { api, fields, issue, save, clipboard, clock } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('24');
+  fields.templateBatchAll.events.click();
+
+  const writes = [];
+  let clipboardValue = '';
+  clipboard.writeText = text => {
+    const deferred = Promise.withResolvers();
+    writes.push({ text, ...deferred });
+    return deferred.promise.then(() => { clipboardValue = text; });
+  };
+
+  const first = fields.templateBatchCopy.events.click();
+  assert.equal(writes.length, 1);
+  assert.equal(fields.templateBatchCopy.disabled, true);
+  assert.equal(fields.templateShareExport.disabled, true);
+  fields.templateBatchCopy.events.click();
+  fields.templateShareExport.events.click();
+  assert.equal(writes.length, 1);
+
+  writes[0].resolve();
+  await first;
+  assert.equal(clipboardValue, fields.templateBatchOutput.value);
+  assert.match(fields.templateBatchResult.textContent, /已复制 1 个续期新码/);
+  assert.equal(fields.templateBatchCopy.disabled, false);
+  assert.equal(fields.templateShareExport.disabled, false);
+
+  clock.advance(60000);
+  const retry = fields.templateBatchCopy.events.click();
+  assert.equal(writes.length, 2);
+  assert.equal(fields.templateBatchCopy.disabled, true);
+  writes[1].reject(new Error('clipboard unavailable'));
+  await retry;
+  assert.match(fields.templateBatchResult.textContent, /无法自动复制/);
+  assert.equal(fields.templateBatchCopy.disabled, false);
+  assert.equal(fields.templateShareExport.disabled, false);
+});
+
 test('whole-group renewal skips blocked entries and provides a manual copy fallback', async () => {
   const { api, fields, issue, item, save, openCode, pick, clipboard, document, clock } = batchFixture();
   api.mount('alice');

@@ -408,6 +408,7 @@ test('account-scoped saved triage views persist, restore, update and require del
   const loading = view.button('读取当前证据').click();
   view.calls[0].resolve(reportWithSources(3));
   assert.equal(await loading, true);
+  assert.equal(view.filter('saved-view').disabled, true, 'an empty saved-view selector is not an action target');
 
   view.filter('current-search').value = '来源 2';
   view.filter('current-search').events.input();
@@ -427,6 +428,7 @@ test('account-scoped saved triage views persist, restore, update and require del
   const payload = JSON.parse(stored);
   assert.equal(payload.version, 1);
   assert.equal(payload.views.length, 1);
+  assert.equal(view.filter('saved-view').disabled, false, 'saving the first view restores the selector');
   assert.deepEqual(payload.views[0].filters, {
     query: '来源 2', status: 'breached', finding: 'SLA_SYNC_FAILURE_RATE_EXCEEDED', sort: 'attempts', pageSize: 10,
   });
@@ -468,6 +470,9 @@ test('account-scoped saved triage views persist, restore, update and require del
   assert.equal(view.button('确认删除所选视图').textContent, '确认删除所选视图');
   assert.equal(view.button('确认删除所选视图').click(), true);
   assert.equal(JSON.parse(view.storage.get(key)).views.length, 0);
+  assert.equal(view.filter('saved-view').disabled, true, 'deleting the last view disables the empty selector');
+  assert.equal(view.all().find(item => item.getAttribute('aria-label') === '筛选视图名称').focused, true,
+    'deleting the last view restores focus to its usable name field');
   assert.equal(view.filter('current-search').value, '来源 2', 'deleting a view does not change active filters');
   assert.match(walk(view.root), /0 \/ 8 个账号隔离的本机筛选预设/);
 });

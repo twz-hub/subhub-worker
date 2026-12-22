@@ -691,4 +691,7 @@
   .source-card-comparison-history-controls :is(input, select), .source-card-share-distribution li .btn,
   .source-card-share-distribution-trend li .btn, .source-card-history-series-actions .btn, .source-card-history-management-actions .btn,
   .source-card-pick, .source-card-group-select, .source-card-move { min-height: 44px; }
+  .source-card-group-name, .source-card-trend-reader input::file-selector-button { min-height: 44px; }
+  .source-card-template-trend-share-choice { min-height: 44px; }
+  .source-card-undo-exports > ol > li > input[type="checkbox"] { min-width: 44px; min-height: 44px; }
 }

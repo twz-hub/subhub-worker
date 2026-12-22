@@ -18183,6 +18183,7 @@
       select.appendChild(option);
     }
     select.value = current;
+    select.disabled = !layout.groups.length;
     select.setAttribute('aria-label', `为 ${safeId(source?.name || source?.id) || '订阅源'}选择分组`);
   }
 

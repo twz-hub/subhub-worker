@@ -152,8 +152,7 @@
     if (keyboardReorder) cancelKeyboardReorder();
     if (!reorderWidgetDom(id, offset)) return false;
     persistCurrentLayout(id);
-    const moved = [...content.children].find(item => item.dataset.dashboardWidget === id);
-    moved?.querySelector?.(`[data-layout-move="${offset < 0 ? 'earlier' : 'later'}"]`)?.focus?.({ preventScroll: true });
+    restoreWidgetFocus(id, `move:${offset < 0 ? 'earlier' : 'later'}`);
     return true;
   }
   function beginKeyboardReorder(id, handle) {
@@ -243,7 +242,7 @@
     widgetOrder = defaultWidgetOrder.slice();
     if (!saveLayout()) status.textContent = text('布局无法保存到此浏览器；默认顺序已在本页恢复。', 'Layout could not be saved in this browser; the default order was restored on this page.');
     else status.textContent = text('已恢复仪表盘默认顺序。', 'Dashboard default order restored.');
-    syncLayoutControls(); resetLayoutButton?.focus?.({ preventScroll: true });
+    syncLayoutControls(); button?.focus?.({ preventScroll: true });
   }
   function appendWidget(id, labelPair, element) {
     const widget = create('section', undefined, 'panel-dashboard-v2-widget');
@@ -982,7 +981,7 @@
     if (!selectedProfileVersion() || !selectedProfileComparisonVersion()) selectedProfileVersionComparison = false;
     const locked = !owner || profileSnapshot === undefined || profileWriteBlocked;
     const draftName = cleanProfileName(profileName.value);
-    profileList.disabled = !owner || profileSnapshot === undefined;
+    profileList.disabled = !owner || profileSnapshot === undefined || !searchResults.length;
     profileName.disabled = locked;
     profileTags.disabled = locked;
     const draftTags = parseProfileTagInput(profileTags.value);
@@ -1292,6 +1291,7 @@
     }
     const owner = profileOwner;
     Promise.resolve().then(() => file.text()).then(raw => {
+      if (token !== profileFileReadToken) return;
       if (owner !== profileOwner || owner !== currentProfileOwner()) {
         profileFile.value = '';
         profileJson.value = '';
@@ -1300,7 +1300,6 @@
         renderLayoutProfileControls();
         return;
       }
-      if (token !== profileFileReadToken) return;
       if (typeof raw !== 'string' || utf8ByteLength(raw) > layoutTransferByteLimit) {
         profileStatus.textContent = text('文件实际 UTF-8 内容超过 8 KiB；未更改任何方案。',
           'The file content exceeds 8 KiB UTF-8; no profiles were changed.');
@@ -1476,7 +1475,7 @@
     }
     const next = profileEntries.filter(item => item.name !== selected.name);
     if (writeLayoutProfiles(next, '', text(`已删除“${selected.name}”布局方案；当前看板顺序未变。`, `Deleted layout profile “${selected.name}”; the current dashboard order was not changed.`))) {
-      profileList.focus?.({ preventScroll: true });
+      (visibleLayoutProfiles().length ? profileList : profileEntries.length ? profileSearch : profileName)?.focus?.({ preventScroll: true });
     }
   }
   function deleteSelectedLayoutProfiles() {
@@ -1511,7 +1510,7 @@
     const message = text(`已删除 ${selectedNames.length} 份本机布局方案；当前看板顺序未变。`,
       `Deleted ${selectedNames.length} local layout profiles; the live dashboard order was not changed.`);
     if (!writeLayoutProfiles(next, '', message, { clearBatchSelection: true })) return false;
-    profileList.focus?.({ preventScroll: true });
+    (visibleLayoutProfiles().length ? profileList : profileEntries.length ? profileSearch : profileName)?.focus?.({ preventScroll: true });
     return true;
   }
   function percentage(part, total) {

@@ -4,10 +4,17 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/command-palette.js', import.meta.url), 'utf8');
-function fixture(useFocusHelpers = false) {
+function fixture(useFocusHelpers = false, storedRecent = null) {
   let authorized = true, epoch = 1, modal = false, lang = 'zh-CN';
   let nodes = [];
   const calls = [], listeners = new Map();
+  const storage = new Map();
+  if (storedRecent) storage.set('subhub_command_recent_v2', JSON.stringify(storedRecent));
+  const localStorage = {
+    getItem(key) { return storage.get(key) ?? null; },
+    setItem(key, value) { storage.set(key, String(value)); },
+    removeItem(key) { storage.delete(key); },
+  };
   const document = { activeElement: null };
   class Element {
     constructor(tagName = 'div') { this.tagName = tagName; }
@@ -28,7 +35,7 @@ function fixture(useFocusHelpers = false) {
   }
   Object.assign(document, { body: new Element('body'), createElement: tag => new Element(tag),
     querySelectorAll: () => modal ? [new Element()] : [], addEventListener: (name, callback) => listeners.set(name, callback) });
-  const context = { window: {}, document, SubHubI18n: { getLang: () => lang }, fetch() { assert.fail('palette must not request'); } };
+  const context = { window: {}, document, localStorage, SubHubI18n: { getLang: () => lang }, fetch() { assert.fail('palette must not request'); } };
   runInNewContext(script, context);
   const api = context.window.SubHubCommandPalette;
   const dependencies = { authorized: () => authorized, epoch: () => epoch, getNodes: () => nodes,
@@ -49,6 +56,7 @@ function fixture(useFocusHelpers = false) {
     listeners.get('keydown')(event); return event;
   };
   return { api, parent, mask, dialog, input, results, status, close, document, calls, key,
+    storage,
     setNodes(value) { nodes = value; }, setSession(value, nextEpoch = epoch + 1) { authorized = value; epoch = nextEpoch; },
     setModal(value) { modal = value; }, setLang(value) { lang = value; },
     search(value) { input.value = value; input.events.input({ target: input }); } };
@@ -488,4 +496,20 @@ test('recent node restoration obeys the 5000-node local search window', () => {
   view.api.open();
   assert.doesNotMatch(view.results.textContent, /Recent edge|最近打开/);
   assert.equal(view.results.children.some(row => row.textContent.includes('节点详情')), false);
+});
+
+test('recent selections stay in memory and legacy persisted IDs are discarded', () => {
+  const view = fixture(false, [{ kind: 'node', id: 'previous-account-node' }]);
+  const key = 'subhub_command_recent_v2';
+  assert.equal(view.storage.has(key), false);
+  view.setNodes([{ id: 'current-node', name: 'Current account node' }]);
+  view.api.open(); view.search('Current account'); view.key('Enter');
+  assert.equal(view.storage.has(key), false);
+  view.api.open();
+  assert.match(view.results.textContent, /Current account node/);
+  assert.match(view.results.textContent, /最近打开/);
+  view.api.clear();
+  view.api.bind({ authorized: () => true, epoch: () => 2, getNodes: () => [], goto() {}, onNode() {} });
+  view.api.open();
+  assert.doesNotMatch(view.results.textContent, /previous-account-node|Current account node|最近打开/);
 });

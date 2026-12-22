@@ -130,6 +130,7 @@
   function update() {
     if (!root || !body) return null;
     if (dependencies.authorized?.() !== true) { clear(); return null; }
+    const restoreBatchStatusFocus = document.activeElement?.className === 'panel-sub-health-batch-status';
     const loadedSubs = dependencies.getSubs?.();
     const subscriptions = Array.isArray(loadedSubs) ? loadedSubs.slice(0, 100) : [];
     const editableSubscriptions = subscriptions.filter(subscription => record(subscription) && typeof subscription.id === 'string' && subscription.id);
@@ -219,6 +220,7 @@
       });
       batch.appendChild(apply); batch.appendChild(batchStatus);
       body.appendChild(batch);
+      if (restoreBatchStatusFocus) batchStatus.focus?.({ preventScroll: true });
     }
     const cards = create('div', undefined, 'panel-sub-health-cards');
     for (const source of data.sources) {

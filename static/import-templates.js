@@ -14,6 +14,7 @@
   const expiryLead = 24 * shareHour;
   const durations = new Map([['1', '1 小时'], ['24', '1 天'], ['168', '7 天'], ['720', '30 天']]);
   let generatedShare = null, deadlineTimer = null, registryLabels = [];
+  let clipboardOperation = null, clipboardOperationSequence = 0;
   let batchShares = [], batchIssuedAt = null, batchGroupPlan = null;
   const batchGroups = new Map();
   const groupCards = new Map();
@@ -225,7 +226,8 @@
     resetShareOutput();
     controls.ShareDuration.value = '0';
     controls.ShareNote.value = '';
-    controls.ShareExport.disabled = controls.ShareNote.disabled = controls.ShareDuration.disabled = !local;
+    controls.ShareExport.disabled = !local || clipboardOperation !== null;
+    controls.ShareNote.disabled = controls.ShareDuration.disabled = !local;
     const entries = local ? versions.filter(row => row.name === selected.name) : [];
     controls.Versions.hidden = !local;
     controls.VersionTitle.textContent = local ? `「${selected.name}」版本历史 · ${entries.length}/${versionLimit}` : '';
@@ -755,7 +757,7 @@
     const deadline = renewalDeadline(generatedShare.expiresAt, duration, now);
     controls.Renewal.hidden = false;
     controls.RenewCopy.textContent = expired ? '重新生成并复制' : '续期并复制新码';
-    controls.RenewCopy.disabled = !deadline;
+    controls.RenewCopy.disabled = !deadline || clipboardOperation !== null;
     controls.RenewPreview.textContent = controls.RenewCopy.disabled ? '请选择续期时长。' :
       (expired ? '原码已过期，从复制时起算' : '从原截止时间延长') +
       `，新码预计${shareDeadline(deadline)}。保留备注，原码不变，请将新码发给接收方。`;
@@ -771,6 +773,7 @@
   }
 
   function renewShare() {
+    if (clipboardOperation !== null) return;
     const deadline = renderRenewal();
     if (!deadline || !storageKey || generatedShare.template !== selectedTemplate()) return;
     const { template, note } = generatedShare;
@@ -2257,18 +2260,38 @@
     if (controls.BatchGroupSummary.textContent !== summary) controls.BatchGroupSummary.textContent = summary;
     if (returnFocus) (controls.BatchGroupStart.disabled ? controls.BatchDuration : controls.BatchGroupStart).focus();
     controls.BatchCopy.hidden = controls.BatchPreview.hidden = !!batchGroupPlan;
-    controls.BatchCopy.disabled = !!batchGroupPlan || !checked || !durations.has(duration);
+    controls.BatchCopy.disabled = clipboardOperation !== null || !!batchGroupPlan || !checked || !durations.has(duration);
+    controls.BatchGroupConfirm.disabled = clipboardOperation !== null || !batchGroupPlan || batchIssuedAt !== null;
     const preview = !durations.has(duration) ? '请选择有效的续期时长。' :
       `已选 ${checked}/${available} · 已过期 ${expired}。从原截止时间延长 ${durations.get(duration)}，已过期的从复制时起算。保留备注，原码不变。`;
     if (controls.BatchPreview.textContent !== preview) controls.BatchPreview.textContent = preview;
   }
 
   function copyBatch() {
-    if (batchGroupPlan) return;
+    if (clipboardOperation !== null || batchGroupPlan) return;
     return issueBatch(visibleBatch().filter(entry => entry.box.checked), Date.now());
   }
 
+  function beginClipboardOperation() {
+    if (clipboardOperation !== null) return null;
+    const operation = ++clipboardOperationSequence;
+    clipboardOperation = operation;
+    controls.ShareExport.disabled = true;
+    controls.RenewCopy.disabled = true;
+    controls.BatchCopy.disabled = true;
+    controls.BatchGroupConfirm.disabled = true;
+    return operation;
+  }
+
+  function finishClipboardOperation(operation) {
+    if (clipboardOperation !== operation) return;
+    clipboardOperation = null;
+    if (controls.ShareExport) controls.ShareExport.disabled = !storageKey || !saved.includes(selectedTemplate());
+    refreshDeadlines();
+  }
+
   async function issueBatch(selected, now, plan = null) {
+    if (clipboardOperation !== null) return;
     const duration = controls.BatchDuration.value;
     if (!storageKey || !selected.length || !durations.has(duration)) return reviseBatch();
     resetBatchOutput();
@@ -2286,6 +2309,8 @@
       if (plan) controls.BatchGroupStart.focus();
       return;
     }
+    const operation = beginClipboardOperation();
+    if (operation === null) return;
     const request = ++copySequence;
     const output = controls.BatchOutput;
     const scope = plan ? `「${plan.name}」整组续期 · ` : '';
@@ -2304,10 +2329,13 @@
       controls.BatchResult.textContent = `${scope}无法自动复制，请手动复制 ${codes.length} 个续期新码，每行一个。`;
       output.focus();
       output.select();
+    } finally {
+      finishClipboardOperation(operation);
     }
   }
 
   function copyShare() {
+    if (clipboardOperation !== null) return;
     const row = selectedTemplate();
     if (!storageKey || !saved.includes(row)) return;
     resetShareOutput();
@@ -2322,11 +2350,14 @@
   }
 
   async function publishShare(row, expiresAt, note, renewed) {
+    if (clipboardOperation !== null) return;
     const code = encodeShare(row, expiresAt, note);
     if (!code) {
       controls.Status.textContent = '无法生成分享码，请检查模板、有效期与备注。备注最多 80 字，不得含链接、密钥或特殊控制字符。';
       return;
     }
+    const operation = beginClipboardOperation();
+    if (operation === null) return;
     generatedShare = { template: row, expiresAt, note };
     rememberTimedShare(generatedShare);
     const request = ++copySequence;
@@ -2342,6 +2373,8 @@
       controls.Status.textContent = '无法自动复制，请手动复制已生成的分享码。';
       controls.ShareOutput.focus();
       controls.ShareOutput.select();
+    } finally {
+      finishClipboardOperation(operation);
     }
   }
 

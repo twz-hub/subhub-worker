@@ -21,3 +21,7 @@
 .panel-sub-health-calendar-day[data-count] { border-color: var(--accent, #2563eb); font-weight: 700; }
 .panel-sub-health-calendar-day[aria-pressed="true"] { outline: 3px solid var(--accent, #2563eb); outline-offset: 2px; }
 @media (max-width: 480px) { .panel-sub-health-batch-list { grid-template-columns: minmax(0, 1fr); } }
+@media (pointer: coarse) {
+  .panel-sub-health-drilldown-controls .btn, .panel-sub-health-batch > .btn,
+  .panel-sub-health-batch-prefix input { min-height: 44px; }
+}

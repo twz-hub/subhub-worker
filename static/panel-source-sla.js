@@ -289,7 +289,7 @@
     const chosen = savedViews.find(view => view.id === selectedSavedViewId);
     const usable = authorized() && !!savedViewOwnerKey && savedViewOwnerEpoch === epoch() &&
       savedViewKey() === savedViewOwnerKey && !savedViewStorageProblem;
-    savedViewSelect.disabled = !usable;
+    savedViewSelect.disabled = !usable || !savedViews.length;
     savedViewName.disabled = !usable;
     savedViewApply.disabled = !usable || !chosen || !report;
     savedViewUpdate.disabled = !usable || !chosen || !report;
@@ -388,7 +388,7 @@
     savedViewName.value = '';
     renderSavedViewControls();
     announce(`筛选视图“${selected.name}”已删除；当前证据和筛选保持不变。`);
-    savedViewSelect.focus?.({ preventScroll: true });
+    (savedViews.length ? savedViewSelect : savedViewName)?.focus?.({ preventScroll: true });
     return true;
   }
 
