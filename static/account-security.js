@@ -29,6 +29,7 @@
     root.hidden = true;
     metricBox.replaceChildren();
     userSelect.replaceChildren(new Option('选择其它账号', ''));
+    userSelect.disabled = true;
     status.textContent = '';
     revokeButton.disabled = true;
     refreshButton.disabled = true;
@@ -74,6 +75,7 @@
       option.textContent = `${user.username} · ${user.role === 'admin' ? '管理员' : '普通用户'}`;
       userSelect.appendChild(option);
     }
+    userSelect.disabled = !validUsers.length;
     revokeButton.disabled = busy || !validUsers.some(user => user.id === userSelect.value);
     syncVisibility();
   }

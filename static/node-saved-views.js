@@ -144,7 +144,8 @@
     }));
     const selectionStillExists = !selected || views.some(view => view.name === selected);
     controls.list.value = selectionStillExists ? selected : '';
-    controls.list.disabled = controls.name.disabled = controls.save.disabled = !stored.ok;
+    controls.list.disabled = !stored.ok || !views.length;
+    controls.name.disabled = controls.save.disabled = !stored.ok;
     const selectedItem = selectedView(views);
     controls.apply.disabled = controls.update.disabled = controls.remove.disabled = !selectedItem || !stored.ok;
     if (controls.share) controls.share.disabled = !selectedItem || !stored.ok;
@@ -260,9 +261,11 @@
     if (!views) return;
     const name = controls.list.value, index = views.findIndex(view => view.name === name);
     if (index < 0) return;
+    const restoreFocus = document.activeElement === controls.remove;
     views.splice(index, 1);
     if (!writeViews(views)) return;
     render();
+    if (restoreFocus && !views.length) controls.name.focus?.({ preventScroll: true });
     controls.status.textContent = '已删除';
   });
 

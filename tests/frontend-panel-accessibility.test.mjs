@@ -149,6 +149,24 @@ test('skip visibility uses focus but its outlines require focus-visible, includi
   }
 });
 
+test('shared input and textarea rings require focus-visible instead of bare focus', () => {
+  const css = readFileSync(new URL('../static/style.css', import.meta.url), 'utf8');
+  assert.match(css, /\.input:focus-visible\s*\{[^}]*box-shadow/);
+  assert.match(css, /\.textarea:focus-visible\s*\{[^}]*box-shadow/);
+  assert.doesNotMatch(css, /\.input:focus\s*\{/);
+  assert.doesNotMatch(css, /\.textarea:focus\s*\{/);
+});
+
+test('source group hover retains feedback without drawing a keyboard focus outline', () => {
+  const sourceCardsCss = readFileSync(new URL('../static/source-cards.css', import.meta.url), 'utf8');
+  assert.match(sourceCardsCss, /\.source-card-group-title:hover[^{}]*\{[^}]*background/);
+  assert.match(sourceCardsCss, /\.source-card-menu-item:hover[^{}]*\{[^}]*background/);
+  assert.match(sourceCardsCss, /\.source-card-group-title:focus-visible\s*\{[^}]*outline/);
+  assert.match(sourceCardsCss, /\.source-card-menu-item:focus-visible\s*\{[^}]*outline/);
+  assert.doesNotMatch(sourceCardsCss, /\.source-card-group-title:hover[^{}]*\{[^}]*\boutline\s*:/);
+  assert.doesNotMatch(sourceCardsCss, /\.source-card-menu-item:hover[^{}]*\{[^}]*\boutline\s*:/);
+});
+
 test('programmatically focused panel targets only show outlines for keyboard focus', () => {
   const accessibilityCss = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
   const settingsCss = readFileSync(new URL('../static/settings-browser.css', import.meta.url), 'utf8');

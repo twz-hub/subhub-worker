@@ -68,10 +68,7 @@
     const list = create('ul');
     for (const [protocol, count] of [...groups].sort((first, second) => first[0].localeCompare(second[0]))) list.appendChild(create('li', protocol + ': ' + count));
     root.appendChild(list);
-    const label = create('label', text('导出格式', 'Export format')), select = create('select');
-    select.dataset.exportAction = 'format'; focusTargets.set('format', select);
-    select.setAttribute('aria-label', text('导出格式', 'Export format')); select.disabled = busy;
-    const option = create('option', text('CSV 节点清单（选中范围）', 'CSV node inventory (selection)')); option.value = 'csv'; select.appendChild(option); label.appendChild(select); root.appendChild(label);
+    root.appendChild(create('p', text('导出格式：CSV 节点清单（选中范围）', 'Export format: CSV node inventory (selection)')));
     root.appendChild(create('p', text('Clash、sing-box、Base64 目前仅有整库导出契约，不支持按选中 ID 导出。需要客户端配置时，请使用订阅页并核对其范围。', 'Clash, sing-box and Base64 currently export the full inventory, with no selected-ID contract. Use the subscriptions page for client configurations and check its scope.')));
     const captured = owner, version = revision;
     const action = (key, labelText, handler, disabled = false) => {
@@ -88,7 +85,7 @@
       root.appendChild(preview); root.appendChild(nameList);
       action('confirm', text('确认导出 CSV', 'Confirm CSV export'), () => { void confirm(); });
       action('back', text('返回重新预览', 'Back to preview'), () => { plan = null; message = ''; revision++; render(); });
-    } else action('preview', text('预览所选清单', 'Preview selected inventory'), () => preview(select.value), !nodes.length);
+    } else action('preview', text('预览所选清单', 'Preview selected inventory'), () => preview(), !nodes.length);
     const status = create('p', message || (!nodes.length ? text('请先在节点列表中选择节点。', 'Select nodes in the node list first.') : ''));
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); root.appendChild(status);
     root.setAttribute('aria-busy', String(busy));

@@ -409,8 +409,10 @@ test('an empty refresh preserves the need to reselect only for the current sessi
   view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [] }) });
   await refreshing;
   assert.match(view.status.textContent, /没有可导出的订阅来源/);
+  assert.equal(view.source.disabled, true);
   await load(view, 'Other source', 'other');
   assert.equal(view.source.value, '');
+  assert.equal(view.source.disabled, false);
   assert.equal(view.download.disabled, true);
   view.setSession({ epoch: 2, id: 'admin-b', admin: true });
   await load(view, 'New source', 'new');

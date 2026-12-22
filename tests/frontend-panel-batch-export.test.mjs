@@ -32,6 +32,33 @@ test('selected export previews only loaded unique IDs and explicitly offers CSV 
   assert.equal(view.calls.length, 0); assert.equal(await view.api.confirm(), true);
   assert.equal(view.calls[0].format, 'csv'); assert.deepEqual([...view.calls[0].ids], ['a']);
 });
+test('the fixed CSV format is informational and preview controls still export the selection', async () => {
+  for (const language of ['zh', 'en']) {
+    const view = fixture(language);
+    const descendants = element => [element, ...element.children.flatMap(descendants)];
+    assert.match(view.root.textContent, language === 'en' ? /Export format: CSV node inventory/ : /导出格式：CSV 节点清单/);
+    assert.equal(descendants(view.root).some(element => element.tag === 'select' || element.dataset.exportAction === 'format'), false);
+    const preview = view.root.children.find(child => child.dataset.exportAction === 'preview');
+    preview.focus(); preview.events.click();
+    assert.equal(view.document.activeElement.dataset.exportAction, 'confirm');
+    view.document.activeElement.events.click();
+    await Promise.resolve();
+    assert.equal(view.calls.length, 1);
+    assert.equal(view.calls[0].format, 'csv');
+    assert.deepEqual([...view.calls[0].ids], ['a']);
+  }
+});
+test('an empty selection has no meaningless format control and cannot preview an export', () => {
+  const view = fixture();
+  view.setSelected(new Set()); view.api.update();
+  const descendants = element => [element, ...element.children.flatMap(descendants)];
+  assert.equal(descendants(view.root).some(element => element.tag === 'select' || element.dataset.exportAction === 'format'), false);
+  const preview = view.root.children.find(child => child.dataset.exportAction === 'preview');
+  assert.equal(preview.disabled, true);
+  preview.events.click();
+  assert.equal(view.calls.length, 0);
+  assert.equal(view.api.preview(), false);
+});
 test('selection changes and old detached controls cannot export a new scope', async () => {
   const view = fixture(); view.api.preview();
   const oldButton = view.root.children.find(child => child.tag === 'button');

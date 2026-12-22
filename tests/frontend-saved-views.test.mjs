@@ -18,6 +18,7 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map(), br
     const handlers = new Map();
     elements.set(id, { value: '', disabled: false, textContent: '', children: [], dataset: {},
       replaceChildren(...children) { this.children = children; },
+      focus() { document.activeElement = this; },
       addEventListener(type, callback) { handlers.set(type, callback); },
       dispatch(type) { handlers.get(type)?.({ target: this }); },
       click() { return handlers.get('click')?.({ target: this }); },
@@ -30,17 +31,19 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map(), br
   const windowEvents = new Map();
   let user = initialUser;
   const window = { addEventListener(type, callback) { windowEvents.set(type, callback); } };
+  const document = {
+    activeElement: null,
+    getElementById: id => elements.get(id),
+    createElement: tag => ({ tag, value: '', textContent: '', focus() { document.activeElement = this; } }),
+    querySelector: () => activeStatus,
+    dispatchEvent: event => events.push(event),
+  };
   runInNewContext(script, {
     window,
     URL, btoa, atob,
     location: { href: 'https://panel.invalid/', hash: '', pathname: '/', search: '' },
     navigator: browser.navigator || {},
-    document: {
-      getElementById: id => elements.get(id),
-      createElement: tag => ({ tag, value: '', textContent: '' }),
-      querySelector: () => activeStatus,
-      dispatchEvent: event => events.push(event),
-    },
+    document,
     localStorage: {
       getItem: key => values.get(key) ?? null,
       setItem(key, value) { values.set(key, value); },
@@ -49,7 +52,7 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map(), br
     CustomEvent: function (type, init) { return { type, ...init }; },
   });
   window.SubHubNodeSavedViews.bind({ getUser: () => user });
-  return { elements, values, activeStatus, events, savedViews: window.SubHubNodeSavedViews,
+  return { elements, values, activeStatus, events, document, savedViews: window.SubHubNodeSavedViews,
     setUser(value, synchronize = true) { user = value; if (synchronize) window.SubHubNodeSavedViews.sync(); },
     storageChanged(changedKey) { windowEvents.get('storage')?.({ key: changedKey }); } };
 }
@@ -64,6 +67,22 @@ test('saved node views expose labeled disabled controls and load on demand on th
   assert.match(html, /id="btnSaveNodeView"[^>]*disabled/);
   assert.match(loader, /nodeSavedViews:\s*\{\s*script:\s*'node-saved-views',\s*failureStatus:\s*'savedNodeViewStatus',\s*retryButton:\s*'retrySavedNodeViews',\s*successFocus:\s*'savedNodeViews'\s*\}/);
   assert.match(app, /name === 'nodeSavedViews'\)[\s\S]*?SubHubNodeSavedViews\?\.bind\(/);
+});
+
+test('empty saved-view picker stays disabled without blocking creation', () => {
+  const view = fixture();
+  const list = view.elements.get('savedNodeViews');
+  assert.equal(list.disabled, true);
+  assert.equal(view.elements.get('btnSaveNodeView').disabled, false);
+  view.elements.get('savedNodeViewName').value = 'First view';
+  view.elements.get('btnSaveNodeView').click();
+  assert.equal(list.disabled, false);
+  list.value = 'First view';
+  view.elements.get('btnDeleteNodeView').focus();
+  view.elements.get('btnDeleteNodeView').click();
+  assert.equal(list.disabled, true);
+  assert.equal(view.elements.get('btnSaveNodeView').disabled, false);
+  assert.equal(view.document.activeElement, view.elements.get('savedNodeViewName'));
 });
 
 test('views create, apply, update, and delete only bounded non-secret filters', () => {

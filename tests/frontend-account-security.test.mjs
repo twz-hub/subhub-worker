@@ -75,6 +75,20 @@ test('account security UI uses aggregate fields and permits revoking only anothe
   assert.equal(metrics.children.length, 0);
 });
 
+test('target account selector is disabled when no other account can be selected', async () => {
+  const view = fixture();
+  view.security.bind({
+    isAdmin: () => true, epoch: () => 1,
+    api: async path => path === '/api/security/summary' ? { accounts: {}, protections: {} }
+      : path === '/api/users' ? { users: [] } : { id: 'admin' },
+    post: async () => {}, confirmModal: async () => true,
+  });
+  await view.security.refresh();
+  assert.equal(view.elements.get('accountSecurityUser').children.length, 1);
+  assert.equal(view.elements.get('accountSecurityUser').disabled, true);
+  assert.equal(view.elements.get('btnRevokeAccountSessions').disabled, true);
+});
+
 test('in-flight security summaries cannot repaint a different login session', async () => {
   const view = fixture();
   let epoch = 1, finishSummary;
