@@ -14,6 +14,7 @@ const files = {
   shortcuts: readFileSync(new URL('../static/panel-shortcuts-v2.css', import.meta.url), 'utf8'),
   subHealth: readFileSync(new URL('../static/panel-sub-health.css', import.meta.url), 'utf8'),
   layout: readFileSync(new URL('../static/panel-layout.css', import.meta.url), 'utf8'),
+  userWorkspace: readFileSync(new URL('../static/user-workspace.css', import.meta.url), 'utf8'),
 };
 
 function coarseRules(css) {
@@ -78,6 +79,7 @@ test('coarse-pointer interactive panel controls meet the 44px target size', () =
     ['.panel-sub-health-batch > .btn', ['subHealth']],
     ['.panel-sub-health-batch-prefix input', ['subHealth']],
     ['.panel-layout-library-item input[type="checkbox"]', ['layout']],
+    ['.user-country-row', ['userWorkspace']],
   ]) {
     assert.ok(ruleHas(filesToCheck, selector, property, 44), `${selector} must have ${property}: 44px in a coarse-pointer rule`);
   }

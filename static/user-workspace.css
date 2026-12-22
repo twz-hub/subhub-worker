@@ -155,6 +155,10 @@
   .user-line-table-head, .user-line-row { grid-template-columns: 44px minmax(120px, 1.7fr) 65px minmax(65px, .8fr) minmax(76px, .9fr) 80px minmax(75px, .9fr); }
 }
 
+@media (pointer: coarse) {
+  .user-country-row { min-height: 44px; }
+}
+
 @media (min-width: 761px) and (max-width: 900px) and (pointer: coarse) {
   .user-line-table-head, .user-line-row { grid-template-columns: 44px minmax(110px, 1.5fr) 55px minmax(65px, .8fr) 82px 68px 76px; }
 }
