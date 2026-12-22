@@ -5,26 +5,36 @@ import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-sub-calendar.js', import.meta.url), 'utf8');
 class Element {
-  children = []; attributes = {}; handlers = {}; hidden = false; content = '';
-  constructor(tag) { this.tag = tag; }
+  children = []; attributes = {}; handlers = {}; hidden = false; content = ''; parentNode = null; focused = false;
+  constructor(tag, document) { this.tag = tag; this.document = document; }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
-  appendChild(child) { this.children.push(child); return child; }
-  replaceChildren(...children) { this.children = children; this.content = ''; }
+  appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
+  replaceChildren(...children) {
+    if (this.contains(this.document?.activeElement)) this.document.activeElement = this.document.body;
+    this.children.forEach(child => { child.parentNode = null; }); this.children = []; this.content = '';
+    children.forEach(child => { child.parentNode = this; }); this.children.push(...children);
+  }
+  contains(node) { return this === node || this.children.some(child => child.contains(node)); }
   setAttribute(key, value) { this.attributes[key] = value; }
+  getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(key, callback) { this.handlers[key] = callback; }
+  focus() { this.focused = true; if (this.document) this.document.activeElement = this; }
   remove() {}
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
 function fixture(subs = []) {
-  const window = {}, context = { window, document: { createElement: tag => new Element(tag) },
+  const document = { activeElement: null };
+  document.body = new Element('body', document);
+  document.createElement = tag => new Element(tag, document);
+  const window = {}, context = { window, document,
     fetch() { assert.fail('no network'); }, localStorage: { getItem() { assert.fail('no storage'); } } };
   runInNewContext(script, context);
   const api = window.SubHubPanelSubCalendar;
   let authorized = true, epoch = 1;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getSubs: () => subs });
-  const root = api.mount(new Element('main'));
-  return { api, root, context, logout() { authorized = false; epoch++; api.update(); }, changeEpoch() { epoch++; } };
+  const root = api.mount(new Element('main', document));
+  return { api, root, context, document, setSubs(value) { subs = value; }, logout() { authorized = false; epoch++; api.update(); }, changeEpoch() { epoch++; } };
 }
 const clock = Date.parse('2026-12-12T00:00:00Z');
 
@@ -113,4 +123,17 @@ test('calendar aligns dates to Monday weeks and provides bounded keyboard date n
   const before = view.root.textContent;
   first.handlers.keydown({ key: 'End', preventDefault() { assert.fail('stale callback'); } });
   assert.equal(view.root.textContent, before);
+});
+
+test('subscription refresh restores a focused calendar control or falls back to its heading', () => {
+  const view = fixture([{ last_sync: new Date(Date.now() - 1000).toISOString() }]);
+  const button = descendants(view.root).find(element => element.tag === 'button' && element.attributes['aria-pressed']);
+  button.focus(); view.api.update();
+  const refreshed = descendants(view.root).find(element => element.tag === 'button' && element.attributes['aria-pressed']);
+  assert.notEqual(refreshed, button);
+  assert.equal(view.document.activeElement, refreshed);
+
+  refreshed.focus(); view.setSubs([]); view.api.update();
+  assert.equal(view.document.activeElement, view.root.children[0].children[0]);
+  assert.equal(view.root.children[0].children[0].tabIndex, -1);
 });

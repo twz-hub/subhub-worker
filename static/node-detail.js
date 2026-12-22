@@ -146,20 +146,31 @@
       if (link) {
         const details = element(documentRef, 'details', 'detail-link-preview');
         const summary = element(documentRef, 'summary', '', '显示或隐藏分享链接');
-        const pre = element(documentRef, 'pre', '', link); pre.setAttribute('aria-label', '包含凭证的分享链接');
+        const pre = element(documentRef, 'pre', '', link); pre.tabIndex = 0; pre.setAttribute('aria-label', '包含凭证的分享链接');
         const copy = element(documentRef, 'button', 'btn btn-ghost', '复制分享链接'); copy.type = 'button';
         copy.addEventListener('click', async () => {
           if (!current() || !authorized()) return;
+          const transferFocus = documentRef.activeElement === copy;
+          let copied = false;
           copy.disabled = true;
           try {
             const write = options.copyText || (typeof navigator !== 'undefined' ? navigator.clipboard?.writeText?.bind(navigator.clipboard) : null);
             if (!write) throw new Error('clipboard_unavailable');
             const result = await write(link);
             if (result === false) throw new Error('clipboard_unavailable');
+            copied = true;
             if (current() && authorized()) feedback.textContent = '分享链接已复制；包含连接凭证，请勿粘贴到不可信位置。';
           } catch {
             if (current() && authorized()) feedback.textContent = '复制未完成。请展开链接手动复制，或检查浏览器剪贴板权限。';
-          } finally { if (current() && authorized()) copy.disabled = false; }
+          } finally {
+            if (current() && authorized()) {
+              copy.disabled = false;
+              const active = documentRef.activeElement;
+              if (transferFocus && (active === documentRef.body || active === documentRef.documentElement || active?.isConnected === false)) {
+                (copied ? copy : details.open ? pre : summary).focus?.({ preventScroll: true });
+              }
+            }
+          }
         });
         details.append(summary, pre, copy); exports.appendChild(details);
       }

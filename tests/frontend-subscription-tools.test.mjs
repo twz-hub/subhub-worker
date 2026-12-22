@@ -228,7 +228,7 @@ test('source tools load and download the selected format in the current session'
   assert.equal(view.requests.length, requestCount);
   assert.match(view.status.textContent, /含敏感连接信息/);
   assert.equal(view.status.getAttribute?.('aria-atomic') || view.status['aria-atomic'], 'true');
-  assert.equal(view.source.disabled, false);
+  assert.equal(view.source.disabled, true);
 });
 
 test('load and export failures offer safe retry actions with useful guidance', async () => {
@@ -357,6 +357,7 @@ test('source picker discloses when its bounded list omits additional sources', a
   view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources }) });
   await loading;
   assert.equal(view.source.children.length, 100);
+  assert.equal(view.source.disabled, false);
   assert.equal(view.source.children[99].value, 'source-99');
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
   await view.source.dispatch('change');
@@ -374,6 +375,7 @@ test('refresh never silently changes an unavailable source selection to another 
 
   assert.equal(view.source.value, '');
   assert.equal(view.source.children[0].textContent, '原来源已不可用，请重新选择');
+  assert.equal(view.source.disabled, false);
   assert.equal(view.download.disabled, true);
   assert.match(view.status.textContent, /上次选择的订阅来源已不在刷新结果中/);
   const requestCount = view.requests.length;

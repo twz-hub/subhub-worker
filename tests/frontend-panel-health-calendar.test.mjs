@@ -4,23 +4,32 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 class Element {
-  children = []; events = {}; attributes = {}; hidden = false; content = '';
-  constructor(tag) { this.tag = tag; }
+  children = []; events = {}; attributes = {}; hidden = false; content = ''; parentNode = null; focused = false;
+  constructor(tag, document) { this.tag = tag; this.document = document; }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
-  append(...values) { this.children.push(...values); }
-  appendChild(value) { this.children.push(value); return value; }
-  replaceChildren(...values) { this.children = values; this.content = ''; }
+  append(...values) { values.forEach(value => { value.parentNode = this; }); this.children.push(...values); }
+  appendChild(value) { this.append(value); return value; }
+  replaceChildren(...values) {
+    if (this.contains(this.document?.activeElement)) this.document.activeElement = this.document.body;
+    this.children.forEach(child => { child.parentNode = null; }); this.children = []; this.content = ''; this.append(...values);
+  }
+  contains(value) { return this === value || this.children.some(child => child.contains(value)); }
   setAttribute(key, value) { this.attributes[key] = value; }
+  getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(key, value) { this.events[key] = value; }
-  focus() { this.focused = true; }
+  focus() { this.focused = true; if (this.document) this.document.activeElement = this; }
   remove() {}
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
-function fixture() {
-  const context = { window: {}, document: { createElement: tag => new Element(tag) }, fetch() { assert.fail('calendar must not fetch'); } };
+function fixture(withDocument = false) {
+  const document = { activeElement: null };
+  document.body = new Element('body', document);
+  document.createElement = tag => new Element(tag, document);
+  const context = { window: {}, document, fetch() { assert.fail('calendar must not fetch'); } };
   runInNewContext(readFileSync(new URL('../static/panel-health-calendar.js', import.meta.url), 'utf8'), context);
-  return context.window.SubHubPanelHealthCalendar;
+  const api = context.window.SubHubPanelHealthCalendar;
+  return withDocument ? { api, document } : api;
 }
 const now = Date.parse('2026-12-12T04:00:00Z');
 const entry = (t, ok = 1, reason) => ({ t, ok, reason });
@@ -85,4 +94,20 @@ test('health calendar is anonymous, keyboard accessible, and rejects stale day c
   assert.equal(root.children[1].children.length, 0);
   buttons[27].events.click();
   assert.equal(status.textContent, 'unchanged');
+});
+
+test('node refresh restores a focused date or falls back to the panel heading when evidence disappears', () => {
+  const { api, document } = fixture(true);
+  let nodes = [{ history: [entry(new Date(Date.now() - 1000).toISOString(), 1)] }];
+  api.bind({ getNodes: () => nodes, authorized: () => true, epoch: () => 1 });
+  const root = api.mount(new Element('main', document));
+  const button = descendants(root).find(element => element.tag === 'button');
+  button.focus(); api.update();
+  const refreshed = descendants(root).find(element => element.tag === 'button');
+  assert.notEqual(refreshed, button);
+  assert.equal(document.activeElement, refreshed);
+
+  refreshed.focus(); nodes = []; api.update();
+  assert.equal(document.activeElement, root.children[0]);
+  assert.equal(root.children[0].tabIndex, -1);
 });

@@ -129,7 +129,7 @@
   function controls() {
     const allowed = sameSession(session, currentSession());
     refresh.disabled = target.disabled = retry.disabled = !allowed || !!active;
-    source.disabled = !allowed || !!active || !sources.length;
+    source.disabled = !allowed || !!active || !sources.length || (sources.length === 1 && !selectionUnavailable);
     download.disabled = !allowed || !!active || !canExport(selected());
     copy.disabled = !allowed || !!active || !generated || !!copying || !sameSession(generated?.session, currentSession());
     forget.hidden = !generated;

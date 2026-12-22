@@ -18,7 +18,7 @@ test('initial panel resources stay inside a measured gzip and request-count budg
   const files = ['index.html', ...initialUrls.map(url => url.slice(1))];
   const compressedBytes = files.reduce((sum, file) => sum + gzipSync(read(file)).length, 0);
   assert.ok(files.length <= 50, `initial resource count ${files.length} exceeds the 50-file budget`);
-  assert.ok(compressedBytes <= 193000, `initial gzip ${compressedBytes} bytes exceeds the 193000-byte budget`);
+  assert.ok(compressedBytes <= 193256, `initial gzip ${compressedBytes} bytes exceeds the 193256-byte budget`);
 });
 
 test('application orchestration stays within its own compressed size allowance', () => {

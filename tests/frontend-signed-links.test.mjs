@@ -7,17 +7,20 @@ const source = readFileSync(new URL('../static/signed-links.js', import.meta.url
 const token = 'sk-' + 'a'.repeat(32), nonce = 'b'.repeat(32);
 function fixture() {
   class Element {
-    children = []; attributes = {}; events = {}; value = ''; hidden = false; disabled = false; text = '';
+    children = []; attributes = {}; events = {}; value = ''; hidden = false; disabled = false; text = ''; parentNode = null;
     constructor(tag) { this.tag = tag; }
     set textContent(value) { this.text = String(value); this.children = []; }
     get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
-    append(...children) { this.children.push(...children); }
-    appendChild(child) { this.children.push(child); return child; }
-    replaceChildren(...children) { this.children = children; this.text = ''; }
+    append(...children) { children.forEach(child => { child.parentNode = this; }); this.children.push(...children); }
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
+    replaceChildren(...children) { this.children.forEach(child => { child.parentNode = null; }); this.children = children; this.text = ''; children.forEach(child => { child.parentNode = this; }); }
     setAttribute(key, value) { this.attributes[key] = value; }
     getAttribute(key) { return this.attributes[key]; }
     addEventListener(key, handler) { this.events[key] = handler; }
-    focus() { this.focused = true; if (this.document) this.document.activeElement = this; }
+    focus() {
+      for (let parent = this.parentNode; parent; parent = parent.parentNode) if (parent.tag === 'details' && !parent.open) return;
+      this.focused = true; if (this.document) this.document.activeElement = this;
+    }
     remove() {}
   }
   let admin = true, epoch = 1, copy = async () => true;
@@ -77,13 +80,17 @@ test('copy fallback exposes a keyboard-selectable link and restores focus after 
   const view = fixture(); await view.generate(); view.setCopy(async () => false);
   const card = view.root.children[4].children[0];
   const copy = view.all(card).find(node => node.tag === 'button');
+  const preview = view.all(card).find(node => node.tag === 'details');
   const linkPreview = view.all(card).find(node => node.tag === 'pre');
   assert.equal(linkPreview.tabIndex, 0);
+  preview.open = true;
   copy.focus();
   const copying = copy.events.click();
   view.document.activeElement = view.document.body;
   await copying;
+  assert.equal(preview.open, true);
   assert.equal(linkPreview.focused, true);
+  assert.equal(view.document.activeElement, linkPreview);
   assert.match(linkPreview.getAttribute('aria-label'), /手动选择/);
 });
 

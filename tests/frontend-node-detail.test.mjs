@@ -5,20 +5,24 @@ import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/node-detail.js', import.meta.url), 'utf8');
 function fixture() {
-  const document = { createElement: tag => new Element(tag), createElementNS: (_namespace, tag) => new Element(tag) };
+  const document = { activeElement: null };
   class Element {
-    constructor(tag) { this.tagName = tag; this.children = []; this.attributes = {}; this.listeners = {}; this.ownerDocument = document; this._text = ''; }
+    constructor(tag) { this.tagName = tag; this.children = []; this.attributes = {}; this.listeners = {}; this.ownerDocument = document; this._text = ''; this.parentNode = null; }
     set textContent(value) { this._text = String(value); this.children = []; }
     get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); }
-    append(...children) { this.children.push(...children); }
+    append(...children) { children.forEach(child => { child.parentNode = this; }); this.children.push(...children); }
     appendChild(child) { this.append(child); return child; }
-    replaceChildren(...children) { this._text = ''; this.children = children; }
+    replaceChildren(...children) { this._text = ''; this.children = []; this.append(...children); }
     setAttribute(key, value) { this.attributes[key] = value; }
     addEventListener(key, callback) { this.listeners[key] = callback; }
+    focus() { document.activeElement = this; this.focused = true; }
   }
+  document.body = new Element('body');
+  document.createElement = tag => new Element(tag);
+  document.createElementNS = (_namespace, tag) => new Element(tag);
   const window = {};
   runInNewContext(script, { window, document });
-  return { api: window.SubHubNodeDetail, container: new Element('div') };
+  return { api: window.SubHubNodeDetail, container: new Element('div'), document };
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
 const node = { id: 'n1', type: 'vless', server: 'safe.invalid', port: 443, source: 'https://secret.invalid/token', group: '', detail: { password: 'private-secret' }, history: [
@@ -26,7 +30,7 @@ const node = { id: 'n1', type: 'vless', server: 'safe.invalid', port: 443, sourc
 ] };
 
 test('detail renders safe metadata and bounded health evidence without requests or provider identifiers', () => {
-  const { api, container } = fixture();
+  const { api, container, document } = fixture();
   api.render(container, node);
   assert.match(container.textContent, /最近 3 条有效记录，2 次存活/);
   assert.doesNotMatch(container.textContent, /secret.invalid|private-secret/);
@@ -40,7 +44,7 @@ test('detail renders safe metadata and bounded health evidence without requests 
 });
 
 test('empty and single history downgrade honestly and unsafe metadata remains text', () => {
-  const { api, container } = fixture();
+  const { api, container, document } = fixture();
   api.render(container, { ...node, server: '<img onerror=alert(1)>', history: [{ ok: 0, reason: 'dns', t: '2026-01-01T00:00:00Z' }] });
   assert.match(container.textContent, /暂无有效测活历史/);
   assert.match(container.textContent, /<img onerror/);
@@ -151,6 +155,51 @@ test('detail stale authorization suppresses sensitive export feedback', async ()
   await operation;
   assert.doesNotMatch(container.textContent, /分享链接已复制/);
   assert.equal(copy.disabled, true);
+});
+
+test('signature copy restores its keyboard destination after the button blurs', async () => {
+  const { api, container, document } = fixture();
+  let resolve;
+  const pending = new Promise(done => { resolve = done; });
+  api.render(container, node, { authorized: () => true, linkResult: 'vless://private@safe.invalid', copyText: () => pending });
+  const details = descendants(container).find(item => item.tagName === 'details' && item.className === 'detail-link-preview');
+  const summary = descendants(details).find(item => item.tagName === 'summary');
+  const pre = descendants(details).find(item => item.tagName === 'pre');
+  const copy = descendants(details).find(item => item.textContent === '复制分享链接');
+  details.open = true;
+  assert.ok(summary);
+  assert.equal(pre.tabIndex, 0);
+  copy.focus();
+  const operation = copy.listeners.click();
+  assert.equal(copy.disabled, true);
+  document.activeElement = document.body;
+  resolve(false);
+  await operation;
+  assert.equal(document.activeElement, pre);
+  assert.equal(pre.focused, true);
+
+  let finish;
+  const closingPending = new Promise(done => { finish = done; });
+  api.render(container, node, { authorized: () => true, linkResult: 'vless://private@safe.invalid', copyText: () => closingPending });
+  const closedDetails = descendants(container).find(item => item.tagName === 'details' && item.className === 'detail-link-preview');
+  const closedSummary = descendants(closedDetails).find(item => item.tagName === 'summary');
+  const closedCopy = descendants(closedDetails).find(item => item.textContent === '复制分享链接');
+  closedDetails.open = true; closedCopy.focus();
+  const closeOperation = closedCopy.listeners.click();
+  closedDetails.open = false; document.activeElement = document.body; finish(false); await closeOperation;
+  assert.equal(document.activeElement, closedSummary);
+});
+
+test('successful signature copy restores focus to its original button only when focus was lost', async () => {
+  const { api, container, document } = fixture();
+  api.render(container, node, { authorized: () => true, linkResult: 'vless://private@safe.invalid', copyText: async () => true });
+  const details = descendants(container).find(item => item.tagName === 'details' && item.className === 'detail-link-preview');
+  const copy = descendants(details).find(item => item.textContent === '复制分享链接');
+  details.open = true; copy.focus();
+  const operation = copy.listeners.click();
+  document.activeElement = document.body;
+  await operation;
+  assert.equal(document.activeElement, copy);
 });
 
 test('detail history disclosure has a stable accessible label and ordered evidence', () => {
