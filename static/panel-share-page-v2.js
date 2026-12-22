@@ -2,6 +2,7 @@
 
 (() => {
   let dependencies = {}, root = null, content = null, status = null, revision = 0;
+  let reviewTimer = null;
   let format = 'text', includeQuota = false;
   const allowed = () => dependencies.authorized?.() === true;
   const text = (zh, en) => globalThis.SubHubI18n?.getLang?.() === 'en' ? en : zh;
@@ -9,6 +10,25 @@
   const count = value => Number.isSafeInteger(value) && value >= 0;
   const reviewWindow = 10 * 60 * 1000;
   const now = () => typeof dependencies.now === 'function' ? dependencies.now() : Date.now();
+  function cancelReviewTimer() {
+    if (reviewTimer === null) return;
+    const handle = reviewTimer;
+    reviewTimer = null;
+    if (typeof dependencies.cancelSchedule === 'function') dependencies.cancelSchedule(handle);
+    else if (typeof dependencies.schedule !== 'function') clearTimeout(handle);
+  }
+  function scheduleReviewTimer(callback, delay) {
+    if (typeof dependencies.schedule === 'function') return dependencies.schedule(callback, delay);
+    return setTimeout(callback, delay);
+  }
+  function scheduleReviewExpiry(expire, delay) {
+    let handle;
+    handle = scheduleReviewTimer(() => {
+      if (reviewTimer === handle) reviewTimer = null;
+      expire();
+    }, delay);
+    reviewTimer = handle;
+  }
   const create = (tag, value, className) => {
     const element = document.createElement(tag);
     if (value !== undefined) element.textContent = String(value);
@@ -58,12 +78,14 @@
   }
 
   function clear() {
+    cancelReviewTimer();
     revision++; includeQuota = false; format = 'text'; content?.replaceChildren();
     if (status) status.textContent = '';
     if (root) root.hidden = true;
   }
 
   function update() {
+    cancelReviewTimer();
     if (!root || !content) return;
     if (!allowed()) { clear(); return; }
     const focusTarget = (node, key) => {
@@ -140,6 +162,7 @@
       if (restoreFocus) generate.focus();
     };
     const invalidate = () => {
+      cancelReviewTimer();
       revokeReview();
       preview = null; output.textContent = ''; output.tabIndex = -1; previewInfo.textContent = '';
       clearPreview.disabled = true;
@@ -149,7 +172,7 @@
       const age = now() - generatedAt;
       if (!current() || !preview || generation !== captured || !Number.isFinite(age) || age < 0) return;
       if (age < reviewWindow) {
-        (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow - age);
+        scheduleReviewExpiry(() => expireReview(captured), reviewWindow - age);
         return;
       }
       revokeReview();
@@ -181,6 +204,7 @@
         invalidate(); status.textContent = noSources();
         return;
       }
+      cancelReviewTimer();
       operation++;
       preview = serialize(data, format, includeQuota); output.textContent = preview; output.tabIndex = 0;
       previewInfo.textContent = text('预览范围：' + data.rows.length + ' 个已加载来源' + (data.truncated ? '（已截断）' : '') + '；' + preview.length + ' 个字符，UTF-8 ' + utf8Bytes(preview) + ' 字节。计数只代表当前预览。',
@@ -188,7 +212,7 @@
       generatedAt = now(); reviewed.checked = false; reviewed.disabled = clearPreview.disabled = false; enableActions();
       status.textContent = text('请检查预览并勾选确认。面板审核窗口为 10 分钟；来源数据变化后需重新生成。未知值保持未知，节点数不按来源求和。', 'Review the preview and confirm. The panel review window lasts 10 minutes; regenerate if source data changes. Unknown values stay unknown; source node counts are not summed.');
       const captured = ++generation;
-      (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow);
+      scheduleReviewExpiry(() => expireReview(captured), reviewWindow);
     });
     const run = async (kind, button) => {
       if (!current() || busy || !preview || !reviewed.checked || button.disabled) return;

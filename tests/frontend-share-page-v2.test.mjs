@@ -28,7 +28,8 @@ function fixture(options = {}) {
   context.SubHubPanelSharePageV2.bind({ authorized: () => authorized, epoch: () => epoch, getSubs: () => subs,
     copyText: options.copyText || (async value => { copied.push(value); return options.copyResult ?? true; }),
     downloadText: options.downloadText || (async () => true), now: () => clock,
-    schedule: (callback, delay) => scheduled.push({ callback, delay }) });
+    schedule: (callback, delay) => { const task = { callback, delay, cancelled: false }; scheduled.push(task); return task; },
+    cancelSchedule: task => { task.cancelled = true; } });
   const root = context.SubHubPanelSharePageV2.mount(new Element('main', document));
   return { api: context.SubHubPanelSharePageV2, root, copied, scheduled, setAuth: value => { authorized = value; }, setEpoch: value => { epoch = value; }, setClock: value => { clock = value; }, setSubs: value => { subs = value; } };
 }
@@ -225,6 +226,25 @@ test('review confirmation expires in the interface and requires a new checked pr
   assert.notEqual(content.children[4].textContent, '');
   actions[0].events.click(); confirm(view);
   assert.equal(actions[1].disabled, false);
+});
+
+test('preview expiry timer is cancelled when replaced, rerendered, cleared or unmounted', () => {
+  const view = fixture(), actions = view.root.children[0].children[3].children;
+  actions[0].events.click();
+  const first = view.scheduled[0];
+  actions[0].events.click();
+  const second = view.scheduled[1];
+  assert.equal(first.cancelled, true);
+  view.api.update();
+  assert.equal(second.cancelled, true);
+  view.root.children[0].children[3].children[0].events.click();
+  const third = view.scheduled[2];
+  view.root.children[0].children[3].children[3].events.click();
+  assert.equal(third.cancelled, true);
+  view.root.children[0].children[3].children[0].events.click();
+  const fourth = view.scheduled[3];
+  view.api.clear();
+  assert.equal(fourth.cancelled, true);
 });
 
 test('expiry returns focus to generation only when the focused control becomes disabled', () => {

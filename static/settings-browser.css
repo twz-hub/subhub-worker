@@ -682,6 +682,7 @@
 .settings-alert-overview button { white-space: normal; min-height: 44px; }
 
 @media (pointer: coarse) {
+  .settings-group > h3 button { min-height: 44px; }
   .settings-decision-preview summary, .settings-share-batch summary,
   .settings-alert-template summary { min-height: 44px; }
 }

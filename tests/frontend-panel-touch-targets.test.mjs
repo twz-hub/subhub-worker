@@ -57,6 +57,7 @@ test('coarse-pointer interactive panel controls meet the 44px target size', () =
     ['.import-templates summary', ['templates']],
     ['.template-share-registry summary', ['templates']],
     ['.template-transfer input::file-selector-button', ['templates']],
+    ['.settings-group > h3 button', ['settings']],
     ['.settings-decision-preview summary', ['settings']],
     ['.settings-share-batch summary', ['settings']],
     ['.settings-alert-template summary', ['settings']],
