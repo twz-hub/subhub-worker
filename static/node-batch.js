@@ -160,8 +160,7 @@
   async function transitionGroup(requestedRecord, direction) {
     if (busy) return false;
     const available = direction === 'undo' ? undoAvailable() : redoAvailable();
-    let source = direction === 'undo' ? undoStack : redoStack;
-    let destination = direction === 'undo' ? redoStack : undoStack;
+    const source = direction === 'undo' ? undoStack : redoStack;
     const record = requestedRecord || source.at(-1);
     if (!available || !source.includes(record)) {
       renderUndo();
@@ -176,14 +175,12 @@
         toast(text('恢复期限已过，未提交恢复操作。', 'Restore window expired. No restore was submitted.'), 'warn');
         return false;
       }
-      return source.includes(record);
+      return (direction === 'undo' ? undoStack : redoStack).includes(record);
     };
     const focused = undoButton && document.activeElement === undoButton;
     const historyFocused = historyButtons.get(record) === document.activeElement;
     const generation = ++busyGeneration;
     busy = true; busyEpoch = record.epoch; batchProgressValue = null; update();
-    source = direction === 'undo' ? undoStack : redoStack;
-    destination = direction === 'undo' ? redoStack : undoStack;
     try {
       const expectedGroup = direction === 'undo' ? record.after : record.before;
       const targetGroup = direction === 'undo' ? record.before : record.after;
@@ -214,6 +211,8 @@
       const result = await post('/api/nodes/batch-group', { ids: record.ids, group: targetGroup });
       if (!isAdmin() || record.epoch !== authEpoch) return false;
       const complete = result?.updated === record.ids.length;
+      const source = direction === 'undo' ? undoStack : redoStack;
+      const destination = direction === 'undo' ? redoStack : undoStack;
       if (complete && source.includes(record)) {
         source.splice(source.indexOf(record), 1);
         destination.push(record);

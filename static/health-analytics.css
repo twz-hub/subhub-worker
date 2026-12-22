@@ -112,7 +112,8 @@
 @media (min-width: 1000px) {
   .health-analytics-content > .health-analytics-grid:first-of-type { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-@media (max-width: 760px) {
+@media (max-width: 760px), (pointer: coarse) {
   .health-analytics-actions { justify-content: flex-start; }
   .health-analytics-period-label { flex-wrap: wrap; }
+  .health-analytics-action, .health-analytics-actions button, .health-analytics-actions select, .health-analytics-history-details > summary { min-height: 44px; }
 }

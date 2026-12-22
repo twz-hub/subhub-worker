@@ -68,6 +68,12 @@ test('recorded snapshots retain date controls and an equivalent text list', () =
   const buttons = descendants(view.root).filter(element => element.tag === 'button');
   assert.ok(buttons.some(element => element.attributes['aria-current'] === 'date'));
   assert.ok(buttons.filter(element => element.attributes['aria-pressed']).every(element => element.attributes['aria-label']));
+  const days = buttons.filter(element => element.attributes['aria-pressed']);
+  assert.deepEqual(days.filter(element => element.tabIndex === 0), days.filter(element => element.attributes['aria-pressed'] === 'true'));
+  assert.ok(days.filter(element => element.attributes['aria-pressed'] === 'false').every(element => element.tabIndex === -1));
+  days[0].handlers.click();
+  const updated = descendants(view.root).filter(element => element.attributes['aria-pressed']);
+  assert.deepEqual(updated.filter(element => element.tabIndex === 0), [updated[0]]);
 });
 
 test('month navigation is bounded and detached callbacks cannot alter new renders or sessions', () => {
@@ -95,6 +101,8 @@ test('calendar aligns dates to Monday weeks and provides bounded keyboard date n
   let prevented = 0;
   first.handlers.keydown({ key: 'ArrowDown', preventDefault() { prevented++; } });
   let selected = descendants(view.root).find(element => element.attributes['aria-pressed'] === 'true');
+  assert.deepEqual(descendants(view.root).filter(element => element.tabIndex === 0), [selected]);
+  assert.ok(descendants(view.root).filter(element => element.attributes['aria-pressed'] === 'false').every(element => element.tabIndex === -1));
   assert.ok(selected.attributes['aria-label'].startsWith(dayKey.slice(0, 8) + '08'));
   selected.handlers.keydown({ key: 'Home', preventDefault() { prevented++; } });
   selected = descendants(view.root).find(element => element.attributes['aria-pressed'] === 'true');

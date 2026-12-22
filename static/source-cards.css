@@ -674,3 +674,19 @@
   .source-card-group-select { flex: 1 1 100%; max-width: none; min-height: 44px; }
   .source-card-move { min-height: 44px; }
 }
+@media (pointer: coarse) {
+  .source-card-layout summary, .sub-source summary, .source-card-layout-select,
+  .source-card-group-title, .source-card-menu-trigger, .source-card-menu-item { min-height: 44px; }
+  .source-card-overview summary, .source-card-trend-report details > summary, .source-card-report-sharing > summary,
+  .source-card-preference-sync > summary, .source-card-share-registry > summary, .source-card-comparison-history > summary,
+  .source-card-anomaly-template-versions > summary, .source-card-share-registry-history > summary,
+  .source-card-filter-preset-share-bundle > summary, .source-card-share-filter-bundle > summary,
+  .source-card-share-activity-comparison > summary, .source-card-share-filter-breakdown > summary,
+  .source-card-coverage-comparison > summary { min-height: 44px; }
+  .source-card-trend-statistics summary, .source-card-template-backup-presets summary, .source-card-template-export-history summary,
+  .source-card-share-distribution summary, .source-card-reminder-segments summary, .source-card-template-export-history li label,
+  .source-card-preference-sync-actions .btn, .source-card-share-registry-controls .btn, .source-card-comparison-history-controls .btn,
+  .source-card-comparison-history-controls :is(input, select), .source-card-share-distribution li .btn,
+  .source-card-share-distribution-trend li .btn, .source-card-history-series-actions .btn, .source-card-history-management-actions .btn,
+  .source-card-pick, .source-card-group-select, .source-card-move { min-height: 44px; }
+}

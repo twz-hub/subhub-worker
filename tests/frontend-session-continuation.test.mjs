@@ -46,6 +46,7 @@ function fixture() {
   const requests = [], summaryRenders = [], tokenRenders = [], appliedRoles = [], effects = [];
   const actions = runInNewContext(`(() => {
     let authEpoch = 0, nodeLoadRequest = 0, subLoadRequest = 0, tokenLoadRequest = 0;
+    let subsLoaded = false, subPendingRequest = null;
     let cancelActiveModal = null, cancelImportPreview = null;
     ${section('async function api(path, opts) {', 'let setupRequired = false;')}
     function post(path, body) { return api(path, { method: 'POST', body: JSON.stringify(body) }); }
@@ -189,7 +190,7 @@ test('current administrator summaries succeed and concurrent callers share one r
   assert.deepEqual(await Promise.all([first, duplicate]), [true, true]);
   assert.equal(view.state.summary, payload);
   assert.equal(view.summaryRenders.length, 1);
-  assert.deepEqual(view.effects, ['poll']);
+  assert.deepEqual(view.effects, ['subs', 'poll']);
 });
 
 test('an old summary finally cannot release the new session summary request', async () => {

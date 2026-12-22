@@ -59,6 +59,25 @@ test('local analytics shares quality scores, renders accessible text and never r
   analytics.refresh(); assert.equal(requests, 0);
 });
 
+test('mobile analytics actions keep the full touch target height', () => {
+  assert.match(stylesheet, /@media\s*\(max-width:\s*760px\),\s*\(pointer:\s*coarse\)[\s\S]*?\.health-analytics-action,\s*\.health-analytics-actions button,\s*\.health-analytics-actions select,\s*\.health-analytics-history-details > summary\s*\{\s*min-height:\s*44px;/);
+});
+
+test('empty analytics disable re-running and the history selector until nodes exist', () => {
+  let nodes: any[] = [];
+  const { analytics, root } = fixture({ getNodes: () => nodes });
+  const button = find(root, node => node.tagName === 'button');
+  const select = find(root, node => node.tagName === 'select');
+  assert.equal(button?.disabled, true);
+  assert.equal(select?.disabled, true);
+  nodes = [healthy]; analytics.refresh();
+  assert.equal(button?.disabled, false);
+  assert.equal(select?.disabled, false);
+  nodes = []; analytics.refresh();
+  assert.equal(button?.disabled, true);
+  assert.equal(select?.disabled, true);
+});
+
 test('empty and all-unmeasured nodes show honest compact states without a fake trend', () => {
   const { analytics, root } = fixture({ getNodes: () => [] });
   assert.match(root.textContent, /当前列表没有节点/);

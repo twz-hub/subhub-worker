@@ -11,6 +11,7 @@
   let heading = null;
   let owner = null;
   let origin = null;
+  let copyOperation = 0;
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const english = () => globalThis.SubHubI18n?.getLang() === 'en';
@@ -102,6 +103,9 @@
   function close(restore = true) {
     if (!mask) return;
     const canRestore = restore && authorized() && owner === epoch();
+    copyOperation++;
+    copyButton.disabled = false;
+    copyButton.removeAttribute?.('aria-busy');
     owner = null;
     mask.hidden = true;
     content.replaceChildren();
@@ -189,14 +193,16 @@
     if (!authorized() || owner !== epoch() || !copyButton) return;
     const selected = selection();
     if (!selected.valid) return;
+    const operation = ++copyOperation;
+    const current = () => operation === copyOperation && authorized() && owner === epoch() && !mask.hidden;
     copyButton.disabled = true; copyButton.setAttribute('aria-busy', 'true');
     const value = selected.nodes.map(node => `${displayName(node.name) || copy('未命名节点', 'Unnamed node')}: ${Number.isFinite(node.latency_ms) ? node.latency_ms + ' ms' : copy('未知', 'Unknown')}`).join('\n');
     try {
       const write = dependencies.copyText || globalThis.navigator?.clipboard?.writeText?.bind(globalThis.navigator.clipboard);
       if (!write || await write(value) === false) throw new Error('clipboard_unavailable');
-      if (authorized() && owner === epoch()) status.textContent = copy('对比摘要已复制。', 'Comparison summary copied.');
-    } catch { if (authorized() && owner === epoch()) status.textContent = copy('复制未完成，请检查剪贴板权限。', 'Copy failed; check clipboard permission.'); }
-    finally { copyButton.disabled = false; copyButton.removeAttribute('aria-busy'); }
+      if (current()) status.textContent = copy('对比摘要已复制。', 'Comparison summary copied.');
+    } catch { if (current()) status.textContent = copy('复制未完成，请检查剪贴板权限。', 'Copy failed; check clipboard permission.'); }
+    finally { if (current()) { copyButton.disabled = false; copyButton.removeAttribute?.('aria-busy'); } }
   }
 
   function open() {

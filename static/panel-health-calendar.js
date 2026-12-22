@@ -66,21 +66,29 @@
     detail.setAttribute('role', 'status'); detail.setAttribute('aria-live', 'polite');
     const describe = day => day.date + text('：样本 ', ': samples ') + day.samples + text('，失败 ', ', failures ') + day.failures + text('，成功率 ', ', success rate ') + (day.successRate === null ? text('未知', 'unknown') : day.successRate + '%');
     const buttons = [];
+    const focusButton = button => {
+      for (const sibling of buttons) sibling.tabIndex = sibling === button ? 0 : -1;
+      button?.focus?.();
+    };
     for (const [index, day] of data.days.entries()) {
       const level = day.successRate === null ? 'unknown' : day.successRate === 100 ? 'good' : day.successRate >= 50 ? 'mixed' : 'poor';
       const button = create('button', day.date.slice(5), 'panel-health-calendar-day panel-health-calendar-' + level);
       button.type = 'button'; button.setAttribute('aria-label', describe(day)); button.setAttribute('aria-pressed', 'false');
+      button.tabIndex = buttons.length ? -1 : 0;
       const current = () => dependencies.authorized?.() === true && owner === dependencies.epoch?.() && render === generation;
       button.addEventListener('click', () => {
         if (!current()) return;
         for (const sibling of buttons) sibling.setAttribute('aria-pressed', String(sibling === button));
+        for (const sibling of buttons) sibling.tabIndex = sibling === button ? 0 : -1;
         detail.textContent = describe(day);
       });
       button.addEventListener('keydown', event => {
         if (!current()) return;
         const movement = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[event.key];
         if (movement === undefined) return;
-        event.preventDefault(); buttons[Math.max(0, Math.min(27, index + movement))]?.focus();
+        event.preventDefault();
+        const target = buttons[Math.max(0, Math.min(27, index + movement))];
+        if (target) focusButton(target);
       });
       buttons.push(button); grid.appendChild(button);
     }

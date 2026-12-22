@@ -4,6 +4,17 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const subscriptionAccess = readFileSync(new URL('../static/subscription-access.js', import.meta.url), 'utf8');
+const escapeHtml = (value: unknown) => String(value).replace(/[&<>"']/g,
+  character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]!));
+function overviewTraffic(element: (selector: string) => any) {
+  const start = subscriptionAccess.indexOf('  function renderTraffic(');
+  const end = subscriptionAccess.indexOf('  function current(', start);
+  assert.ok(start >= 0 && end > start);
+  return runInNewContext(subscriptionAccess.slice(start, end) + ';renderTraffic', {
+    deps: { $: element, esc: escapeHtml, iconHTML: () => '', getSession: () => ({ authenticated: true, admin: true }) },
+  });
+}
 function section(start: string, end: string) {
   const a = app.indexOf(start), b = app.indexOf(end, a);
   assert.ok(a >= 0 && b > a);
@@ -123,6 +134,9 @@ test('subscription expiration respects the timestamp boundary, including the las
   assert.match(trafficBar({ total: 1024, expire: (now + 86400000) / 1000 }), /剩 1 天/);
   for (const milliseconds of [0, -1000]) assert.match(trafficBar({ total: 1024, expire: (now + milliseconds) / 1000 }), /已到期/);
   assert.doesNotMatch(trafficBar({ total: 1024 }), /已到期|剩余|剩.*天/);
+  for (const expire of ['invalid', '1800000000', -1, true, {}, Infinity, 253402272000]) {
+    assert.doesNotMatch(trafficBar({ total: 1024, upload: 0, download: 0, expire }), /已到期|剩余|剩.*天|traffic-warn/);
+  }
 });
 
 test('partial subscription traffic never invents zero usage', () => {
@@ -134,6 +148,135 @@ test('partial subscription traffic never invents zero usage', () => {
   const measuredZero = trafficBar({ total: 1024, upload: 0, download: 0 });
   assert.match(measuredZero, /0 bytes \/ 1024 bytes · 0%/);
   assert.match(trafficBar({ total: 1024, upload: Number.MAX_SAFE_INTEGER, download: 1 }), /流量用量未知/);
+});
+
+test('overview traffic waits for current sources and does not trust stale summary counts', () => {
+  const box = { innerHTML: '' }, hint = { textContent: '' };
+  const draw = overviewTraffic(selector => selector === '#trafficList' ? box : hint);
+  const bar = runInNewContext(section('function trafficBar(t)', 'function renderSubs()') + ';trafficBar', {
+    esc: escapeHtml, fmtBytes: (value: number) => value + ' B',
+  });
+  const render = (loaded: boolean, subs: any[]) => draw(subs, loaded, false, bar);
+  render(false, []);
+  assert.match(box.innerHTML, /加载中/);
+  assert.doesNotMatch(box.innerHTML, /0 B|0%/);
+  const freshZero = [{ name: 'source', traffic: { total: 1024, upload: 0, download: 0 } }];
+  render(true, freshZero);
+  assert.match(hint.textContent, /1\/1/);
+  assert.match(box.innerHTML, /0 B \/ 1024 B · 0%/);
+  render(true, [{ name: 'source', traffic: { total: 1024, upload: 5 } }]);
+  assert.match(box.innerHTML, /流量用量未知/);
+  assert.doesNotMatch(box.innerHTML, /0 B \/ 1024 B · 0%/);
+  render(true, [{ name: '<img src=x onerror=alert(1)>', traffic: { total: 1024, upload: 0, download: 0 } }]);
+  assert.match(box.innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(box.innerHTML, /<img/);
+  render(true, []);
+  assert.match(box.innerHTML, /暂无订阅流量/);
+  assert.match(hint.textContent, /^0\/0$/);
+  render(true, [{ name: 'source' }]);
+  assert.match(box.innerHTML, /暂未上报流量信息/);
+  assert.match(hint.textContent, /^0\/1$/);
+  const bars: any[] = [];
+  const expire = Math.floor(Date.now() / 1000) + 86400;
+  draw([{ name: 'invalid', traffic: { total: 1024, upload: 0, download: 0, expire: '1' } },
+    { name: 'valid', traffic: { total: 1024, upload: 0, download: 0, expire } }], true, false,
+  (traffic: any) => { bars.push(traffic); return ''; });
+  assert.equal(bars[0].expire, expire);
+  assert.equal(bars[0].total, 2048);
+  assert.equal(bars[0].upload, 0);
+  const barCount = bars.length;
+  box.innerHTML = '';
+  draw([{ name: 'large-a', traffic: { total: Number.MAX_SAFE_INTEGER, upload: 0, download: 0 } },
+    { name: 'large-b', traffic: { total: 2, upload: 0, download: 0 } }], true, false,
+  (traffic: any) => { bars.push(traffic); return ''; });
+  assert.match(box.innerHTML, /large-a/);
+  assert.match(box.innerHTML, /large-b/);
+  assert.equal(bars.length, barCount + 2);
+  assert.equal(bars[barCount].total, Number.MAX_SAFE_INTEGER);
+  assert.equal(bars[barCount + 1].total, 2);
+});
+
+test('summary refresh never leaves stale overview traffic after source loading fails', async () => {
+  for (const summaryFails of [false, true]) for (const cachedSources of [[], [{ name: 'Old source', traffic: { total: 1024, upload: 0, download: 0 } }]]) {
+    const elements = new Map<string, any>();
+    const element = (selector: string) => {
+      if (!elements.has(selector)) elements.set(selector, { textContent: '', innerHTML: '', hidden: false });
+      return elements.get(selector);
+    };
+    const requests: Array<{ path: string; resolve: (value: any) => void; reject: (reason: Error) => void }> = [];
+    const state: any = { page: 'dashboard', me: { role: 'admin' }, subs: cachedSources, summary: summaryFails ? null : { traffic: {} }, runtime: null };
+    const code = section('let summaryRequest = null;', "$('#btnRefreshSummary')") +
+      section('function renderSummary(d)', 'function renderTraffic()') +
+      section('function renderTraffic()', 'function renderChips(d)') +
+      section('function trafficBar(t)', 'function renderSubs()') +
+      section('let subLoadRequest = 0;', "$('#btnRefreshSubs')") +
+      ';function renderSubs(){} ;({refreshSummary, loadSubs, get subsLoaded(){return subsLoaded}})';
+    const actions = runInNewContext(code, {
+      state, authEpoch: 0, summaryFetchedAt: 0,
+      $: element, $$: () => [], isAdmin: () => true,
+      api: (path: string) => new Promise((resolve, reject) => requests.push({ path, resolve, reject })),
+      renderRuntime() {}, renderChips() {}, renderDist() {}, ensureCheckPolling() {},
+      globalThis: {}, window: { SubHubSubscriptionAccess: { renderTraffic: overviewTraffic(element) } },
+      iconHTML: () => '', esc: escapeHtml, fmtBytes: (value: number) => value + ' B',
+    });
+    const refreshing = actions.refreshSummary();
+    assert.equal(requests[0].path, '/api/summary');
+    if (summaryFails) requests[0].reject(new Error('Synthetic summary failure'));
+    else requests[0].resolve({ total: 0, alive: 0, dead: 0, unknown: 0, countries: 0, tokens: 0,
+      subs: cachedSources.length, runtime: { checking: false }, traffic: {} });
+    await refreshing;
+    if (summaryFails) void actions.loadSubs();
+    assert.equal(requests[1].path, '/api/subs');
+    assert.match(element('#trafficList').innerHTML, /加载中/);
+    if (cachedSources.length) assert.doesNotMatch(element('#trafficList').innerHTML, /Old source/);
+    requests[1].reject(new Error('Synthetic source failure'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(element('#trafficList').innerHTML, /订阅来源读取失败，请刷新重试/);
+    assert.doesNotMatch(element('#trafficList').innerHTML, /Old source|0 B \/ 1024 B/);
+    const retry = actions.loadSubs();
+    assert.match(element('#trafficList').innerHTML, /加载中/);
+    requests[2].resolve({ subs: [{ name: 'Fresh source', traffic: { total: 1024, upload: 0, download: 0 } }] });
+    assert.equal(await retry, true);
+    assert.match(element('#trafficList').innerHTML, /Fresh source|0 B \/ 1024 B/);
+    assert.doesNotMatch(element('#trafficList').innerHTML, /加载中|读取失败|Old source/);
+  }
+});
+
+test('a pending summary never duplicates an existing or newer explicit source refresh', async () => {
+  for (const phase of ['newer', 'pending', 'completed']) {
+    const request = deferred(), sourceReads: unknown[] = [], renders: unknown[] = [];
+    const context = { authEpoch: 1, subLoadRequest: 1, subPendingRequest: phase === 'newer' ? null : 1, subsLoaded: false,
+      state: { page: 'import', summary: null, runtime: null }, isAdmin: () => true,
+      api: () => request.promise, loadSubs: (...args: unknown[]) => sourceReads.push(args),
+      renderSummary: (value: unknown) => renders.push(value), ensureCheckPolling() {},
+    };
+    const refresh = runInNewContext(section('let summaryRequest = null;', "$('#btnRefreshSummary')") + ';refreshSummary', context);
+    const refreshing = refresh();
+    if (phase === 'newer') context.subLoadRequest++;
+    if (phase === 'completed') { context.subPendingRequest = null; context.subsLoaded = true; }
+    const data = { runtime: { checking: false } };
+    request.resolve(data);
+    assert.equal(await refreshing, true);
+    assert.deepEqual(sourceReads, []);
+    assert.deepEqual(renders, [data]);
+  }
+});
+
+test('startup after summary failure preserves an existing source read or successful snapshot', async () => {
+  for (const phase of ['pending', 'loaded', 'missing', 'missing-after-stale-request']) {
+    const reads: unknown[] = [];
+    const subPendingRequest = phase === 'pending' ? 1 : null;
+    const context = { authEpoch: 1, subsLoaded: phase === 'loaded', subLoadRequest: 1,
+      subPendingRequest, state: { me: { role: 'admin' } },
+      applyTheme() {}, $$: () => [], loadMe: async () => true, goto() {}, pageFromLocation: () => 'import',
+      isAdmin: () => true, loadCountries: async () => {}, refreshSummary: async () => false,
+      loadSubs: () => reads.push('subs'), loadNodes() {}, loadTokens() {}, refreshPreview() {}, loadSettings() {},
+    };
+    if (phase === 'missing-after-stale-request') context.subLoadRequest++;
+    const init = runInNewContext(section('async function init() {', '\nwindow.SubHubSubscriptionAccess?.bind') + ';init', context);
+    await init();
+    assert.deepEqual(reads, phase.startsWith('missing') ? ['subs'] : []);
+  }
 });
 
 test('nested modal becomes interactive, traps focus and restores the underlying modal and opener', () => {

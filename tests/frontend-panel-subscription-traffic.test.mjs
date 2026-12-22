@@ -6,6 +6,7 @@ import { TextEncoder } from 'node:util';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-subscription-traffic.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/panel-subscription-traffic.css', import.meta.url), 'utf8');
 class Element {
   children = []; events = {}; attributes = {}; hidden = false; content = ''; style = {}; classes = new Set();
   classList = { add: value => this.classes.add(value) };
@@ -22,6 +23,11 @@ class Element {
   focus() { this.focused = true; }
   remove() {}
 }
+
+test('coarse-pointer subscription history actions keep 44px touch targets', () => {
+  assert.match(stylesheet, /@media\s*\(pointer:\s*coarse\)[\s\S]*?\.panel-subscription-traffic-history-actions button\s*\{\s*min-height:\s*44px;/);
+});
+
 function fixture(subs = [], options = {}) {
   const storage = options.storage || new Map();
   const localStorage = {

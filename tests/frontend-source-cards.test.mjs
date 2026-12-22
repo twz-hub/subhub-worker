@@ -6,6 +6,21 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/source-cards.js', import.meta.url), 'utf8');
 const stylesheet = readFileSync(new URL('../static/source-cards.css', import.meta.url), 'utf8');
+
+test('coarse-pointer source card actions and disclosures keep full touch targets', () => {
+  assert.match(stylesheet, /@media\s*\(pointer:\s*coarse\)[\s\S]*?\.source-card-trend-statistics summary[\s\S]*?\.source-card-pick,\s*\.source-card-group-select,\s*\.source-card-move\s*\{\s*min-height:\s*44px;/);
+  const coarse = stylesheet.slice(stylesheet.indexOf('@media (pointer: coarse)'));
+  for (const selector of ['.source-card-overview summary', '.source-card-trend-report details > summary',
+    '.source-card-report-sharing > summary', '.source-card-preference-sync > summary', '.source-card-share-registry > summary',
+    '.source-card-comparison-history > summary', '.source-card-anomaly-template-versions > summary',
+    '.source-card-share-registry-history > summary', '.source-card-filter-preset-share-bundle > summary',
+    '.source-card-share-filter-bundle > summary', '.source-card-share-activity-comparison > summary',
+    '.source-card-share-filter-breakdown > summary', '.source-card-coverage-comparison > summary']) {
+    const rule = coarse.split('}').find(block => block.slice(0, block.indexOf('{')).split(',').some(value => value.trim() === selector));
+    assert.ok(rule?.includes('min-height: 44px;'), selector);
+  }
+});
+
 class Element {
   constructor(tag = 'div') { this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null; this.attributes = {}; this.dataset = {}; this.style = {}; this.events = {}; this.validity = { badInput: false }; this.hidden = false; this.text = ''; this.classNames = new Set(); this.classList = { add: value => this.classNames.add(value), remove: value => this.classNames.delete(value), contains: value => this.classNames.has(value), toggle: (value, force) => force === undefined ? (this.classNames.has(value) ? this.classNames.delete(value) : this.classNames.add(value)) : (force ? this.classNames.add(value) : this.classNames.delete(value)) }; }
   set className(value) { this.classNames = new Set(String(value).split(/\s+/).filter(Boolean)); }
@@ -2301,6 +2316,7 @@ test('health anomaly templates load drafts, persist per account and protect cros
   const compareVersion = control('history-trend-anomaly-template-version-compare');
   const restoreVersion = control('history-trend-anomaly-template-version-restore');
   const versionPreview = control('history-trend-anomaly-template-version-preview');
+  assert.equal(versionPreview.tabIndex, -1, 'an unreviewed version hint is not a tab stop');
   versionName.value = '值班标准';
   versionName.dispatch('change');
   assert.equal(versionPicker.children.length, 2);
@@ -2310,6 +2326,8 @@ test('health anomaly templates load drafts, persist per account and protect cros
   assert.notEqual(versionPicker.value, '');
   assert.equal(compareVersion.disabled, false);
   compareVersion.click();
+  assert.equal(versionPreview.tabIndex, 0, 'a populated comparison becomes a tab stop');
+  assert.equal(fixture.view.document.activeElement, versionPreview, 'the comparison retains focus on its result');
   assert.match(versionPreview.textContent, /当前已无“值班标准”模板；恢复将重新创建/);
   assert.equal(restoreVersion.disabled, false);
   restoreVersion.click();

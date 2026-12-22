@@ -55,7 +55,8 @@ function fixture() {
     ${section('const sourceSyncFeedback = new Map();', "$('#subSourceList').addEventListener")}
     ${section("$('#subSourceList').addEventListener", '/* ---------------- 订阅生成 ---------------- */')}
     return { api, loadSubs, expire: showAuthMask,
-      get epoch() { return authEpoch; }, get busy() { return subActionBusy; } };
+      get epoch() { return authEpoch; }, get busy() { return subActionBusy; },
+      get loaded() { return subsLoaded; }, get failed() { return subsLoadFailed; } };
   })()`, {
     state, $: element,
     $$: (selector: string) => selector === '#subSourceList button, #btnRefreshSubs'
@@ -74,6 +75,7 @@ function fixture() {
     loadNodes: () => effects.push('nodes'), loadCountries: () => effects.push('countries'),
     refreshPreview: () => effects.push('preview'), refreshSummary: () => effects.push('summary'),
     renderSubs: () => renders.push(state.subs), toast: (message: string) => messages.push(message),
+    renderTraffic() {},
     setTimeout() {}, stopCheckPolling() {}, closeDetail() {}, closeDialogFocus() {},
     resetScheduleForm() {}, setNodeFilters() {}, clearSortedNodeCache() {}, applyRole() {}, renderAuthMode() {}, iconHTML: () => '',
   });
@@ -180,6 +182,54 @@ test('a current source edit posts its confirmed name and URL, then refreshes the
   view.requests[1].complete(response(200, { subs: [source('source-a')] }));
   await flush();
   assert.equal(view.renders.length, 1);
+});
+
+for (const action of ['editsub', 'delsub']) {
+  for (const replyBeforeCancel of [false, true]) {
+    test(`canceling ${action} resumes its invalidated source read (reply before cancel: ${replyBeforeCancel})`, async () => {
+      const view = fixture();
+      const reading = view.actions.loadSubs();
+      const acting = view.click(action);
+      if (replyBeforeCancel) {
+        view.requests[0].complete(response(200, { subs: [source('stale')] }));
+        assert.equal(await reading, false);
+      }
+      if (action === 'editsub') view.prompts[0].resolve(null);
+      else view.confirmations[0].resolve(false);
+      await acting;
+      assert.deepEqual(view.requests.map(request => request.path), ['/api/subs', '/api/subs']);
+      if (!replyBeforeCancel) {
+        view.requests[0].complete(response(200, { subs: [source('stale')] }));
+        assert.equal(await reading, false);
+      }
+      view.requests[1].complete(response(200, { subs: [source('fresh')] }));
+      await flush();
+      assert.equal(view.actions.loaded, true);
+      assert.equal(view.actions.failed, false);
+      assert.equal(view.state.subs[0].id, 'fresh');
+      assert.equal(view.renders.length, 1);
+    });
+  }
+}
+
+test('a read requested during a canceled source edit is resumed and reports a real read failure', async () => {
+  const view = fixture(), acting = view.click('editsub');
+  assert.equal(await view.actions.loadSubs(), false);
+  assert.equal(view.requests.length, 0);
+  view.prompts[0].resolve(null);
+  await acting;
+  assert.equal(view.requests.length, 1);
+  view.requests[0].complete(response(503, { error: 'Source read failed' }));
+  await flush();
+  assert.equal(view.actions.loaded, false);
+  assert.equal(view.actions.failed, true);
+});
+
+test('canceling a source edit without a pending read does not invent a refresh', async () => {
+  const view = fixture(), acting = view.click('editsub');
+  view.prompts[0].resolve(null);
+  await acting;
+  assert.equal(view.requests.length, 0);
 });
 
 test('an expired action does not block the next session from reading its saved sources', async () => {

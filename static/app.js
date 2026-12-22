@@ -828,10 +828,10 @@ $('#btnRegionBreakdown').addEventListener('click', () => {
 
 let summaryRequest = null;
 let summaryFetchedAt = 0;
-async function refreshSummary(showError) {
+async function refreshSummary(showError, refreshSources = true) {
   if (!isAdmin()) return false;
   if (summaryRequest && summaryRequest.epoch === authEpoch) return summaryRequest.promise;
-  const request = { epoch: authEpoch, promise: null };
+  const request = { epoch: authEpoch, sources: subLoadRequest, refreshSources: refreshSources && subPendingRequest !== subLoadRequest, promise: null };
   const current = () => request.epoch === authEpoch && isAdmin();
   request.promise = (async () => {
     try {
@@ -840,6 +840,7 @@ async function refreshSummary(showError) {
       state.summary = d;
       state.runtime = d.runtime;
       summaryFetchedAt = Date.now();
+      if (request.refreshSources && request.sources === subLoadRequest) loadSubs(false, subsLoaded);
       renderSummary(d);
       if (state.page === 'dashboard' && isAdmin()) globalThis.SubHubHealthAnalytics?.refresh();
       if (d.runtime.checking) ensureCheckPolling();
@@ -901,36 +902,15 @@ function renderSummary(d) {
   $('#dbTokens').textContent = d.tokens;
   renderRuntime(d.runtime);
   renderChips(d);
-  renderTraffic(d.traffic);
+  renderTraffic();
   renderDist();
   if (globalThis.SubHubPanelOffline) globalThis.SubHubPanelOffline.update(d);
   else void globalThis.SubHubPanelDeferredAssets?.ensure('offlinePanel');
   globalThis.SubHubPanelOnboarding?.update();
 }
 
-function renderTraffic(t) {
-  const box = $('#trafficList');
-  const hint = $('#trafficHint');
-  if (!t || !t.subs) {
-    hint.textContent = '0 个订阅源';
-    box.innerHTML = '<div class="empty-mini">暂无订阅流量' +
-      (isAdmin() ? '<button class="link-btn" data-goto="import">添加订阅源 ' + iconHTML('arrow-right', 'ic-xs') + '</button>' : '') + '</div>';
-    return;
-  }
-  if (!t.tracked) {
-    hint.textContent = '0/' + t.subs;
-    box.innerHTML = '<div class="empty-mini">订阅源暂未上报流量信息</div>';
-    return;
-  }
-  hint.textContent = t.tracked + '/' + t.subs + ' 已上报';
-  const rows = t.items.map(it =>
-    '<div class="tr-row"><span class="tr-name" title="' + esc(it.name) + '">' + esc(it.name) + '</span>' +
-    trafficBar({ upload: 0, download: it.used, total: it.total, expire: it.expire }) +
-    '</div>').join('');
-  box.innerHTML =
-    '<div class="tr-agg">' +
-    trafficBar({ upload: 0, download: t.used, total: t.total, expire: t.expire }) +
-    '</div>' + rows;
+function renderTraffic() {
+  window.SubHubSubscriptionAccess?.renderTraffic(state.subs, subsLoaded, subsLoadFailed, trafficBar);
 }
 
 function renderChips(d) {
@@ -2297,7 +2277,7 @@ async function previewImport(payload, origin) {
             if (skipped !== 0) msg += '，跳过重复 ' + (skipped === null ? '计数未提供' : skipped + ' 个');
             if ((r.group || grp) && r.added) msg += '，已归入分组「' + (r.group || grp) + '」';
             toast(msg, 'ok', 5000);
-            loadSubs(); loadCountries(); refreshSummary();
+            loadSubs(); loadCountries(); refreshSummary(false, false);
             finish(r);
             if (r.added > 0) showNodeResults('');
           } catch (err) {
@@ -2427,11 +2407,25 @@ $('#btnSample').addEventListener('click', loadSample);
 
 /* 订阅源列表 */
 let subLoadRequest = 0;
+let subPendingRequest = null;
 let subActionBusy = null;
+let deferredSubRefreshEpoch = null;
 let subsLoaded = false;
-async function loadSubs(showError) {
-  if (!isAdmin() || subActionBusy?.epoch === authEpoch) return false;
+let subsLoadFailed = false;
+function refreshSubsAfterAction() {
+  if (deferredSubRefreshEpoch !== authEpoch) return;
+  deferredSubRefreshEpoch = null;
+  loadSubs();
+}
+async function loadSubs(showError, overviewOnly = false) {
+  if (!isAdmin()) return false;
+  if (subActionBusy?.epoch === authEpoch) { deferredSubRefreshEpoch = authEpoch; return false; }
+  deferredSubRefreshEpoch = null;
+  subsLoaded = false;
+  subsLoadFailed = false;
+  renderTraffic();
   const requestId = ++subLoadRequest;
+  subPendingRequest = requestId;
   const epoch = authEpoch;
   const current = () => requestId === subLoadRequest && epoch === authEpoch && isAdmin() &&
     subActionBusy?.epoch !== epoch;
@@ -2440,15 +2434,19 @@ async function loadSubs(showError) {
     if (!current()) return false;
     state.subs = d.subs;
     subsLoaded = true;
+    renderTraffic();
+    if (overviewOnly) return true;
     if (state.page === 'dashboard') globalThis.SubHubPanelDashboardV2?.update();
     renderSubs();
     return true;
   } catch (e) {
     if (!current()) return false;
+    subsLoadFailed = true;
+    renderTraffic();
     if (!state.subs.length) $('#subSourceList').innerHTML = '<div class="empty-mini">订阅源加载失败</div>';
     if (showError) toast('加载订阅源失败：' + e.message, 'err');
     return false;
-  }
+  } finally { if (subPendingRequest === requestId) subPendingRequest = null; }
 }
 
 $('#btnRefreshSubs').addEventListener('click', async e => {
@@ -2479,13 +2477,14 @@ function trafficBar(t) {
     t.download >= 0 && Number.isSafeInteger(t.upload + t.download);
   const used = usageKnown ? t.upload + t.download : null;
   const pct = usageKnown ? Math.min(100, Math.round(used / t.total * 100)) : null;
+  const expiry = Number.isFinite(t.expire) && t.expire > 0 && t.expire <= 253402271999 ? t.expire : 0;
   let expire = '';
-  if (t.expire) {
-    const remaining = t.expire * 1000 - Date.now();
+  if (expiry) {
+    const remaining = expiry * 1000 - Date.now();
     const days = Math.floor(remaining / 86400000);
     expire = remaining <= 0 ? ' · 已到期' : days > 0 ? (' · 剩 ' + days + ' 天') : ' · 剩余不足一天';
   }
-  const warn = (usageKnown && pct >= 90) || (t.expire && t.expire * 1000 - Date.now() < 3 * 86400000);
+  const warn = (usageKnown && pct >= 90) || (expiry && expiry * 1000 - Date.now() < 3 * 86400000);
   return '<div class="traffic-wrap' + (warn ? ' traffic-warn' : '') + '">' +
     (usageKnown ? '<div class="traffic-bar"><i style="width:' + pct + '%"></i></div>' : '') +
     '<div class="traffic-text">' + (usageKnown ? fmtBytes(used) + ' / ' + fmtBytes(t.total) + ' · ' + pct + '%' : '流量用量未知 / ' + fmtBytes(t.total)) +
@@ -2559,6 +2558,7 @@ $('#subSourceList').addEventListener('click', async e => {
   const owner = { epoch: authEpoch };
   subActionBusy = owner;
   const current = () => subActionBusy === owner && owner.epoch === authEpoch && isAdmin();
+  if (subPendingRequest === subLoadRequest) deferredSubRefreshEpoch = authEpoch;
   subLoadRequest++;
   const buttons = $$('#subSourceList button, #btnRefreshSubs').filter(button => !button.disabled);
   buttons.forEach(button => { button.disabled = true; });
@@ -2608,7 +2608,8 @@ $('#subSourceList').addEventListener('click', async e => {
       buttons.forEach(button => { button.disabled = false; });
       subActionBusy = null;
       applyRemoteHttpPolicy();
-      if (changed) { loadSubs(true); refreshSummary(); }
+      if (changed) { loadSubs(true); refreshSummary(false, false); }
+      else refreshSubsAfterAction();
     }
   }
 });
@@ -3508,12 +3509,12 @@ async function init() {
   if (!isAdmin()) return;
   await loadCountries();
   if (epoch !== authEpoch) return;
-  await refreshSummary();
+  const summarized = await refreshSummary();
   if (epoch !== authEpoch) return;
+  if (!summarized && !subsLoaded && subPendingRequest !== subLoadRequest) loadSubs();
   loadNodes(true);
   if (state.me.role === 'admin') loadTokens();
   refreshPreview();
-  if (state.me.role === 'admin') loadSubs();
   if (state.me.role === 'admin') loadSettings();   // 设置接口仅管理员可读，普通用户跳过避免 403 toast
 }
 
@@ -3558,7 +3559,7 @@ globalThis.SubHubPanelOnboarding?.bind({
   goto: page => goto(page),
   onAction: action => {
     if (!isAdmin()) return;
-    if (action === 'refresh') { refreshSummary(); loadNodes(true); loadSubs(); }
+    if (action === 'refresh') { refreshSummary(); loadNodes(true); }
     else if (action === 'resetFilters') { setNodeFilters({ q: '', status: '', country: '' }); goto('nodes'); }
     else if (action === 'wizard') {
       goto('settings'); setSettingsCategory('data');
@@ -3656,7 +3657,7 @@ globalThis.SubHubPanelDeferredAssets?.register('performanceBudget', parent => {
 globalThis.SubHubPanelDeferredAssets?.register('subHealth', parent => {
   globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs,
     updateSource: (id, patch) => post('/api/subs/update', { id, ...patch }),
-    onBatchUpdated: async () => { await loadSubs(true); await refreshSummary(); } });
+    onBatchUpdated: async () => { await loadSubs(true); await refreshSummary(false, false); } });
   globalThis.SubHubPanelSubHealth?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('nodeTags', parent => {

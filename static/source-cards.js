@@ -14919,6 +14919,7 @@
         }
         healthAnomalyTemplateVersionPreview.replaceChildren(title, list);
       }
+      healthAnomalyTemplateVersionPreview.tabIndex = selectedVersion && healthAnomalyTemplateVersionCompared ? 0 : -1;
       const historyCount = versions.length;
       healthAnomalyTemplateVersionStatus.textContent = healthAnomalyTemplateVersionWriteBlocked
         ? '模板版本存档不可写；不会覆盖损坏或未知版本。'

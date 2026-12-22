@@ -182,7 +182,7 @@
     if (!controls) return;
     const renderOwner = owner;
     const report = analyze(Array.isArray(input) ? input : input?.nodes || nodes, Date.now(), days);
-    controls.content.replaceChildren(); controls.button.disabled = controls.select.disabled = false;
+    controls.content.replaceChildren(); controls.button.disabled = controls.select.disabled = !report.total;
     controls.status.textContent = `当前已加载列表 ${report.total} 个节点；历史窗口 ${days} 天、每节点最多 14 条有效 TCP 测活记录。评分与列表一致，不代表长期可用率或实际网速。`;
     if (!report.total) { controls.content.appendChild(element('p', 'health-analytics-empty', '当前列表没有节点。导入节点或调整节点筛选后，分析会随列表更新。')); return; }
     const metrics = element('div', 'health-analytics-metrics');

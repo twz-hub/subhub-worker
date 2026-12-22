@@ -347,7 +347,7 @@ test('dashboard reloads local scope on return and as pending node and source lis
     SubHubPanelDeferredAssets: { register(name, callback) { assert.equal(name, 'dashboardV2'); mount = callback; } },
     window: { scrollTo() {} }, location: {}, history: { pushState() {} }, URLSearchParams,
     $: () => ({}), $$: () => [], clearSortedNodeCache() {}, updateBatchBar() {}, refreshNodeFacets() {},
-    renderNodes() {}, renderSubs() {}, refreshSummary() {}, api: path => new Promise(resolve => requests.push({ path, resolve })) };
+    renderNodes() {}, renderSubs() {}, renderTraffic() {}, refreshSummary() {}, api: path => new Promise(resolve => requests.push({ path, resolve })) };
   const section = (start, end) => app.slice(app.indexOf(start), app.indexOf(end, app.indexOf(start)));
   runInNewContext([
     section('const VALID_PAGES', 'function navigateFromLocation('),

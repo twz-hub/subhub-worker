@@ -91,6 +91,7 @@
       const button = create('button', day + (count ? ' · ' + count : ''), 'btn btn-ghost'); button.type = 'button';
       button.setAttribute('aria-label', dayKey + ' · ' + (count ? count + text(' 条快照事件', ' snapshot events') : text('无记录快照', 'No recorded snapshot')));
       button.setAttribute('aria-pressed', String(dayKey === selectedDay));
+      button.tabIndex = dayKey === selectedDay ? 0 : -1;
       if (dayKey === data.today) button.setAttribute('aria-current', 'date');
       button.addEventListener('click', () => { if (current()) { selectedDay = dayKey; update(); body.querySelector?.('[aria-pressed="true"]')?.focus?.(); } });
       button.addEventListener('keydown', event => {

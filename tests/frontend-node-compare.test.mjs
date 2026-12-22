@@ -229,6 +229,31 @@ test('comparison update closes when an authorization epoch changes while open', 
   assert.doesNotMatch(view.mask.textContent, /Node one/);
 });
 
+for (const staleResult of [true, false]) {
+  test(`a late comparison copy (${staleResult}) cannot update or unlock a newly opened dialog`, async () => {
+    const view = fixture(), copies = [];
+    view.api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => view.nodes,
+      getSelected: () => ['one', 'two'], copyText: () => new Promise(resolve => copies.push(resolve)) });
+    view.api.open();
+    const copyButton = view.mask.children[0].children.find(item => item.text === '复制对比摘要');
+    const older = copyButton.events.click();
+    view.mask.events.keydown({ key: 'Escape', preventDefault() {} });
+    view.api.open();
+    assert.equal(copyButton.disabled, false);
+    const newer = copyButton.events.click();
+    const status = view.mask.children[0].children[2], before = status.textContent;
+    copies[0](staleResult);
+    await older;
+    assert.equal(status.textContent, before);
+    assert.equal(copyButton.disabled, true);
+    assert.equal(copyButton.attributes['aria-busy'], 'true');
+    copies[1](true);
+    await newer;
+    assert.match(status.textContent, /对比摘要已复制/);
+    assert.equal(copyButton.disabled, false);
+  });
+}
+
 test('radar text alternatives remain synchronized with plotted evidence', () => {
   const view = fixture();
   view.api.open();
