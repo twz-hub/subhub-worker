@@ -7767,6 +7767,82 @@ test('empty history previews stay outside Tab order and selected snapshots rejoi
   assert.equal(snapshot.tabIndex, -1);
 });
 
+test('health trend group selector recalculates across empty, single, many, clear and restore states', async () => {
+  const first = savedHealthEntry('状态一', '2026-12-10T00:00:00.000Z', [evaluatedHealthGroup]);
+  const second = savedHealthEntry('状态二', '2026-12-11T00:00:00.000Z', [
+    { ...evaluatedHealthGroup, group: '研发' },
+  ]);
+  const { view, storage, control, historyKey } = healthManagementFixture([]);
+  const group = control('history-trend-group');
+  const metric = control('history-trend-metric');
+  const minimum = control('history-trend-minimum-percent');
+  const exportJson = control('history-trend-export-json');
+  const reload = entries => {
+    storage.set(historyKey, JSON.stringify({ schema: 'subhub.group-health-comparison-history.v1', entries }));
+    control('comparison-history-archive-input').value = '{}';
+    control('comparison-history-archive-input').dispatch('input');
+    control('comparison-history-archive-preview').click();
+  };
+  const filters = ['window', 'sample-limit', 'period-window', 'metric', 'state-filter', 'minimum-percent', 'maximum-percent',
+    'from', 'to', 'template'];
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 0);
+  assert.equal(exportJson.disabled, true);
+  for (const kind of filters) assert.equal(control(`history-trend-${kind}`).disabled, true, kind);
+
+  reload([first]);
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 1);
+  assert.equal(group.value, '自动:运营');
+  for (const kind of filters) assert.equal(control(`history-trend-${kind}`).disabled, false, kind);
+  metric.value = 'coverage';
+  metric.dispatch('change');
+  minimum.value = '51';
+  minimum.dispatch('input');
+  assert.equal(control('history-trend-rows').children.length, 0);
+  assert.equal(exportJson.disabled, true);
+  minimum.value = '50';
+  minimum.dispatch('input');
+  assert.equal(exportJson.disabled, false);
+  exportJson.click();
+  const singleReport = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(singleReport.rows.length, 1);
+  assert.equal(singleReport.metric, 'coverage');
+  assert.deepEqual(singleReport.group, { name: '运营', type: '自动' });
+  assert.equal(singleReport.filters.minimum_percent, 50);
+
+  reload([first, second]);
+  assert.equal(group.disabled, false);
+  assert.equal(group.children.length, 2);
+  group.value = '自动:研发';
+  group.dispatch('change');
+  exportJson.click();
+  const selectedReport = JSON.parse(await view.files.at(-1).blob.text());
+  assert.deepEqual(selectedReport.group, { name: '研发', type: '自动' });
+  assert.equal(selectedReport.rows.length, 1);
+  control('comparison-history-list').value = second.name;
+  control('comparison-history-list').dispatch('change');
+  control('comparison-history-delete').click();
+  control('comparison-history-delete').click();
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 1);
+  assert.equal(group.value, '自动:运营');
+  assert.equal(exportJson.disabled, false);
+  control('comparison-history-clear').click();
+  control('comparison-history-clear').click();
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 0);
+  assert.equal(exportJson.disabled, true);
+  for (const kind of filters) assert.equal(control(`history-trend-${kind}`).disabled, true, kind);
+  const undo = control('comparison-history-manage-undo');
+  undo.click();
+  undo.click();
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 1);
+  assert.equal(exportJson.disabled, false);
+  for (const kind of filters) assert.equal(control(`history-trend-${kind}`).disabled, false, kind);
+});
+
 test('history review export packages selected snapshots, scope, group differences and unavailable reasons', async () => {
   const evaluated = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
     unknown_sources: 0, health_percent: percent });

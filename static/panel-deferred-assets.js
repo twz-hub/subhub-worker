@@ -2,6 +2,7 @@
 
 (() => {
   const definitions = Object.freeze({
+    panelSession: { script: 'panel-session' },
     userWorkspace: { mount: '', button: '', label: '个人工作区', script: 'user-workspace', style: 'user-workspace' },
     authRecovery: { script: 'auth-recovery', style: 'auth-recovery' },
     personalDownload: { mount: '', button: '', label: '个人订阅下载', script: 'personal-download', style: 'user-workspace' },
@@ -86,24 +87,44 @@
   function loadScript(record) {
     if (record.scriptLoaded) return Promise.resolve();
     if (record.scriptRequest) return record.scriptRequest;
-    record.scriptRequest = new Promise((resolve, reject) => {
+    let timeout = null, request;
+    request = new Promise((resolve, reject) => {
       const script = document.createElement('script');
       script.src = '/' + record.definition.script + '.js';
       script.async = true;
       script.dataset.panelDeferredAsset = record.name;
       script.onload = () => {
+        if (record.scriptRequest !== request) return;
+        if (timeout !== null) clearTimeout(timeout);
+        if (record.name === 'panelSession' && !window.SubHubSessionBoundary) {
+          script.remove();
+          record.scriptRequest = null;
+          reject(new Error('script_unavailable'));
+          return;
+        }
         record.scriptLoaded = true;
         record.scriptRequest = null;
         resolve();
       };
       script.onerror = () => {
+        if (record.scriptRequest !== request) return;
+        if (timeout !== null) clearTimeout(timeout);
         script.remove();
         record.scriptRequest = null;
         reject(new Error('script_unavailable'));
       };
       document.head.appendChild(script);
+      if (record.name === 'panelSession' && typeof setTimeout === 'function') {
+        timeout = setTimeout(() => {
+          if (record.scriptRequest !== request) return;
+          script.remove();
+          record.scriptRequest = null;
+          reject(new Error('script_timeout'));
+        }, 5000);
+      }
     });
-    return record.scriptRequest;
+    record.scriptRequest = request;
+    return request;
   }
 
   async function ensure(name) {
@@ -207,7 +228,7 @@
     try {
       if (record.definition.style) await loadStyle(record);
       await loadScript(record);
-      if (record.generation !== generation) return false;
+      if (record.generation !== generation || name === 'panelSession' && !window.SubHubSessionBoundary) return false;
       record.loaded = true;
       return true;
     } catch {

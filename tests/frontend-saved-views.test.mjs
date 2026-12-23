@@ -421,7 +421,8 @@ test('loading the authenticated subject preserves its stable ID before applying 
   const loadMe = runInNewContext('(() => { ' + app.slice(start, end) + '; return loadMe; })()', {
     state, authEpoch: 0, api: async () => ({ id: 'admin-stable-id', authenticated: true, username: 'admin-name', role: 'admin', protected: true }),
     applyRole: () => applied.push(state.me.id),
-    SubHubAuth: { ready: () => true },
+    SubHubSessionBoundary: { check: () => true },
+    SubHubAuth: { ready: () => true, failed() {} },
   });
   assert.equal(await loadMe(), true);
   assert.equal(state.me.id, 'admin-stable-id');

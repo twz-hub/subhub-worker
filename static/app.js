@@ -57,7 +57,6 @@ async function api(path, opts) {
   try {
     resp = await fetch(path, {
       ...(opts || {}),
-      // 30s 兜底防永久假死；调用方显式传入 signal 时不覆盖
       signal: (opts && opts.signal) || AbortSignal.timeout(30000),
     });
   } catch (e) {
@@ -68,7 +67,6 @@ async function api(path, opts) {
   try { data = await resp.json(); } catch (e) { }
   if (epoch !== authEpoch) throw new Error('登录状态已变更，请重试');
   if (data === null || typeof data !== 'object') {
-    // 200 但非 JSON：绝不能当作成功继续传播 undefined
     throw new Error(resp.ok ? '响应格式异常 (' + resp.status + ')'
       : '请求失败 (' + resp.status + ')');
   }
@@ -259,6 +257,8 @@ async function tryLogin() {
   $('#authModeRegister').disabled = true;
   btnBusy(loginButton, true, '正在验证…');
   try {
+    if (!registering && !globalThis.SubHubSessionBoundary && await globalThis.SubHubPanelDeferredAssets?.loadAsset?.('panelSession') !== true) throw new Error();
+    if (epoch !== authEpoch) return;
     const r = await fetch(setupRequired ? '/api/setup' : (registering ? '/api/register' : '/api/login'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -525,10 +525,13 @@ async function copyText(text, btn) {
   if (feedback && !feedback.busy) resetButtonFeedback(btn, feedback);
   const request = feedback ? ++feedback.request : 0;
   const epoch = typeof authEpoch === 'number' ? authEpoch : null;
+  const boundary = globalThis.SubHubSessionBoundary;
+  const boundaryOwner = boundary?.token?.();
   const current = () => (!feedback || feedback.request === request && !feedback.busy && btn.isConnected !== false) &&
-    (epoch === null || epoch === authEpoch);
+    (epoch === null || epoch === authEpoch) && (!boundary || boundary.check(boundaryOwner));
   let copied = false;
   try {
+    if (!current()) return false;
     await navigator.clipboard.writeText(text);
     copied = true;
   } catch (e) {
@@ -539,7 +542,7 @@ async function copyText(text, btn) {
       ta.value = text;
       document.body.appendChild(ta);
       ta.select();
-      copied = document.execCommand('copy') === true;
+      if (current()) copied = document.execCommand('copy') === true;
     } catch (fallbackError) {
       copied = false;
     } finally {
@@ -3285,10 +3288,15 @@ document.addEventListener('visibilitychange', () => {
 });
 
 
-function isAdmin() { return state.me.authenticated && state.me.role === 'admin'; }
+function isAdmin() { return state.me.authenticated && globalThis.SubHubSessionBoundary?.check() !== false && state.me.role === 'admin'; }
 
 async function loadMe() {
   const epoch = authEpoch;
+  if (!globalThis.SubHubSessionBoundary && await globalThis.SubHubPanelDeferredAssets?.loadAsset?.('panelSession') !== true) {
+    globalThis.SubHubAuth?.failed(new Error('会话检查未完成'));
+    return false;
+  }
+  if (epoch !== authEpoch) return false;
   const data = await api('/api/me').catch(error => epoch === authEpoch && globalThis.SubHubAuth?.failed(error));
   if (epoch !== authEpoch || !data) return false;
   state.me = { id: typeof data.id === 'string' ? data.id : '', authenticated: !!data.authenticated, username: data.username || '',

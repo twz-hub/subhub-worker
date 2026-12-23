@@ -42,7 +42,7 @@ class Element {
   click() { return this.onclick?.() ?? this.events.click?.(); }
 }
 
-function fixture({ failOnce = false, failResource = null, manualResourceLoading = false } = {}) {
+function fixture({ failOnce = false, failResource = null, manualResourceLoading = false, setTimeout = globalThis.setTimeout, clearTimeout = globalThis.clearTimeout } = {}) {
   const document = { head: new Element(), body: new Element(), documentElement: new Element(), activeElement: null, elements: new Map(), resources: [], failOnce, failResource };
   document.head.ownerDocument = document;
   document.body.ownerDocument = document;
@@ -110,12 +110,15 @@ function fixture({ failOnce = false, failResource = null, manualResourceLoading 
     const fail = document.failOnce || document.failResource === resource;
     document.failOnce = false;
     if (document.failResource === resource) document.failResource = null;
-    if (!manualResourceLoading) queueMicrotask(() => fail ? child.onerror?.() : child.onload?.());
+    if (!manualResourceLoading) queueMicrotask(() => {
+      if (!fail && child.src === '/panel-session.js') window.SubHubSessionBoundary = {};
+      fail ? child.onerror?.() : child.onload?.();
+    });
     return child;
   };
   const window = {};
-  runInNewContext(loader, { window, document });
-  return { api: window.SubHubPanelDeferredAssets, document };
+  runInNewContext(loader, { window, document, setTimeout, clearTimeout });
+  return { api: window.SubHubPanelDeferredAssets, document, window };
 }
 
 test('new feature assets are absent from eager HTML and exposed as accessible explicit actions', () => {
@@ -152,6 +155,61 @@ test('saved node views load without styles only when entering the node workspace
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/node-saved-views.js']);
   assert.deepEqual(ready, ['nodeSavedViews']);
   assert.equal(view.document.getElementById('retrySavedNodeViews').hidden, true);
+});
+
+test('panel session script timeouts clear the pending request and allow a bounded retry', async () => {
+  const timers = [];
+  const view = fixture({ manualResourceLoading: true,
+    setTimeout(callback, delay) { timers.push({ callback, delay }); return timers.length; }, clearTimeout() {} });
+  const first = view.api.loadAsset('panelSession');
+  assert.equal(view.document.resources.length, 1);
+  assert.equal(view.document.resources[0].src, '/panel-session.js');
+  assert.equal(timers[0].delay, 5000);
+  timers[0].callback();
+  assert.equal(await first, false);
+  assert.equal(view.document.resources[0].isConnected, false);
+
+  const retry = view.api.loadAsset('panelSession');
+  assert.equal(view.document.resources.length, 2);
+  view.window.SubHubSessionBoundary = {};
+  view.document.resources[1].onload();
+  assert.equal(await retry, true);
+});
+
+test('late events from a timed-out session script cannot settle or disarm its retry', async () => {
+  for (const event of ['onload', 'onerror']) {
+    const timers = [];
+    const view = fixture({ manualResourceLoading: true,
+      setTimeout(callback) { timers.push(callback); return timers.length; }, clearTimeout() {} });
+    const first = view.api.loadAsset('panelSession');
+    const stale = view.document.resources[0];
+    timers[0]();
+    assert.equal(await first, false, event);
+    const retry = view.api.loadAsset('panelSession');
+    stale[event]();
+    timers[1]();
+    assert.equal(await retry, false, event);
+    assert.equal(view.document.resources[1].isConnected, false, event);
+    const next = view.api.loadAsset('panelSession');
+    assert.equal(view.document.resources.length, 3, event);
+    view.window.SubHubSessionBoundary = {};
+    view.document.resources[2].onload();
+    assert.equal(await next, true, event);
+  }
+});
+
+test('a completed script without a session boundary is a retryable loading failure', async () => {
+  const view = fixture({ manualResourceLoading: true });
+  const failed = view.api.loadAsset('panelSession');
+  view.document.resources[0].onload();
+  assert.equal(await failed, false);
+  assert.equal(view.document.resources[0].isConnected, false);
+
+  const retry = view.api.loadAsset('panelSession');
+  assert.equal(view.document.resources.length, 2);
+  view.window.SubHubSessionBoundary = {};
+  view.document.resources[1].onload();
+  assert.equal(await retry, true);
 });
 
 test('failed node-view loading offers an accessible in-place retry without leaving the node page', async () => {

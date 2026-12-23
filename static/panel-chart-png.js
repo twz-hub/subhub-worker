@@ -185,13 +185,23 @@
       const items = charts(), index = Number(select.value), item = items[index];
       if (!item) return;
       const owner = epoch(), run = ++generation;
+      const transferFocus = document.activeElement === button;
       busy = button.disabled = true;
       status.textContent = text('正在生成 PNG…', 'Generating PNG…');
       let result = false;
       try { result = await (typeof dependencies.download === 'function' ? dependencies.download(item.svg, safeFilename(item.filename)) : download(item.svg, item.filename)); } catch {}
       if (run !== generation || owner !== epoch() || !authorized()) return;
+      const restoreFocus = transferFocus && document.hidden !== true && document.visibilityState !== 'hidden' && !root.hidden &&
+        root.isConnected !== false && !root.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+        (typeof root.getClientRects !== 'function' || root.getClientRects().length > 0);
       busy = false;
       if (update().length) status.textContent = result ? text('PNG 已下载。', 'PNG downloaded.') : text('无法导出 PNG；浏览器可能不支持画布下载，请重试或截图保存。', 'PNG export failed; the browser may not support canvas download. Retry or save a screenshot.');
+      const active = document.activeElement;
+      if (restoreFocus && (!active || active === document.body || active === document.documentElement || active.isConnected === false)) {
+        const target = button.hidden || button.disabled ? root.children[0] : button;
+        if (target && !target.hidden && !target.disabled && target.isConnected !== false && !target.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+            (typeof target.getClientRects !== 'function' || target.getClientRects().length > 0)) target.focus?.({ preventScroll: true });
+      }
     });
     update(); return root;
   }

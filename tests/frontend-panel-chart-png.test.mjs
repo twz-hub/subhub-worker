@@ -3,7 +3,22 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
-class Element { constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.attributes = {}; this.textContent = ''; this.hidden = false; this.disabled = false; this.parentNode = null; } append(...items) { items.forEach(item => { item.parentNode = this; this.children.push(item); }); } appendChild(item) { item.parentNode = this; this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } addEventListener(name, fn) { this.events[name] = fn; } setAttribute(name, value) { this.attributes[name] = String(value); } click() { return this.events.click?.(); } remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); } }
+class Element {
+  constructor(tag, documentRef) { this.tag = tag; this.ownerDocument = documentRef; this.children = []; this.events = {}; this.attributes = {}; this.textContent = ''; this.hidden = false; this.parentNode = null; }
+  get disabled() { return this._disabled === true; }
+  set disabled(value) { this._disabled = Boolean(value); if (this._disabled && this.ownerDocument?.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body; }
+  get isConnected() { return this === this.ownerDocument?.documentElement || this.parentNode?.isConnected === true; }
+  append(...items) { items.forEach(item => { item.parentNode = this; this.children.push(item); }); }
+  appendChild(item) { this.append(item); return item; }
+  replaceChildren(...items) { this.children.forEach(item => { item.parentNode = null; }); this.children = []; this.append(...items); }
+  addEventListener(name, callback) { this.events[name] = callback; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  closest() { return this.hidden || this.inert || this.attributes['aria-hidden'] === 'true' ? this : this.parentNode?.closest() || null; }
+  getClientRects() { return this.isConnected && !this.closest() && this.rendered !== false && (!this.parentNode || this.parentNode.getClientRects().length) ? [{}] : []; }
+  focus() { this.focusCalls = (this.focusCalls || 0) + 1; if (!this.disabled && this.getClientRects().length) this.ownerDocument.activeElement = this; }
+  click() { return this.events.click?.(); }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; }
+}
 const findButton = node => {
   if (!node) return null;
   if (node.tag === 'button') return node;
@@ -15,11 +30,17 @@ const findButton = node => {
 };
 function fixture(options = {}) {
   const urls = [], revoked = [], downloads = [], observers = [];
-  const chartMounts = new Map(['#healthAnalyticsMount', '#healthTrendsMount'].map(selector => [selector, new Element('div')]));
+  const chartMounts = new Map();
   const document = {
+    visibilityState: 'visible',
     querySelector(selector) { return chartMounts.get(selector) || chartMounts.get(selector.replace(/ svg$/, ''))?.svg || null; },
-    createElement(tag) { if (tag === 'canvas') return Object.assign(new Element(tag), { getContext: () => options.noContext ? null : ({ fillRect() {}, drawImage() { if (options.drawError) throw new Error('tainted'); } }), toBlob(callback) { if (options.blobError) throw new Error('encoding'); callback(options.nullBlob ? null : { type: 'image/png' }); } }); if (tag === 'a') return Object.assign(new Element(tag), { click() { if (options.clickError) throw new Error('download'); downloads.push(this.download); } }); return new Element(tag); },
+    createElement(tag) { if (tag === 'canvas') return Object.assign(new Element(tag, document), { getContext: () => options.noContext ? null : ({ fillRect() {}, drawImage() { if (options.drawError) throw new Error('tainted'); } }), toBlob(callback) { if (options.blobError) throw new Error('encoding'); callback(options.nullBlob ? null : { type: 'image/png' }); } }); if (tag === 'a') return Object.assign(new Element(tag, document), { click() { if (options.clickError) throw new Error('download'); downloads.push(this.download); } }); return new Element(tag, document); },
   };
+  document.documentElement = document.createElement('html');
+  document.body = document.createElement('body');
+  document.documentElement.appendChild(document.body);
+  document.activeElement = document.body;
+  for (const selector of ['#healthAnalyticsMount', '#healthTrendsMount']) chartMounts.set(selector, document.createElement('div'));
   class FakeMutationObserver {
     constructor(callback) { this.callback = callback; this.targets = []; this.disconnected = false; observers.push(this); }
     observe(target, settings) { this.targets.push({ target, settings }); }
@@ -84,22 +105,10 @@ test('chart selection restores only lost focus to an available target as chart o
   const view = fixture(); let charts = [{ svg }, { svg, label: '趋势' }];
   view.api.bind({ authorized: () => true, epoch: () => 1, getCharts: () => charts });
   const parent = view.document.createElement('main'), root = view.api.mount(parent);
+  view.document.body.appendChild(parent);
   const heading = root.children[0], select = root.children[1].children[0].children[0], button = findButton(root);
   const outside = view.document.createElement('button');
-  view.document.body = view.document.createElement('body');
-  view.document.documentElement = view.document.createElement('html');
-  root.closest = () => parent.hidden ? parent : null;
-  for (const control of [heading, button, outside]) control.focus = () => {
-    if (!control.disabled) view.document.activeElement = control;
-  };
-  let disabled = select.disabled;
-  Object.defineProperty(select, 'disabled', {
-    get: () => disabled,
-    set(value) {
-      disabled = value;
-      if (value && view.document.activeElement === select) view.document.activeElement = view.document.body;
-    },
-  });
+  view.document.body.appendChild(outside);
   view.document.activeElement = select;
   charts = [{ svg }]; view.api.update();
   assert.equal(select.disabled, true);
@@ -120,6 +129,83 @@ test('chart selection restores only lost focus to an available target as chart o
   parent.hidden = true;
   charts = [{ svg }]; view.api.update();
   assert.equal(view.document.activeElement, view.document.body);
+});
+test('PNG export restores its keyboard action after successful or failed downloads release disabled focus', async () => {
+  for (const outcome of ['success', 'false', 'reject']) for (const destination of ['body', 'root', 'detached']) {
+    const view = fixture(); let resolveDownload, rejectDownload;
+    const download = new Promise((resolve, reject) => { resolveDownload = resolve; rejectDownload = reject; });
+    view.api.bind({ authorized: () => true, epoch: () => 1, getCharts: () => [{ svg }], download: () => download });
+    const parent = view.document.createElement('main'), root = view.api.mount(parent), button = findButton(root);
+    view.document.body.appendChild(parent);
+    button.focus();
+    const pending = button.click();
+    const context = `${outcome}/${destination}`;
+    assert.equal(button.disabled, true, context);
+    assert.equal(view.document.activeElement === view.document.body, true, context);
+    view.document.activeElement = destination === 'root' ? view.document.documentElement : destination === 'detached' ? view.document.createElement('input') : view.document.body;
+    if (outcome === 'reject') rejectDownload(new Error('cancelled'));
+    else resolveDownload(outcome === 'success');
+    await pending;
+    assert.equal(button.disabled, false, context);
+    assert.equal(view.document.activeElement === button, true, context);
+    assert.equal(button.focusCalls, 2, context);
+    assert.match(root.children[1].children[2].textContent, outcome === 'success' ? /PNG 已下载/ : /无法导出 PNG/);
+  }
+});
+test('PNG export moves released keyboard focus to its heading when every chart disappears', async () => {
+  for (const outcome of ['success', 'false', 'reject']) {
+    const view = fixture(); let charts = [{ svg }], resolveDownload, rejectDownload;
+    const download = new Promise((resolve, reject) => { resolveDownload = resolve; rejectDownload = reject; });
+    view.api.bind({ authorized: () => true, epoch: () => 1, getCharts: () => charts, download: () => download });
+    const parent = view.document.createElement('main'), root = view.api.mount(parent), button = findButton(root);
+    view.document.body.appendChild(parent);
+    button.focus();
+    const pending = button.click();
+    charts = []; view.api.update();
+    if (outcome === 'reject') rejectDownload(new Error('cancelled'));
+    else resolveDownload(outcome === 'success');
+    await pending;
+    assert.equal(button.disabled, true, outcome);
+    assert.equal(button.hidden, true, outcome);
+    assert.equal(view.document.activeElement === root.children[0], true, outcome);
+    assert.match(root.children[1].children[2].textContent, /当前没有可导出的图表/);
+  }
+});
+test('PNG export completions do not steal external focus or revive hidden and cancelled sessions', async () => {
+  const scenarios = ['external', 'unfocused', 'retained', 'hidden-root', 'hidden-parent', 'inert', 'aria-hidden', 'css-hidden', 'hidden-page', 'disconnected', 'clear', 'clear-update', 'remount', 'new-session', 'authorization-loss'];
+  for (const outcome of ['success', 'false', 'reject']) for (const scenario of scenarios) {
+    const view = fixture(); let authorized = true, epoch = 1, resolveDownload, rejectDownload;
+    const download = new Promise((resolve, reject) => { resolveDownload = resolve; rejectDownload = reject; });
+    view.api.bind({ authorized: () => authorized, epoch: () => epoch, getCharts: () => [{ svg }], download: () => download });
+    const parent = view.document.createElement('main'), root = view.api.mount(parent), button = findButton(root);
+    view.document.body.appendChild(parent);
+    if (scenario !== 'unfocused') button.focus();
+    const pending = button.click(), focusCalls = button.focusCalls || 0;
+    if (scenario === 'external') {
+      const outside = view.document.createElement('input'); view.document.body.appendChild(outside); outside.focus();
+    } else if (scenario === 'retained') view.document.activeElement = button;
+    else if (scenario === 'hidden-root') root.hidden = true;
+    else if (scenario === 'hidden-parent') parent.hidden = true;
+    else if (scenario === 'inert') parent.inert = true;
+    else if (scenario === 'aria-hidden') parent.setAttribute('aria-hidden', 'true');
+    else if (scenario === 'css-hidden') parent.rendered = false;
+    else if (scenario === 'hidden-page') view.document.visibilityState = 'hidden';
+    else if (scenario === 'disconnected') parent.remove();
+    else if (scenario === 'clear') view.api.clear();
+    else if (scenario === 'clear-update') { view.api.clear(); view.api.update(); }
+    else if (scenario === 'remount') view.api.mount(parent);
+    else if (scenario === 'new-session') epoch++;
+    else if (scenario === 'authorization-loss') authorized = false;
+    const active = view.document.activeElement;
+    if (outcome === 'reject') rejectDownload(new Error('cancelled'));
+    else resolveDownload(outcome === 'success');
+    await pending;
+    const context = `${outcome}/${scenario}`;
+    assert.equal(view.document.activeElement === active, true, context);
+    assert.equal(button.focusCalls || 0, focusCalls, context);
+    if (['clear', 'remount', 'new-session', 'authorization-loss'].includes(scenario)) assert.equal(button.disabled, true, context);
+    if (scenario === 'remount') assert.equal(findButton(parent.children[0]).disabled, false, context);
+  }
 });
 test('existing chart mounts automatically refresh an initially empty export list without observing the export panel', () => {
   const view = fixture({ observe: true });

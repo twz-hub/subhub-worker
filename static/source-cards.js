@@ -15595,7 +15595,8 @@
         return option;
       }));
       healthGroup.value = groups.has(chosen) ? chosen : groups.keys().next().value || '';
-      healthGroup.disabled = healthWindow.disabled = healthSampleLimit.disabled = healthPeriodWindow.disabled = healthMetric.disabled =
+      healthGroup.disabled = groups.size < 2;
+      healthWindow.disabled = healthSampleLimit.disabled = healthPeriodWindow.disabled = healthMetric.disabled =
         healthStateFilter.disabled = healthMinimum.disabled = healthMaximum.disabled = healthFrom.disabled = healthTo.disabled =
         healthTemplate.disabled = !groups.size;
       const filters = healthTrendFilters();

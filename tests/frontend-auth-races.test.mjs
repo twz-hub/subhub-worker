@@ -59,6 +59,7 @@ function fixture(fetcher) {
       get epoch() { return authEpoch; }, get authMaskCalls() { return authMaskCalls; } };
   })()`, {
     state, handlers, $: element, fetch: fetcher, AbortSignal, stopCheckPolling() {}, location: { reload() {} },
+    SubHubSessionBoundary: { beginLogin: () => 'session', complete: owner => owner + '-next', check: () => true, capture: () => 'session', changesCookie: () => false },
     btnBusy(button, busy) { button.disabled = busy; }, setAuthPasswordVisible() {}, renderAuthMode() {},
     closeDialogFocus(mask) { mask.hidden = true; },
     toast() {}, init: async () => { initCalls++; state.me.authenticated = true; },

@@ -30,7 +30,7 @@ function fixture() {
     ${app.slice(start, end)}
     return { showAuthMask, switchAuthMode, tryLogin };
   })()`, {
-    state, $: element, window: {}, document, AbortSignal,
+    state, $: element, window: {}, document, AbortSignal, SubHubSessionBoundary: {},
     setTimeout() {}, stopCheckPolling() {}, closeDetail() {},
     clearSortedNodeCache() {},
     closeDialogFocus(mask) { mask.hidden = true; mask.dialogCleanup?.(); },

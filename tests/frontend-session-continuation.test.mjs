@@ -60,7 +60,7 @@ function fixture() {
     return { api, refreshSummary, loadMe, loadTokens, loadSample, init, expire: showAuthMask,
       get epoch() { return authEpoch; } };
   })()`, {
-    state, $: element, $$: () => [], window: {}, AbortSignal, SubHubAuth: { ready: () => true, unauthenticated() {} },
+    state, $: element, $$: () => [], window: {}, AbortSignal, SubHubSessionBoundary: { check: () => true }, SubHubAuth: { ready: () => true, unauthenticated() {}, failed() {} },
     fetch: path => new Promise(complete => requests.push({ path, complete })),
     setTimeout() {}, stopCheckPolling() {}, closeDetail() {}, closeDialogFocus() {},
     resetScheduleForm() {}, btnBusy() {}, setNodeFilters() {}, renderAuthMode() {}, clearSortedNodeCache() {},

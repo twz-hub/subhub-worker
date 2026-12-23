@@ -37,7 +37,33 @@ function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000,
     addEventListener(type, handler) { listeners.set(type, handler); },
     removeEventListener(type) { listeners.delete(type); },
   };
-  const context = { document, window: browser, navigator: { onLine: online }, setTimeout, clearTimeout, Date: { now }, SubHubPanelDeferredAssets: deferredAssets,
+  const storage = new Map();
+  const localStorage = { getItem: key => storage.has(key) ? storage.get(key) : null, setItem: (key, value) => storage.set(key, String(value)), removeItem: key => storage.delete(key) };
+  let sessionRequest = null;
+  const schedule = setTimeout || globalThis.setTimeout;
+  const cancel = clearTimeout || globalThis.clearTimeout;
+  const sessionBoundary = {
+    check: () => true,
+    ready() {
+      if (sessionRequest) return sessionRequest;
+      sessionRequest = new Promise(resolve => {
+        const script = document.createElement('script');
+        script.src = '/mobile-ux.js';
+        let timer;
+        const finish = () => {
+          if (timer !== undefined) cancel(timer);
+          resolve(true);
+        };
+        script.onload = finish;
+        script.onerror = finish;
+        if (typeof schedule === 'function') timer = schedule(finish, 5000);
+        document.head.appendChild(script);
+      });
+      return sessionRequest;
+    },
+  };
+  const context = { document, window: browser, navigator: { onLine: online }, localStorage, setTimeout, clearTimeout, Date: { now }, SubHubPanelDeferredAssets: deferredAssets,
+    SubHubSessionBoundary: sessionBoundary,
     SubHubPanelApp: { init: onRetry } };
   if (installReadiness) runInNewContext(readinessSource, context);
   const controller = context.SubHubAuth;
@@ -47,17 +73,20 @@ function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000,
 function appFixture(response, { installReadiness = true, installFallback = false, deferredAssets } = {}) {
   let appActions;
   const view = readinessFixture({ onRetry: () => appActions?.init(), installReadiness, deferredAssets });
+  const panelAssets = deferredAssets ? { ...deferredAssets, loadAsset: deferredAssets.loadAsset || (async () => true) } : { loadAsset: async () => true };
   const authMask = { hidden: true };
   const state = { me: { id: '', authenticated: false, username: '', role: 'user' } };
   const controls = new Map([['#authMask', authMask]]);
   const context = {
-    state, document: view.document, SubHubAuth: view.controller, SubHubPanelDeferredAssets: deferredAssets,
+    state, document: view.document, SubHubAuth: view.controller, SubHubPanelDeferredAssets: panelAssets,
+    SubHubSessionBoundary: view.context.SubHubSessionBoundary,
+    SubHubPanelSession: { ready: async () => true },
     $: selector => controls.get(selector) || { hidden: false },
     $$: () => [], api: async () => response(), applyTheme() {}, flagSVG() { return ''; },
     applyRole() {}, goto() {}, pageFromLocation: () => 'my-subscription', isAdmin: () => false,
     closeDialogFocus(mask) { mask.hidden = true; },
   };
-  Object.assign(context, { window: view.context.window, navigator: view.context.navigator,
+  Object.assign(context, { window: view.context.window, navigator: view.context.navigator, localStorage: view.context.localStorage,
     SubHubPanelApp: { init: () => appActions?.init() } });
   if (installFallback) {
     runInNewContext(authUxSource, context);
