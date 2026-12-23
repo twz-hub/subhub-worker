@@ -15,16 +15,22 @@ export async function runGatewayAcceptance(input, options = {}) {
   assert.ok(['baseline', 'rebind'].includes(phase), 'Phase must be baseline or rebind');
   const request = options.request ?? fetch;
   const read = async path => {
-    const result = await request(new URL(path, base), { redirect: 'error', signal: AbortSignal.timeout(20000) });
-    assert.ok(result.ok, `Acceptance endpoint returned HTTP ${result.status}`);
-    const body = await result.json();
-    assert.equal(body.fixture, 'subhub-isolated-gateway-acceptance-v1', 'Target is not the isolated Gateway fixture');
-    assert.equal(body.cloudAcceptanceComplete, false, 'Fixture must not claim cloud enforcement proof');
+    let result;
+    try {
+      result = await request(new URL(path, base), { redirect: 'error', signal: AbortSignal.timeout(20000) });
+    } catch {
+      throw new Error('Acceptance endpoint unavailable');
+    }
+    assert.ok(result.ok, 'Acceptance endpoint returned a non-success status');
+    let body;
+    try { body = await result.json(); } catch { throw new Error('Acceptance endpoint response invalid'); }
+    assert.ok(body?.fixture === 'subhub-isolated-gateway-acceptance-v1', 'Target is not the isolated Gateway fixture');
+    assert.ok(body?.cloudAcceptanceComplete === false, 'Fixture must not claim cloud enforcement proof');
     return body;
   };
   const health = await read('/health');
-  assert.equal(health.probesEnabled, true, 'Cloud probes are explicitly disabled');
-  assert.equal(health.egressBindingPresent, true, 'Isolated Gateway binding is missing');
+  assert.ok(health?.probesEnabled === true, 'Cloud probes are explicitly disabled');
+  assert.ok(health?.egressBindingPresent === true, 'Isolated Gateway binding is missing');
   const result = await read(phase === 'baseline' ? '/case/public' : '/case/rebind');
   const expectedObservation = phase === 'baseline' ? result.outcome === 'public_fixture_received'
     : result.outcome === 'request_failed' && result.publicDns?.A?.length === 1 &&

@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/settings-browser.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../static/settings-browser.css', import.meta.url), 'utf8');
 
 class TextNode {
   constructor(text) { this.nodeType = 3; this.textContent = text; }
@@ -86,7 +87,7 @@ class Element {
     if (!event.cancelBubble && this.parentNode) this.parentNode.dispatch(name, event);
   }
 
-  focus(options) { this.ownerDocument.activeElement = this; this.focusOptions = options; }
+  focus(options) { if (!this.disabled) { this.ownerDocument.activeElement = this; this.focusOptions = options; } }
 
   select() { this.selected = true; }
 
@@ -825,6 +826,7 @@ test('alert trend counts each retained record once, distinguishes missing days a
   view.advance(2 * 86400000);
   view.save({ clash_secret_set: true });
   assert.equal(graph.section.hidden, false);
+  assert.equal(graph.section.querySelector('.settings-alert-bars').tabIndex, 0);
   assert.equal(graph.range.disabled, true);
   assert.match(graph.range.textContent, /2026-04-27 至 2026-05-03/);
   assert.deepEqual(graph.values(), ['—', '—', '—', '0', '2', '—', '1']);
@@ -1617,6 +1619,7 @@ test('decision trends stack UTC days, skip empty bins by keyboard and export onl
   const bars = () => chart.querySelectorAll('[data-decision-time]');
   const [csv, json] = records.history.querySelectorAll('[data-decision-export]');
   assert.equal(chart.hidden, false);
+  assert.equal(chart.querySelector('.settings-alert-bars').tabIndex, 0);
   assert.match(chart.textContent, /2026-04-25 至 2026-05-01 UTC · 图中 4\/5 项，峰值 2 项/);
   assert.equal(bars().length, 7);
   assert.equal(bars()[5].disabled, true);
@@ -1649,6 +1652,14 @@ test('decision trends stack UTC days, skip empty bins by keyboard and export onl
   assert.equal(chart.querySelector('button').hidden, true);
   assert.equal(storage.getItem(key), JSON.stringify(rows));
   assert.deepEqual(view.calls, []);
+});
+
+test('coarse pointers keep day-filter bars at least 44px wide without widening the page or changing fine-pointer columns', () => {
+  assert.match(css, /\.settings-alert-bars\s*\{[^}]*grid-auto-columns:\s*minmax\(0,\s*1fr\)/);
+  const coarse = css.match(/@media \(pointer: coarse\)\s*\{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(coarse);
+  assert.match(coarse, /\.settings-alert-bars\s*\{[^}]*grid-auto-columns:\s*minmax\(44px,\s*1fr\)[^}]*max-width:\s*100%[^}]*overflow-x:\s*auto[^}]*overscroll-behavior-inline:\s*contain/);
+  assert.match(coarse, /\.settings-alert-bars button\s*\{[^}]*min-width:\s*44px[^}]*min-height:\s*44px/);
 });
 
 test('hourly decision trends follow the latest filtered entry and clear drilldown on scope or storage changes', async () => {
@@ -2011,6 +2022,15 @@ test('chart sharing handles denied or late clipboard writes and detached editors
   assert.equal(output.value, 'subhub-reminder-chart.v1:full|blue|110');
   discard.dispatch('click');
   assert.equal(output.value, '');
+  let rejectCopy;
+  view.context.navigator = { clipboard: { writeText: () => new Promise((resolve, reject) => { rejectCopy = reject; }) } };
+  copy.focus();
+  const drift = copy.events.click();
+  input.focus();
+  rejectCopy(new Error('clipboard denied'));
+  await drift;
+  assert.equal(view.document.activeElement, input, 'chart fallback preserves focus moved during clipboard failure');
+  discard.dispatch('click');
   let finish;
   view.context.navigator = { clipboard: { writeText: () => new Promise(resolve => { finish = resolve; }) } };
   const pending = copy.events.click();
@@ -2135,6 +2155,162 @@ test('chart sharing library saves per-account grouped codes, searches, previews,
   assert.equal(copy.disabled, true);
 });
 
+test('chart template library disables empty selectors and restores meaningful placeholder choices across 0 to many records', () => {
+  const { view, storage, chart } = chartSharing();
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, , preview, copy, remove] = library.querySelectorAll('button');
+  const [search, group, list, name, category] = library.querySelectorAll('input, select');
+  assert.equal(!!list.disabled, true);
+  assert.equal(!!group.disabled, true);
+  assert.equal(save.disabled, false);
+  assert.equal(receive.disabled, false);
+
+  name.value = '未分组模板';
+  save.dispatch('click');
+  assert.equal(list.children.length, 2);
+  assert.equal(list.disabled, false);
+  assert.equal(group.children.length, 1);
+  assert.equal(group.disabled, true);
+  list.value = '';
+  list.dispatch('change');
+  assert.equal(preview.disabled, true);
+  list.value = '未分组模板';
+  list.dispatch('change');
+  assert.equal(preview.disabled, false);
+  assert.equal(copy.disabled, false);
+  assert.equal(remove.disabled, false);
+
+  name.value = '分组模板';
+  category.value = '日报';
+  save.dispatch('click');
+  assert.equal(list.children.length, 3);
+  assert.equal(list.disabled, false);
+  assert.equal(group.children.length, 2);
+  assert.equal(group.disabled, false);
+  group.value = '日报';
+  group.dispatch('change');
+  assert.equal(list.children.length, 2);
+  assert.equal(list.disabled, false);
+  group.value = '';
+  group.dispatch('change');
+  assert.equal(list.children.length, 3);
+  search.focus();
+  search.value = '没有匹配';
+  search.dispatch('input');
+  assert.equal(list.children.length, 1);
+  assert.equal(list.disabled, true);
+  assert.equal(group.disabled, false);
+  assert.equal(view.document.activeElement, search);
+  search.value = '';
+  search.dispatch('input');
+  assert.equal(list.children.length, 3);
+  assert.equal(list.disabled, false);
+
+  list.value = '未分组模板';
+  list.dispatch('change');
+  remove.focus();
+  remove.dispatch('click');
+  remove.dispatch('click');
+  assert.equal(list.children.length, 2);
+  assert.equal(list.disabled, false);
+  assert.equal(view.document.activeElement, list);
+  list.value = '分组模板';
+  list.dispatch('change');
+  remove.focus();
+  remove.dispatch('click');
+  remove.dispatch('click');
+  assert.equal(list.children.length, 1);
+  assert.equal(list.disabled, true);
+  assert.equal(group.disabled, true);
+  assert.equal(view.document.activeElement, name);
+  assert.equal(save.disabled, false);
+  assert.equal(receive.disabled, false);
+  assert.equal(copy.disabled, true);
+  assert.equal(preview.disabled, true);
+  assert.equal(remove.disabled, true);
+  assert.equal(storage.getItem('subhub.reminder-chart-template-library.v1.admin%20one'), '[]');
+});
+
+test('chart template library selectors recover after malformed or unavailable storage without enabling another account', () => {
+  const entry = { name: '日报', group: '报表', code: 'subhub-reminder-chart.v1:full|blue|110' };
+  const { view, storage, chart } = chartSharing([entry]);
+  const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive] = library.querySelectorAll('button');
+  const [, group, list] = library.querySelectorAll('input, select');
+  const synchronize = () => view.windowEvents.get('storage')({ key });
+  assert.equal(!!list.disabled, false);
+  assert.equal(!!group.disabled, false);
+  storage.setItem(key, '[{"name":"malformed"}]');
+  synchronize();
+  assert.equal(!!list.disabled, true);
+  assert.equal(!!group.disabled, true);
+  assert.equal(save.disabled, true);
+  assert.equal(receive.disabled, true);
+  assert.equal(storage.getItem(key), '[{"name":"malformed"}]');
+  storage.setItem(key, JSON.stringify([entry]));
+  synchronize();
+  assert.equal(!!list.disabled, false);
+  assert.equal(!!group.disabled, false);
+
+  const getItem = storage.getItem;
+  storage.getItem = storedKey => {
+    if (storedKey === key) throw new Error('storage unavailable');
+    return getItem(storedKey);
+  };
+  synchronize();
+  assert.equal(!!list.disabled, true);
+  assert.equal(!!group.disabled, true);
+  storage.getItem = getItem;
+  synchronize();
+  assert.equal(!!list.disabled, false);
+  assert.equal(!!group.disabled, false);
+  assert.equal(save.disabled, false);
+
+  const other = auditFixture({ storage, user: 'other' });
+  const otherLibrary = customDecisionChart(other).editor.querySelector('.settings-chart-library');
+  const [, otherGroup, otherList] = otherLibrary.querySelectorAll('input, select');
+  assert.equal(!!otherList.disabled, true);
+  assert.equal(!!otherGroup.disabled, true);
+  assert.equal(storage.getItem('subhub.reminder-chart-template-library.v1.other'), null);
+  assert.equal(storage.getItem(key), JSON.stringify([entry]));
+});
+
+test('chart template library returns newly disabled selector focus only within the visible current library', () => {
+  for (const mode of ['list', 'group', 'external', 'closed', 'document-hidden', 'editor-hidden', 'hidden', 'inert', 'aria-hidden']) {
+    const { view, storage, chart } = chartSharing([{ name: '日报', group: '报表', code: 'subhub-reminder-chart.v1:full|blue|110' }]);
+    const library = chart.editor.querySelector('.settings-chart-library');
+    const [search, group, list] = library.querySelectorAll('input, select');
+    view.document.body = view.document.createElement('body');
+    library.open = true;
+    for (const control of [list, group]) {
+      let disabled = control.disabled;
+      Object.defineProperty(control, 'disabled', {
+        get() { return disabled; },
+        set(value) {
+          disabled = value;
+          if (value && view.document.activeElement === control) view.document.activeElement = view.document.body;
+        },
+      });
+    }
+    (mode === 'group' ? group : list).focus();
+    if (mode === 'external') chart.field('mode').focus();
+    if (mode === 'closed') library.open = false;
+    if (mode === 'document-hidden') view.document.hidden = true;
+    if (mode === 'editor-hidden') chart.editor.setAttribute('hidden', '');
+    if (mode === 'hidden') library.setAttribute('hidden', '');
+    if (mode === 'inert') library.setAttribute('inert', '');
+    if (mode === 'aria-hidden') library.setAttribute('aria-hidden', 'true');
+    const active = view.document.activeElement;
+    const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+    storage.setItem(key, '[]');
+    view.windowEvents.get('storage')({ key });
+    assert.equal(!!list.disabled, true, mode);
+    assert.equal(!!group.disabled, true, mode);
+    assert.equal(view.document.activeElement, mode === 'list' || mode === 'group' ? search : mode === 'external' ? active : view.document.body, mode);
+  }
+});
+
 test('chart sharing library only collects a reviewed external code and preserves malformed or stale storage', () => {
   const { storage, chart, paste } = chartSharing();
   const library = chart.editor.querySelector('.settings-chart-library');
@@ -2240,10 +2416,12 @@ test('chart share activity keeps a bounded, filterable session log and exports o
   const rows = activity.querySelector('[data-chart-share-activity="rows"]');
   const json = activity.querySelector('[data-chart-share-activity="json"]');
   const csv = activity.querySelector('[data-chart-share-activity="csv"]');
+  assert.equal(rows.tabIndex, -1);
   view.context.navigator = { clipboard: { writeText: async () => {} } };
   await copy.events.click();
   paste('subhub-reminder-chart.v1:percent|green|001');
   assert.equal(rows.children.length, 3);
+  assert.equal(rows.tabIndex, 0);
   assert.match(rows.textContent, /成功对照.*收到的分享码.*复制成功.*本页样式.*分享码生成.*本页样式/);
   assert.doesNotMatch(rows.textContent, /subhub-reminder-chart|admin one|green/);
 
@@ -2278,6 +2456,7 @@ test('chart share activity keeps a bounded, filterable session log and exports o
   clear.dispatch('click');
   clear.dispatch('click');
   assert.equal(rows.children.length, 0);
+  assert.equal(rows.tabIndex, -1);
   assert.equal(json.disabled, true);
   assert.equal(csv.disabled, true);
 });
@@ -3430,6 +3609,28 @@ function alertPresets(view) {
   };
 }
 
+test('field preset selection disables a sole choice without blocking apply, delete or later choices', () => {
+  const view = auditFixture({ storage: auditStorage() });
+  const controls = alertPresets(view);
+  assert.equal(controls.select.disabled, true);
+  controls.add('唯一预设');
+  assert.equal(controls.select.children.length, 1);
+  assert.equal(controls.select.disabled, true);
+  assert.equal(controls.apply.disabled, false);
+  assert.equal(controls.remove.disabled, false);
+  assert.equal(view.document.activeElement, controls.apply);
+  controls.add('第二预设');
+  assert.equal(controls.select.disabled, false);
+  assert.equal(view.document.activeElement, controls.select);
+  controls.remove.dispatch('click');
+  controls.remove.dispatch('click');
+  assert.equal(controls.select.children.length, 1);
+  assert.equal(controls.select.disabled, true);
+  assert.equal(view.document.activeElement, controls.apply);
+  controls.add('再次新增');
+  assert.equal(controls.select.disabled, false);
+});
+
 test('named field presets preview and apply reusable selections without changing the default template or exporting names', async () => {
   const storage = auditStorage();
   const key = 'subhub.settings-alert-presets.v1.admin%20one';
@@ -3576,15 +3777,27 @@ test('preset clipboard failure falls back to manual copy and late completions ca
   const shared = presetSharing(view);
   shared.setFields(['alerts'], []);
   shared.add('本机');
+  view.context.navigator = { clipboard: { writeText: async () => { throw new Error('clipboard denied'); } } };
   let selections = 0;
   shared.output.select = () => { selections++; };
+  shared.copy.focus();
   await shared.copy.events.click();
   assert.equal(selections, 1);
   assert.equal(view.document.activeElement, shared.output);
   assert.match(shared.preview.textContent, /手动复制/);
   assert.equal(shared.output.value, 'subhub-alert-fields.v1:alerts|');
+  let rejectCopy;
+  view.context.navigator = { clipboard: { writeText: () => new Promise((resolve, reject) => { rejectCopy = reject; }) } };
+  shared.copy.focus();
+  const drift = shared.copy.events.click();
+  shared.input.focus();
+  rejectCopy(new Error('clipboard denied'));
+  await drift;
+  assert.equal(view.document.activeElement, shared.input, 'preset fallback preserves focus moved during clipboard failure');
+  shared.discard.dispatch('click');
   let resolveCopy;
   view.context.navigator = { clipboard: { writeText: () => new Promise(resolve => { resolveCopy = resolve; }) } };
+  shared.copy.focus();
   const pending = shared.copy.events.click();
   shared.paste('subhub-alert-fields.v1:alerts|');
   assert.match(shared.preview.textContent, /与当前勾选一致/);
@@ -3632,6 +3845,35 @@ function sharedLibrary(view) {
     collectCode(text) { shared.paste(`subhub-alert-fields.v1:${text}`); collect.dispatch('click'); },
   };
 }
+
+test('collected field selectors disable a sole match and recover after additions or filter changes', () => {
+  const view = auditFixture({ storage: auditStorage() });
+  const library = sharedLibrary(view);
+  assert.equal(library.saved.disabled, true);
+  library.collectCode('period|');
+  assert.equal(library.saved.children.length, 1);
+  assert.equal(library.saved.disabled, true);
+  assert.equal(library.previewSaved.disabled, false);
+  assert.equal(library.copySaved.disabled, false);
+  assert.equal(library.forget.disabled, false);
+  assert.equal(view.document.activeElement, library.previewSaved);
+  library.collectCode('records|');
+  assert.equal(library.saved.children.length, 2);
+  assert.equal(library.saved.disabled, false);
+  assert.equal(view.document.activeElement, library.saved);
+  library.source('generated');
+  assert.equal(library.saved.children.length, 0);
+  assert.equal(library.saved.disabled, true);
+  library.source('received');
+  assert.equal(library.saved.disabled, false);
+  library.forget.dispatch('click');
+  library.forget.dispatch('click');
+  assert.equal(library.saved.children.length, 1);
+  assert.equal(library.saved.disabled, true);
+  assert.equal(library.previewSaved.disabled, false);
+  library.collectCode('alerts|');
+  assert.equal(library.saved.disabled, false);
+});
 
 function libraryBatch(view) {
   const library = sharedLibrary(view);
@@ -4226,7 +4468,8 @@ test('collected presets keep their local group on duplicate collection and never
   library.group('none');
   library.moveTo('new', '  <夜班>  ');
   assert.equal(library.groups.value, 'group:<夜班>');
-  assert.equal(view.document.activeElement, library.saved);
+  assert.equal(library.saved.disabled, true);
+  assert.equal(view.document.activeElement, library.previewSaved);
   assert.equal(library.saved.querySelector('option').children.length, 0);
   assert.deepEqual(JSON.parse(storage.getItem(key)), [{ ...legacy, group: '<夜班>' }]);
   view.advance(600);
@@ -4353,7 +4596,7 @@ test('the share library only stores explicitly collected canonical fields and se
   assert.equal(storage.getItem(key), null);
   assert.equal(library.collect.disabled, false);
   library.collect.dispatch('click');
-  assert.equal(view.document.activeElement, library.saved);
+  assert.equal(view.document.activeElement, library.previewSaved);
   assert.equal(library.saved.children.length, 1);
   assert.match(library.saved.textContent, /本机生成/);
   assert.match(library.shelf.querySelector('#settingsShareLibraryColumns').textContent, /period, records, delta_alerts/);
@@ -4528,6 +4771,7 @@ test('share management invalidates old actions across permission changes and acc
   view.setAdmin(true);
   let selectCount = 0;
   library.output.select = () => { selectCount++; };
+  library.copySaved.focus();
   await library.copySaved.events.click();
   assert.equal(selectCount, 1);
   assert.equal(library.output.value, 'subhub-alert-fields.v1:alerts|');

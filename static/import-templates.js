@@ -14,6 +14,7 @@
   const expiryLead = 24 * shareHour;
   const durations = new Map([['1', '1 小时'], ['24', '1 天'], ['168', '7 天'], ['720', '30 天']]);
   let generatedShare = null, deadlineTimer = null, registryLabels = [];
+  let clipboardOperation = null, clipboardOperationSequence = 0;
   let batchShares = [], batchIssuedAt = null, batchGroupPlan = null;
   const batchGroups = new Map();
   const groupCards = new Map();
@@ -47,6 +48,14 @@
   const trendReminders = new Map([
     ['off', '关闭提醒'], ['0', '仅就绪时'], ['1', '提前 1 分钟'], ['5', '提前 5 分钟'], ['15', '提前 15 分钟'], ['60', '提前 1 小时'],
   ]);
+
+  function restoreClipboardFocus(trigger, target, shouldRestore) {
+    if (!shouldRestore) return;
+    const active = document.activeElement;
+    if (active && active !== trigger && active !== document.body && active !== document.documentElement && active.isConnected !== false) return;
+    target.focus();
+    target.select?.();
+  }
 
   function validText(value, length) {
     return typeof value === 'string' && value.length <= length &&
@@ -225,7 +234,8 @@
     resetShareOutput();
     controls.ShareDuration.value = '0';
     controls.ShareNote.value = '';
-    controls.ShareExport.disabled = controls.ShareNote.disabled = controls.ShareDuration.disabled = !local;
+    controls.ShareExport.disabled = !local || clipboardOperation !== null;
+    controls.ShareNote.disabled = controls.ShareDuration.disabled = !local;
     const entries = local ? versions.filter(row => row.name === selected.name) : [];
     controls.Versions.hidden = !local;
     controls.VersionTitle.textContent = local ? `「${selected.name}」版本历史 · ${entries.length}/${versionLimit}` : '';
@@ -233,6 +243,7 @@
       new Option(`前 ${index + 1} 版 · ${new Date(row.time).toLocaleString()} 存档`, String(index))));
     controls.VersionPicker.value = entries.length ? '0' : '';
     controls.VersionPicker.hidden = !entries.length;
+    controls.VersionPicker.disabled = entries.length < 2;
     controls.VersionHint.textContent = entries.length ? '当前保存值 → 选中版本。回滚前会存档当前值。' : '修改参数后可保存新版本。';
     compareVersion();
   }
@@ -245,7 +256,7 @@
     if (!persist(next)) return;
     apply();
     controls.Status.textContent = message;
-    controls.VersionPicker.focus();
+    (controls.VersionPicker.disabled ? controls.VersionRollback : controls.VersionPicker).focus();
   }
 
   function saveVersion() {
@@ -755,7 +766,7 @@
     const deadline = renewalDeadline(generatedShare.expiresAt, duration, now);
     controls.Renewal.hidden = false;
     controls.RenewCopy.textContent = expired ? '重新生成并复制' : '续期并复制新码';
-    controls.RenewCopy.disabled = !deadline;
+    controls.RenewCopy.disabled = !deadline || clipboardOperation !== null;
     controls.RenewPreview.textContent = controls.RenewCopy.disabled ? '请选择续期时长。' :
       (expired ? '原码已过期，从复制时起算' : '从原截止时间延长') +
       `，新码预计${shareDeadline(deadline)}。保留备注，原码不变，请将新码发给接收方。`;
@@ -771,6 +782,7 @@
   }
 
   function renewShare() {
+    if (clipboardOperation !== null) return;
     const deadline = renderRenewal();
     if (!deadline || !storageKey || generatedShare.template !== selectedTemplate()) return;
     const { template, note } = generatedShare;
@@ -1163,7 +1175,7 @@
       return new Option(`${index + 1} · ${capturedAt.slice(0, 19).replace('T', ' ')} · ${windowLabel} · ${data.totals.total} 条`, id);
     }));
     picker.value = trendSnapshots[0]?.id || '';
-    picker.disabled = !trendSnapshots.length;
+    picker.disabled = trendSnapshots.length < 2;
     const validIds = new Set(trendSnapshots.map(snapshot => snapshot.id));
     if (!validIds.has(trendCompareBaseId)) trendCompareBaseId = '';
     if (!validIds.has(trendCompareTargetId)) trendCompareTargetId = '';
@@ -1361,6 +1373,21 @@
     if (trendConflictBucket !== null && !buckets.some(bucket => bucket.start === trendConflictBucket)) trendConflictBucket = null;
     controls.BatchTrendPreferenceHistoryTrendHours.setAttribute('aria-pressed', String(trendConflictWindow === 'hours'));
     controls.BatchTrendPreferenceHistoryTrendDays.setAttribute('aria-pressed', String(trendConflictWindow === 'days'));
+    const hasConflicts = trendConflicts.length > 0;
+    controls.BatchTrendPreferenceHistoryTrendHours.disabled = controls.BatchTrendPreferenceHistoryTrendDays.disabled = !hasConflicts;
+    const legend = controls.BatchTrendPreferenceHistoryTrendLegend;
+    legend.hidden = !hasConflicts;
+    if (!hasConflicts) {
+      chart.replaceChildren();
+      for (const item of legend.children) item.textContent = '';
+      trendConflictBucket = null;
+      controls.BatchTrendPreferenceHistoryTrendSummary.textContent = '暂无冲突记录，暂不显示时段图；明细导出始终包含全部 0 条最近记录。';
+      controls.BatchTrendPreferenceHistoryTrendAll.disabled = true;
+      controls.BatchTrendPreferenceHistoryTrendExportJson.disabled = controls.BatchTrendPreferenceHistoryTrendExportCsv.disabled = true;
+      controls.BatchTrendPreferenceHistoryTrendExportStatus.textContent = emptyConflictSummary;
+      if (activeBucket !== undefined) controls.BatchTrendPreferenceHistoryTitle.focus();
+      return [];
+    }
     const timezone = new Intl.DateTimeFormat().resolvedOptions().timeZone || '本机时区';
     const maxCount = Math.max(1, ...buckets.map(bucket => bucket.rows.length));
     const columns = buckets.map(bucket => {
@@ -1407,13 +1434,10 @@
     const matching = selected ? selected.rows : trendConflicts;
     const windowLabel = trendConflictWindow === 'hours' ? '最近 6 小时' : '最近 7 个本地自然日';
     const selectionLabel = selected ? `${trendConflictBucketLabel(selected)} · 显示 ${matching.length} 条` : `显示全部 ${trendConflicts.length} 条`;
-    const endpointLabel = trendConflicts.length ? '截至最新冲突所在时段' : '截至当前本机时段';
-    const legend = controls.BatchTrendPreferenceHistoryTrendLegend;
     [...trendConflictResults].forEach(([result, label], index) => {
       legend.children[index].textContent = `${label} ${totals[result]}`;
     });
-    const emptyLabel = trendConflicts.length ? '' : '暂无冲突记录，仅显示空时段 · ';
-    controls.BatchTrendPreferenceHistoryTrendSummary.textContent = `${emptyLabel}${windowLabel} · ${endpointLabel} · ${timezone}（本机时区） · 合并所有周期 · 图内 ${totals.total} 条，窗口外 ${outsideCount} 条 · ${selectionLabel} · 明细导出始终包含全部 ${trendConflicts.length} 条最近记录。`;
+    controls.BatchTrendPreferenceHistoryTrendSummary.textContent = `${windowLabel} · 截至最新冲突所在时段 · ${timezone}（本机时区） · 合并所有周期 · 图内 ${totals.total} 条，窗口外 ${outsideCount} 条 · ${selectionLabel} · 明细导出始终包含全部 ${trendConflicts.length} 条最近记录。`;
     controls.BatchTrendPreferenceHistoryTrendAll.disabled = trendConflictBucket === null;
     controls.BatchTrendPreferenceHistoryTrendExportJson.disabled = !trendConflicts.length;
     controls.BatchTrendPreferenceHistoryTrendExportCsv.disabled = !trendConflicts.length;
@@ -2245,18 +2269,38 @@
     if (controls.BatchGroupSummary.textContent !== summary) controls.BatchGroupSummary.textContent = summary;
     if (returnFocus) (controls.BatchGroupStart.disabled ? controls.BatchDuration : controls.BatchGroupStart).focus();
     controls.BatchCopy.hidden = controls.BatchPreview.hidden = !!batchGroupPlan;
-    controls.BatchCopy.disabled = !!batchGroupPlan || !checked || !durations.has(duration);
+    controls.BatchCopy.disabled = clipboardOperation !== null || !!batchGroupPlan || !checked || !durations.has(duration);
+    controls.BatchGroupConfirm.disabled = clipboardOperation !== null || !batchGroupPlan || batchIssuedAt !== null;
     const preview = !durations.has(duration) ? '请选择有效的续期时长。' :
       `已选 ${checked}/${available} · 已过期 ${expired}。从原截止时间延长 ${durations.get(duration)}，已过期的从复制时起算。保留备注，原码不变。`;
     if (controls.BatchPreview.textContent !== preview) controls.BatchPreview.textContent = preview;
   }
 
   function copyBatch() {
-    if (batchGroupPlan) return;
+    if (clipboardOperation !== null || batchGroupPlan) return;
     return issueBatch(visibleBatch().filter(entry => entry.box.checked), Date.now());
   }
 
+  function beginClipboardOperation() {
+    if (clipboardOperation !== null) return null;
+    const operation = ++clipboardOperationSequence;
+    clipboardOperation = operation;
+    controls.ShareExport.disabled = true;
+    controls.RenewCopy.disabled = true;
+    controls.BatchCopy.disabled = true;
+    controls.BatchGroupConfirm.disabled = true;
+    return operation;
+  }
+
+  function finishClipboardOperation(operation) {
+    if (clipboardOperation !== operation) return;
+    clipboardOperation = null;
+    if (controls.ShareExport) controls.ShareExport.disabled = !storageKey || !saved.includes(selectedTemplate());
+    refreshDeadlines();
+  }
+
   async function issueBatch(selected, now, plan = null) {
+    if (clipboardOperation !== null) return;
     const duration = controls.BatchDuration.value;
     if (!storageKey || !selected.length || !durations.has(duration)) return reviseBatch();
     resetBatchOutput();
@@ -2274,7 +2318,14 @@
       if (plan) controls.BatchGroupStart.focus();
       return;
     }
+    const trigger = plan ? controls.BatchGroupConfirm : controls.BatchCopy;
+    const restoreTrigger = plan ? controls.BatchGroupCancel : trigger;
+    const triggerHadFocus = document.activeElement === trigger || document.activeElement === restoreTrigger;
+    const operation = beginClipboardOperation();
+    if (operation === null) return;
     const request = ++copySequence;
+    const restoreFocus = !document.activeElement || document.activeElement === trigger || document.activeElement === restoreTrigger ||
+      document.activeElement === document.body || document.activeElement === document.documentElement;
     const output = controls.BatchOutput;
     const scope = plan ? `「${plan.name}」整组续期 · ` : '';
     batchGroupPlan = plan;
@@ -2284,18 +2335,25 @@
     output.hidden = false;
     refreshDeadlines();
     if (plan) controls.BatchGroupCancel.focus();
+    let copied = false;
     try {
       await navigator.clipboard.writeText(output.value);
+      copied = true;
       if (request === copySequence) controls.BatchResult.textContent = `${scope}已复制 ${codes.length} 个续期新码，按列表顺序每行一个。请分别发送给接收方。`;
     } catch {
       if (request !== copySequence) return;
       controls.BatchResult.textContent = `${scope}无法自动复制，请手动复制 ${codes.length} 个续期新码，每行一个。`;
-      output.focus();
-      output.select();
+      restoreClipboardFocus(restoreTrigger, output, restoreFocus);
+    } finally {
+      finishClipboardOperation(operation);
+      restoreClipboardFocus(restoreTrigger, restoreTrigger, copied && request === copySequence && triggerHadFocus &&
+        !controls.root.hidden && controls.root.open && !controls.BatchRenewal.hidden && controls.BatchRenewal.open &&
+        !restoreTrigger.disabled && !restoreTrigger.hidden);
     }
   }
 
   function copyShare() {
+    if (clipboardOperation !== null) return;
     const row = selectedTemplate();
     if (!storageKey || !saved.includes(row)) return;
     resetShareOutput();
@@ -2310,26 +2368,38 @@
   }
 
   async function publishShare(row, expiresAt, note, renewed) {
+    if (clipboardOperation !== null) return;
     const code = encodeShare(row, expiresAt, note);
     if (!code) {
       controls.Status.textContent = '无法生成分享码，请检查模板、有效期与备注。备注最多 80 字，不得含链接、密钥或特殊控制字符。';
       return;
     }
+    const trigger = renewed ? controls.RenewCopy : controls.ShareExport;
+    const triggerHadFocus = document.activeElement === trigger;
+    const operation = beginClipboardOperation();
+    if (operation === null) return;
     generatedShare = { template: row, expiresAt, note };
     rememberTimedShare(generatedShare);
     const request = ++copySequence;
+    const restoreFocus = !document.activeElement || document.activeElement === trigger ||
+      document.activeElement === document.body || document.activeElement === document.documentElement;
     controls.ShareOutput.value = code;
     controls.ShareGenerated.hidden = false;
     refreshDeadlines();
+    let copied = false;
     try {
       await navigator.clipboard.writeText(code);
+      copied = true;
       if (request === copySequence) controls.Status.textContent = `已复制「${row.name}」的${renewed ? '续期新码' : '分享码'} · ${controls.ShareDeadline.textContent}。` +
         (renewed ? '请将新码发给接收方，原码不变。' : '不含草稿和历史版本。');
     } catch {
       if (request !== copySequence) return;
       controls.Status.textContent = '无法自动复制，请手动复制已生成的分享码。';
-      controls.ShareOutput.focus();
-      controls.ShareOutput.select();
+      restoreClipboardFocus(trigger, controls.ShareOutput, restoreFocus);
+    } finally {
+      finishClipboardOperation(operation);
+      restoreClipboardFocus(trigger, trigger, copied && request === copySequence && triggerHadFocus &&
+        !controls.root.hidden && controls.root.open && !controls.ShareGenerated.hidden && !trigger.disabled && !trigger.hidden);
     }
   }
 
@@ -2566,6 +2636,8 @@
   }
 
   function clear() {
+    clipboardOperationSequence++;
+    clipboardOperation = null;
     storageKey = null;
     trendPreferencePrefix = '';
     storedText = undefined;

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/source-sync-status.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../static/source-sync-status.css', import.meta.url), 'utf8');
 
 function deferred() {
   let resolve;
@@ -78,6 +79,14 @@ function fixture({ admin = true, loadPreviewAsset = async () => true } = {}) {
   const originalCreate = document.createElement;
   document.createElement = tag => {
     const node = originalCreate(tag);
+    let disabled = node.disabled;
+    Object.defineProperty(node, 'disabled', {
+      get() { return disabled; },
+      set(value) {
+        disabled = value;
+        if (value && document.activeElement === node) document.activeElement = document.body;
+      },
+    });
     node.getClientRects = () => panelVisible ? [{}] : [];
     node.closest = () => page;
     return node;
@@ -104,6 +113,10 @@ const source = (overrides = {}) => ({
   lastAttemptAt: '2026-12-10T11:59:00.000Z', lastHashHit: 9, lastHashHitAt: '2026-12-10T11:59:00.000Z',
   attempts: 10, successes: 10, hashHitRate: 0.9, observedSince: '2026-12-01T00:00:00.000Z',
   lastError: null, nextSyncAt: '2026-12-12T11:00:00.000Z', scheduleReason: 'scheduled', observationAvailable: true, ...overrides,
+});
+
+test('mobile sync-status actions keep the 44px touch target after the narrow override', () => {
+  assert.match(css, /@media \(max-width: 560px\)[\s\S]*?\.source-sync-status-heading \.btn \{ min-height: 44px; \}/);
 });
 
 test('status descriptions report contract timestamps, counters and high hash-hit rate', () => {
@@ -144,6 +157,24 @@ test('hash-rate notices require ten valid successes and reject malformed fields'
   const inherited = panel.describe(source({ lastError: { code: 'toString', at: '2099-01-01T00:00:00Z' } }), now);
   assert.equal(inherited.errorMessage, null);
   assert.doesNotMatch(inherited.details.join(' '), /2099/);
+});
+
+test('available windows without successful observations leave the hash-hit rate unknown', () => {
+  const { panel } = fixture();
+  for (const attempts of [0, 10]) {
+    const report = panel.describe(source({ attempts, successes: 0, lastHashHit: 0, hashHitRate: 0, lastSyncAt: null, lastHashHitAt: null }), now);
+    assert.equal(report.counts, '观察期尝试 ' + attempts + ' 次 · 成功 0 次');
+    assert.match(report.hashMessage, /命中率未知/);
+    assert.doesNotMatch(report.hashMessage, /0%|仅作提示/);
+  }
+});
+
+test('successful observations with no hash hits retain a genuine zero-percent rate', () => {
+  const { panel } = fixture();
+  const report = panel.describe(source({ lastHashHit: 0, hashHitRate: 0, lastHashHitAt: null }), now);
+  assert.match(report.hashMessage, /相同正文命中率 0%（10 次成功）/);
+  assert.match(report.hashMessage, /命中率较低/);
+  assert.doesNotMatch(report.hashMessage, /未知/);
 });
 
 test('GET status uses a bounded cache and renders only anonymous, whitelisted data', async () => {
@@ -301,7 +332,37 @@ test('the SLA preview has a separate explicit lazy-load action and mounts into t
   assert.equal(mounting[0].value, view.panelDependencies);
   assert.equal(mounting[1].target.id, 'sourceSyncStatusPreviewMount');
   assert.equal(mounting[1].target.children[0].focused, true);
-  assert.equal(button.parentNode, null);
+  assert.equal(button.hidden, true);
+  assert.equal(button.parentNode, view.root.children.at(-1));
+});
+
+test('loaded SLA preview restores its lazy-load action after role loss and reauthentication', async () => {
+  const view = fixture();
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  const status = view.nodes.find(node => node.id === 'sourceSyncStatusPreviewStatus');
+  assert.equal(await button.click(), true);
+  assert.equal(button.hidden, true);
+  assert.equal(status.hidden, true);
+
+  view.changeRole(false);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /管理员登录/);
+
+  view.changeRole(true);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, false);
+  assert.match(status.textContent, /手动预演/);
+
+  view.setAuth(false);
+  view.panel.clear();
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, true);
+  view.setAuth(true, 9);
+  view.panel.update([]);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, false);
+  assert.match(status.textContent, /手动预演/);
 });
 
 test('failed preview asset loads remain retryable and do not leak error details', async () => {
@@ -335,13 +396,75 @@ test('preview loading does not steal focus after the administrator moves elsewhe
   const pending = deferred();
   const view = fixture({ loadPreviewAsset: () => pending.promise });
   const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  view.document.activeElement = button;
   const loading = button.click();
+  assert.equal(view.document.activeElement, view.document.body);
   const nextFocus = new ElementStub('input');
   view.document.activeElement = nextFocus;
   pending.resolve(true);
   assert.equal(await loading, true);
   assert.equal(nextFocus.focused, undefined);
   assert.equal(view.previewCalls.at(-1).target.children[0].focused, undefined);
+});
+
+test('preview loading transfers focus after disabling the focused loader blurs it to the body', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  view.document.activeElement = button;
+  const loading = button.click();
+  assert.equal(button.disabled, true);
+  assert.equal(view.document.activeElement, view.document.body);
+  pending.resolve(true);
+  assert.equal(await loading, true);
+  assert.equal(view.previewCalls.at(-1).target.children[0].focused, true);
+  assert.equal(button.hidden, true);
+});
+
+test('preview loading does not move focus into a page hidden while the asset loads', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  view.document.activeElement = button;
+  const loading = button.click();
+  view.setPanelVisible(false);
+  pending.resolve(true);
+  assert.equal(await loading, true);
+  assert.equal(view.previewCalls.at(-1).target.children[0].focused, undefined);
+});
+
+test('preview loading stays disabled while a resume event fires', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  const loading = button.click();
+  assert.equal(button.disabled, true);
+  view.setOnline(true);
+  view.setPanelVisible(true);
+  assert.equal(button.disabled, true);
+  pending.resolve(true);
+  assert.equal(await loading, true);
+});
+
+test('failed preview loading restores focus only when disabling released it', async () => {
+  const pending = deferred();
+  const view = fixture({ loadPreviewAsset: () => pending.promise });
+  const button = view.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  view.document.activeElement = button;
+  const loading = button.click();
+  assert.equal(view.document.activeElement, view.document.body);
+  pending.reject(new Error('network')); await loading;
+  assert.equal(button.focused, true);
+
+  const retryPending = deferred();
+  const retryView = fixture({ loadPreviewAsset: () => retryPending.promise });
+  const retryButton = retryView.nodes.find(node => node.tagName === 'button' && node.textContent === '加载同步证据门槛预演台');
+  retryView.document.activeElement = retryButton;
+  const retry = retryButton.click();
+  const external = new ElementStub('input');
+  retryView.document.activeElement = external;
+  retryPending.reject(new Error('network')); await retry;
+  assert.equal(retryButton.focused, undefined);
 });
 
 test('role changes hide and clear the preview when access is removed, then restore its action', async () => {

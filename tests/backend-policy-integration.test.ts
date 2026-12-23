@@ -3068,8 +3068,10 @@ test('configuration rollback and its audit commit together and recover after sto
   const policy = { version: 1, enabled: true, target: 'clash', includeCountries: ['US'], includeProtocols: [], namePrefix: 'Changed · ' };
   assert.equal((await view.call('/api/distribution/template', 'admin', { policy })).status, 200);
   view.failRollbackAuditWrite();
-  const failed = await view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 1 }).catch(() => null);
-  assert.ok(!failed || failed.status >= 500);
+  await assert.rejects(
+    () => view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 1 }),
+    /ROLLBACK_AUDIT_UNAVAILABLE/,
+  );
 
   view.restart();
   assert.equal((await (await view.call('/api/config/history', 'admin')).json() as any).revision, 1);
@@ -3188,6 +3190,23 @@ test('compatibility issue view keeps sample totals and includes only affected no
     assert.equal((await view.call(`/api${path}?${query}`, 'admin')).status, 400);
   }
   assert.equal(view.changes(), before);
+});
+
+test('compatibility API includes persisted invalid endpoints in diagnostics and assignments', async context => {
+  const view = fixture(context);
+  const invalid = { type: 'ss', server: '', port: 0, cipher: 'aes-128-gcm', password: 'PRIVATE' };
+  view.sqlite.prepare('UPDATE nodes SET type=?,detail=? WHERE id=?').run(invalid.type, JSON.stringify(invalid), 'node-us');
+  const result = await (await view.call('/api/export/compatibility?format=clash&limit=10', 'admin')).json() as any;
+  const report = result.byFormat[0];
+  assert.equal(report.selectedNodes, 2);
+  assert.equal(report.evaluatedNodes, 2);
+  assert.equal(report.unsupported, 1);
+  assert.equal(report.unsupportedPercent, 50);
+  assert.ok(result.nodes.some((node: any) => node.id === 'node-us' && node.diagnostics[0].codes.includes('HOST_INVALID')));
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+
+  const assignment = await (await view.call('/api/export/compatibility?assignment=1&formatOrder=links,clash&limit=10', 'admin')).json() as any;
+  assert.ok(assignment.assignmentPlan.unassignedNodeIds.includes('node-us'));
 });
 
 test('an otherwise lossless node with missing credentials is included once per affected format', async context => {

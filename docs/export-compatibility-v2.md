@@ -4,6 +4,16 @@
 
 The preview is advisory: it does not export credentials, servers, URLs, or raw option values, and it does not mutate nodes. Clash/Mihomo preserve the structured node fields; sing-box and URI formats report protocol or field limitations before export. Base64 uses the same compatibility rules as links. XHTTP VLESS links and Hysteria2 `pinSHA256` links are called out explicitly.
 
+The export preflight checks serialized output by importing it again and compares
+target-specific canonical projections, so equivalent encodings and target
+defaults do not appear as field loss. This comparison does not change the
+global connection identity or persisted deduplication fingerprints.
+
+The subscription parser also accepts supported sing-box node outbounds. It does
+not import routing or selector behavior as node inventory, and rejects unknown
+outbound fields or connection settings with non-null values it cannot retain
+rather than silently discarding them; null values are treated as absent.
+
 Diagnostic field names are limited to 64 ASCII letters, digits, underscores, or hyphens (starting with a letter). Malformed names are rejected with the fixed input error rather than reflected in the response; this bounds metadata and prevents values embedded in attacker-controlled object keys from appearing in diagnostics.
 
 Each node/format diagnostic includes `fieldCoveragePercent`: the percentage of that node's supplied detail keys that the target exporter is expected to preserve, rounded to one decimal place. It is `null` if there are no detail keys. Unsupported nodes report zero when fields are present. This key-count summary supplements the explicit field lists; it is not a semantic-equivalence or client-compatibility guarantee.
@@ -14,11 +24,11 @@ top-level detail-key lists and let clients summarize coverage without
 recounting them. They do not imply that nested values or runtime semantics are
 equivalent across targets.
 
-The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagnoses at most 500 nodes per format and optionally accepts one `format` from the documented set. It applies current templates, smart groups, disabled/dead filtering, and endpoint selection before analyzing each target; `limits.truncated` identifies inventory overflow. The response is a compatibility report, not byte-for-byte export output or a guarantee of client runtime compatibility. VLESS XHTTP is marked unsupported for sing-box because the current exporter skips that node entirely. Field representability is delegated to the exporter's own whitelist to keep protocol-specific Reality and transport rules aligned.
+The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagnoses at most 500 nodes per format and optionally accepts one `format` from the documented set. It applies current templates, smart groups, and disabled/dead filtering before analyzing each target; nodes with malformed or missing `server`/`port` remain in the bounded selection so endpoint problems appear in diagnostics and assignments instead of being hidden by pre-filtering. `limits.truncated` identifies inventory overflow. The response is a compatibility report, not byte-for-byte export output or a guarantee of client runtime compatibility. VLESS XHTTP is marked unsupported for sing-box because the current exporter skips that node entirely. Field representability is delegated to the exporter's own whitelist to keep protocol-specific Reality and transport rules aligned.
 
 ## Phase 11 TLS validation diagnostic
 
-Persisted non-boolean values for `tls`, `skip-cert-verify`, or `ech-opts.enable` now return the fixed `TLS_FLAGS_INVALID` reason code across all formats. This is more specific than the generic unexportable-node code and does not echo the supplied value or change the exporter's rejection behavior.
+Persisted non-boolean values for `tls`, `skip-cert-verify`, or `ech-opts.enable` return the fixed `TLS_FLAGS_INVALID` reason code across all formats. Non-boolean `udp` values return `UDP_FLAG_INVALID`; null and absent UDP remain accepted. Reality options without enabled TLS, a nonblank public key, or a valid short ID return `REALITY_FIELDS_INVALID`. These specific errors do not echo supplied values or change the exporter's rejection behavior.
 
 ## Phase 12 deterministic ordering
 
@@ -34,9 +44,11 @@ unchanged.
 ## Phase 14 credential presence diagnostic
 
 `AUTHENTICATION_FIELD_EMPTY` reports when a recognized protocol is missing a
-non-empty required credential field (for example, a VLESS/VMess UUID or a
-password for password-authenticated protocols). It is advisory only: the
-existing compatibility status and export behavior do not change, and no
+required credential field (for example, a VLESS/VMess UUID or a password for
+password-authenticated protocols). It checks for a string with nonzero length
+without trimming it, because whitespace can be literal credential data. An
+empty Shadowsocks password is supported and is not reported missing. The
+diagnostic is advisory only: it does not change export behavior, and no
 credential values are returned.
 
 Phase 15 adds `missingCredentialCount`, the count of empty required credential
@@ -46,9 +58,9 @@ not identify fields or expose values, and does not change compatibility status
 or exporter behavior.
 
 Phase 16 adds `credentialCoveragePercent`, the percentage of known required
-credential fields that are non-empty (one decimal place). It is `null` for
-protocols without a defined credential requirement and does not affect status
-or export behavior.
+credential fields present under the diagnostic's credential rules (one decimal
+place). It is `null` for protocols without a defined credential requirement
+and does not affect status or export behavior.
 
 ## Phase 17 per-format summaries
 

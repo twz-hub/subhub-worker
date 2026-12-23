@@ -13,6 +13,7 @@ function harness(options: {
   writeText?: (text: string) => Promise<void>;
   execCommand?: () => boolean;
   appendError?: Error;
+  boundary?: { token: () => string; check: (owner: string) => boolean };
 }) {
   const messages: Array<{ text: string; type?: string }> = [];
   const classes: string[] = [];
@@ -48,6 +49,7 @@ function harness(options: {
       execCommand: (command: string) => { assert.equal(command, 'copy'); return options.execCommand?.() ?? false; },
     },
     iconHTML: () => '<svg></svg>',
+    SubHubSessionBoundary: options.boundary,
     setTimeout: (callback: () => void) => { const id = ++nextTimer; timers.set(id, callback); allTimers.set(id, callback); return id; },
     clearTimeout: (id: number) => timers.delete(id),
     toast: (text: string, type?: string) => messages.push({ text, type }),
@@ -145,6 +147,24 @@ test('clipboard completions from an older attempt or expired session cannot over
   await expired;
   assert.equal(view.messages.length, 1);
   assert.equal(view.button.innerHTML, '<span>copy</span>');
+});
+
+test('a shared session change blocks a rejected clipboard fallback before execCommand', async () => {
+  let release: ((reason?: Error) => void) | undefined;
+  let marker = 'first';
+  let execCalls = 0;
+  const view = harness({
+    writeText: () => new Promise<void>((_resolve, reject) => { release = reject; }),
+    execCommand: () => { execCalls++; return true; },
+    boundary: { token: () => 'first', check: owner => owner === marker },
+  });
+  const pending = view.copyText('stale value', view.button);
+  marker = 'second';
+  release?.(new Error('clipboard denied'));
+  assert.equal(await pending, false);
+  assert.equal(execCalls, 0);
+  assert.equal(view.appended, false);
+  assert.deepEqual(view.messages, []);
 });
 
 test('busy state preserves original dimensions and label across repeated updates and copy feedback', async () => {

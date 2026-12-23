@@ -61,7 +61,7 @@
     transferRevision++;
     pendingImport = null;
     if (applyButton) applyButton.disabled = true;
-    if (transferPreview) transferPreview.textContent = '';
+    if (transferPreview) { transferPreview.textContent = ''; transferPreview.tabIndex = -1; }
     let value = null;
     if (typeof text === 'string' && text.length > 0 && text.length <= 4096) {
       try { value = normalize(JSON.parse(text)); } catch {}
@@ -71,7 +71,7 @@
       return null;
     }
     pendingImport = value;
-    if (transferPreview) transferPreview.textContent = JSON.stringify(value, null, 2);
+    if (transferPreview) { transferPreview.textContent = JSON.stringify(value, null, 2); transferPreview.tabIndex = 0; }
     if (applyButton) applyButton.disabled = false;
     if (transferStatus) transferStatus.textContent = '预览已就绪。确认后覆盖本浏览器的主题、密度、语言及动态效果；不修改服务端设置。';
     return normalize(value);
@@ -84,15 +84,21 @@
       if (transferStatus) transferStatus.textContent = '语言工具尚未就绪，请刷新面板后重新预览；偏好尚未应用。';
       return false;
     }
+    const initiator = applyButton, mountedRoot = root, wasFocused = !!initiator && document.activeElement === initiator;
     setTheme(value.preferences.theme);
     setDensity(value.preferences.density);
     setMotion(value.preferences.motion);
     languageApi().setLang(value.preferences.language);
     pendingImport = null;
     transferRevision++;
+    const restoreFocus = wasFocused && applyButton === initiator && root === mountedRoot && document.activeElement === initiator;
     if (applyButton) applyButton.disabled = true;
     render();
     if (transferStatus) transferStatus.textContent = '已应用本地偏好。语言与外观的保存状态请查看对应提示；未修改云端设置。';
+    if (restoreFocus && applyButton === initiator && root === mountedRoot && !document.hidden && document.visibilityState !== 'hidden' && [initiator, document.body].includes(document.activeElement)) {
+      const target = [transferPreview, transferInput].find(candidate => candidate?.isConnected && mountedRoot?.contains?.(candidate) && !candidate.disabled && !candidate.closest?.('[hidden], [inert]') && candidate.getClientRects?.().length);
+      target?.focus?.({ preventScroll: true });
+    }
     return true;
   }
 
@@ -101,7 +107,7 @@
     pendingImport = null;
     if (applyButton) applyButton.disabled = true;
     const text = JSON.stringify(snapshot(), null, 2);
-    if (transferPreview) transferPreview.textContent = text;
+    if (transferPreview) { transferPreview.textContent = text; transferPreview.tabIndex = 0; }
     if (transferStatus) transferStatus.textContent = '已生成本地偏好 JSON，可复制保存。不包含账号、节点、凭证、保存视图或云端设置。';
     return text;
   }
@@ -251,7 +257,7 @@
     transferInput = document.createElement('textarea'); transferInput.className = 'input'; transferInput.maxLength = 4096; transferInput.rows = 5;
     transferInput.spellcheck = false;
     transferInput.addEventListener('input', () => {
-      transferRevision++; pendingImport = null; applyButton.disabled = true; transferPreview.textContent = '';
+      transferRevision++; pendingImport = null; applyButton.disabled = true; transferPreview.textContent = ''; transferPreview.tabIndex = -1;
       transferStatus.textContent = '内容已修改，请重新预览后应用。';
     });
     inputLabel.append(caption, transferInput);
@@ -267,7 +273,7 @@
     action('预览恢复默认', () => previewImport(JSON.stringify({ version: 2, preferences: { theme: 'dark', density: 'comfortable', language: 'zh-CN', motion: 'system' } })));
     action('立即恢复默认', resetPreferences);
     transferStatus = document.createElement('p'); transferStatus.setAttribute('role', 'status'); transferStatus.setAttribute('aria-live', 'polite');
-    transferPreview = document.createElement('pre'); transferPreview.tabIndex = 0; transferPreview.setAttribute('aria-label', '偏好导入或导出 JSON 预览');
+    transferPreview = document.createElement('pre'); transferPreview.tabIndex = -1; transferPreview.setAttribute('aria-label', '偏好导入或导出 JSON 预览');
     tools.append(note, inputLabel, actions, transferStatus, transferPreview); root.appendChild(tools);
     pendingImport = null; transferRevision++;
     parent.appendChild(root);

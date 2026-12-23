@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { ResumableSubscriptionSync, type ResumableSyncStorage } from '../src/resumable-subscription-sync';
+import { RESUMABLE_SYNC_LIMITS, ResumableSubscriptionSync, type ResumableSyncStorage } from '../src/resumable-subscription-sync';
+import { MAX_BODY } from '../src/fetch';
 import type { Env } from '../src/types';
 import { sha256 } from '../src/util';
 
@@ -73,12 +74,14 @@ test('remote body ranges persist across engine restart and atomically commit onl
   assert.equal(view.ranges.length, 2);
   assert.equal((view.storage.values.get('remote-sync:job') as any).phase, 'committing');
 
+  view.storage.values.set('remote-sync:circuit:source', { version: 99, failures: 3, openUntil: 0, probeUntil: 0 });
   const committed = await new ResumableSubscriptionSync(view.storage, () => Date.parse('2026-12-12T12:02:00Z')).advance(view.env, sub);
   assert.equal(committed.added, 1800);
   assert.equal(view.source().content_hash, await sha256(body));
   assert.deepEqual(JSON.parse(view.source().traffic), { upload: 10, download: 20, total: 1000 });
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM nodes').get()!.count, 1800);
-  assert.deepEqual([...view.storage.values.keys()], []);
+  assert.deepEqual([...view.storage.values.keys()], ['remote-sync:circuit:source']);
+  assert.equal(view.ranges.length, 2, 'a committing job finishes without making another upstream request');
   assert.ok(view.ranges[1].startsWith('bytes=98304-'));
 });
 
@@ -136,6 +139,37 @@ test('servers that ignore If-Range and change ETag cannot append mixed represent
   assert.equal(view.storage.values.has('remote-sync:job'), false);
 });
 
+test('a changed Content-Range total cannot append a continuation under a reused validator', async context => {
+  const chunkBytes = 96 * 1024;
+  const view = fixture(context, 'x'.repeat(chunkBytes * 3 + 100));
+  const firstBytes = new Uint8Array(chunkBytes * 3 + 100).fill(0x61);
+  const changedBytes = new Uint8Array(chunkBytes * 2 + 200).fill(0x62);
+  const baseline = view.mutations(), priorSource = view.source();
+  view.setResponder((start, end) => {
+    const bytes = view.ranges.length === 1 ? firstBytes : changedBytes;
+    const total = bytes.byteLength;
+    const rangeEnd = Math.min(end, total - 1);
+    return new Response(bytes.slice(start, rangeEnd + 1), { status: 206, headers: {
+      'Content-Range': `bytes ${start}-${rangeEnd}/${total}`, ETag: '"reused-validator"',
+    } });
+  });
+
+  const engine = new ResumableSubscriptionSync(view.storage);
+  await engine.advance(view.env, priorSource);
+  const checkpoint = structuredClone(view.storage.values.get('remote-sync:job'));
+  assert.equal((checkpoint as any).total, firstBytes.byteLength);
+  assert.equal((checkpoint as any).offset, chunkBytes);
+
+  await assert.rejects(() => engine.advance(view.env, priorSource), /分片响应不一致/);
+  assert.equal(view.ranges.length, 2);
+  assert.equal(view.mutations(), baseline);
+  assert.equal(view.source().content_hash, priorSource.content_hash);
+  assert.equal(view.source().node_ids, priorSource.node_ids);
+  assert.equal((view.storage.values.get('remote-sync:circuit:source') as any).failures, 1);
+  assert.equal(view.storage.values.has('remote-sync:job'), false);
+  assert.equal([...view.storage.values.keys()].some(key => key.startsWith('remote-sync:part:')), false);
+});
+
 test('same source id with a changed subscription URL restarts at byte zero without persisting the URL', async context => {
   const view = fixture(context, body), engine = new ResumableSubscriptionSync(view.storage);
   const source = view.source();
@@ -148,6 +182,53 @@ test('same source id with a changed subscription URL restarts at byte zero witho
   assert.notEqual(job.urlHash, oldHash);
   assert.equal(job.offset, 98_304);
   assert.doesNotMatch(JSON.stringify([...view.storage.values]), /changed-feed|8\.8\.4\.4/);
+});
+
+test('corrupt checkpoints beyond the body limit restart without requesting an out-of-range offset', async context => {
+  const view = fixture(context, body), now = Date.parse('2026-12-12T12:00:00Z');
+  view.storage.values.set('remote-sync:job', { version: 1, sourceId: 'source', createdAt: now,
+    expiresAt: now + RESUMABLE_SYNC_LIMITS.lifetimeMs, urlHash: await sha256(view.source().url), offset: 8 * 1024 * 1024 + 1,
+    parts: 0, userinfo: null, phase: 'fetching' });
+
+  await new ResumableSubscriptionSync(view.storage, () => now).advance(view.env, view.source());
+  assert.ok(view.ranges[0].startsWith('bytes=0-'));
+});
+
+test('checkpoints with an offset but no persisted parts restart before fetching a later range', async context => {
+  const view = fixture(context, body), now = Date.parse('2026-12-12T12:00:00Z'), source = view.source();
+  view.storage.values.set('remote-sync:job', { version: 1, sourceId: 'source', createdAt: now,
+    expiresAt: now + RESUMABLE_SYNC_LIMITS.lifetimeMs, urlHash: await sha256(source.url),
+    baselineHash: await sha256(JSON.stringify([source.content_hash, source.node_ids])), offset: RESUMABLE_SYNC_LIMITS.chunkBytes,
+    total: new TextEncoder().encode(body).byteLength, parts: 0, userinfo: null, phase: 'fetching' });
+
+  await new ResumableSubscriptionSync(view.storage, () => now).advance(view.env, source);
+  assert.ok(view.ranges[0].startsWith('bytes=0-'));
+});
+
+test('a checkpoint at the body limit restarts and records fetch failures for source governance', async context => {
+  const view = fixture(context, body), now = Date.parse('2026-12-12T12:00:00Z');
+  view.storage.values.set('remote-sync:job', { version: 1, sourceId: 'source', createdAt: now,
+    expiresAt: now + RESUMABLE_SYNC_LIMITS.lifetimeMs, urlHash: await sha256(view.source().url), offset: MAX_BODY,
+    parts: 0, userinfo: null, phase: 'fetching' });
+  const outcomes: string[] = [];
+  (view.env as any).CLOUD = { recordSourceSync: (_id: string, outcome: string) => outcomes.push(outcome) };
+  view.setResponder(() => { throw new Error('synthetic fetch failure'); });
+  await assert.rejects(new ResumableSubscriptionSync(view.storage, () => now).advance(view.env, view.source()), /无法连接远程服务/);
+  assert.deepEqual(outcomes, ['fetch_failed']);
+  assert.ok(view.ranges[0].startsWith('bytes=0-'));
+});
+
+test('discarding a source deletes the checkpoint and all chunks in one storage operation', async context => {
+  const view = fixture(context, body);
+  const sync = new ResumableSubscriptionSync(view.storage, () => Date.parse('2026-12-12T12:00:00Z'));
+  await sync.advance(view.env, view.source());
+  const deletes: string[][] = [];
+  const originalDelete = view.storage.delete.bind(view.storage);
+  view.storage.delete = async keys => { deletes.push([...keys]); return originalDelete(keys); };
+  assert.equal(await sync.discardSource('source'), true);
+  assert.equal(deletes.length, 1);
+  assert.ok(deletes[0].includes('remote-sync:job'));
+  assert.ok(deletes[0].includes('remote-sync:part:0'));
 });
 
 test('a continuation that drops its established ETag is discarded instead of mixed', async context => {
@@ -192,6 +273,73 @@ test('missing validators abandon ranged continuation and explicitly retry the wh
   assert.equal((view.storage.values.get('remote-sync:job') as any).phase, 'committing');
   assert.equal((await engine.advance(view.env, view.source())).added, 1800);
   assert.equal(view.source().content_hash, await sha256(body));
+});
+
+test('a late or weak ETag cannot establish byte identity for parts already fetched', async context => {
+  for (const firstTag of [null, 'W/"v1"']) {
+    const view = fixture(context, body), encoded = new TextEncoder().encode(body);
+    const engine = new ResumableSubscriptionSync(view.storage);
+    view.setResponder((start, end) => {
+      const etag = firstTag ?? (start > 0 ? '"v2"' : null);
+      return new Response(encoded.slice(start, end + 1), { status: 206, headers: {
+        'Content-Range': `bytes ${start}-${end}/${encoded.length}`, ...(etag && { ETag: etag }),
+      } });
+    });
+    await engine.advance(view.env, view.source());
+    await engine.advance(view.env, view.source());
+    const job = view.storage.values.get('remote-sync:job') as any;
+    assert.equal(job.fullFetch, true);
+    assert.equal(job.offset, 0);
+    assert.equal(view.storage.values.has('remote-sync:part:0'), false);
+    assert.equal(view.source().content_hash, null);
+  }
+});
+
+test('a weak ETag still falls back to a valid Last-Modified validator', async context => {
+  const view = fixture(context, body), encoded = new TextEncoder().encode(body);
+  const modified = 'Wed, 21 Oct 2015 07:28:00 GMT';
+  const engine = new ResumableSubscriptionSync(view.storage);
+  view.setResponder((start, end) => new Response(encoded.slice(start, end + 1), { status: 206, headers: {
+    'Content-Range': `bytes ${start}-${end}/${encoded.length}`, ETag: 'W/"v1"', 'Last-Modified': modified,
+  } }));
+  await engine.advance(view.env, view.source());
+  await engine.advance(view.env, view.source());
+  const job = view.storage.values.get('remote-sync:job') as any;
+  assert.equal(job.fullFetch, undefined);
+  assert.equal(job.lastModified, modified);
+  assert.equal(job.phase, 'committing');
+  assert.equal((await engine.advance(view.env, view.source())).added, 1800);
+  assert.equal(view.source().content_hash, await sha256(body));
+});
+
+test('oversized optional traffic metadata cannot put resumable fetches into a restart loop', async context => {
+  const single = 'trojan://synthetic@edge.example:443#one';
+  for (const status of [200, 206]) {
+    const view = fixture(context, single), engine = new ResumableSubscriptionSync(view.storage);
+    view.setResponder(() => new Response(single, { status, headers: {
+      'subscription-userinfo': 'total=1000;' + 'x'.repeat(4096),
+      ...(status === 206 && { 'Content-Range': `bytes 0-${single.length - 1}/${single.length}` }),
+    } }));
+    await engine.advance(view.env, view.source());
+    assert.equal((await engine.advance(view.env, view.source())).added, 1);
+    assert.equal(view.ranges.length, 1);
+    assert.equal(view.source().traffic, '{}');
+  }
+});
+
+test('a pending remote commit cannot replace a newer local sync for the same URL', async context => {
+  const view = fixture(context, 'trojan://synthetic@old.example:443#old');
+  const engine = new ResumableSubscriptionSync(view.storage);
+  await engine.advance(view.env, view.source());
+  assert.equal((view.storage.values.get('remote-sync:job') as any).phase, 'committing');
+  const updated = await sha256('newer-local-content');
+  view.sqlite.prepare('UPDATE subscriptions SET content_hash=?').run(updated);
+  const before = view.mutations();
+  await engine.advance(view.env, view.source());
+  assert.equal(view.mutations(), before);
+  assert.equal(view.source().content_hash, updated);
+  assert.equal(view.ranges.length, 2);
+  assert.ok(view.ranges[1].startsWith('bytes=0-'));
 });
 
 test('truncated 206 responses discard the checkpoint and never mutate source data', async context => {
@@ -291,6 +439,54 @@ test('a failed half-open probe persists its result and reopens the source circui
   assert.equal(result.openUntil, nowMs + 5 * 60_000);
   assert.equal(result.lastProbeAt, nowMs);
   assert.equal(result.lastProbeResult, 'failure');
+});
+
+test('malformed persisted circuit state fails closed before fetching or replacing resumable data', async context => {
+  const invalidStates = [
+    { version: 2, failures: 0, openUntil: 0, probeUntil: 0 },
+    { version: 1, failures: 4, openUntil: 0, probeUntil: 0 },
+    { version: 1, failures: 1, openUntil: Date.parse('2026-12-12T12:05:00Z'), probeUntil: 0 },
+    { version: 1, failures: 3, openUntil: 0, probeUntil: 0 },
+    { version: 1, failures: 0, openUntil: 0, probeUntil: 0, unexpected: 'private' },
+    { version: 1, failures: 0, openUntil: 0, probeUntil: 0, lastProbeAt: Date.parse('2026-12-12T12:00:00Z') },
+  ];
+  for (const invalid of invalidStates) {
+    const view = fixture(context, body);
+    view.storage.values.set('remote-sync:circuit:source', invalid);
+    view.storage.values.set('remote-sync:job', { version: 99, raw: 'must remain untouched' });
+    const before = structuredClone([...view.storage.values]);
+    const mutations = view.mutations();
+    await assert.rejects(() => new ResumableSubscriptionSync(view.storage).advance(view.env, view.source()), /熔断状态损坏/);
+    assert.equal(view.ranges.length, 0, 'a corrupt breaker must not reach the upstream');
+    assert.equal(view.mutations(), mutations, 'a corrupt breaker must not reach D1');
+    assert.deepEqual([...view.storage.values], before, 'the corrupt circuit and interrupted checkpoint remain available for review');
+  }
+});
+
+test('circuit repair is a preview-bound explicit reset and refuses stale or healthy state', async context => {
+  const view = fixture(context, body), engine = new ResumableSubscriptionSync(view.storage);
+  const key = 'remote-sync:circuit:source';
+  view.storage.values.set(key, { version: 4, failures: 3, openUntil: 0, probeUntil: 0 });
+  view.storage.values.set('remote-sync:circuit:other', { version: 4, failures: 3, openUntil: 0, probeUntil: 0 });
+  const preview = await engine.circuitRepairPreview('source');
+  assert.equal(preview.state, 'corrupt');
+  assert.equal(preview.canRepair, true);
+  assert.match(preview.expectedStateSha256!, /^[a-f0-9]{64}$/);
+  const before = structuredClone(view.storage.values.get(key));
+  const otherBefore = structuredClone(view.storage.values.get('remote-sync:circuit:other'));
+  await assert.rejects(() => engine.repairCircuit('other', preview.expectedStateSha256!), /预览已过期/);
+  assert.deepEqual(view.storage.values.get('remote-sync:circuit:other'), otherBefore);
+  await assert.rejects(() => engine.repairCircuit('source', '0'.repeat(64)), /预览已过期/);
+  assert.deepEqual(view.storage.values.get(key), before);
+  assert.deepEqual(await engine.repairCircuit('source', preview.expectedStateSha256!),
+    { repaired: true, sourceId: 'source', state: 'closed' });
+  assert.deepEqual(view.storage.values.get(key), { version: 1, failures: 0, openUntil: 0, probeUntil: 0 });
+  await assert.rejects(() => engine.repairCircuit('source', preview.expectedStateSha256!), /已恢复或变化/);
+  const healthyBefore = structuredClone(view.storage.values.get(key));
+  await assert.rejects(() => engine.repairCircuit('source', '0'.repeat(64)), /已恢复或变化/);
+  assert.deepEqual(view.storage.values.get(key), healthyBefore);
+  assert.equal((await engine.circuitRepairPreview('source')).state, 'closed');
+  assert.equal(view.ranges.length, 0);
 });
 
 test('stored chunk corruption is detected before any D1 mutation and clears the checkpoint', async context => {

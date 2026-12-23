@@ -151,6 +151,7 @@
     filter.setAttribute('aria-label', text('只显示不同项', 'Show differences only'));
     const rerender = (next, focusClass) => {
       if (container === content) viewOptions = next;
+      if (container === content) invalidateCopy();
       const rendered = render(container, nodes, next);
       const control = focusClass === 'filter' ? rendered?.querySelector?.('input') : rendered?.querySelector?.('select');
       control?.focus();
@@ -264,8 +265,7 @@
 
   function close(restore = true) {
     if (!panel) return;
-    copyRequest++;
-    if (copyButton) copyButton.disabled = false;
+    invalidateCopy();
     const canRestore = restore && authorized() && owner === epoch();
     panel.hidden = true; owner = null; viewOptions = {}; content?.replaceChildren(); status && (status.textContent = '');
     dependencies.closeDialogFocus?.(panel);
@@ -277,6 +277,11 @@
     if (list.length !== viewOptions.columnIds.length) return null;
     const columns = viewOptions.columnIds.map(id => list.find(node => node.id === id));
     return columns.includes(undefined) ? null : columns;
+  }
+
+  function invalidateCopy() {
+    copyRequest++;
+    if (copyButton) copyButton.disabled = false;
   }
 
   function update() {
@@ -299,6 +304,7 @@
     if (trigger.hidden || owner !== epoch()) return close(false);
     const columns = orderedColumns(list);
     if (!columns) return close();
+    invalidateCopy();
     const focused = ['input', 'select'].find(tag => content.querySelector(tag) === document.activeElement);
     render(content, columns, viewOptions);
     if (focused) content.querySelector(focused)?.focus();
@@ -338,14 +344,32 @@
         return;
       }
       const request = ++copyRequest;
+      const copyOwner = owner, transferFocus = document.activeElement === copyButton;
+      const current = () => {
+        if (request !== copyRequest || panel.hidden || !authorized() || owner !== copyOwner || copyOwner !== epoch()) return false;
+        const columns = orderedColumns(selected());
+        return columns && textSummary(columns, viewOptions) === summary;
+      };
       copyButton.disabled = true;
       try {
         await globalThis.navigator.clipboard.writeText(summary);
-        if (request === copyRequest && !panel.hidden && owner === epoch()) status.textContent = text('对比摘要已复制。', 'Comparison summary copied.');
+        if (current()) status.textContent = text('对比摘要已复制。', 'Comparison summary copied.');
       } catch {
-        if (request === copyRequest && !panel.hidden && owner === epoch()) status.textContent = text('复制失败；请手动选择对比内容复制。', 'Copy failed; select and copy the comparison manually.');
+        if (current()) status.textContent = text('复制失败；请手动选择对比内容复制。', 'Copy failed; select and copy the comparison manually.');
       } finally {
-        if (request === copyRequest) copyButton.disabled = false;
+        if (request === copyRequest) {
+          const stillCurrent = current();
+          copyButton.disabled = !stillCurrent;
+          if (stillCurrent) {
+            const active = document.activeElement;
+            const focusable = target => target && !target.hidden && !target.disabled && target.isConnected !== false &&
+              !target.closest?.('[hidden], [inert], [aria-hidden="true"]') && target.getClientRects?.().length !== 0;
+            if (transferFocus && !document.hidden && document.visibilityState !== 'hidden' && focusable(panel) &&
+                (!active || active === document.body || active === document.documentElement || active.isConnected === false)) {
+              [copyButton, closeButton, content].find(focusable)?.focus?.({ preventScroll: true });
+            }
+          }
+        }
       }
     });
     dialog.append(heading, content, status, copyButton, closeButton); panel.appendChild(dialog); document.body.appendChild(panel); panel.addEventListener('click', event => { if (event.target === panel) close(); }); update(); return trigger;

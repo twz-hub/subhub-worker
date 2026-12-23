@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/user-workspace.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/user-workspace.css', import.meta.url), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 class Element {
@@ -18,6 +19,7 @@ class Element {
   value = '';
   text = '';
   dataset = {};
+  ownerDocument = null;
   constructor(tagName = 'div') { this.tagName = tagName; }
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return this.text + this.children.map(child => child.textContent).join(''); }
@@ -27,6 +29,11 @@ class Element {
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   removeAttribute(name) { this.attributes.delete(name); }
   addEventListener(name, listener) { this.listeners.set(name, listener); }
+  focus() { this.ownerDocument.activeElement = this; }
+  querySelector(selector) {
+    const id = selector.match(/^\[data-favorite-id="([\w-]+)"\]$/)?.[1];
+    return id ? find(this, item => item.attributes.get('data-favorite-id') === id) : undefined;
+  }
   async fire(name = 'click', values = {}) {
     return this.listeners.get(name)?.({ target: this, preventDefault() {}, ...values });
   }
@@ -41,6 +48,7 @@ function fixture(initial = {}, suppliedStorage = new Map()) {
   const roots = new Map(['my-home', 'my-nodes', 'my-tools', 'my-account'].map(page => ['page-' + page, new Element('section')]));
   const session = { epoch: 1, id: 'alice', username: 'alice', authenticated: true, admin: false, ...initial };
   const calls = [], messages = [], navigations = [], actions = [], timers = new Map();
+  const document = { activeElement: null };
   let timerNumber = 0, security = 0, storageFails = false, confirmation = async () => true, subscriptionLoad = async () => ({ status: 'approved' });
   const element = id => roots.get(id) || [...roots.values()].map(root => find(root, item => item.id === id)).find(Boolean);
   const localStorage = {
@@ -48,7 +56,10 @@ function fixture(initial = {}, suppliedStorage = new Map()) {
     setItem(key, value) { if (storageFails) throw new Error('storage blocked'); suppliedStorage.set(key, value); },
   };
   const window = {};
-  const context = { window, document: { getElementById: element, createElement: tag => new Element(tag) },
+  Object.assign(document, { getElementById: element, createElement: tag => {
+    const created = new Element(tag); created.ownerDocument = document; return created;
+  } });
+  const context = { window, document,
     localStorage, URLSearchParams, Intl, Date,
     setTimeout(fn) { const id = ++timerNumber; timers.set(id, fn); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -69,7 +80,7 @@ function fixture(initial = {}, suppliedStorage = new Map()) {
       download: async target => { actions.push({ action: 'download', target }); return true; },
     },
   });
-  return { workspace, roots, element, session, calls, messages, navigations, actions, suppliedStorage,
+  return { workspace, roots, element, session, calls, messages, navigations, actions, suppliedStorage, document,
     security: () => security,
     setStorageFailure(value) { storageFails = value; },
     setConfirmation(value) { confirmation = value; },
@@ -95,6 +106,16 @@ const overview = (status = 'approved', extra = {}) => ({ ok: true,
 const nodes = (items = [node('line-1')], extra = {}) => ({ ok: true, nodes: items, total: 45, filtered: 45, offset: 0, limit: 20, summary, ...extra });
 const check = (target = 'clash', extra = {}) => ({ ok: true, check: { target, eligible: 45, exported: 42, skipped: 3,
   groups: 5, ready: true, checked_at: '2026-12-12T05:00:00Z', issues: ['3 个节点不支持此格式'], ...extra } });
+
+test('mobile workspace controls override compact desktop touch sizes', () => {
+  assert.doesNotMatch(stylesheet, /\.user-line-table-head\s*\{[^}]*display:\s*none/);
+  assert.match(stylesheet, /\.user-line-table-head\s*\{[^}]*position:\s*absolute;[^}]*clip-path:\s*inset\(50%\)/);
+  assert.match(stylesheet, /@media\s*\(max-width:\s*760px\),\s*\(pointer:\s*coarse\)[\s\S]*?\.user-page-head \.icon-btn\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;[^}]*flex-basis:\s*44px;/);
+  assert.match(stylesheet, /@media\s*\(max-width:\s*760px\),\s*\(pointer:\s*coarse\)[\s\S]*?\.user-line-pager \.select\s*\{[^}]*min-height:\s*44px;/);
+  assert.match(stylesheet, /@media\s*\(max-width:\s*760px\),\s*\(pointer:\s*coarse\)[\s\S]*?\.user-favorite-toggle\s*\{[^}]*min-height:\s*44px;/);
+  assert.match(stylesheet, /@media\s*\(max-width:\s*760px\),\s*\(pointer:\s*coarse\)[\s\S]*?\.user-favorite-button\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;/);
+  assert.match(stylesheet, /@media\s*\(min-width:\s*761px\) and \(pointer:\s*coarse\)[\s\S]*?\.user-line-table-head,\s*\.user-line-row\s*\{\s*grid-template-columns:\s*44px/);
+});
 
 test('workspace makes no personal requests for an anonymous visitor or administrator', async () => {
   for (const initial of [{ authenticated: false }, { admin: true }, { id: '' }]) {
@@ -196,8 +217,10 @@ test('favorites store only bounded opaque IDs and work beyond the currently disp
   const f = fixture();
   let loading = f.workspace.load('my-nodes'); f.respond(nodes([node('line-1'), node('line-2')])); await loading;
   let favorite = find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2');
+  favorite.focus();
   await favorite.fire();
   favorite = find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2');
+  assert.equal(f.document.activeElement, favorite, 're-rendering a favorite keeps focus on its replacement control');
   assert.equal(favorite.attributes.get('aria-pressed'), 'true');
   const [key, saved] = [...f.suppliedStorage][0];
   assert.match(key, /alice/); assert.deepEqual(JSON.parse(saved), ['line-2']);
@@ -207,8 +230,10 @@ test('favorites store only bounded opaque IDs and work beyond the currently disp
   assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('ids'), 'line-2');
   f.respond(nodes([node('line-2')], { filtered: 1 })); await loading;
   favorite = find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2');
+  favorite.focus();
   loading = favorite.fire();
   assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('ids'), '');
+  assert.equal(f.document.activeElement, f.element('userNodeSearch'), 'removing the focused row returns focus to search');
   f.respond(nodes([], { filtered: 0 })); await loading;
   assert.match(f.element('userNodeList').textContent, /暂无收藏/);
 });

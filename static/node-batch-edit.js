@@ -230,7 +230,7 @@
       if (document.activeElement === document.body || document.activeElement === view.cancel) {
         if (origin && origin.isConnected !== false && !origin.disabled) origin.focus?.({ preventScroll: true });
         else if (view.report.length && !view.download.disabled) view.download.focus?.({ preventScroll: true });
-        else view.fields.find?.focus?.({ preventScroll: true });
+        else Object.values(view.fields)[0]?.focus?.({ preventScroll: true });
       }
     }
   }

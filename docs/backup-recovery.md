@@ -172,9 +172,18 @@ before restore. These unkeyed digests detect corruption, not a database editor
 who rewrites both content and every related digest. Pre-migration points remain
 readable with `chunkIntegrity: "legacy"` when their existing size/body checks
 pass; their next changed daily snapshot receives chunk digests. The
-administrator backup-list inspection verifies up to the retained seven points
-and classifies each as ready, requiring review, or damaged using the same
-restore-preview normalization and integrity checks as actual restore.
+administrator backup-list inspection pages the retained recovery points and
+classifies each as ready, requiring review, or damaged using the same
+restore-preview normalization and integrity checks as actual restore. By default
+it returns up to 14 entries, covering the retention policy's seven unprotected
+points plus up to seven active protected points. If a legacy database contains
+more rows, request another page with the opaque `nextBefore` cursor; page order
+is `created DESC,name DESC`, and deleting a cursor row does not invalidate later
+pages. A page is a keyset view rather than a database snapshot: start again from
+the first page to include newer backups created after pagination began.
+Migration `0014_backup_recovery_point_page_index.sql` adds the matching D1 index
+so continuation reads can follow the ordered keyset without sorting the entire
+legacy inventory on each page.
 
 Versionless and versions 1–3 remain accepted. Restore canonicalizes the legacy
 version marker to version 3 before applying current normalization, while
@@ -225,6 +234,35 @@ writes both metadata sections in one storage transaction. On failure, D1
 compensation and health-job restoration share one D1 batch and run only if the
 restored target still matches its post-restore fingerprint. This prevents both
 the metadata apply and its compensation from overwriting a concurrent change.
+
+## Protect recovery points from retention cleanup
+
+An administrator can inspect protected recovery points with
+`GET /api/backups/protections`. The bounded response includes the global state
+revision and each entry revision. To protect an already stored, fully verified
+backup, send `POST /api/backups/protections` with
+`{"action":"protect","name":"subhub-auto-20261221.json","expiresInDays":30,"confirmed":true,"expectedStateRevision":0,"expectedRevision":0}`.
+The first entry uses `expectedRevision:0`; a re-protection or extension uses
+the currently listed entry revision. To release a protection, send the same
+confirmation and both expected revisions with `action:"release"` and omit
+`expiresInDays`. Stale global or entry revisions return 409. Protection is
+limited to seven active recovery points and 90 days per operation.
+
+Each protection stores the exact body SHA-256 and is only created after
+verifying the backup. The list re-verifies active entries; missing, damaged or
+changed content and malformed retention state fail closed. Manual deletion
+returns 409 while protection is active. Daily cleanup keeps the newest seven
+unprotected points in addition to active protections; expired entries are
+removed during cleanup. If the current day's rolling point is protected and
+business content changes, refresh stores a separate digest-suffixed backup
+instead of replacing the protected bytes. The refresh response returns its
+actual name. D1 keeps at most seven active protections; older unprotected
+recovery points remain subject to ordinary retention, so download and archive
+independent copies for database-loss recovery.
+
+Both protection endpoints use the heavy per-account/coordinator rate budget.
+The fixed-path administrator audit records method and HTTP status, but never
+the selected backup name, digest, expiration or backup contents.
 
 ## Archive a downloaded business backup
 

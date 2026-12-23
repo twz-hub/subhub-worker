@@ -27,10 +27,11 @@ const token = 'uk-' + 'a'.repeat(48);
 class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');
   readonly queries: string[] = [];
+  private batchTail: Promise<void> = Promise.resolve();
   beforeQuery?: (sql: string) => void;
   constructor() {
     this.sqlite.exec('PRAGMA foreign_keys=ON');
-    for (const file of ['0001_initial.sql', '0002_free_indexes.sql', '0003_subscription_access.sql']) {
+    for (const file of ['0001_initial.sql', '0002_free_indexes.sql', '0003_subscription_access.sql', '0013_subscription_access_ledger.sql']) {
       this.sqlite.exec(readFileSync(new URL('../migrations/' + file, import.meta.url), 'utf8'));
     }
     this.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', String(FINGERPRINT_VERSION));
@@ -46,6 +47,10 @@ class MemoryD1 {
       bind(...values: any[]) { this.values = values; return this; },
       async all() {
         database.queries.push(sql); database.beforeQuery?.(sql);
+        if (/^\s*(?:INSERT|UPDATE|DELETE)\b/i.test(sql) && !/\bRETURNING\b/i.test(sql)) {
+          const result = database.sqlite.prepare(sql).run(...this.values);
+          return { results: [], success: true, meta: { changes: Number(result.changes) } };
+        }
         return { results: database.sqlite.prepare(sql).all(...this.values), success: true, meta: { changes: 0 } };
       },
       async first() {
@@ -60,13 +65,19 @@ class MemoryD1 {
     };
   }
   async batch(statements: Array<{ all: () => Promise<unknown> }>) {
-    this.sqlite.exec('BEGIN');
+    const previous = this.batchTail;
+    let release!: () => void;
+    this.batchTail = new Promise(resolve => { release = resolve; });
+    await previous;
     try {
-      const result = [];
-      for (const statement of statements) result.push(await statement.all());
-      this.sqlite.exec('COMMIT');
-      return result;
-    } catch (error) { this.sqlite.exec('ROLLBACK'); throw error; }
+      this.sqlite.exec('BEGIN');
+      try {
+        const result = [];
+        for (const statement of statements) result.push(await statement.all());
+        this.sqlite.exec('COMMIT');
+        return result;
+      } catch (error) { this.sqlite.exec('ROLLBACK'); throw error; }
+    } finally { release(); }
   }
   approve(user = 'alice', value = token) {
     this.sqlite.prepare(`INSERT INTO user_subscriptions(user_id,status,token,request_note,review_note,created,updated,reviewed_at)

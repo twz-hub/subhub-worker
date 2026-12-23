@@ -23,14 +23,20 @@ const FAIRNESS_BURST_ALLOWANCE: Partial<Record<ManagedClass, number>> = Object.f
   read: 12, write: 3, heavy: 2, alert_match: 1,
 });
 const externalAuth = new Set(['/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/password', '/api/users/create']);
+const protectedExternalAuth = new Set(['/api/me/password', '/api/users/password', '/api/users/create']);
 const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/revoke', '/api/me/sessions/revoke-all',
   '/api/backups/recovery-drill', '/api/backups/recovery-drill/events', '/api/ops/consistency-repair',
   '/api/health/alerts/inbox/audit', '/api/health/alerts/inbox/audit/export', '/api/health/alerts/inbox/export',
   '/api/health/alerts/inbox/integrity',
+  '/api/subs/sync/staged/history/export',
+  '/api/subs/sync/history/export',
+  '/api/subs/sync/circuit/repair',
+  '/api/subscriptions/signed-link/revoke-token',
   '/api/health/probe-fairness/emergency-recovery',
   '/api/nodes/failed-cleanup',
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
-const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '/api/config/compare', '/api/audit/alerts', '/api/nodes/import', '/api/nodes/import/statistics', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
+const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '/api/config/compare', '/api/audit/alerts', '/api/nodes/import', '/api/nodes/import/statistics', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/preview', '/api/subs/sync/staged',
+  '/api/subscription-requests/history',
   '/api/nodes/dedup-preview', '/api/nodes/dedup-plan-v2', '/api/nodes/pool-plan', '/api/export/compatibility', '/api/subs/failover/preview', '/api/alerts/channels/preview',
   '/api/rate-limits/report/export', '/api/rate-limits/report/trends', '/api/health/scores/snapshot-delta-alerts/evaluate',
   '/api/rate-limits/alerts/history', '/api/rate-limits/alerts/escalations/report',
@@ -41,11 +47,12 @@ const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '
   '/api/health/alerts', '/api/health/alerts/preview', '/api/subs/conflicts/preview',
   '/api/subs/preflight', '/api/my/subscription/check', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
   '/api/health/scores/snapshot-comparison', '/api/audit/retention-policy/audit/verify',
-  '/api/restore', '/api/backup', '/api/backups/download', '/api/backups/refresh', '/api/backups/recovery-plan', '/api/ops/consistency-audit',
+  '/api/restore', '/api/backup', '/api/backups', '/api/backups/download', '/api/backups/refresh', '/api/backups/recovery-plan', '/api/ops/consistency-audit',
   '/api/backups/restore-preview', '/api/backups/restore', '/api/subs/sla/preview',
   '/api/backups/compare/evidence/verify',
   '/api/backups/compare/evidence/attestation', '/api/backups/compare/evidence/attestation/keys',
   '/api/backups/compare/evidence/attestation/verify',
+  '/api/backups/protections',
   '/api/ops/capacity-alerts',
   '/api/nodes/pool-fairness', '/api/alerts/dedup/preview', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
 
@@ -70,6 +77,11 @@ export function apiRateLimitClass(method: string, path: string): ApiRateClass {
   if (method === 'GET' && path === '/api/subs/sync/staged') return 'read';
   if (heavy.has(path) || path.startsWith('/api/export/')) return 'heavy';
   return method === 'GET' ? 'read' : 'write';
+}
+
+export function anonymousAdmissionPath(method: string, path: string): string {
+  const canonicalPath = canonicalApiPath(path) || path;
+  return method === 'POST' && protectedExternalAuth.has(canonicalPath) ? canonicalPath : '/api/me';
 }
 
 function windowValue(input: unknown, nowMs: number): RateWindow | undefined {
@@ -107,8 +119,13 @@ export function normalizeApiRateLimits(input: unknown, nowMs = Date.now()): ApiR
 }
 
 export function admitApiRequest(input: unknown, method: string, path: string, owner = '', nowMs = Date.now()) {
-  const state = normalizeApiRateLimits(input, nowMs), category = apiRateLimitClass(method, path);
-  if (category === 'external_auth') return { state, retrySeconds: 0 };
+  const state = normalizeApiRateLimits(input, nowMs);
+  let category = apiRateLimitClass(method, path);
+  if (category === 'external_auth') {
+    const canonicalPath = canonicalApiPath(path) || path;
+    if (method === 'POST' && protectedExternalAuth.has(canonicalPath)) category = 'write';
+    else return { state, retrySeconds: 0 };
+  }
   const limits = API_RATE_LIMITS[category], global = state.global[category] || { at: nowMs, count: 0 };
   const retry = (at: number) => Math.max(1, Math.ceil((at + API_RATE_WINDOW_MS - nowMs) / 1000));
   if (global.count >= limits.global) return { state, retrySeconds: retry(global.at) };

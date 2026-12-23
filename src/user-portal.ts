@@ -3,6 +3,9 @@ import { buildConfig, configYAML, exportLinks, toSingboxConfig } from './exporte
 import { countryLabel } from './parser';
 import { exportNodes, getSettings } from './store';
 import { fail, now, ok, PublicError, randomHex } from './util';
+import { SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID, subscriptionAccessLedgerGuardIsValid, subscriptionAccessLedgerGuardStatement,
+  subscriptionAccessLedgerInsertStatement, subscriptionAccessLedgerPruneStatement,
+  subscriptionAccessLedgerReturnedRow } from './subscription-access-ledger';
 
 interface PortalAccount {
   id: string;
@@ -199,10 +202,19 @@ export const userPortalRoutes: Record<string, Handler> = {
     const previous = ctx.data.expected_token;
     if (typeof previous !== 'string' || !/^uk-[a-f0-9]{48}$/.test(previous)) return fail('当前订阅链接无效，请刷新后重试');
     const token = 'uk-' + randomHex(24), updated = now();
-    const changed = await ctx.env.DB.prepare(`UPDATE user_subscriptions SET token=?,updated=?
+    const results = await ctx.env.DB.batch([
+      subscriptionAccessLedgerGuardStatement(ctx.env.DB),
+      ctx.env.DB.prepare(`UPDATE user_subscriptions SET token=?,updated=?
       WHERE user_id=? AND status='approved' AND token=?
-      AND EXISTS(SELECT 1 FROM users WHERE id=? AND role='user' AND session_version=?) RETURNING token,updated`)
-      .bind(token, updated, owner.id, previous, owner.id, ctx.session!.version).first<{ token: string; updated: string }>();
+      AND EXISTS(SELECT 1 FROM users WHERE id=? AND role='user' AND session_version=?)
+      AND ${SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID} RETURNING token,updated`)
+        .bind(token, updated, owner.id, previous, owner.id, ctx.session!.version),
+      subscriptionAccessLedgerInsertStatement(ctx.env.DB, { userId: owner.id, event: 'rotated', previousStatus: 'approved',
+        status: 'approved', actorId: owner.id, actorRole: 'user', at: updated }),
+      subscriptionAccessLedgerPruneStatement(ctx.env.DB),
+    ]);
+    if (!subscriptionAccessLedgerGuardIsValid(results[0])) return fail('订阅授权历史账本损坏，拒绝更改', 503);
+    const changed = subscriptionAccessLedgerReturnedRow(results[1]) as unknown as { token: string; updated: string } | null;
     return changed ? ok(changed) : fail('订阅链接或开通状态已变化，请刷新后重试', 409);
   },
 };

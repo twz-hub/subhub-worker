@@ -28,19 +28,33 @@ function fixture({ bind = true } = {}) {
   let observer;
   let document;
   class Element {
-    constructor(tag) { this.tag = tag; this.children = []; this.handlers = new Map(); this._value = ''; this.textContent = ''; this.disabled = false; this.hidden = false; }
+    constructor(tag) { this.tag = tag; this.children = []; this.handlers = new Map(); this._value = ''; this.textContent = ''; this.disabled = false; this.hidden = false; this.isConnected = true; this.focusCount = 0; }
+    get disabled() { return this._disabled; }
+    set disabled(value) {
+      this._disabled = value;
+      if (value && document?.activeElement === this) document.activeElement = document.body;
+    }
     get value() { return this._value; }
     set value(value) { this._value = value; }
     append(...children) {
       this.children.push(...children);
+      for (const child of children) child.parentElement = this;
       if (this.tag === 'select' && !this._value) this._value = children[0]?.value || '';
     }
     replaceChildren(...children) {
       this.children = children;
+      for (const child of children) child.parentElement = this;
       if (this.tag === 'select') this._value = children[0]?.value || '';
     }
     setAttribute(name, value) { this[name] = value; }
-    focus() { document.activeElement = this; }
+    closest() {
+      for (let node = this; node; node = node.parentElement) {
+        if (node.hidden || node.inert || node['aria-hidden'] === 'true') return node;
+      }
+      return null;
+    }
+    getClientRects() { return this.rendered === false ? [] : [{}]; }
+    focus() { if (!this.disabled && !this.hidden) { this.focusCount++; document.activeElement = this; } }
     addEventListener(type, callback) { this.handlers.set(type, callback); }
     click() {
       if (this.tag === 'a') downloads.push({ href: this.href, name: this.download });
@@ -56,6 +70,9 @@ function fixture({ bind = true } = {}) {
   document = {
     activeElement: null,
     body,
+    documentElement: new Element('html'),
+    hidden: false,
+    visibilityState: 'visible',
     getElementById: id => id === 'subSourceList' ? sourceList : id === 'page-import' ? page : null,
     createElement(tag) { const node = new Element(tag); elements.push(node); return node; },
   };
@@ -120,6 +137,12 @@ async function load(view, name, id) {
   const promise = view.tools.refresh();
   view.requests.at(-1).resolve(sourceResponse(name, id));
   await promise;
+}
+
+async function generateConfig(view, text = 'private config') {
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ size: text.length, text: async () => text }) });
+  await exporting;
 }
 
 function importNavigation() {
@@ -228,7 +251,7 @@ test('source tools load and download the selected format in the current session'
   assert.equal(view.requests.length, requestCount);
   assert.match(view.status.textContent, /含敏感连接信息/);
   assert.equal(view.status.getAttribute?.('aria-atomic') || view.status['aria-atomic'], 'true');
-  assert.equal(view.source.disabled, false);
+  assert.equal(view.source.disabled, true);
 });
 
 test('load and export failures offer safe retry actions with useful guidance', async () => {
@@ -265,7 +288,9 @@ test('successful manual retries move focus away from controls that become hidden
   view.requests.at(-1).resolve(sourceResponse());
   await retriedLoad;
   assert.equal(view.retry.hidden, true);
-  assert.equal(view.document.activeElement, view.source);
+  assert.equal(view.source.disabled, true);
+  assert.equal(view.target.disabled, false);
+  assert.equal(view.document.activeElement, view.target);
 
   const failedExport = view.download.click();
   view.requests.at(-1).resolve({ ok: false, status: 500, json: async () => ({ error: '格式生成失败' }) });
@@ -276,6 +301,63 @@ test('successful manual retries move focus away from controls that become hidden
   await retriedExport;
   assert.equal(view.retry.hidden, true);
   assert.equal(view.document.activeElement, view.download);
+});
+
+test('successful source retries restore enabled pickers for multiple or empty sources', async () => {
+  for (const sources of [[], [
+    { id: 'source-a', name: 'Source A', node_count: 2 },
+    { id: 'source-b', name: 'Source B', node_count: 3 },
+  ]]) {
+    const view = fixture();
+    const failedLoad = view.tools.refresh();
+    view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: '暂时无法连接' }) });
+    await failedLoad;
+    view.retry.focus();
+    const retrying = view.retry.click();
+    assert.equal(view.source.disabled, true);
+    assert.equal(view.target.disabled, true);
+    assert.equal(view.refresh.disabled, true);
+    view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources }) });
+    await retrying;
+    assert.equal(view.retry.hidden, true);
+    assert.equal(view.source.disabled, sources.length === 0);
+    assert.equal(view.target.disabled, false);
+    assert.equal(view.refresh.disabled, false);
+    assert.equal(view.document.activeElement, sources.length ? view.source : view.target);
+  }
+});
+
+test('source retry completion does not steal focus after the user moves or the request is superseded', async () => {
+  for (const action of ['move-focus', 'close', 'close-reopen', 'switch-account']) {
+    const view = fixture();
+    const failedLoad = view.tools.refresh();
+    view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: '暂时无法连接' }) });
+    await failedLoad;
+    view.retry.focus();
+    const retrying = view.retry.click();
+    const request = view.requests.at(-1);
+    const other = view.document.createElement('button');
+    if (action === 'move-focus') other.focus();
+    else if (action === 'switch-account') view.setSession({ epoch: 2, id: 'admin-b', admin: true });
+    else {
+      view.page.hidden = true;
+      view.observer();
+      if (action === 'close-reopen') {
+        view.page.hidden = false;
+        view.observer();
+        view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources: [
+          { id: 'current', name: 'Current', node_count: 2 },
+          { id: 'other', name: 'Other', node_count: 1 },
+        ] }) });
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+    const focused = view.document.activeElement;
+    request.resolve(sourceResponse('Stale', 'stale'));
+    await retrying;
+    assert.equal(view.document.activeElement, focused, action);
+    if (action === 'close-reopen') assert.equal(view.source.value, 'current');
+  }
 });
 
 test('failed source refresh keeps stale inventory warnings and a retry across option changes', async () => {
@@ -357,6 +439,7 @@ test('source picker discloses when its bounded list omits additional sources', a
   view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources }) });
   await loading;
   assert.equal(view.source.children.length, 100);
+  assert.equal(view.source.disabled, false);
   assert.equal(view.source.children[99].value, 'source-99');
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
   await view.source.dispatch('change');
@@ -374,6 +457,7 @@ test('refresh never silently changes an unavailable source selection to another 
 
   assert.equal(view.source.value, '');
   assert.equal(view.source.children[0].textContent, '原来源已不可用，请重新选择');
+  assert.equal(view.source.disabled, false);
   assert.equal(view.download.disabled, true);
   assert.match(view.status.textContent, /上次选择的订阅来源已不在刷新结果中/);
   const requestCount = view.requests.length;
@@ -409,8 +493,10 @@ test('an empty refresh preserves the need to reselect only for the current sessi
   view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [] }) });
   await refreshing;
   assert.match(view.status.textContent, /没有可导出的订阅来源/);
+  assert.equal(view.source.disabled, true);
   await load(view, 'Other source', 'other');
   assert.equal(view.source.value, '');
+  assert.equal(view.source.disabled, false);
   assert.equal(view.download.disabled, true);
   view.setSession({ epoch: 2, id: 'admin-b', admin: true });
   await load(view, 'New source', 'new');
@@ -519,6 +605,166 @@ test('copy disables during a pending clipboard write and duplicate activation is
   assert.equal(view.copy.disabled, false);
   assert.equal(view.copy['aria-busy'], 'false');
   assert.equal(view.copy.textContent, '复制刚生成配置');
+});
+
+test('source refresh and export restore their focused actions after success or failure', async () => {
+  for (const action of ['refresh', 'download']) {
+    for (const rejected of [false, true]) {
+      const view = fixture();
+      await load(view);
+      view[action].focus();
+      const pending = view[action].click();
+      assert.equal(view.document.activeElement, view.document.body);
+      assert.equal(view[action].disabled, true);
+      if (rejected) view.requests.at(-1).reject(new Error('network_unavailable'));
+      else view.requests.at(-1).resolve(action === 'refresh' ? sourceResponse()
+        : { ok: true, status: 200, blob: async () => ({ size: 4, text: async () => 'data' }) });
+      await pending;
+      assert.equal(view.document.activeElement, rejected ? view.retry : view[action], `${action}, rejected=${rejected}`);
+      assert.equal(view[action].disabled, false);
+    }
+  }
+});
+
+test('source refresh and export do not restore outside, hidden or superseded focus', async () => {
+  for (const action of ['refresh', 'download']) {
+    for (const rejected of [false, true]) {
+      for (const change of ['outside', 'unfocused', 'hidden-parent', 'inert-parent', 'aria-hidden-parent', 'css-panel', 'css-target', 'disconnected', 'document-hidden', 'visibility-hidden', 'clear', 'close-reopen', 'new-epoch', 'other-account', 'lost-role']) {
+        const view = fixture();
+        await load(view);
+        if (change !== 'unfocused') view[action].focus();
+        else view.document.activeElement = view.document.body;
+        const pending = view[action].click();
+        const request = view.requests.at(-1);
+        const destination = rejected ? view.retry : view[action];
+        if (change === 'outside') view.document.createElement('input').focus();
+        if (change.endsWith('-parent')) {
+          const parent = view.document.createElement('div'); parent.append(view.panel);
+          if (change === 'inert-parent') parent.inert = true;
+          else parent.setAttribute('aria-hidden', 'true');
+        }
+        if (change === 'css-panel') view.panel.rendered = false;
+        if (change === 'css-target') destination.rendered = false;
+        if (change === 'disconnected') view.panel.isConnected = false;
+        if (change === 'document-hidden') view.document.hidden = true;
+        if (change === 'visibility-hidden') view.document.visibilityState = 'hidden';
+        if (change === 'clear' || change === 'close-reopen') view.tools.clear();
+        if (change === 'close-reopen') await load(view, 'Replacement');
+        if (change === 'new-epoch') view.setSession({ epoch: 2, id: 'admin-a', admin: true }, false);
+        if (change === 'other-account') view.setSession({ epoch: 1, id: 'admin-b', admin: true }, false);
+        if (change === 'lost-role') view.setSession({ epoch: 1, id: 'admin-a', admin: false }, false);
+        const focused = view.document.activeElement;
+        const focusCount = view[action].focusCount;
+        if (rejected) request.reject(new Error('network_unavailable'));
+        else request.resolve(action === 'refresh' ? sourceResponse()
+          : { ok: true, status: 200, blob: async () => ({ size: 4, text: async () => 'data' }) });
+        await pending;
+        assert.equal(view.document.activeElement, focused, `${action}, ${change}, rejected=${rejected}`);
+        assert.equal(view[action].focusCount, focusCount, `${action}, ${change}, rejected=${rejected}`);
+      }
+    }
+  }
+});
+
+test('configuration copy restores its focused action after success or an enabled download after rejection', async () => {
+  for (const rejected of [false, true]) {
+    const view = fixture();
+    await load(view);
+    await generateConfig(view);
+    view.copy.focus();
+    const gate = deferred(); view.clipboardGate = gate;
+    const copying = view.copy.click();
+    assert.equal(view.document.activeElement, view.document.body);
+    assert.equal(view.copy.disabled, true);
+    if (rejected) gate.reject(new Error('clipboard_denied')); else gate.resolve();
+    await copying;
+    assert.equal(view.document.activeElement, rejected ? view.download : view.copy);
+    assert.equal(view.copy.hidden, rejected);
+    assert.equal(view.download.disabled, false);
+    assert.equal(view.copy['aria-busy'], 'false');
+  }
+});
+
+test('configuration copy recovers detached or document-root focus without refocusing a retained action', async () => {
+  for (const destination of ['detached', 'document-root', 'retained']) {
+    const view = fixture();
+    await load(view);
+    await generateConfig(view);
+    view.copy.focus();
+    const gate = deferred(); view.clipboardGate = gate;
+    const copying = view.copy.click();
+    view.document.activeElement = destination === 'detached' ? { isConnected: false }
+      : destination === 'document-root' ? view.document.documentElement : view.copy;
+    gate.resolve(); await copying;
+    assert.equal(view.document.activeElement, view.copy, destination);
+    assert.equal(view.copy.focusCount, destination === 'retained' ? 1 : 2, destination);
+  }
+});
+
+test('configuration copy does not steal focus from another control or a hidden or replaced context', async () => {
+  for (const rejected of [false, true]) {
+    for (const action of ['outside', 'unfocused', 'hidden-panel', 'hidden-parent', 'inert-parent', 'aria-hidden-parent', 'css-panel', 'css-target', 'disconnected-panel', 'disconnected-target', 'document-hidden', 'visibility-hidden', 'clear', 'pagehide', 'format-change', 'new-epoch', 'other-account', 'lost-role']) {
+      const view = fixture();
+      await load(view);
+      await generateConfig(view);
+      if (action !== 'unfocused') view.copy.focus();
+      else view.document.activeElement = view.document.body;
+      const gate = deferred(); view.clipboardGate = gate;
+      const copying = view.copy.click();
+      const destination = rejected ? view.download : view.copy;
+      if (action === 'outside') view.target.focus();
+      if (action === 'hidden-panel') view.panel.hidden = true;
+      if (action.endsWith('-parent')) {
+        const parent = view.document.createElement('div'); parent.append(view.panel);
+        if (action === 'hidden-parent') parent.hidden = true;
+        if (action === 'inert-parent') parent.inert = true;
+        if (action === 'aria-hidden-parent') parent.setAttribute('aria-hidden', 'true');
+      }
+      if (action === 'css-panel') view.panel.rendered = false;
+      if (action === 'css-target') destination.rendered = false;
+      if (action === 'disconnected-panel') view.panel.isConnected = false;
+      if (action === 'disconnected-target') destination.isConnected = false;
+      if (action === 'document-hidden') view.document.hidden = true;
+      if (action === 'visibility-hidden') view.document.visibilityState = 'hidden';
+      if (action === 'clear') view.tools.clear();
+      if (action === 'pagehide') view.windowEvents.get('pagehide')();
+      if (action === 'format-change') { view.target.value = 'base64'; view.target.dispatch('change'); }
+      if (action === 'new-epoch') view.setSession({ epoch: 2, id: 'admin-a', admin: true }, false);
+      if (action === 'other-account') view.setSession({ epoch: 1, id: 'admin-b', admin: true }, false);
+      if (action === 'lost-role') view.setSession({ epoch: 1, id: 'admin-a', admin: false }, false);
+      const focused = view.document.activeElement;
+      const focusCount = destination.focusCount;
+      if (rejected) gate.reject(new Error('clipboard_denied')); else gate.resolve();
+      await copying;
+      assert.equal(view.document.activeElement, focused, `${action}, rejected=${rejected}`);
+      assert.equal(destination.focusCount, focusCount, `${action}, rejected=${rejected}`);
+    }
+  }
+});
+
+test('an old focused configuration copy cannot focus or release a replacement copy', async () => {
+  for (const rejected of [false, true]) {
+    const view = fixture();
+    await load(view);
+    await generateConfig(view, 'first config');
+    view.copy.focus();
+    const staleGate = deferred(); view.clipboardGate = staleGate;
+    const staleCopy = view.copy.click();
+    await generateConfig(view, 'second config');
+    view.copy.focus();
+    const currentGate = deferred(); view.clipboardGate = currentGate;
+    const currentCopy = view.copy.click();
+    const pendingStatus = view.status.textContent;
+    if (rejected) staleGate.reject(new Error('old_clipboard_denied')); else staleGate.resolve();
+    await staleCopy;
+    assert.equal(view.document.activeElement, view.document.body);
+    assert.equal(view.copy.disabled, true);
+    assert.equal(view.copy['aria-busy'], 'true');
+    assert.equal(view.status.textContent, pendingStatus);
+    currentGate.resolve(); await currentCopy;
+    assert.equal(view.document.activeElement, view.copy);
+    assert.equal(view.copy.disabled, false);
+  }
 });
 
 test('clearing or changing session while copy is pending does not repaint stale feedback', async () => {

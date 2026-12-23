@@ -1,14 +1,101 @@
 import { stringify } from 'yaml';
 import type { NodeRecord } from './types';
-import { assertValidTlsFlags, countryLabel, hasValidTlsFlags, regionOrder } from './parser';
+import { assertValidTlsFlags, countryLabel, hasValidShadowsocksPluginOptionContainer, hasValidTlsFlags, hasValidUdpFlag,
+  normalizeSubscriptionServer, regionOrder } from './parser';
 import { base64Encode, PublicError, str } from './util';
 
 export const MAX_EXPORT_GROUP_MEMBERSHIPS = 20_000;
+const markedInvalidHysteriaBandwidthFields = new WeakMap<Record<string, any>, ReadonlySet<string>>();
 
 export function normalizeExportPort(value: unknown): number | null {
   if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d{1,5}$/.test(value))) return null;
   const port = Number(value);
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
+export function validExportServer(value: unknown): value is string {
+  return normalizeSubscriptionServer(value) !== null;
+}
+
+export function hasValidRealityOptions(detail: Record<string, any>): boolean {
+  const reality = detail['reality-opts'];
+  return reality == null || record(reality) && typeof reality['public-key'] === 'string' && !!reality['public-key'].trim() && !!detail.tls &&
+    (reality['short-id'] == null || typeof reality['short-id'] === 'string' && /^(?:[a-f\d]{2}){0,8}$/i.test(reality['short-id']));
+}
+
+export function validRequiredFields(detail: Record<string, any>, allowMissingCredentials = false): boolean {
+  if (!hasValidUdpFlag(detail)) return false;
+  const hasText = (value: unknown) => typeof value === 'string' && value.length > 0;
+  const optionalText = (value: unknown) => value == null || typeof value === 'string';
+  const requiredText = (value: unknown) => allowMissingCredentials ? optionalText(value) : hasText(value);
+  const requiredString = (value: unknown) => allowMissingCredentials ? optionalText(value) : typeof value === 'string';
+  const textFields: Record<string, string[]> = {
+    ss: ['plugin'], ssr: ['protocol', 'obfs', 'protocol-param', 'obfs-param'], vmess: ['cipher'], vless: ['flow'],
+    hysteria: ['auth-str', 'obfs'], hysteria2: ['obfs', 'obfs-password'],
+    tuic: ['congestion-controller', 'udp-relay-mode'], http: ['username', 'password'], socks5: ['username', 'password'],
+  };
+  if ((textFields[detail.type] || []).some(field => !optionalText(detail[field])) ||
+      !hasValidShadowsocksPluginOptionContainer(detail)) return false;
+  switch (detail.type) {
+    case 'ss': return requiredText(detail.cipher) && requiredString(detail.password);
+    case 'ssr': return requiredText(detail.cipher) && optionalText(detail.protocol) && optionalText(detail.obfs) && requiredText(detail.password);
+    case 'vmess': {
+      const alterId = detail.alterId;
+      return requiredText(detail.uuid) && (alterId === undefined ||
+        (typeof alterId === 'number' || typeof alterId === 'string' && /^\d+$/.test(alterId)) &&
+          Number.isSafeInteger(Number(alterId)) && Number(alterId) >= 0);
+    }
+    case 'vless': return requiredText(detail.uuid);
+    case 'trojan': case 'hysteria2': case 'anytls': return requiredText(detail.password);
+    case 'tuic': return requiredText(detail.uuid) && requiredText(detail.password);
+    case 'snell': return requiredText(detail.psk);
+    case 'http': case 'socks5': case 'hysteria': return true;
+    default: return false;
+  }
+}
+
+export function validTlsAndTransportFields(detail: Record<string, any>): boolean {
+  const textOrAbsent = (value: unknown) => value == null || typeof value === 'string';
+  if (['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(detail.type) && detail.tls === false) return false;
+  if (!textOrAbsent(detail.sni) || !textOrAbsent(detail.servername)) return false;
+  if (!textOrAbsent(detail['client-fingerprint'])) return false;
+  if (detail.alpn != null && (!Array.isArray(detail.alpn) || detail.alpn.some((value: unknown) => typeof value !== 'string'))) return false;
+  if (detail['ech-opts'] != null) {
+    const ech = detail['ech-opts'];
+    if (!record(ech) || ech.config != null && typeof ech.config !== 'string' &&
+        (!Array.isArray(ech.config) || ech.config.some((value: unknown) => typeof value !== 'string')) ||
+        ech['query-server-name'] != null && typeof ech['query-server-name'] !== 'string') return false;
+  }
+  if (detail['reality-opts'] != null) {
+    if (!hasValidRealityOptions(detail)) return false;
+  }
+  if (!textOrAbsent(detail.network)) return false;
+  if (detail.network === 'ws' && detail['ws-opts'] != null) {
+    const options = detail['ws-opts'];
+    if (!record(options) || options.path != null && typeof options.path !== 'string' ||
+        options.headers != null && (!record(options.headers) || Object.values(options.headers).some(value => !textList(value)))) return false;
+  }
+  if (detail.network === 'grpc' && detail['grpc-opts'] != null) {
+    const options = detail['grpc-opts'];
+    if (!record(options) || options['grpc-service-name'] != null && typeof options['grpc-service-name'] !== 'string') return false;
+  }
+  if (detail.network === 'h2' && detail['h2-opts'] != null) {
+    const options = detail['h2-opts'];
+    if (!record(options) || options.path != null && !textList(options.path) || options.host != null && !textList(options.host)) return false;
+  }
+  if (detail.network === 'http' && detail['http-opts'] != null) {
+    const options = detail['http-opts'];
+    if (!record(options) || options.path != null && !textList(options.path) ||
+        options.headers != null && (!record(options.headers) || Object.values(options.headers).some(value => !textList(value)))) return false;
+  }
+  if (detail.network === 'xhttp' && detail['xhttp-opts'] != null) {
+    const options = detail['xhttp-opts'];
+    if (!record(options) || options.path != null && typeof options.path !== 'string' ||
+        options.host != null && typeof options.host !== 'string' ||
+        options.mode != null && !['auto', 'packet-up', 'stream-up', 'stream-one'].includes(options.mode) ||
+        options.extra != null && !record(options.extra)) return false;
+  }
+  return true;
 }
 
 const MAIN = '🚀 节点选择', AUTO = '♻️ 自动选择', FALLBACK = '🐟 漏网之鱼';
@@ -26,7 +113,7 @@ function unique(base: string, used: Set<string>) {
 }
 
 export function collect(nodes: NodeRecord[], excludeDead = false, skipInvalidTls = false) {
-  const used = new Set([MAIN, AUTO, FALLBACK, 'DIRECT', 'REJECT']);
+  const used = new Set([MAIN, AUTO, FALLBACK, 'DIRECT', 'REJECT', 'GLOBAL']);
   const groups = new Map<string, string[]>();
   const labels = new Map<string, string>();
   let membershipCount = 0;
@@ -34,16 +121,23 @@ export function collect(nodes: NodeRecord[], excludeDead = false, skipInvalidTls
   for (const node of [...nodes].sort((a, b) => Number(b.pinned) - Number(a.pinned))) {
     if (node.disabled || (excludeDead && node.status === 'dead')) continue;
     const port = normalizeExportPort(node.detail?.port);
-    if (typeof node.detail?.server !== 'string' || !node.detail.server.trim() || port === null) continue;
+    const server = normalizeSubscriptionServer(node.detail?.server);
+    if (!server || port === null || !validRequiredFields(node.detail) ||
+        !validTlsAndTransportFields(node.detail)) continue;
     if (!hasValidTlsFlags(node.detail)) {
       if (skipInvalidTls) continue;
       assertValidTlsFlags(node.detail);
     }
     const d = structuredClone(node.detail);
+    d.server = server;
+    const invalidBandwidthFields = invalidHysteriaBandwidthFields(d);
+    for (const field of invalidBandwidthFields) delete d[field];
     for (const k of Object.keys(d)) if (d[k] == null || (d[k] === '' && k !== 'password')) delete d[k];
     d.port = port;
-    const name = unique(node.name || `${d.type}-${d.server}`, used);
+    const rawName = typeof node.name === 'string' ? node.name : '';
+    const name = unique(rawName.trim() ? rawName : `${d.type}-${d.server}`, used);
     const proxy = { ...d, name, port: Number(d.port) };
+    if (invalidBandwidthFields.length) markedInvalidHysteriaBandwidthFields.set(proxy, new Set(invalidBandwidthFields));
     entries.push({ proxy, node });
     const fallbackKey = node.node_group ? 'G|' + node.node_group : node.country || 'OTHER';
     const memberships = node.export_groups?.length ? node.export_groups : [{ key: fallbackKey, label: label(fallbackKey) }];
@@ -126,7 +220,9 @@ function supportedAnyTlsFields(d: Record<string, any>): boolean {
   if (d.servername && d.sni && d.servername !== d.sni) return false;
   const ech = d['ech-opts'];
   if (ech != null && (typeof ech !== 'object' || Array.isArray(ech) ||
-      Object.keys(ech).some(key => !ANYTLS_ECH_FIELDS.has(key)))) return false;
+      Object.keys(ech).some(key => !ANYTLS_ECH_FIELDS.has(key)) ||
+      ech.config != null && typeof ech.config !== 'string' &&
+        (!Array.isArray(ech.config) || ech.config.some((value: unknown) => typeof value !== 'string')))) return false;
   return true;
 }
 
@@ -142,7 +238,7 @@ const record = (value: unknown): value is Record<string, any> => !!value && type
 const onlyKeys = (value: unknown, keys: string[]) => value == null || (record(value) && Object.keys(value).every(key => keys.includes(key)));
 const textList = (value: unknown) => typeof value === 'string' || (Array.isArray(value) && value.every(item => typeof item === 'string'));
 
-function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null } | undefined | null {
+export function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null } | undefined | null {
   if (value == null || value === '') return undefined;
   if (typeof value !== 'string' && (typeof value !== 'number' || !Number.isSafeInteger(value))) return null;
   const match = /^(\d{1,20})(?:\s*([KMGT]?)([Bb])ps)?$/.exec(String(value));
@@ -152,25 +248,36 @@ function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null
   const scales: Record<string, bigint> = { '': 1n, K: 1000n, M: 1000000n, G: 1000000000n, T: 1000000000000n };
   const amount = BigInt(match[1]) * scales[match[2] ?? 'M'];
   if (amount > 18446744073709551615n) return null;
+  if ((match[3] ?? 'b') === 'b' && amount % 8n !== 0n) return null;
   const bytes = (match[3] ?? 'b') === 'b' ? amount / 8n : amount;
   if (bytes < 16384n) return null;
   return { bytes, mbps: bytes % 125000n === 0n ? Number(bytes / 125000n) : null };
 }
 
-export function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | 'link'): boolean {
+export function invalidHysteriaBandwidthFields(d: Record<string, any>): string[] {
+  return d.type === 'hysteria' ? ['up', 'down'].filter(field => hysteriaBandwidth(d[field]) === null) : [];
+}
+
+export function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | 'link', allowMissingCredentials = false): boolean {
+  if (!validRequiredFields(d, allowMissingCredentials) || !validExportServer(d.server) || !validTlsAndTransportFields(d)) return false;
+  if (format === 'link' && Array.isArray(d.alpn) && d.alpn.some((value: string) => value.includes(','))) return false;
   if (d.type === 'anytls') return supportedAnyTlsFields(d);
   const fields = CONNECTION_FIELDS[d.type];
   if (!fields) return false;
+  if (format === 'singbox' && d.type === 'hysteria2' && d['obfs-password'] && !d.obfs) return false;
   if (d.type === 'ss') {
+    if (format === 'link' && typeof d.cipher === 'string' && d.cipher.includes(':')) return false;
     if (d.plugin != null && (typeof d.plugin !== 'string' || !d.plugin || /[;=]/.test(d.plugin))) return false;
     if (d['plugin-opts'] != null && (!d.plugin || !record(d['plugin-opts']) ||
         Object.entries(d['plugin-opts']).some(([key, value]) => !key || /[;=]/.test(key) ||
           !['string', 'boolean', 'number'].includes(typeof value) ||
           typeof value === 'number' && !Number.isFinite(value) || /;/.test(String(value))))) return false;
   }
+  if (format === 'link' && d.type === 'ssr' && ['cipher', 'protocol', 'obfs'].some(field =>
+      typeof d[field] === 'string' && /:|\/\?/.test(d[field]))) return false;
   if (d.type === 'hysteria' && [d.up, d.down].some(value => {
     const bandwidth = hysteriaBandwidth(value);
-    return bandwidth === null || (format === 'link' && bandwidth !== undefined && bandwidth.mbps === null);
+    return format === 'link' && bandwidth !== undefined && bandwidth !== null && bandwidth.mbps === null;
   })) return false;
   const allowed = new Set(['name', 'type', 'server', 'port', 'udp', 'network', 'tls', ...fields]);
   const hasTransport = ['vmess', 'vless', 'trojan'].includes(d.type);
@@ -182,7 +289,8 @@ export function supportedConnectionFields(d: Record<string, any>, format: 'singb
   if ((!hasTransport && network !== 'tcp') || (hasTransport && !['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network) && !xhttp)) return false;
   if (d.type === 'hysteria2' && format === 'link') {
     allowed.add('fingerprint');
-    if (d.fingerprint != null && !/^(?:[a-f\d]{64}|(?:[a-f\d]{2}:){31}[a-f\d]{2})$/i.test(d.fingerprint)) return false;
+    if (d.fingerprint != null && (typeof d.fingerprint !== 'string' ||
+        !/^(?:[a-f\d]{64}|(?:[a-f\d]{2}:){31}[a-f\d]{2})$/i.test(d.fingerprint))) return false;
   }
   if (xhttp) {
     allowed.add('xhttp-opts');
@@ -229,6 +337,9 @@ export function supportedConnectionFields(d: Record<string, any>, format: 'singb
     if (options?.host != null && !textList(options.host)) return false;
     if (options?.headers != null && (!onlyKeys(options.headers, ['Host']) ||
         (options.headers.Host != null && !textList(options.headers.Host)))) return false;
+    const hosts = network === 'h2' ? options?.host : options?.headers?.Host;
+    const hostValues = typeof hosts === 'string' ? [hosts] : hosts;
+    if (format === 'link' && Array.isArray(hostValues) && hostValues.some(host => host.includes(','))) return false;
   }
   // Whitelist what this encoder actually represents. Unknown fields can carry
   // certificate pins, ECH, client keys or a required transport extension.
@@ -253,10 +364,16 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
       if (!supportedAnyTlsFields(d)) return null;
       ob = { ...ob, type: 'anytls', password: str(d.password) }; break;
     case 'hysteria': {
-      const up = hysteriaBandwidth(d.up), down = hysteriaBandwidth(d.down);
+      const invalidFields = markedInvalidHysteriaBandwidthFields.get(d);
+      const bandwidthFields = (field: 'up' | 'down') => {
+        if (invalidFields?.has(field)) return {};
+        const bandwidth = hysteriaBandwidth(d[field]);
+        if (bandwidth === undefined) return { [`${field}_mbps`]: 100 };
+        if (bandwidth === null) return {};
+        return bandwidth.mbps === null ? { [field]: `${bandwidth.bytes} Bps` } : { [`${field}_mbps`]: bandwidth.mbps };
+      };
       ob = { ...ob, type: 'hysteria', auth_str: str(d['auth-str']),
-        ...(up && up.mbps === null ? { up: `${up.bytes} Bps` } : { up_mbps: up?.mbps ?? 100 }),
-        ...(down && down.mbps === null ? { down: `${down.bytes} Bps` } : { down_mbps: down?.mbps ?? 100 }),
+        ...bandwidthFields('up'), ...bandwidthFields('down'),
         ...(d.obfs ? { obfs: d.obfs } : {}) };
       break;
     }
@@ -271,10 +388,10 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
     if (d.alpn) tls.alpn = d.alpn;
     if (d['client-fingerprint'] && ['vless', 'vmess', 'trojan', 'anytls'].includes(d.type)) tls.utls = { enabled: true, fingerprint: d['client-fingerprint'] };
     if (d.type === 'anytls' && d['ech-opts']?.enable) {
-      const config = str(d['ech-opts'].config);
-      const pem = config ? echConfigPem(config) : '';
-      if (config && !pem) return null;
-      tls.ech = { enabled: true, ...(pem ? { config: [pem] } : {}),
+      const config = d['ech-opts'].config;
+      const configs = config == null ? [] : (Array.isArray(config) ? config : [config]).map(echConfigPem);
+      if (configs.some(pem => !pem)) return null;
+      tls.ech = { enabled: true, ...(configs.length ? { config: configs } : {}),
         ...(d['ech-opts']['query-server-name'] ? { query_server_name: d['ech-opts']['query-server-name'] } : {}) };
     }
     if (d['reality-opts']?.['public-key']) tls.reality = { enabled: true, public_key: d['reality-opts']['public-key'], short_id: d['reality-opts']['short-id'] || '' };
@@ -345,11 +462,13 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
       group_count: outbounds.filter(o => ['selector', 'urltest'].includes(o.type)).length, countries } };
 }
 
-export function toLink(d: Record<string, any>, name: string): string | null {
-  if (!hasValidTlsFlags(d) || !supportedConnectionFields(d, 'link')) return null;
+export function toLink(d: Record<string, any>, name: string, allowMissingCredentials = false): string | null {
+  if (typeof name !== 'string' || !hasValidTlsFlags(d) || !wellFormedStrings(d) || !wellFormedText(name) ||
+      !supportedConnectionFields(d, 'link', allowMissingCredentials)) return null;
   const port = normalizeExportPort(d.port);
-  const host = str(d.server).includes(':') ? `[${str(d.server).replace(/^\[|\]$/g, '')}]` : d.server;
-  if (!host || !host.trim() || port === null) return null;
+  const server = normalizeSubscriptionServer(d.server);
+  if (port === null || !server) return null;
+  const host = server.includes(':') ? `[${server}]` : server;
   const fragment = '#' + encodeURIComponent(name), addr = `${host}:${port}`, q = new URLSearchParams();
   const put = (key: string, value: any) => { if (value != null && value !== '') q.set(key, String(value)); };
   const http = d.network === 'xhttp' ? d['xhttp-opts'] : d.network === 'h2' ? d['h2-opts'] : d.network === 'http' ? d['http-opts'] : null;
@@ -367,7 +486,7 @@ export function toLink(d: Record<string, any>, name: string): string | null {
     q.set('remarks', base64Encode(name));
     if (d['protocol-param']) q.set('protoparam', base64Encode(d['protocol-param']));
     if (d['obfs-param']) q.set('obfsparam', base64Encode(d['obfs-param']));
-    return 'ssr://' + base64Encode(`${d.server}:${d.port}:${d.protocol || 'origin'}:${d.cipher}:${d.obfs || 'plain'}:${base64Encode(str(d.password))}/?${q}`);
+    return 'ssr://' + base64Encode(`${server}:${port}:${d.protocol || 'origin'}:${d.cipher}:${d.obfs || 'plain'}:${base64Encode(str(d.password))}/?${q}`);
   }
   if (d.type === 'anytls') {
     if (!supportedAnyTlsFields(d) || d['ech-opts']?.enable || d['client-fingerprint'] || d.alpn?.length) return null;
@@ -386,7 +505,7 @@ export function toLink(d: Record<string, any>, name: string): string | null {
       if (Object.keys(ws).some(key => !['path', 'headers'].includes(key)) ||
           Object.keys(ws.headers || {}).some(key => key !== 'Host')) return null;
     }
-    return 'vmess://' + base64Encode(JSON.stringify({ v: '2', ps: name, add: d.server, port: str(d.port), id: d.uuid,
+    return 'vmess://' + base64Encode(JSON.stringify({ v: '2', ps: name, add: server, port: str(port), id: d.uuid,
       aid: str(d.alterId || 0), scy: d.cipher || 'auto', net: d.network || 'tcp', type: 'none', tls: d.tls ? 'tls' : '', sni: d.servername || d.sni || '',
       host: transportHost, path: transportPath, alpn: (d.alpn || []).join(',') }));
   }
@@ -415,6 +534,28 @@ export function toLink(d: Record<string, any>, name: string): string | null {
   else auth = encodeURIComponent(d.password || '') + '@';
   put('obfs', d.obfs); put('obfs-password', d['obfs-password']);
   return `${d.type}://${auth}${addr}${q.size ? '?' + q : ''}${fragment}`;
+}
+
+function wellFormedText(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) return false;
+  }
+  return true;
+}
+
+function wellFormedStrings(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (typeof value === 'string') return wellFormedText(value);
+  if (!value || typeof value !== 'object') return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  const valid = Object.entries(value).every(([key, item]) => wellFormedText(key) && wellFormedStrings(item, seen));
+  seen.delete(value);
+  return valid;
 }
 
 export function exportLinks(nodes: NodeRecord[], excludeDead = false, base64 = false) {

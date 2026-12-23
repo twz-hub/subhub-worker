@@ -12,8 +12,8 @@ function fixture(blocked = false, lang = 'zh', options = {}) {
     constructor(tag) { this.tag = tag; this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null; this.events = {}; this.attributes = {}; this.value = ''; }
     appendChild(child) { child.remove(); child.parentNode = this; this.children.push(child); return child; }
     insertBefore(child, before) { child.remove(); child.parentNode = this; this.children.splice(this.children.indexOf(before), 0, child); }
-    remove() { if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
-    replaceChildren() { this.children = []; }
+    remove() { if (this.parentNode) { if (document.activeElement && this.contains(document.activeElement)) document.activeElement = document.body; this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); } this.parentNode = null; }
+    replaceChildren() { for (const child of [...this.children]) child.remove(); }
     addEventListener(name, fn) { this.events[name] = fn; }
     setAttribute(name, value) { this.attributes[name] = options.nativeAttributes ? { name, value: String(value) } : value; }
     getAttribute(name) { const value = this.attributes[name]; return value?.value ?? value ?? null; }
@@ -21,15 +21,17 @@ function fixture(blocked = false, lang = 'zh', options = {}) {
     contains(node) { return this === node || this.children.some(child => child.contains(node)); }
     querySelector(selector) { return this.children.flatMap(child => [child, ...child.children.flatMap(descendant => [descendant, ...descendant.children])]).find(child => selector === '.panel-layout-list' ? child.className === 'panel-layout-list' : selector === '.panel-layout-presets' ? child.className === 'panel-layout-presets' : false) || null; }
     querySelectorAll(selector) { return selector === 'button' ? this.children.filter(child => child.tag === 'button') : []; }
-    focus() { if (!this.disabled) document.activeElement = this; }
+    get isConnected() { let node = this; while (node && node !== document.body) node = node.parentNode; return node === document.body; }
+    focus() { if (this.isConnected && !this.disabled) document.activeElement = this; }
   }
   const nodes = new Map(), storage = options.storage || new Map(); let authorized = true, epoch = 1, user = options.user || 'default';
   const dashboard = new Element('main'); dashboard.id = 'page-dashboard'; nodes.set(dashboard.id, dashboard);
   for (const id of ['fixed-before', ...ids.slice(0, 2), 'fixed-between', ...ids.slice(2), 'fixed-after']) { const node = new Element('div'); node.id = id; nodes.set(id, node); dashboard.appendChild(node); }
   const document = { createElement: tag => new Element(tag), createComment: () => new Element('comment'), getElementById: id => nodes.get(id) };
+  document.body = new Element('body'); document.activeElement = document.body;
   const localStorage = { getItem: key => storage.get(key), setItem(key, value) { if (blocked) throw new Error('blocked'); storage.set(key, value); } };
   const context = { document, localStorage, SubHubI18n: { getLang: () => language } }; runInNewContext(source, context); const api = context.SubHubPanelLayout;
-  api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => user }); const parent = new Element('div'), root = api.mount(parent);
+  api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => user }); const parent = new Element('div'); document.body.appendChild(parent); const root = api.mount(parent);
   const currentRoot = () => parent.children.at(-1) || root;
   const enable = () => { const checkbox = currentRoot().children[2].children[0]; checkbox.checked = true; checkbox.events.change(); };
   const findAction = action => {
@@ -514,6 +516,22 @@ test('batch layout deletion confirms exact hidden selections and cancels when fi
   view.findAction('library-delete').events.click();
   assert.deepEqual(savedItems(view).map(item => item.id), [first.id]);
   assert.ok(!savedItems(view).some(item => item.id === second.id));
+});
+
+test('deleting the focused last layout restores a usable target without stealing external focus', () => {
+  const focusedView = fixture(); focusedView.enable(); const focusedItem = saveNamed(focusedView, 'Focused');
+  const focusedCheck = focusedView.findAction('library-select:' + focusedItem.id); focusedCheck.checked = true; focusedCheck.events.change();
+  let remove = focusedView.findAction('library-delete'); remove.focus(); remove.events.click();
+  remove = focusedView.findAction('library-delete'); remove.focus(); remove.events.click();
+  assert.equal(focusedView.findAction('library-delete').disabled, true); assert.equal(focusedView.document.activeElement, focusedView.findAction('library-name'));
+
+  const externalView = fixture(); externalView.enable(); const externalItem = saveNamed(externalView, 'External');
+  const externalCheck = externalView.findAction('library-select:' + externalItem.id); externalCheck.checked = true; externalCheck.events.change();
+  const externalFocus = externalView.document.createElement('button'); externalView.document.body.appendChild(externalFocus); externalFocus.focus();
+  externalView.findAction('library-delete').events.click();
+  assert.equal(externalView.document.activeElement, externalFocus);
+  externalView.findAction('library-delete').events.click();
+  assert.equal(externalView.document.activeElement, externalFocus);
 });
 
 test('library write failures roll back edits, pins and deletion and remain retryable', () => {

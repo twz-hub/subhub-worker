@@ -109,33 +109,46 @@
     feedback.setAttribute('role', 'status');
     feedback.setAttribute('aria-live', 'polite');
     feedback.setAttribute('aria-atomic', 'true');
-    const addCopyAction = (label, getValue, success) => {
+    const writeClipboard = value => {
+      const write = options.copyText || (typeof navigator !== 'undefined' ? navigator.clipboard?.writeText?.bind(navigator.clipboard) : null);
+      if (!write) throw new Error('clipboard_unavailable');
+      return write(value);
+    };
+    const addCopyAction = (label, getValue, success, disabled = false) => {
       const button = element(documentRef, 'button', 'btn btn-ghost', label);
       button.type = 'button';
+      button.disabled = disabled;
       button.addEventListener('click', async () => {
-        if (!current()) return;
+        if (button.disabled || !current()) return;
         const value = getValue();
         if (!value) { feedback.textContent = '内容不可用。'; return; }
+        const transferFocus = documentRef.activeElement === button;
         button.disabled = true;
         try {
-          const write = options.copyText || (typeof navigator !== 'undefined' ? navigator.clipboard?.writeText?.bind(navigator.clipboard) : null);
-          if (!write || await write(value) === false) throw new Error('clipboard_unavailable');
+          if (await writeClipboard(value) === false) throw new Error('clipboard_unavailable');
           if (current()) feedback.textContent = success;
         } catch {
           if (current()) feedback.textContent = '复制未完成，请检查浏览器剪贴板权限。';
-        } finally { if (current()) button.disabled = false; }
+        } finally {
+          if (current()) {
+            button.disabled = false;
+            const active = documentRef.activeElement;
+            if (transferFocus && (!active || active === documentRef.body || active === documentRef.documentElement || active?.isConnected === false) &&
+                documentRef.visibilityState !== 'hidden' && button.isConnected !== false && !button.closest?.('[hidden], [inert]') &&
+                button.getClientRects?.().length !== 0) button.focus?.({ preventScroll: true });
+          }
+        }
       });
       actions.appendChild(button);
     };
     addCopyAction('复制服务器地址', () => text(node.server) + (node.port == null ? '' : ':' + String(node.port)), '服务器地址已复制。');
     addCopyAction('复制节点名称', () => text(node.name), '节点名称已复制。');
     addCopyAction('复制健康摘要', () => {
-      if (!history.length) return '';
       const alive = history.filter(item => item.ok === 1).length;
       const delays = history.filter(item => item.ok === 1 && latency(item.ms) !== null).map(item => latency(item.ms));
       const average = delays.length ? Math.round(delays.reduce((sum, value) => sum + value, 0) / delays.length) : null;
       return `TCP 测活：${alive}/${history.length} 次存活${average === null ? '' : `，平均延迟 ${average} ms`}`;
-    }, '健康摘要已复制。');
+    }, '健康摘要已复制。', !history.length);
     actions.appendChild(feedback);
     if (authorized()) {
       const link = typeof options.linkResult === 'string' ? options.linkResult : text(options.linkResult?.link);
@@ -146,20 +159,28 @@
       if (link) {
         const details = element(documentRef, 'details', 'detail-link-preview');
         const summary = element(documentRef, 'summary', '', '显示或隐藏分享链接');
-        const pre = element(documentRef, 'pre', '', link); pre.setAttribute('aria-label', '包含凭证的分享链接');
+        const pre = element(documentRef, 'pre', '', link); pre.tabIndex = 0; pre.setAttribute('aria-label', '包含凭证的分享链接');
         const copy = element(documentRef, 'button', 'btn btn-ghost', '复制分享链接'); copy.type = 'button';
         copy.addEventListener('click', async () => {
           if (!current() || !authorized()) return;
+          const transferFocus = documentRef.activeElement === copy;
+          let copied = false;
           copy.disabled = true;
           try {
-            const write = options.copyText || (typeof navigator !== 'undefined' ? navigator.clipboard?.writeText?.bind(navigator.clipboard) : null);
-            if (!write) throw new Error('clipboard_unavailable');
-            const result = await write(link);
-            if (result === false) throw new Error('clipboard_unavailable');
+            if (await writeClipboard(link) === false) throw new Error('clipboard_unavailable');
+            copied = true;
             if (current() && authorized()) feedback.textContent = '分享链接已复制；包含连接凭证，请勿粘贴到不可信位置。';
           } catch {
             if (current() && authorized()) feedback.textContent = '复制未完成。请展开链接手动复制，或检查浏览器剪贴板权限。';
-          } finally { if (current() && authorized()) copy.disabled = false; }
+          } finally {
+            if (current() && authorized()) {
+              copy.disabled = false;
+              const active = documentRef.activeElement;
+              if (transferFocus && (active === documentRef.body || active === documentRef.documentElement || active?.isConnected === false)) {
+                (copied ? copy : details.open ? pre : summary).focus?.({ preventScroll: true });
+              }
+            }
+          }
         });
         details.append(summary, pre, copy); exports.appendChild(details);
       }

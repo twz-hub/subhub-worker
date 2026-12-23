@@ -39,8 +39,7 @@
     }
     return score;
   };
-  const loadRecent = () => { try { const value = JSON.parse(localStorage.getItem(recentKey) || '[]'); return Array.isArray(value) ? value.slice(0, 12) : []; } catch { return []; } };
-  const saveRecent = () => { try { localStorage.setItem(recentKey, JSON.stringify(recent.slice(0, 12))); } catch {} };
+  const discardStoredRecent = () => { try { localStorage.removeItem(recentKey); } catch {} };
   const allowed = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const current = () => allowed() && owner === epoch();
@@ -84,7 +83,6 @@
     const item = matches[index];
     if (!item) return;
     recent = [{ kind: item.kind, id: item.id }, ...recent.filter(entry => entry.kind !== item.kind || entry.id !== item.id)].slice(0, 8);
-    saveRecent();
     close();
     if (item.kind === 'page') dependencies.goto?.(item.id);
     else if (item.kind === 'action') dependencies.onAction?.(item.id);
@@ -149,7 +147,7 @@
             : key === 'group' ? value.trim().length > 0
               : key === 'score' ? ['excellent', 'good', 'fair', 'poor', 'unknown'].includes(value)
                 : key === 'fresh' ? ['recent', 'stale', 'missing'].includes(value)
-                  : /^(?:[<>]=?|[0-9]{1,5}(?:-[0-9]{1,5})?)$/.test(value);
+                  : /^(?:[<>]=?[0-9]{1,5}|[0-9]{1,5}(?:-[0-9]{1,5})?)$/.test(value);
         if (!valid) return { error: label('无效的 ' + key + ' 筛选值。', 'Invalid ' + key + ' filter value.') };
         if (filters[key] && filters[key] !== value) return { error: label('同一筛选条件只能指定一个值。', 'Use only one value per filter.') };
         if (key === 'latency') {
@@ -182,8 +180,8 @@
       if ((scored?.grade || 'unknown') !== filters.score) return -1;
     }
     if (filters.latency) {
-      const latency = Number(node.latency_ms), rule = filters.latency;
-      if (!Number.isFinite(latency)) return -1;
+      const latency = node.latency_ms, rule = filters.latency;
+      if (typeof latency !== 'number' || !Number.isFinite(latency) || latency < 0) return -1;
       if (rule.operator === 'lt' && !(latency < rule.value)) return -1;
       if (rule.operator === 'lte' && !(latency <= rule.value)) return -1;
       if (rule.operator === 'gt' && !(latency > rule.value)) return -1;
@@ -368,8 +366,8 @@
   }
 
   window.SubHubCommandPalette = Object.freeze({
-    bind(value) { close(false); const stored = loadRecent(); if (stored.length) recent = stored; dependencies = value || {}; sync(); }, mount, open, sync,
-    clear() { close(false); recent = []; sync(); }, isOpen: () => !!mask && !mask.hidden,
+    bind(value) { close(false); recent = []; discardStoredRecent(); dependencies = value || {}; sync(); }, mount, open, sync,
+    clear() { close(false); recent = []; discardStoredRecent(); sync(); }, isOpen: () => !!mask && !mask.hidden,
     parseQuery, nodeMatchScore,
   });
 })();

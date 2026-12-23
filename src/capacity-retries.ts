@@ -271,7 +271,7 @@ export function normalizeCapacityCleanup(input: unknown, nowMs = Date.now()): Ca
   const raw = input as Partial<CapacityCleanupMetrics> | undefined;
   const state: Partial<CapacityCleanupMetrics> = raw?.version === 1 ? raw : {};
   const counter = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0;
-  const timestamp = (value: unknown) => counter(value) && counter(value) <= nowMs ? Number(value) : null;
+  const timestamp = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= nowMs ? Number(value) : null;
   const totals = (value?: CleanupTotals) => ({ completed: counter(value?.completed), failures: counter(value?.failures),
     expired: counter(value?.expired) });
   return { version: 1, alarm: totals(state.alarm), request: totals(state.request), consecutiveFailures: counter(state.consecutiveFailures),

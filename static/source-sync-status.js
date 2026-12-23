@@ -44,6 +44,7 @@
   let previewMessage = null;
   let previewHost = null;
   let previewRequest = 0;
+  let previewLoading = false;
 
   function visible() {
     return !!root && document.visibilityState !== 'hidden' &&
@@ -91,7 +92,7 @@
   function resume() {
     if (!authorized() || ownerEpoch !== epoch()) { clear(); return; }
     globalThis.SubHubPanelSourceSla?.sync();
-    if (previewButton) previewButton.disabled = false;
+    if (previewButton && !previewLoading) previewButton.disabled = false;
     schedule();
   }
 
@@ -130,8 +131,7 @@
     const hits = rawHits !== null && successes !== null && rawHits <= successes ? rawHits : null;
     // Derive the rate only from mutually consistent counters. A standalone or
     // contradictory hashHitRate is not enough evidence for a user-facing claim.
-    const rate = hits !== null && successes !== null && (successes > 0 || hits === 0)
-      ? (successes ? hits / successes : 0) : null;
+    const rate = hits !== null && successes !== null && successes > 0 ? hits / successes : null;
     const lastSuccess = validTimestamp(source?.lastSyncAt, now);
     const observedSince = validTimestamp(source?.observedSince, now);
     const baseline = lastSuccess ?? observedSince;
@@ -261,6 +261,7 @@
     const token = ++previewRequest;
     const owner = epoch();
     const transferFocus = document.activeElement === previewButton;
+    previewLoading = true;
     previewButton.disabled = true;
     previewButton.setAttribute('aria-busy', 'true');
     previewMessage.textContent = '正在按需加载门槛预演工具；此步骤不会读取证据或触发同步。';
@@ -271,22 +272,25 @@
       globalThis.SubHubPanelSourceSla.bind(dependencies);
       const mounted = globalThis.SubHubPanelSourceSla.mount(previewHost);
       if (!mounted) throw new Error('preview_unavailable');
-      if (transferFocus && document.activeElement === previewButton) {
+      if (transferFocus && visible() && (document.activeElement === previewButton || document.activeElement === document.body)) {
         previewHost.querySelector?.('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')?.focus?.({ preventScroll: true });
       }
-      previewButton.remove();
-      previewMessage.remove();
-      previewButton = null;
-      previewMessage = null;
+      previewButton.hidden = true;
+      previewMessage.hidden = true;
       return true;
     } catch {
       if (token === previewRequest && authorized()) {
         previewButton.disabled = false;
         previewButton.setAttribute('aria-busy', 'false');
         previewMessage.textContent = '门槛预演工具加载失败；检查网络后可手动重试。尚未读取累计证据。';
+        const active = document.activeElement;
+        if (transferFocus && visible() && (active === document.body || active === document.documentElement || active?.isConnected === false)) {
+          previewButton.focus?.({ preventScroll: true });
+        }
       }
       return false;
     } finally {
+      if (token === previewRequest) previewLoading = false;
       if (token === previewRequest && previewButton) previewButton.setAttribute('aria-busy', 'false');
     }
   }
@@ -325,6 +329,7 @@
   function clear() {
     cancelTimer();
     previewRequest++;
+    previewLoading = false;
     globalThis.SubHubPanelSourceSla?.clear();
     failures = 0;
     autoEnabled = true;
@@ -345,12 +350,16 @@
     }
     if (pollMessage) pollMessage.textContent = '自动更新已停止，等待读取当前会话的来源。';
     if (previewButton) {
+      previewButton.hidden = false;
       previewButton.disabled = !authorized();
       previewButton.setAttribute('aria-busy', 'false');
     }
-    if (previewMessage) previewMessage.textContent = authorized()
-      ? '手动预演不保存门槛、不触发来源同步；点击后才加载工具。'
-      : '需要管理员登录以加载同步证据门槛预演台。';
+    if (previewMessage) {
+      previewMessage.hidden = false;
+      previewMessage.textContent = authorized()
+        ? '手动预演不保存门槛、不触发来源同步；点击后才加载工具。'
+        : '需要管理员登录以加载同步证据门槛预演台。';
+    }
   }
 
   function mount(parent, before = null) {

@@ -1,9 +1,10 @@
 import type { Env, NodeRecord } from './types';
 import { backupPayload, defaults, nodeInsertStatements } from './store';
 import { detectCountry, fingerprint, FINGERPRINT_VERSION, normalizeNode, regionOrder } from './parser';
-import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str, textEncoder } from './util';
+import { AppSignal, base64Decode, base64Encode, id, int, jsonBatches, now, parseJSON, PublicError, sha256, str, textEncoder } from './util';
 import { publicURL } from './fetch';
 import { BACKUP_MAX_BODY, backupUtf8ByteLength, parseBackup, serializeBackup } from './backup-format';
+import { backupProtectionForName } from './backup-protection';
 import { isImportSource } from './source-groups';
 import { normalizeNodeMergePolicy } from './node-merge-policy';
 import { normalizeHealthAlertRules } from './health-alerts';
@@ -85,6 +86,62 @@ export function normalizeSettings(data: Record<string, any>) {
 
 const BACKUP_CHUNK_SIZE = 100_000;
 const MAX_BACKUP_CHUNKS = Math.ceil(BACKUP_MAX_BODY / BACKUP_CHUNK_SIZE);
+const RECOVERY_POINT_PAGE_SIZE = 14;
+const RECOVERY_POINT_CURSOR_MAX_LENGTH = 1024;
+
+interface RecoveryPointCursor {
+  created: string;
+  name: string;
+}
+
+export interface RecoveryPointPageRequest {
+  limit: number;
+  before?: RecoveryPointCursor;
+}
+
+function recoveryPointCursor(value: RecoveryPointCursor): string {
+  if (typeof value.created !== 'string' || !value.created.length || value.created.length > 256 ||
+      typeof value.name !== 'string' || !value.name.length || value.name.length > 512) {
+    throw new AppSignal('DATABASE_OPERATION_FAILED');
+  }
+  return base64Encode(JSON.stringify({ version: 1, created: value.created, name: value.name }))
+    .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+function parseRecoveryPointCursor(value: string): RecoveryPointCursor {
+  if (!value || value.length > RECOVERY_POINT_CURSOR_MAX_LENGTH || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new PublicError('恢复点分页游标无效');
+  }
+  const decoded = base64Decode(value);
+  if (!decoded) throw new PublicError('恢复点分页游标无效');
+  let parsed: unknown;
+  try { parsed = JSON.parse(decoded); } catch { throw new PublicError('恢复点分页游标无效'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new PublicError('恢复点分页游标无效');
+  const cursor = parsed as Record<string, unknown>;
+  if (Object.keys(cursor).sort().join(',') !== 'created,name,version' || cursor.version !== 1 ||
+      typeof cursor.created !== 'string' || !cursor.created.length || cursor.created.length > 256 ||
+      typeof cursor.name !== 'string' || !cursor.name.length || cursor.name.length > 512 ||
+      recoveryPointCursor({ created: cursor.created, name: cursor.name }) !== value) {
+    throw new PublicError('恢复点分页游标无效');
+  }
+  return { created: cursor.created, name: cursor.name };
+}
+
+export function parseRecoveryPointPageRequest(params: URLSearchParams): RecoveryPointPageRequest {
+  let unknownKey = false;
+  params.forEach((_value, key) => { if (key !== 'limit' && key !== 'before') unknownKey = true; });
+  if (unknownKey || params.getAll('limit').length > 1 || params.getAll('before').length > 1) {
+    throw new PublicError('恢复点分页参数无效');
+  }
+  const limitValue = params.get('limit');
+  let limit = RECOVERY_POINT_PAGE_SIZE;
+  if (limitValue !== null) {
+    if (!/^(?:[1-9]|1[0-4])$/.test(limitValue)) throw new PublicError('恢复点分页参数无效');
+    limit = Number(limitValue);
+  }
+  const beforeValue = params.get('before');
+  return { limit, ...(beforeValue === null ? {} : { before: parseRecoveryPointCursor(beforeValue) }) };
+}
 
 export async function loadVerifiedBackup(env: Env, name: string) {
   const metadata = await env.DB.prepare('SELECT size,sha256 FROM backups WHERE name=?').bind(name).first<{ size: number; sha256: string | null }>();
@@ -154,20 +211,28 @@ export async function readVerifiedBackup(env: Env, name: string) {
 }
 
 export async function saveAutoBackup(env: Env) {
-  const date = now().slice(0, 10), name = 'subhub-auto-' + date.replace(/-/g, '') + '.json';
+  const date = now().slice(0, 10), defaultName = 'subhub-auto-' + date.replace(/-/g, '') + '.json';
   const payload = serializeBackup(await backupPayload(env));
-  const existing = await readVerifiedBackup(env, name);
+  const protection = await backupProtectionForName(env.DB, defaultName);
+  const existing = await loadVerifiedBackup(env, defaultName);
   const comparable = (body: string) => {
     const parsed = parseBackup(body);
     parsed.exported_at = null;
     if (parsed.settings && typeof parsed.settings === 'object') delete parsed.settings.last_backup_date;
     return JSON.stringify(parsed);
   };
-  if (existing && comparable(existing.body) === comparable(payload)) return false;
+  if (protection && existing?.contentSha256 !== protection.contentSha256) {
+    throw new PublicError('受保护恢复点内容与保护摘要不一致，拒绝覆盖');
+  }
+  const digest = await sha256(payload);
+  const name = protection && existing && comparable(existing.body) !== comparable(payload)
+    ? defaultName.slice(0, -5) + '-' + digest + '.json' : defaultName;
+  const target = name === defaultName ? existing : await loadVerifiedBackup(env, name);
+  if (target && comparable(target.body) === comparable(payload)) return { changed: false, name };
   const size = textEncoder.encode(payload).byteLength;
   const statements = [env.DB.prepare('DELETE FROM backup_chunks WHERE name=?').bind(name)];
   statements.push(env.DB.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET size=excluded.size,created=excluded.created,sha256=excluded.sha256')
-    .bind(name, size, now(), await sha256(payload)));
+    .bind(name, size, now(), digest));
   for (let start = 0, part = 0; start < payload.length; part++) {
     let end = Math.min(start + BACKUP_CHUNK_SIZE, payload.length);
     if (end < payload.length && /[\uD800-\uDBFF]/.test(payload[end - 1])) end--;
@@ -176,10 +241,14 @@ export async function saveAutoBackup(env: Env) {
       .bind(name, part, body, await sha256(body)));
     start = end;
   }
-  statements.push(env.DB.prepare('DELETE FROM backups WHERE name NOT IN(SELECT name FROM backups ORDER BY created DESC LIMIT 7)'));
+  const nowMs = Date.now();
+  statements.push(env.DB.prepare('DELETE FROM backup_protections WHERE expires_at<=?').bind(nowMs));
+  statements.push(env.DB.prepare('DELETE FROM backups WHERE NOT EXISTS(SELECT 1 FROM backup_protections p WHERE p.name=backups.name AND p.expires_at>?) ' +
+    'AND name NOT IN(SELECT b.name FROM backups b WHERE NOT EXISTS(SELECT 1 FROM backup_protections p WHERE p.name=b.name AND p.expires_at>?) ' +
+    'ORDER BY b.created DESC,b.name DESC LIMIT 7)').bind(nowMs, nowMs));
   statements.push(env.DB.prepare("INSERT INTO settings(key,value) VALUES('last_backup_date',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(date)));
   await env.DB.batch(statements);
-  return true;
+  return { changed: true, name };
 }
 
 async function prepareRestore(payload: Record<string, any>, env?: Env) {
@@ -425,12 +494,20 @@ export function normalizeBackupForRestore(payload: Record<string, any>) {
   return normalized;
 }
 
-export async function inspectRecoveryPoints(env: Env) {
-  const listed = await env.DB.prepare('SELECT name,size,created FROM backups ORDER BY created DESC LIMIT 7').all<{
-    name: string; size: number; created: string;
-  }>();
+export async function inspectRecoveryPoints(env: Env, page: RecoveryPointPageRequest = { limit: RECOVERY_POINT_PAGE_SIZE }) {
+  const total = await env.DB.prepare('SELECT COUNT(*) AS retained FROM backups').first<{ retained: number }>();
+  const retained = Number(total?.retained);
+  if (!Number.isSafeInteger(retained) || retained < 0) throw new AppSignal('DATABASE_OPERATION_FAILED');
+  const listed = page.before
+    ? await env.DB.prepare('SELECT name,size,created FROM backups WHERE created<? OR (created=? AND name<?) ' +
+      'ORDER BY created DESC,name DESC LIMIT ?').bind(page.before.created, page.before.created, page.before.name, page.limit + 1)
+      .all<{ name: string; size: number; created: string }>()
+    : await env.DB.prepare('SELECT name,size,created FROM backups ORDER BY created DESC,name DESC LIMIT ?')
+      .bind(page.limit + 1).all<{ name: string; size: number; created: string }>();
+  const hasNext = listed.results.length > page.limit;
+  const rows = hasNext ? listed.results.slice(0, page.limit) : listed.results;
   const points = [];
-  for (const row of listed.results) {
+  for (const row of rows) {
     try {
       const backup = await loadVerifiedBackup(env, row.name);
       if (!backup) continue;
@@ -439,6 +516,7 @@ export async function inspectRecoveryPoints(env: Env) {
         integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity, contentSha256: backup.contentSha256,
         reviewReasons: preview.reviewReasons, impact: preview.impact });
     } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
       const failure = error && typeof error === 'object' ? error as { integrityCode?: unknown; part?: unknown } : {};
       const code = typeof failure.integrityCode === 'string' && /^BACKUP_[A-Z_]+$/.test(failure.integrityCode)
         ? failure.integrityCode : 'BACKUP_RESTORE_VALIDATION_FAILED';
@@ -448,7 +526,8 @@ export async function inspectRecoveryPoints(env: Env) {
         reviewReasons: [code], impact: null });
     }
   }
-  return { points };
+  return { points, retained, limit: page.limit,
+    nextBefore: hasNext && rows.length ? recoveryPointCursor({ created: rows[rows.length - 1].created, name: rows[rows.length - 1].name }) : null };
 }
 
 export async function restoreStoredBackup(env: Env, name: string, confirmation: Record<string, unknown>) {
@@ -490,5 +569,8 @@ export async function restoreBackup(env: Env, payload: Record<string, any>, fina
   ];
   for (const [key, value] of Object.entries(patch)) statements.push(env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key, JSON.stringify(value)));
   await env.DB.batch([...statements, ...finalStatements]);
+  await env.CLOUD?.cancelStagedSync?.();
+  const resumableSourceId = await env.CLOUD?.resumableSyncSourceId?.();
+  if (resumableSourceId) await env.CLOUD?.discardResumableSyncSource?.(resumableSourceId);
   return impact;
 }

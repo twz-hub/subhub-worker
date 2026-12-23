@@ -1,4 +1,5 @@
 import { isPrivateHost } from './util';
+import { MAX_DNS_BODY, readLimited } from './fetch';
 
 const MAX_DNS_ANSWERS = 64;
 const MAX_PROBE_ADDRESSES = 8;
@@ -44,7 +45,7 @@ function validAnswer(value: unknown, type: 'A' | 'AAAA'): value is string {
   return type === 'A' ? isIPv4(address) : isIPv6(address);
 }
 
-async function lookupType(hostname: string, type: 'A' | 'AAAA', timeoutMs: number): Promise<string[]> {
+async function lookupType(hostname: string, type: 'A' | 'AAAA', signal: AbortSignal): Promise<string[]> {
   let response: Response;
   try {
     const query = new URL('https://cloudflare-dns.com/dns-query');
@@ -52,13 +53,17 @@ async function lookupType(hostname: string, type: 'A' | 'AAAA', timeoutMs: numbe
     query.searchParams.set('type', type);
     response = await fetch(query, {
       headers: { Accept: 'application/dns-json' },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
   } catch { throw new Error('DNS_LOOKUP_FAILED'); }
-  if (!response.ok) throw new Error('DNS_LOOKUP_FAILED');
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error('DNS_LOOKUP_FAILED');
+  }
 
   let data: any;
-  try { data = await response.json(); } catch { throw new Error('DNS_RESPONSE_INVALID'); }
+  try { data = JSON.parse(await readLimited(response.body, MAX_DNS_BODY, 0, signal)); }
+  catch { throw new Error('DNS_RESPONSE_INVALID'); }
   if (!data || !Number.isInteger(data.Status) || ![0, 3].includes(data.Status)) throw new Error('DNS_LOOKUP_FAILED');
   if (data.Status === 3) return [];
   const answers = data.Answer === undefined ? [] : data.Answer;
@@ -77,15 +82,20 @@ export async function resolvePublicProbeAddresses(input: string, timeoutMs = 500
   if (isIPv4(hostname) || isIPv6(hostname)) return [hostname];
 
   const boundedTimeout = Math.max(1, Math.min(5000, Math.trunc(timeoutMs)));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), boundedTimeout);
   let answerSets: string[][];
   try {
     answerSets = await Promise.all([
-      lookupType(hostname, 'A', boundedTimeout),
-      lookupType(hostname, 'AAAA', boundedTimeout),
+      lookupType(hostname, 'A', controller.signal),
+      lookupType(hostname, 'AAAA', controller.signal),
     ]);
   } catch (error) {
     if (error instanceof Error && error.message === 'DNS_RESPONSE_INVALID') throw error;
     throw new Error('DNS_LOOKUP_FAILED');
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
   }
 
   const records = answerSets.flat();

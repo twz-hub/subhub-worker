@@ -19,11 +19,34 @@ function response(status: number, body: unknown) {
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+test('clear-all availability uses inventory totals when the active node filter is empty', () => {
+  const hasAnyNode = runInNewContext(section('function hasAnyNode()', 'function renderNodeSummary(') + ';hasAnyNode', {
+    state: { nodeTotal: 0, summary: { total: 3 }, nodes: [] },
+  }) as () => boolean;
+  assert.equal(hasAnyNode(), true);
+});
+
+for (const selector of ['#btnClearAll', '#btnWipe']) {
+  test(`${selector} still offers inventory-wide confirmation when the filtered result is empty`, async () => {
+    const view = fixture();
+    Object.assign(view.state, { nodeTotal: 0, summary: { total: 3 }, nodes: [] });
+    const pending = view.click(selector);
+    assert.equal(view.dialogs.length, 1);
+    view.dialogs[0].resolve(false);
+    await pending;
+    assert.equal(view.requests.length, 0);
+    assert.deepEqual(view.messages, []);
+  });
+}
+
 function fixture(pauseSummary = false) {
   const elements = new Map<string, any>(), handlers = new Map<string, (event?: any) => Promise<void>>();
   const element = (selector: string) => {
     if (!elements.has(selector)) elements.set(selector, {
       value: '', hidden: true, disabled: false, textContent: '', innerHTML: '',
+      id: selector.slice(1), attributes: new Map<string, string>(),
+      setAttribute(name: string, value: string) { this.attributes.set(name, value); },
+      removeAttribute(name: string) { this.attributes.delete(name); },
       addEventListener(type: string, handler: any) { handlers.set(selector + ':' + type, handler); },
     });
     return elements.get(selector);
@@ -36,6 +59,7 @@ function fixture(pauseSummary = false) {
   const dialogs: Array<ReturnType<typeof deferred<any>>> = [];
   const summaryWait = deferred<void>();
   const messages: string[] = [], effects: string[] = [], renders: any[] = [];
+  let rowButton: any = null;
   let timer = 0;
   const timers = new Map<number, { handler: () => Promise<void>; delay: number }>();
   const actions = runInNewContext(`(() => {
@@ -44,10 +68,16 @@ function fixture(pauseSummary = false) {
     ${section('async function api(path, opts) {', 'let setupRequired = false;')}
     ${section('let setupRequired = false;', 'function renderAuthMode() {')}
     ${section('function post(path, body) {', 'function toast(')}
+    ${section('function hasAnyNode()', 'function renderNodeSummary(')}
     ${section("$('#nodeList').addEventListener('click'", "$('#nodeList').addEventListener('change'")}
-    ${section("$('#btnTestSelected').addEventListener", '/* 排序 */')}
-    ${section('async function runTestAll() {', '/* ---------------- 导入 ---------------- */')}
+    ${section('let detailNodeId = null;', 'async function openDetail(nodeId) {')}
+    ${section("for (const [selector, action] of [['#detailSaveGroup'", "\n$('#detailClose').addEventListener")}
+    ${section("$('#btnTestSelected').addEventListener", "\n$('#sortMode')")}
+    ${section("$('#btnWipe').addEventListener", '/* 备份恢复 */')}
+    ${section('async function requestNodeTest(', 'async function runTestAll() {')}
+    ${section('async function runTestAll() {', 'let importPreviewOpen = false;')}
     return { api, expire: showAuthMask, runTestAll, ensureCheckPolling, pollChecks,
+      setDetail(id) { detailNodeId = id; detailRequest++; }, closeDetail,
       get polling() { return checkPolling; }, get busy() { return !!checkPollBusy; } };
   })()`, {
     state, $: element, $$: () => [], window: {}, AbortSignal, document: { hidden: false },
@@ -55,13 +85,17 @@ function fixture(pauseSummary = false) {
     isAdmin: () => state.me.authenticated && state.me.role === 'admin',
     confirmModal: () => { const pending = deferred<boolean>(); dialogs.push(pending); return pending.promise; },
     promptModal: () => { const pending = deferred<string | null>(); dialogs.push(pending); return pending.promise; },
-    btnBusy: (button: any, busy: boolean) => { button.disabled = busy; },
+    btnBusy: (button: any, busy: boolean) => {
+      button.disabled = busy;
+      if (busy) button.setAttribute?.('aria-busy', 'true');
+      else button.removeAttribute?.('aria-busy');
+    },
     toast: (message: string) => messages.push(message),
     loadNodes: async () => { effects.push('nodes'); }, loadCountries: () => effects.push('countries'),
     refreshSummary: async () => { effects.push('summary'); if (pauseSummary) await summaryWait.promise; },
     refreshPreview: () => effects.push('preview'),
+    startCheckPolling: () => { effects.push('poll'); state.runtime = { ...(state.runtime || {}), checking: true }; },
     renderRuntime: (runtime: any) => { renders.push(runtime); state.runtime = runtime; },
-    hasAnyNode: () => state.nodes.length > 0,
     sortedNodes: () => state.nodes,
     setTimeout(handler: () => Promise<void>, delay: number) { timers.set(++timer, { handler, delay }); return timer; },
     clearTimeout(id: number) { timers.delete(id); }, summaryFetchedAt: 0, nodesFetchedAt: 0,
@@ -75,14 +109,21 @@ function fixture(pauseSummary = false) {
       timers.delete(next[0]);
       return next[1].handler();
     },
-    click(selector: string) { return handlers.get(selector + ':click')!(); },
+    click(selector: string) { return handlers.get(selector + ':click')!({ currentTarget: element(selector) }); },
     row(kind: 'rename' | 'delete' | 'toggle' | 'test') {
       const attribute = { rename: 'rename', delete: 'del', toggle: 'toggle', test: 'test' }[kind];
-      const button = { dataset: { [attribute]: 'node-a' }, disabled: false };
+      const button = rowButton = { dataset: { [attribute]: 'node-a' }, disabled: false,
+        attributes: new Map<string, string>(), setAttribute(name: string, value: string) { this.attributes.set(name, value); },
+        removeAttribute(name: string) { this.attributes.delete(name); } };
+      return this.clickRow(kind, button);
+    },
+    clickRow(kind: 'rename' | 'delete' | 'toggle' | 'test', button = rowButton) {
+      const attribute = { rename: 'rename', delete: 'del', toggle: 'toggle', test: 'test' }[kind];
       return handlers.get('#nodeList:click')!({ target: {
         closest: (query: string) => query === `[data-${attribute}]` ? button : null,
       } });
     },
+    get rowButton() { return rowButton; },
     enterSession() {
       actions.expire();
       state.me = { id: 'admin-b', authenticated: true, role: 'admin' };
@@ -121,12 +162,78 @@ test('bulk deletion posts the captured confirmed selection instead of a later se
   assert.deepEqual([...view.state.selected], ['different-node'], 'a later selection is preserved');
 });
 
-for (const kind of ['rename', 'delete', 'toggle', 'test', 'selected-test', 'visible-test', 'all-test', 'pin', 'clear'] as const) {
+test('single-node probing suppresses duplicate clicks and unlocks after a current failure', async () => {
+  const view = fixture();
+  const pending = view.row('test');
+  const button = view.rowButton;
+  const duplicate = view.clickRow('test', button);
+  await flush();
+  assert.equal(view.requests.length, 1);
+  assert.equal(button.disabled, true);
+  assert.equal(button.attributes.get('aria-busy'), 'true');
+  view.requests[0].complete(response(500, { error: 'probe failed' }));
+  await Promise.all([pending, duplicate]);
+  assert.equal(button.disabled, false);
+  assert.equal(button.attributes.has('aria-busy'), false);
+  assert.deepEqual(view.messages, ['probe failed']);
+});
+
+test('single-node probing clears request busy after success but stays disabled during polling', async () => {
+  const view = fixture();
+  const pending = view.row('test');
+  const button = view.rowButton;
+  await flush();
+  view.requests[0].complete(response(200, { ok: true }));
+  await pending;
+  assert.equal(view.requests.length, 1);
+  assert.equal(button.disabled, true);
+  assert.equal(button.attributes.has('aria-busy'), false);
+  assert.equal(view.state.runtime?.checking, true);
+  assert.deepEqual(view.messages, ['测活任务已开始，正在检测节点…']);
+  await view.clickRow('test', button);
+  assert.equal(view.requests.length, 1);
+});
+
+for (const selector of ['#btnTestSelected', '#btnTestVisible', '#btnTestAll', '#btnQuickTest']) {
+  test(`${selector} suppresses duplicate probe submissions while the request is pending`, async () => {
+    const view = fixture();
+    const first = view.click(selector);
+    const duplicate = view.click(selector);
+    await flush();
+    if (selector === '#btnTestSelected') {
+      assert.equal(view.dialogs.length, 1);
+      view.dialogs[0].resolve(true);
+      await flush();
+    }
+    assert.equal(view.requests.length, 1);
+    assert.equal(view.state.nodeTestEpoch, 0);
+    view.requests[0].complete(response(500, { error: 'probe failed' }));
+    await Promise.all([first, duplicate]);
+    assert.equal(view.requests.length, 1);
+    assert.equal(view.state.nodeTestEpoch, null);
+    assert.deepEqual(view.messages, ['probe failed']);
+    const retry = view.click(selector);
+    await flush();
+    if (selector === '#btnTestSelected') {
+      assert.equal(view.dialogs.length, 2);
+      view.dialogs[1].resolve(true);
+      await flush();
+    }
+    assert.equal(view.requests.length, 2);
+    view.requests[1].complete(response(500, { error: 'probe failed again' }));
+    await retry;
+    assert.equal(view.state.nodeTestEpoch, null);
+    assert.deepEqual(view.messages, ['probe failed', 'probe failed again']);
+  });
+}
+
+for (const kind of ['rename', 'delete', 'toggle', 'test', 'selected-test', 'visible-test', 'all-test', 'pin', 'clear', 'wipe'] as const) {
   test(`${kind} completion cannot mutate another session after concurrent 401 cleanup`, async () => {
     const view = fixture();
     const pending = kind === 'all-test' ? view.actions.runTestAll() : kind === 'selected-test'
       ? view.click('#btnTestSelected') : kind === 'visible-test' ? view.click('#btnTestVisible')
-      : kind === 'pin' ? view.click('#btnPinSelected') : kind === 'clear' ? view.click('#btnClearAll') : view.row(kind);
+      : kind === 'pin' ? view.click('#btnPinSelected') : kind === 'clear' ? view.click('#btnClearAll')
+        : kind === 'wipe' ? view.click('#btnWipe') : view.row(kind);
     if (view.dialogs[0]) {
       view.dialogs[0].resolve(kind === 'rename' ? 'New node name' : true);
       await flush();
@@ -142,6 +249,101 @@ for (const kind of ['rename', 'delete', 'toggle', 'test', 'selected-test', 'visi
     assert.equal(view.actions.polling, false);
   });
 }
+
+test('detail pin rejects duplicate clicks while its captured request is pending', async () => {
+  const view = fixture();
+  view.actions.setDetail('node-a');
+  const first = view.click('#detailTogglePin');
+  const duplicate = view.click('#detailTogglePin');
+  await flush();
+  assert.equal(view.requests.length, 1);
+  assert.equal(view.requests[0].path, '/api/nodes/toggle-pin');
+  assert.equal(view.element('#detailTogglePin').disabled, true);
+  view.requests[0].complete(response(200, { pinned: true }));
+  await Promise.all([first, duplicate]);
+  assert.deepEqual(view.effects, ['nodes', 'preview']);
+});
+
+test('detail group save blocks repeated saves and pinning until failure unlocks both actions', async () => {
+  const view = fixture();
+  view.actions.setDetail('node-a');
+  view.element('#detailGroup').value = 'first';
+  const saving = view.click('#detailSaveGroup');
+  view.element('#detailGroup').value = 'second';
+  await view.click('#detailSaveGroup');
+  await view.click('#detailTogglePin');
+  assert.equal(view.requests.length, 1);
+  assert.equal(view.requests[0].path, '/api/nodes/set-group');
+  assert.deepEqual(JSON.parse(view.requests[0].options.body), { id: 'node-a', group: 'first' });
+  for (const selector of ['#detailSaveGroup', '#detailTogglePin']) assert.equal(view.element(selector).disabled, true);
+  view.requests[0].complete(response(500, { error: 'save failed' }));
+  await saving;
+  for (const selector of ['#detailSaveGroup', '#detailTogglePin']) assert.equal(view.element(selector).disabled, false);
+  const retry = view.click('#detailSaveGroup');
+  view.requests[1].complete(response(200, { ok: true }));
+  await retry;
+  assert.deepEqual(view.messages, ['save failed', '分组已保存']);
+  assert.deepEqual(view.effects, ['countries', 'summary', 'nodes', 'preview']);
+});
+
+for (const staleFailure of [false, true]) {
+  test(`a stale group ${staleFailure ? 'failure' : 'success'} cannot affect a newly opened detail action`, async () => {
+    const view = fixture();
+    view.actions.setDetail('node-a');
+    const older = view.click('#detailSaveGroup');
+    view.actions.closeDetail();
+    view.actions.setDetail('node-b');
+    const newer = view.click('#detailSaveGroup');
+    view.requests[0].complete(response(staleFailure ? 500 : 200, staleFailure ? { error: 'old save failed' } : { ok: true }));
+    await older;
+    for (const selector of ['#detailSaveGroup', '#detailTogglePin']) assert.equal(view.element(selector).disabled, true);
+    assert.deepEqual(view.messages, staleFailure ? [] : ['分组已保存']);
+    assert.deepEqual(view.effects, staleFailure ? [] : ['countries', 'summary', 'nodes', 'preview']);
+    view.requests[1].complete(response(200, { ok: true }));
+    await newer;
+    assert.deepEqual(view.messages, staleFailure ? ['分组已保存'] : ['分组已保存', '分组已保存']);
+  });
+}
+
+test('old detail pin completion cannot unlock or report over a newly opened detail', async () => {
+  const view = fixture();
+  view.actions.setDetail('node-a');
+  const older = view.click('#detailTogglePin');
+  await flush();
+  view.actions.closeDetail();
+  view.actions.setDetail('node-b');
+  const newer = view.click('#detailTogglePin');
+  await flush();
+  assert.equal(view.requests.length, 2);
+  view.requests[0].complete(response(200, { pinned: true }));
+  await older;
+  assert.equal(view.element('#detailTogglePin').disabled, true);
+  assert.deepEqual(view.messages, []);
+  assert.deepEqual(view.effects, []);
+  view.requests[1].complete(response(200, { pinned: false }));
+  await newer;
+  assert.deepEqual(view.effects, ['nodes', 'preview']);
+});
+
+test('detail pin completion from a previous account cannot affect the reauthenticated detail', async () => {
+  const view = fixture();
+  view.actions.setDetail('node-a');
+  const older = view.click('#detailTogglePin');
+  await flush();
+  view.actions.expire();
+  view.enterSession();
+  view.actions.setDetail('node-a');
+  const newer = view.click('#detailTogglePin');
+  await flush();
+  view.requests[0].complete(response(200, { pinned: true }));
+  await older;
+  assert.equal(view.element('#detailTogglePin').disabled, true);
+  assert.deepEqual(view.messages, []);
+  assert.deepEqual(view.effects, []);
+  view.requests[1].complete(response(200, { pinned: false }));
+  await newer;
+  assert.deepEqual(view.effects, ['nodes', 'preview']);
+});
 
 test('an old runtime poll cannot overwrite a new session or release its poll request', async () => {
   const view = fixture();

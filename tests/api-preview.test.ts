@@ -37,9 +37,9 @@ class MemoryD1 {
     this.db.prepare('UPDATE nodes SET status=?,disabled=? WHERE id=?').run(status, disabled, id);
   }
 
-  addSubscription(id: string, name: string, nodeIds: string[]) {
-    this.db.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
-      .run(id, name, `https://${id}.example.invalid/sub?token=synthetic-only`, JSON.stringify(nodeIds), '2026-11-29');
+  addSubscription(id: string, name: string, nodeIds: string[], traffic: Record<string, unknown> = {}) {
+    this.db.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,traffic) VALUES(?,?,?,?,?,?)')
+      .run(id, name, `https://${id}.example.invalid/sub?token=synthetic-only`, JSON.stringify(nodeIds), '2026-11-29', JSON.stringify(traffic));
   }
 
   excludeDead() { this.db.prepare("INSERT INTO settings(key,value) VALUES('exclude_dead_in_sub','true')").run(); }
@@ -141,6 +141,43 @@ test('client previews match downloaded groups and share one cached inventory sna
   assert.equal(previewLoads, 2);
 });
 
+test('summary traffic excludes incomplete counters and does not publish overflowed totals', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  db.addSubscription('valid', 'Provider A', [], { upload: 60, download: 40, total: 200, expire: 500 });
+  db.addSubscription('missing', 'Provider B', [], { upload: 50, total: 100 });
+  db.addSubscription('invalid', 'Provider C', [], { upload: 1, download: 1, total: 1.5 });
+  db.addSubscription('oversized', 'Provider D', [], { upload: Number.MAX_SAFE_INTEGER + 1, download: 1, total: 100 });
+  const ctx = { env: { DB: db } as unknown as Env, url: new URL('http://local/api/summary'),
+    request: new Request('http://local/api/summary'), data: {} } as Context;
+  const summary = await apiRoutes['GET /api/summary'](ctx);
+  const traffic = (await summary.json() as any).traffic;
+  assert.equal(traffic.tracked, 1);
+  assert.deepEqual(traffic.items, [{ id: 'valid', name: 'Provider A', used: 100, total: 200, expire: 500 }]);
+  assert.equal(traffic.used, 100);
+  assert.equal(traffic.total, 200);
+  assert.equal(traffic.pct, 50);
+});
+
+test('summary traffic keeps unknown snapshots null and retains individually safe source counters', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  const ctx = { env: { DB: db } as unknown as Env, url: new URL('http://local/api/summary'),
+    request: new Request('http://local/api/summary'), data: {} } as Context;
+  const readTraffic = async () => (await (await apiRoutes['GET /api/summary'](ctx)).json() as any).traffic;
+  const empty = { subs: 0, tracked: 0, items: [], used: null, total: null, pct: null, expire: null };
+  assert.deepEqual(await readTraffic(), empty);
+  db.addSubscription('unlimited', 'Unknown quota', [], { upload: 10, download: 20, total: 0 });
+  assert.deepEqual(await readTraffic(), { ...empty, subs: 1 });
+  db.addSubscription('overflow', 'Large usage', [], { upload: Number.MAX_SAFE_INTEGER, download: 1, total: 100 });
+  const traffic = await readTraffic();
+  assert.equal(traffic.tracked, 1);
+  assert.deepEqual(traffic.items, [{ id: 'overflow', name: 'Large usage', used: null, total: 100, expire: 0 }]);
+  assert.equal(traffic.used, null);
+  assert.equal(traffic.total, 100);
+  assert.equal(traffic.pct, null);
+});
+
 test('format export can opt into lossless credential-complete nodes only', async t => {
   const db = new MemoryD1();
   t.after(() => db.close());
@@ -233,6 +270,7 @@ test('Clash downloads skip invalid TLS nodes and return validated YAML attachmen
   db.addNode('valid', { type: 'trojan', server: 'valid.example.invalid', port: 443, password: 'synthetic-password' });
   db.addNode('invalid-tls', { type: 'trojan', server: 'invalid.example.invalid', port: 443,
     password: 'synthetic-password', 'skip-cert-verify': 'false' });
+  db.addSubscription('traffic', 'Provider', [], { upload: 20, download: 30, total: 100, expire: 1790000000 });
   const env = { DB: db } as unknown as Env;
   const context = (path: string) => ({ env, url: new URL(path, 'https://groups.example.invalid'),
     request: new Request(new URL(path, 'https://groups.example.invalid')), data: {} } as Context);
@@ -245,6 +283,9 @@ test('Clash downloads skip invalid TLS nodes and return validated YAML attachmen
   assert.equal(response.headers.get('Content-Type'), 'text/yaml; charset=utf-8');
   assert.equal(response.headers.get('Content-Disposition'), 'attachment; filename="subhub-clash.yaml"');
   assert.equal(response.headers.get('Content-Length'), String(new TextEncoder().encode(text).byteLength));
+  assert.equal(new TextDecoder().decode(Uint8Array.from(response.headers.get('profile-title')!, character => character.charCodeAt(0))),
+    'WZ PROXY 订阅管家');
+  assert.equal(response.headers.get('subscription-userinfo'), 'upload=20; download=30; total=100; expire=1790000000');
   assert.equal(yaml.proxies.length, 1);
   assert.deepEqual(parsed.errors, []);
   assert.equal(parsed.kind, 'clash');
@@ -284,3 +325,27 @@ for (const change of ['dead', 'disabled'] as const) {
     assert.match(links, /^trojan:\/\//);
   });
 }
+
+test('protocol distribution endpoint restricts access and reports enabled normalized types', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  db.addNode('vless-a', { type: 'VLESS', server: 'vless-a.example.test', port: 443 });
+  db.addNode('vless-b', { type: 'vless', server: 'vless-b.example.test', port: 443 });
+  db.addNode('hysteria', { type: 'hysteria2', server: 'hysteria.example.test', port: 443 });
+  db.addNode('disabled', { type: 'trojan', server: 'disabled.example.test', port: 443 }, { disabled: 1 });
+  const env = { DB: db } as unknown as Env;
+  const context = (role: 'admin' | 'user' | null) => {
+    const url = new URL('https://overview.example.test/api/overview/protocol-distribution');
+    return { env, url, request: new Request(url), data: {},
+      session: role ? { id: 'synthetic-user', username: 'synthetic', role, version: 'synthetic-version' } : undefined } as Context;
+  };
+
+  assert.equal((await apiRoutes['GET /api/overview/protocol-distribution'](context(null))).status, 401);
+  assert.equal((await apiRoutes['GET /api/overview/protocol-distribution'](context('user'))).status, 403);
+  const response = await apiRoutes['GET /api/overview/protocol-distribution'](context('admin'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, total: 3, protocols: [
+    { type: 'vless', count: 2, share: 0.667 },
+    { type: 'hysteria2', count: 1, share: 0.333 },
+  ] });
+});

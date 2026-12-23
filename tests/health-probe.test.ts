@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { probeTcpHost, resolvePublicProbeAddresses, type ProbeSocket } from '../src/health-probe.ts';
+import { MAX_DNS_BODY } from '../src/fetch.ts';
 
 type FetchCall = { url: URL };
 
@@ -83,6 +84,36 @@ test('rejects mixed public and whitespace-padded private DNS answers before conn
     );
   }
   assert.equal(attempts, 0);
+});
+
+test('bounds DoH response bytes before JSON parsing and cancels oversized bodies', async () => {
+  const originalFetch = globalThis.fetch;
+  let cancelled = 0;
+  globalThis.fetch = async () => new Response(new ReadableStream<Uint8Array>({
+    pull(controller) { controller.enqueue(new Uint8Array(MAX_DNS_BODY + 1)); },
+    cancel() { cancelled++; },
+  }));
+  try {
+    await assert.rejects(resolvePublicProbeAddresses('edge.example.test'), /DNS_RESPONSE_INVALID/);
+  } finally { globalThis.fetch = originalFetch; }
+  assert.ok(cancelled > 0);
+});
+
+test('a failed probe lookup immediately cancels its unfinished sibling', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  let cancelled = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
+    if (url.searchParams.get('type') === 'AAAA') return new Response(null, { status: 503 });
+    return new Response(new ReadableStream<Uint8Array>({
+      cancel() { cancelled = true; return new Promise<void>(() => {}); },
+    }));
+  };
+  try {
+    await assert.rejects(resolvePublicProbeAddresses('edge.example.test'), /DNS_LOOKUP_FAILED/);
+    assert.equal(cancelled, true);
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test('connects to the checked numeric address instead of re-resolving a hostname', async () => {

@@ -41,9 +41,10 @@ test('manifest pagination is stable, bounded, and rejects malformed inputs', asy
   const final = pageExportManifest(manifest, second.nextCursor!);
   assert.equal(final.entries.length, 5);
   assert.equal(final.nextCursor, null);
-  await assert.rejects(buildNodeExportManifest([node('x'), node('x')], 'clash'));
-  await assert.rejects(buildNodeExportManifest([node('bad/id')], 'clash'));
-  await assert.rejects(buildNodeExportManifest([node('x')], 'clash', '\n'));
+  await assert.rejects(buildNodeExportManifest([node('x'), node('x')], 'clash'), /导出增量清单无效/);
+  await assert.rejects(buildNodeExportManifest([node('bad/id')], 'clash'), /导出增量清单无效/);
+  await assert.rejects(buildNodeExportManifest([node('x')], 'clash', '\n'), /导出增量清单无效/);
   assert.throws(() => pageExportManifest(manifest, '', 101));
   assert.throws(() => pageExportManifest({ ...manifest, entries: [...manifest.entries, manifest.entries[0]] }));
+  assert.throws(() => pageExportManifest({ ...manifest, entries: [manifest.entries[1], manifest.entries[0], ...manifest.entries.slice(2)] }));
 });

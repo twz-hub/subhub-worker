@@ -67,7 +67,10 @@ export function now(): string {
 
 export function timestamp(date: string): number {
   if (!date) return 0;
-  const parsed = new Date(date.includes('T') ? date : date.replace(' ', 'T') + '+08:00').getTime();
+  const text = date.replace('t', 'T');
+  const normalized = /(?:Z|[+-]\d{2}:\d{2})$/i.test(text)
+    ? text : (text.includes('T') ? text : text.replace(' ', 'T')) + '+08:00';
+  const parsed = new Date(normalized).getTime();
   return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : 0;
 }
 

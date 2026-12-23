@@ -139,6 +139,48 @@ test('skip control has visible focus, touch dimensions and reduced-motion suppor
   assert.match(css, /min-height:44px/); assert.match(css, /:focus\{transform:none/); assert.match(css, /prefers-reduced-motion/);
 });
 
+test('skip visibility uses focus but its outlines require focus-visible, including forced colors', () => {
+  const css = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
+  assert.match(css, /\.panel-accessibility-skip:focus\{transform:none\}/);
+  assert.match(css, /\.panel-accessibility-skip:focus-visible\{outline:3px solid/);
+  assert.match(css, /@media\(forced-colors:active\)\{[^@]*\.panel-accessibility-skip:focus-visible[^{}]*\{outline:2px solid Highlight/);
+  for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (/(?:^|;)\s*outline(?:-[\w-]+)?\s*:/.test(rule[2])) assert.doesNotMatch(rule[1], /:focus(?![\w-])/);
+  }
+});
+
+test('shared input and textarea rings require focus-visible instead of bare focus', () => {
+  const css = readFileSync(new URL('../static/style.css', import.meta.url), 'utf8');
+  assert.match(css, /\.input:focus-visible\s*\{[^}]*box-shadow/);
+  assert.match(css, /\.textarea:focus-visible\s*\{[^}]*box-shadow/);
+  assert.doesNotMatch(css, /\.input:focus\s*\{/);
+  assert.doesNotMatch(css, /\.textarea:focus\s*\{/);
+});
+
+test('source group hover retains feedback without drawing a keyboard focus outline', () => {
+  const sourceCardsCss = readFileSync(new URL('../static/source-cards.css', import.meta.url), 'utf8');
+  assert.match(sourceCardsCss, /\.source-card-group-title:hover[^{}]*\{[^}]*background/);
+  assert.match(sourceCardsCss, /\.source-card-menu-item:hover[^{}]*\{[^}]*background/);
+  assert.match(sourceCardsCss, /\.source-card-group-title:focus-visible\s*\{[^}]*outline/);
+  assert.match(sourceCardsCss, /\.source-card-menu-item:focus-visible\s*\{[^}]*outline/);
+  assert.doesNotMatch(sourceCardsCss, /\.source-card-group-title:hover[^{}]*\{[^}]*\boutline\s*:/);
+  assert.doesNotMatch(sourceCardsCss, /\.source-card-menu-item:hover[^{}]*\{[^}]*\boutline\s*:/);
+});
+
+test('programmatically focused panel targets only show outlines for keyboard focus', () => {
+  const accessibilityCss = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
+  const settingsCss = readFileSync(new URL('../static/settings-browser.css', import.meta.url), 'utf8');
+  const sourceCardsCss = readFileSync(new URL('../static/source-cards.css', import.meta.url), 'utf8');
+  assert.match(accessibilityCss, /\.page h1\[tabindex="-1"\]:focus-visible/);
+  assert.match(accessibilityCss, /\.page h2\[tabindex="-1"\]:focus-visible/);
+  assert.match(accessibilityCss, /\.page\[tabindex="-1"\]:focus-visible/);
+  assert.match(settingsCss, /\.settings-audit-item:focus-visible\s*\{/);
+  assert.match(sourceCardsCss, /\.source-card-history-anomaly-row:focus-visible\s*\{/);
+  assert.doesNotMatch(accessibilityCss, /\.page h[12]\[tabindex="-1"\]:focus\s*[,\{]/);
+  assert.doesNotMatch(settingsCss, /\.settings-audit-item:focus\s*\{/);
+  assert.doesNotMatch(sourceCardsCss, /\.source-card-history-anomaly-row:focus\s*\{/);
+});
+
 test('high contrast preference toggles, persists locally and exposes pressed state', () => {
   const view = fixture(), root = view.body.children[0], contrast = root.children[2];
   assert.equal(contrast.attributes['aria-pressed'], 'false');

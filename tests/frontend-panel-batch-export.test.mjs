@@ -32,6 +32,33 @@ test('selected export previews only loaded unique IDs and explicitly offers CSV 
   assert.equal(view.calls.length, 0); assert.equal(await view.api.confirm(), true);
   assert.equal(view.calls[0].format, 'csv'); assert.deepEqual([...view.calls[0].ids], ['a']);
 });
+test('the fixed CSV format is informational and preview controls still export the selection', async () => {
+  for (const language of ['zh', 'en']) {
+    const view = fixture(language);
+    const descendants = element => [element, ...element.children.flatMap(descendants)];
+    assert.match(view.root.textContent, language === 'en' ? /Export format: CSV node inventory/ : /导出格式：CSV 节点清单/);
+    assert.equal(descendants(view.root).some(element => element.tag === 'select' || element.dataset.exportAction === 'format'), false);
+    const preview = view.root.children.find(child => child.dataset.exportAction === 'preview');
+    preview.focus(); preview.events.click();
+    assert.equal(view.document.activeElement.dataset.exportAction, 'confirm');
+    view.document.activeElement.events.click();
+    await Promise.resolve();
+    assert.equal(view.calls.length, 1);
+    assert.equal(view.calls[0].format, 'csv');
+    assert.deepEqual([...view.calls[0].ids], ['a']);
+  }
+});
+test('an empty selection has no meaningless format control and cannot preview an export', () => {
+  const view = fixture();
+  view.setSelected(new Set()); view.api.update();
+  const descendants = element => [element, ...element.children.flatMap(descendants)];
+  assert.equal(descendants(view.root).some(element => element.tag === 'select' || element.dataset.exportAction === 'format'), false);
+  const preview = view.root.children.find(child => child.dataset.exportAction === 'preview');
+  assert.equal(preview.disabled, true);
+  preview.events.click();
+  assert.equal(view.calls.length, 0);
+  assert.equal(view.api.preview(), false);
+});
 test('selection changes and old detached controls cannot export a new scope', async () => {
   const view = fixture(); view.api.preview();
   const oldButton = view.root.children.find(child => child.tag === 'button');
@@ -54,6 +81,18 @@ test('logout and stale asynchronous export never show success in another session
   view.api.preview(); const request = view.api.confirm(); view.setEpoch(2); view.api.update(); resolve(true);
   assert.equal(await request, false); assert.doesNotMatch(view.root.textContent, /已交给浏览器/);
   view.setAuth(false); view.api.update(); assert.equal(view.root.hidden, true); assert.equal(view.api.preview(), false);
+});
+test('pending export does not clear the preview after the selected scope changes', async () => {
+  const view = fixture(); let resolve;
+  view.dependencies.onExport = () => new Promise(done => { resolve = done; });
+  view.api.preview();
+  const request = view.api.confirm();
+  view.setSelected(new Set(['b']));
+  view.api.update();
+  resolve(true);
+  assert.equal(await request, false);
+  assert.match(view.root.textContent, /选择已变化/);
+  assert.doesNotMatch(view.root.textContent, /已交给浏览器/);
 });
 test('download failure is actionable and the same explicit preview can retry', async () => {
   const view = fixture(); let attempts = 0;

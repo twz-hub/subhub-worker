@@ -1,19 +1,76 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { auditExport } from '../src/audit-export.ts';
-import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_RETENTION_MS, isAuditedAction } from '../src/audit-log.ts';
+import { appendAuditLog, auditActionCoverage, auditLogPage, normalizeAuditLog, AUDIT_RETENTION_MS, isAuditedAction } from '../src/audit-log.ts';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
 const recentWindow = { since: '2026-12-11T12:00:00.000Z', until: '2026-12-12T12:00:00.000Z' };
 const noRecentActivity = { ...recentWindow, entries: 0, byOutcome: { success: 0, rejected: 0, failed: 0 }, byAction: [] };
+
+test('administrator mutation audit coverage includes every fixed retention and subscription change route', () => {
+  const expected = [
+    'POST /api/rate-limits/alerts/report-subscriptions/retry-policy',
+    'POST /api/rate-limits/alerts/report-subscriptions',
+    'POST /api/export/plans/history/retention-alerts/batch',
+    'POST /api/export/plans/history/retention-alert-strategies',
+    'POST /api/export/plans/history/retention-alert-strategies/apply',
+    'POST /api/export/plans/history/retention-integrity/scheduler',
+    'POST /api/export/plans/history/retention-integrity/run',
+    'POST /api/export/plans/history/retention-integrity/recover',
+    'POST /api/audit/filter-presets/restore',
+    'POST /api/subs/sync/preview',
+  ];
+  for (const action of expected) assert.equal(isAuditedAction(action), true, action);
+  const coverage = auditActionCoverage(now);
+  assert.equal(coverage.scope, 'admin_audit_action_coverage');
+  assert.equal(coverage.generatedAt, new Date(now).toISOString());
+  assert.equal(coverage.totalActions, coverage.actions.length);
+  assert.equal(coverage.mutationActions + coverage.readActions, coverage.totalActions);
+  assert.ok(coverage.actions.some(entry => entry.action === expected[0] && entry.kind === 'mutation'));
+  assert.ok(coverage.actions.some(entry => entry.action === 'POST /api/backups/compare/evidence/attestation/verify' && entry.kind === 'read'));
+  assert.deepEqual(coverage.guarantees, {
+    statusRecordedOnSuccessAndFailure: true,
+    queryAndRequestBodyExcluded: true,
+    aliasesShareCanonicalAction: true,
+    rateLimitDenialsCanBeRecorded: true,
+    retention: { maxEntries: 200, maxAgeDays: 7 },
+  });
+});
+
 test('backup comparison attestation exports and checks are auditable actions', () => {
   assert.equal(isAuditedAction('GET /api/backups/compare/evidence/attestation'), true);
   assert.equal(isAuditedAction('GET /api/backups/compare/evidence/attestation/keys'), true);
   assert.equal(isAuditedAction('POST /api/backups/compare/evidence/attestation/verify'), true);
 });
 
+test('recovery-point listing records the fixed route but excludes pagination values', () => {
+  const action = 'GET /api/backups';
+  assert.equal(isAuditedAction(action), true);
+  const state = appendAuditLog(null, { action, status: 200 }, now);
+  assert.deepEqual(state.entries.map(({ action: recordedAction, status }) => ({ action: recordedAction, status })),
+    [{ action, status: 200 }]);
+});
+
 test('recovery drill timeline downloads are auditable', () => {
   assert.equal(isAuditedAction('GET /api/backups/recovery-drill/events'), true);
+});
+
+test('backup protection reads and changes are fixed-path audit actions', () => {
+  const read = 'GET /api/backups/protections';
+  const change = 'POST /api/backups/protections';
+  assert.equal(isAuditedAction(read), true);
+  assert.equal(isAuditedAction(change), true);
+  const state = appendAuditLog(null, { action: change, status: 409 }, now);
+  assert.deepEqual(state.entries.map(({ action, status, outcome }) => ({ action, status, outcome })),
+    [{ action: change, status: 409, outcome: 'rejected' }]);
+});
+
+test('staged sync history export records only its fixed route action', () => {
+  const action = 'GET /api/subs/sync/staged/history/export';
+  assert.equal(isAuditedAction(action), true);
+  const state = appendAuditLog(null, { action, status: 429 }, now);
+  assert.deepEqual(state.entries.map(({ action: recordedAction, status, outcome }) =>
+    ({ action: recordedAction, status, outcome })), [{ action, status: 429, outcome: 'rejected' }]);
 });
 
 test('audit retention is bounded, ordered, paginated and expiry removes old entries', () => {

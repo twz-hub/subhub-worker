@@ -25,7 +25,7 @@ class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');
   readonly statements: string[] = [];
   constructor() {
-    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access']) {
+    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0013_subscription_access_ledger']) {
       this.sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
     }
   }
@@ -246,15 +246,17 @@ test('unknown-key churn across windows cannot evict an active account admission 
 });
 
 test('the daily statistics write budget survives coordinator recreation', async t => {
+  const now = Date.UTC(2026, 11, 21, 12);
+  t.mock.method(Date, 'now', () => now);
   const { db, coordinator, stored, restart } = fixture(t, 0, 499);
   assert.equal((await download(coordinator)).status, 200);
   assert.equal(db.counterWrites(), 1);
-  assert.equal(stored.get('download-budget')?.day, utcDay(Date.now()));
+  assert.equal(stored.get('download-budget')?.day, utcDay(now));
   assert.equal(stored.get('download-budget')?.updates, 500);
   const restarted = restart();
   assert.equal((await download(restarted)).status, 200);
   assert.equal(db.counterWrites(), 1);
-  assert.equal(stored.get('download-budget')?.day, utcDay(Date.now()));
+  assert.equal(stored.get('download-budget')?.day, utcDay(now));
   assert.equal(stored.get('download-budget')?.updates, 500);
   assert.equal(stored.get('download-budget')?.activity?.served, 2);
 });

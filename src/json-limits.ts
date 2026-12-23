@@ -14,6 +14,7 @@ export function assertJsonValueLimits(value: unknown, limits: JsonLimits): void 
   const checkKey = keyBudget(limits, PublicError);
   function visit(current: unknown, depth: number): void {
     if (++values > limits.values) throw complexityError();
+    if (typeof current === 'number' && !Number.isFinite(current)) throw new PublicError('请求 JSON 数值无效');
     if (current === null || typeof current !== 'object') return;
     if (++containers > limits.containers || depth >= limits.depth) throw complexityError();
     if (Array.isArray(current)) {

@@ -111,6 +111,12 @@ test('DO signed link issuance, 304, durable revocation and original token revoca
   };
   const signed = await issue();
   assert.ok(view.stored.has('signed-links'));
+  const registration = (view.stored.get('signed-links') as any).active[signed.nonce];
+  assert.equal(registration.expiresAt, signed.expiresAt);
+  assert.equal(registration.target, 'clash');
+  assert.match(registration.tokenSha256, /^[a-f0-9]{64}$/);
+  assert.ok(registration.expiresAt - registration.issuedAt >= 599_001);
+  assert.ok(registration.expiresAt - registration.issuedAt <= 600_000);
   const first = await coordinator.fetch(new Request(origin + signed.urlPath));
   assert.equal(first.status, 200);
   const etag = first.headers.get('ETag')!;
@@ -128,6 +134,104 @@ test('DO signed link issuance, 304, durable revocation and original token revoca
   const afterExternalRevocation = view.db.changes();
   assert.equal((await coordinator.fetch(conditional(second.urlPath))).status, 403);
   assert.equal(view.db.changes(), afterExternalRevocation);
+});
+
+test('token-bound signed-link inventory previews exact revocation and applies only against its revision', async context => {
+  const view = fixture(context), coordinator = view.restart();
+  const otherToken = 'sk-' + 'b'.repeat(32);
+  view.db.sqlite.prepare('INSERT INTO tokens(id,token,remark,created) VALUES(?,?,?,?)')
+    .run('other-token', otherToken, 'synthetic', '2026-12-12');
+  const issue = async (selectedToken: string, target: string) => {
+    const response = await coordinator.fetch(view.post('/api/subscriptions/signed-link',
+      { token: selectedToken, target, ttlSeconds: 600 }, 'admin'));
+    assert.equal(response.status, 200);
+    return response.json() as Promise<{ urlPath: string; nonce: string; expiresAt: number }>;
+  };
+  const first = await issue(token, 'clash');
+  const second = await issue(token, 'singbox');
+  const other = await issue(otherToken, 'links');
+  const previewResponse = await coordinator.fetch(view.post('/api/subscriptions/signed-link/revoke-token',
+    { action: 'preview', token }, 'admin'));
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.activeCount, 2);
+  assert.deepEqual(preview.byTarget, { clash: 1, singbox: 1, base64: 0, links: 0 });
+  assert.equal(preview.stateRevision, 3);
+  assert.equal('tokenSha256' in preview, false);
+  assert.equal('links' in preview, false);
+
+  const newer = await issue(token, 'base64');
+  const stale = await coordinator.fetch(view.post('/api/subscriptions/signed-link/revoke-token', {
+    action: 'apply', token, confirmed: true, expectedRevision: preview.stateRevision, expectedCount: preview.activeCount,
+  }, 'admin'));
+  assert.equal(stale.status, 409);
+  assert.equal((await coordinator.fetch(new Request(origin + first.urlPath))).status, 200);
+  assert.equal((await coordinator.fetch(new Request(origin + second.urlPath))).status, 200);
+  assert.equal((await coordinator.fetch(new Request(origin + newer.urlPath))).status, 200);
+
+  const currentResponse = await coordinator.fetch(view.post('/api/subscriptions/signed-link/revoke-token',
+    { action: 'preview', token }, 'admin'));
+  const current = await currentResponse.json() as any;
+  assert.equal(current.activeCount, 3);
+  const applied = await coordinator.fetch(view.post('/api/v1/subscriptions/signed-link/revoke-token', {
+    action: 'apply', token, confirmed: true, expectedRevision: current.stateRevision, expectedCount: current.activeCount,
+  }, 'admin'));
+  assert.equal(applied.status, 200);
+  assert.equal((await applied.json() as any).revoked, 3);
+  assert.equal((await coordinator.fetch(new Request(origin + first.urlPath))).status, 403);
+  assert.equal((await coordinator.fetch(new Request(origin + second.urlPath))).status, 403);
+  assert.equal((await coordinator.fetch(new Request(origin + newer.urlPath))).status, 403);
+  assert.equal((await coordinator.fetch(new Request(origin + other.urlPath))).status, 200);
+  const persisted = JSON.stringify(view.stored.get('signed-links'));
+  assert.match(persisted, /"version":2/);
+  assert.doesNotMatch(persisted, new RegExp(token));
+  assert.doesNotMatch(persisted, new RegExp(otherToken));
+  await view.waitForAudit(coordinator);
+  const auditResponse = await coordinator.fetch(view.get('/api/audit?action=POST%20%2Fapi%2Fsubscriptions%2Fsigned-link%2Frevoke-token', 'admin'));
+  const audit = await auditResponse.json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.action === 'POST /api/subscriptions/signed-link/revoke-token' && entry.status === 409));
+  assert.ok(audit.entries.some((entry: any) => entry.action === 'POST /api/subscriptions/signed-link/revoke-token' && entry.status === 200));
+  assert.doesNotMatch(JSON.stringify(audit.entries), new RegExp(token));
+});
+
+test('corrupt signed-link state denies signed URLs and refuses every mutation without replacement', async context => {
+  const view = fixture(context);
+  const corrupt = { version: 2, revision: 3, active: { ['a'.repeat(32)]: {
+    expiresAt: Date.now() + 600_000, target: 'clash', tokenSha256: 'invalid', issuedAt: Date.now(),
+  } } };
+  (corrupt as any).cycle = corrupt;
+  view.stored.set('signed-links', corrupt);
+  const coordinator = view.restart();
+  const issue = await coordinator.fetch(view.post('/api/subscriptions/signed-link',
+    { token, target: 'clash', ttlSeconds: 600 }, 'admin'));
+  assert.equal(issue.status, 503);
+  const preview = await coordinator.fetch(view.post('/api/subscriptions/signed-link/revoke-token', { action: 'preview', token }, 'admin'));
+  assert.equal(preview.status, 503);
+  const revoke = await coordinator.fetch(view.post('/api/subscriptions/signed-link/revoke', { nonce: 'a'.repeat(32) }, 'admin'));
+  assert.equal(revoke.status, 503);
+  const issued = await issueSignedSubscription(secret, token, 'clash', 600);
+  assert.equal((await coordinator.fetch(new Request(origin + issued.urlPath))).status, 403);
+  assert.deepEqual(view.stored.get('signed-links'), corrupt);
+});
+
+test('legacy v1 signed registrations stay usable and are not misattributed to a token during batch preview', async context => {
+  const view = fixture(context);
+  const legacyLink = await issueSignedSubscription(secret, token, 'base64', 600);
+  view.stored.set('signed-links', { version: 1, active: { [legacyLink.nonce]: legacyLink.expiresAt } });
+  const coordinator = view.restart();
+  assert.equal((await coordinator.fetch(new Request(origin + legacyLink.urlPath))).status, 200);
+  const previewResponse = await coordinator.fetch(view.post('/api/subscriptions/signed-link/revoke-token',
+    { action: 'preview', token }, 'admin'));
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json() as any;
+  assert.equal(preview.activeCount, 0);
+  assert.equal(preview.unattributedLegacyActiveCount, 1);
+  const applied = await coordinator.fetch(view.post('/api/subscriptions/signed-link/revoke-token', {
+    action: 'apply', token, confirmed: true, expectedRevision: preview.stateRevision, expectedCount: 0,
+  }, 'admin'));
+  assert.equal(applied.status, 200);
+  assert.equal((await applied.json() as any).revoked, 0);
+  assert.equal((await coordinator.fetch(new Request(origin + legacyLink.urlPath))).status, 200);
 });
 
 test('basic API tokens only read Clash and keep their tier across coordinator restarts', async context => {

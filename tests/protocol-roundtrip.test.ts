@@ -42,7 +42,7 @@ function sampleLinks(seed: number, count: number): Array<{ protocol: string; lin
         values.mode = ['auto', 'packet-up', 'stream-up', 'stream-one'][index % 4];
         values.extra = JSON.stringify({ headers: { 'X-Test': text(next) }, padding: `${index}-${index + 1}` });
       }
-      if (values.security === 'reality') { values.pbk = `key-${index}`; values.sid = index.toString(16); }
+      if (values.security === 'reality') { values.pbk = `key-${index}`; values.sid = index.toString(16).padStart(2, '0'); }
       if (index % 2) values.sni = `tls-${index}.example.invalid`;
       values.fp = ['chrome', 'firefox', 'safari'][index % 3];
       values.alpn = ['h2,http/1.1', 'h2', 'http/1.1'][index % 3];

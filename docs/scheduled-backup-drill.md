@@ -13,10 +13,11 @@ or real backup is accepted. Passing this drill demonstrates the synthetic restor
 path, not the freshness or recoverability of a real operational backup.
 
 An exclusive local lock in the OS temporary directory prevents overlapping drills
-on the same host. A crash can leave the lock behind; after confirming no drill
-process is running, remove `subhub-synthetic-backup-drill.lock` before retrying.
-There is no unsafe automatic stale-lock takeover and no cross-host coordination.
-The lock is held during the drill; notification is sent after its release.
+on the same host. If a lock remains after a crash, the script checks the recorded
+process ID and removes the lock only when the OS confirms that process no longer
+exists and the lock contents have not changed; live, unknown or unreadable owners
+fail closed. This recovery is local to one host and does not coordinate across
+hosts. The lock is held during the drill; notification is sent after its release.
 
 Reports contain a version, timestamp, scope, fixed check identifiers, healthy flag,
 fixed error code and notification result. Child stdout/stderr and paths are never
@@ -27,8 +28,10 @@ Webhook notifications are disabled by default. To enable, set
 `SUBHUB_DRILL_WEBHOOK_ENABLED=true` and `SUBHUB_DRILL_WEBHOOK_URL` in the local
 scheduler environment. Use an HTTPS endpoint without URL credentials or fragments.
 No actual endpoint is supplied. POST sends only the safe report, follows no
-redirects, omits credentials and has a ten-second deadline. Notification failures
-are reported using fixed values without printing the configured URL.
+redirects and omits credentials. Each attempt has a ten-second deadline;
+retryable failures are attempted up to three times with short backoff.
+Notification failures are reported using fixed values without printing the
+configured URL.
 
 This automation makes no Cloudflare configuration changes, enables no remote
 subscription fetching, and never executes production migration or deployment.

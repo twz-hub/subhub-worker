@@ -16,7 +16,7 @@ class Element {
   getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(key, value) { this.events[key] = value; }
   contains(node) { return this === node || this.children.some(child => child.contains(node)); }
-  focus() { this.focused = true; activeElement = this; }
+  focus() { if (!this.disabled) { this.focused = true; activeElement = this; } }
   setSelectionRange(start, end, direction = 'none') { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
   remove() {}
 }
@@ -123,12 +123,40 @@ test('empty and unscored map states remain usable and CSS supports touch/focus',
   nodes = [{ country: 'OTHER' }]; api.update();
   assert.match(root.textContent, /未知地区/);
   assert.match(root.textContent, /—/);
-  assert.ok(descendants(root).some(element => element.attributes.role === 'img'));
+  assert.equal(descendants(root).some(element => element.tag === 'svg'), false);
+  assert.match(root.textContent, /没有地图锚点/);
   assert.ok(descendants(root).some(element => element.tag === 'caption'));
   assert.ok(descendants(root).some(element => element.attributes.role === 'list'));
   const css = readFileSync(new URL('../static/panel-node-map.css', import.meta.url), 'utf8');
   assert.match(css, /min-height:44px/); assert.match(css, /:focus-visible/); assert.match(css, /overflow-x:auto/);
   assert.match(css, /\.panel-node-map-point:focus-visible/);
+});
+
+test('unmapped results retain their table and comparison controls without an empty map, then restore anchored points', () => {
+  const api = fixture();
+  let nodes = [{ country: 'OTHER' }, { country: 'ZZ' }];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(new Element('main'));
+  const find = () => descendants(root);
+  assert.equal(find().some(element => element.tag === 'svg'), false);
+  assert.equal(find().filter(element => element.tag === 'caption').length, 1);
+  assert.equal(find().filter(element => element.getAttribute('data-map-compare-action') === 'toggle').length, 2);
+  assert.doesNotMatch(root.textContent, /圆点大小表示/);
+
+  nodes.push({ country: 'JP' }); api.update();
+  assert.equal(find().filter(element => element.tag === 'svg').length, 1);
+  assert.equal(find().filter(element => element.getAttribute('data-map-kind') === 'point').length, 1);
+  const search = find().find(element => element.type === 'search');
+  search.value = 'ZZ'; search.events.input();
+  assert.equal(find().some(element => element.tag === 'svg'), false);
+  assert.match(root.textContent, /没有地图锚点/);
+  assert.equal(find().filter(element => element.tag === 'caption').length, 1);
+  const filteredSearch = find().find(element => element.type === 'search');
+  filteredSearch.value = ''; filteredSearch.events.input();
+  assert.equal(find().filter(element => element.getAttribute('data-map-kind') === 'point').length, 1);
+
+  nodes = []; api.update();
+  assert.equal(find().some(element => element.tag === 'svg'), false);
 });
 
 test('region search and sorting are local, bounded, accessible and preserve control focus', () => {
@@ -167,7 +195,7 @@ test('map points act as accessible keyboard and pointer region filters', () => {
   const selected = [];
   api.bind({ authorized: () => true, epoch: () => owner, getNodes: () => [{ country: 'JP', status: 'alive' }], onCountry: code => selected.push(code) });
   const root = api.mount(parent);
-  const point = descendants(root).find(element => element.tag === 'circle');
+  const point = descendants(root).find(element => element.getAttribute('data-map-kind') === 'point');
   assert.equal(point.attributes.role, 'button');
   assert.equal(point.attributes.tabindex, '0');
   assert.match(point.attributes['aria-label'], /筛选地区：日本 \(JP\)/);
@@ -189,6 +217,64 @@ test('map points act as accessible keyboard and pointer region filters', () => {
   owner++;
   point.events.click({ type: 'click' });
   assert.equal(selected.length, 3);
+});
+
+test('coarse-pointer map hit targets preserve visual points and reject stale session clicks', () => {
+  const api = fixture(), selected = [];
+  let allowed = true, epoch = 1;
+  api.bind({ authorized: () => allowed, epoch: () => epoch,
+    getNodes: () => [{ country: 'JP', status: 'alive' }, { country: 'KR', status: 'alive' }], onCountry: code => selected.push(code) });
+  const root = api.mount(new Element('main'));
+  const find = className => descendants(root).find(element => element.getAttribute('class') === className);
+  const point = descendants(root).find(element => element.getAttribute('data-map-kind') === 'point');
+  const hit = find('panel-node-map-hit');
+  const map = descendants(root).find(element => element.tag === 'svg');
+  const hitLayer = map.children.find(element => element.tag === 'g');
+  assert.equal(hitLayer.children.length, 2);
+  assert.ok(hitLayer.children.includes(hit));
+  assert.ok(map.children.filter(element => element.getAttribute('data-map-kind') === 'point')
+    .every(element => map.children.indexOf(element) > map.children.indexOf(hitLayer)));
+  assert.equal(point.getAttribute('r'), '10');
+  for (const attribute of ['cx', 'cy', 'r']) assert.equal(hit.getAttribute(attribute), point.getAttribute(attribute));
+  assert.equal(hit.getAttribute('aria-hidden'), 'true');
+  assert.equal(hit.getAttribute('focusable'), 'false');
+  assert.equal(hit.getAttribute('tabindex'), null);
+  assert.equal(hit.getAttribute('role'), null);
+  hit.events.click();
+  assert.deepEqual(selected, ['JP']);
+  epoch++;
+  hit.events.click();
+  assert.deepEqual(selected, ['JP']);
+  api.update();
+  const currentHit = find('panel-node-map-hit');
+  hit.events.click();
+  currentHit.events.click();
+  assert.deepEqual(selected, ['JP', 'JP']);
+  allowed = false;
+  currentHit.events.click();
+  assert.deepEqual(selected, ['JP', 'JP']);
+  const css = readFileSync(new URL('../static/panel-node-map.css', import.meta.url), 'utf8');
+  assert.match(css, /\.panel-node-map-hit\{[^}]*fill:transparent;[^}]*stroke:transparent;[^}]*stroke-width:44px;[^}]*vector-effect:non-scaling-stroke;[^}]*pointer-events:none;[^}]*forced-color-adjust:none\}/);
+  assert.match(css, /@media\(pointer:coarse\)\{\.panel-node-map-hit\{pointer-events:all\}\.panel-node-map-svg\{overflow:visible\}\}/);
+  assert.match(css, /\.panel-node-map-label\{[^}]*pointer-events:none\}/);
+});
+
+test('overlapping coarse-pointer hit targets choose the nearest visible region', () => {
+  const api = fixture(), selected = [];
+  api.bind({ authorized: () => true, epoch: () => 1,
+    getNodes: () => [{ country: 'JP', status: 'alive' }, { country: 'KR', status: 'alive' }], onCountry: code => selected.push(code) });
+  const root = api.mount(new Element('main'));
+  const map = descendants(root).find(element => element.tag === 'svg');
+  const hits = descendants(root).filter(element => element.getAttribute('class') === 'panel-node-map-hit');
+  assert.equal(hits.length, 2);
+  const rect = { left: 100, top: 40, width: 1040, height: 360 };
+  map.getBoundingClientRect = () => rect;
+  map.createSVGPoint = () => ({ matrixTransform(matrix) { return matrix.transform(this.x, this.y); } });
+  map.getScreenCTM = () => ({ inverse: () => ({ transform(x, y) { return { x: (x - rect.left - 140) * 260 / 360, y: (y - rect.top) * 260 / 360 }; } }) });
+  const screen = (x, y) => ({ clientX: rect.left + 140 + x * 360 / 260, clientY: rect.top + y * 360 / 260 });
+  hits[1].events.click(screen(443, 98));
+  hits[0].events.click(screen(438, 99));
+  assert.deepEqual(selected, ['JP', 'KR']);
 });
 
 test('coverage sorting surfaces regions with the least rated evidence first', () => {
@@ -409,7 +495,8 @@ test('map focus follows an omitted point to its table row, then falls back when 
   api.bind({ authorized: () => true, getNodes: () => nodes });
   const root = api.mount(new Element('main'));
   const find = tag => descendants(root).find(element => element.tag === tag);
-  find('circle').focus();
+  const focusPoint = () => descendants(root).find(element => element.getAttribute('data-map-kind') === 'point').focus();
+  focusPoint();
   const countries = ['CA', 'MX', 'BR', 'AR', 'CL', 'GB', 'FR', 'DE', 'NL', 'ES', 'IT', 'CH', 'SE', 'NO', 'FI', 'PL', 'UA', 'RU', 'TR', 'IL'];
   nodes.push(...countries.map(country => ({ country })));
   api.update();
@@ -420,7 +507,7 @@ test('map focus follows an omitted point to its table row, then falls back when 
   api.update();
   assert.equal(activeElement, find('input'));
   find('input').value = 'jp'; find('input').events.input();
-  find('circle').focus();
+  focusPoint();
   nodes = [{ country: 'US' }];
   api.update();
   assert.equal(activeElement, find('input'));
@@ -495,6 +582,39 @@ test('region comparison selects three groups, rejects a fourth and supports remo
   const clear = find(element => element.attributes['data-map-compare-action'] === 'clear');
   clear.events.click();
   assert.match(root.textContent, /已选择 0 \/ 3 个地区/);
+  assert.equal(find(element => element.attributes['data-map-compare-action'] === 'clear').disabled, true);
+  assert.equal(activeElement.attributes['data-map-compare-action'], 'toggle');
+  assert.ok(descendants(root).includes(activeElement));
+});
+
+test('clearing a comparison with no matching picker returns focus to region search', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [{ country: 'JP' }] });
+  const root = api.mount(new Element('main'));
+  const find = predicate => descendants(root).find(predicate);
+  const toggle = find(element => element.attributes['data-map-compare-action'] === 'toggle');
+  toggle.checked = true; toggle.events.change();
+  let search = find(element => element.type === 'search');
+  search.value = 'no-such-region'; search.events.input();
+  const clear = find(element => element.attributes['data-map-compare-action'] === 'clear');
+  clear.focus(); clear.events.click();
+  search = find(element => element.type === 'search');
+  assert.equal(activeElement, search);
+  assert.equal(find(element => element.attributes['data-map-compare-action'] === 'clear').disabled, true);
+});
+
+test('removing the final comparison region while filtered out returns focus to search', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [{ country: 'JP' }, { country: 'US' }] });
+  const root = api.mount(new Element('main'));
+  const find = predicate => descendants(root).find(predicate);
+  const toggle = find(element => element.attributes['data-map-compare'] === 'JP' && element.attributes['data-map-compare-action'] === 'toggle');
+  toggle.checked = true; toggle.events.change();
+  const search = find(element => element.type === 'search');
+  search.value = 'no-such-region'; search.events.input();
+  const remove = find(element => element.attributes['data-map-compare-action'] === 'remove');
+  remove.focus(); remove.events.click();
+  assert.equal(activeElement, find(element => element.type === 'search'));
   assert.equal(find(element => element.attributes['data-map-compare-action'] === 'clear').disabled, true);
 });
 

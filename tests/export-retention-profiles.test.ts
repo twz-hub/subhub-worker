@@ -248,7 +248,7 @@ test('evaluation history is bounded and malformed report state fails closed with
 });
 
 test('evaluation JSON, CSV, and NDJSON projections share a bounded redacted report contract', () => {
-  const profiles = createProfile(undefined, 'Export outcomes', { maxEntries: 1 }).state;
+  const profiles = createProfile(undefined, '=1+1', { maxEntries: 1 }).state;
   let history: unknown = appendExportExecutionHistory(undefined, completed, now - dayMs).state;
   history = appendExportExecutionHistory(history, rejected, now).state;
   const evaluation = evaluateExportRetentionProfiles(history, profiles, undefined, now);
@@ -260,8 +260,14 @@ test('evaluation JSON, CSV, and NDJSON projections share a bounded redacted repo
   assert.equal(body.reports[0].profiles[0].byFormat.length, 5);
   const ndjson = exportRetentionEvaluationReport(evaluation.state, { days: 30, format: 'ndjson' }, now);
   assert.equal(JSON.parse(ndjson.text).type, 'evaluation');
-  const csv = exportRetentionEvaluationReport(evaluation.state, { days: 30, format: 'csv' }, now);
+  const updatedProfiles = updateExportRetentionProfiles(profiles, {
+    action: 'update', expectedStateRevision: 1, expectedRevision: 1, id: 'retention-1', name: '=1+1', policy: { maxEntries: 3 },
+  }, now + dayMs).state;
+  const later = evaluateExportRetentionProfiles(history, updatedProfiles, evaluation.state, now + dayMs);
+  const csv = exportRetentionEvaluationReport(later.state, { days: 30, format: 'csv' }, now + dayMs);
   assert.match(csv.text, /"profileId","profileName","profileRevision"/);
+  assert.ok(csv.text.includes("\"'=1+1\""));
+  assert.ok(csv.text.includes('"-1"'), 'negative numeric deltas remain numeric CSV values');
   assert.match(csv.text, /\[\{""format"":""clash""/);
   for (const text of [json.text, ndjson.text, csv.text]) assert.doesNotMatch(text, /synthetic-only|password|nodeId|subscriptionKey/i);
   assert.throws(() => parseExportRetentionProfileQuery(new URLSearchParams('days=31')));

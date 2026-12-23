@@ -37,6 +37,7 @@ test('overall integrity fails closed for any invalid subsystem and partial for u
   assert.equal(buildAuditExportIntegrityReport(evidence, { ...chain, integrity: 'invalid' }, ledger, now).integrity, 'invalid');
   assert.equal(buildAuditExportIntegrityReport(evidence, chain, { ...ledger, integrity: 'unsealed' }, now).integrity, 'partial');
   assert.throws(() => buildAuditExportIntegrityReport(evidence, chain, ledger, -1), /输入无效/);
+  assert.throws(() => buildAuditExportIntegrityReport(evidence, chain, ledger, 9_000_000_000_000_000), /输入无效/);
 });
 
 test('signed-report payload formats retain detailed evidence and exact UTF-8 digest metadata', async () => {
@@ -58,4 +59,5 @@ test('signed-report payload formats retain detailed evidence and exact UTF-8 dig
   assert.match(csv.text, /"details_json"/);
   assert.equal(csv.contentType, 'text/csv; charset=utf-8');
   await assert.rejects(() => exportAuditExportIntegrityReport(report, 'xml' as never), /参数无效/);
+  await assert.rejects(() => exportAuditExportIntegrityReport({ ...report, generatedAt: 9_000_000_000_000_000 }, 'csv'), /参数无效/);
 });

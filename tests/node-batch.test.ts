@@ -143,5 +143,5 @@ test('batch mutations remain registered under the common data lock', () => {
   assert.match(source, /'POST \/api\/nodes\/batch-disable': batchDisable/);
   const unlocked = source.slice(source.indexOf('const unlockedPosts'), source.indexOf('export const apiRoutes'));
   assert.doesNotMatch(unlocked, /batch-group|batch-disable/);
-  assert.match(source, /withDataLock\(ctx\.env, \(\) => handler\(ctx\), key === 'POST \/api\/subs\/sync' \|\| key === 'POST \/api\/nodes\/import'\)/);
+  assert.match(source, /withDataLock\(ctx\.env, async leaseToken =>[\s\S]*handler\(ctx\)[\s\S]*key === 'POST \/api\/subs\/sync'[\s\S]*key === 'POST \/api\/subs\/sync\/preview'[\s\S]*key === 'POST \/api\/nodes\/import'\)/);
 });

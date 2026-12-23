@@ -10,9 +10,32 @@ function section(start: string, end: string) {
   assert.ok(a >= 0 && b > a); return app.slice(a, b);
 }
 
+test('node row trends include only valid TCP observations and do not invent latency', () => {
+  const trendBars = runInNewContext(section('function trendBars(node)', 'function hasAnyNode()') + ';trendBars', {
+    esc: (value: unknown) => String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]!)),
+  }) as (node: unknown) => string;
+  const bars = trendBars({ history: [
+    { t: 'skipped', ok: 0, reason: 'udp_unsupported' },
+    { t: 'measured', ok: 1, ms: 50 },
+    { t: 'unmeasured', ok: 1, ms: null },
+    { t: 'failed', ok: 0, ms: null },
+    { t: 'malformed', ok: 3, ms: 9000 },
+  ] });
+  assert.match(bars, /最近一次：failed · 失效/);
+  assert.doesNotMatch(bars, /skipped|malformed/);
+  assert.equal((bars.match(/<i\b/g) || []).length, 3);
+  assert.match(bars, /height:4px/);
+  assert.match(bars, /title="存活，延迟未知"/);
+  assert.doesNotMatch(bars, /height:9px[^>]*><\/i>.*height:9px/);
+
+  const noEvidence = trendBars({ history: [{ t: 'skipped', ok: 0, reason: 'dns' }, { t: 'malformed', ok: null }] });
+  assert.match(noEvidence, /暂无有效测活记录/);
+  assert.doesNotMatch(noEvidence, /class="fail"/);
+});
+
 test('name and latency sorts order each pin tier without mutating the inventory', () => {
   const state = { sortMode: 'name', nodes: [ ['B', true, 10], ['C', false, null], ['A', true, 20], ['D', false, 30] ].map(([name,pinned,latency_ms]) => ({name,pinned,latency_ms,status:'alive'})) };
-  const sort = runInNewContext(section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') + ';sortedNodes', {state});
+  const sort = runInNewContext(section('let sortedNodeCache =', 'let detailNodeId = null;') + ';sortedNodes', {state});
   const names = () => Array.from(sort(), (n: any) => n.name).join('');
   assert.equal(names(), 'ABCD'); state.sortMode = 'latency'; assert.equal(names(), 'BADC');
   assert.equal(state.nodes.map(n => n.name).join(''), 'BCAD');
@@ -22,7 +45,7 @@ test('authentication clears cached node references with the visible inventory', 
   const nodes = [{name:'Sensitive node', history:[{ok:0, ms:null}]}];
   const state = { sortMode:'default', nodes };
   const cache = runInNewContext(
-    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') +
+    section('let sortedNodeCache =', 'let detailNodeId = null;') +
       ';({ sortedNodes, clearSortedNodeCache, getCache:() => sortedNodeCache })',
     {state},
   ) as { sortedNodes: () => unknown[]; clearSortedNodeCache: () => void; getCache: () => any };
@@ -74,9 +97,9 @@ test('sort changes preserve loading and retry states and take effect when the re
     ['#sortMode', {addEventListener: (_: string, fn: typeof changeSort) => { changeSort = fn; }}],
   ]);
   const load = runInNewContext([
-    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗'),
+    section('let sortedNodeCache =', 'let detailNodeId = null;'),
     section('let nodeLoadFailNotified', 'const FAIL_REASON_LABELS'),
-    section("$('#sortMode').addEventListener", '/* 回车快捷提交'),
+    section("$('#sortMode').addEventListener", 'function activateImportMode('),
     "function renderNodes() { list.innerHTML = sortedNodes().map(n => n.name).join(','); }",
     'loadNodes',
   ].join('\n'), {
@@ -113,8 +136,16 @@ test('5000 node inventory renders in bounded batches and reuses the sorted snaps
   let html = '', renderedRows = 0, footerVisible = false, focused: unknown = null;
   const batches: number[] = [];
   const frames: Array<() => void> = [];
-  const button: any = { textContent:'', disabled:false, onclick:null as null | (() => void), setAttribute() {}, removeAttribute() {} };
-  const lastName = { focus() { focused = this; } };
+  const document = { activeElement:null as unknown, body:{}, documentElement:{}, hidden:false, visibilityState:'visible' };
+  let buttonDisabled = false;
+  const button: any = {
+    textContent:'', onclick:null as null | (() => void), setAttribute() {}, removeAttribute() {},
+    get isConnected() { return footerVisible; }, getClientRects:() => footerVisible ? [{}] : [], closest:() => null,
+    focus() { document.activeElement = this; },
+    get disabled() { return buttonDisabled; },
+    set disabled(value: boolean) { buttonDisabled = value; if (value && document.activeElement === this) document.activeElement = null; },
+  };
+  const lastName = { isConnected:true, getClientRects:() => [{}], closest:() => null, focus() { focused = this; } };
   const footer = {
     setAttribute() {},
     insertAdjacentHTML(position: string, content: string) {
@@ -125,6 +156,7 @@ test('5000 node inventory renders in bounded batches and reuses the sorted snaps
     remove() { footerVisible = false; },
   };
   const list: any = {
+    isConnected:true, getClientRects:() => [{}], closest:() => null,
     set innerHTML(value: string) {
       html = value;
       renderedRows = value.match(/class="node-row/g)?.length || 0;
@@ -133,12 +165,11 @@ test('5000 node inventory renders in bounded batches and reuses the sorted snaps
     get innerHTML() { return html; },
     querySelector() { return lastName; },
   };
-  const document = { activeElement:null as unknown };
   const element = (selector: string) => selector === '#nodeList' ? list
     : selector === '#nodeRenderFooter' ? (footerVisible ? footer : null)
     : selector === '#btnRenderMore' ? (footerVisible ? button : null) : {};
   const render = runInNewContext([
-    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗'),
+    section('let sortedNodeCache =', 'let detailNodeId = null;'),
     section('function trendBars(node)', 'function hasAnyNode()'),
     ';renderNodes',
   ].join('\n'),
@@ -170,6 +201,7 @@ test('5000 node inventory renders in bounded batches and reuses the sorted snaps
   assert.equal(sortCalls, 1);
   assert.match(button.textContent, /500 \/ 5000/);
   while (footerVisible) {
+    document.activeElement = button;
     button.onclick();
     while (frames.length) flushFrame();
   }

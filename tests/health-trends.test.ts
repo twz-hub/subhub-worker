@@ -65,10 +65,10 @@ test('bounded history ignores stale/future/malformed evidence and handles Shangh
   const report = buildHealthTrends([{ id: 'a', history: JSON.stringify([
     { t: '2026-12-12 08:01:00', ok: 1, ms: 12 },
     { t: '2026-12-01T01:00:00Z', ok: 1 }, { t: '2026-12-13T00:00:00Z', ok: 1 },
-    { t: 'bad', ok: 1 }, { ...observation(1), ok: '1' },
+    { t: '2026-02-30T12:00:00Z', ok: 1 }, { t: 'bad', ok: 1 }, { ...observation(1), ok: '1' },
   ]) }, { id: 'b', history: '{bad' }], 1, now);
   assert.equal(report.summary.samples, 1);
-  assert.equal(report.summary.invalidSamples, 3);
+  assert.equal(report.summary.invalidSamples, 4);
   assert.equal(report.nodes[0].coverage.firstMeasuredAt, '2026-12-12T00:01:00.000Z');
 });
 

@@ -74,15 +74,21 @@ function fixture(cleanup: (callback: () => void) => void) {
 test('subscription API chooses UA formats, preserves no-UA output and honors explicit overrides', async context => {
   const view = fixture(callback => context.after(callback));
   for (const [agent, query, format] of [
-    ['Clash/1', '', 'clash'], ['sing-box/1.12', '', 'singbox'], ['v2rayN/7', '', 'base64'],
-    [undefined, '', 'clash'], ['sing-box/1.12', '?target=clash', 'clash'],
-    ['Clash/1', '?target=singbox', 'singbox'], ['Clash/1', '?format=base64', 'base64'],
-    ['Clash/1', '?target=links&format=singbox', 'links'],
+    ['Clash/1', '?download=1', 'clash'], ['sing-box/1.12', '?download=1', 'singbox'], ['v2rayN/7', '?download=1', 'base64'],
+    [undefined, '?download=1', 'clash'], ['sing-box/1.12', '?target=clash&download=1', 'clash'],
+    ['Clash/1', '?target=singbox&download=1', 'singbox'], ['Clash/1', '?format=base64&download=1', 'base64'],
+    ['Clash/1', '?target=links&format=singbox&download=1', 'links'],
   ] as const) {
     const response = await view.download(view.token, query, agent);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('Vary'), 'User-Agent');
-    assert.match(response.headers.get('Cache-Control') || '', /no-store/);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store, private');
+    const filename = format === 'clash' ? 'subhub-clash.yaml' : format === 'singbox' ? 'subhub-singbox.json'
+      : format === 'base64' ? 'subhub-base64.txt' : 'subhub-links.txt';
+    const contentType = format === 'clash' ? 'text/yaml; charset=utf-8'
+      : format === 'singbox' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
+    assert.equal(response.headers.get('Content-Type'), contentType);
+    assert.equal(response.headers.get('Content-Disposition'), `attachment; filename="${filename}"`);
     const body = await response.text();
     if (format === 'clash') assert.equal(parseYAML(body).proxies[0].server, 'synthetic.example.invalid');
     if (format === 'singbox') assert.ok(JSON.parse(body).outbounds.some((outbound: any) => outbound.type === 'shadowsocks'));
@@ -90,6 +96,39 @@ test('subscription API chooses UA formats, preserves no-UA output and honors exp
     if (format === 'links') assert.match(body, /^ss:\/\//);
     assert.deepEqual(view.outcomes.at(-1), { outcome: 'served', format });
   }
+  const inline = await view.download(view.token, '?target=links');
+  assert.equal(inline.status, 200);
+  assert.equal(inline.headers.get('Content-Type'), 'text/plain; charset=utf-8');
+  assert.equal(inline.headers.get('Content-Disposition'), null);
+  assert.equal(inline.headers.get('Cache-Control'), 'no-store, private');
+});
+
+test('subscription responses expose profile and aggregated quota headers, including on 304', async context => {
+  const view = fixture(callback => context.after(callback));
+  for (const [id, traffic] of [
+    ['source-a', { upload: 100, download: 200, total: 2000, expire: 9000 }],
+    ['source-b', { upload: 50, download: 30, total: 1000, expire: 8000 }],
+    ['source-no-quota', { upload: 999, download: 999, total: 0, expire: 0 }],
+  ] as const) {
+    view.database.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,traffic) VALUES(?,?,?,?,?,?)')
+      .run(id, id, `https://${id}.example.invalid/feed`, '[]', '2026-12-12', JSON.stringify(traffic));
+  }
+
+  const response = await view.download(view.token, '?target=clash');
+  const rawTitle = response.headers.get('profile-title')!;
+  assert.equal(new TextDecoder().decode(Uint8Array.from(rawTitle, character => character.charCodeAt(0))), 'WZ PROXY 订阅管家');
+  assert.equal(response.headers.get('subscription-userinfo'), 'upload=150; download=230; total=3000; expire=8000');
+
+  const etag = response.headers.get('ETag')!;
+  const notModified = await view.download(view.token, '?target=clash', undefined, etag);
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.headers.get('profile-title'), rawTitle);
+  assert.equal(notModified.headers.get('subscription-userinfo'), 'upload=150; download=230; total=3000; expire=8000');
+
+  view.database.prepare('DELETE FROM subscriptions').run();
+  view.clear();
+  const withoutQuota = await view.download(view.token, '?target=clash');
+  assert.equal(withoutQuota.headers.get('subscription-userinfo'), null);
 });
 
 test('subscription API reauthorizes personal and administrator links before cached exports', async context => {
@@ -129,7 +168,9 @@ test('conditional subscription responses authenticate every request and isolate 
     assert.equal(response.body, null);
     assert.equal(response.headers.get('ETag'), etag);
     assert.equal(response.headers.get('Content-Length'), null);
-    assert.match(response.headers.get('Cache-Control')!, /no-store, private/);
+    assert.equal(response.headers.get('Content-Type'), 'text/plain; charset=utf-8');
+    assert.equal(response.headers.get('Content-Disposition'), null);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store, private');
     assert.equal(response.headers.get('Vary'), 'User-Agent');
     assert.deepEqual(view.transfers.at(-1), { bytes: 0, notModified: true });
   }
@@ -154,4 +195,18 @@ test('conditional cache refresh changes validators together with the representat
   assert.equal(response.status, 200);
   assert.notEqual(response.headers.get('ETag'), etag);
   assert.match(await response.text(), /Changed node/);
+});
+
+test('conditional subscription responses refresh when only traffic metadata changes', async context => {
+  const view = fixture(callback => context.after(callback));
+  const first = await view.download(view.token, '?target=links');
+  const etag = first.headers.get('ETag')!;
+  view.database.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,traffic) VALUES(?,?,?,?,?,?)')
+    .run('traffic', 'Traffic', 'https://traffic.example.invalid/sub', '[]', '2026-12-12',
+      JSON.stringify({ upload: 20, download: 30, total: 100 }));
+  view.clear();
+  const response = await view.download(view.token, '?target=links', undefined, etag);
+  assert.equal(response.status, 200);
+  assert.notEqual(response.headers.get('ETag'), etag);
+  assert.equal(response.headers.get('subscription-userinfo'), 'upload=20; download=30; total=100');
 });

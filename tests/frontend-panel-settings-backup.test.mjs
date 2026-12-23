@@ -15,18 +15,29 @@ function createLockManager() {
   } };
 }
 
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((accept, decline) => { resolve = accept; reject = decline; });
+  return { promise, resolve, reject };
+}
+
 function fixture(options = {}) {
   const storage = options.storage || new Map(options.initialStorage || []), events = {};
-  const makeElement = () => ({ children: [], attributes: {}, events: {}, dataset: {}, parentNode: null, value: '', textContent: '', disabled: false, checked: false,
+  const makeElement = () => {
+    let disabled = false;
+    return { children: [], attributes: {}, events: {}, dataset: {}, parentNode: null, value: '', textContent: '', checked: false,
+    get disabled() { return disabled; },
+    set disabled(value) { disabled = Boolean(value); if (disabled && document.activeElement === this) document.activeElement = document.body; },
     appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
     append(...children) { for (const child of children) this.appendChild(child); },
     replaceChildren(...children) { this.children = []; for (const child of children) this.appendChild(child); },
     addEventListener(name, callback) { this.events[name] = callback; },
     setAttribute(name, value) { this.attributes[name] = String(value); },
-    focus() { document.activeElement = this; },
+    focus() { if (!this.disabled && !this.hidden) document.activeElement = this; },
     remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; },
-  });
+  }; };
   const document = { createElement: makeElement, activeElement: null };
+  document.body = makeElement(); document.activeElement = document.body;
   let authorized = true, epoch = 1;
   const appearance = { version: 2, preferences: { theme: 'dark', density: 'comfortable', language: 'zh-CN', motion: 'system' } };
   const shortcuts = { enabled: true, keys: { search: '/', next: 'j', previous: 'k', select: 'x', all: 'a' } };
@@ -38,10 +49,22 @@ function fixture(options = {}) {
   const normalizeShortcuts = value => value && typeof value.enabled === 'boolean' && value.keys && Object.keys(value).length === 2 &&
     Object.keys(value.keys).length === 5 && ['search', 'next', 'previous', 'select', 'all'].every(key => typeof value.keys[key] === 'string' && /^[a-z/]$/.test(value.keys[key])) &&
     new Set(Object.values(value.keys)).size === 5 ? value : null;
+  let pendingAppearance = null;
   const prefs = { snapshot: () => appearance, normalize: normalizeAppearance,
-    previewImport(value) { calls.appearance.push(['preview', value]); return normalizeAppearance(JSON.parse(value)); },
-    applyImport() { calls.appearance.push(['apply']); return true; } };
-  const keys = { snapshot: () => shortcuts, normalize: normalizeShortcuts, configure(value) { calls.shortcuts.push(value); return !options.failShortcuts && !!normalizeShortcuts(value); } };
+    previewImport(value) { calls.appearance.push(['preview', value]); pendingAppearance = normalizeAppearance(JSON.parse(value)); return pendingAppearance; },
+    applyImport() {
+      calls.appearance.push(['apply']);
+      if (!pendingAppearance) return false;
+      Object.assign(appearance.preferences, pendingAppearance.preferences);
+      language = pendingAppearance.preferences.language;
+      pendingAppearance = null;
+      return true;
+    } };
+  const keys = { snapshot: () => shortcuts, normalize: normalizeShortcuts, configure(value) {
+    calls.shortcuts.push(value);
+    if (options.failShortcuts || !normalizeShortcuts(value)) return false;
+    shortcuts.enabled = value.enabled; Object.assign(shortcuts.keys, value.keys); return true;
+  } };
   let language = 'zh-CN';
   const window = { SubHubPanelPreferences: prefs, SubHubKeyboardShortcuts: keys,
     SubHubI18n: { getLang: () => language, setLang(value) { language = value; } } };
@@ -50,17 +73,25 @@ function fixture(options = {}) {
   const context = { window, document, localStorage, navigator: { locks: lockManager } };
   runInNewContext(source, context);
   const api = context.SubHubPanelSettingsBackup;
-  api.bind({ authorized: () => authorized, epoch: () => epoch, copyText: options.copyText });
+  const bind = () => api.bind({ authorized: () => authorized, epoch: () => epoch, copyText: options.copyText });
+  bind();
   const parent = makeElement(), root = api.mount(parent);
+  document.body.appendChild(parent);
   return { api, root, parent, storage, localStorage, calls, document, makeElement, appearance, shortcuts,
-    setAuth: value => { authorized = value; }, setEpoch: value => { epoch = value; }, getLanguage: () => language };
+    bind, setAuth: value => { authorized = value; }, setEpoch: value => { epoch = value; }, getLanguage: () => language };
 }
 const descendants = element => [element, ...(element.children || []).flatMap(descendants)];
 const checkpointControl = (root, name) => descendants(root).find(element => element.dataset?.settingsCheckpointControl === name);
 const checkpointSection = (root, name) => descendants(root).find(element => element.dataset?.settingsCheckpointSection === name);
+const remount = (view, epoch = 2) => {
+  view.setAuth(false); view.api.clear(); view.setEpoch(epoch); view.setAuth(true); view.bind();
+  view.root = view.api.mount(view.parent);
+};
 
 test('backup accepts only a bounded appearance-and-shortcuts envelope and confirms before applying', async () => {
   const view = fixture(), value = view.api.capture();
+  const output = view.root.children[4];
+  assert.equal(output.tabIndex, -1);
   assert.equal(view.api.normalize({ ...value, token: 'secret' }), null);
   assert.equal(view.api.normalize({ ...value, nodes: [] }), null);
   assert.equal(view.api.normalize({ ...value, appearance: { ...value.appearance, preferences: { ...value.appearance.preferences, token: 'secret' } } }), null);
@@ -69,6 +100,7 @@ test('backup accepts only a bounded appearance-and-shortcuts envelope and confir
   assert.equal(view.api.preview('x'.repeat(8193)), null);
   const serialized = JSON.stringify(value);
   assert.ok(view.api.preview(serialized));
+  assert.equal(output.tabIndex, 0);
   assert.equal(view.calls.appearance.length, 0);
   assert.equal(await view.api.restore(), true);
   assert.equal(view.calls.appearance[0][0], 'preview');
@@ -93,6 +125,13 @@ test('local snapshot is whitelisted, checkpoints are bounded separately, and del
 
 test('editing, session change, or authorization loss prevents applying a stale preview', async () => {
   const view = fixture(), serialized = JSON.stringify(view.api.capture());
+  view.api.preview(serialized);
+  const output = view.root.children[4];
+  assert.equal(output.tabIndex, 0);
+  const input = view.root.children[2].children[0];
+  input.events.input();
+  assert.equal(output.textContent, '');
+  assert.equal(output.tabIndex, -1);
   view.api.preview(serialized);
   view.setEpoch(2);
   assert.equal(await view.api.restore(), false);
@@ -184,7 +223,7 @@ test('checkpoint preview expires when live settings change before confirmation',
   assert.match(view.root.children[5].textContent, /当前设置或恢复分区已变化/);
 });
 
-test('checkpoint restore can select shortcuts only and returns focus to the restore action', async () => {
+test('checkpoint restore can select shortcuts only and focuses the available selector after success', async () => {
   const view = fixture();
   await view.api.saveLocal();
   view.shortcuts.enabled = false;
@@ -196,11 +235,57 @@ test('checkpoint restore can select shortcuts only and returns focus to the rest
   checkpointSection(view.root, 'appearance').checked = false;
   checkpointSection(view.root, 'appearance').events.change();
   const restore = checkpointControl(view.root, 'restore');
+  restore.focus();
   restore.events.click(); await restore.events.click();
   assert.equal(view.calls.appearance.length, 0);
   assert.equal(view.calls.shortcuts.length, 1);
-  assert.equal(view.document.activeElement, restore);
+  assert.equal(restore.disabled, true);
+  assert.equal(select.disabled, false);
+  assert.equal(view.document.activeElement, select);
   assert.match(view.root.children[5].textContent, /已恢复快捷键/);
+});
+
+for (const section of ['appearance', 'both']) {
+  test(`successful ${section} checkpoint restore does not focus a disabled action`, async () => {
+    const view = fixture();
+    await view.api.saveLocal();
+    view.appearance.preferences.theme = 'light'; view.shortcuts.keys.next = 'b';
+    const select = checkpointControl(view.root, 'select'); select.value = '0'; select.events.change();
+    if (section === 'appearance') {
+      const shortcutChoice = checkpointSection(view.root, 'shortcuts');
+      shortcutChoice.checked = false; shortcutChoice.events.change();
+    }
+    const restore = checkpointControl(view.root, 'restore'); restore.focus();
+    restore.events.click(); await restore.events.click();
+    assert.equal(view.appearance.preferences.theme, 'dark');
+    assert.equal(restore.disabled, true);
+    assert.equal(view.document.activeElement, select);
+    assert.equal(view.document.activeElement.disabled, false);
+  });
+}
+
+test('deleting the final checkpoint focuses saving rather than the now-disabled selector', async () => {
+  const view = fixture(); await view.api.saveLocal();
+  const select = checkpointControl(view.root, 'select'); select.value = '0'; select.events.change();
+  const remove = checkpointControl(view.root, 'remove'); remove.focus();
+  await remove.events.click(); await remove.events.click();
+  assert.equal(select.disabled, true);
+  assert.equal(remove.disabled, true);
+  assert.equal(view.document.activeElement, view.root.children[3].children[0]);
+  assert.equal(view.document.activeElement.disabled, false);
+});
+
+test('checkpoint completion does not steal focus moved outside while waiting for its lock', async () => {
+  const lockManager = createLockManager(), view = fixture({ lockManager });
+  await view.api.saveLocal(); view.shortcuts.keys.next = 'b';
+  const select = checkpointControl(view.root, 'select'); select.value = '0'; select.events.change();
+  const restore = checkpointControl(view.root, 'restore'); restore.focus(); restore.events.click();
+  const holder = deferred();
+  const held = lockManager.request('subhub.panel-settings-backup.v1', { mode: 'exclusive' }, () => holder.promise);
+  const restoring = restore.events.click();
+  const outside = view.makeElement(); view.document.body.appendChild(outside); outside.focus();
+  holder.resolve(); await held; assert.equal(await restoring, true);
+  assert.equal(view.document.activeElement, outside);
 });
 
 test('partial checkpoint restore reports exactly which section completed and keeps recovery state', async () => {
@@ -237,9 +322,11 @@ test('checkpoint deletion is exact, confirmed, and expires after a cross-tab cha
   assert.equal(await remove.events.click(), false);
   assert.equal(remove.textContent, '再次确认删除检查点');
   assert.equal(view.storage.has('subhub_panel_backup_history_v1'), true);
+  remove.focus();
   await remove.events.click();
   assert.match(view.root.children[5].textContent, /所选检查点已删除/);
   assert.equal(JSON.parse(view.storage.get('subhub_panel_backup_history_v1')).checkpoints.length, 1);
+  assert.equal(view.document.activeElement, select);
   assert.equal(view.storage.get('subhub_panel_backup_v1') !== null, true, 'deleting history preserves the latest standalone backup');
 
   const second = fixture(); await second.api.saveLocal();
@@ -294,6 +381,97 @@ test('cross-tab saves serialize under one origin lock and stale tabs cannot over
   assert.equal(archive.checkpoints.length, 1);
   assert.equal(archive.checkpoints[0].backup.appearance.preferences.theme, 'light');
   assert.match(second.root.children[5].textContent, /其他标签页更改了本地备份与检查点/);
+});
+
+for (const nextEpoch of [1, 2]) {
+  test(`a queued save cannot write into a remounted panel with epoch ${nextEpoch}`, async () => {
+    const lockManager = createLockManager(), view = fixture({ lockManager });
+    await view.api.saveLocal();
+    const holder = deferred();
+    const held = lockManager.request('subhub.panel-settings-backup.v1', { mode: 'exclusive' }, () => holder.promise);
+    const saving = view.api.saveLocal();
+    remount(view, nextEpoch); view.appearance.preferences.theme = 'light';
+    view.api.preview(JSON.stringify(view.api.capture()));
+    const previousStorage = [...view.storage], message = view.root.children[5].textContent;
+    holder.resolve(); await held;
+    assert.equal(await saving, false);
+    assert.deepEqual([...view.storage], previousStorage);
+    assert.equal(view.root.children[3].children.at(-1).disabled, false);
+    assert.equal(view.root.children[5].textContent, message);
+  });
+}
+
+for (const operation of ['backup', 'checkpoint']) {
+  test(`an old queued ${operation} deletion cannot confirm the new session's first click`, async () => {
+    const lockManager = createLockManager(), view = fixture({ lockManager });
+    await view.api.saveLocal();
+    const selectCheckpoint = () => {
+      const select = checkpointControl(view.root, 'select'); select.value = '0'; select.events.change();
+    };
+    if (operation === 'checkpoint') selectCheckpoint();
+    const remove = () => operation === 'backup' ? view.api.clearLocal() : checkpointControl(view.root, 'remove').events.click();
+    const holder = deferred();
+    const held = lockManager.request('subhub.panel-settings-backup.v1', { mode: 'exclusive' }, () => holder.promise);
+    const oldRemoval = remove();
+    remount(view);
+    if (operation === 'checkpoint') selectCheckpoint();
+    const previousStorage = [...view.storage], newRemoval = remove();
+    holder.resolve(); await held;
+    assert.equal(await oldRemoval, false);
+    assert.equal(await newRemoval, false);
+    assert.deepEqual([...view.storage], previousStorage);
+    assert.match(view.root.children[5].textContent, operation === 'backup' ? /再次点击/ : /再次确认前不会写入/);
+  });
+}
+
+test('an old queued restore cannot invalidate a new session preview', async () => {
+  const lockManager = createLockManager(), view = fixture({ lockManager });
+  const oldPreview = JSON.stringify(view.api.capture()); view.api.preview(oldPreview);
+  const holder = deferred();
+  const held = lockManager.request('subhub.panel-settings-backup.v1', { mode: 'exclusive' }, () => holder.promise);
+  const restoring = view.api.restore();
+  remount(view); view.appearance.preferences.theme = 'light';
+  view.api.preview(JSON.stringify(view.api.capture()));
+  const message = view.root.children[5].textContent, preview = view.root.children[4].textContent;
+  holder.resolve(); await held;
+  assert.equal(await restoring, false);
+  assert.equal(view.root.children[3].children.at(-1).disabled, false);
+  assert.equal(view.root.children[4].textContent, preview);
+  assert.equal(view.root.children[5].textContent, message);
+  assert.equal(view.calls.appearance.length, 0);
+});
+
+test('a replaced same-session preview survives an older queued restore', async () => {
+  const lockManager = createLockManager(), view = fixture({ lockManager });
+  view.api.preview(JSON.stringify(view.api.capture()));
+  const holder = deferred();
+  const held = lockManager.request('subhub.panel-settings-backup.v1', { mode: 'exclusive' }, () => holder.promise);
+  const restoring = view.api.restore();
+  view.appearance.preferences.theme = 'light'; view.api.preview(JSON.stringify(view.api.capture()));
+  holder.resolve(); await held;
+  assert.equal(await restoring, false);
+  assert.equal(view.root.children[3].children.at(-1).disabled, false);
+  assert.equal(view.calls.appearance.length, 0);
+});
+
+test('a rejected old lock does not overwrite the new panel status', async () => {
+  const request = deferred(), view = fixture({ lockManager: { request: () => request.promise } });
+  const saving = view.api.saveLocal();
+  remount(view); view.api.preview(JSON.stringify(view.api.capture()));
+  const message = view.root.children[5].textContent;
+  request.reject(new Error('lock-unavailable'));
+  assert.equal(await saving, false);
+  assert.equal(view.root.children[3].children.at(-1).disabled, false);
+  assert.equal(view.root.children[5].textContent, message);
+});
+
+test('a valid current-session operation still runs after waiting for the storage lock', async () => {
+  const lockManager = createLockManager(), view = fixture({ lockManager }), holder = deferred();
+  const held = lockManager.request('subhub.panel-settings-backup.v1', { mode: 'exclusive' }, () => holder.promise);
+  view.appearance.preferences.theme = 'light'; const saving = view.api.saveLocal();
+  holder.resolve(); await held;
+  assert.equal(await saving, true);
+  assert.equal(JSON.parse(view.storage.get('subhub_panel_backup_v1')).appearance.preferences.theme, 'light');
 });
 
 test('writes fail closed when cross-tab locks are unavailable', async () => {
@@ -368,4 +546,9 @@ test('backup component provides narrow-screen and visible keyboard focus styles'
   assert.match(css, /max-width: 480px/);
   assert.match(css, /:focus-visible/);
   assert.match(css, /overflow-wrap: anywhere/);
+});
+
+test('backup manager discloses when older backups fall beyond the first page', () => {
+  const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+  assert.match(app, /d\.nextBefore \? '<div class=empty-mini>仅显示最近 ' \+ d\.backups\.length \+ ' 个，共 ' \+ d\.retained \+ ' 个备份<\/div>' : ''/);
 });

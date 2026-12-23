@@ -3,7 +3,8 @@ import type { Env, Settings } from './types';
 import { applicationFetch, cancelledRequestResponse, isApplicationRoute, preauthorizeApplicationRequest, prepareApplicationRequestBody, secureResponse } from './application';
 import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, type Usage } from './cloud-runtime';
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
-import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
+import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive,
+  previewSignedLinkRevocation, revokeSignedLinksForToken, SignedLinksStorageCorruptionError, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { readAlertChannelState, readConfiguredAlertChannelPolicy,
   routeAlertChannels as planAlertChannels, type AlertChannelEvent } from './alert-channels-v2';
@@ -128,6 +129,9 @@ import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-poli
 import { AppSignal, json, PublicError, sha256 } from './util';
 import { admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation,
   type SyncObservationsState } from './sync-observations';
+import { appendSourceSyncHistory, emptySourceSyncHistory, hasLegacySourceSyncObservations, querySourceSyncHistory,
+  readSourceSyncHistory, SourceSyncHistoryStorageCorruptionError, sourceSyncHistoryDownload,
+  type SourceSyncHistoryExportQuery, type SourceSyncHistoryQuery, type SourceSyncHistoryState } from './source-sync-history';
 import { forgetSourceGovernance, normalizeSourceGovernance, recordSourceGovernance, sourceGovernanceProfile,
   type SourceGovernanceState } from './source-governance';
 import { normalizeTokenTier } from './token-permissions';
@@ -297,6 +301,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private tail: Promise<unknown> = Promise.resolve();
   private scheduler!: SchedulerState;
   private syncObservations!: SyncObservationsState;
+  private sourceSyncHistory!: SourceSyncHistoryState;
+  private sourceSyncHistoryDegraded = false;
   private redriveHistory!: RedriveHistory;
   private savedRedriveHistory?: RedriveHistory;
   private subscriptions!: RedriveSubscriptions;
@@ -319,6 +325,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private resumableSync!: ResumableSubscriptionSync;
   private savedDownloadBudget = '';
   private savedSyncObservations = '';
+  private savedSourceSyncHistory = '';
   private sourceGovernance!: SourceGovernanceState;
   private savedSourceGovernance = '';
   private tokenPermissionTiers: Record<string, string> = {};
@@ -332,6 +339,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private negotiationAudit!: NegotiationAuditState;
   private savedNegotiationAudit?: NegotiationAuditState;
   private signedLinks!: SignedLinksState;
+  private signedLinksDegraded = false;
   private healthAlerts!: HealthAlertState;
   private savedSignedLinks = '';
   private savedHealthAlerts = '';
@@ -416,7 +424,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     }
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'probe-fairness', 'probe-source-ledger', 'download-budget',
-        'sync-observations', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
+        'sync-observations', 'source-sync-history', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
         'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', AUDIT_RETENTION_POLICY,
         'alert-subscriptions', ALERT_SUBSCRIPTION_MATCH_AUDIT,
         'source-labels', 'regional-probes',
@@ -574,18 +582,36 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.securityState = normalizeApiSecurityState(stored.get('api-security-anomalies'));
       this.savedTokenPermissionTiers = JSON.stringify(this.tokenPermissionTiers);
       this.savedApiSecurity = JSON.stringify(this.securityState);
-      this.signedLinks = normalizeSignedLinks(stored.get('signed-links'));
+      try {
+        this.signedLinks = normalizeSignedLinks(stored.get('signed-links'));
+        this.savedSignedLinks = stored.has('signed-links') ? JSON.stringify(stored.get('signed-links')) : JSON.stringify(this.signedLinks);
+      } catch (error) {
+        if (!(error instanceof SignedLinksStorageCorruptionError)) throw error;
+        this.signedLinks = normalizeSignedLinks(undefined);
+        this.signedLinksDegraded = true;
+      }
       this.healthAlerts = normalizeHealthAlertState(stored.get('health-alerts'));
       this.savedHealthAlerts = JSON.stringify(this.healthAlerts);
       const persistedScheduler = stored.get('scheduler') as SchedulerState | undefined;
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
       const fairness = stored.get('probe-fairness');
       if (persistedScheduler?.version === 1 && !this.scheduler.probeFairness && fairness && typeof fairness === 'object') {
-        this.scheduler.probeFairness = normalizeProbeFairness({ ...fairness, sourceLedger: stored.get('probe-source-ledger') });
+        this.scheduler.probeFairness = normalizeProbeFairness({ ...fairness, sourceLedger: stored.get('probe-source-ledger') }, Date.now());
         this.savedProbeFairness = JSON.stringify(this.scheduler.probeFairness);
       }
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined, Date.now, () => capacityLimits(this.capacityState));
       this.syncObservations = normalizeSyncObservations(stored.get('sync-observations'));
+      const storedSyncHistory = stored.get('source-sync-history');
+      try {
+        const legacyCoverageUnknown = storedSyncHistory === undefined && hasLegacySourceSyncObservations(stored.get('sync-observations'));
+        this.sourceSyncHistory = readSourceSyncHistory(storedSyncHistory, legacyCoverageUnknown);
+        this.savedSourceSyncHistory = legacyCoverageUnknown ? '' : JSON.stringify(this.sourceSyncHistory);
+      } catch (error) {
+        if (!(error instanceof SourceSyncHistoryStorageCorruptionError)) throw error;
+        this.sourceSyncHistory = emptySourceSyncHistory();
+        this.sourceSyncHistoryDegraded = true;
+        this.savedSourceSyncHistory = '';
+      }
       const history = stored.get('redrive-history');
       this.redriveHistory = normalizeRedriveHistory(history);
       if (history === undefined || JSON.stringify(history) === JSON.stringify(this.redriveHistory)) this.savedRedriveHistory = this.redriveHistory;
@@ -728,13 +754,18 @@ export class SubHubCoordinator extends DurableObject<Env> {
         exportRecoveryDrillTimeline: query => exportRecoveryDrillTimeline(recoveryDrillStore, query),
         advanceRecoveryDrill: (id, expectedNextStep) => advanceRecoveryDrill(recoveryDrillStore, id, Date.now(), expectedNextStep),
         stagedSyncStatus: () => this.staged.status(),
+        stagedSyncHistory: query => this.staged.history(query),
+        stagedSyncHistoryExport: query => this.staged.historyExport(query),
         resumableSyncSourceId: async () => {
           await this.resumableSync.discardExpired();
-          const job = await ctx.storage.get<{ sourceId?: unknown; expiresAt?: unknown; phase?: unknown }>('remote-sync:job');
+          const stored = await ctx.storage.get<unknown>(['remote-sync:job']);
+          const job = stored.get('remote-sync:job') as { sourceId?: unknown; expiresAt?: unknown; phase?: unknown } | undefined;
           return typeof job?.sourceId === 'string' && Number.isSafeInteger(job.expiresAt) && Number(job.expiresAt) > Date.now() &&
             ['fetching', 'committing'].includes(String(job.phase)) ? job.sourceId : null;
         },
         syncSubscriptionResumable: (env, sub) => this.resumableSync.advance(env, sub),
+        resumableSyncCircuitRepairPreview: sourceId => this.resumableSync.circuitRepairPreview(sourceId),
+        repairResumableSyncCircuit: (sourceId, expectedStateSha256) => this.resumableSync.repairCircuit(sourceId, expectedStateSha256),
         discardResumableSyncSource: sourceId => this.resumableSync.discardSource(sourceId),
         enqueueStagedSync: async (sub, value, userinfo) => {
           const result = await this.staged.enqueue(sub, value, userinfo);
@@ -1119,6 +1150,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const targetRevision = Number(target), expectedRevision = Number(expected);
           try {
             const result = rollbackConfig(this.policyHistory, target, expected, this.policyBundle());
+            if (result.policies.retention.mode !== this.retention.mode) {
+              await this.assertRetentionPolicyChangeAllowed();
+            }
             this.policyHistory = result.state;
             this.applyPolicies(result.policies);
             this.configRollbackAudits = appendConfigRollbackAudit(this.configRollbackAudits,
@@ -1193,7 +1227,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
         setSmartGroups: policy => this.changePolicies({ ...this.policyBundle(), smartGroups: policy }),
         setDistributionOrder: policy => this.changePolicies({ ...this.policyBundle(), distributionOrder: policy }),
         retentionPolicy: () => ({ ...this.retention }),
-        setRetentionPolicy: policy => this.changePolicies({ ...this.policyBundle(), retention: policy }),
+        setRetentionPolicy: async policy => {
+          if (policy.mode === this.retention.mode) return;
+          await this.assertRetentionPolicyChangeAllowed();
+          this.changePolicies({ ...this.policyBundle(), retention: policy });
+        },
         auditRetentionPolicy: () => auditRetentionStatus(this.auditRetentionPolicy, this.auditLog),
         alertSubscriptions: async () => {
           const stored = await ctx.storage.get<unknown>(['alert-subscriptions']);
@@ -2057,9 +2095,27 @@ export class SubHubCoordinator extends DurableObject<Env> {
         forgetSourceLabels: id => { delete this.sourceLabelState.entries[id]; },
         regionalProbes: ids => regionalProbeReport(this.regionalState, ids),
         recordRegionalProbes: batch => { this.regionalState = applyRegionalProbes(this.regionalState, batch); },
-        registerSignedLink: claims => { this.signedLinks = registerSignedLink(this.signedLinks, claims); },
-        revokeSignedLink: nonce => { this.signedLinks = revokeSignedLink(this.signedLinks, nonce); },
-        isSignedLinkActive: claims => isSignedLinkActive(this.signedLinks, claims),
+        registerSignedLink: (claims, tokenSha256, issuedAt) => {
+          if (this.signedLinksDegraded) throw new SignedLinksStorageCorruptionError();
+          this.signedLinks = registerSignedLink(this.signedLinks, claims, tokenSha256, issuedAt);
+        },
+        revokeSignedLink: nonce => {
+          if (this.signedLinksDegraded) throw new SignedLinksStorageCorruptionError();
+          this.signedLinks = revokeSignedLink(this.signedLinks, nonce);
+        },
+        isSignedLinkActive: claims => !this.signedLinksDegraded && isSignedLinkActive(this.signedLinks, claims),
+        previewSignedLinkRevocation: tokenSha256 => {
+          if (this.signedLinksDegraded) throw new SignedLinksStorageCorruptionError();
+          return previewSignedLinkRevocation(this.signedLinks, tokenSha256);
+        },
+        applySignedLinkRevocation: (tokenSha256, expectedRevision, expectedCount) => {
+          if (this.signedLinksDegraded) throw new SignedLinksStorageCorruptionError();
+          const result = revokeSignedLinksForToken(this.signedLinks, tokenSha256, expectedRevision, expectedCount);
+          if (result.conflict) return result;
+          this.signedLinks = result.state;
+          return { conflict: false as const, changed: result.changed, revoked: result.revoked,
+            stateRevision: result.stateRevision, preview: result.preview };
+        },
         previewHealthAlerts: (config, trends) => previewHealthAlerts(config, trends, this.healthAlerts),
         evaluateHealthAlerts: (config, trends) => {
           const result = evaluateHealthAlerts(config, trends, this.healthAlerts);
@@ -2155,7 +2211,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         replaySourceDeadLetter: id => replaySourceDeadLetter(database, id, this.syncObservations, this.persistInbox),
         probeDecisions: () => [...(this.scheduler.probeFairness?.recent ?? [])].reverse(),
-        probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness),
+        probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness, Date.now()),
         probeRecoveryReview: params => {
           const report = probeRecoveryReviewView(this.recoveryReviews, Date.now(), params);
           const audit = new Map(this.auditLog.entries.map(entry => [entry.id, entry]));
@@ -2188,8 +2244,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         deliverSourceChanges: () => this.flushSourceChanges(),
         recordSourceSync: (sourceId, outcome, counts) => {
-          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome, Date.now(), counts);
-          this.sourceGovernance = recordSourceGovernance(this.sourceGovernance, sourceId, outcome);
+          const at = Date.now();
+          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome, at, counts);
+          this.sourceGovernance = recordSourceGovernance(this.sourceGovernance, sourceId, outcome, at);
+          if (!this.sourceSyncHistoryDegraded) {
+            try { this.sourceSyncHistory = appendSourceSyncHistory(this.sourceSyncHistory, sourceId, outcome, at, counts); }
+            catch (error) {
+              if (!(error instanceof SourceSyncHistoryStorageCorruptionError)) throw error;
+              this.sourceSyncHistoryDegraded = true;
+            }
+          }
         },
         forgetSourceSync: (sourceId: string) => {
           this.syncObservations = forgetSourceSync(this.syncObservations, sourceId);
@@ -2201,6 +2265,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
           scheduledAttemptAt: Object.hasOwn(this.scheduler.syncAttempts || {}, sourceId)
             ? this.scheduler.syncAttempts![sourceId] : null,
           quotaPausedUntil: this.scheduler.quotaPausedUntil }),
+        sourceSyncHistory: (query: SourceSyncHistoryQuery) => {
+          if (this.sourceSyncHistoryDegraded) throw new SourceSyncHistoryStorageCorruptionError();
+          return querySourceSyncHistory(this.sourceSyncHistory, query);
+        },
+        sourceSyncHistoryExport: (query: SourceSyncHistoryExportQuery) => {
+          if (this.sourceSyncHistoryDegraded) throw new SourceSyncHistoryStorageCorruptionError();
+          return sourceSyncHistoryDownload(this.sourceSyncHistory, query);
+        },
         admitSourceMutation: () => {
           const result = admitSourceMutation(this.syncObservations);
           this.syncObservations = result.state;
@@ -2246,8 +2318,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   private async previewRetentionCleanup() {
     const current = Date.now();
-    const pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
-    const preview = await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan');
+    let pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
+    let preview = await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan');
+    if (pending && pending.stage !== 'applying' && !this.retentionPlanUsesCurrentPolicy(pending)) {
+      await this.ctx.storage.delete('retention-pending-plan');
+      pending = undefined;
+    }
+    if (preview && preview.stage !== 'applying' && !this.retentionPlanUsesCurrentPolicy(preview)) {
+      await this.ctx.storage.delete('retention-preview-plan');
+      preview = undefined;
+    }
     if (pending?.stage === 'applying' || preview?.stage === 'applying') throw new PublicError('数据保留计划正在执行');
     if (preview?.stage === 'preview' && preview.expiresAt > current) return this.retentionPlanSummary(preview);
     if (pending?.stage === 'scheduled-pending' && pending.expiresAt > current) return this.retentionPlanSummary(pending);
@@ -2258,22 +2338,57 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   private async scheduleRetentionCleanup() {
     const current = Date.now();
-    const pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
-    if (pending && ['scheduled-pending', 'applying'].includes(pending.stage) && pending.expiresAt > current) return pending;
+    let pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
+    if (pending && pending.stage !== 'applying' && !this.retentionPlanUsesCurrentPolicy(pending)) {
+      await this.ctx.storage.delete('retention-pending-plan');
+      pending = undefined;
+    }
+    if (pending?.stage === 'applying') return pending;
+    if (pending?.stage === 'scheduled-pending' && pending.expiresAt > current) return pending;
     const stored = await this.buildRetentionPlan('scheduled-pending');
     await this.ctx.storage.put({ 'retention-pending-plan': stored });
     return stored;
   }
 
+  private retentionPlanUsesCurrentPolicy(stored: StoredRetentionPlan): boolean {
+    return stored?.plan?.policy?.mode === this.retention.mode;
+  }
+
+  private async assertRetentionPolicyChangeAllowed() {
+    const stored = await this.ctx.storage.get<unknown>(['retention-pending-plan', 'retention-preview-plan']);
+    for (const key of ['retention-pending-plan', 'retention-preview-plan']) {
+      if ((stored.get(key) as StoredRetentionPlan | undefined)?.stage === 'applying') {
+        throw new PublicError('数据保留计划正在执行，暂不能切换策略');
+      }
+    }
+  }
+
   private async buildRetentionPlan(stage: StoredRetentionPlan['stage']): Promise<StoredRetentionPlan> {
     const current = Date.now();
-    const rows = (await this.application.DB.prepare('SELECT id,CASE WHEN length(history)<=65536 THEN history ELSE NULL END AS history FROM nodes WHERE id>? ORDER BY id LIMIT ?')
+    const rows = (await this.application.DB.prepare('SELECT id,CASE WHEN length(history)<=65536 AND length(CAST(history AS BLOB))<=65536 THEN history ELSE NULL END AS history FROM nodes WHERE id>? ORDER BY id LIMIT ?')
       .bind(this.cleanupState.cursor, RETENTION_BATCH_SIZE).all<{ id: string; history: string | null }>()).results;
-    const usableRows = rows.filter((row): row is { id: string; history: string } => typeof row.history === 'string');
-    const plan = await createRetentionHistoryPlan(usableRows, this.retention, current);
+    let selectedRows = rows;
+    let plan: RetentionHistoryPlan;
+    for (;;) {
+      const usableRows = selectedRows.filter((row): row is { id: string; history: string } => typeof row.history === 'string');
+      try {
+        plan = await createRetentionHistoryPlan(usableRows, this.retention, current);
+        break;
+      } catch (error) {
+        if (!(error instanceof PublicError) || !error.message.includes('回滚快照超过 96 KiB 限制')) throw error;
+        if (selectedRows.length <= 1) {
+          plan = await createRetentionHistoryPlan([], this.retention, current);
+          return { plan, stage, createdAt: current, expiresAt: current + RETENTION_ROLLBACK_TTL_MS,
+            cursorBefore: this.cleanupState.cursor, cursorAfter: rows.length === 1 ? '' : selectedRows[0].id,
+            complete: rows.length === 1, scanned: 1 };
+        }
+        selectedRows = selectedRows.slice(0, Math.max(1, Math.floor(selectedRows.length / 2)));
+      }
+    }
+    const complete = selectedRows.length === rows.length && rows.length < RETENTION_BATCH_SIZE;
     return { plan, stage, createdAt: current, expiresAt: current + RETENTION_ROLLBACK_TTL_MS,
-      cursorBefore: this.cleanupState.cursor, cursorAfter: rows.length === RETENTION_BATCH_SIZE ? rows[rows.length - 1].id : '',
-      complete: rows.length < RETENTION_BATCH_SIZE, scanned: rows.length };
+      cursorBefore: this.cleanupState.cursor, cursorAfter: complete ? '' : selectedRows.length ? selectedRows[selectedRows.length - 1].id : '',
+      complete, scanned: selectedRows.length };
   }
 
   private retentionPlanSummary(stored: StoredRetentionPlan) {
@@ -2288,7 +2403,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       ['retention-preview-plan', await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan')],
     ] as const;
     const selected = candidates.find(([, value]) => value && ['preview', 'scheduled-pending', 'applying'].includes(value.stage) &&
-      value.expiresAt > current && value.plan.digest === digest);
+      (value.stage === 'applying' || value.expiresAt > current) && value.plan.digest === digest);
     if (!selected) {
       const rollback = await this.ctx.storage.get<StoredRetentionPlan>('retention-rollback-plan');
       if (rollback?.stage === 'applied' && rollback.expiresAt > current && rollback.plan.digest === digest) {
@@ -2298,6 +2413,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
     }
     const [sourceKey, pending] = selected;
     if (!pending) throw new PublicError('数据保留计划不存在');
+    if (pending.stage !== 'applying' && !this.retentionPlanUsesCurrentPolicy(pending)) {
+      await this.ctx.storage.delete(sourceKey);
+      throw new PublicError('数据保留策略已变化，请重新生成计划');
+    }
     if (pending.stage !== 'applying') await this.ctx.storage.put({ [sourceKey]: { ...pending, stage: 'applying' } });
     let result;
     try { result = await applyRetentionHistoryPlan(this.application.DB, pending.plan); }
@@ -2831,6 +2950,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const usage = JSON.stringify(this.guard.usage);
     const downloadBudget = JSON.stringify(this.downloads.budget);
     const syncObservations = JSON.stringify(this.syncObservations);
+    const sourceSyncHistory = JSON.stringify(this.sourceSyncHistory);
     const sourceGovernance = JSON.stringify(this.sourceGovernance);
     const tokenPermissionTiers = JSON.stringify(this.tokenPermissionTiers);
     const apiSecurity = JSON.stringify(this.securityState);
@@ -2854,12 +2974,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
     if (!this.auditAlertHistoryDegraded && auditAlertHistory !== this.savedAuditAlertHistory) update[AUDIT_ALERT_HISTORY] = this.auditAlertHistory;
     if (auditAlertActiveKeys !== this.savedAuditAlertActiveKeys) update['audit-alert-active'] = [...this.auditAlertActiveKeys].sort();
-    if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
+    if (!this.signedLinksDegraded && signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
     if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
     if (configRollbackAudits !== this.savedConfigRollbackAudits) update['config-rollback-audit'] = this.configRollbackAudits;
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
     if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
     if (syncObservations !== this.savedSyncObservations) update['sync-observations'] = this.syncObservations;
+    if (!this.sourceSyncHistoryDegraded && sourceSyncHistory !== this.savedSourceSyncHistory) {
+      update['source-sync-history'] = this.sourceSyncHistory;
+    }
     this.redriveHistory = pruneRedriveHistory(this.redriveHistory);
     if (this.redriveHistory !== this.savedRedriveHistory) update['redrive-history'] = this.redriveHistory;
     if (this.subscriptions !== this.savedSubscriptions) update['redrive-subscriptions'] = this.subscriptions;
@@ -2882,6 +3005,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
     this.savedSyncObservations = syncObservations;
+    if (!this.sourceSyncHistoryDegraded) this.savedSourceSyncHistory = sourceSyncHistory;
     this.savedRedriveHistory = this.redriveHistory;
     this.savedSubscriptions = this.subscriptions;
     this.savedSourceGovernance = sourceGovernance;
@@ -2890,7 +3014,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedOperationsState = operationsState;
     this.savedCapacityState = capacityState;
     this.savedNegotiationAudit = this.negotiationAudit;
-    this.savedSignedLinks = signedLinks;
+    if (!this.signedLinksDegraded) this.savedSignedLinks = signedLinks;
     this.savedHealthAlerts = healthAlerts;
     this.savedConfigRollbackAudits = configRollbackAudits;
     this.savedAuditAlertSuppression = auditSuppression;
@@ -3080,8 +3204,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
         const allowance = this.guard.view();
         const pendingPlan = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
         const previewPlan = await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan');
-        const applyPlan = pendingPlan && ['scheduled-pending', 'applying'].includes(pendingPlan.stage) && pendingPlan.expiresAt > current
-          ? pendingPlan : previewPlan?.stage === 'applying' && previewPlan.expiresAt > current ? previewPlan : null;
+        const applyPlan = pendingPlan && (pendingPlan.stage === 'applying' ||
+          pendingPlan.stage === 'scheduled-pending' && pendingPlan.expiresAt > current)
+          ? pendingPlan : previewPlan?.stage === 'applying' ? previewPlan : null;
         if (applyPlan) {
           try {
             const result = await this.applyRetentionCleanup(applyPlan.plan.digest);

@@ -7,11 +7,22 @@ semantics or publish partial source memberships.
 
 The coordinator owns one job globally. The optional API is
 `POST /api/subs/sync/staged` with `{id,value,subscription_userinfo?}` and
-`GET /api/subs/sync/staged` for the current/last job. Cancellation is exposed by
+`GET /api/subs/sync/staged` for the current/last job. `GET
+/api/subs/sync/staged/history?limit=20&beforeId=<job-id>&sourceId=<source-id>`
+pages recent terminal jobs. An optional `sourceId` filter is applied before the
+exclusive cursor; a cursor outside the selected source or evicted from the
+bounded history returns 409. Requests without `sourceId` retain the legacy
+`{beforeId,limit}` shape. Cancellation is exposed by
 `POST /api/subs/sync/staged/cancel` with an empty object. These routes require an
 administrator and the coordinator. The stage engine accepts a source already
 loaded and checked by the API. Duplicate submissions while any job is active
 are rejected; clients should poll the existing job instead of resubmitting.
+
+The engine serializes status, enqueue, cancel, history reads and alarm advances
+on its coordinator instance. A concurrent second enqueue therefore observes the
+first active job and is rejected; a cancel cannot race an alarm into publishing
+partial staged data. This lock is local to the Durable Object, which owns the
+staged job storage.
 
 The status contains only `active` and a `job` projection: `id`, `sourceId`,
 `phase`, `processed`, `total`, `createdAt`, `expiresAt`, `nextAt`, optional fixed
@@ -66,14 +77,62 @@ authoritative. Quota errors defer without dropping prepared pages.
 
 On success, failure, cancellation or expiry, raw pieces and prepared pages are
 deleted in bounded storage batches. The last projected result is retained as a
-small header; it is replaced by the next job and is excluded from backups.
-DO storage failures propagate and terminal cleanup is retried on subsequent
-alarms. D1 and DO storage do not share a transaction, so consumers must check
-status after interruption. There are no new D1 writes before final commit,
-and no partial nodes or references are visible between fingerprinting alarms.
+small header; it is replaced by the next job. A versioned terminal history
+keeps the newest 32 redacted results, so later jobs do not erase recent
+completion, failure or cancellation evidence. `partial` indicates an older
+entry was evicted. A page cursor is the last returned job ID; if that ID has
+since been evicted, the API returns 409 and the client must restart at the
+newest retained page. The history contains no source URL, body, node data,
+traffic header or credentials. Missing pre-feature history reads as empty;
+invalid or over-capacity history fails closed and blocks writes that would
+replace it. DO storage failures propagate and terminal cleanup is retried on
+subsequent alarms. D1 and DO storage do not share a transaction, so consumers
+must check status after interruption. There are no new D1 writes before final
+commit, and no partial nodes or references are visible between fingerprinting
+alarms.
 
-The coordinator must serialize submissions, cancellation, alarms and ordinary
-source mutations, schedule the next stage opportunity, run ordinary scheduler
-phases fairly, invalidate data/inventory caches after a changed commit, and
-resume the persisted job on startup. No deployment, production migration or
-outbound policy change is part of this feature.
+`GET /api/subs/sync/staged/history/export?format=json|ndjson|csv&limit=32&beforeId=<job-id>&sourceId=<source-id>`
+exports the same bounded, filtered page. JSON, NDJSON and CSV use fixed
+redacted fields; the response includes SHA-256, UTF-8 byte count, `partial` and
+matching-total headers. Export is read-only, capped at 128 KiB, and never
+contains the body, nodes, source URL, traffic header, credentials or checkpoint
+hashes. Corrupt history returns 503 and an evicted cursor returns 409.
+
+The coordinator schedules the next stage opportunity, runs ordinary scheduler
+phases fairly, invalidates data/inventory caches after a changed commit, and
+resumes the persisted job on startup. Ordinary source mutations remain
+protected by the data lock. No deployment, production migration or outbound
+policy change is part of this feature.
+
+## Remote source circuit integrity
+
+For a ranged response, the first accepted `Content-Range` total is pinned for
+the lifetime of that resumable checkpoint. Every later range must report the
+same total as well as a matching offset and representation validator; a changed
+total is treated as a mixed-representation response even when an upstream
+reuses its ETag or `Last-Modified`. The checkpoint is discarded, the existing
+source membership is left untouched, and the normal per-source failure circuit
+records the rejected response. The body hash is not used as a substitute for
+this check because hashing an assembled mixed body only proves that the mixed
+bytes are internally stable, not that they came from one representation.
+
+Scheduled resumable source fetches keep a versioned circuit per source. A
+missing value means the circuit has never recorded a failure. A present value
+must match the complete v1 shape and its counter, cooldown, probe lease and
+last-result fields must agree. Invalid or extended values fail closed before
+the engine clears or creates a resumable checkpoint and before it calls the
+remote source. The invalid value is preserved for review. A checkpoint already
+in the `committing` phase can still finish because it does not make another
+remote request.
+
+An administrator can call `POST /api/subs/sync/circuit/repair` with
+`{ "action":"preview", "sourceId":"source-id" }`. For a corrupt record,
+the response returns only a SHA-256 bound to the source ID and current
+persisted value. A second
+request with `action:"apply"`, `confirmed:true` and that
+`expectedStateSha256` resets the circuit only if the record remains corrupt
+and its digest is unchanged. The repair and scheduled advance share one
+coordinator queue, so a repair cannot race a half-open probe. Missing and
+valid circuits cannot be reset through this endpoint; a stale or already
+repaired preview returns 409. Repair records only its fixed action and HTTP
+status in the admin audit log.

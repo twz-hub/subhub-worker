@@ -98,6 +98,14 @@
   const BULK_HISTORY_SCHEMA = 'subhub.report-template-bulk-history.v1';
   const BULK_HISTORY_LIMIT = 10;
   const BULK_HISTORY_SIZE = 24 * 1024;
+
+  function restoreClipboardFocus(trigger, target, shouldRestore) {
+    if (!shouldRestore) return;
+    const active = document.activeElement;
+    if (active && active !== trigger && active !== document.body && active !== document.documentElement && active.isConnected !== false) return;
+    target.focus();
+    target.select?.();
+  }
   const UNDO_STATS_SCHEMA = 'subhub.report-template-undo-stats.v1';
   const UNDO_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-undo-export-history.v3';
   const UNDO_EXPORT_TREND_SCHEMA = 'subhub.report-template-undo-export-trend.v3';
@@ -377,6 +385,10 @@
     note.textContent = trend.points.length === 1
       ? `${trend.changed ? '分组成员改变，已重置趋势。' : ''}本页 1 次快照，刷新来源后可比较。`
       : `本页最近 ${trend.points.length} 次快照 · ${change}`;
+    if (!trend.points.some(point => point.percent !== null)) {
+      figure.appendChild(note);
+      return figure;
+    }
     const description = trend.points.map((point, index) => {
       return `第 ${index + 1} 点 ${trendTime(point.at)}：${point.percent === null ? '待评估' : `健康 ${point.percent}%（${point.healthy}/${point.assessed}）`}，待评估 ${point.unknown}`;
     }).join('；');
@@ -498,6 +510,7 @@
     const timed = rows.map(row => ({ time: Date.parse(row.observed_at_utc), value: row.metric_value,
       anomaly: row.anomaly, anomaly_delta_percentage_points: row.anomaly_delta_percentage_points,
       anomaly_explanation: row.anomaly_explanation }));
+    if (!timed.some(point => Number.isFinite(point.time) && Number.isFinite(point.value))) return null;
     const validTimes = timed.map(point => point.time).filter(Number.isFinite);
     if (!validTimes.length) return null;
     const first = Math.min(...validTimes);
@@ -1799,6 +1812,7 @@
       if (!current()) {
         savedComparisonPicker.replaceChildren();
         savedComparisonRows.replaceChildren();
+        savedComparisonPicker.disabled = true;
         savedComparisonSave.disabled = savedComparisonRename.disabled = savedComparisonDelete.disabled = savedComparisonClear.disabled = true;
         savedComparisonRefresh.disabled = !savedComparisonKey;
         savedComparisonStatus.textContent = '当前账号不可用；本机已保存对比已隐藏。';
@@ -1816,6 +1830,7 @@
       savedComparisonPicker.value = savedComparisonRecords.some(entry => entry.name === selection) ? selection : '';
       const entry = selectedSavedComparison();
       const locked = savedComparisonSnapshot === undefined || !savedComparisonKey;
+      savedComparisonPicker.disabled = locked || !savedComparisonRecords.length;
       const currentReport = comparisonReport();
       const draft = safeReportTemplateName(savedComparisonName.value);
       const duplicate = savedComparisonRecords.some(record => record.name.toLocaleLowerCase() === draft.toLocaleLowerCase() && record !== entry);
@@ -2858,7 +2873,7 @@
     const reminderStatisticsLog = create('ol');
     reminderStatisticsLog.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-log';
     reminderStatisticsLog.setAttribute('aria-label', '本机最近提醒状态及手动操作，按时间倒序');
-    reminderStatisticsLog.tabIndex = 0;
+    reminderStatisticsLog.tabIndex = -1;
     const reminderStatisticsStatus = create('span');
     reminderStatisticsStatus.id = `source-card-reminder-statistics-${++groupSequence}`;
     reminderStatisticsStatus.setAttribute('aria-live', 'polite');
@@ -3187,6 +3202,7 @@
         item.textContent = `${event.at_utc.replace('T', ' ').replace('Z', ' UTC')} · ${reminderActionLabels.get(event.operation)} · ${period} · ${metrics.get(event.metric)} ≥ ${event.threshold} · 连续 ${event.required_streak} 日条件 · 范围内最长 ${event.consecutive_days} 日连续达标 · ${event.streak_dates.join('、')} · 共 ${event.matched_days} 日达标`;
         return item;
       }));
+      reminderStatisticsLog.tabIndex = events.length ? 0 : -1;
       renderReminderDailyTrend(events, criteria);
       reminderStatisticsExport.disabled = reminderStatisticsCsv.disabled = !current() || !criteria || !events.length;
       reminderFilterReset.disabled = !current();
@@ -3377,13 +3393,14 @@
     preferenceSyncCopy.addEventListener('click', async () => {
       const code = preferenceSyncOutput.value;
       if (!canEdit(preferenceSyncCopy) || !code || code !== reminderSettingsCode(draft)) return;
+      const restoreFocus = !document.activeElement || document.activeElement === preferenceSyncCopy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
         await globalThis.navigator.clipboard.writeText(code);
-        if (canEdit(preferenceSyncCopy) && preferenceSyncOutput.value === code) preferenceSyncStatus.textContent = '已复制同步码。复制不会保存或发送偏好。';
+        if (canEdit(preferenceSyncCopy) && preferenceSyncOutput.value === code && code === reminderSettingsCode(draft)) preferenceSyncStatus.textContent = '已复制同步码。复制不会保存或发送偏好。';
       } catch {
-        if (!canEdit(preferenceSyncCopy) || preferenceSyncOutput.value !== code) return;
-        preferenceSyncOutput.focus();
-        preferenceSyncOutput.select?.();
+        if (!canEdit(preferenceSyncCopy) || preferenceSyncOutput.value !== code || code !== reminderSettingsCode(draft)) return;
+        restoreClipboardFocus(preferenceSyncCopy, preferenceSyncOutput, restoreFocus);
         preferenceSyncStatus.textContent = '剪贴板不可用，请手动复制已选中的同步码。';
       }
     });
@@ -4157,13 +4174,14 @@
     copy.addEventListener('click', async () => {
       if (!ready(copy) || !outgoing || output.value !== outgoing || !unchanged()) return;
       const request = ++sequence;
+      const restoreFocus = !document.activeElement || document.activeElement === copy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
         await globalThis.navigator.clipboard.writeText(outgoing);
         if (request === sequence && ready(copy)) status.textContent = '已复制筛选预设分享码。';
       } catch {
         if (request !== sequence || !ready(copy)) return;
-        output.focus();
-        output.select?.();
+        restoreClipboardFocus(copy, output, restoreFocus);
         status.textContent = '剪贴板不可用，请手动复制已选中的分享码。';
       }
     });
@@ -5490,12 +5508,16 @@
     });
     shareBundleCopy.addEventListener('click', async () => {
       if (!ready(shareBundleCopy) || !shareBundleCode || shareBundleOutput.value !== shareBundleCode || !unchanged()) return;
+      const code = shareBundleCode;
+      const currentCopy = () => ready(shareBundleCopy) && shareBundleCode === code && shareBundleOutput.value === code;
+      const restoreFocus = !document.activeElement || document.activeElement === shareBundleCopy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
-        await globalThis.navigator.clipboard.writeText(shareBundleCode);
-        if (ready(shareBundleCopy) && shareBundleOutput.value === shareBundleCode) transferStatus.textContent = '已复制多预设分享码；接收方仍需预览并确认导入。';
+        await globalThis.navigator.clipboard.writeText(code);
+        if (currentCopy()) transferStatus.textContent = '已复制多预设分享码；接收方仍需预览并确认导入。';
       } catch {
-        shareBundleOutput.focus();
-        shareBundleOutput.select?.();
+        if (!currentCopy()) return;
+        restoreClipboardFocus(shareBundleCopy, shareBundleOutput, restoreFocus);
         transferStatus.textContent = '剪贴板不可用，请手动复制已选中的多预设分享码。';
       }
     });
@@ -5930,7 +5952,7 @@
         }
         const entry = selected();
         if (kind.startsWith('library-') && !entry) return;
-        callback(entry);
+        callback(entry, button);
       });
       return button;
     };
@@ -5938,7 +5960,7 @@
       apply(entry.template);
       status.textContent = `已应用“${entry.name}”，报告已按当前快照重新计算。`;
     });
-    const share = action('library-copy', '复制所选模板码', entry => copy(entry.template));
+    const share = action('library-copy', '复制所选模板码', (entry, button) => copy(entry.template, button));
     const favorite = action('library-favorite', '', entry => {
       const updated = { name: entry.name, template: entry.template };
       if (!entry.favorite) updated.favorite = true;
@@ -8134,6 +8156,8 @@
     const copy = makeButton('copy', '复制所选分享码', async () => {
       const entry = selected();
       if (!ready(copy) || !entry || entry.inactive || !unchangedSnapshot()) return;
+      const restoreFocus = !document.activeElement || document.activeElement === copy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       const age = shareRegistryAgeDays(entry);
       if (age !== null && age >= REPORT_SHARE_AGE_NOTICE_DAYS && pendingOldShareAction !== `copy:${entry.name}`) {
         pendingOldShareAction = `copy:${entry.name}`;
@@ -8149,8 +8173,7 @@
         }
       } catch {
         if (!ready(copy) || selected() !== entry) return;
-        codeView.focus();
-        codeView.select?.();
+        restoreClipboardFocus(copy, codeView, restoreFocus);
         status.textContent = '剪贴板不可用，请手动复制已选中的分享码。';
       }
     });
@@ -10513,7 +10536,7 @@
     reviewFavoriteImportPreview.dataset.sourceCardRead = 'comparison-history-review-favorite-import-preview-result';
     reviewFavoriteImportPreview.setAttribute('role', 'region');
     reviewFavoriteImportPreview.setAttribute('aria-label', '复盘收藏分享包导入预览');
-    reviewFavoriteImportPreview.tabIndex = 0;
+    reviewFavoriteImportPreview.tabIndex = -1;
     const reviewFavoriteTransferPreview = reviewFavoriteImportPreview;
     const reviewFavoriteTransferStatus = create('p');
     reviewFavoriteTransferStatus.dataset.sourceCardRead = 'comparison-history-review-transfer-status';
@@ -11030,7 +11053,7 @@
     const selectedSnapshot = create('div');
     selectedSnapshot.className = 'source-card-snapshot-preview';
     selectedSnapshot.dataset.sourceCardRead = 'snapshot-selected';
-    selectedSnapshot.tabIndex = 0;
+    selectedSnapshot.tabIndex = -1;
     selectedSnapshot.setAttribute('role', 'region');
     selectedSnapshot.setAttribute('aria-label', '即将分享的所选历史摘要');
     const sharingControls = create('div');
@@ -11086,7 +11109,7 @@
     const snapshotPreview = create('div');
     snapshotPreview.className = 'source-card-snapshot-preview';
     snapshotPreview.dataset.sourceCardRead = 'snapshot-preview-result';
-    snapshotPreview.tabIndex = 0;
+    snapshotPreview.tabIndex = -1;
     snapshotPreview.setAttribute('role', 'region');
     snapshotPreview.setAttribute('aria-label', '收到的健康摘要快照预览');
     const snapshotStatus = create('span');
@@ -11165,7 +11188,7 @@
     archivePreview.dataset.sourceCardRead = 'comparison-history-archive-preview-result';
     archivePreview.setAttribute('role', 'region');
     archivePreview.setAttribute('aria-label', '完整历史归档导入预览');
-    archivePreview.tabIndex = 0;
+    archivePreview.tabIndex = -1;
     const archiveDiffExportControls = create('div');
     archiveDiffExportControls.className = 'source-card-history-archive-diff-controls';
     const archiveDiffExportReviewLabel = create('label');
@@ -11419,7 +11442,7 @@
     healthAnomalyTemplatePreview.dataset.sourceCardRead = 'history-trend-anomaly-template-preview-result';
     healthAnomalyTemplatePreview.setAttribute('role', 'region');
     healthAnomalyTemplatePreview.setAttribute('aria-label', '异常阈值模板导入预览');
-    healthAnomalyTemplatePreview.tabIndex = 0;
+    healthAnomalyTemplatePreview.tabIndex = -1;
     const healthAnomalyTemplateTransferStatus = create('p');
     healthAnomalyTemplateTransferStatus.dataset.sourceCardRead = 'history-trend-anomaly-template-transfer-status';
     healthAnomalyTemplateTransferStatus.setAttribute('role', 'status');
@@ -11965,7 +11988,7 @@
     templateTrendRows.dataset.sourceCardRead = 'template-trend-rows';
     templateTrendRows.setAttribute('role', 'list');
     templateTrendRows.setAttribute('aria-label', '各 UTC 日留存的报告模板数量');
-    templateTrendRows.tabIndex = 0;
+    templateTrendRows.tabIndex = -1;
     templateTrendControls.append(templateTrendWindowLabel, templateTrendFilterLabel, trendPresetNameLabel,
       trendPresetPickerLabel, trendPresetSave, trendPresetApply, trendPresetDelete, trendPresetRefresh,
       trendPresetRename, trendPresetDuplicate, trendPresetCompare, trendPresetUpdate, trendPresetConfirmUpdate, trendPresetCancelUpdate,
@@ -11992,6 +12015,7 @@
     let snapshot;
     let pending = '';
     let archivePreviewData = null;
+    let archiveReadGeneration = 0;
     let archiveConflictChoices = new Map();
     let historyReviewHasRendered = false;
     let healthAnomalySettings = { ...HEALTH_TREND_ANOMALY_DEFAULTS };
@@ -13731,6 +13755,7 @@
 
     function showSnapshotPreview(container, data) {
       container.replaceChildren();
+      container.tabIndex = data ? 0 : -1;
       if (!data) return;
       const description = create('p');
       description.textContent = `${data.observed_at_utc || '观察时间未知'} · ${data.groups.length} 组，另有 ${data.omitted_groups} 组未包含。`;
@@ -13755,6 +13780,7 @@
       shareReview.checked = false;
       snapshotCode.value = '';
       snapshotPreview.replaceChildren();
+      snapshotPreview.tabIndex = -1;
       snapshotStatus.textContent = '';
     }
 
@@ -14013,12 +14039,15 @@
     }
 
     async function readHistoryArchiveFile() {
+      const generation = ++archiveReadGeneration;
       if (!ready(archiveFile)) return;
+      const hadFocus = document.activeElement === archiveFile;
       const file = archiveFile.files?.[0];
       archiveFile.value = '';
       archivePreviewData = null;
       archiveConflictChoices.clear();
       archivePreview.replaceChildren();
+      archivePreview.tabIndex = -1;
       archiveDiffExportReview.checked = false;
       archiveDiffExportStatus.textContent = '';
       if (!file) return;
@@ -14030,15 +14059,20 @@
       try {
         if (typeof file.text !== 'function') throw new Error();
         const text = await file.text();
+        if (generation !== archiveReadGeneration || !ready(archiveFile)) return;
         if (text.length > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE ||
             utf8ByteLength(text) > REPORT_COMPARISON_HISTORY_ARCHIVE_SIZE) throw new Error();
         archiveInput.value = text;
         archiveStatus.textContent = '文件已载入编辑区；请验证并预览后再确认导入。';
       } catch {
+        if (generation !== archiveReadGeneration || !ready(archiveFile)) return;
         archiveStatus.textContent = '无法读取归档文件或文件超出大小上限；本机历史未更改。';
       }
       refresh();
-      archiveInput.focus();
+      const active = document.activeElement;
+      if (hadFocus && ready(archiveInput) && (!active || active === archiveFile || active === document.body || active === document.documentElement) &&
+          !document.hidden && document.visibilityState !== 'hidden' && !archiveInput.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+          archiveInput.getClientRects?.().length !== 0) archiveInput.focus({ preventScroll: true });
     }
 
     function healthPeriodTotals(timed, groupKey, start, end) {
@@ -14219,6 +14253,7 @@
       templateTrendWindow.disabled = templateTrendFilter.disabled = locked || !entries.length;
       for (const button of templateTrendExports.values()) button.disabled = locked || !data?.included_snapshots;
       templateTrendRows.replaceChildren();
+      templateTrendRows.tabIndex = -1;
       if (!data) {
         templateTrendStatus.textContent = locked ? '本机历史不可用，无法计算模板趋势。' : '保存对比历史后可查看模板留存趋势。';
         return;
@@ -14245,6 +14280,7 @@
         item.append(heading, counts, bar);
         return item;
       }));
+      templateTrendRows.tabIndex = 0;
       const label = data.template === 'all' ? '全部模板' : REPORT_TEMPLATES.get(data.template).label;
       const comparison = data.period_comparison;
       const change = comparison.changes.percentage === null ? '百分比不可计算（前期基线为 0）'
@@ -14561,14 +14597,18 @@
     trendPresetShareCopy.addEventListener('click', async () => {
       if (!ready(trendPresetShareCopy) || !trendPresetShareCode ||
           trendPresetShareOutput.value !== trendPresetShareCode) return;
+      const code = trendPresetShareCode;
+      const currentCopy = () => ready(trendPresetShareCopy) && trendPresetShareCode === code && trendPresetShareOutput.value === code;
+      const restoreFocus = !document.activeElement || document.activeElement === trendPresetShareCopy ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
-        await globalThis.navigator.clipboard.writeText(trendPresetShareCode);
-        if (ready(trendPresetShareCopy) && trendPresetShareOutput.value === trendPresetShareCode) {
+        await globalThis.navigator.clipboard.writeText(code);
+        if (currentCopy()) {
           trendPresetShareStatus.textContent = '已复制趋势预设分享码；接收方需先预览并确认。';
         }
       } catch {
-        trendPresetShareOutput.focus();
-        trendPresetShareOutput.select?.();
+        if (!currentCopy()) return;
+        restoreClipboardFocus(trendPresetShareCopy, trendPresetShareOutput, restoreFocus);
         trendPresetShareStatus.textContent = '剪贴板不可用，请手动复制已选中的趋势预设分享码。';
       }
     });
@@ -14898,6 +14938,7 @@
         }
         healthAnomalyTemplateVersionPreview.replaceChildren(title, list);
       }
+      healthAnomalyTemplateVersionPreview.tabIndex = selectedVersion && healthAnomalyTemplateVersionCompared ? 0 : -1;
       const historyCount = versions.length;
       healthAnomalyTemplateVersionStatus.textContent = healthAnomalyTemplateVersionWriteBlocked
         ? '模板版本存档不可写；不会覆盖损坏或未知版本。'
@@ -14947,6 +14988,7 @@
         healthAnomalyTemplateWriteBlocked;
       const hasInput = Boolean(String(healthAnomalyTemplateImport.value || '').trim());
       const previewCurrent = healthAnomalyTemplateTransferPreviewCurrent();
+      healthAnomalyTemplatePreview.tabIndex = healthAnomalyTemplatePreview.children.length ? 0 : -1;
       healthAnomalyTemplateExport.disabled = locked || !healthAnomalyTemplateEntries.length;
       healthAnomalyTemplateFile.disabled = locked;
       healthAnomalyTemplateImport.disabled = locked;
@@ -15091,6 +15133,7 @@
       healthAnomalyTemplateImport.value = '';
       healthAnomalyTemplateTransferPreviewData = null;
       healthAnomalyTemplatePreview.replaceChildren();
+      healthAnomalyTemplatePreview.tabIndex = -1;
       if (!file) return;
       if (Number.isFinite(file.size) && file.size > HEALTH_TREND_ANOMALY_TEMPLATE_TRANSFER_SIZE) {
         healthAnomalyTemplateTransferFeedback = '模板文件超过 16 KiB；未读取。';
@@ -15558,7 +15601,8 @@
         return option;
       }));
       healthGroup.value = groups.has(chosen) ? chosen : groups.keys().next().value || '';
-      healthGroup.disabled = healthWindow.disabled = healthSampleLimit.disabled = healthPeriodWindow.disabled = healthMetric.disabled =
+      healthGroup.disabled = groups.size < 2;
+      healthWindow.disabled = healthSampleLimit.disabled = healthPeriodWindow.disabled = healthMetric.disabled =
         healthStateFilter.disabled = healthMinimum.disabled = healthMaximum.disabled = healthFrom.disabled = healthTo.disabled =
         healthTemplate.disabled = !groups.size;
       const filters = healthTrendFilters();
@@ -15744,6 +15788,7 @@
       archiveConflict.disabled = locked || !archiveInput.value.trim();
       archivePreviewButton.disabled = locked || !archiveInput.value.trim();
       archiveApplyButton.disabled = locked || !historyArchivePreviewCurrent();
+      archivePreview.tabIndex = archivePreview.children.length ? 0 : -1;
       archiveDiffExportReview.disabled = locked || !historyArchiveDiffPreviewCurrent();
       for (const button of archiveDiffExports.values()) {
         button.disabled = locked || !archiveDiffExportReview.checked || !historyArchiveDiffPreviewCurrent();
@@ -15769,6 +15814,7 @@
     }
 
     function read(message = '') {
+      archiveReadGeneration++;
       try {
         if (!key) throw new Error();
         snapshot = globalThis.localStorage.getItem(key);
@@ -15822,6 +15868,7 @@
       }
       const beforeSnapshot = snapshot;
       snapshot = serialized;
+      archiveReadGeneration++;
       archivePreviewData = null;
       archiveConflictChoices.clear();
       archivePreview.replaceChildren();
@@ -15995,6 +16042,7 @@
       const writeLocked = locked || reviewFavoriteWriteBlocked || reviewFavoriteSnapshot === undefined;
       const hasInput = Boolean(String(reviewFavoriteImport.value || '').trim());
       const previewCurrent = reviewFavoriteImportPreviewCurrent();
+      reviewFavoriteTransferPreview.tabIndex = reviewFavoriteTransferPreview.children.length ? 0 : -1;
       reviewFavoriteShareReview.disabled = writeLocked || !reviewFavoriteEntries.length;
       reviewFavoriteShare.disabled = writeLocked || !reviewFavoriteEntries.length || !reviewFavoriteShareReview.checked;
       reviewFavoriteImport.disabled = writeLocked;
@@ -16722,19 +16770,21 @@
       const generation = snapshotGeneration;
       if (!ready(copySnapshot) || !entry || !shareReview.checked || !historyUnchanged() ||
           generatedSnapshot !== JSON.stringify(snapshotPayload(entry)) || code !== HEALTH_SNAPSHOT_PREFIX + encodeURIComponent(generatedSnapshot)) return;
+      const restoreFocus = !document.activeElement || document.activeElement === copySnapshot ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       try {
         await globalThis.navigator.clipboard.writeText(code);
         if (ready(copySnapshot) && snapshotCode.value === code && generation === snapshotGeneration) snapshotStatus.textContent = '已复制快照码；复制成功不代表对方已接收。';
       } catch {
         if (!ready(copySnapshot) || snapshotCode.value !== code || generation !== snapshotGeneration) return;
-        snapshotCode.focus();
-        snapshotCode.select?.();
+        restoreClipboardFocus(copySnapshot, snapshotCode, restoreFocus);
         snapshotStatus.textContent = '剪贴板不可用，请手动复制已选中的快照码。';
       }
     });
     snapshotInput.addEventListener('input', () => {
       receivedSnapshot = null;
       snapshotPreview.replaceChildren();
+      snapshotPreview.tabIndex = -1;
       snapshotStatus.textContent = '内容已更改，请重新预览。';
       refresh();
     });
@@ -16744,6 +16794,7 @@
       const data = parseSnapshot(code);
       receivedSnapshot = null;
       snapshotPreview.replaceChildren();
+      snapshotPreview.tabIndex = -1;
       if (!data) snapshotStatus.textContent = '快照码无效、数据不一致或超过 48 KiB；本机历史未更改。';
       else {
         receivedSnapshot = { code, data };
@@ -16790,6 +16841,7 @@
     archiveFile.addEventListener('change', () => { void readHistoryArchiveFile(); });
     archiveInput.addEventListener('input', () => {
       if (!ready(archiveInput)) return;
+      archiveReadGeneration++;
       archivePreviewData = null;
       archiveConflictChoices.clear();
       archivePreview.replaceChildren();
@@ -17321,10 +17373,12 @@
       importedTemplate = null;
       syncSharing();
     }
-    async function copyTemplateCode(templateKey) {
+    async function copyTemplateCode(templateKey, trigger = copyShare) {
       if (!current() || pending || !layout.trendFile || !REPORT_TEMPLATES.has(templateKey)) return;
       const code = reportTemplateShareCode(templateKey);
       if (!code) return;
+      const restoreFocus = !document.activeElement || document.activeElement === trigger ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       shareCodeTemplate = templateKey;
       shareCode.value = code;
       copyShare.disabled = false;
@@ -17334,8 +17388,7 @@
         if (current() && code === shareCode.value) shareStatus.textContent = '已复制模板分享码。';
       } catch {
         if (!current() || code !== shareCode.value) return;
-        shareCode.focus();
-        shareCode.select?.();
+        restoreClipboardFocus(trigger, shareCode, restoreFocus);
         shareStatus.textContent = '无法自动复制，请手动复制已选中的模板码。';
       }
     }
@@ -17473,8 +17526,8 @@
         const empty = create('option');
         empty.textContent = '请先勾选分组';
         select.appendChild(empty);
-        select.disabled = true;
       } else select.value = String(index);
+      select.disabled = times.length < 2;
       select.addEventListener('change', () => {
         const next = Number(select.value);
         if (current() && selectors.contains(select) && integer(next) && next > 0 && next <= times.length) change(next);
@@ -18152,6 +18205,7 @@
       select.appendChild(option);
     }
     select.value = current;
+    select.disabled = !layout.groups.length;
     select.setAttribute('aria-label', `为 ${safeId(source?.name || source?.id) || '订阅源'}选择分组`);
   }
 

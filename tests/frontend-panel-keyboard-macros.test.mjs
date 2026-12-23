@@ -7,27 +7,70 @@ const source = readFileSync(new URL('../static/panel-keyboard-macros.js', import
 function fixture(options = {}) {
   const storage = new Map(), calls = []; let authorized = true, epoch = 1;
   class Element {
-    constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.value = ''; }
+    constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.value = ''; this.disabled = false; }
     append(...values) { values.forEach(value => this.appendChild(value)); }
     appendChild(value) { value.parent = this; this.children.push(value); return value; }
     replaceChildren(...values) { this.children = []; this.append(...values); }
     setAttribute() {}
     addEventListener(name, callback) { this.events[name] = callback; }
+    focus() { document.activeElement = this; }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(value => value !== this); }
   }
-  const document = { createElement: tag => new Element(tag) };
+  const document = { activeElement: null, createElement: tag => new Element(tag) };
   const context = { document, SubHubI18n: { getLang: () => options.lang || 'zh' }, localStorage: { getItem: key => storage.get(key), setItem(key, value) { if (options.blocked) throw new Error('blocked'); storage.set(key, value); } } };
   runInNewContext(source, context);
   const api = context.SubHubPanelKeyboardMacros;
   api.bind({ authorized: () => authorized, epoch: () => epoch, runAction(action) { calls.push(action); options.onAction?.(action, () => { epoch++; }); } });
   const parent = new Element('main'), root = api.mount(parent);
-  return { api, root, parent, calls, storage, authorize: value => { authorized = value; }, nextSession: () => { epoch++; } };
+  return { api, root, parent, calls, storage, document, authorize: value => { authorized = value; }, nextSession: () => { epoch++; } };
 }
 function save(view, name = '查找节点', steps = 'nodes,search') {
   view.root.children[2].children[0].value = name;
   view.root.children[3].children[0].value = steps;
   view.root.children[6].children[0].events.click();
 }
+test('empty macro libraries disable selection, run and delete while keeping save available', () => {
+  const view = fixture();
+  const select = view.root.children[5].children[0], [saveButton, runButton, deleteButton] = view.root.children[6].children;
+  assert.equal(select.disabled, true);
+  assert.match(select.children[0].textContent, /暂无已保存的宏/);
+  assert.equal(saveButton.disabled, false);
+  assert.equal(runButton.disabled, true);
+  assert.equal(deleteButton.disabled, true);
+  assert.match(view.root.children[7].textContent, /尚无已保存宏/);
+  save(view);
+  assert.equal(select.disabled, true);
+  assert.equal(runButton.disabled, false);
+  assert.equal(deleteButton.disabled, false);
+  deleteButton.focus(); deleteButton.events.click();
+  assert.equal(select.disabled, true);
+  assert.equal(runButton.disabled, true);
+  assert.equal(deleteButton.disabled, true);
+  assert.equal(view.document.activeElement, saveButton);
+});
+test('macro selection enables only with multiple choices and recovers after deletion', () => {
+  const view = fixture();
+  const select = view.root.children[5].children[0], [, runButton, deleteButton] = view.root.children[6].children;
+  save(view);
+  assert.equal(select.children.length, 1);
+  assert.equal(select.disabled, true);
+  runButton.events.click();
+  assert.deepEqual(view.calls, ['nodes', 'search']);
+  save(view, '查看订阅', 'subscriptions');
+  assert.equal(select.children.length, 2);
+  assert.equal(select.disabled, false);
+  select.value = '1';
+  runButton.events.click();
+  assert.deepEqual(view.calls, ['nodes', 'search', 'subscriptions']);
+  deleteButton.events.click();
+  assert.equal(select.children.length, 1);
+  assert.equal(select.disabled, true);
+  assert.equal(runButton.disabled, false);
+  assert.equal(deleteButton.disabled, false);
+  save(view, '查看设置', 'settings');
+  assert.equal(select.children.length, 2);
+  assert.equal(select.disabled, false);
+});
 test('strict macro schema accepts only bounded fixed navigation and no injected commands', () => {
   const view = fixture();
   for (const step of ['delete', 'test', 'fetch', 'javascript:alert(1)']) assert.equal(view.api.normalize({ version: 1, macros: [{ name: 'x', steps: [step] }] }), null);

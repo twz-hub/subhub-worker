@@ -302,3 +302,105 @@ test('manual sync failures expose a fixed parse error and a later hash success c
   assert.equal(healthy.data.sources[0].lastHashHit, 1);
   assert.equal(Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n), before);
 });
+
+test('saved-source preview is a read-only exact plan and its fingerprint binds the apply', async t => {
+  const view = await fixture(t);
+  const provider = 'https://manual.example.invalid/feed?token=synthetic-provider-secret';
+  const imported = await view.send('/api/nodes/import', { mode: 'text', value: feed('before-preview'), source_url: provider,
+    name: 'Private source name' });
+  assert.equal(imported.response.status, 200);
+  const sourceId = imported.data.sub_id as string;
+  const candidate = feed('after-preview');
+  const beforePreview = Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n);
+  const preview = await view.send('/api/subs/sync/preview', { id: sourceId, value: candidate,
+    subscription_userinfo: 'upload=50;download=60;total=1000;token=synthetic-traffic-secret' });
+  assert.equal(preview.response.status, 200);
+  assert.equal(preview.data.scope, 'saved_subscription_sync_preview');
+  assert.equal(preview.data.dryRun, true);
+  assert.equal(preview.data.mutationsPerformed, false);
+  assert.equal(preview.data.action, 'apply');
+  assert.match(preview.data.expectedFingerprint, /^[a-f0-9]{64}$/);
+  assert.deepEqual(preview.data.summary, { added: 1, removed: 1, renamed: 0, retained: 0, linked: 0, unlinked: 0,
+    skipped: 0, nameConflicts: 0 });
+  assert.deepEqual(preview.data.added, { total: 1, items: [{ name: 'after-preview', type: 'trojan' }], truncated: 0 });
+  assert.deepEqual(preview.data.removed.items.map((item: any) => item.name), ['before-preview']);
+  assert.equal(Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n), beforePreview,
+    'preview must not mutate D1 business data');
+  const serializedPreview = JSON.stringify(preview.data);
+  for (const sensitive of [provider, 'synthetic-password', 'synthetic-provider-secret', 'synthetic-traffic-secret', candidate,
+    'server', 'port', 'password']) assert.equal(serializedPreview.includes(sensitive), false);
+
+  const applied = await view.send('/api/subs/sync', { id: sourceId, value: candidate,
+    subscription_userinfo: 'upload=50;download=60;total=1000;token=synthetic-traffic-secret',
+    expectedFingerprint: preview.data.expectedFingerprint });
+  assert.equal(applied.response.status, 200);
+  assert.equal(applied.data.added, 1);
+  assert.equal(applied.data.removed, 1);
+  assert.deepEqual(applied.data.change.counts, { added: 1, removed: 1, renamed: 0, retained: 0, linked: 0, unlinked: 0,
+    nameConflicts: 0 });
+});
+
+test('a stale source-sync preview fingerprint rejects with zero D1 writes while legacy sync remains available', async t => {
+  const view = await fixture(t);
+  const imported = await view.send('/api/nodes/import', { mode: 'text', value: feed('stale-before'),
+    source_url: 'https://manual.example.invalid/stale', name: 'Stale source' });
+  assert.equal(imported.response.status, 200);
+  const sourceId = imported.data.sub_id as string;
+  const candidate = feed('stale-candidate');
+  const preview = await view.send('/api/subs/sync/preview', { id: sourceId, value: candidate });
+  assert.equal(preview.response.status, 200);
+  const intervening = await view.send('/api/subs/sync', { id: sourceId, value: feed('intervening') });
+  assert.equal(intervening.response.status, 200);
+  const beforeStaleApply = Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n);
+  const stale = await view.send('/api/subs/sync', { id: sourceId, value: candidate,
+    expectedFingerprint: preview.data.expectedFingerprint });
+  assert.equal(stale.response.status, 409);
+  assert.equal(Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n), beforeStaleApply);
+  const legacy = await view.send('/api/subs/sync', { id: sourceId, value: candidate });
+  assert.equal(legacy.response.status, 200);
+});
+
+test('source preview models shared-node unlink and pinned rename policy without applying either change', async t => {
+  const view = await fixture(t);
+  const stableBefore = 'trojan://same-password@stable.example.invalid:443#before-name';
+  const stableAfter = 'trojan://same-password@stable.example.invalid:443#after-name';
+  const first = await view.send('/api/nodes/import', { mode: 'text', value: stableBefore,
+    source_url: 'https://manual.example.invalid/shared-one', name: 'First source' });
+  const second = await view.send('/api/nodes/import', { mode: 'text', value: stableBefore,
+    source_url: 'https://manual.example.invalid/shared-two', name: 'Second source' });
+  assert.equal(first.response.status, 200);
+  assert.equal(second.response.status, 200);
+  const sourceId = first.data.sub_id as string;
+  const nodeId = String(view.db.sqlite.prepare('SELECT id FROM nodes').get()!.id);
+  const sharedPreview = await view.send('/api/subs/sync/preview', { id: sourceId, value: feed('replacement') });
+  assert.equal(sharedPreview.response.status, 200);
+  assert.equal(sharedPreview.data.summary.removed, 0);
+  assert.equal(sharedPreview.data.summary.unlinked, 1);
+  assert.deepEqual(sharedPreview.data.unlinked.items.map((item: any) => item.id), [nodeId]);
+
+  const policy = await view.send('/api/settings', { node_merge_policy: { nameConflict: 'preserve-pinned', countryConflict: 'follow-name' } });
+  assert.equal(policy.response.status, 200);
+  view.db.sqlite.prepare('UPDATE nodes SET pinned=1 WHERE id=?').run(nodeId);
+  const pinnedPreview = await view.send('/api/subs/sync/preview', { id: sourceId, value: stableAfter });
+  assert.equal(pinnedPreview.response.status, 200);
+  assert.equal(pinnedPreview.data.summary.renamed, 0);
+  assert.equal(pinnedPreview.data.retained.total, 1);
+  assert.equal(pinnedPreview.data.renamed.total, 0);
+  assert.equal(view.db.sqlite.prepare('SELECT name FROM nodes WHERE id=?').get(nodeId)!.name, 'before-name');
+});
+
+test('damaged saved-source membership fails closed without preview or apply writes', async t => {
+  const view = await fixture(t);
+  const imported = await view.send('/api/nodes/import', { mode: 'text', value: feed('damaged-membership'),
+    source_url: 'https://manual.example.invalid/damaged-membership', name: 'Damaged source' });
+  assert.equal(imported.response.status, 200);
+  const sourceId = imported.data.sub_id as string;
+  view.db.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('{not-json', sourceId);
+  const beforeFailedOperations = Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n);
+
+  const preview = await view.send('/api/subs/sync/preview', { id: sourceId, value: feed('candidate') });
+  assert.equal(preview.response.status, 503);
+  const apply = await view.send('/api/subs/sync', { id: sourceId, value: feed('candidate') });
+  assert.equal(apply.response.status, 503);
+  assert.equal(Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n), beforeFailedOperations);
+});

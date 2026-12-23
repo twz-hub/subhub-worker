@@ -194,7 +194,7 @@ test('public smoke CLI does not create empty report files for invalid local asse
   const view = fixtureFetch();
   assert.equal(await main(['--url', 'https://panel.example.invalid', '--assets-from', root, '--output', output],
     { fetch: view.fetch, log: { log() {}, error() {} } }), 1);
-  await assert.rejects(access(output));
+  await assert.rejects(access(output), { code: 'ENOENT' });
   assert.equal(view.calls.length, 0);
 });
 

@@ -1,4 +1,3 @@
-/* Application-observed quotas and safe scheduler diagnostics. */
 (function () {
   'use strict';
 

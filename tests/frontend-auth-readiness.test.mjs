@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const readinessSource = readFileSync(new URL('../static/auth-readiness.js', import.meta.url), 'utf8');
+const authUxSource = readFileSync(new URL('../static/auth-ux.js', import.meta.url), 'utf8');
 const loadMe = section(app, 'async function loadMe() {', '\nfunction applyRole() {');
 const init = section(app, 'async function init() {', '\nwindow.SubHubSubscriptionAccess?.bind');
 
@@ -15,10 +16,11 @@ function section(source, startMarker, endMarker) {
   return source.slice(start, end);
 }
 
-function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000, setTimeout, clearTimeout } = {}) {
+function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000, setTimeout, clearTimeout, autoLoadScripts = true, deferredAssets, installReadiness = true } = {}) {
   const listeners = new Map();
   const document = { body: { dataset: {}, attributes: {}, setAttribute(name, value) { this.attributes[name] = value; } }, activeElement: null };
   const appendedScripts = [];
+  const scripts = [];
   const makeElement = id => ({
     id, hidden: false, disabled: false, textContent: '', attributes: {}, dataset: {}, handlers: {}, isConnected: true,
     setAttribute(name, value) { this.attributes[name] = value; },
@@ -27,34 +29,68 @@ function readinessFixture({ online = true, onRetry = () => {}, now = () => 1000,
     focus() { document.activeElement = this; },
   });
   const elements = new Map(['panelTopbar', 'panelShell', 'authBootPanel', 'authBootTitle', 'authBootMessage', 'authBootElapsed',
-    'authBootNetwork', 'authBootRetry'].map(id => [id, makeElement(id)]));
+    'authBootNetwork', 'authBootRetry', 'btnTheme'].map(id => [id, makeElement(id)]));
   document.getElementById = id => elements.get(id) || null;
-  document.createElement = tag => ({ tagName: tag.toUpperCase(), src: '', onload: null, onerror: null });
-  document.head = { appendChild(script) { appendedScripts.push(script.src); script.onload?.(); } };
+  document.createElement = tag => { const element = { tagName: tag.toUpperCase(), src: '', onload: null, onerror: null }; scripts.push(element); return element; };
+  document.head = { appendChild(script) { appendedScripts.push(script.src); if (autoLoadScripts) script.onload?.(); } };
   const browser = {
     addEventListener(type, handler) { listeners.set(type, handler); },
     removeEventListener(type) { listeners.delete(type); },
   };
-  const context = { document, window: browser, navigator: { onLine: online }, setTimeout, clearTimeout, Date: { now },
+  const storage = new Map();
+  const localStorage = { getItem: key => storage.has(key) ? storage.get(key) : null, setItem: (key, value) => storage.set(key, String(value)), removeItem: key => storage.delete(key) };
+  let sessionRequest = null;
+  const schedule = setTimeout || globalThis.setTimeout;
+  const cancel = clearTimeout || globalThis.clearTimeout;
+  const sessionBoundary = {
+    check: () => true,
+    ready() {
+      if (sessionRequest) return sessionRequest;
+      sessionRequest = new Promise(resolve => {
+        const script = document.createElement('script');
+        script.src = '/mobile-ux.js';
+        let timer;
+        const finish = () => {
+          if (timer !== undefined) cancel(timer);
+          resolve(true);
+        };
+        script.onload = finish;
+        script.onerror = finish;
+        if (typeof schedule === 'function') timer = schedule(finish, 5000);
+        document.head.appendChild(script);
+      });
+      return sessionRequest;
+    },
+  };
+  const context = { document, window: browser, navigator: { onLine: online }, localStorage, setTimeout, clearTimeout, Date: { now }, SubHubPanelDeferredAssets: deferredAssets,
+    SubHubSessionBoundary: sessionBoundary,
     SubHubPanelApp: { init: onRetry } };
-  runInNewContext(readinessSource, context);
+  if (installReadiness) runInNewContext(readinessSource, context);
   const controller = context.SubHubAuth;
-  return { controller, document, elements, listeners, appendedScripts };
+  return { controller, context, document, elements, listeners, appendedScripts, scripts };
 }
 
-function appFixture(response) {
+function appFixture(response, { installReadiness = true, installFallback = false, deferredAssets } = {}) {
   let appActions;
-  const view = readinessFixture({ onRetry: () => appActions?.init() });
+  const view = readinessFixture({ onRetry: () => appActions?.init(), installReadiness, deferredAssets });
+  const panelAssets = deferredAssets ? { ...deferredAssets, loadAsset: deferredAssets.loadAsset || (async () => true) } : { loadAsset: async () => true };
   const authMask = { hidden: true };
   const state = { me: { id: '', authenticated: false, username: '', role: 'user' } };
   const controls = new Map([['#authMask', authMask]]);
   const context = {
-    state, document: view.document, SubHubAuth: view.controller,
+    state, document: view.document, SubHubAuth: view.controller, SubHubPanelDeferredAssets: panelAssets,
+    SubHubSessionBoundary: view.context.SubHubSessionBoundary,
+    SubHubPanelSession: { ready: async () => true },
     $: selector => controls.get(selector) || { hidden: false },
     $$: () => [], api: async () => response(), applyTheme() {}, flagSVG() { return ''; },
     applyRole() {}, goto() {}, pageFromLocation: () => 'my-subscription', isAdmin: () => false,
     closeDialogFocus(mask) { mask.hidden = true; },
   };
+  Object.assign(context, { window: view.context.window, navigator: view.context.navigator, localStorage: view.context.localStorage,
+    SubHubPanelApp: { init: () => appActions?.init() } });
+  if (installFallback) {
+    runInNewContext(authUxSource, context);
+  }
   const actions = runInNewContext(`(() => {
     let authEpoch = 0;
     function showAuthMask() { authEpoch++; SubHubAuth.unauthenticated(); authMask.hidden = false; }
@@ -64,7 +100,7 @@ function appFixture(response) {
     return { init, state, getAuthEpoch: () => authEpoch };
   })()`, context);
   appActions = actions;
-  return { ...view, ...actions, authMask };
+  return { ...view, ...actions, controller: context.SubHubAuth, authMask };
 }
 
 test('the static first paint keeps the protected shell hidden behind a neutral status', () => {
@@ -90,6 +126,7 @@ test('the readiness gate exposes the shell only in the authenticated phase', asy
   assert.equal(elements.get('panelTopbar').hidden, true);
   assert.equal(elements.get('panelShell').hidden, true);
   assert.equal(elements.get('authBootPanel').hidden, false);
+  assert.equal(elements.get('authBootMessage').textContent, '正在安全检查登录状态…');
   assert.equal(elements.get('authBootPanel').attributes['aria-busy'], 'true');
 
   controller.unavailable();
@@ -226,16 +263,81 @@ test('a check that starts at the zero clock still reports its elapsed time', asy
 test('startup reveals the shell only after /api/me confirms an authenticated session', async () => {
   const authorized = appFixture(async () => ({ id: 'owner', authenticated: true, username: 'owner', role: 'user' }));
   await authorized.init();
-  assert.equal(authorized.controller.snapshot().phase, 'authenticated');
+  assert.equal(authorized.document.body.dataset.authState, 'authenticated');
   assert.equal(authorized.elements.get('panelTopbar').hidden, false);
   assert.equal(authorized.elements.get('panelShell').hidden, false);
 
   const unauthenticated = appFixture(async () => ({ id: '', authenticated: false, role: 'user', setup_required: false }));
   await unauthenticated.init();
-  assert.equal(unauthenticated.controller.snapshot().phase, 'unauthenticated');
+  assert.equal(unauthenticated.document.body.dataset.authState, 'unauthenticated');
   assert.equal(unauthenticated.authMask.hidden, false);
   assert.equal(unauthenticated.elements.get('panelTopbar').hidden, true);
   assert.equal(unauthenticated.elements.get('panelShell').hidden, true);
+});
+
+test('an obsolete authenticated enhancement load cannot reopen a signed-out shell', async () => {
+  const view = readinessFixture({ autoLoadScripts: false });
+  const pending = view.controller.authenticated();
+  assert.equal(view.elements.get('panelShell').hidden, true);
+  assert.deepEqual(view.appendedScripts, ['/mobile-ux.js']);
+
+  view.controller.unauthenticated();
+  view.scripts[0].onload();
+
+  assert.equal(await pending, false);
+  assert.equal(view.controller.snapshot().phase, 'unauthenticated');
+  assert.equal(view.elements.get('panelTopbar').hidden, true);
+  assert.equal(view.elements.get('panelShell').hidden, true);
+});
+
+test('a pending mobile enhancement cannot block an authenticated shell indefinitely', async () => {
+  const timers = new Map();
+  let nextTimer = 0;
+  const view = readinessFixture({
+    autoLoadScripts: false,
+    setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  const pending = view.controller.authenticated();
+  const assetTimer = [...timers.values()].find(timer => timer.delay === 5000);
+  assert.ok(assetTimer, 'the optional asset wait has a bounded timeout');
+  assetTimer.callback();
+
+  assert.equal(await pending, true);
+  assert.equal(view.controller.snapshot().phase, 'authenticated');
+  assert.equal(view.elements.get('panelShell').hidden, false);
+  assert.equal(view.appendedScripts.length, 1, 'a timed-out script is not duplicated while it may still load');
+
+  view.controller.unauthenticated();
+  view.scripts[0].onload();
+  assert.equal(view.controller.snapshot().phase, 'unauthenticated');
+  assert.equal(view.elements.get('panelShell').hidden, true);
+});
+
+test('signing out resets deferred asset triggers', () => {
+  let resets = 0;
+  const view = readinessFixture({ deferredAssets: { reset() { resets++; } } });
+  view.controller.unauthenticated();
+  assert.equal(resets, 1);
+});
+
+test('mobile enhancement load errors do not block reveal and shared loads stay single-flight', async () => {
+  const failed = readinessFixture({ autoLoadScripts: false });
+  const failedReveal = failed.controller.authenticated();
+  failed.scripts[0].onerror();
+  assert.equal(await failedReveal, true);
+  assert.equal(failed.controller.snapshot().phase, 'authenticated');
+  assert.equal(failed.elements.get('panelShell').hidden, false);
+
+  const shared = readinessFixture({ autoLoadScripts: false });
+  const earlierReveal = shared.controller.authenticated();
+  const latestReveal = shared.controller.authenticated();
+  assert.equal(shared.appendedScripts.length, 1);
+  shared.scripts[0].onload();
+  assert.equal(await earlierReveal, false, 'a superseded phase generation does not publish readiness');
+  assert.equal(await latestReveal, true);
+  assert.equal(shared.controller.snapshot().phase, 'authenticated');
+  assert.equal(shared.elements.get('panelShell').hidden, false);
 });
 
 test('startup network errors offer explicit recheck instead of revealing a skeleton', async () => {
@@ -245,6 +347,72 @@ test('startup network errors offer explicit recheck instead of revealing a skele
   assert.equal(view.elements.get('authBootRetry').hidden, false);
   assert.equal(view.elements.get('panelTopbar').hidden, true);
   assert.equal(view.elements.get('panelShell').hidden, true);
+});
+
+test('auth UX keeps the first paint gated and recoverable when readiness fails to load', async () => {
+  const authorized = appFixture(async () => ({ id: 'owner', authenticated: true, username: 'owner', role: 'user' }),
+    { installReadiness: false, installFallback: true });
+  await authorized.init();
+  assert.equal(authorized.document.body.dataset.authState, 'authenticated');
+  assert.equal(authorized.elements.get('panelTopbar').hidden, false);
+  assert.equal(authorized.elements.get('panelShell').hidden, false);
+  const unauthenticated = appFixture(async () => ({ id: '', authenticated: false, role: 'user', setup_required: false }),
+    { installReadiness: false, installFallback: true });
+  await unauthenticated.init();
+  assert.equal(unauthenticated.document.body.dataset.authState, 'unauthenticated');
+  assert.equal(unauthenticated.elements.get('panelTopbar').hidden, true);
+  assert.equal(unauthenticated.elements.get('panelShell').hidden, true);
+
+  const unavailable = appFixture(async () => { throw Object.assign(new Error('network detail'), { status: 503 }); },
+    { installReadiness: false, installFallback: true });
+  await unavailable.init();
+  assert.equal(unavailable.document.body.dataset.authState, 'unavailable');
+  assert.equal(unavailable.elements.get('authBootRetry').hidden, false);
+  assert.equal(unavailable.elements.get('panelTopbar').hidden, true);
+  assert.equal(unavailable.elements.get('panelShell').hidden, true);
+
+  let checks = 0;
+  const retry = appFixture(async () => {
+    if (++checks === 1) throw new Error('offline');
+    return { id: 'owner', authenticated: true, username: 'owner', role: 'user' };
+  }, { installReadiness: false, installFallback: true });
+  await retry.init();
+  assert.equal(await retry.controller.retry(), true);
+  assert.equal(retry.document.body.dataset.authState, 'authenticated');
+  assert.equal(retry.elements.get('panelShell').hidden, false);
+  assert.equal(retry.document.activeElement, retry.elements.get('btnTheme'));
+});
+
+test('fallback auth controller resets deferred triggers on sign-out', async () => {
+  let resets = 0;
+  const view = appFixture(async () => ({ id: 'owner', authenticated: true, username: 'owner', role: 'user' }),
+    { installReadiness: false, installFallback: true, deferredAssets: { reset() { resets++; } } });
+  await view.init();
+  view.controller.unauthenticated();
+  assert.equal(resets, 1);
+});
+
+test('fallback retry does not focus protected controls after an unauthenticated result', async () => {
+  let attempts = 0;
+  const view = appFixture(async () => {
+    if (++attempts === 1) throw new Error('offline');
+    return { id: '', authenticated: false, role: 'user', setup_required: false };
+  }, { installReadiness: false, installFallback: true });
+  await view.init();
+  view.document.activeElement = { id: 'authUsername' };
+  assert.equal(await view.controller.retry(), false);
+  assert.notEqual(view.document.activeElement, view.elements.get('btnTheme'));
+  assert.equal(view.elements.get('panelShell').hidden, true);
+});
+
+test('a missing readiness controller cannot throw or reveal the protected shell', async () => {
+  const unavailable = appFixture(async () => { throw new Error('private transport detail'); },
+    { installReadiness: false });
+  unavailable.elements.get('panelTopbar').hidden = true;
+  unavailable.elements.get('panelShell').hidden = true;
+  await assert.doesNotReject(unavailable.init());
+  assert.equal(unavailable.elements.get('panelTopbar').hidden, true);
+  assert.equal(unavailable.elements.get('panelShell').hidden, true);
 });
 
 test('startup failures distinguish network, timeout and service states without exposing errors or auto-retrying', async () => {

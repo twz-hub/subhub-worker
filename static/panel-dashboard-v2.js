@@ -22,11 +22,14 @@
   let profileHistorySnapshot, profileHistory = { undo: [], redo: [] }, profileHistoryBlocked = false, stagedProfileImport = null;
   let selectedProfileVersionPreview = false, selectedProfileVersionComparison = false, profileFileReadToken = 0, keyboardReorder = null;
   let aggregateSnapshotOwner = null, aggregateSnapshotRaw, aggregateSnapshots = [], aggregateSnapshotWriteBlocked = false;
+  let aggregateSnapshotGeneration = 0;
   let aggregateSnapshotMessage = '', aggregateSnapshotClearPending = '', aggregateSnapshotBaselineId = '', aggregateSnapshotTargetId = '';
   let aggregateSnapshotTrendPointButtons = new Map();
   let aggregateSnapshotTrendMetricId = 'nodes';
   let dashboardGroupDimension = 'source', dashboardGroupLeft = '', dashboardGroupRight = '';
   let dashboardGroupControls = new Map();
+  let summaryCopyRevision = 0;
+  let profileShareRevision = 0;
   const layoutKey = 'subhub_dashboard_layout_v1';
   const layoutProfileKey = 'subhub_dashboard_layout_profiles_v1:';
   const layoutProfileSchema = 'subhub.dashboard-layout-profiles.v3';
@@ -152,8 +155,7 @@
     if (keyboardReorder) cancelKeyboardReorder();
     if (!reorderWidgetDom(id, offset)) return false;
     persistCurrentLayout(id);
-    const moved = [...content.children].find(item => item.dataset.dashboardWidget === id);
-    moved?.querySelector?.(`[data-layout-move="${offset < 0 ? 'earlier' : 'later'}"]`)?.focus?.({ preventScroll: true });
+    restoreWidgetFocus(id, `move:${offset < 0 ? 'earlier' : 'later'}`);
     return true;
   }
   function beginKeyboardReorder(id, handle) {
@@ -243,7 +245,7 @@
     widgetOrder = defaultWidgetOrder.slice();
     if (!saveLayout()) status.textContent = text('布局无法保存到此浏览器；默认顺序已在本页恢复。', 'Layout could not be saved in this browser; the default order was restored on this page.');
     else status.textContent = text('已恢复仪表盘默认顺序。', 'Dashboard default order restored.');
-    syncLayoutControls(); resetLayoutButton?.focus?.({ preventScroll: true });
+    syncLayoutControls(); button?.focus?.({ preventScroll: true });
   }
   function appendWidget(id, labelPair, element) {
     const widget = create('section', undefined, 'panel-dashboard-v2-widget');
@@ -424,6 +426,7 @@
         : profileEntries.indexOf(left) - profileEntries.indexOf(right)));
   }
   function selectLayoutProfile(name) {
+    profileShareRevision++;
     profileFileReadToken++;
     profileList.value = visibleLayoutProfiles().some(profile => profile.name === name) ? name : '';
     selectedProfileName = name;
@@ -982,7 +985,7 @@
     if (!selectedProfileVersion() || !selectedProfileComparisonVersion()) selectedProfileVersionComparison = false;
     const locked = !owner || profileSnapshot === undefined || profileWriteBlocked;
     const draftName = cleanProfileName(profileName.value);
-    profileList.disabled = !owner || profileSnapshot === undefined;
+    profileList.disabled = !owner || profileSnapshot === undefined || !searchResults.length;
     profileName.disabled = locked;
     profileTags.disabled = locked;
     const draftTags = parseProfileTagInput(profileTags.value);
@@ -1034,6 +1037,7 @@
     } else if (activeControl === 'list' && active === profileList) profileList.focus?.({ preventScroll: true });
   }
   function readLayoutProfiles(message = '') {
+    profileShareRevision++;
     const owner = profileOwner;
     if (!owner || owner !== currentProfileOwner()) return false;
     profileFileReadToken++;
@@ -1116,17 +1120,8 @@
     let nextVisible = 0;
     return base.map(id => visibleSet.has(id) ? visibleOrder[nextVisible++] : id);
   }
-  function persistLayoutOrder(order) {
-    if (!validProfileOrder(order)) return false;
-    try {
-      const serialized = JSON.stringify(order);
-      localStorage.setItem(currentLayoutKey(), serialized);
-      layoutSnapshot = serialized;
-      widgetOrder = order.slice();
-      return true;
-    } catch { return false; }
-  }
   function writeLayoutProfiles(next, selectedName, message, options = {}) {
+    profileShareRevision++;
     if (!profileStorageUnchanged()) return false;
     const serialized = JSON.stringify({ schema: layoutProfileSchema, version: 3, profiles: next.map(copyLayoutProfile) });
     const parsed = utf8ByteLength(serialized) <= layoutProfileStorageByteLimit ? parseLayoutProfiles(serialized) : null;
@@ -1243,20 +1238,29 @@
     }
     profileJson.value = serialized;
     const owner = profileOwner, name = selected.name;
+    const target = profileShare, mounted = root, capturedEpoch = dependencies.epoch?.(), request = ++profileShareRevision;
+    const current = () => request === profileShareRevision && root === mounted && target === profileShare &&
+      dependencies.authorized?.() === true && owner === profileOwner && owner === currentProfileOwner() && capturedEpoch === dependencies.epoch?.();
+    const restoreFocus = document.activeElement === target;
     try {
       const writeText = globalThis.navigator?.clipboard?.writeText;
       if (typeof writeText !== 'function') throw new Error('clipboard unavailable');
       await writeText.call(globalThis.navigator.clipboard, serialized);
-      if (owner !== profileOwner || owner !== currentProfileOwner()) return false;
+      if (!current()) return false;
       profileStatus.textContent = text(`已复制“${name}”的分享 JSON；内容包含方案名、组件顺序和标签，不含账号或面板数据。`,
         `Copied the share JSON for “${name}”; it contains the profile name, widget order, and tags, not account or dashboard data.`);
+      const active = document.activeElement;
+      if (restoreFocus && (active === target || !active || active === document.body || active === document.documentElement || active.isConnected === false)) target.focus?.({ preventScroll: true });
       return true;
     } catch {
-      if (owner !== profileOwner || owner !== currentProfileOwner()) return false;
-      profileJson.focus?.({ preventScroll: true });
-      profileJson.select?.();
-      profileStatus.textContent = text('剪贴板不可用；分享 JSON 已填入文本框并选中，可手动复制。',
-        'Clipboard access is unavailable; the share JSON is selected in the text box for manual copying.');
+      if (!current()) return false;
+      const active = document.activeElement;
+      if (restoreFocus && (active === target || !active || active === document.body || active === document.documentElement || active.isConnected === false)) {
+        profileJson.focus?.({ preventScroll: true });
+        profileJson.select?.();
+      }
+      profileStatus.textContent = text('剪贴板不可用；分享 JSON 已填入文本框，可手动复制。',
+        'Clipboard access is unavailable; the share JSON is in the text box for manual copying.');
       return false;
     }
   }
@@ -1302,6 +1306,7 @@
     }
     const owner = profileOwner;
     Promise.resolve().then(() => file.text()).then(raw => {
+      if (token !== profileFileReadToken) return;
       if (owner !== profileOwner || owner !== currentProfileOwner()) {
         profileFile.value = '';
         profileJson.value = '';
@@ -1310,7 +1315,6 @@
         renderLayoutProfileControls();
         return;
       }
-      if (token !== profileFileReadToken) return;
       if (typeof raw !== 'string' || utf8ByteLength(raw) > layoutTransferByteLimit) {
         profileStatus.textContent = text('文件实际 UTF-8 内容超过 8 KiB；未更改任何方案。',
           'The file content exceeds 8 KiB UTF-8; no profiles were changed.');
@@ -1486,7 +1490,7 @@
     }
     const next = profileEntries.filter(item => item.name !== selected.name);
     if (writeLayoutProfiles(next, '', text(`已删除“${selected.name}”布局方案；当前看板顺序未变。`, `Deleted layout profile “${selected.name}”; the current dashboard order was not changed.`))) {
-      profileList.focus?.({ preventScroll: true });
+      (visibleLayoutProfiles().length ? profileList : profileEntries.length ? profileSearch : profileName)?.focus?.({ preventScroll: true });
     }
   }
   function deleteSelectedLayoutProfiles() {
@@ -1521,7 +1525,7 @@
     const message = text(`已删除 ${selectedNames.length} 份本机布局方案；当前看板顺序未变。`,
       `Deleted ${selectedNames.length} local layout profiles; the live dashboard order was not changed.`);
     if (!writeLayoutProfiles(next, '', message, { clearBatchSelection: true })) return false;
-    profileList.focus?.({ preventScroll: true });
+    (visibleLayoutProfiles().length ? profileList : profileEntries.length ? profileSearch : profileName)?.focus?.({ preventScroll: true });
     return true;
   }
   function percentage(part, total) {
@@ -1879,7 +1883,7 @@
     grades.forEach((grade, index) => {
       const count = data.distribution[grade], x = 20 + index * 108, height = count / maximum * 105;
       const bar = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-      bar.setAttribute('x', String(x)); bar.setAttribute('y', String(130 - height)); bar.setAttribute('width', '64'); bar.setAttribute('height', String(height)); bar.setAttribute('class', 'dashboard-v2-bar dashboard-v2-' + grade);
+      bar.setAttribute('x', String(x)); bar.setAttribute('y', String(130 - height)); bar.setAttribute('width', '64'); bar.setAttribute('height', String(height)); bar.setAttribute('class', 'panel-dashboard-v2-bar panel-dashboard-v2-' + grade);
       const title = document.createElementNS('http://www.w3.org/2000/svg', 'title'); title.textContent = label(gradeLabels[grade]) + ': ' + count; bar.appendChild(title); svg.appendChild(bar);
       const caption = document.createElementNS('http://www.w3.org/2000/svg', 'text'); caption.setAttribute('x', String(x + 32)); caption.setAttribute('y', '151'); caption.setAttribute('text-anchor', 'middle'); caption.textContent = label(gradeLabels[grade]); svg.appendChild(caption);
       const share = data.total ? percentage(count, data.total) : '—';
@@ -2291,6 +2295,17 @@
   function renderEvidence(data, filtered = false) {
     const section = create('section', undefined, 'panel-dashboard-v2-details');
     section.appendChild(create('h3', text('最近 7 个 UTC 日的测活证据', 'Probe evidence over the last 7 UTC days')));
+    if (!data.recentEvidence.samples) {
+      section.append(
+        create('p', text(
+          '所选窗口内没有有效测活样本。仅检查每节点末尾 14 条 TCP 历史，排除 DNS、UDP、平台跳过及未来记录；未知不按零失败计算。',
+          'No valid probe samples in the selected window. Checks only the last 14 TCP history entries per node, excluding DNS, UDP, platform skips and future records; missing evidence is not zero failures.'
+        ), 'panel-dashboard-v2-evidence-summary'),
+        create('p', text('最近完整 UTC 日 ', 'Latest complete UTC day ') + data.latestCompleteEvidence.day + text('：无有效样本。', ': no valid samples.'), 'panel-dashboard-v2-latest-complete'),
+        renderDashboardGroupComparison(data, filtered)
+      );
+      return section;
+    }
     section.appendChild(create('p', text(
       '每节点最多取末尾 14 条 TCP 历史；排除 DNS、UDP、平台跳过及未来记录。可按当前来源类型筛选；柱条为失败样本占比，非 SLA；今天尚未结束。',
       'Uses at most the last 14 TCP history entries per node; excludes DNS, UDP, platform skips and future records. Filter by current source category; bars show failed sample share, not SLA; today is incomplete.'
@@ -2521,6 +2536,9 @@
 
   async function copySummary() {
     if (!copyButton || dependencies.authorized?.() !== true) return false;
+    const target = copyButton, mounted = root, owner = dependencies.epoch?.(), request = ++summaryCopyRevision;
+    const current = () => request === summaryCopyRevision && root === mounted && target === copyButton && dependencies.authorized?.() === true && owner === dependencies.epoch?.();
+    const restoreFocus = document.activeElement === target;
     const data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.());
     const value = summaryText(data);
     let copied = false;
@@ -2530,14 +2548,17 @@
         copied = true;
       } else if (globalThis.document?.execCommand) {
         const area = document.createElement('textarea'); area.value = value; area.setAttribute('readonly', '');
-        area.style.position = 'fixed'; area.style.opacity = '0'; document.body?.appendChild(area); area.select();
-        copied = document.execCommand('copy'); area.remove();
+        area.style.position = 'fixed'; area.style.opacity = '0';
+        try { document.body?.appendChild(area); area.select(); copied = document.execCommand('copy'); }
+        finally { area.remove(); }
       }
     } catch { copied = false; }
+    if (!current()) return false;
     status.textContent = copied
       ? text('已复制安全摘要（不包含节点地址或订阅内容）。', 'Safe summary copied (no node addresses or subscription content).')
       : text('无法访问剪贴板；请检查浏览器权限。', 'Clipboard unavailable; check browser permissions.');
-    copyButton.focus?.({ preventScroll: true });
+    const active = document.activeElement;
+    if (restoreFocus && (active === target || !active || active === document.body || active === document.documentElement || active.isConnected === false)) target.focus?.({ preventScroll: true });
     return copied;
   }
 
@@ -2734,48 +2755,68 @@
       return false;
     }
   }
-  async function withAggregateSnapshotLock(owner, action) {
+  async function withAggregateSnapshotLock(owner, action, origin) {
     const lockManager = globalThis.navigator?.locks;
+    const epoch = dependencies.epoch?.(), generation = aggregateSnapshotGeneration;
+    const current = () => epoch === dependencies.epoch?.() && generation === aggregateSnapshotGeneration &&
+      dependencies.authorized?.() === true && owner === currentProfileOwner() && owner === aggregateSnapshotOwner;
     if (!lockManager?.request || owner !== currentProfileOwner() || owner !== aggregateSnapshotOwner) {
       aggregateSnapshotMessage = text('浏览器无法提供安全的账号快照锁；没有写入本机存档。', 'A safe account snapshot lock is unavailable; the local archive was not written.');
-      refreshAggregateSnapshotPanel();
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
     try {
       return await lockManager.request(`subhub-dashboard-aggregate-snapshots:${owner}`, { mode: 'exclusive' }, async () => {
-        if (owner !== currentProfileOwner() || owner !== aggregateSnapshotOwner || !aggregateSnapshotStorageUnchanged(owner)) {
+        if (!current()) return false;
+        if (!aggregateSnapshotStorageUnchanged(owner)) {
           aggregateSnapshotMessage ||= text('账号状态或存档已变化；请刷新后重试。', 'Account state or storage changed; refresh before trying again.');
-          refreshAggregateSnapshotPanel();
+          refreshAggregateSnapshotPanel(origin);
           return false;
         }
         return action();
       });
     } catch {
+      if (!current()) return false;
       aggregateSnapshotMessage = text('无法取得安全的本机快照锁；没有写入存档。', 'Could not acquire the safe local snapshot lock; the archive was not written.');
-      refreshAggregateSnapshotPanel();
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
   }
-  function refreshAggregateSnapshotPanel(focusAction = '') {
+  function canRestoreAggregateSnapshotFocus(origin) {
+    const active = document.activeElement;
+    return origin && document.hidden !== true && root && !root.hidden && root.isConnected !== false &&
+      !root.closest?.('[hidden], [inert], [aria-hidden="true"]') && (typeof root.getClientRects !== 'function' || root.getClientRects().length > 0) &&
+      aggregateSnapshotPanel && !aggregateSnapshotPanel.hidden && aggregateSnapshotPanel.isConnected !== false &&
+      (!active || active === origin || active === document.body || active === document.documentElement || active.isConnected === false);
+  }
+  function restoreAggregateSnapshotFocus(origin) {
+    if (!canRestoreAggregateSnapshotFocus(origin)) return;
+    const target = [origin, aggregateSnapshotSave, aggregateSnapshotClear, aggregateSnapshotPanel.children[0]].find(control =>
+      control && !control.disabled && !control.hidden && control.isConnected !== false && !control.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+      (typeof control.getClientRects !== 'function' || control.getClientRects().length > 0));
+    target?.focus?.({ preventScroll: true });
+  }
+  function refreshAggregateSnapshotPanel(origin) {
+    const restoreFocus = canRestoreAggregateSnapshotFocus(origin);
     refresh();
-    if (focusAction === 'save') aggregateSnapshotSave?.focus?.({ preventScroll: true });
-    if (focusAction === 'clear') aggregateSnapshotClear?.focus?.({ preventScroll: true });
+    if (restoreFocus) restoreAggregateSnapshotFocus(origin);
   }
   function saveAggregateDashboardSnapshot() {
     const owner = currentProfileOwner();
+    const origin = document.activeElement === aggregateSnapshotSave ? aggregateSnapshotSave : null;
     if (!owner || owner !== aggregateSnapshotOwner) {
       aggregateSnapshotMessage = text('账号状态已变化；请刷新后重试。', 'Account state changed; refresh before trying again.');
-      refreshAggregateSnapshotPanel('save');
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
-    return withAggregateSnapshotLock(owner, () => saveAggregateDashboardSnapshotLocked(owner));
+    return withAggregateSnapshotLock(owner, () => saveAggregateDashboardSnapshotLocked(owner, origin), origin);
   }
-  function saveAggregateDashboardSnapshotLocked(owner) {
+  function saveAggregateDashboardSnapshotLocked(owner, origin) {
     let data;
     try { data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.()); }
     catch {
       aggregateSnapshotMessage = text('无法读取当前面板数据；没有保存快照。', 'Current dashboard data is unavailable; no snapshot was saved.');
-      refreshAggregateSnapshotPanel('save');
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
     const filtered = Boolean(dependencies.filtered?.());
@@ -2783,18 +2824,18 @@
       aggregateSnapshotMessage = filtered
         ? text('当前节点筛选已改变统计范围；清除筛选并完整加载后才能保存。', 'A node filter changes the aggregation scope; clear filters and load complete data before saving.')
         : text('需登录并完整加载未筛选的节点与来源；超出上限或空数据不可存档。', 'Sign in and load unfiltered, complete nodes and sources; truncated or empty data cannot be archived.');
-      refreshAggregateSnapshotPanel('save');
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
     const snapshot = createAggregateSnapshot(data);
     if (!snapshot) {
       aggregateSnapshotMessage = text('汇总字段不完整或超出安全范围；没有保存快照。', 'Aggregate fields are incomplete or outside safe bounds; no snapshot was saved.');
-      refreshAggregateSnapshotPanel('save');
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
     const next = [...aggregateSnapshots, snapshot].slice(-aggregateSnapshotLimit);
     if (!persistAggregateSnapshotArchive(owner, next)) {
-      refreshAggregateSnapshotPanel('save');
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
     aggregateSnapshotClearPending = '';
@@ -2804,7 +2845,7 @@
     aggregateSnapshotMessage = text(
       `已保存第 ${next.length} / ${aggregateSnapshotLimit} 个本机汇总快照；只含白名单计数，不含节点或来源标识。`,
       `Saved local aggregate snapshot ${next.length} of ${aggregateSnapshotLimit}; allowlisted counts only, with no node or source identifiers.`);
-    refreshAggregateSnapshotPanel('save');
+    refreshAggregateSnapshotPanel(origin);
     return true;
   }
   function aggregateSnapshotSelectionSignature() {
@@ -2812,17 +2853,18 @@
   }
   function clearAggregateDashboardSnapshots() {
     const owner = currentProfileOwner();
+    const origin = document.activeElement === aggregateSnapshotClear ? aggregateSnapshotClear : null;
     if (!owner || owner !== aggregateSnapshotOwner) {
       aggregateSnapshotMessage = text('账号状态已变化；没有清除快照。', 'Account state changed; no snapshots were cleared.');
-      refreshAggregateSnapshotPanel('clear');
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
-    return withAggregateSnapshotLock(owner, () => clearAggregateDashboardSnapshotsLocked(owner));
+    return withAggregateSnapshotLock(owner, () => clearAggregateDashboardSnapshotsLocked(owner, origin), origin);
   }
-  function clearAggregateDashboardSnapshotsLocked(owner) {
+  function clearAggregateDashboardSnapshotsLocked(owner, origin) {
     if (!aggregateSnapshots.length) {
       aggregateSnapshotMessage = text('没有可清除的快照。', 'There are no snapshots to clear.');
-      refreshAggregateSnapshotPanel('clear');
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
     const signature = aggregateSnapshotSelectionSignature();
@@ -2830,21 +2872,22 @@
       aggregateSnapshotClearPending = signature;
       aggregateSnapshotMessage = text(`将清除本账号的 ${aggregateSnapshots.length} 个汇总快照；再次确认前不会更改存档。`,
         `${aggregateSnapshots.length} aggregate snapshots for this account will be cleared; storage stays unchanged until confirmed again.`);
+      const restoreFocus = canRestoreAggregateSnapshotFocus(origin);
       renderAggregateSnapshotPanel(aggregateSnapshotCurrentData, aggregateSnapshotCurrentFiltered);
-      aggregateSnapshotClear?.focus?.({ preventScroll: true });
+      if (restoreFocus) restoreAggregateSnapshotFocus(origin);
       return false;
     }
     if (signature !== aggregateSnapshotSelectionSignature() || !persistAggregateSnapshotArchive(owner, [])) {
       aggregateSnapshotClearPending = '';
       aggregateSnapshotMessage ||= text('存档已变化；未清除任何快照。', 'Storage changed; no snapshots were cleared.');
-      refreshAggregateSnapshotPanel('clear');
+      refreshAggregateSnapshotPanel(origin);
       return false;
     }
     aggregateSnapshotClearPending = '';
     aggregateSnapshotBaselineId = aggregateSnapshotTargetId = '';
     aggregateSnapshotComparisonRequested = false;
     aggregateSnapshotMessage = text('已清除本账号的汇总快照。', 'Aggregate snapshots for this account were cleared.');
-    refreshAggregateSnapshotPanel('clear');
+    refreshAggregateSnapshotPanel(origin);
     return true;
   }
   function formatAggregateSnapshotValue(value, kind) {
@@ -3027,7 +3070,10 @@
       item.append(time, create('span', formatAggregateSnapshotMetric(value, definition.unit)), delta, actions);
       aggregateSnapshotTrendList.appendChild(item);
     });
-    aggregateSnapshotTrendChart.appendChild(svg);
+    aggregateSnapshotTrendChart.appendChild(available.length ? svg : create('p', text(
+      '该指标暂无可绘制值；手动保存的未知观察仍保留在相邻列表中。',
+      'No plottable values for this metric; unknown manually saved observations remain in the adjacent list.'
+    )));
   }
   function selectAggregateSnapshotTrendPoint(id, side) {
     const owner = currentProfileOwner();
@@ -3164,7 +3210,7 @@
     if (!owner || owner !== aggregateSnapshotOwner || !aggregateSnapshotStorageUnchanged(owner)) {
       aggregateSnapshotComparisonRequested = false;
       aggregateSnapshotMessage ||= text('账号状态或存档已变化；请刷新后重新选择快照。', 'Account state or storage changed; refresh and reselect snapshots.');
-      refreshAggregateSnapshotPanel('');
+      refreshAggregateSnapshotPanel();
       return false;
     }
     if (!selectedAggregateSnapshotPair()) return false;
@@ -3181,6 +3227,7 @@
     panel.setAttribute('aria-labelledby', 'panel-dashboard-v2-aggregate-snapshots-title');
     const title = create('h3', text('本机汇总快照', 'Local aggregate snapshots'));
     title.id = 'panel-dashboard-v2-aggregate-snapshots-title';
+    title.tabIndex = -1;
     panel.append(title, create('p', text(
       `仅在明确保存时记录完整、未筛选的聚合计数；按账号保留最近 ${aggregateSnapshotLimit} 次。存档不含节点、来源、地址、订阅内容或用户标识；两次快照差异不是自动趋势、SLA 或归因。缺失指标保持未知。`,
       `Only explicitly save complete, unfiltered aggregate counts; keep the latest ${aggregateSnapshotLimit} per account. Archives omit nodes, sources, addresses, subscription content, and user identifiers. Differences are not an automatic trend, SLA, or attribution. Missing metrics stay unknown.`)));
@@ -3341,6 +3388,9 @@
   }
 
   function clear() {
+    summaryCopyRevision++;
+    profileShareRevision++;
+    aggregateSnapshotGeneration++;
     if (!root) return;
     profileFileReadToken++;
     if (keyboardReorder) cancelKeyboardReorder();

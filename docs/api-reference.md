@@ -18,9 +18,11 @@
 - `GET /api/ops/consistency-audit` 有界读取最多 100 个订阅和 5,000 个节点，关联 SLA 观测、订阅节点引用、24 小时测活、备份清单/调度器状态和最多 100 个节点的告警证据。超出库存不会静默截断；告警范围为趋势 API 选出的首批节点。只返回固定问题码、数量、修复说明和固定请求建议，不返回节点/来源标识。快照时间使用应用统一的上海本地时间解析；没有可读时间与没有快照分别报告。建议只读请求可复核数据，恢复演练建议指向合成数据 dry-run，不自动执行修复。
 - `POST /api/subs/sla/preview` 接受完整版本 1 候选 SLA 策略，在同一观测快照比较当前默认和候选门槛。按来源仅列出状态、未知原因或固定违约码发生改变的差异，不保存策略或同步来源。
 - `GET /api/nodes/pool-plan` 可选 `maxAgeMinutes`（1–43200）筛选超过测活年龄的库存，或配合更大的 `maxStaleMinutes`（不高于 43200）将结果限制在有界陈旧窗口内；`pinned=only|exclude` 只选或排除固定节点。筛选可与优先级及游标组合。缺省筛选保持原有行为；以请求时刻计算年龄边界，恰在下限仍视为新鲜，恰在陈旧上限仍符合。
+- 管理员 `GET /api/backups` 可选 `limit=1..14` 与 `before=<nextBefore>` 编码游标进行稳定 keyset 分页；默认一页 14 条，覆盖策略允许的最多 7 个活动保护点加 7 个未保护点。响应保留兼容字段 `backups`/`recoveryPoints`，并增加全库 `retained`、`limit` 和 `nextBefore`。顺序为 `created DESC,name DESC`，游标绑定最后一条的两个排序键；移除游标对应行不会阻断后续页，新增的较新恢复点需从第一页查看。每个页面的每个恢复点仍执行完整性/恢复预检，损坏项目以固定原因列出而不隐藏；未知、重复、超范围、非法游标参数返回 400。路由使用 heavy 限流并以固定动作记录管理员审计，不记录游标、备份名或摘要。
 - `POST /api/backups/restore-preview` 接受 `{ "name": "subhub-auto-20261214.json" }`，只允许选择 `/api/backups` 中的服务端备份名。端点校验备份完整性后，用正式恢复共用的业务规范化和引用合并逻辑报告脱敏影响，并返回 `contentSha256` 与 `targetSha256`：后者绑定当前会被替换的节点、订阅、令牌、设置及正在运行的健康任务。端点不写业务库、不应用可选元数据；目标投影只用于哈希，不返回原始库存字段。缺摘要、显式清空或跳过无效数据均需复核，预览也不保证后续事务可成功。
 - `POST /api/backups/restore` 接受 `{ "name": "subhub-auto-20261214.json", "confirmed": true, "expectedSha256": "<contentSha256>", "expectedTargetSha256": "<targetSha256>" }`，在数据写锁内复核预览的备份正文和目标状态；任一变化都要求重新预览，目标变化返回 409 且不写入。两项哈希都须来自 `/api/backups/restore-preview`。原始上传 `POST /api/restore` 仍是即时、明确提交的覆盖操作；可选 `?metadata=1` 在同一数据写锁内执行 D1 恢复、DO 元数据目标比对与事务提交，并且只在恢复后 D1 指纹仍相同时执行单批次补偿，避免覆盖并发目标变化。
 - `POST /api/backups/refresh` 仅接受 `{ "confirmed": true }`，在写锁内生成或刷新当天滚动快照。每日自动调度频率不变；若当天数据变更需要立即推进恢复点，可由管理员显式调用。相同内容不会写库，校验损坏的既有快照会失败关闭。
+- 管理员 `GET /api/backups/protections` 返回有界恢复点保护登记、全局 revision、每条记录 revision、保护/到期时间及绑定正文 SHA-256；活动保护必须仍指向相同、可完整校验的备份，否则返回 503。管理员 `POST /api/backups/protections` 仅接受明确确认的 `protect|release` 命令与全局/条目 `expectedStateRevision`、`expectedRevision`：保护命令另需 `expiresInDays=1..90`；新建条目的 expected revision 为 0，重新保护过期条目使用读取到的旧 revision。陈旧状态或条目、并发变更和活动保护达 7 项均返回 409。记录在 D1 中绑定精确内容摘要，状态通过触发器 revision 与单语句条件更新守卫；损坏状态或摘要漂移 fail-closed。`POST /api/backups/delete` 遇活动保护返回 409。自动清理最多保留 7 个未保护最新恢复点及全部（最多 7 个）活动保护；若当天滚动快照已保护而新内容不同，另存完整内容 SHA-256 后缀的新名字并在刷新响应中返回该名字，绝不原位覆盖保护内容。过期保护在自动清理时清除。审计只记录固定路由和 HTTP 状态，不记录备份名、摘要或期限。
 - `POST /api/backups/compare` 接受 `{ "left": "subhub-auto-20261214.json", "right": "subhub-auto-20261215.json" }`，只读校验两个服务端恢复点的正文、分块和 SHA-256，再按节点身份、订阅源、令牌、设置与可选元数据输出脱敏的增删改计数。不会返回节点标识、订阅 URL、令牌、设置值、元数据值或备份正文；两个名称必须不同且均来自有界服务端备份名。可选 `format=json|ndjson|csv` 下载同一比较报告，附 `X-Subhub-Backup-Comparison-SHA256` 与 `X-Subhub-Backup-Comparison-Bytes`；损坏、缺块、摘要不符或恢复结构无效均失败关闭，不产生写入。
 - 管理员可用 `POST /api/backups/compare/evidence/preview` 对相同的 `{left,right}` 备份名称创建只读证据计划，再通过 `POST /api/backups/compare/evidence/apply` 提交 `{left,right,action:"apply",confirmed:true,expectedRevision,expectedChainRevision,expectedChainHead,fingerprint,entry}`。应用端会重新读取并验证两个恢复点，以当前 SHA-256 和重新计算的脱敏摘要重建计划；恢复点、摘要、证据 revision 或链头变化均返回 409。旧 v1 证据状态可继续读取，原先未封链的历史明确返回 `partial/legacy_unsealed`；封链后新追加的主状态带 `chainVersion:1`，丢失链、链头或初始化标记时不会降级为 legacy。账本最多保留 128 条/96 KiB，链记录最多 128 条/32 KiB；条目正文、链记录、独立链头和初始化标记在同一 DO 事务写入。证据仅含源内容 SHA-256、字节数、完整性模式、分区聚合计数、趋势 delta 与固定异常码，不保存备份名、时间文本、节点/来源/令牌标识、设置值或正文。管理员 `GET /api/backups/compare/evidence/verify` 提供只读完整性报告：`verified` 表示保留链全部匹配，`partial` 表示存在未封链旧前缀或有界历史淘汰，`invalid` 表示正文、链记录或独立链头不匹配；报告给出固定原因码、首个错误序号、保留范围、expected/computed head 和最多 128 条 `{sequence,previousDigest,digest}` proof。管理员历史 JSON 查询与 JSON/NDJSON/CSV 下载均先验证链，无效状态返回 503；响应 `integrity` 为 `verified|partial`，`integrityReasons` 为固定原因码数组，`partial` 在存在 legacy 前缀或淘汰时为 `true`。SHA-256 链用于检测部分状态损坏或内容不一致，不是签名；可同时改写全部同存储状态的特权写入者不在其认证能力范围内。异常链状态阻止预览/追加并以 503 失败关闭。管理员 `GET /api/backups/compare/evidence?limit=50&before=<sequence>&compareSequence=<sequence>&format=json|ndjson|csv` 查询倒序分页历史、相邻趋势与指定序号比较；下载最多一页并附 `X-Subhub-Backup-Comparison-Evidence-SHA256`、`-Bytes` 与 `-Sequence`。阈值固定为变化总量至少 5 且相对上一条增长至少 1.5 倍，或两侧净字节差扩大至少 2 倍；首次零变化、旧完整性格式会分别标为 `empty_history`、`integrity_legacy`。每次应用在同一 DO 事务比较当前异常与上条证据，产生固定 `BACKUP_COMPARISON_ANOMALY`/`BACKUP_COMPARISON_RECOVERED` 码，复用渠道持久去重/抑制状态；响应仅报告路由计划，不启用外部投递。损坏或超限证据/渠道状态返回 503 且拒绝覆盖，历史淘汰通过 `partial` 明示。
 - 管理员 `GET /api/backups/compare/evidence/attestation` 在一次协调器存储快照中导出最多 128 条脱敏证据、对应链记录、锚点、独立链头和 marker；JSON 包最大 256 KiB，响应附整体字节 SHA-256、UTF-8 字节数、revision、链头、`verified|partial` 完整性和 `signed|unsigned_legacy` 认证状态。可选 Worker secret `BACKUP_COMPARISON_EVIDENCE_SIGNING_KEYS` 接受严格 JSON `{version:1,current:{id,privateKeyPkcs8,publicKeySpki},grace:[{id,publicKeySpki}]}`：私钥与 SPKI 是标准 Base64 PKCS#8/SPKI P-256 密钥，当前公私钥必须配对，最多 4 把旧公钥处于 grace；轮换时将新密钥设为 current 并把仍受信任的旧公钥保留在 grace。Worker 每次导出以 ECDSA-P256-SHA256 签名域分离的快照摘要、链头、revision、key ID 与公钥指纹；私钥只由 Worker secret 提供，不存入 Durable Object、证据状态或附件以外的持久记录。未配置 secret 时仍导出兼容旧包但明确为 `unsigned_legacy`；配置损坏/配对不符 fail-closed 返回 503。`GET /api/backups/compare/evidence/attestation/keys` 仅返回版本化公钥清单，不含私钥；清单必须通过可信渠道传递并在验签端 pin 指纹，不能仅信任同一 API 返回的清单。
@@ -41,6 +43,7 @@
 - 管理员 `GET /api/health/alert-subscriptions/audit` 按 `beforeId` 和 `limit=1..50` 倒序翻页。含首尾 `from`、`through` 限定 UTC 时间，`code`、`subscriptionId` 和 `result=matched|unmatched` 必须命中同一条分组决定才返回该次完整匹配。账本最多保留最近 128 次或 64 KiB，淘汰后标记 `partial`。损坏时查询返回 `degraded` 和空记录并拒绝覆盖。`GET /api/health/alert-subscriptions/audit/export` 接受相同筛选和 `format=json|ndjson|csv`，不接受分页参数，按 ID 升序导出所有保留命中记录，附 SHA-256、字节数和账本序号。
 - `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源支持 `equal_share`、`weighted_share`、`proportional_demand` 与 `priority_first`；权重优先策略只重排已到期且预算可承受的来源，不绕过同步间隔或写预算。管理员 `POST /api/settings` 的策略变更会记录审计事件。
 - `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
+- 管理员 `GET /api/overview/protocol-distribution` 只统计最多 5000 个 `disabled=0` 节点，返回 `{total,protocols:[{type,count,share}]}`；协议名去空白并转小写，空值归为 `unknown`，列表按数量降序、协议名升序排列，占比按 0.001 精度四舍五入。它只读节点协议类型，不返回节点标识或连接详情。
 - `GET /api/audit/export` 支持精确 `status=100..599`、`statusClass=2xx|3xx|4xx|5xx`、`method=GET|POST|ALARM`、固定动作/`actionPrefix`、结果和时间筛选；也可用 `actions`（最多 8 个审计动作）、`outcomes`（最多 3 个结果）和 `statuses`（最多 10 个 HTTP 状态）做有界 OR 集合筛选。每个集合内部取 OR，不同字段间取 AND，且集合字段不能与相同维度的精确单值字段并用；集合还会与动作前缀、方法、状态类别和其他条件取交集。空集合、未知/重复项、重复参数或越界返回 400。`idFrom`/`idThrough` 可按含首尾的审计序号收窄历史样本，并与其他筛选取交集。`failureRunMin`/`failureRunMax` 可筛选至少或至多指定数量的相邻保留 5xx 失败段，范围为 1–200；只给最大值时最小值默认为 2，最大值须不小于最小值。筛选在其他条件及分页之前按保留日志中的相邻 ID 连续失败段计算，不将失败段以外的记录拼接起来。可选 `expiring=24h` 导出按当前审计保留 TTL 将在 24 小时内到期的记录，不延长保留期。`scope=full`（默认）返回元数据、统计和记录，`scope=summary` 仅返回元数据与统计，`scope=entries` 仅返回元数据和脱敏记录，`scope=statistics` 返回不含明细的聚合行；统计默认结构不变，可用 `groupBy=action,status,outcome` 指定最多 3 个互异维度组合（`day` 可替代任一维，最多三维），例如 `groupBy=action,status,day`。对不含 `outcome` 的分组可加 `includeOutcomeRates=true`，逐组导出 success/rejected/failed 数量及百分率；该选择仅适用于 grouped statistics scope，并随续页游标绑定。JSON、NDJSON 与 CSV 均保持对应结构。元数据 `exportEvidence` 以 `integrity=verified|partial|invalid`、预期序号、保留序号范围、缺失序号区间和被拒绝的保留记录数说明证据覆盖情况；证据不完整或无效时，分页的 `partial` 也会置为 `true`。下载响应带 `X-Subhub-Audit-SHA256`（正文 UTF-8 字节的小写 SHA-256）和 `X-Subhub-Audit-Bytes`，客户端可在落盘后复核完整附件。可选 `pageSize=1..100` 返回绑定格式、序号范围、分组和筛选指纹的 base64url `cursor`，续页期间检测快照漂移、筛选变化和序列缺口；CSV 每页列宽固定。`GET /api/audit` 使用相同集合、序号范围、失败段、方法、`statusClass` 与 `actionPrefix`，先执行范围和交集筛选，再做游标分页及匹配统计。
 - 管理员 `GET /api/audit/export-templates` 查询最多 24 个持久化导出模板；`POST /api/audit/export-templates` 接受 `create|update|delete`，以 `expectedStateRevision` 保护整体状态，更新/删除还须提交模板 `expectedRevision`。旧版模板读取时历史为空且权限按 `admin` 处理。更新会保留最多 16 个不可变历史定义；`GET /api/audit/export-templates/rollback-preview?id=<id>&targetRevision=<revision>&fields=name,filters,output,access` 预览恢复哪些字段，`fields` 可省略以选择全部字段。`POST /api/audit/export-templates/rollback` 提交预览返回的 `fingerprint` 与 `confirmed:true`，再次在 DO 事务中校验后生成新修订，不能绕过模板当前状态更改。权限从 `admin` 放宽为 `authenticated-summary` 时另需 `allowAccessExpansion:true`；输出必须仍限汇总范围。预览变化返回 409，损坏状态拒绝覆盖。
 
@@ -63,6 +66,7 @@
 - 管理员 `GET /api/rate-limits/alerts` 查询限流预警配置、当前 incident 和历史完整性；默认关闭。`POST /api/rate-limits/alerts` 以 `{action:"configure",expectedRevision,config}` 乐观版本配置最多 8 条类别规则。每条规则可用利用率、全局/owner/公平阻止数和全局压力定义 warning、critical 与恢复阈值，触发条件按任一配置项匹配，恢复要求所有配置项回落，提醒间隔为 60–86400 秒；可设置 `silenceUntil` UTC 毫秒时间戳（最多静默未来 30 日），在静默截止前继续评估/记录事件但不对外发通知。每次成功配置只将静默截止发生变化的规则写入独立有界账本；配置和账本同一 DO 事务提交。管理员 `GET /api/rate-limits/alerts/silence-audit` 按规则、类别、含首尾 UTC `from`/`through` 与 `beforeId` 筛选，`limit=1..50` 倒序续页；最多保留 128 次变更，损坏状态标记 `degraded` 并隐藏记录。`GET /api/rate-limits/alerts/silence-audit/report` 按规则/类别与 UTC 时间聚合日报或周报，汇总开始、延长、结束次数和申请静默时长；`granularity=day|week` 默认日桶。可用 `format=json|ndjson|csv` 导出 manifest 与分组，附件返回 SHA-256 和 UTF-8 字节数（此摘要不是 HMAC 签名）。配置更新会评估尚未消费的既有快照；关闭期间仍推进报表检查点。每次确认捕获快照会在同一 DO 事务评估新样本，并与快照一并持久化 incident 与 `opened|escalated|reminder|recovered` 历史；事件额外记录实际发送或静默状态。管理员 `GET /api/rate-limits/alerts/history` 支持 `ruleId`、`category`、`kind`、含首尾 UTC `from`/`through`、`beforeId` 与 `limit=1..50`；历史最多保留 256 条，损坏状态或报表序列缺口不会被当作成功评估。`GET /api/rate-limits/alerts/escalations/report` 支持可选 `ruleId`、`category` 与含首尾 UTC `from`/`through`，汇总开立、升级、提醒、恢复数及可配对事件的升级/恢复时长，并标明历史截断覆盖。
 - 管理员 `GET/POST /api/rate-limits/alerts/report-subscriptions` 管理最多 8 个每日或每周 UTC 升级报表订阅，使用全局 `expectedStateRevision` 和条目 `expectedRevision` 乐观并发；`subscribe`、`update`、`unsubscribe` 均验证固定策略字段。DO Alarm 到期后生成上个完整日或周的快照报告，持久保留每订阅最近 12 期及迟到跳过周期数，重启后可续行；结果仅保存在协调器 inbox，不发送邮件或 Webhook。投递审计状态 v3 兼容读取 v1/v2，固定记录成功批次、计划周期、生成/跳过数、分组、覆盖范围及汇总计数，最多保留 128 次；管理员 `GET /api/rate-limits/alerts/report-subscriptions/delivery-audit` 支持 `subscriptionId`、`groupId`、含首尾 UTC `from`/`through`、`beforeId` 与 `limit=1..50`，可分页查询或用 `format=json|ndjson|csv` 下载签名附件。订阅列表支持 `?groupId=<id>`；`update-many` 先完整校验最多 8 个条目及其 revision，再一次提交。管理员 `GET/POST /api/rate-limits/alerts/report-subscriptions/retry-policy` 查询/更新指数退避策略；每次失败、恢复和耗尽均持久化，超过最大次数后停止自动尝试。`{action:"retry-now",expectedRevision}` 仅在存在失败或耗尽任务时复位退避，由订阅调度重试已到期工作；没有到期工作时不会制造即时循环。损坏状态拒绝更新，版本冲突返回 409。
 - `GET /api/audit/filter-presets` 查询协调器持久化的最多 24 个审计筛选预设及损坏降级标记；可组合 `q`（ID/名称不区分大小写子串）、`action`、受审计动作白名单约束的 `actionPrefix`、`outcome`、`status`、`statusClass` 与 `lookbackDays` 做交集筛选。`action` 与 `actionPrefix`、`status` 与 `statusClass` 可组合，但必须彼此一致。管理员 `POST /api/audit/filter-presets` 以 `create|update|delete` 管理预设，提交全局 `expectedStateRevision`，更新/删除还需提交当前预设 `expectedRevision`。预设只存固定审计动作/前缀、结果、HTTP 状态/类别与 1–7 日相对窗口，不保存审计正文；旧预设状态及 v1 导入/分享包缺少新筛选字段时规范化为空值，不丢失版本。状态及版本校验通过同一 DO 存储事务提交，版本冲突返回 409，损坏状态拒绝覆盖。`GET /api/audit` 和 `/api/audit/export` 支持最多 24 个唯一、可重复的 `presetId=<id>`：筛选字段按 AND 交集应用，同一前缀取更具体的兼容值、冲突条件返回 400，多相对窗口采用最窄窗口；显式 `since` 的冲突保护保持不变。管理员变更操作会进入既有管理员审计日志。
+- 管理员 `GET /api/audit/coverage` 返回版本化审计覆盖矩阵（仅固定动作、HTTP 方法、读/变更类别和记录保证，不含请求参数、正文、账号或凭据）。矩阵列出所有会写入管理员审计日志的固定路由，并声明成功/失败状态均记录、`/api` 与 `/api/v1` 别名共享规范动作、限流拒绝可被记录以及当前有界留存上限。查询不接受参数，非管理员返回 401/403；该端点本身只读，不写入审计日志。
 - 管理员 `GET /api/audit/filter-presets/history?id=<id>` 查询单个预设保留的有界修订快照和当前状态版本；历史不包含审计正文。`POST /api/audit/filter-presets/restore` 接受 `{action:"restore",id,expectedStateRevision,expectedRevision,targetStateRevision}`，将选定历史快照恢复为新修订；恢复不存在的预设时 `expectedRevision` 必须为 `null`。全局/条目版本不匹配返回 409，历史不可用或损坏时拒绝覆盖。
 - `GET /api/audit/filter-presets/statistics` 逐预设实际应用当前固定筛选和相对时间窗到保留审计记录，返回匹配数量、HTTP 状态/结果分布、实际统计窗口及最近匹配的脱敏动作元数据。可组合 `q`、`minMatchingEntries`、`minSuccessEntries`、`minRejectedEntries`、`minFailedEntries`、`outcome`、`statusClass`、`status=100..599` 筛选预设；三个结果类别阈值分别对成功、拒绝和失败记录数做 AND 下限筛选，均为 0–999 整数。`minStatusEntries=1..200` 需同时指定 `status`，仅保留在该统计窗口内至少出现指定次数的预设；精确状态若与 `statusClass` 冲突则拒绝。所有条件取交集，新增条件只在显式传入时回显于 `filters`。`since`/`until` 提供含首尾的 UTC 毫秒 ISO 时间边界，并与各预设时间窗取交集。显式 `format=json|ndjson|csv` 下载同一结果（NDJSON 首行为元数据，后续逐预设一行），附 SHA-256/字节数。不会把统计持久化或更改预设 revision。
 - `GET /api/audit/filter-presets/shares` 返回限时、限次的预设分享管理快照 `{stateRevision,degraded,expired,historyPartial,shares}`；条目仅含分享编号、时间、使用次数、撤销状态、包内预设数及条目 revision，不返回令牌或预设包。支持 `q`（分享 ID 十六进制前缀）、`status=active|revoked|exhausted`、`minRemainingUses`、`expiresWithinMinutes`、`createdFrom`/`createdThrough` 含首尾创建时间、`usedCountMin`/`usedCountMax` 使用次数范围、`lastAction=created|redeemed|revoked|updated` 和 `lastActivityFrom`/`lastActivityThrough` 含首尾最后活动时间，所有条件取交集；最后动作时间相同或相关历史已被截断时无法确认最后动作，匹配请求 fail-closed 并通过 `historyPartial` 标记事件历史不完整；过期分享从条目列表省略但以 `expired` 计数提示。管理员 `POST /api/audit/filter-presets/shares` 创建分享，仅在创建响应返回一次明文令牌和新 `stateRevision`。`POST /api/audit/filter-presets/shares/update` 可用 `{action:"update",expectedStateRevision,expectedRevision,shareId,expiresAt?,maxUses?}` 更新有效分享的截止时间或使用上限，至少指定一项；`expiresAt` 为 Unix 毫秒且不超过创建后七天，`maxUses` 不小于已兑换数。双 revision 冲突返回 409；过期、撤销、耗尽或无变化的分享不能更新。状态及 `updated` 生命周期事件通过同一 DO transaction 保存，响应仅返回脱敏视图。`POST /api/audit/filter-presets/shares/revoke` 可执行单项撤销，或提交 `{action:"revoke-many",expectedStateRevision,confirmed:true,shares:[{shareId,expectedRevision}]}` 批量撤销；批量命令限制 1–32 项、编号唯一且必须确认，所有状态/条目 revision 和目标都先校验，再在一个 DO transaction 中更新。任一目标缺失、过期或版本冲突会整批拒绝，不会部分撤销；重复提交需使用新快照 revision，所有目标已撤销时返回无变更结果。创建、兑换和撤销响应提供当前 `stateRevision`，方便后续乐观并发。`POST /api/audit/filter-presets/shares/redeem` 以令牌原子兑换可移植预设包并递增使用次数。令牌只存 SHA-256，兑换过期、撤销、耗尽或重复请求均拒绝；分享状态与生命周期审计在同一 Durable Object 事务中提交。
@@ -270,6 +274,7 @@
 | POST | /api/ops/capacity-alerts | admin | 处置 D1 容量告警、应用软预算建议或撤销处置 |
 | GET | /api/ops/capacity-alerts/idempotency/cleanup | admin | 查询幂等清理、策略效果、分享模板和报告 |
 | POST | /api/ops/capacity-alerts/idempotency/cleanup | admin | 管理清理策略和限时对比模板分享 |
+| GET | /api/overview/protocol-distribution | admin | 启用节点的协议分布计数与占比 |
 | GET | /api/panel/status | public | 初始化状态 |
 | GET | /api/me | public | 当前会话，无会话 401 |
 | POST | /api/setup | public | 初始化管理员 |
@@ -293,6 +298,7 @@
 | POST | /api/users/wipe | admin | 固定 409，禁止关闭登录保护 |
 | GET | /api/subscription-requests | admin | 订阅申请列表 |
 | POST | /api/subscription-requests/review | admin | 审批或停用个人订阅 |
+| GET | /api/subscription-requests/history | admin | 分页查询或导出个人订阅授权生命周期账本 |
 | GET | /api/security/summary | admin | 安全汇总 |
 | POST | /api/security/revoke-sessions | admin | 撤销账号会话 |
 | GET | /api/summary | admin | 库存/流量/运行汇总 |
@@ -306,6 +312,7 @@
 | POST | /api/health/probe-fairness/emergency-recovery/review | admin | 更新复盘标签、配置灵敏度或回滚自动校准 |
 | GET | /api/health/budget | admin | 测活排队及执行保守预算模型 |
 | GET | /api/audit | admin | 有界脱敏审计记录 |
+| GET | /api/audit/coverage | admin | 查询固定管理员审计覆盖矩阵 |
 | GET | /api/audit/retention-policy | admin | 查看审计保留 TTL 或预览裁剪影响 |
 | POST | /api/audit/retention-policy | admin | 确认应用版本保护的审计留存策略 |
 | GET | /api/audit/retention-policy/audit | admin | 分页查询策略变更审计账本 |
@@ -398,9 +405,15 @@
 | GET | /api/subs/labels | admin | 来源分组/标签 |
 | POST | /api/subs/labels | admin | 更新 DO 来源元数据 |
 | POST | /api/subs/preflight | admin | 手动正文预检 |
+| POST | /api/subs/sync/preview | admin | 预览已保存来源同步差异 |
 | POST | /api/subs/sync | admin | 正文/受开关保护的远程同步 |
+| GET | /api/subs/sync/history | admin | 查询普通与分片同步尝试历史 |
+| GET | /api/subs/sync/history/export | admin | 导出脱敏订阅同步尝试历史 |
 | GET | /api/subs/changes | admin | 查询协调器保留的来源正文变更通知 |
 | GET | /api/subs/sync/staged | admin | 分片正文同步状态 |
+| GET | /api/subs/sync/staged/history | admin | 查询脱敏分片同步终态历史 |
+| GET | /api/subs/sync/staged/history/export | admin | 导出脱敏分片同步终态历史 |
+| POST | /api/subs/sync/circuit/repair | admin | 预览或确认修复损坏的同步熔断状态 |
 | POST | /api/subs/sync/staged | admin | 创建分片正文同步任务 |
 | POST | /api/subs/sync/staged/cancel | admin | 取消分片正文同步 |
 | POST | /api/subs/update | admin | 更新来源名称/URL |
@@ -409,6 +422,7 @@
 | GET | /api/subs/export | admin | 来源筛选导出 |
 | POST | /api/subscriptions/signed-link | admin | 签发可选到期包装 |
 | POST | /api/subscriptions/signed-link/revoke | admin | 撤销包装 nonce |
+| POST | /api/subscriptions/signed-link/revoke-token | admin | 预览并批量撤销令牌的签名包装 |
 | GET | /api/settings | admin | 设置与密钥是否已配置标记 |
 | POST | /api/settings | admin | 校验并保存设置 |
 | GET | /api/distribution/order | admin | 地区/运营商排序策略 |
@@ -426,7 +440,9 @@
 | GET | /api/export/links | admin | plain/Base64 分享链接 |
 | GET | /api/backup | admin | 当前完整业务备份，敏感 |
 | POST | /api/restore | admin | 恢复业务数据 |
-| GET | /api/backups | admin | 自动备份元数据 |
+| GET | /api/backups | admin | 分页查询并预检恢复点 |
+| GET | /api/backups/protections | admin | 查询绑定内容摘要的到期恢复点保护 |
+| POST | /api/backups/protections | admin | 明确确认保护或释放恢复点 |
 | GET | /api/backups/download | admin | 完整性校验后下载 |
 | POST | /api/backups/compare | admin | 两个恢复点的脱敏差异预览或下载 |
 | POST | /api/backups/compare/evidence/preview | admin | 预览重新校验的脱敏比较证据追加计划 |
@@ -449,7 +465,31 @@
 
 ## 同步变更通知
 
-`POST /api/subs/sync` 接受新正文后返回 `change.counts` 和 `change.delta`。新增、删除、重命名、原样保留、关联已有节点、仅解除关联分别为 `added`、`removed`、`renamed`、`retained`、`linked`、`unlinked`。每类最多返回 100 个节点 ID，`truncated` 表示省略个数。相同指纹且配置相同的重复项采用首个名称，`conflicts` 给出从 1 开始的选中和忽略位置，最多 100 对。配置冲突时整批拒绝。已有手工节点和共享节点仍受合并策略保护。
+## 签名订阅链接
+
+管理员 `POST /api/subscriptions/signed-link/revoke-token` 接受两阶段 `{action:"preview",token}` 与 `{action:"apply",token,confirmed:true,expectedRevision,expectedCount}`。预览返回所选 bearer token 对应的活动签名包装数、固定格式分布、最近到期边界及状态 revision，不回显 token、nonce 或 token 摘要；应用只撤销预览时匹配的注册包装。全局 revision 或匹配数量变化（包括新签发/撤销及链接到期）返回 409 并带最新预览，不作部分变更。状态容量最多 1024 条；持久状态只保存 nonce、签发/到期时间、格式和 bearer token 的 SHA-256 摘要，不保存原 token。旧 v1 nonce/expiry 状态继续可验证，但因没有历史 token 关联而标为不可归属，不会被错误匹配或批量撤销。损坏或超限状态返回 503 且不覆盖；请求正文不进入管理员审计，操作按 recovery 类限流。详见 [signed-subscriptions.md](signed-subscriptions.md)。
+
+## 个人订阅授权生命周期
+
+管理员 `GET /api/subscription-requests/history?userId=<id>&event=requested|reapplied|approved|rejected|disabled|rotated&beforeRevision=<n>&limit=50&format=json|ndjson|csv` 读取或导出个人订阅授权变化。所有筛选均可选；重复、未知或非法参数返回 400，`limit` 范围为 1–100，缺省 50。事件 revision 是全局递增且不可重用的游标，按 revision 倒序返回；`beforeRevision` 必须是上一页返回且命中当前筛选的 revision，否则返回 409。JSON 响应含 `version/scope/generatedAt/sequence/partial/coverage/total/filters/entries/nextBeforeRevision`；NDJSON 首行是 `type=summary`，后续为 `type=event`；CSV 使用 UTF-8、CRLF 和固定列。响应附 `X-Subhub-Subscription-Access-History-SHA256`、`-Bytes`、`-Sequence` 与 `-Partial`。API 默认重型请求限流，`/api` 与 `/api/v1` 共用配额，限流响应带 `Retry-After`。
+
+账本最多保留 256 个成功的申请、重申、批准、拒绝、停用和链接轮换事件，序列化状态硬限为 128 KiB；淘汰旧前缀后 `partial=true`，`coverage=since_ledger_migration` 说明旧表时期无法还原的变化不在账本内。记录只包含 revision、用户/操作者 opaque ID、固定事件码、前后状态、角色和时间，不含申请/审核说明、订阅 token、用户名或个人订阅正文。每条事件以 schema version 1 持久化；读取会检查容量、revision 连续性、尾序号及事件转移约束。损坏或超限账本返回 503，不会被读、写或清理操作覆盖。请求/重申、审核状态变更和链接轮换仅在底层条件更新实际成功时与账本行在同一 D1 batch 原子提交；重复申请、幂等重复批准和旧 token 冲突不会伪造事件。管理员历史请求自身进入固定动作审计，参数与导出正文不写入 API 审计。
+
+分片同步任务以版本化持久状态保留，新任务在接收时固定正文哈希，解析页和指纹检查点在继续处理与最终提交前复核。读取到损坏任务头时，状态、入队和取消接口返回 `503`；后台若发现正文分片或检查点与其摘要不符，会保留原任务并中止该步，不发布任何部分节点。现存 v1 任务可继续处理；新任务使用 v2 完整性字段。
+
+`GET /api/subs/sync/staged/history?limit=20&beforeId=<job-id>&sourceId=<source-id>` 按终态写入顺序倒序分页，`limit` 为 1–32，默认 20；`sourceId` 可选且只接受来源 ID 字符集，筛选后再应用 `beforeId` 排他游标，游标不属于筛选来源或已被淘汰时返回 409。未带 `sourceId` 的旧请求形状保持兼容。最近 32 条完成、失败、取消或过期任务以版本化摘要保留；淘汰旧记录后 `partial` 为 `true`。摘要仅含任务/来源 ID、终态、时间、已处理/总数、固定失败码和结果计数，不含正文、节点、订阅 URL、流量头或凭证。缺失历史状态表示空历史；历史结构损坏时返回 503，不会在查询或新任务入队时覆盖。
+
+`GET /api/subs/sync/staged/history/export?format=json|ndjson|csv&limit=32&beforeId=<job-id>&sourceId=<source-id>` 导出同一筛选和游标语义的脱敏历史页，默认 `format=json`、`limit=20`。JSON 含 `version/scope/generatedAt/partial/total/filters/entries/nextBeforeId`；NDJSON 首行为 `type=summary`，后续为 `type=history`；CSV 使用 UTF-8、CRLF 和固定列。导出最多 32 条、最多 128 KiB；端点受 recovery 类 60 秒固定窗口限制，每个管理员 30 次、全局 120 次。`/api` 与 `/api/v1` 别名共享配额，限流响应带 `Retry-After`。响应附 `X-Subhub-Staged-Sync-History-SHA256`、`X-Subhub-Staged-Sync-History-Bytes`、`X-Subhub-Staged-Sync-History-Partial` 和 `X-Subhub-Staged-Sync-History-Total`，只读不改变任务或历史。管理员请求将固定动作 `GET /api/subs/sync/staged/history/export` 与 HTTP 状态写入审计；包括 admission 阶段的 429，但不记录查询参数、导出正文或密钥。所有格式仅含固定终态摘要，不含正文、节点、订阅 URL、流量头、密钥或检查点哈希；损坏状态返回 503，失效游标返回 409。
+
+普通与自动来源同步（包括分片任务最终提交）另由 `GET /api/subs/sync/history?sourceId=<source-id>&outcome=changed|unchanged|parse_failed|fetch_failed|quota_limited|sync_failed&from=<UTC-ms>&through=<UTC-ms>&beforeId=<sequence>&limit=32` 记录每次已完成尝试；`sourceId`、`outcome`、时间筛选和游标均可选，`limit` 为 1–64，默认 32。记录追加时序号单调递增，按序号倒序返回；游标必须仍在当前筛选匹配集内，否则返回 409。状态最多保留 256 条/96 KiB，超出后淘汰最旧前缀并标为 `partial`。JSON 字段为 `version/scope/generatedAt/sequence/partial/coverage/total/filters/entries/nextBeforeId`，事件仅含序号、opaque 来源 ID、固定结果码、UTC 毫秒时间及可选的固定变更计数。旧累计观测在本账本启用前无法还原，`coverage=legacy_observations_not_reconstructed` 会持续明确该缺口；否则为 `since_history_enabled`。历史与累计来源统计分开保存，删源不清除此历史。损坏或超限状态返回 503，并保留原值且阻止后续覆盖。
+
+`GET /api/subs/sync/history/export?format=json|ndjson|csv` 使用同一查询参数和投影；NDJSON 首行 `type=summary`，后续为 `type=sync`，CSV 为 UTF-8/CRLF 固定列且防表格公式注入。导出最多 64 项/96 KiB，响应附 `X-Subhub-Source-Sync-History-SHA256`、`-Bytes`、`-Partial`、`-Total`。导出采用 recovery 类 60 秒固定窗口限流（每管理员 30 次、全局 120 次），两个 API 版本别名共用配额；固定审计只保存动作与状态，包含 admission 429，不记录游标、过滤值或导出内容。事件不含来源 URL、订阅正文、节点详情、流量头、令牌、密码或错误文本。
+
+管理员 `POST /api/subs/sync/preview` 接受 `{ "id":"source-id", "value":"<subscription body>", "subscription_userinfo":"<optional header>" }`，不访问来源 URL、不改变订阅/节点业务状态，使用正式同步相同的解析、预检、共享关系、节点合并策略与容量规划返回 `scope=saved_subscription_sync_preview`；固定管理员审计和限流准入元数据仍可能写入协调器。响应 `action` 为 `apply|unchanged|retain-last-good`，`expectedFingerprint` 是固定 64 位小写 SHA-256，不是签名或授权令牌；`action=apply` 时绑定来源状态、输入正文/流量头摘要、节点库存/关联及有效同步策略，两个 no-op action 绑定输入及来源/预检状态。`summary` 精确给出新增、删除、重命名、保留、关联、解除关联、跳过和名称冲突计数；同名身份冲突仅用稳定位置和原因码说明。各差异列表含 `total/items/truncated`，每类最多 100 项；最多 5,000 个节点和 100 个来源，每份来源关联不超过 128 KiB。投影可返回节点 ID/名称/类型以及更名前后名称，不返回来源 URL、正文、节点连接详情、凭据或原始流量头。`preflight` 仅返回固定决策/原因码和计数；空/损坏来源关联或超过库存上限 fail-closed。
+
+`POST /api/subs/sync` 保持旧 `{id}` 远程同步与 `{id,value,subscription_userinfo?}` 手动同步形状。手动同步可附加 `expectedFingerprint`；服务端在数据写锁内重算与预览相同的状态指纹，若来源、输入、节点库存/共享关联或同步策略有任何相关变化，返回 409 且不写入业务数据。省略它仍按旧兼容语义同步；该字段只用于并发/陈旧预览保护，不证明客户端确实展示过预览。新正文成功同步后返回 `change.counts` 和 `change.delta`。新增、删除、重命名、原样保留、关联已有节点、仅解除关联分别为 `added`、`removed`、`renamed`、`retained`、`linked`、`unlinked`；每类最多返回 100 个节点 ID，`truncated` 表示省略个数。相同指纹且配置相同的重复项采用首个名称，`conflicts` 给出从 1 开始的选中和忽略位置，最多 100 对。配置冲突时整批拒绝。已有手工节点和共享节点仍受合并策略保护。预览和同步均使用来源变更的持久 20 次/60 秒准入及 heavy API 限流；预览拒绝未知字段/查询参数。
+
+管理员 `POST /api/subs/sync/circuit/repair` 接受 `{ "action":"preview", "sourceId":"source-id" }`，查询续抓同步的来源熔断状态。熔断记录只有版本、失败次数、冷却/探测时间及固定探测结果；损坏时预览仅返回 `state:"corrupt"` 和绑定来源编号及状态序列化的 SHA-256，不返回原始持久值。显式应用须提交 `{ "action":"apply", "sourceId":"source-id", "confirmed":true, "expectedStateSha256":"<preview hash>" }`。应用在同一协调器串行队列中重新比对摘要，仅将仍然损坏且未变化的记录重置为关闭；状态缺失、已自行恢复或预览过期均返回 409。`fetching` 阶段遇到无效/超字段熔断记录时，在任何网络请求或检查点更改前终止当前调度步并保留记录；已有 `committing` 阶段可从已校验的持久分片完成提交，因为不会再请求上游。熔断记录不会在普通请求中自动修复。续抓接受的首个 `Content-Range` 总长度会固定到检查点，后续 206 必须同时保持相同总长度、偏移和表示验证器；即使 ETag/Last-Modified 被上游复用，长度变化也会拒绝整条续抓并清除断点，不修改已发布来源节点。端点只对已存在来源开放，尝试以固定动作和 HTTP 状态写入管理员审计，并使用 recovery 限流。
 
 `GET /api/subs/changes` 按新到旧返回最近 100 条站内通知。可选 `sourceId` 只筛选已保留的通知。直接、定时、续抓和分片同步共用提交逻辑，仅在新正文成功写入后记录时间、来源 ID、差异计数和名称冲突数。仅空白变化也可能产生通知。哈希命中、预检保留或提交失败不发通知。删除来源同步清除其记录。变更计数和业务提交写入同一 D1 outbox，协调器按投递编号依次处理，持久化站内通知和游标后再写 D1 回执。重启从持久游标续投。`GET /api/subs/changes/delivery` 返回每个来源待投递、失败和最近回执的脱敏状态，不触发外发请求。
 
@@ -622,7 +662,7 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 
 ## 路由表外的入口
 
-`GET /healthz` 在 Worker 层处理，无面板登录且不访问 D1/DO。`GET /sub/<token>` 是 bearer 授权入口，不依赖面板 Cookie；个人密钥必须仍被批准且账号角色为普通用户。签名参数存在时还须验签、未过期且 DO nonce 有效。删掉签名参数仍可使用兼容的 bearer URL；彻底撤销要停用或轮换原密钥。非 GET 订阅请求为 405。
+`GET /healthz` 在 Worker 层处理，无面板登录且不访问 D1/DO。`GET /sub/<token>` 是 bearer 授权入口，不依赖面板 Cookie；个人密钥必须仍被批准且账号角色为普通用户。签名参数存在时还须验签、未过期且 DO nonce 有效。成功导出响应设置 `profile-title`（固定订阅标题，线上值为 UTF-8 字节），并在最多 500 个来源中存在正 `total` 配额时设置 `subscription-userinfo`；只聚合计数完整且为安全非负整数的正配额来源，负数、缺失或非法计数的来源会被忽略（不会按零修正），过期时间取最早正值；聚合后的计数若超出安全整数范围则省略该头。没有正配额时省略 `subscription-userinfo`。304 保留这两个表示头（配额头仅在有数据时出现）。删掉签名参数仍可使用兼容的 bearer URL；彻底撤销要停用或轮换原密钥。非 GET 订阅请求为 405。
 
 不存在的 API 路径返回 404，已知路径错误方法返回 405。未知路径在鉴权前识别，不能依赖 401 判断接口是否存在。出站策略仍关闭；本文不执行迁移、部署或启用远程抓取。
 

@@ -9,6 +9,7 @@ import { auditRetentionStatus, DEFAULT_AUDIT_RETENTION_POLICY, previewAuditReten
 import { appendAuditRetentionHistory, exportAuditRetentionHistory, parseAuditRetentionHistoryExportQuery,
   queryAuditRetentionHistory } from '../src/audit-retention-history.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
+import { PublicError } from '../src/util.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -46,6 +47,42 @@ function fixture(role: 'admin' | 'user') {
   }), env);
   return { env, events, request, read, failAudit: () => { failAudit = true; } };
 }
+
+test('audit coverage endpoint is administrator-only, fixed and read-only', async () => {
+  const admin = fixture('admin');
+  assert.equal((await admin.read('/api/audit/coverage', false)).status, 401);
+  assert.equal((await fixture('user').read('/api/audit/coverage')).status, 403);
+  const response = await admin.read('/api/v1/audit/coverage');
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.scope, 'admin_audit_action_coverage');
+  assert.equal(body.version, 1);
+  assert.equal(body.totalActions, body.actions.length);
+  assert.ok(body.actions.some((entry: any) => entry.action === 'POST /api/audit/filter-presets/restore'));
+  assert.equal(body.guarantees.queryAndRequestBodyExcluded, true);
+  assert.doesNotMatch(JSON.stringify(body), /PRIVATE/);
+  assert.deepEqual(admin.events, []);
+  assert.equal((await admin.read('/api/audit/coverage?secret=PRIVATE')).status, 400);
+  assert.deepEqual(admin.events, []);
+});
+
+test('new administrator mutation actions record success, validation, conflict, unavailable and rate-limit outcomes only', async () => {
+  const admin = fixture('admin');
+  const action = 'POST /api/rate-limits/alerts/report-subscriptions';
+  const cloud = admin.env.CLOUD as any;
+  cloud.updateRateLimitAlertReportSubscriptions = async () => ({ version: 1, revision: 2 });
+  assert.equal((await admin.request('/api/rate-limits/alerts/report-subscriptions', { action: 'update' })).status, 200);
+  assert.equal((await admin.request('/api/rate-limits/alerts/report-subscriptions?secret=PRIVATE', {})).status, 400);
+  delete cloud.updateRateLimitAlertReportSubscriptions;
+  assert.equal((await admin.request('/api/rate-limits/alerts/report-subscriptions', {})).status, 503);
+  cloud.updateRateLimitAlertReportSubscriptions = async () => { throw new PublicError('版本冲突'); };
+  assert.equal((await admin.request('/api/rate-limits/alerts/report-subscriptions', {})).status, 409);
+  cloud.admitApiRequest = () => 7;
+  const limited = await admin.request('/api/rate-limits/alerts/report-subscriptions', { action: 'update' });
+  assert.equal(limited.status, 429);
+  assert.deepEqual(admin.events, [200, 400, 503, 409, 429].map(status => ({ action, status })));
+  assert.doesNotMatch(JSON.stringify(admin.events), /PRIVATE|secret|update/);
+});
 
 test('audit query exposes inclusive since and matching counts only to administrators without recording reads', async () => {
   const view = fixture('admin');

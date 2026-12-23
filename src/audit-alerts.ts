@@ -107,7 +107,8 @@ export function normalizeAuditAlertSuppression(input: unknown, nowMs = Date.now(
   if (rawRules && typeof rawRules === 'object' && !Array.isArray(rawRules)) {
     for (const [id, until] of Object.entries(rawRules as Record<string, unknown>).slice(0, AUDIT_ALERT_LIMITS.maxActionRules)) {
       if (actionRuleId.test(id) && (!ruleIds || ruleIds.includes(id)) && integer(until) && until > nowMs &&
-          until <= nowMs + AUDIT_ALERT_LIMITS.maxSuppressMs) state.actionRules[id] = until;
+          until <= nowMs + AUDIT_ALERT_LIMITS.maxSuppressMs) Object.defineProperty(state.actionRules, id,
+            { value: until, enumerable: true, writable: true, configurable: true });
     }
   }
   return state;
@@ -146,7 +147,8 @@ export function evaluateAuditAlerts(logInput: unknown, policyInput: unknown = DE
     if (count < rule.threshold || suppressedUntil > nowMs) continue;
     alerts.push({ code: 'ACTION_FAILURE_THRESHOLD', severity: rule.severity, ruleId: rule.id,
       action: rule.action, outcome: rule.outcome, count, threshold: rule.threshold, windowMs: rule.windowMs });
-    if (policy.suppressMs > 0) suppression.actionRules[rule.id] = nowMs + policy.suppressMs;
+    if (policy.suppressMs > 0) Object.defineProperty(suppression.actionRules, rule.id,
+      { value: nowMs + policy.suppressMs, enumerable: true, writable: true, configurable: true });
   }
   let trendAssessment: Record<string, unknown> | null = null;
   if (policy.trendWindowMs > 0) {

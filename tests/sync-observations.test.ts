@@ -64,6 +64,20 @@ test('epoch zero remains a valid observed-since timestamp and source deletion fo
   assert.equal(Object.hasOwn(state.sources, '__proto__'), false);
 });
 
+test('source counters saturate at the safe integer ceiling and reject clock rollback events', () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const state = normalizeSyncObservations({ sources: { source: {
+    attempts: max, successes: max, lastHashHit: max, lastSyncAt: 2_000, lastAttemptAt: 2_000,
+    lastHashHitAt: 2_000, observedSince: 1_000, lastError: null,
+  } } }, 2_000);
+  const saturated = recordSourceSync(state, 'source', 'unchanged', 2_000);
+  assert.deepEqual(sourceSyncObservation(saturated, 'source'), {
+    attempts: max, successes: max, lastHashHit: max, lastSyncAt: 2_000, lastAttemptAt: 2_000,
+    lastHashHitAt: 2_000, observedSince: 1_000, lastError: null,
+  });
+  assert.deepEqual(recordSourceSync(saturated, 'source', 'fetch_failed', 1_000), saturated);
+});
+
 test('redrive budgets normalize per UTC day, bound source entries, and preserve circuit cooldowns', () => {
   const now = Date.parse('2026-12-15T12:00:00Z');
   const input = { redriveBudget: {

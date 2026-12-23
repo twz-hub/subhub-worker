@@ -27,7 +27,7 @@ test('verify authenticates v01 without creating plaintext or changing input', co
   assert.deepEqual(parseArchiveArgs(['verify', '--input', view.input]), { operation: 'verify', input: view.input });
   assert.deepEqual(archiveBackup({ operation: 'verify', input: view.input, password }),
     { operation: 'verify', format: 'SUBHUB01', inputBytes: view.archive.length, verified: true });
-  assert.deepEqual(readdirSync(view.directory), ['original.subhub']);
+  assert.deepEqual(readdirSync(view.directory).sort(), ['original.subhub']);
   assert.deepEqual(readFileSync(view.input), view.archive);
   assert.throws(() => archiveBackup({ operation: 'verify', input: view.input, password: newPassword }), /authentication/);
   assert.throws(() => parseArchiveArgs(['verify', '--input', view.input, '--output', view.output]), /Usage/);
@@ -50,7 +50,7 @@ function checkLegacyExtraction(context, text) {
     assert.throws(() => archiveBackup({ input, password, ...options }), error =>
       /backup JSON/.test(error.message) && !error.message.includes('PRIVATE_VALUE'));
   }
-  assert.deepEqual(readdirSync(directory), ['legacy.subhub']);
+  assert.deepEqual(readdirSync(directory).sort(), ['legacy.subhub']);
   archiveBackup({ operation: 'decrypt', input, output, password });
   assert.deepEqual(readFileSync(output), original);
   assert.deepEqual(readFileSync(input), archive);
@@ -85,11 +85,11 @@ test('rekey validates both passwords and failed authentication leaves no output 
   for (const entry of [{ password: newPassword, newPassword: password }, { password, newPassword: 'short' },
     { password, newPassword: 'x'.repeat(4097) }, { password, newPassword: password }]) {
     assert.throws(() => archiveBackup({ operation: 'rekey', ...view, ...entry }));
-    assert.deepEqual(readdirSync(view.directory), ['original.subhub']);
+    assert.deepEqual(readdirSync(view.directory).sort(), ['original.subhub']);
   }
   assert.throws(() => archiveBackup({ operation: 'rekey', ...view, password, newPassword,
     output: join(view.directory, 'missing', 'rotated.subhub') }), /complete output/);
-  assert.deepEqual(readdirSync(view.directory), ['original.subhub']);
+  assert.deepEqual(readdirSync(view.directory).sort(), ['original.subhub']);
 });
 
 test('verify and rekey CLI emit only metadata and receive passwords through environment', context => {

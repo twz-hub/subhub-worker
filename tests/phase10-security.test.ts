@@ -42,8 +42,8 @@ test('incremental manifest rejects oversized or deeply nested node fields withou
   const node: any = { id: 'node-a', detail: { password: 'PRIVATE', server: 'hidden.invalid' }, type: 'vless' };
   let deep = node.detail;
   for (let index = 0; index < 20; index++) deep = deep.next = {};
-  await assert.rejects(buildNodeExportManifest([node], 'clash'));
-  await assert.rejects(buildNodeExportManifest([{ id: 'node-a', detail: 'x'.repeat(70_000) }], 'clash'));
+  await assert.rejects(buildNodeExportManifest([node], 'clash'), /导出增量清单无效/);
+  await assert.rejects(buildNodeExportManifest([{ id: 'node-a', detail: 'x'.repeat(70_000) }], 'clash'), /导出增量清单无效/);
   const baseline = await buildNodeExportManifest([{ id: 'node-a', type: 'vless', name: 'redacted' }], 'clash');
   const altered = await buildNodeExportManifest([{ id: 'node-a', type: 'vless', name: 'secret marker' }], 'clash');
   assert.equal(diffNodeExportManifests(baseline, altered).updated[0], 'node-a');

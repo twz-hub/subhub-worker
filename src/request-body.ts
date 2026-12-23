@@ -1,4 +1,6 @@
 import { readLimited } from './fetch';
+import { InvalidUtf8Error } from './fetch';
+import { API_JSON_LIMITS, assertJsonTextLimits } from './json-limits';
 import { AppSignal, fail, PublicError } from './util';
 import { canonicalApiPath } from './api-version';
 
@@ -11,6 +13,7 @@ const smallJsonPaths = new Set([
   '/api/security/revoke-sessions',
   '/api/subs/governance', '/api/ops/capacity-alerts',
   '/api/ops/capacity-alerts/idempotency/cleanup',
+  '/api/subscriptions/signed-link/revoke-token',
   '/api/health/probe-fairness/emergency-recovery',
   '/api/health/probe-fairness/emergency-recovery/review',
   '/api/subs/changes/redrive-budget/subscriptions',
@@ -39,12 +42,17 @@ export async function readSmallJsonBody(request: Request): Promise<{ text: strin
   catch (error) {
     if (error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') return fail('请求体读取超时，请重试', 408);
     if (error instanceof AppSignal && error.code === 'REQUEST_CANCELLED') return fail('请求已取消，请重试', 408);
+    if (error instanceof InvalidUtf8Error) return fail('请求 JSON 无效', 400);
     if (error instanceof PublicError) return fail('请求超过 8 KiB 限制', 413);
     return fail('请求 JSON 无效', 400);
   }
   let data: unknown;
-  try { data = JSON.parse(text || '{}'); }
-  catch { return fail('请求 JSON 无效', 400); }
+  try {
+    assertJsonTextLimits(text || '{}', API_JSON_LIMITS);
+    data = JSON.parse(text || '{}');
+  } catch (error) {
+    return fail(error instanceof PublicError ? error.message : '请求 JSON 无效', 400);
+  }
   if (!data || typeof data !== 'object' || Array.isArray(data)) return fail('请求内容必须为 JSON 对象');
   return { text, data: data as Record<string, any> };
 }

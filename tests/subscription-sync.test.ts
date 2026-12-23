@@ -3,6 +3,7 @@ import test, { type TestContext } from 'node:test';
 import { fingerprint } from '../src/parser.ts';
 import { syncSubscription, syncSubscriptionContent } from '../src/store.ts';
 import type { Env } from '../src/types.ts';
+import { sha256 } from '../src/util.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 type Row = Record<string, any>;
@@ -31,12 +32,15 @@ class MemoryDB {
   execute(statement: MemoryStatement): Row[] {
     const { sql, values } = statement;
     if (sql === 'SELECT key, value FROM settings') return [];
-    if (sql.startsWith('SELECT id,fingerprint,source,name,country,pinned FROM nodes')) {
-      const ids = new Set(JSON.parse(values[0]));
-      return this.nodes.filter(node => ids.has(node.id)).map(node => ({ ...node }));
+    if (sql.startsWith('SELECT id,fingerprint,source,name,country,type,pinned FROM nodes')) {
+      return this.nodes.map(node => ({ country: '', type: 'trojan', pinned: 0, ...node }));
     }
-    if (sql.startsWith('SELECT node_ids FROM subscriptions WHERE id!=')) {
-      return this.subscriptions.filter(sub => sub.id !== values[0]).map(sub => ({ node_ids: sub.node_ids }));
+    if (sql.startsWith('SELECT id FROM nodes WHERE id IN')) {
+      const wanted = new Set(JSON.parse(values[0]));
+      return this.nodes.filter(node => wanted.has(node.id)).map(node => ({ id: node.id }));
+    }
+    if (sql.startsWith('SELECT id,CASE WHEN length(CAST(node_ids AS BLOB))<=? THEN node_ids END AS node_ids')) {
+      return this.subscriptions.filter(sub => sub.id !== values[1]).map(sub => ({ id: sub.id, node_ids: sub.node_ids }));
     }
     if (sql === 'SELECT id,fingerprint FROM nodes') {
       return this.nodes.map(node => ({ id: node.id, fingerprint: node.fingerprint }));
@@ -230,7 +234,7 @@ test('missing or rejecting egress preserves saved subscription data before any w
   assert.equal(ordinaryTargetCalls, 0);
 });
 
-test('an unchanged body skips parsing and all D1 operations even when traffic headers change', async () => {
+test('an unchanged body skips parsing and D1 writes even when traffic headers change', async () => {
   const { db, env, sub } = await fixture();
   const body = clash([proxy('a'), proxy('b')]);
   await syncSubscriptionContent(env, sub, body, 'upload=2;download=3;total=100');
@@ -241,7 +245,28 @@ test('an unchanged body skips parsing and all D1 operations even when traffic he
   assert.equal(result.unchanged, true);
   assert.deepEqual(db.snapshot(), before);
   assert.equal(db.writes.length, 0);
-  assert.equal(db.prepared.length, 0);
+  assert.equal(db.prepared.length, 1, 'unchanged content still validates saved node references');
+});
+
+test('duplicate or missing saved node references never report an unchanged sync', async () => {
+  const body = clash([proxy('a'), proxy('b')]);
+  for (const membership of ['["node-a","node-a"]', '["node-a","node-missing"]']) {
+    const { db, env, sub } = await fixture();
+    sub.content_hash = await sha256(body);
+    sub.node_ids = membership;
+    const before = db.snapshot();
+    await assert.rejects(syncSubscriptionContent(env, sub, body), /订阅来源节点关联损坏/);
+    assert.deepEqual(db.snapshot(), before);
+    assert.equal(db.writes.length, 0);
+  }
+});
+
+test('a source invalidated by a manual node deletion can still rebuild membership', async () => {
+  const { db, env, sub } = await fixture();
+  db.nodes.pop();
+  const result = await syncSubscriptionContent(env, { ...sub, content_hash: null }, clash([proxy('a'), proxy('b')]));
+  assert.equal(result.added, 1);
+  assert.deepEqual(JSON.parse(sub.node_ids), db.nodes.map(node => node.id));
 });
 
 test('a changed body only writes provider node renames and source metadata', async () => {
@@ -252,7 +277,7 @@ test('a changed body only writes provider node renames and source metadata', asy
   assert.equal(db.nodes.find(node => node.id === 'node-b')?.name, 'b');
   assert.equal(db.writes.length, 2);
   assert.equal(db.writes.some(statement => /INSERT INTO nodes|DELETE FROM nodes/.test(statement.sql)), false);
-  assert.deepEqual(result.change.counts, { added: 0, removed: 0, renamed: 1, retained: 1, linked: 0, unlinked: 0 });
+  assert.deepEqual(result.change.counts, { added: 0, removed: 0, renamed: 1, retained: 1, linked: 0, unlinked: 0, nameConflicts: 0 });
   assert.deepEqual(result.change.delta.renamed, { count: 1, ids: ['node-a'], truncated: 0 });
   assert.equal(result.change.type, 'source_content_changed');
 });
@@ -282,7 +307,7 @@ test('change details are capped independently and distinguish existing inventory
   const { env, sub } = await fixture();
   sub.node_ids = '["node-a"]';
   const result = await syncSubscriptionContent(env, sub, clash([proxy('b'), ...Array.from({ length: 102 }, (_, index) => proxy(`new-${index}`))]));
-  assert.deepEqual(result.change.counts, { added: 102, removed: 1, renamed: 0, retained: 0, linked: 1, unlinked: 0 });
+  assert.deepEqual(result.change.counts, { added: 102, removed: 1, renamed: 0, retained: 0, linked: 1, unlinked: 0, nameConflicts: 0 });
   assert.deepEqual(result.change.delta.linked.ids, ['node-b']);
   assert.equal(result.change.delta.added.ids.length, 100);
   assert.equal(result.change.delta.added.truncated, 2);

@@ -29,14 +29,24 @@ test('matrix classifies every composed route with a bounded default for future r
   assert.equal(apiRateLimitClass('POST', '/api/me/sessions/revoke'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/backups/recovery-drill/events'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/v1/backups/recovery-drill/events'), 'recovery');
+  assert.equal(apiRateLimitClass('GET', '/api/backups'), 'heavy');
+  assert.equal(apiRateLimitClass('GET', '/api/v1/backups'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/health/alerts/inbox/export'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/v1/health/alerts/inbox/export'), 'recovery');
+  assert.equal(apiRateLimitClass('GET', '/api/subs/sync/staged/history/export'), 'recovery');
+  assert.equal(apiRateLimitClass('GET', '/api/v1/subs/sync/staged/history/export'), 'recovery');
+  assert.equal(apiRateLimitClass('GET', '/api/subs/sync/history/export'), 'recovery');
+  assert.equal(apiRateLimitClass('GET', '/api/v1/subs/sync/history/export'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/health/alerts/inbox/audit'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/v1/health/alerts/inbox/audit/export'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/export/links'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/subs/sync/staged'), 'read');
   assert.equal(apiRateLimitClass('POST', '/api/subs/sync/staged'), 'heavy');
   assert.equal(apiRateLimitClass('POST', '/api/subs/sync/staged/cancel'), 'recovery');
+  assert.equal(apiRateLimitClass('POST', '/api/subs/sync/circuit/repair'), 'recovery');
+  assert.equal(apiRateLimitClass('POST', '/api/v1/subs/sync/circuit/repair'), 'recovery');
+  assert.equal(apiRateLimitClass('POST', '/api/subscriptions/signed-link/revoke-token'), 'recovery');
+  assert.equal(apiRateLimitClass('POST', '/api/v1/subscriptions/signed-link/revoke-token'), 'recovery');
   assert.equal(apiRateLimitClass('GET', '/api/my/subscription/check'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/v1/my/subscription/check'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/health/trends'), 'heavy');
@@ -49,6 +59,10 @@ test('matrix classifies every composed route with a bounded default for future r
   assert.equal(apiRateLimitClass('GET', '/api/v1/health/alerts'), 'alert_match');
   assert.equal(apiRateLimitClass('POST', '/api/health/alerts/preview'), 'alert_match');
   assert.equal(apiRateLimitClass('POST', '/api/backups/refresh'), 'heavy');
+  assert.equal(apiRateLimitClass('GET', '/api/backups/protections'), 'heavy');
+  assert.equal(apiRateLimitClass('POST', '/api/v1/backups/protections'), 'heavy');
+  assert.equal(apiRateLimitClass('GET', '/api/subscription-requests/history'), 'heavy');
+  assert.equal(apiRateLimitClass('GET', '/api/v1/subscription-requests/history'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/backups/compare/evidence/attestation'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/backups/compare/evidence/attestation/keys'), 'heavy');
   assert.equal(apiRateLimitClass('POST', '/api/backups/compare/evidence/attestation/verify'), 'heavy');
@@ -57,7 +71,8 @@ test('matrix classifies every composed route with a bounded default for future r
   assert.equal(apiRateLimitClass('POST', '/api/v1/backups/compare/evidence/attestation/verify'), 'heavy');
   for (const prefix of ['/api', '/api/v1']) {
     assert.equal(apiRateLimitClass('GET', `${prefix}/ops/consistency-audit`), 'heavy');
-    for (const path of ['/backups/recovery-plan', '/alerts/dedup/preview', '/nodes/pool-fairness', '/backups/restore-preview', '/subs/sla/preview']) {
+    for (const path of ['/backups/recovery-plan', '/alerts/dedup/preview', '/nodes/pool-fairness', '/backups/restore-preview',
+      '/subs/sla/preview', '/subs/sync/preview']) {
       assert.equal(apiRateLimitClass('POST', prefix + path), 'heavy');
     }
   }
@@ -90,6 +105,58 @@ test('persisted owner/global budgets are isolated by class, bounded and reset by
   for (let index = 0; index < API_RATE_LIMITS.public_read.global; index++) global = admitApiRequest(global, 'GET', '/api/me', '', current).state;
   assert.equal(admitApiRequest(global, 'GET', '/api/me', '', current).retrySeconds, 60);
   assert.equal(admitApiRequest(global, 'POST', '/api/login', '', current).retrySeconds, 0);
+});
+
+test('anonymous protected external-auth routes use the write budget without changing public auth admission', () => {
+  const paths = ['/api/me/password', '/api/users/password', '/api/users/create'];
+  for (const path of paths) {
+    const admitted = admitApiRequest(undefined, 'POST', path, '', current);
+    assert.equal(admitted.retrySeconds, 0);
+    assert.equal(admitted.state.global.write?.count, 1);
+  }
+  const login = admitApiRequest(undefined, 'POST', '/api/login', '', current);
+  assert.equal(login.retrySeconds, 0);
+  assert.equal(login.state.global.write, undefined);
+
+  let state = normalizeApiRateLimits(undefined, current);
+  for (let index = 0; index < API_RATE_LIMITS.write.global; index++) {
+    state = admitApiRequest(state, 'POST', paths[index % paths.length], '', current).state;
+  }
+  assert.equal(admitApiRequest(state, 'POST', paths[0], '', current).retrySeconds, 60);
+});
+
+test('protected external-auth routes also consume the owner write budget', () => {
+  const first = admitApiRequest(undefined, 'POST', '/api/users/create', owner, current);
+  assert.equal(first.retrySeconds, 0);
+  assert.equal(first.state.global.write?.count, 1);
+  assert.equal(first.state.owners[0].windows.write?.count, 1);
+});
+
+test('staged history export aliases share the fixed per-owner and global recovery quotas', () => {
+  const path = '/api/subs/sync/staged/history/export';
+  let ownerState = normalizeApiRateLimits(undefined, current);
+  for (let index = 0; index < API_RATE_LIMITS.recovery.owner; index++) {
+    const alias = index % 2 ? path : path.replace('/api/', '/api/v1/');
+    const admitted = admitApiRequest(ownerState, 'GET', alias, owner, current);
+    assert.equal(admitted.retrySeconds, 0);
+    ownerState = admitted.state;
+  }
+  const ownerDenied = admitApiRequest(ownerState, 'GET', path, owner, current);
+  assert.equal(ownerDenied.retrySeconds, 60);
+  assert.equal(ownerDenied.state.global.recovery?.count, API_RATE_LIMITS.recovery.owner);
+  assert.equal(ownerDenied.state.owners.find(item => item.key === owner)?.windows.recovery?.count,
+    API_RATE_LIMITS.recovery.owner);
+
+  let globalState = normalizeApiRateLimits(undefined, current);
+  for (let index = 0; index < API_RATE_LIMITS.recovery.global; index++) {
+    const account = index.toString(16).padStart(64, '0');
+    const admitted = admitApiRequest(globalState, 'GET', path, account, current);
+    assert.equal(admitted.retrySeconds, 0);
+    globalState = admitted.state;
+  }
+  const globalDenied = admitApiRequest(globalState, 'GET', path.replace('/api/', '/api/v1/'), owner, current);
+  assert.equal(globalDenied.retrySeconds, 60);
+  assert.equal(globalDenied.state.global.recovery?.count, API_RATE_LIMITS.recovery.global);
 });
 
 test('live subscription matching has a dedicated conservative persisted per-account and global budget', () => {

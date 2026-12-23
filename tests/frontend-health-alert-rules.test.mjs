@@ -45,6 +45,7 @@ test('rules validate backend boundaries, duplicate IDs and strict known fields w
 test('draft creation, JSON preview and copying stay local and explicitly do not save server settings', async () => {
   const view = fixture(); assert.equal(view.requests.length, 0);
   assert.match(view.root.textContent, /未保存或启用云端/);
+  assert.equal(view.root.children[5].hidden, true);
   const form = view.root.children[2];
   form.children[1].events.click();
   const json = view.api.preview(); assert.equal(JSON.parse(json).health_alert_rules.rules.length, 1);
@@ -53,6 +54,25 @@ test('draft creation, JSON preview and copying stay local and explicitly do not 
   view.copyWith(async () => false); assert.equal(await view.api.copyDraft(), false);
   assert.match(view.root.textContent, /复制未完成/);
   assert.match(view.root.textContent, /消费 DO 抑制窗口/);
+});
+
+test('empty draft output stays hidden until valid preview and hides again after invalid or cleared drafts', () => {
+  const view = fixture();
+  const output = view.root.children[5], actions = view.root.children[3];
+  assert.equal(output.hidden, true);
+  actions.children[0].events.click();
+  assert.equal(output.hidden, false);
+  assert.equal(JSON.parse(output.textContent).health_alert_rules.rules.length, 0);
+  const form = view.root.children[2];
+  form.children[1].events.click();
+  const idInput = form.children[1].children[1].children[1];
+  idInput.value = 'Invalid'; idInput.events.change();
+  actions.children[0].events.click();
+  assert.equal(output.hidden, true);
+  assert.equal(output.textContent, '');
+  view.api.clear();
+  assert.equal(output.hidden, true);
+  assert.equal(output.textContent, '');
 });
 
 test('reports load manually with 60-second cache, anonymize rule IDs and expose suppression semantics', async () => {
@@ -92,5 +112,6 @@ test('language rendering and clear remove exported draft and stale clipboard fee
   view.auth(false); resolve(true); await pending;
   assert.doesNotMatch(englishRoot.textContent, /Draft JSON copied/);
   assert.equal(englishRoot.children[5].textContent, '');
+  assert.equal(englishRoot.children[5].hidden, true);
   assert.equal(view.api.normalizeReport({ ...payload(), active: [], notifications: [] }).active.length, 0);
 });

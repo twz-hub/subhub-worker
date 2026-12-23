@@ -5,6 +5,8 @@ import { runInNewContext } from 'node:vm';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const quality = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
+const escapeHtml = (value: unknown) => String(value ?? '').replace(/[&<>"']/g,
+  character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]!));
 
 function section(start: string, end: string) {
   const first = app.indexOf(start), last = app.indexOf(end, first);
@@ -24,11 +26,12 @@ function inventory() {
   ];
 }
 
-const sorting = section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗');
+const sorting = section('let sortedNodeCache =', 'let detailNodeId = null;');
+const nodeTest = section('async function requestNodeTest(', 'async function runTestAll() {');
 
 test('quality badges expose the displayed score to assistive technology and distinguish zero from unrated', () => {
   const render = runInNewContext([quality, sorting, section('function renderNodeRow(n)', 'function renderNodeRows(nodes)'), 'renderNodeRow'].join('\n'), {
-    state: { selected: new Set() }, isAdmin: () => false, esc: String, flagSVG() {}, countryLabel() {}, statusBadge() {}, trendBars() {}, iconHTML() {},
+    state: { selected: new Set() }, isAdmin: () => false, esc: escapeHtml, flagSVG() {}, countryLabel() {}, statusBadge() {}, trendBars() {}, iconHTML() {},
     SubHubI18n: { getLang: () => 'en', translateQuality: (result: unknown) => result,
       t: (key: string) => ({ 'quality.excellent': 'Excellent', 'quality.poor': 'Poor', 'quality.unknown': 'Unrated' }[key]) },
   });
@@ -38,6 +41,21 @@ test('quality badges expose the displayed score to assistive technology and dist
   assert.match(render(excellent), /<summary aria-label="Quality: 100 Excellent, scoring evidence">100 Excellent<\/summary>/);
   assert.doesNotMatch(render(excellent), /−0/);
   assert.match(render(poor), /−55/);
+});
+
+test('node identifiers are escaped in every rendered attribute context', () => {
+  const render = runInNewContext([quality, sorting, section('function renderNodeRow(n)', 'function renderNodeRows(nodes)'), 'renderNodeRow'].join('\n'), {
+    state: { selected: new Set() }, isAdmin: () => true, esc: escapeHtml, flagSVG() {}, countryLabel() {}, statusBadge() {}, trendBars() {}, iconHTML() {},
+    SubHubI18n: { translateQuality: (result: unknown) => result, t: () => 'Quality', getLang: () => 'en' },
+  });
+  const row = render({ id: 'node" data-injected="true', name: 'Node', status: 'unknown', type: 'ss', history: [] });
+  assert.match(row, /data-id="node&quot; data-injected=&quot;true"/);
+  assert.match(row, /data-check="node&quot; data-injected=&quot;true"/);
+  assert.match(row, /data-test="node&quot; data-injected=&quot;true"/);
+  assert.match(row, /data-rename="node&quot; data-injected=&quot;true"/);
+  assert.match(row, /data-toggle="node&quot; data-injected=&quot;true"/);
+  assert.match(row, /data-del="node&quot; data-injected=&quot;true"/);
+  assert.doesNotMatch(row, /data-injected="true"/);
 });
 
 test('quality ordering keeps pin tiers and puts unmeasured nodes last without changing inventory', () => {
@@ -68,7 +86,7 @@ test('quality filters and ordering refresh cached scores after evidence ages', (
       return now < 61000 ? { grade: 'excellent', score: 100 } : { grade: 'good', score: 80 };
     } },
   };
-  const api = runInNewContext(section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') +
+  const api = runInNewContext(section('let sortedNodeCache =', 'let detailNodeId = null;') +
     ';({ sortedNodes, nodeQuality })', context) as { sortedNodes: () => any[]; nodeQuality: (item: unknown) => { score: number } };
 
   assert.deepEqual(Array.from(api.sortedNodes()), [node]);
@@ -90,7 +108,7 @@ test('quality changes reuse loaded inventory, clear selection and reset paginati
   const reset = { hidden: true };
   const nodes = state.nodes;
   const code = quality + '\n' + sorting + '\n' +
-    section("$('#qualityFilter').addEventListener", '/* 批量操作 */');
+    section("$('#qualityFilter').addEventListener", "$('#btnTestSelected').addEventListener");
   const context = {
     state, api() { requests++; }, loadNodes() { requests++; },
     $: (selector: string) => selector === '#qualityFilter'
@@ -118,7 +136,7 @@ test('quality changes preserve a pending or failed list instead of rendering sta
     selected: new Set(['stale']), filters: { q: '', status: '', country: '' } };
   let change!: (event: { target: { value: string } }) => void;
   let renders = 0;
-  runInNewContext(section("$('#qualityFilter').addEventListener", '/* 批量操作 */'), {
+  runInNewContext(section("$('#qualityFilter').addEventListener", "\n$('#btnTestSelected').addEventListener"), {
     state, renderNodes() { renders++; },
     $: (selector: string) => selector === '#qualityFilter'
       ? { addEventListener(_event: string, handler: typeof change) { change = handler; } } : {},
@@ -135,9 +153,9 @@ test('select all and current-list checks only target the visible quality grade',
   const writes: Array<{ path: string; payload: { ids: string[] } }> = [];
   let polls = 0;
   runInNewContext([
-    quality, sorting,
+    quality, sorting, nodeTest,
     section("$('#cbAll').addEventListener", "$('#btnClearSelection').addEventListener"),
-    section("$('#btnTestVisible').addEventListener", '/* 排序 */'),
+    section("$('#btnTestVisible').addEventListener", "\n$('#sortMode')"),
   ].join('\n'), {
     state, authEpoch: 0, isAdmin: () => true,
     $: (selector: string) => ({ addEventListener(_event: string, handler: (event?: any) => any) { handlers.set(selector, handler); } }),

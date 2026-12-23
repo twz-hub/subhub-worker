@@ -1,5 +1,7 @@
 import type { Context, Env, Handler } from './types';
-import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, syncSubscriptionContent, updateNode } from './store';
+import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, previewSubscriptionContent,
+  releaseLease, setSettings, SubscriptionSyncPreviewStaleError, SubscriptionSyncStateError, SUBSCRIPTION_SYNC_PREVIEW_LIMITS, syncSubscription,
+  syncSubscriptionContent, updateNode } from './store';
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { exportPreflight, negotiateExport, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
@@ -16,8 +18,10 @@ import { parseSigningRotationReportQuery } from './audit-signing-rotation';
 import { exportAuditExportIntegrityReport, buildAuditExportIntegrityReport,
   type AuditExportIntegrityReportFormat } from './audit-export-integrity-report';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
-import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore,
-  readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
+import { backupRestoreTargetFingerprint, inspectRecoveryPoints, normalizeSettings, parseRecoveryPointPageRequest, previewStoredBackupRestore,
+  loadVerifiedBackup, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
+import { backupProtectionRegistry, changeBackupProtection, deleteBackupIfUnprotected,
+  parseBackupProtectionCommand } from './backup-protection';
 import { compareBackups, exportBackupComparison, parseBackupComparisonFormat, parseBackupComparisonRequest } from './backup-comparison';
 import { BACKUP_COMPARISON_EVIDENCE_LIMITS, parseBackupComparisonEvidenceQuery } from './backup-comparison-evidence';
 import { backupComparisonEvidenceSigningKeyManifest, signBackupComparisonEvidenceAttestation,
@@ -30,6 +34,7 @@ import { parseHealthAlertInboxAuditExportQuery, parseHealthAlertInboxAuditQuery,
   parseHealthAlertInboxQuery } from './health-alert-inbox';
 import { exportHealthAlertInboxIntegrityReport, parseHealthAlertInboxIntegrityQuery } from './health-alert-inbox-integrity';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
+import { SignedLinksStorageCorruptionError } from './signed-link-state';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
 import { parseRegionalProbeBatch } from './regional-probes';
@@ -48,7 +53,7 @@ import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
-import { matchesSubscriptionETag, subscriptionTarget } from './subscription-distribution';
+import { aggregateSubscriptionUserinfo, matchesSubscriptionETag, profileTitleHeader, protocolDistribution, subscriptionTarget, summarizeSubscriptionTraffic, type SubscriptionTarget } from './subscription-distribution';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
 import { predictSourceQuality } from './source-quality-prediction';
@@ -82,6 +87,10 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import type { AuditAlertCode } from './audit-alerts';
+import { parseStagedSyncHistoryExportQuery, parseStagedSyncHistoryQuery,
+  StagedSyncHistoryCursorError, StagedSyncStorageCorruptionError } from './staged-sync';
+import { parseSourceSyncHistoryExportQuery, parseSourceSyncHistoryQuery, SourceSyncHistoryCursorError,
+  SourceSyncHistoryStorageCorruptionError } from './source-sync-history';
 import { parseAuditRetentionHistoryExportQuery, parseAuditRetentionHistoryQuery } from './audit-retention-history';
 import { parseAuditExportTemplateAuditQuery } from './audit-export-template-audit';
 import { parseAlertSubscriptionAuditExportQuery, parseAlertSubscriptionAuditQuery } from './alert-subscription-audit';
@@ -118,6 +127,7 @@ import { exportRuleAuditQuery } from './export-rule-audit';
 import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
 import { ALERT_CHANNEL_CODES, readConfiguredAlertChannelPolicy, routeAlertChannels, type AlertChannelCode } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
+import { auditActionCoverage } from './audit-log';
 import type { SchedulerState } from './scheduler';
 import { buildRecoveryPlan, parseRecoveryDrillListQuery, parseRecoveryDrillTimelineQuery } from './recovery-plan';
 import { simulatePoolFairness } from './pool-fairness';
@@ -191,12 +201,10 @@ async function summary(ctx: Context) {
     const countryTotal = countryStats[country] ||= { alive: 0, dead: 0, unknown: 0, total: 0 };
     countryTotal.total += n; countryTotal[status] = (countryTotal[status] || 0) + n;
   }
-  const items = subs.filter(s => Number(s.traffic.total) > 0).map(s => ({ id: s.id, name: s.name, used: Number(s.traffic.upload || 0) + Number(s.traffic.download || 0), total: Number(s.traffic.total), expire: Number(s.traffic.expire || 0) }));
-  const used = items.reduce((n, s) => n + s.used, 0), total = items.reduce((n, s) => n + s.total, 0);
-  const expires = items.map(i => i.expire).filter(i => i > 0);
+  const traffic = summarizeSubscriptionTraffic(subs);
   return { ...totals, countries: Object.keys(countryStats).length, country_stats: countryStats, tokens: tokenCount.n, subs: subs.length,
     version: ctx.env.APP_VERSION || '3.1.0-cf-free', lan_ip: '',
-    traffic: { subs: subs.length, tracked: items.length, used, total, pct: total ? Math.floor(used * 100 / total) : 0, expire: expires.length ? Math.min(...expires) : 0, items } };
+    traffic: { subs: subs.length, tracked: traffic.items.length, ...traffic } };
   };
   const value = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('summary', 300_000, load) : await load();
   return ok({ ...value, runtime: await runtime(ctx.env) });
@@ -220,11 +228,11 @@ async function parsedImport(ctx: Context, allowEmpty = false) {
     url: ctx.data.source_url ? publicURL(ctx.data.source_url).href : '', contentHash: await sha256(text) };
 }
 
-export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSerialized = false): Promise<T> {
-  if (allowSerialized && env.CLOUD?.dataWriteSerialized) return fn();
+export async function withDataLock<T>(env: Env, fn: (leaseToken: string) => Promise<T>, allowSerialized = false): Promise<T> {
+  if (allowSerialized && env.CLOUD?.dataWriteSerialized) return fn('');
   const lease = await acquireLease(env, 'data-write', 180);
   if (!lease) throw new AppSignal('BUSY_DATA_WRITE');
-  try { return await fn(); } finally { await releaseLease(env, 'data-write', lease); }
+  try { return await fn(lease); } finally { await releaseLease(env, 'data-write', lease); }
 }
 
 function previewRequest(plan: (input: unknown) => Record<string, unknown>): Handler {
@@ -1487,8 +1495,8 @@ const routes: Record<string, Handler> = {
     const assignmentBase = smartGroups ? applySmartGroups(inventory, smartGroups) : inventory;
     const assignmentTarget = formatOrder[0] === 'mihomo' ? 'clash' : formatOrder[0];
     const assignmentInventory = template ? applyExportTemplate(assignmentBase, template, assignmentTarget as ExportTemplateTarget) : assignmentBase;
-    const assignmentSelection = assignmentInventory.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
-      !!node.detail?.server && !!node.detail?.port).slice(0, limit);
+    const assignmentSelection = assignmentInventory.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'))
+      .slice(0, limit);
     const assignmentPlan = assignmentOnly ? planExportFormatAssignments(assignmentSelection.map(node => ({ id: node.id, detail: node.detail })),
       formatOrder as ExportCompatibilityFormat[]) : undefined;
     const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
@@ -1496,8 +1504,7 @@ const routes: Record<string, Handler> = {
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
     const byFormat = formats.map(target => {
       const grouped = selectExportNodes(inventory, target, template, smartGroups);
-      const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
-        !!node.detail?.server && !!node.detail?.port);
+      const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
       const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
       if (formats.length > 1) samples.push({ format: target,
         ready: new Map(plan.nodes.map(node => [node.id, !hasExportIssue(node.diagnostics[0])])) });
@@ -2152,7 +2159,62 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/subs/sync/staged': async ctx => {
     if (!ctx.env.CLOUD?.stagedSyncStatus) return fail('分片同步需要云端协调器', 503);
-    return ok(await ctx.env.CLOUD.stagedSyncStatus());
+    try { return ok(await ctx.env.CLOUD.stagedSyncStatus()); }
+    catch (error) {
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/subs/sync/staged/history': async ctx => {
+    if (!ctx.env.CLOUD?.stagedSyncHistory) return fail('分片同步历史需要云端协调器', 503);
+    try { return ok(await ctx.env.CLOUD.stagedSyncHistory(parseStagedSyncHistoryQuery(ctx.url.searchParams))); }
+    catch (error) {
+      if (error instanceof StagedSyncHistoryCursorError) return fail(error.message, 409);
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/subs/sync/staged/history/export': async ctx => {
+    if (!ctx.env.CLOUD?.stagedSyncHistoryExport) return fail('分片同步历史导出需要云端协调器', 503);
+    const parsed = parseStagedSyncHistoryExportQuery(ctx.url.searchParams);
+    try {
+      const result = await ctx.env.CLOUD.stagedSyncHistoryExport(parsed);
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Staged-Sync-History-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Staged-Sync-History-Bytes', String(textEncoder.encode(result.text).byteLength));
+      response.headers.set('X-Subhub-Staged-Sync-History-Partial', String(result.partial));
+      response.headers.set('X-Subhub-Staged-Sync-History-Total', String(result.total));
+      return response;
+    } catch (error) {
+      if (error instanceof StagedSyncHistoryCursorError) return fail(error.message, 409);
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/subs/sync/history': async ctx => {
+    if (!ctx.env.CLOUD?.sourceSyncHistory) return fail('订阅同步历史需要云端协调器', 503);
+    try { return ok(ctx.env.CLOUD.sourceSyncHistory(parseSourceSyncHistoryQuery(ctx.url.searchParams))); }
+    catch (error) {
+      if (error instanceof SourceSyncHistoryCursorError) return fail(error.message, 409);
+      if (error instanceof SourceSyncHistoryStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'GET /api/subs/sync/history/export': async ctx => {
+    if (!ctx.env.CLOUD?.sourceSyncHistoryExport) return fail('订阅同步历史导出需要云端协调器', 503);
+    try {
+      const result = ctx.env.CLOUD.sourceSyncHistoryExport(parseSourceSyncHistoryExportQuery(ctx.url.searchParams));
+      const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+      response.headers.set('X-Subhub-Source-Sync-History-SHA256', await sha256(result.text));
+      response.headers.set('X-Subhub-Source-Sync-History-Bytes', String(textEncoder.encode(result.text).byteLength));
+      response.headers.set('X-Subhub-Source-Sync-History-Partial', String(result.partial));
+      response.headers.set('X-Subhub-Source-Sync-History-Total', String(result.total));
+      return response;
+    } catch (error) {
+      if (error instanceof SourceSyncHistoryCursorError) return fail(error.message, 409);
+      if (error instanceof SourceSyncHistoryStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
   },
   'POST /api/subs/sync/staged': async ctx => {
     if (!ctx.env.CLOUD?.enqueueStagedSync) return fail('分片同步需要云端协调器', 503);
@@ -2164,12 +2226,46 @@ const routes: Record<string, Handler> = {
     if (retry) return fail('导入请求过于频繁，请稍后重试', 429, { retry_after: retry });
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(ctx.data.id).first<Record<string, any>>();
     if (!sub) return fail('订阅源不存在', 404);
-    return ok(await ctx.env.CLOUD.enqueueStagedSync(sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+    try { return ok(await ctx.env.CLOUD.enqueueStagedSync(sub, ctx.data.value, ctx.data.subscription_userinfo || null)); }
+    catch (error) {
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
   },
   'POST /api/subs/sync/staged/cancel': async ctx => {
     if (Object.keys(ctx.data).length) throw new PublicError('取消正文需为空对象');
     if (!ctx.env.CLOUD?.cancelStagedSync) return fail('分片同步需要云端协调器', 503);
-    return ok(await ctx.env.CLOUD.cancelStagedSync());
+    try { return ok(await ctx.env.CLOUD.cancelStagedSync()); }
+    catch (error) {
+      if (error instanceof StagedSyncStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/subs/sync/circuit/repair': async ctx => {
+    if (ctx.url.search) throw new PublicError('同步熔断修复不接受查询参数');
+    const action = ctx.data.action, sourceId = ctx.data.sourceId;
+    if (typeof sourceId !== 'string' || !/^[\w-]{1,128}$/.test(sourceId)) throw new PublicError('订阅来源编号无效');
+    if (!ctx.env.CLOUD?.resumableSyncCircuitRepairPreview || !ctx.env.CLOUD.repairResumableSyncCircuit) {
+      return fail('同步熔断修复需要云端协调器', 503);
+    }
+    const source = await ctx.env.DB.prepare('SELECT id FROM subscriptions WHERE id=?').bind(sourceId).first<{ id: string }>();
+    if (!source) return fail('订阅来源不存在', 404);
+    try {
+      if (action === 'preview' && Object.keys(ctx.data).length === 2) {
+        return ok({ ...await ctx.env.CLOUD.resumableSyncCircuitRepairPreview(sourceId) });
+      }
+      if (action === 'apply' && Object.keys(ctx.data).length === 4 && ctx.data.confirmed === true &&
+          typeof ctx.data.expectedStateSha256 === 'string' && /^[a-f0-9]{64}$/.test(ctx.data.expectedStateSha256)) {
+        return ok(await ctx.env.CLOUD.repairResumableSyncCircuit(sourceId, ctx.data.expectedStateSha256));
+      }
+      throw new PublicError('同步熔断修复必须先预览再明确确认');
+    } catch (error) {
+      if (error instanceof PublicError && error.message.includes('状态损坏')) return fail(error.message, 503);
+      if (error instanceof PublicError && (error.message.includes('预览已过期') || error.message.includes('已恢复或变化'))) {
+        return fail(error.message, 409);
+      }
+      throw error;
+    }
   },
   'GET /api/distribution/order': async ctx => {
     if (!ctx.env.CLOUD?.distributionOrder) return fail('分发排序需要云端协调器', 503);
@@ -2206,7 +2302,7 @@ const routes: Record<string, Handler> = {
     if (Object.keys(ctx.data).length !== 1 || ctx.data.action !== undefined) throw new PublicError('数据保留操作无效');
     if (!ctx.env.CLOUD?.setRetentionPolicy) return fail('数据保留策略需要云端协调器', 503);
     const policy = normalizeRetentionPolicy(ctx.data.policy);
-    ctx.env.CLOUD.setRetentionPolicy(policy);
+    await ctx.env.CLOUD.setRetentionPolicy(policy);
     return ok({ policy, limits: retentionLimits(policy) });
   },
   'GET /api/health/scores': async ctx => {
@@ -2506,6 +2602,11 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
     ? ok(await ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
+  'GET /api/audit/coverage': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计覆盖矩阵查询不接受查询参数');
+    return ok(auditActionCoverage(Date.now()));
+  },
   'GET /api/audit/retention-policy': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const allowed = new Set(['maxAgeDays', 'horizonDays', 'format']);
@@ -2691,6 +2792,9 @@ const routes: Record<string, Handler> = {
     return auditAttachment(ctx, result.text, result.contentType, result.filename);
   },
   'POST /api/subscriptions/signed-link': async ctx => {
+    if (ctx.url.search || Object.keys(ctx.data).some(key => !['token', 'target', 'ttlSeconds'].includes(key))) {
+      throw new PublicError('签名订阅参数无效');
+    }
     if (!ctx.env.CLOUD?.registerSignedLink) return fail('签名订阅需要云端协调器', 503);
     const { token, target, ttlSeconds } = ctx.data;
     if (typeof token !== 'string' || typeof target !== 'string' || typeof ttlSeconds !== 'number') throw new PublicError('签名订阅参数无效');
@@ -2702,21 +2806,70 @@ const routes: Record<string, Handler> = {
         !canTokenReadTarget(ctx.env.CLOUD?.tokenPermissionTier?.(allowed.id) || 'full', target)) {
       return fail('订阅密钥权限不允许所选格式', 403);
     }
-    const signed = await issueSignedSubscription(ctx.env.SESSION_SECRET, token, target as 'clash', ttlSeconds);
-    ctx.env.CLOUD.registerSignedLink(signed);
+    const issuedAt = Date.now();
+    const signed = await issueSignedSubscription(ctx.env.SESSION_SECRET, token, target as SubscriptionTarget, ttlSeconds, issuedAt);
+    try { ctx.env.CLOUD.registerSignedLink(signed, await sha256(token), issuedAt); }
+    catch (error) {
+      if (error instanceof SignedLinksStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
     return ok({ ...signed });
   },
   'POST /api/subscriptions/signed-link/revoke': async ctx => {
+    if (ctx.url.search || Object.keys(ctx.data).some(key => key !== 'nonce')) throw new PublicError('签名订阅撤销参数无效');
     if (!ctx.env.CLOUD?.revokeSignedLink) return fail('签名订阅需要云端协调器', 503);
     if (typeof ctx.data.nonce !== 'string') throw new PublicError('签名订阅标识无效');
-    ctx.env.CLOUD.revokeSignedLink(ctx.data.nonce);
-    return ok({ revoked: true });
+    try {
+      ctx.env.CLOUD.revokeSignedLink(ctx.data.nonce);
+      return ok({ revoked: true });
+    } catch (error) {
+      if (error instanceof SignedLinksStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/subscriptions/signed-link/revoke-token': async ctx => {
+    if (ctx.url.search || !ctx.env.CLOUD?.previewSignedLinkRevocation || !ctx.env.CLOUD.applySignedLinkRevocation) {
+      if (ctx.url.search) throw new PublicError('签名订阅批量撤销不接受查询参数');
+      return fail('签名订阅需要云端协调器', 503);
+    }
+    const { action, token, confirmed, expectedRevision, expectedCount } = ctx.data;
+    if (typeof token !== 'string' || !/^(?:uk-[a-f0-9]{48}|sk-[\w-]{16,128})$/.test(token)) {
+      throw new PublicError('签名订阅令牌无效');
+    }
+    if (action === 'preview' && Object.keys(ctx.data).length === 2) {
+      try { return ok({ ...ctx.env.CLOUD.previewSignedLinkRevocation(await sha256(token)) }); }
+      catch (error) {
+        if (error instanceof SignedLinksStorageCorruptionError) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    if (action !== 'apply' || Object.keys(ctx.data).length !== 5 || confirmed !== true ||
+        !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
+        !Number.isSafeInteger(expectedCount) || expectedCount < 0 || expectedCount > 1024) {
+      throw new PublicError('签名订阅批量撤销参数无效');
+    }
+    try {
+      const result = ctx.env.CLOUD.applySignedLinkRevocation(await sha256(token), expectedRevision, expectedCount);
+      if (result.conflict) return fail('签名订阅链接在预览后发生变化，请重新预览', 409, { preview: result.preview });
+      return ok({ changed: result.changed, revoked: result.revoked, stateRevision: result.stateRevision,
+        preview: result.preview });
+    } catch (error) {
+      if (error instanceof SignedLinksStorageCorruptionError) return fail(error.message, 503);
+      throw error;
+    }
   },
   'GET /api/health/alerts': async ctx => {
     const selection = new URL(ctx.url);
     const preview = selection.searchParams.get('preview') ?? '0';
     if (selection.searchParams.getAll('preview').length > 1 || (preview !== '0' && preview !== '1')) {
       throw new PublicError('健康告警预览参数无效');
+    }
+    if (preview === '0') {
+      const origin = ctx.request.headers.get('Origin');
+      const fetchSite = ctx.request.headers.get('Sec-Fetch-Site');
+      if (origin && origin !== ctx.url.origin || fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        return fail('不允许跨站请求', 403);
+      }
     }
     selection.searchParams.delete('preview');
     let channelPolicy: ReturnType<typeof readConfiguredAlertChannelPolicy>;
@@ -3046,6 +3199,11 @@ const routes: Record<string, Handler> = {
     const ids = new Set(nodes.results.map(n => n.id));
     return ok({ subs: subs.map(s => ({ ...s, node_count: s.node_ids.filter((i: string) => ids.has(i)).length })) });
   },
+  'GET /api/overview/protocol-distribution': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const rows = (await ctx.env.DB.prepare('SELECT type FROM nodes WHERE disabled=0 LIMIT 5000').all<{ type: string }>()).results;
+    return ok(protocolDistribution(rows.map(row => row.type)));
+  },
   'GET /api/subs/status': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     const [rows, settings] = await Promise.all([
@@ -3226,18 +3384,49 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.sourceChanges) return fail('来源变更通知需要云端协调器', 503);
     return ok({ changes: ctx.env.CLOUD.sourceChanges().filter(change => !sourceId || change.sourceId === sourceId) });
   },
+  'POST /api/subs/sync/preview': async ctx => {
+    if (ctx.url.search) throw new PublicError('订阅同步预览不接受查询参数');
+    if (Object.keys(ctx.data).some(key => !['id', 'value', 'subscription_userinfo'].includes(key)) ||
+        typeof ctx.data.id !== 'string' || !/^[\w-]{1,128}$/.test(ctx.data.id) || typeof ctx.data.value !== 'string' ||
+        ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') {
+      throw new PublicError('订阅同步预览参数无效');
+    }
+    const retry = ctx.env.CLOUD?.admitSourceMutation?.();
+    if (retry) return sourceMutationLimited(retry);
+    const sub = await ctx.env.DB.prepare(`SELECT id,name,url,CASE WHEN length(CAST(node_ids AS BLOB))<=? THEN node_ids END AS node_ids,
+      last_sync,last_attempt,traffic,traffic_updated,content_hash FROM subscriptions WHERE id=?`)
+      .bind(SUBSCRIPTION_SYNC_PREVIEW_LIMITS.maxMembershipBytes, ctx.data.id).first<Record<string, any>>();
+    if (!sub) return fail('订阅源不存在', 404);
+    try {
+      return ok(await previewSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+    } catch (error) {
+      if (error instanceof SubscriptionSyncStateError) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'POST /api/subs/sync': async ctx => {
     if (ctx.env.CLOUD?.admitSourceMutation) {
       const retry = ctx.env.CLOUD.admitSourceMutation();
       if (retry) return sourceMutationLimited(retry);
     }
-    const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first();
+    const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first<Record<string, any>>();
     if (!sub) return fail('订阅源不存在', 404);
+    if ('expectedFingerprint' in ctx.data && (typeof ctx.data.value !== 'string' ||
+        typeof ctx.data.expectedFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ctx.data.expectedFingerprint))) {
+      throw new PublicError('订阅同步预览指纹无效');
+    }
     if ('value' in ctx.data) {
       if (typeof ctx.data.value !== 'string' || ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') return fail('订阅正文与流量头需为文本');
-      return ok(await syncSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+      try {
+        return ok(await syncSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null,
+          ctx.data.expectedFingerprint as string | undefined, ctx.dataWriteLeaseToken));
+      } catch (error) {
+        if (error instanceof SubscriptionSyncPreviewStaleError) return fail(error.message, 409);
+        if (error instanceof SubscriptionSyncStateError) return fail(error.message, 503);
+        throw error;
+      }
     }
-    return ok(await syncSubscription(ctx.env, sub));
+    return ok(await syncSubscription(ctx.env, sub, ctx.dataWriteLeaseToken));
   },
   'POST /api/subs/update': async ctx => {
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first<any>();
@@ -3248,9 +3437,11 @@ const routes: Record<string, Handler> = {
     return ok({ name, url });
   },
   'POST /api/subs/delete': async ctx => {
-    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).run();
-    ctx.env.CLOUD?.forgetSourceSync?.(str(ctx.data.id));
-    ctx.env.CLOUD?.forgetSourceLabels?.(str(ctx.data.id));
+    const sourceId = str(ctx.data.id);
+    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(sourceId).run();
+    await ctx.env.CLOUD?.discardResumableSyncSource?.(sourceId);
+    ctx.env.CLOUD?.forgetSourceSync?.(sourceId);
+    ctx.env.CLOUD?.forgetSourceLabels?.(sourceId);
     return ok();
   },
   'GET /api/settings': async ctx => {
@@ -3366,8 +3557,52 @@ const routes: Record<string, Handler> = {
     return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
   },
   'GET /api/backups': async ctx => {
-    const { points } = await inspectRecoveryPoints(ctx.env);
-    return ok({ backups: points, recoveryPoints: points });
+    const page = parseRecoveryPointPageRequest(ctx.url.searchParams);
+    const { points, retained, limit, nextBefore } = await inspectRecoveryPoints(ctx.env, page);
+    return ok({ backups: points, recoveryPoints: points, retained, limit, nextBefore });
+  },
+  'GET /api/backups/protections': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份保护查询不接受参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    try {
+      const report = await backupProtectionRegistry(ctx.env.DB);
+      for (const protection of report.protections) if (protection.active) {
+        const backup = await loadVerifiedBackup(ctx.env, protection.name);
+        if (!backup || backup.contentSha256 !== protection.contentSha256) {
+          return fail('备份保护内容完整性不匹配，拒绝报告受保护状态', 503);
+        }
+      }
+      return ok(report);
+    } catch (error) {
+      if (error instanceof PublicError && /保护持久状态损坏|完整性校验/u.test(error.message)) return fail(error.message, 503);
+      throw error;
+    }
+  },
+  'POST /api/backups/protections': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份保护操作不接受参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const command = parseBackupProtectionCommand(ctx.data);
+    let digest: string | null = null;
+    if (command.action === 'protect') {
+      try {
+        const backup = await loadVerifiedBackup(ctx.env, command.name);
+        if (!backup) return fail('备份不存在', 404);
+        if (backup.integrity !== 'sha256') return fail('旧备份缺少正文摘要，请先刷新备份后再保护', 409);
+        digest = backup.contentSha256;
+      } catch (error) {
+        if (error instanceof PublicError && error.message.includes('完整性校验')) return fail(error.message, 503);
+        throw error;
+      }
+    }
+    try {
+      return ok(await changeBackupProtection(ctx.env.DB, command, digest));
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      if (error.message.includes('不存在')) return fail(error.message, 404);
+      if (error.message.includes('冲突') || error.message.includes('数量已达上限')) return fail(error.message, 409);
+      if (/持久状态损坏|摘要不匹配|内容完整性/u.test(error.message)) return fail(error.message, 503);
+      throw error;
+    }
   },
   'POST /api/backups/compare': async ctx => {
     const request = parseBackupComparisonRequest(ctx.data);
@@ -3530,8 +3765,8 @@ const routes: Record<string, Handler> = {
   'POST /api/backups/refresh': async ctx => {
     if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');
     if (Object.keys(ctx.data).length !== 1 || ctx.data.confirmed !== true) throw new PublicError('必须明确确认备份刷新');
-    const changed = await saveAutoBackup(ctx.env);
-    return ok({ refreshed: changed, name: 'subhub-auto-' + now().slice(0, 10).replace(/-/g, '') + '.json' });
+    const refreshed = await saveAutoBackup(ctx.env);
+    return ok({ refreshed: refreshed.changed, name: refreshed.name });
   },
   'POST /api/backups/recovery-plan': previewRequest(buildRecoveryPlan),
   'POST /api/backups/restore-preview': async ctx => {
@@ -3570,8 +3805,10 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/backups/delete': async ctx => {
     const name = str(ctx.data.name);
-    const result = await ctx.env.DB.prepare('DELETE FROM backups WHERE name=?').bind(name).run();
-    return result.meta.changes ? ok({ deleted: name }) : fail('备份不存在', 404);
+    const result = await deleteBackupIfUnprotected(ctx.env.DB, name);
+    if (result.deleted) return ok({ deleted: name });
+    if (result.reason === 'protected') return fail('备份仍在保护期内，先显式释放保护再删除', 409);
+    return fail('备份不存在', 404);
   },
   'GET /api/clash/status': async ctx => ok(await clashStatus(ctx.env)),
   'POST /api/clash/sync': async ctx => ok(await syncClash(ctx.env)),
@@ -3600,12 +3837,15 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const readiness = readyOnly ? filterExportReadyNodes(selectedNodes, target as 'clash' | 'singbox' | 'links' | 'base64') : null;
   const nodes = readiness?.nodes ?? selectedNodes;
   const text = serializeExport(nodes, target as ExportTemplateTarget, st, { clashDownload: target === 'clash' });
-  return { text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
+  const trafficRows = (await ctx.env.DB.prepare('SELECT traffic FROM subscriptions LIMIT 500').all<{ traffic: string }>()).results
+    .map(row => { try { return JSON.parse(row.traffic || '{}'); } catch { return null; } });
+  const userinfo = aggregateSubscriptionUserinfo(trafficRows);
+  return { userinfo, text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + (userinfo || '') + '\n' + text) + '"',
     bytes: textEncoder.encode(text).byteLength, excluded: readiness?.excluded ?? null };
   };
   const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target + (readyOnly ? ':ready-only' : ''), 300_000, load) : await load();
   const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
-    ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', 'subhub-links.txt'];
+    ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', target === 'base64' ? 'subhub-base64.txt' : 'subhub-links.txt'];
   const response = textResponse(ctx, representation.text, kind[0], kind[1]);
   response.headers.set('ETag', representation.etag);
   response.headers.set('Content-Length', String(representation.bytes));
@@ -3614,6 +3854,8 @@ export async function exportResponse(ctx: Context, target: string, conditional =
     response.headers.set('X-Subhub-Export-Excluded', JSON.stringify(representation.excluded));
   }
   if (target === 'clash') response.headers.set('profile-update-interval', '6');
+  response.headers.set('profile-title', profileTitleHeader('WZ PROXY 订阅管家'));
+  if (representation.userinfo) response.headers.set('subscription-userinfo', representation.userinfo);
   if (conditional && matchesSubscriptionETag(ctx.request.headers.get('If-None-Match'), representation.etag)) {
     const headers = new Headers(response.headers);
     headers.delete('Content-Length');
@@ -3669,6 +3911,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
+  'POST /api/subs/sync/circuit/repair',
   'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'POST /api/audit/retention-policy',
   'POST /api/audit/retention-policy/audit/repair', 'POST /api/audit/export/verify/batch',
   'POST /api/audit/export/signature/verify', 'POST /api/rate-limits/report',
@@ -3719,4 +3962,9 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
-  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));
+  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, async leaseToken => {
+    const previous = ctx.dataWriteLeaseToken;
+    ctx.dataWriteLeaseToken = leaseToken || undefined;
+    try { return await handler(ctx); } finally { ctx.dataWriteLeaseToken = previous; }
+  },
+    key === 'POST /api/subs/sync' || key === 'POST /api/subs/sync/preview' || key === 'POST /api/nodes/import') : handler]));

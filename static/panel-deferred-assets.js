@@ -2,6 +2,7 @@
 
 (() => {
   const definitions = Object.freeze({
+    panelSession: { script: 'panel-session' },
     userWorkspace: { mount: '', button: '', label: '个人工作区', script: 'user-workspace', style: 'user-workspace' },
     authRecovery: { script: 'auth-recovery', style: 'auth-recovery' },
     personalDownload: { mount: '', button: '', label: '个人订阅下载', script: 'personal-download', style: 'user-workspace' },
@@ -86,24 +87,44 @@
   function loadScript(record) {
     if (record.scriptLoaded) return Promise.resolve();
     if (record.scriptRequest) return record.scriptRequest;
-    record.scriptRequest = new Promise((resolve, reject) => {
+    let timeout = null, request;
+    request = new Promise((resolve, reject) => {
       const script = document.createElement('script');
       script.src = '/' + record.definition.script + '.js';
       script.async = true;
       script.dataset.panelDeferredAsset = record.name;
       script.onload = () => {
+        if (record.scriptRequest !== request) return;
+        if (timeout !== null) clearTimeout(timeout);
+        if (record.name === 'panelSession' && !window.SubHubSessionBoundary) {
+          script.remove();
+          record.scriptRequest = null;
+          reject(new Error('script_unavailable'));
+          return;
+        }
         record.scriptLoaded = true;
         record.scriptRequest = null;
         resolve();
       };
       script.onerror = () => {
+        if (record.scriptRequest !== request) return;
+        if (timeout !== null) clearTimeout(timeout);
         script.remove();
         record.scriptRequest = null;
         reject(new Error('script_unavailable'));
       };
       document.head.appendChild(script);
+      if (record.name === 'panelSession' && typeof setTimeout === 'function') {
+        timeout = setTimeout(() => {
+          if (record.scriptRequest !== request) return;
+          script.remove();
+          record.scriptRequest = null;
+          reject(new Error('script_timeout'));
+        }, 5000);
+      }
     });
-    return record.scriptRequest;
+    record.scriptRequest = request;
+    return request;
   }
 
   async function ensure(name) {
@@ -119,13 +140,14 @@
     button.setAttribute('aria-busy', 'true');
     const transferFocus = document.activeElement === button;
     const owner = record.guard.epoch?.();
-    const current = () => record.guard.authorized?.() !== false && record.guard.epoch?.() === owner;
+    const generation = record.generation || 0;
+    const current = () => record.generation === generation && record.guard.authorized?.() !== false && record.guard.epoch?.() === owner;
     setFeedback(record, '正在按需加载；尚未发出 API 请求。');
     const request = (async () => {
       try {
         await loadStyle(record);
         await loadScript(record);
-        if (!record.parent.isConnected) return false;
+        if (record.generation !== generation || !record.parent.isConnected) return false;
         if (!current()) {
           button.disabled = false;
           button.setAttribute('aria-disabled', 'false');
@@ -137,10 +159,20 @@
         button.remove();
         record.status?.remove();
         record.mount(record.parent);
-        if (focusRemains) record.parent.querySelector?.('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')?.focus?.({ preventScroll: true });
+        if (focusRemains) {
+          const visible = element => element && !element.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+            (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0);
+          if (visible(record.parent)) {
+            const control = [...(record.parent.querySelectorAll?.('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])') || [])].find(visible);
+            const target = control || record.parent.querySelector?.('h1, h2, h3') || record.parent;
+            if (!control) target.setAttribute('tabindex', '-1');
+            target.focus?.({ preventScroll: true });
+          }
+        }
         record.loaded = true;
         return true;
       } catch {
+        if (!current()) return false;
         record.failed = true;
         if (!button.isConnected && record.parent.isConnected) record.parent.appendChild(button);
         if (record.status && !record.status.isConnected && record.parent.isConnected) record.parent.appendChild(record.status);
@@ -164,8 +196,9 @@
     const button = document.getElementById(definition.button);
     const parent = document.getElementById(definition.mount);
     if (!button || !parent) return false;
-    const record = { name, definition, button, parent, status: document.getElementById(definition.button + 'Status'), mount, guard,
-      loaded: false, failed: false, request: null, styleLoaded: false, styleRequest: null, scriptLoaded: false, scriptRequest: null };
+    const status = document.getElementById(definition.button + 'Status');
+    const record = { name, definition, button, parent, status, statusText: status?.textContent || '', mount, guard,
+      loaded: false, failed: false, generation: 0, request: null, styleLoaded: false, styleRequest: null, scriptLoaded: false, scriptRequest: null };
     records.set(name, record);
     button.addEventListener('click', () => { void ensure(name); });
     return true;
@@ -186,13 +219,16 @@
     if (!definition) return false;
     let record = records.get(name);
     if (!record) {
-      record = { name, definition, guard: {}, loaded: false, styleLoaded: false, scriptLoaded: false };
+      const status = definition.failureStatus && document.getElementById(definition.failureStatus);
+      record = { name, definition, status, statusText: status?.textContent || '', guard: {}, loaded: false, generation: 0, styleLoaded: false, scriptLoaded: false };
       records.set(name, record);
     }
     if (record.loaded) return true;
+    const generation = record.generation;
     try {
       if (record.definition.style) await loadStyle(record);
       await loadScript(record);
+      if (record.generation !== generation || name === 'panelSession' && !window.SubHubSessionBoundary) return false;
       record.loaded = true;
       return true;
     } catch {
@@ -200,9 +236,33 @@
     }
   }
 
+  function reset() {
+    for (const record of records.values()) {
+      setFeedback(record, record.statusText);
+      if (!record.definition.retryButton && (!record.button || record.loaded)) continue;
+      record.generation++;
+      record.loaded = record.failed = false;
+      record.request = null;
+      const { button, parent, status } = record;
+      const retryButton = record.definition.retryButton && document.getElementById(record.definition.retryButton);
+      if (retryButton) {
+        retryButton.hidden = true;
+        retryButton.disabled = false;
+        retryButton.removeAttribute('aria-busy');
+      }
+      if (!button || !parent || parent.isConnected === false) continue;
+      button.disabled = false;
+      button.removeAttribute('aria-disabled');
+      button.removeAttribute('aria-busy');
+      if (!button.isConnected) parent.appendChild(button);
+      if (status && !status.isConnected) parent.appendChild(status);
+    }
+  }
+
   async function loadPageModule(name, ready, restoreFocus = false) {
     const definition = definitions[name];
     const existing = records.get(name);
+    const generation = existing?.generation || 0;
     const showFailure = () => {
       if (definition.failureStatus) {
         const status = document.getElementById(definition.failureStatus);
@@ -215,8 +275,10 @@
       showFailure();
       return false;
     }
-    if (await loadAsset(name)) {
-      const record = records.get(name);
+    const loaded = await loadAsset(name);
+    const record = records.get(name);
+    if (record?.generation !== generation) return false;
+    if (loaded) {
       if (record) record.failed = false;
       const button = definition.retryButton && document.getElementById(definition.retryButton);
       const active = document.activeElement;
@@ -230,7 +292,6 @@
       focusTarget?.focus?.({ preventScroll: true });
       return true;
     }
-    const record = records.get(name);
     if (record) record.failed = true;
     showFailure();
     return false;
@@ -251,8 +312,10 @@
         const status = document.getElementById(definition.failureStatus);
         if (status) status.textContent = definition.retryingStatus || '正在重试加载保存视图…';
         const record = records.get(name);
+        const generation = record?.generation || 0;
         if (record) record.failed = false;
         return loadPageModule(name, ready, restoreFocus).finally(() => {
+          if (records.get(name)?.generation !== generation) return;
           button.disabled = false;
           button.removeAttribute('aria-busy');
         });
@@ -261,5 +324,5 @@
     await Promise.all(modules.map(name => loadPageModule(name, ready)));
   }
 
-  window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, loadAsset, loadPage, snapshot, names: Object.freeze(Object.keys(definitions)) });
+  window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, loadAsset, loadPage, reset, snapshot, names: Object.freeze(Object.keys(definitions)) });
 })();

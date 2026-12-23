@@ -22,7 +22,8 @@ async function rejected(value: Promise<Request | Response>, status: number) {
 
 test('small public and user bodies are buffered with their headers and JSON intact', async () => {
   for (const path of ['/api/login', '/api/register?source=panel', '/api/setup', '/api/my/subscription/request', '/api/my/subscription/rotate', '/api/users/password', '/api/logout',
-    '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions/revoke', '/api/users/create', '/api/security/revoke-sessions']) {
+    '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions/revoke', '/api/users/create', '/api/security/revoke-sessions',
+    '/api/subscriptions/signed-link/revoke-token']) {
     const text = JSON.stringify({ username: 'synthetic-user', password: 'synthetic-password', note: '\u4e2d' });
     const incoming = request(path, text, {
       'Content-Length': '1', 'CF-Connecting-IP': '198.51.100.19', Cookie: 'synthetic-cookie=value',
@@ -89,6 +90,14 @@ test('malformed JSON and non-object authentication payloads reject before queuin
   const body = new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('SYNTHETIC_PRIVATE_DETAIL')); } });
   const response = await rejected(prepareSmallJsonRequest(request('/api/login', body)), 400);
   assert.doesNotMatch(await response.text(), /SYNTHETIC_PRIVATE_DETAIL/);
+});
+
+test('small JSON bodies enforce structural depth and strict UTF-8 decoding', async () => {
+  let nested = '0';
+  for (let index = 0; index < 33; index++) nested = `{"a":${nested}}`;
+  await rejected(prepareSmallJsonRequest(request('/api/login', nested)), 400);
+  const malformed = new Uint8Array([123, 34, 110, 111, 116, 101, 34, 58, 34, 0xc3, 0x28, 34, 125]);
+  await rejected(prepareSmallJsonRequest(request('/api/login', malformed)), 400);
 });
 
 test('unfinished public bodies time out and cancel without waiting for cancel hooks', async t => {

@@ -511,11 +511,12 @@ test('preset statistics derive outcome, status and latest match from retained au
 
 test('preset statistics support bounded filters and deterministic CSV export', () => {
   let state = updateAuditFilterPresets(null, create(), now)!.state;
-  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'server-errors', name: 'Server errors', filters: { status: 503 } }, now + 1)!.state;
+  const formulaName = '=HYPERLINK("https://example.invalid")';
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'server-errors', name: formulaName, filters: { status: 503 } }, now + 1)!.state;
   let audit = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
   audit = appendAuditLog(audit, { action: 'POST /api/settings', status: 503 }, now - 500);
-  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams('q=errors&minMatchingEntries=1&statusClass=5xx'));
-  assert.deepEqual(query, { presetIds: null, requires: null, excludes: null, q: 'errors', minMatchingEntries: 1, minSuccessEntries: null,
+  const query = parseAuditFilterPresetStatisticsQuery(new URLSearchParams('q=server&minMatchingEntries=1&statusClass=5xx'));
+  assert.deepEqual(query, { presetIds: null, requires: null, excludes: null, q: 'server', minMatchingEntries: 1, minSuccessEntries: null,
     minRejectedEntries: null, minFailedEntries: null, outcome: null, statusClass: '5xx',
     since: null, until: null, compare: null, format: 'json' });
   const report = auditFilterPresetStatistics(state, audit, now + 1, query);
@@ -524,6 +525,7 @@ test('preset statistics support bounded filters and deterministic CSV export', (
   const csv = auditFilterPresetStatisticsDownload(state, audit, { ...query, format: 'csv' }, now + 1);
   assert.match(csv.text, /^\uFEFF"record_type","generated_at","scope"/);
   assert.match(csv.text, /"server-errors"/);
+  assert.ok(csv.text.includes(`"'${formulaName.replaceAll('"', '""')}"`));
   for (const value of ['q=', 'minMatchingEntries=1000', 'outcome=unknown', 'statusClass=6xx', 'format=xml',
     'minSuccessEntries=1000', 'minRejectedEntries=-1', 'minFailedEntries=1.5', 'minFailedEntries=01',
     'minSuccessEntries=0&minSuccessEntries=1',
@@ -901,6 +903,13 @@ test('preset bundle export selects requested presets and emits stable CSV withou
     'id=%20failed-imports', 'q=errors&q=reviewed', 'status=99', 'lookbackDays=8', 'action=POST%20%2Fapi%2Fprivate']) {
     assert.throws(() => parseAuditFilterPresetBundleExportQuery(new URLSearchParams(value)), /查询参数无效/);
   }
+});
+
+test('preset bundle CSV prefixes formula-like user names as text', () => {
+  const state = updateAuditFilterPresets(null, create({ id: 'formula', name: '=1+1' }), now)!.state;
+  const query = parseAuditFilterPresetBundleExportQuery(new URLSearchParams('id=formula&format=csv'));
+  const csv = auditFilterPresetBundleDownload(state, query, now).text;
+  assert.ok(csv.includes("\"'=1+1\""));
 });
 
 test('bundle merge imports atomically with local revisions and timestamps', () => {

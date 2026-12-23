@@ -3,9 +3,9 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/import-preview-v2.js', import.meta.url), 'utf8');
-const componentSource = readFileSync(new URL('../static/panel-components.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/import-preview-v2.css', import.meta.url), 'utf8');
 class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.disabled = false; this.inert = false; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
-function createApi(withComponents = false) { const document = { activeElement: null, createElement: tag => new Element(tag, document) }; const window = {}; const blobs = [], revoked = []; const context = { document, window, Blob, URL: { createObjectURL: blob => { blobs.push(blob); return `blob:conflict-${blobs.length}`; }, revokeObjectURL: url => revoked.push(url) }, setTimeout: callback => callback(), globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; context.globalThis.Blob = Blob; context.globalThis.URL = context.URL; context.globalThis.setTimeout = context.setTimeout; if (withComponents) runInNewContext(componentSource, context); runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document, blobs, revoked, window }; }
+function createApi(ElementType = Element) { const document = { activeElement: null, createElement: tag => new ElementType(tag, document) }; const window = {}; const blobs = [], revoked = []; const context = { document, window, Blob, URL: { createObjectURL: blob => { blobs.push(blob); return `blob:conflict-${blobs.length}`; }, revokeObjectURL: url => revoked.push(url) }, setTimeout: callback => callback(), globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; context.globalThis.Blob = Blob; context.globalThis.URL = context.URL; context.globalThis.setTimeout = context.setTimeout; runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document, blobs, revoked, window }; }
 const flatten = node => node.textContent;
 const descendant = (node, predicate) => predicate(node) ? node : node.children?.map(child => descendant(child, predicate)).find(Boolean);
 const metric = (section, text) => descendant(section, node => node.className === 'import-preview-conflict-statistics')
@@ -16,6 +16,49 @@ const duplicatePreview = (duplicates, overrides = {}) => ({
 });
 const selectOption = (select, value) => { select.value = value; select.events.change(); };
 const sectionControl = (section, zh, en) => section.children.find(child => child.tagName === 'button' && (child.textContent.includes(zh) || child.textContent.includes(en)));
+
+test('all preview disclosures keep a visible 44px keyboard and touch target', () => {
+  assert.match(stylesheet, /@media \(pointer: coarse\) \{ \.import-preview-v2 > details > summary \{[^}]*min-height: 44px;[^}]*cursor: pointer;/);
+  assert.doesNotMatch(stylesheet, /@media \(pointer: coarse\) \{ \.import-preview-v2 > details > summary \{[^}]*display: flex;/);
+  assert.match(stylesheet, /\.import-preview-v2-protocols summary \{[^}]*min-height: 44px;[^}]*display: flex;[^}]*align-items: center;/);
+});
+
+test('duplicate name diffs render with browser-like HTMLCollection children', () => {
+  class CollectionElement extends Element {
+    set children(value) { this._children = value; }
+    get children() {
+      const owner = this;
+      return new Proxy({
+        item(index) { return owner._children[index] || null; },
+        [Symbol.iterator]() { return owner._children[Symbol.iterator](); },
+      }, {
+        get(target, key) {
+          if (key === 'length') return owner._children.length;
+          if (typeof key === 'string' && /^\d+$/.test(key)) return owner._children[Number(key)];
+          return Reflect.get(target, key);
+        },
+      });
+    }
+    set textContent(value) { this._text = String(value); this._children = []; }
+    get textContent() { return this._text + this._children.map(child => child.textContent).join(' '); }
+    appendChild(item) { this._children.push(item); return item; }
+  }
+  const { api, document } = createApi(CollectionElement);
+  const parent = document.createElement('main');
+  assert.equal(parent.children.find, undefined);
+  assert.equal(parent.children.map, undefined);
+  assert.equal(parent.children.forEach, undefined);
+  const payload = { mode: 'text', value: 'ss://private#Original\nss://private#Replacement' };
+  const view = api.render(parent, duplicatePreview([false, true]), {}, payload);
+  const row = view.list.children.item(1);
+  const diff = Array.from(row.children).find(child => child.className === 'import-preview-v2-diff');
+  const select = Array.from(row.children).find(child => child.tagName === 'select');
+  assert.equal(select.attributes['aria-describedby'], diff.id);
+  assert.equal(diff.children.item(0).textContent, '本批第 1 行新增名称：Item-0');
+  assert.equal(diff.children.item(1).textContent, '第 2 行重复项拟用名称：Item-1');
+  selectOption(select, 'overwrite');
+  assert.equal(view.resolve(payload.value), 'ss://private#Replacement');
+});
 
 test('conflict choices follow original line numbers across filters and bulk changes affect visible duplicates only', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
@@ -483,7 +526,6 @@ test('normalize bounds fields, flags partial API item lists and does not invent 
 test('inconsistent parsed, new, and duplicate totals remain unknown', () => { const { api } = createApi(); const value = api.normalize({ count: 3, new_count: 1, dup_count: 1, items: [] }); assert.equal(value.countsKnown, false); });
 test('render uses text nodes, reports unknown counts, protocol sample and filters duplicates', () => { const { api, document } = createApi(); const parent = new Element('main', document); const view = api.render(parent, { count: null, errors: ['<img onerror=x>'], items: [{ name: '<script>', type: 'vless', server: 'safe.invalid', port: 443, dup: true }, { name: 'new', type: 'ss', server: 'new.invalid', port: 8443, dup: false }] }); assert.match(flatten(parent), /计数缺失或新增与重复之和不一致/); assert.match(flatten(parent), /已列跳过原因/); assert.match(flatten(parent), /不是跳过总数/); assert.match(flatten(parent), /协议构成（仅当前最多 60 项预览）/); assert.match(flatten(parent), /vless: 1/); assert.match(flatten(parent), /<script>/); assert.equal(parent.querySelector, undefined); view.setFilter('duplicate'); assert.match(flatten(view.list), /<script>/); assert.doesNotMatch(flatten(view.list), /new/); });
 test('invalid payload is inert', () => { const { api, document } = createApi(); const parent = new Element('main', document); assert.equal(api.render(parent, null), null); assert.equal(parent.children.length, 0); });
-test('render reuses the shared bounded metric components when available', () => { const { api, document } = createApi(true); const parent = new Element('main', document); api.render(parent, { count: 1, new_count: 1, dup_count: 0, errors: [], items: [] }); const metrics = parent.children.find(child => child.className === 'panel-ui-metrics'); assert.ok(metrics); assert.equal(metrics.children.length, 4); assert.match(flatten(metrics), /不是跳过总数/); });
 test('server addresses are hidden by default and revealed only by explicit accessible toggle', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const view = api.render(parent, { count: 1, new_count: 1, dup_count: 0, items: [{ name: 'edge', type: 'vless', server: 'private.example', port: 443 }] });

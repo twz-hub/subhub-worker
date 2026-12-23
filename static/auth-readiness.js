@@ -27,13 +27,13 @@
     const schedule = options.setTimeout || root.setTimeout?.bind(root);
     const cancel = options.clearTimeout || root.clearTimeout?.bind(root);
     let phase = null;
+    let phaseGeneration = 0;
     let online = root.navigator?.onLine !== false;
     let retryPending = false;
     let retryGeneration = 0;
     let retryCount = 0;
     let checkStartedAt = null;
     let slowCheckTimer = null;
-    let mobileAssetRequest = null;
     let disposed = false;
 
     function durationLabel(milliseconds) {
@@ -49,7 +49,7 @@
     function checkMessage() {
       return retryCount
         ? `手动重查（${retryCount} 次）；不会重发密码。`
-        : phases.checking.message;
+        : phases.checking[1];
     }
 
     function beginCheck() {
@@ -79,20 +79,6 @@
       checkStartedAt = null;
     }
 
-    function loadMobileEnhancements() {
-      if (root.SubHubMobileUX?.sync) return Promise.resolve(true);
-      if (mobileAssetRequest) return mobileAssetRequest;
-      if (typeof document.createElement !== 'function' || !document.head?.appendChild) return Promise.resolve(false);
-      mobileAssetRequest = new Promise(resolve => {
-        const script = document.createElement('script');
-        script.src = '/mobile-ux.js';
-        script.onload = () => { mobileAssetRequest = null; resolve(true); };
-        script.onerror = () => { mobileAssetRequest = null; resolve(false); };
-        document.head.appendChild(script);
-      });
-      return mobileAssetRequest;
-    }
-
     function updateNetwork() {
       network.hidden = phase !== 'unavailable';
       network.textContent = online
@@ -103,6 +89,7 @@
 
     function setPhase(next) {
       if (disposed) return false;
+      phaseGeneration++;
       if (phase === 'checking' && next !== 'checking') finishCheck(next);
       if (next === 'checking' && phase !== 'checking') beginCheck();
       phase = next;
@@ -172,11 +159,12 @@
         if (error.status >= 500) title.textContent = '服务暂不可用';
         else if (error.message.includes('超时')) title.textContent = '检查超时';
       },
-      unauthenticated: () => setPhase('unauthenticated'),
+      unauthenticated: () => { globalThis.SubHubPanelDeferredAssets?.reset?.(); return setPhase('unauthenticated'); },
       async authenticated() {
-        topbar.hidden = false;
-        shell.hidden = false;
-        await loadMobileEnhancements();
+        const generation = ++phaseGeneration;
+        const ready = await root.SubHubSessionBoundary?.ready?.() === true;
+        if (disposed || generation !== phaseGeneration) return false;
+        if (!ready) { setPhase('unavailable'); return false; }
         return setPhase('authenticated');
       },
       ready() { return this.authenticated(); },
@@ -184,6 +172,7 @@
       snapshot: () => Object.freeze({ phase, online, retryPending }),
       dispose() {
         disposed = true;
+        phaseGeneration++;
         clearSlowCheck();
         retryButton.removeEventListener?.('click', handleRetry);
         eventTarget.removeEventListener?.('online', handleOnline);

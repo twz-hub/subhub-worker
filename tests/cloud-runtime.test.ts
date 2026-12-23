@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   ApplicationCache, D1UsageGuard, freshUsage, invalidateHealthViews, meteredDatabase, READ_SOFT_LIMIT, WRITE_SOFT_LIMIT,
 } from '../src/cloud-runtime.ts';
+import type { CloudRuntime } from '../src/cloud-runtime.ts';
 import { nextUtcDay } from '../src/free-policy.ts';
 import { AppSignal } from '../src/util.ts';
 
@@ -84,6 +85,31 @@ test('usage snapshots are copied, enforce separate limits, and reset on a UTC da
 test('a stale persisted usage day is discarded at construction', () => {
   const guard = new D1UsageGuard({ day: '2026-11-18', rows_read: READ_SOFT_LIMIT, rows_written: WRITE_SOFT_LIMIT }, () => START);
   assert.deepEqual(guard.usage, freshUsage(START));
+});
+
+test('malformed same-day persisted usage fails closed at hard limits', () => {
+  const badValues = [undefined, NaN, Infinity, -1, 1.5, '7', Number.MAX_SAFE_INTEGER + 1];
+  for (const value of badValues) {
+    const readGuard = new D1UsageGuard({ day: '2026-11-19', rows_read: value as any, rows_written: 0 }, () => START);
+    assert.equal(readGuard.usage.rows_read, 4_800_000);
+    assert.throws(() => readGuard.check(false), /FREE_D1_BUDGET/);
+    readGuard.record({ meta: { rows_read: 3, rows_written: 2 } });
+    assert.equal(Number.isFinite(readGuard.usage.rows_read), true);
+
+    const writeGuard = new D1UsageGuard({ day: '2026-11-19', rows_read: 0, rows_written: value as any }, () => START);
+    assert.equal(writeGuard.usage.rows_written, 90_000);
+    assert.throws(() => writeGuard.check(true), /FREE_D1_BUDGET/);
+    writeGuard.essential = true;
+    assert.throws(() => writeGuard.check(true), /FREE_D1_BUDGET/);
+  }
+});
+
+test('retention policy runtime contract remains awaitable', async () => {
+  const runtime: Pick<CloudRuntime, 'setRetentionPolicy'> = {
+    setRetentionPolicy: async () => undefined,
+  };
+  const result: Promise<void> = runtime.setRetentionPolicy!({ mode: 'compact' });
+  await result;
 });
 
 test('read limit blocks reads and writes before native operations run', async () => {

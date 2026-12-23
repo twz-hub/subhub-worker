@@ -20,7 +20,7 @@ function unsupported(id: string, patch: Partial<NodeRecord> = {}): NodeRecord {
 }
 
 type Group = { name: string; members: string[] };
-function assertGraph(proxies: string[], groups: Group[], root: string, builtins: string[] = ['DIRECT', 'REJECT']) {
+function assertGraph(proxies: string[], groups: Group[], root: string, builtins: string[] = ['DIRECT', 'REJECT', 'GLOBAL']) {
   const names = [...proxies, ...groups.map(group => group.name), ...builtins];
   assert.equal(new Set(names).size, names.length, 'every node and group name is unambiguous');
   const known = new Set(names), byName = new Map(groups.map(group => [group.name, group.members]));
@@ -54,7 +54,7 @@ function assertSingboxGraph(config: ReturnType<typeof toSingboxConfig>['config']
   const groups = config.outbounds.filter(outbound => ['selector', 'urltest'].includes(outbound.type));
   const proxies = config.outbounds.filter(outbound => !['selector', 'urltest', 'direct'].includes(outbound.type));
   assertGraph(proxies.map(proxy => proxy.tag), groups.map(group => ({ name: group.tag, members: group.outbounds })),
-    config.route.final, config.outbounds.filter(outbound => outbound.type === 'direct').map(outbound => outbound.tag));
+    config.route.final, [...config.outbounds.filter(outbound => outbound.type === 'direct').map(outbound => outbound.tag), 'GLOBAL']);
 }
 
 test('Clash YAML and sing-box preserve country/custom groups, pinned order and exclusions', () => {
@@ -85,7 +85,7 @@ test('Clash YAML and sing-box preserve country/custom groups, pinned order and e
 });
 
 test('reserved names and repeated node/group labels do not create broken client references', () => {
-  const names = ['DIRECT', 'REJECT', '\u{1f680} 节点选择', '\u267b\ufe0f 自动选择',
+  const names = ['DIRECT', 'REJECT', 'GLOBAL', '\u{1f680} 节点选择', '\u267b\ufe0f 自动选择',
     '\u{1f41f} 漏网之鱼', 'same', 'same #2', 'same', '\u{1f3f7}\ufe0f Custom', '\u{1f3f7}\ufe0f Custom · Auto'];
   const nodes = names.map((name, index) => node('collision-' + index, { name, node_group: 'Custom' }));
   nodes.push(node('other-group', { node_group: 'Custom #2' }));
@@ -94,7 +94,23 @@ test('reserved names and repeated node/group labels do not create broken client 
   const singbox = toSingboxConfig(nodes, false, clash);
   assertSingboxGraph(singbox.config);
   assert.equal(singbox.info.proxy_count, nodes.length);
-  assert.deepEqual(singbox.info.countries.map(country => [country.key, country.count]), [['G|Custom', 10], ['G|Custom #2', 1]]);
+  assert.deepEqual(singbox.info.countries.map(country => [country.key, country.count]), [['G|Custom', 11], ['G|Custom #2', 1]]);
+  assert.ok(clash.config.proxies.every((proxy: any) => !['DIRECT', 'REJECT', 'GLOBAL'].includes(proxy.name)));
+});
+
+test('blank node names fall back to endpoint names and preserve suffix collision order', () => {
+  const first = node('blank', { name: ' \t\r\n' });
+  const second = node('named', { name: 'ss-blank.example.invalid' });
+  const clash = buildConfig([first, second]);
+  assert.deepEqual(clash.config.proxies.map((proxy: any) => proxy.name), [
+    'ss-blank.example.invalid', 'ss-blank.example.invalid #2',
+  ]);
+  assertClashGraph(parse(configYAML(clash.config)));
+  const singbox = toSingboxConfig([first, second], false, clash);
+  assertSingboxGraph(singbox.config);
+  assert.deepEqual(singbox.config.outbounds.filter(outbound => outbound.type === 'shadowsocks').map(outbound => outbound.tag), [
+    'ss-blank.example.invalid', 'ss-blank.example.invalid #2',
+  ]);
 });
 
 test('sing-box omits unsupported-only regions and rebuilds membership without dangling Auto groups', () => {

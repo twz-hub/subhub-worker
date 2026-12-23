@@ -246,8 +246,11 @@
     let target = focus.kind === 'compare'
       ? findDescendant(body, item => item.getAttribute?.('data-map-compare') === focus.region && item.getAttribute?.('data-map-compare-action') === focus.action)
       : findDescendant(body, item => item.getAttribute?.('data-map-compare-action') === focus.action);
+    if (target?.disabled) target = null;
     if (!target && focus.kind === 'compare') target = findDescendant(body, item => item.getAttribute?.('data-map-compare') === focus.region && item.getAttribute?.('data-map-compare-action') === 'toggle');
-    if (!target && focus.kind === 'compare-action') target = findDescendant(body, item => item.getAttribute?.('data-map-compare-action') === 'clear');
+    if (!target && focus.kind === 'compare-action') {
+      target = findDescendant(body, item => item.getAttribute?.('data-map-compare-action') === 'toggle' && !item.disabled);
+    }
     target?.focus?.({ preventScroll: true });
     return Boolean(target);
   }
@@ -317,50 +320,59 @@
     if (!regions.length) {
       body.appendChild(create('p', text('没有匹配地区。清空地区搜索以恢复全部标签。', 'No matching region. Clear the region search to restore all labels.')));
       const comparePanel = renderComparePanel(data, current, focus, regions); body.appendChild(comparePanel);
-      if (!restoreCompareFocus(focus) && (focus?.region || focus?.kind === 'table')) search.focus();
+      if (!restoreCompareFocus(focus) && (focus?.region || focus?.kind === 'table' || ['compare', 'compare-action'].includes(focus?.kind))) search.focus();
       return data;
     }
     let regionTarget = null;
-    const map = svgElement('svg', { viewBox: '0 0 520 260', class: 'panel-node-map-svg', role: visible.length ? 'group' : 'img', 'aria-label': text('节点地区标签示意图；匹配数据见后方表格', 'Schematic node region labels; matching data follows in the table'), focusable: 'false' });
-    for (const latitude of [65, 130, 195]) map.appendChild(svgElement('path', { d: 'M 10 ' + latitude + ' H 510', class: 'panel-node-map-grid' }));
-    for (const longitude of [130, 260, 390]) map.appendChild(svgElement('path', { d: 'M ' + longitude + ' 10 V 250', class: 'panel-node-map-grid' }));
-    const largestVisible = Math.max(1, ...visible.map(row => row.total));
-    for (const row of visible) {
-      const [horizontal, vertical] = anchors[row.code];
-      const band = row.averageScore === null ? 'unknown' : row.averageScore >= 80 ? 'excellent' : row.averageScore >= 60 ? 'good' : 'watch';
-      const regionName = regionLabel(row.code);
-      const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / largestVisible), class: 'panel-node-map-point quality-' + band,
-        role: 'button', tabindex: '0', 'data-map-region': row.code, 'data-map-kind': 'point',
-        'aria-label': text('筛选地区：', 'Filter region: ') + regionName + ' (' + row.code + ') · ' + row.total + text(' 个节点', ' nodes') });
-      if (focus?.kind === 'point' && focus.region === row.code) regionTarget = point;
-      let spacePressed = false;
-      const selectRegion = () => {
-        if (authorized() && owner === dependencies.epoch?.() && revision === generation) dependencies.onCountry?.(row.code);
+    if (visible.length) {
+      const map = svgElement('svg', { viewBox: '0 0 520 260', class: 'panel-node-map-svg', role: 'group', 'aria-label': text('节点地区标签示意图；匹配数据见后方表格', 'Schematic node region labels; matching data follows in the table'), focusable: 'false' });
+      for (const latitude of [65, 130, 195]) map.appendChild(svgElement('path', { d: 'M 10 ' + latitude + ' H 510', class: 'panel-node-map-grid' }));
+      for (const longitude of [130, 260, 390]) map.appendChild(svgElement('path', { d: 'M ' + longitude + ' 10 V 250', class: 'panel-node-map-grid' }));
+      const hitLayer = svgElement('g', { 'aria-hidden': 'true' }); map.appendChild(hitLayer);
+      const largestVisible = Math.max(1, ...visible.map(row => row.total));
+      const selectRegion = code => { if (current()) dependencies.onCountry?.(code); };
+      const selectNearestHit = (event, fallback) => {
+        const rect = map.getBoundingClientRect?.(), matrix = map.getScreenCTM?.(), position = matrix?.inverse && map.createSVGPoint ? Object.assign(map.createSVGPoint(), { x: event?.clientX, y: event?.clientY }).matrixTransform(matrix.inverse()) : rect?.width ? { x: (event?.clientX - rect.left) * 520 / rect.width, y: (event?.clientY - rect.top) * 260 / rect.height } : null;
+        let code = fallback, distance = Infinity;
+        for (const row of visible) { const [x, y] = anchors[row.code], next = position && (x - position.x) ** 2 + (y - position.y) ** 2; if (next < distance) { distance = next; code = row.code; } }
+        selectRegion(code);
       };
-      point.addEventListener('click', selectRegion);
-      point.addEventListener('keydown', event => {
-        if (event.key === 'Enter') {
+      for (const row of visible) {
+        const [horizontal, vertical] = anchors[row.code];
+        const band = row.averageScore === null ? 'unknown' : row.averageScore >= 80 ? 'excellent' : row.averageScore >= 60 ? 'good' : 'watch';
+        const regionName = regionLabel(row.code);
+        const radius = 3 + 7 * Math.sqrt(row.total / largestVisible);
+        const point = svgElement('circle', { cx: horizontal, cy: vertical, r: radius, class: 'panel-node-map-point quality-' + band,
+          role: 'button', tabindex: '0', 'data-map-region': row.code, 'data-map-kind': 'point',
+          'aria-label': text('筛选地区：', 'Filter region: ') + regionName + ' (' + row.code + ') · ' + row.total + text(' 个节点', ' nodes') });
+        if (focus?.kind === 'point' && focus.region === row.code) regionTarget = point;
+        let spacePressed = false;
+        point.addEventListener('click', () => selectRegion(row.code));
+        point.addEventListener('keydown', event => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            if (!event.repeat) selectRegion(row.code);
+          } else if (event.key === ' ') {
+            event.preventDefault();
+            if (!event.repeat) spacePressed = true;
+          }
+        });
+        point.addEventListener('keyup', event => {
+          if (event.key !== ' ') return;
           event.preventDefault();
-          if (!event.repeat) selectRegion();
-        } else if (event.key === ' ') {
-          event.preventDefault();
-          if (!event.repeat) spacePressed = true;
-        }
-      });
-      point.addEventListener('keyup', event => {
-        if (event.key !== ' ') return;
-        event.preventDefault();
-        if (!spacePressed) return;
-        spacePressed = false;
-        selectRegion();
-      });
-      point.addEventListener('blur', () => { spacePressed = false; });
-      const title = svgElement('title', {}); title.textContent = regionName + ' (' + row.code + '): ' + row.total + (row.averageScore === null ? '' : ' · ' + row.averageScore); point.appendChild(title); map.appendChild(point);
-      const label = svgElement('text', { x: horizontal + 8, y: vertical - 7, class: 'panel-node-map-label', 'aria-hidden': 'true' }); label.textContent = row.code; map.appendChild(label);
-    }
-    body.appendChild(map);
-    body.appendChild(create('p', text('圆点大小表示筛选后地区的相对节点数量。图中最多展示 20 个有锚点的匹配地区，表格展示匹配标签；质量分使用近期最多 14 条有效 TCP 历史，待评估不算零分。', 'Dot size compares matching regions by node count. The map shows up to 20 anchored matches and the table shows matching labels. Quality uses up to 14 recent valid TCP observations; unevaluated nodes are not zero scores.'), 'panel-node-map-note'));
-    if (!visible.length) body.appendChild(create('p', text('匹配标签没有地图锚点；表格仍提供完整的筛选结果。', 'Matching labels have no map anchors; the table still provides the filtered results.'), 'panel-node-map-note'));
+          if (!spacePressed) return;
+          spacePressed = false;
+          selectRegion(row.code);
+        });
+        point.addEventListener('blur', () => { spacePressed = false; });
+        const title = svgElement('title', {}); title.textContent = regionName + ' (' + row.code + '): ' + row.total + (row.averageScore === null ? '' : ' · ' + row.averageScore); point.appendChild(title); map.appendChild(point);
+        const hit = svgElement('circle', { cx: horizontal, cy: vertical, r: radius, class: 'panel-node-map-hit', 'aria-hidden': 'true', focusable: 'false' });
+        hit.addEventListener('click', event => selectNearestHit(event, row.code)); hitLayer.appendChild(hit);
+        const label = svgElement('text', { x: horizontal + 8, y: vertical - 7, class: 'panel-node-map-label', 'aria-hidden': 'true' }); label.textContent = row.code; map.appendChild(label);
+      }
+      body.appendChild(map);
+      body.appendChild(create('p', text('圆点大小表示筛选后地区的相对节点数量。图中最多展示 20 个有锚点的匹配地区，表格展示匹配标签；质量分使用近期最多 14 条有效 TCP 历史，待评估不算零分。', 'Dot size compares matching regions by node count. The map shows up to 20 anchored matches and the table shows matching labels. Quality uses up to 14 recent valid TCP observations; unevaluated nodes are not zero scores.'), 'panel-node-map-note'));
+    } else body.appendChild(create('p', text('匹配标签没有地图锚点；表格仍提供完整的筛选结果。', 'Matching labels have no map anchors; the table still provides the filtered results.'), 'panel-node-map-note'));
     const table = create('table'), caption = create('caption', text('匹配地区标签与质量（地区按钮可筛选节点）', 'Matching region labels and quality (region buttons filter nodes)')), head = create('thead'), headings = create('tr');
     for (const title of [text('地区标签', 'Region label'), text('节点数', 'Nodes'), text('存活 / 失效 / 待检测', 'Alive / dead / untested'), text('测活可用率', 'Probe availability'), text('平均质量', 'Average quality'), text('评分覆盖', 'Score coverage')]) { const cell = create('th', title); cell.setAttribute('scope', 'col'); headings.appendChild(cell); }
     head.appendChild(headings);

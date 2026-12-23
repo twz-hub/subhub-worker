@@ -322,6 +322,17 @@ async function prefixBatch(view, prefix) {
   await view.button('确认批量改名').events.click();
 }
 
+test('clearing history restores focus to an available edit field when no report remains', async () => {
+  const storage = historyStorage(), view = fixture({ storage });
+  await prefixBatch(view, 'focus ');
+  const clear = view.button('清空本机改名历史');
+  clear.focus();
+  view.state.confirm = async () => { view.document.body.focus(); return true; };
+  await clear.events.click();
+  assert.equal(storage.read(), null);
+  assert.equal(view.document.activeElement, view.input('查找文字'));
+});
+
 function filterHistory(view, label, value) {
   const select = view.input(label);
   select.value = value;

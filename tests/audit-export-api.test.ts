@@ -19,7 +19,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 const { applicationFetch } = await import('../src/application');
 
 const secret = 'synthetic-audit-export-secret-at-least-32-characters';
-function fixture(role: 'admin' | 'user') {
+function fixture(role: 'admin' | 'user', rateLimitedAction?: string) {
   let log = appendAuditLog(null, { action: 'POST /api/retention', status: 200 }, Date.now() - 1000);
   let signingRotation: unknown = null;
   const events: AdminAuditEvent[] = [];
@@ -32,6 +32,7 @@ function fixture(role: 'admin' | 'user') {
     }, async all() { throw new Error('UNEXPECTED_D1'); } }; return statement;
   } };
   const env = { SESSION_SECRET: secret, DB: db, CLOUD: {
+    admitApiRequest: (method: string, path: string) => method + ' ' + path === rateLimitedAction ? 17 : 0,
     adminAuditLog: () => ({ scope: 'retained_admin_operations', entries: log.entries }),
     auditTrends: (query: any) => auditTrendReport({ version: 1, sequence: log.sequence, entries: log.entries }, query),
     downloadAuditTrends: (query: any, format: 'json' | 'ndjson' | 'csv') =>
@@ -94,6 +95,15 @@ test('audit export requires admin, is bounded and returns download headers witho
   assert.equal((await fixture('user').request('/api/audit/export')).status, 403);
   assert.equal((await fixture('user').request('/api/audit/export/signature/verify', true, 'POST', signature)).status, 403);
   assert.equal((await admin.request('/api/audit/export', false)).status, 401);
+});
+
+test('rate-limited signed-link revocation records a fixed administrator audit event', async () => {
+  const admin = fixture('admin', 'POST /api/subscriptions/signed-link/revoke-token');
+  const response = await admin.request('/api/subscriptions/signed-link/revoke-token', true, 'POST', {
+    action: 'preview', token: 'sk-' + 'a'.repeat(32),
+  });
+  assert.equal(response.status, 429);
+  assert.deepEqual(admin.events, [{ action: 'POST /api/subscriptions/signed-link/revoke-token', status: 429 }]);
 });
 
 test('hourly grouped audit export is available through the authenticated download route', async () => {
@@ -194,7 +204,7 @@ test('audit proof download exposes chain metadata and rejects ordinary filters',
   assert.equal(lines[0].integrity, 'verified');
   assert.equal(lines[0].completeRetainedSet, true);
   assert.equal(lines[1].type, 'entry');
-  assert.equal(typeof lines[1].hash, 'string');
+  assert.match(lines[1].hash, /^[a-f0-9]{64}$/);
   const invalid = await admin.request('/api/audit/export?scope=proof&outcome=success');
   assert.equal(invalid.status, 400);
 });

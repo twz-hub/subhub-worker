@@ -4,8 +4,9 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
-import { inspectRecoveryPoints, normalizeBackupForRestore, previewBackupRestore, previewStoredBackupRestore, restoreBackup,
-  backupRestoreTargetFingerprint, restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
+import { changeBackupProtection } from '../src/backup-protection.ts';
+import { inspectRecoveryPoints, normalizeBackupForRestore, parseRecoveryPointPageRequest, previewBackupRestore,
+  previewStoredBackupRestore, restoreBackup, backupRestoreTargetFingerprint, restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
 import { FINGERPRINT_VERSION, fingerprint } from '../src/parser.ts';
 import { backupPayload, nodeInsertStatements, syncSubscription } from '../src/store.ts';
@@ -13,7 +14,8 @@ import type { Env, NodeRecord } from '../src/types.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 type Row = Record<string, any>;
-const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql']
+const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql',
+  '0012_backup_retention_protections.sql', '0014_backup_recovery_point_page_index.sql']
   .map(name => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8')).join('\n');
 
 class MemoryStatement {
@@ -247,6 +249,75 @@ test('automatic backup stores per-chunk hashes and recovery-point inspection ide
   assert.deepEqual(damaged.failure, { code: 'BACKUP_CHUNK_DIGEST_MISMATCH', part: 0 });
 });
 
+test('recovery-point inventory pages all retained points with a stable bounded keyset cursor', async context => {
+  const { env, db } = fixture(context);
+  const backups: Array<{ name: string; body: string; digest: string }> = [];
+  for (let index = 0; index < 16; index++) {
+    const name = `subhub-page-${String(index).padStart(2, '0')}.json`;
+    const body = serializeBackup({ version: 3, nodes: [], tokens: [], subs: [], settings: { revision: index } });
+    const digest = createHash('sha256').update(body).digest('hex');
+    const created = new Date(Date.parse('2026-12-01T00:00:00.000Z') + Math.floor(index / 2) * 60_000).toISOString();
+    db.connection.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)')
+      .run(name, Buffer.byteLength(body), created, digest);
+    db.connection.prepare('INSERT INTO backup_chunks(name,part,body,sha256) VALUES(?,0,?,?)').run(name, body, digest);
+    backups.push({ name, body, digest });
+  }
+  const protectedPoint = backups[0];
+  await changeBackupProtection(env.DB, { action: 'protect', confirmed: true, expectedStateRevision: 0,
+    expectedRevision: 0, name: protectedPoint.name, expiresInDays: 30 }, protectedPoint.digest, Date.now());
+
+  const first = await inspectRecoveryPoints(env);
+  assert.equal(first.retained, 16);
+  assert.equal(first.limit, 14);
+  assert.equal(first.points.length, 14);
+  assert.ok(first.nextBefore);
+  assert.equal(first.points.some(point => point.name === protectedPoint.name), false);
+  db.connection.prepare('DELETE FROM backups WHERE name=?').run(first.points.at(-1)!.name);
+  const secondRequest = parseRecoveryPointPageRequest(new URLSearchParams(`limit=14&before=${first.nextBefore}`));
+  const second = await inspectRecoveryPoints(env, secondRequest);
+  assert.equal(second.points.length, 2);
+  assert.equal(second.nextBefore, null);
+  assert.ok(second.points.some(point => point.name === protectedPoint.name));
+  const names = [...first.points, ...second.points].map(point => point.name);
+  assert.deepEqual(names, backups.map(backup => backup.name).reverse());
+  assert.equal(new Set(names).size, backups.length);
+});
+
+test('recovery-point page query rejects ambiguous and out-of-bound cursor parameters', () => {
+  for (const query of ['limit=0', 'limit=15', 'limit=01', 'limit=1&limit=2', 'unknown=1', 'before=bad']) {
+    assert.throws(() => parseRecoveryPointPageRequest(new URLSearchParams(query)), /恢复点分页参数无效|恢复点分页游标无效/);
+  }
+  assert.deepEqual(parseRecoveryPointPageRequest(new URLSearchParams()), { limit: 14 });
+});
+
+test('automatic retention preserves pinned bytes and versions a changed same-day snapshot', async context => {
+  const { env, db } = fixture(context);
+  context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-14T16:30:00Z') });
+  const original = await saveAutoBackup(env);
+  const originalMetadata = db.rows('SELECT name,sha256 FROM backups')[0];
+  assert.equal(original.name, originalMetadata.name);
+  await changeBackupProtection(env.DB, { action: 'protect', confirmed: true, expectedStateRevision: 0,
+    expectedRevision: 0, name: originalMetadata.name, expiresInDays: 90 }, originalMetadata.sha256, Date.now());
+
+  db.connection.prepare("INSERT INTO settings(key,value) VALUES('clash_dns','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
+  const sameDay = await saveAutoBackup(env);
+  assert.equal(sameDay.changed, true);
+  assert.notEqual(sameDay.name, original.name);
+  assert.match(sameDay.name, /^subhub-auto-20261215-[a-f0-9]{64}\.json$/);
+  assert.equal(db.rows('SELECT sha256 FROM backups WHERE name=?', original.name)[0].sha256, originalMetadata.sha256);
+  assert.equal((await saveAutoBackup(env)).changed, false);
+
+  for (let day = 1; day <= 9; day++) {
+    context.mock.timers.tick(86_400_000);
+    db.connection.prepare("INSERT INTO settings(key,value) VALUES('retention-test',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .run(JSON.stringify(day));
+    await saveAutoBackup(env);
+  }
+  assert.equal(db.rows('SELECT COUNT(*) AS count FROM backups')[0].count, 8);
+  assert.equal(db.rows('SELECT COUNT(*) AS count FROM backups WHERE name=? AND sha256=?', original.name, originalMetadata.sha256)[0].count, 1);
+  assert.equal(db.rows('SELECT COUNT(*) AS count FROM backup_protections WHERE name=?', original.name)[0].count, 1);
+});
+
 test('restore normalizes supported historical backup versions while preserving omitted sections', async () => {
   for (const version of [undefined, 1, 2, 3]) {
     const input = { ...(version === undefined ? {} : { version }), nodes: [] };
@@ -377,8 +448,29 @@ test('restore final statements share the business transaction and roll back as o
   const before = db.rows('SELECT id,name,status FROM nodes ORDER BY id');
   await assert.rejects(restoreBackup(env, payload([node(2)]), [
     env.DB.prepare('UPDATE missing_restore_table SET id=?').bind('forced_failure'),
-  ]));
+  ]), /no such table: missing_restore_table/);
   assert.deepEqual(db.rows('SELECT id,name,status FROM nodes ORDER BY id'), before);
+});
+
+test('restore only clears coordinator sync state after the D1 transaction commits', async context => {
+  const { db, env } = fixture(context), events: string[] = [];
+  const snapshot = () => db.rows('SELECT id FROM nodes ORDER BY id').map(row => row.id).join(',');
+  env.CLOUD = {
+    cancelStagedSync: async () => { events.push(`cancel:${snapshot()}`); },
+    resumableSyncSourceId: async () => { events.push(`read-resumable:${snapshot()}`); return 'source-1'; },
+    discardResumableSyncSource: async sourceId => { events.push(`discard:${sourceId}:${snapshot()}`); return true; },
+  } as unknown as Env['CLOUD'];
+  await restoreBackup(env, payload([node(1)]));
+  events.length = 0;
+
+  await assert.rejects(restoreBackup(env, payload([node(2)]), [
+    env.DB.prepare('UPDATE missing_restore_table SET id=?').bind('forced_failure'),
+  ]));
+  assert.deepEqual(db.rows('SELECT id FROM nodes ORDER BY id'), [{ id: 'node-1' }]);
+  assert.deepEqual(events, []);
+
+  await restoreBackup(env, payload([node(3)]));
+  assert.deepEqual(events, ['cancel:node-3', 'read-resumable:node-3', 'discard:source-1:node-3']);
 });
 
 test('preview rejects the same invalid business payloads as restore', async context => {

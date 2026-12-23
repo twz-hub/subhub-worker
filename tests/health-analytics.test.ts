@@ -35,6 +35,7 @@ test('health trends group checks by Beijing date, exclude old and future samples
       { t: '2026-12-04 09:00:00', ok: 0, ms: null },
       { t: '2026-11-01 08:00:00', ok: 1, ms: 20 },
       { t: '2026-12-06 08:00:00', ok: 1, ms: 10 },
+      { t: '2026-02-30T08:00:00Z', ok: 1, ms: 10 },
       { t: 'not a date', ok: 1, ms: 10 },
     ] },
   ], 7, NOW);
@@ -46,6 +47,16 @@ test('health trends group checks by Beijing date, exclude old and future samples
   assert.equal(report.trend.at(-1)?.day, '2026-12-05');
   assert.equal(report.trend.at(-1)?.checks, 0);
   assert.equal(report.trend.at(-1)?.alive_pct, null);
+});
+
+test('health analytics rejects non-canonical timestamps instead of Date.parse coercion', () => {
+  const report = buildHealthAnalytics([{ history: [
+    { t: '2026-12-04T08:00', ok: 1, ms: 10 },
+    { t: '2026-12-04T08:00:00.1234', ok: 1, ms: 10 },
+    { t: '2026-12-04T08:00:00', ok: 1, ms: 10 },
+  ] }], 7, NOW);
+  const day = report.trend.find(item => item.day === '2026-12-04');
+  assert.deepEqual(day && { checks: day.checks, alive: day.alive }, { checks: 1, alive: 1 });
 });
 
 test('malformed histories and attacker-controlled metadata are safely bounded and reduced', () => {
@@ -120,6 +131,21 @@ test('health endpoint returns a complete response for database histories with va
   }
 });
 
+test('health analytics route rejects duplicate or unknown period parameters', async () => {
+  const env = { DB: { prepare: () => ({ all: async () => ({ results: [] }) }) } } as unknown as Env;
+  const session = { id: 'admin-id', username: 'admin', role: 'admin', version: 'synthetic-version' } as const;
+  for (const query of ['days=7&days=30', 'period=7', 'days=']) {
+    const url = new URL('https://panel.example.invalid/api/analytics/health?' + query);
+    const response = await healthAnalyticsRoutes['GET /api/analytics/health']({ env, url,
+      request: new Request(url), data: {}, session } as Context);
+    assert.equal(response.status, 400, query);
+  }
+  const defaultUrl = new URL('https://panel.example.invalid/api/analytics/health');
+  const defaultResponse = await healthAnalyticsRoutes['GET /api/analytics/health']({ env, url: defaultUrl,
+    request: new Request(defaultUrl), data: {}, session } as Context);
+  assert.equal(defaultResponse.status, 200);
+});
+
 test('health analytics never processes more than the inventory safety bound', () => {
   const input = Array.from({ length: 5_250 }, (_, index) => ({ name: String(index), country: 'US', status: 'alive', latency_ms: index }));
   const report = buildHealthAnalytics(input, 30, NOW);
@@ -166,7 +192,8 @@ test('probe aggregation reports bounded day, country and reason buckets without 
   assert.doesNotMatch(JSON.stringify(days), /name|server|detail|password/);
 });
 
-test('probe aggregate route is admin-only, bounded and validates grouping parameters', async () => {
+test('probe aggregate route is admin-only, bounded and validates grouping parameters', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: NOW });
   const rows = [{ country: 'JP', history: '[{"t":"2026-12-04 08:00:00","ok":1,"ms":25}]' }];
   const env = { DB: { prepare: () => ({ all: async () => ({ results: rows }) }) } } as unknown as Env;
   const url = new URL('https://panel.example.invalid/api/analytics/probes?days=7&group=country');
@@ -181,6 +208,11 @@ test('probe aggregate route is admin-only, bounded and validates grouping parame
   assert.deepEqual(payload, { ok: true, probes: payload.probes });
   assert.equal(payload.probes.group, 'country');
   assert.ok(Array.isArray(payload.probes.buckets));
+  assert.equal(payload.probes.buckets.length, 1);
+  assert.deepEqual(payload.probes.buckets[0], {
+    key: 'JP', probes: 1, alive: 1, dead: 0, skipped: 0, alive_pct: 100,
+    avg_latency_ms: 25, p95_latency_ms: 25, reasons: [{ reason: 'success', count: 1 }],
+  });
   for (const query of ['raw=1', 'days=7&days=7', 'group=day&group=country', 'group=', 'days=', 'days=1']) {
     const invalid = { ...admin, url: new URL('?' + query, url) } as Context;
     assert.equal((await healthAnalyticsRoutes['GET /api/analytics/probes'](invalid)).status, 400);

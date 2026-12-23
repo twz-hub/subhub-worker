@@ -5,27 +5,60 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-shortcuts-v2.js', import.meta.url), 'utf8');
 class Element {
-  constructor(tag) { this.tagName = tag; this.children = []; this.events = {}; this.value = ''; this.hidden = false; this.attributes = {}; this.selectionStart = 0; this.selectionEnd = 0; this.selectionDirection = 'none'; }
-  appendChild(child) { this.children.push(child); return child; }
-  append(...children) { this.children.push(...children); }
-  replaceChildren(...children) { this.children = children; }
+  constructor(tag, ownerDocument) { this.tagName = tag; this.ownerDocument = ownerDocument; this.parentNode = null; this.children = []; this.events = {}; this.value = ''; this.hidden = false; this._disabled = false; this.attributes = {}; this.selectionStart = 0; this.selectionEnd = 0; this.selectionDirection = 'none'; this.focusCalls = 0; this.rendered = true; }
+  get disabled() { return this._disabled; }
+  set disabled(value) {
+    this._disabled = value;
+    if (value && this.ownerDocument?.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body;
+  }
+  get isConnected() { return this === this.ownerDocument?.documentElement || this.parentNode?.isConnected === true; }
+  appendChild(child) { child.remove(); child.parentNode = this; this.children.push(child); return child; }
+  append(...children) { for (const child of children) this.appendChild(child); }
+  replaceChildren(...children) { for (const child of [...this.children]) child.remove(); this.append(...children); }
   setAttribute(key, value) { this.attributes[key] = value; }
   getAttribute(key) { return this.attributes[key] ?? null; }
   contains(node) { return this === node || this.children.some(child => child.contains?.(node)); }
-  focus() { document.activeElement = this; }
+  closest(selector) {
+    for (let node = this; node; node = node.parentNode) {
+      if (selector.split(',').some(item => item.trim() === '[hidden]' && node.hidden || item.trim() === '[inert]' && node.inert || item.trim() === '[aria-hidden="true"]' && node.getAttribute('aria-hidden') === 'true')) return node;
+    }
+    return null;
+  }
+  getClientRects() {
+    if (!this.isConnected || this.closest('[hidden]')) return [];
+    for (let node = this; node; node = node.parentNode) if (!node.rendered) return [];
+    return [{}];
+  }
+  focus() { if (this.disabled || !this.isConnected || this.closest('[hidden], [inert]')) return; this.focusCalls++; this.ownerDocument.activeElement = this; }
   setSelectionRange(start, end, direction = 'none') { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
   addEventListener(name, callback) { this.events[name] = callback; }
-  remove() {}
+  remove() {
+    if (this.parentNode) {
+      if (this.contains(this.ownerDocument?.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
+      this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+      this.parentNode = null;
+    }
+  }
 }
 function fixture(clipboard = { writeText: async () => {} }) {
-  const document = { createElement: tag => { const element = new Element(tag); element.focus = () => { document.activeElement = element; }; return element; }, activeElement: null };
+  const document = { createElement: tag => new Element(tag, document), activeElement: null, hidden: false, visibilityState: 'visible' };
+  document.documentElement = document.createElement('html');
+  document.body = document.createElement('body');
+  document.documentElement.appendChild(document.body);
+  document.activeElement = document.body;
   const context = { document, navigator: { clipboard } }; runInNewContext(source, context);
-  let epoch = 1;
+  let epoch = 1, authorized = true;
   const preferences = { enabled: true, keys: { search: '/', next: 'n', previous: 'p', select: 'x', all: 'a' } };
   const api = context.SubHubPanelShortcutsV2;
-  api.bind({ authorized: () => true, epoch: () => epoch, getPreferences: () => preferences });
-  const root = api.mount(new Element('main'));
-  return { api, root, document, preferences, expire: () => { epoch++; } };
+  api.bind({ authorized: () => authorized, epoch: () => epoch, getPreferences: () => preferences });
+  const parent = document.createElement('main'); document.body.appendChild(parent);
+  const root = api.mount(parent);
+  return { api, root, parent, document, preferences, expire: () => { epoch++; }, revoke: () => { authorized = false; } };
+}
+
+function shortcutControls(root) {
+  const actions = root.children[2].children.find(child => child.className === 'shortcut-discovery-controls');
+  return { search: root.children[2].children[0], copy: actions.children[2], feedback: root.children[8] };
 }
 test('reference uses current valid mappings and safely falls back on malformed mappings', () => {
   const view = fixture();
@@ -54,7 +87,7 @@ test('reference redraw restores focus only to the matching control inside the pa
   view.api.update();
   assert.equal(view.document.activeElement, find(view.root, 'practice'));
 
-  const outside = view.document.createElement('button'); outside.focus();
+  const outside = view.document.createElement('button'); view.document.body.appendChild(outside); outside.focus();
   view.api.update();
   assert.equal(view.document.activeElement, outside);
 });
@@ -284,4 +317,117 @@ test('copy blocks duplicate clipboard writes while pending and releases controls
   assert.equal(copy.disabled, false);
   assert.equal(copy.attributes['aria-busy'], 'false');
   assert.match(view.root.children[8].textContent, /已复制 10 项/);
+});
+
+test('shortcut copy restores released keyboard focus after clipboard success or rejection', async () => {
+  for (const outcome of ['success', 'reject']) for (const destination of ['body', 'document', 'detached']) {
+    let resolveWrite, rejectWrite;
+    const write = new Promise((resolve, reject) => { resolveWrite = resolve; rejectWrite = reject; });
+    const view = fixture({ writeText: () => write });
+    const { copy, feedback } = shortcutControls(view.root);
+    copy.focus();
+    const pending = copy.events.click();
+    const context = `${outcome}/${destination}`;
+    assert.equal(copy.disabled, true, context);
+    assert.equal(view.document.activeElement, view.document.body, context);
+    if (destination === 'document') view.document.activeElement = view.document.documentElement;
+    else if (destination === 'detached') view.document.activeElement = view.document.createElement('input');
+    if (outcome === 'reject') rejectWrite(new Error('clipboard denied'));
+    else resolveWrite();
+    await pending;
+    assert.equal(copy.disabled, false, context);
+    assert.equal(copy.getAttribute('aria-busy'), 'false', context);
+    assert.equal(view.document.activeElement, copy, context);
+    assert.equal(copy.focusCalls, 2, context);
+    assert.match(feedback.textContent, outcome === 'success' ? /已复制 10 项/ : /手动复制/, context);
+  }
+});
+
+test('shortcut copy falls back to search when a live preference sync removes every matching row', async () => {
+  for (const outcome of ['success', 'reject']) {
+    let resolveWrite, rejectWrite;
+    const write = new Promise((resolve, reject) => { resolveWrite = resolve; rejectWrite = reject; });
+    const view = fixture({ writeText: () => write });
+    const { search, copy, feedback } = shortcutControls(view.root);
+    view.preferences.keys.next = 'z'; view.api.syncPreferences();
+    search.value = 'z'; search.events.input();
+    assert.equal(copy.disabled, false, outcome);
+    copy.focus();
+    const pending = copy.events.click();
+    assert.equal(view.document.activeElement, view.document.body, outcome);
+    view.preferences.keys.next = 'n'; view.api.syncPreferences();
+    assert.equal(copy.disabled, true, outcome);
+    assert.match(view.root.children[5].textContent, /没有匹配项/, outcome);
+    if (outcome === 'reject') rejectWrite(new Error('clipboard denied'));
+    else resolveWrite();
+    await pending;
+    assert.equal(copy.disabled, true, outcome);
+    assert.equal(view.document.activeElement, search, outcome);
+    assert.equal(feedback.textContent, '', outcome);
+    search.value = ''; search.events.input();
+    assert.equal(copy.disabled, false, outcome);
+  }
+});
+
+test('shortcut copy completion never steals external focus or revives hidden and obsolete controls', async () => {
+  const scenarios = ['external', 'unfocused', 'retained', 'hidden-root', 'hidden-parent', 'inert', 'aria-hidden', 'css-hidden', 'hidden-document', 'visibility-hidden', 'disconnected', 'clear', 'clear-update', 'clear-remount', 'new-epoch', 'authorization-loss'];
+  for (const outcome of ['success', 'reject']) for (const scenario of scenarios) {
+    let resolveWrite, rejectWrite;
+    const write = new Promise((resolve, reject) => { resolveWrite = resolve; rejectWrite = reject; });
+    const view = fixture({ writeText: () => write });
+    const { copy } = shortcutControls(view.root);
+    if (scenario !== 'unfocused') copy.focus();
+    const pending = copy.events.click(), focusCalls = copy.focusCalls;
+    if (scenario === 'external') {
+      const outside = view.document.createElement('input'); view.document.body.appendChild(outside); outside.focus();
+    } else if (scenario === 'retained') view.document.activeElement = copy;
+    else if (scenario === 'hidden-root') view.root.hidden = true;
+    else if (scenario === 'hidden-parent') view.parent.hidden = true;
+    else if (scenario === 'inert') view.parent.inert = true;
+    else if (scenario === 'aria-hidden') view.parent.setAttribute('aria-hidden', 'true');
+    else if (scenario === 'css-hidden') view.parent.rendered = false;
+    else if (scenario === 'hidden-document') view.document.hidden = true;
+    else if (scenario === 'visibility-hidden') view.document.visibilityState = 'hidden';
+    else if (scenario === 'disconnected') view.parent.remove();
+    else if (scenario === 'clear') view.api.clear();
+    else if (scenario === 'clear-update') { view.api.clear(); view.api.update(); }
+    else if (scenario === 'clear-remount') { view.api.clear(); view.api.mount(view.parent); }
+    else if (scenario === 'new-epoch') view.expire();
+    else if (scenario === 'authorization-loss') view.revoke();
+    const active = view.document.activeElement;
+    if (outcome === 'reject') rejectWrite(new Error('clipboard denied'));
+    else resolveWrite();
+    await pending;
+    const context = `${outcome}/${scenario}`;
+    assert.equal(view.document.activeElement, active, context);
+    assert.equal(copy.focusCalls, focusCalls, context);
+  }
+});
+
+test('an obsolete shortcut copy cannot release or focus a replacement copy after remount', async () => {
+  for (const outcome of ['success', 'reject']) {
+    let resolveFirst, rejectFirst, resolveSecond, writes = 0;
+    const firstWrite = new Promise((resolve, reject) => { resolveFirst = resolve; rejectFirst = reject; });
+    const secondWrite = new Promise(resolve => { resolveSecond = resolve; });
+    const view = fixture({ writeText: () => ++writes === 1 ? firstWrite : secondWrite });
+    const previous = shortcutControls(view.root);
+    previous.copy.focus();
+    const obsoleteCopy = previous.copy.events.click();
+    view.api.clear();
+    const replacement = shortcutControls(view.api.mount(view.parent));
+    replacement.copy.focus();
+    const currentCopy = replacement.copy.events.click();
+    assert.equal(view.document.activeElement, view.document.body, outcome);
+    if (outcome === 'reject') rejectFirst(new Error('clipboard denied'));
+    else resolveFirst();
+    await obsoleteCopy;
+    assert.equal(replacement.copy.disabled, true, outcome);
+    assert.equal(replacement.copy.getAttribute('aria-busy'), 'true', outcome);
+    assert.equal(replacement.feedback.textContent, '', outcome);
+    assert.equal(view.document.activeElement, view.document.body, outcome);
+    resolveSecond(); await currentCopy;
+    assert.equal(replacement.copy.disabled, false, outcome);
+    assert.equal(view.document.activeElement, replacement.copy, outcome);
+    assert.match(replacement.feedback.textContent, /已复制 10 项/, outcome);
+  }
 });

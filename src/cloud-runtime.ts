@@ -3,6 +3,7 @@ import { nextUtcDay, utcDay } from './free-policy';
 import { AppSignal } from './util';
 import type { SourceChangeCounts, SourceChangeNotice, SourceSyncOutcome, SourceSyncObservation } from './sync-observations';
 import type { SignedSubscriptionClaims } from './signed-subscriptions';
+import type { SignedLinkRevocationPreview, SignedLinkRevocationResponse } from './signed-link-state';
 import type { evaluateHealthAlerts, previewHealthAlerts } from './health-alerts';
 import type { buildHealthTrends } from './health-trends';
 import type { RegionalProbe, regionalProbeReport } from './regional-probes';
@@ -14,7 +15,8 @@ import type { BackupComparisonEvidenceFormat, BackupComparisonEvidenceQuery, app
   previewBackupComparisonEvidence } from './backup-comparison-evidence';
 import type { applyScoreSnapshotRetention, captureScoreSnapshots, previewScoreSnapshotRetention, scoreSnapshotReport } from './score-explanations';
 import type { DeviceSession, DeviceSessionView } from './device-sessions';
-import type { StagedSync } from './staged-sync';
+import type { StagedSync, StagedSyncHistoryExportQuery, StagedSyncHistoryQuery } from './staged-sync';
+import type { SourceSyncHistoryExportQuery, SourceSyncHistoryQuery } from './source-sync-history';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
@@ -145,7 +147,14 @@ export class D1UsageGuard {
   essential = false;
   constructor(usage?: Usage, private clock: () => number = Date.now,
     private limits: () => D1SoftLimits = () => DEFAULT_D1_LIMITS) {
-    this.usage = usage && usage.day === utcDay(clock()) ? { ...usage } : freshUsage(clock());
+    const now = clock();
+    const hard = { rows_read: 4_800_000, rows_written: 90_000 };
+    const validCounter = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
+    this.usage = usage && usage.day === utcDay(now) ? {
+      day: usage.day,
+      rows_read: validCounter(usage.rows_read) ? usage.rows_read : hard.rows_read,
+      rows_written: validCounter(usage.rows_written) ? usage.rows_written : hard.rows_written,
+    } : freshUsage(now);
   }
   private refresh() {
     if (this.usage.day !== utcDay(this.clock())) this.usage = freshUsage(this.clock());
@@ -455,8 +464,12 @@ export interface CloudRuntime {
   smartGroups?(): SmartGroupsPolicy;
   setSmartGroups?(policy: SmartGroupsPolicy): void;
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;
+  stagedSyncHistory?(query: StagedSyncHistoryQuery): ReturnType<StagedSync['history']>;
+  stagedSyncHistoryExport?(query: StagedSyncHistoryExportQuery): ReturnType<StagedSync['historyExport']>;
   resumableSyncSourceId?(): Promise<string | null>;
   syncSubscriptionResumable?(env: import('./types').Env, sub: Record<string, any>): ReturnType<ResumableSubscriptionSync['advance']>;
+  resumableSyncCircuitRepairPreview?(sourceId: string): ReturnType<ResumableSubscriptionSync['circuitRepairPreview']>;
+  repairResumableSyncCircuit?(sourceId: string, expectedStateSha256: string): ReturnType<ResumableSubscriptionSync['repairCircuit']>;
   discardResumableSyncSource?(sourceId: string): Promise<boolean>;
   enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
   cancelStagedSync?(): ReturnType<StagedSync['cancel']>;
@@ -469,7 +482,7 @@ export interface CloudRuntime {
   distributionOrder?(): DistributionOrderPolicy;
   setDistributionOrder?(policy: DistributionOrderPolicy): void;
   retentionPolicy?(): RetentionPolicy;
-  setRetentionPolicy?(policy: RetentionPolicy): void;
+  setRetentionPolicy?(policy: RetentionPolicy): Promise<void>;
   auditRetentionPolicy?(): ReturnType<typeof auditRetentionStatus>;
   verifyAuditRetentionHistory?(): Promise<AuditRetentionIntegrity>;
   auditRetentionHistory?(query: AuditRetentionHistoryQuery): Promise<ReturnType<typeof queryAuditRetentionHistory>>;
@@ -572,9 +585,11 @@ export interface CloudRuntime {
   forgetSourceLabels?(id: string): void;
   regionalProbes?(ids: string[]): ReturnType<typeof regionalProbeReport>;
   recordRegionalProbes?(batch: RegionalProbe[]): void;
-  registerSignedLink?(claims: SignedSubscriptionClaims): void;
+  registerSignedLink?(claims: SignedSubscriptionClaims, tokenSha256: string, issuedAt: number): void;
   revokeSignedLink?(nonce: string): void;
   isSignedLinkActive?(claims: SignedSubscriptionClaims): boolean;
+  previewSignedLinkRevocation?(tokenSha256: string): SignedLinkRevocationPreview;
+  applySignedLinkRevocation?(tokenSha256: string, expectedRevision: number, expectedCount: number): SignedLinkRevocationResponse;
   evaluateHealthAlerts?(config: unknown, trends: ReturnType<typeof buildHealthTrends>): ReturnType<typeof evaluateHealthAlerts>['report'];
   evaluateHealthAlertsWithInbox?(config: unknown, trends: ReturnType<typeof buildHealthTrends>): Promise<ReturnType<typeof evaluateHealthAlerts>['report']>;
   previewHealthAlerts?(config: unknown, trends: ReturnType<typeof buildHealthTrends>): ReturnType<typeof previewHealthAlerts>;
@@ -591,6 +606,8 @@ export interface CloudRuntime {
   invalidate(key?: string): void;
   status(settings: Settings): Record<string, unknown>;
   recordSourceSync?(id: string, outcome: SourceSyncOutcome, counts?: SourceChangeCounts): void;
+  sourceSyncHistory?(query: SourceSyncHistoryQuery): ReturnType<typeof import('./source-sync-history').querySourceSyncHistory>;
+  sourceSyncHistoryExport?(query: SourceSyncHistoryExportQuery): ReturnType<typeof import('./source-sync-history').sourceSyncHistoryDownload>;
   sourceChanges?(): SourceChangeNotice[];
   probeDecisions?(): ProbeFairness['recent'];
   probeFairnessAudit?(): ReturnType<typeof probeFairnessAudit>;

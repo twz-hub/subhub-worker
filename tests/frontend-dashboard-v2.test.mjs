@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-dashboard-v2.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/panel-dashboard-v2.css', import.meta.url), 'utf8');
 const qualitySource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 let activeDocument;
@@ -64,6 +65,47 @@ const dashboardGroupControl = (root, name) => allElements(root).find(item => ite
 const dashboardGroupPanel = root => allElements(root).find(item => item.className === 'panel-dashboard-v2-group-comparison');
 const dashboardGroupMetricRow = (root, key) => allElements(root).find(item => item.dataset?.dashboardGroupComparisonMetric === key);
 
+async function queuedSnapshotFocusFixture(action) {
+  const requests = [];
+  let queueLocks = false;
+  const api = fixture(() => 'zh-CN', new Map(), null, now, {
+    navigator: { locks: { request(_name, _options, callback) {
+      return queueLocks ? new Promise((resolve, reject) => requests.push({ callback, resolve, reject })) : Promise.resolve(callback());
+    } } },
+    onElement(element) {
+      let disabled = element.disabled;
+      Object.defineProperty(element, 'disabled', {
+        get: () => disabled,
+        set(value) {
+          disabled = value;
+          if (value && activeDocument?.activeElement === element) activeDocument.activeElement = activeDocument.body;
+        },
+      });
+      element.focus = () => {
+        if (!element.disabled && !element.hidden && element.isConnected !== false &&
+            (element.tagName !== 'h3' || element.tabIndex === -1)) activeDocument.activeElement = element;
+      };
+    },
+  });
+  api.document.body = new Element('body');
+  api.document.documentElement = new Element('html');
+  api.bind({ authorized: () => true, epoch: () => 1, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const parent = new Element(), root = api.mount(parent), key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  root.closest = () => parent.hidden || parent.inert || parent.ariaHidden ? parent : null;
+  await aggregateSnapshotControl(root, 'save').events.click();
+  if (action === 'clear-confirm' || action === 'clear-failure') await aggregateSnapshotControl(root, 'clear').events.click();
+  if (action.endsWith('failure')) api.blockStorageKey(key);
+  queueLocks = true;
+  const control = aggregateSnapshotControl(root, action.startsWith('save') ? 'save' : 'clear');
+  return { api, root, parent, key, requests, control };
+}
+
+test('dashboard removes the unused legacy layout writer and retains guarded persistence paths', () => {
+  assert.doesNotMatch(source, /\bpersistLayoutOrder\b/);
+  assert.match(source, /function saveLayout\(/);
+  assert.match(source, /function persistLayoutAndHistory\(/);
+});
+
 test('empty dashboard is bounded and explicitly unknown', () => {
   const api = fixture();
   const data = api.analyze(null, null, now);
@@ -77,6 +119,74 @@ test('safe dashboard summary exposes aggregate counts without node or source det
   assert.match(summary, /节点：1/);
   assert.match(summary, /来源：1/);
   assert.doesNotMatch(summary, /SECRET_NODE|private\.example|SECRET_SOURCE/);
+});
+
+test('pending dashboard summary copies cannot update or focus a later session', async () => {
+  for (const failed of [false, true]) {
+    let finish, reject, authorized = true, epoch = 1;
+    const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise((resolve, fail) => { finish = resolve; reject = fail; }) });
+    api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => 'admin', getNodes: () => [], getSubs: () => [] });
+    const root = api.mount(new Element());
+    root.children[2].children[1].focus();
+    const pending = api.copySummary();
+    authorized = false; epoch++; api.clear();
+    authorized = true; api.update();
+    const status = root.children[3], outside = new Element();
+    status.textContent = 'New session status'; outside.focus();
+    if (failed) reject(new Error('permission denied')); else finish();
+    assert.equal(await pending, false);
+    assert.equal(status.textContent, 'New session status');
+    assert.equal(api.document.activeElement, outside);
+  }
+});
+
+test('clearing the dashboard invalidates a summary copy even without an epoch change', async () => {
+  let finish;
+  const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise(resolve => { finish = resolve; }) });
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element());
+  const pending = api.copySummary();
+  api.clear(); api.update(); root.children[3].textContent = 'After clear';
+  finish();
+  assert.equal(await pending, false);
+  assert.equal(root.children[3].textContent, 'After clear');
+});
+
+test('dashboard summary copies preserve focus moved elsewhere and ignore superseded failures', async () => {
+  const requests = [];
+  const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise((resolve, reject) => requests.push({ resolve, reject })) });
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), copy = root.children[2].children[1], outside = new Element();
+  copy.focus(); const first = api.copySummary(), second = api.copySummary(); outside.focus();
+  requests[1].resolve(); assert.equal(await second, true);
+  assert.equal(api.document.activeElement, outside);
+  assert.match(root.children[3].textContent, /已复制安全摘要/);
+  requests[0].reject(new Error('late failure')); assert.equal(await first, false);
+  assert.match(root.children[3].textContent, /已复制安全摘要/);
+  assert.equal(api.document.activeElement, outside);
+});
+
+test('dashboard summary legacy clipboard cleanup releases its temporary field after success or failure', async () => {
+  for (const failed of [false, true]) {
+    const document = { body: new Element('body'), execCommand() { if (failed) throw new Error('copy denied'); return true; } };
+    document.createElement = tag => {
+      const element = new Element(tag);
+      element.select = () => { document.activeElement = element; };
+      element.remove = () => {
+        if (element.parentNode) element.parentNode.children.splice(element.parentNode.children.indexOf(element), 1);
+        element.parentNode = null;
+        if (document.activeElement === element) document.activeElement = document.body;
+      };
+      return element;
+    };
+    const api = fixture(() => 'zh-CN', new Map(), null, null, { document });
+    api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => [], getSubs: () => [] });
+    const root = api.mount(new Element()), copy = root.children[2].children[1];
+    copy.focus();
+    assert.equal(await api.copySummary(), !failed);
+    assert.equal(document.body.children.length, 0);
+    assert.equal(document.activeElement, copy);
+  }
 });
 
 test('quota snapshots format exact byte amounts with readable binary units', () => {
@@ -100,6 +210,18 @@ test('dashboard aggregates availability, quality, origins and complete quota evi
   assert.equal(data.total, 3); assert.equal(data.alive, 1); assert.equal(data.dead, 1); assert.equal(data.unknown, 1); assert.equal(data.availability, 50);
   assert.equal(data.distribution.excellent, 1); assert.equal(data.distribution.poor, 1); assert.equal(data.distribution.unknown, 1); assert.equal(data.averageScore, 45);
   assert.equal(data.origins[0].count, 1); assert.equal(data.sourceFresh, 1); assert.equal(data.sourceStale, 1); assert.equal(data.quotaKnown, 1); assert.equal(data.remaining, 700);
+});
+
+test('dashboard quality bars use the existing base and five grade color selectors', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  api.render(api.analyze([{ status: 'alive', last_check: `${utcDay(0)}T11:00:00Z`, latency_ms: 20 }], [], now));
+  const bars = allElements(root).filter(item => item.attributes.class?.startsWith('panel-dashboard-v2-bar '));
+  const grades = ['excellent', 'good', 'fair', 'poor', 'unknown'];
+  assert.deepEqual(bars.map(bar => bar.attributes.class), grades.map(grade => `panel-dashboard-v2-bar panel-dashboard-v2-${grade}`));
+  assert.match(stylesheet, /\.panel-dashboard-v2-bar\s*\{[^}]*fill:/);
+  for (const grade of grades) assert.match(stylesheet, new RegExp(`\\.panel-dashboard-v2-${grade}\\s*\\{[^}]*fill:`));
 });
 
 test('dashboard group aggregates use current classifications and independent probe denominators', () => {
@@ -328,7 +450,7 @@ test('dashboard reloads local scope on return and as pending node and source lis
     SubHubPanelDeferredAssets: { register(name, callback) { assert.equal(name, 'dashboardV2'); mount = callback; } },
     window: { scrollTo() {} }, location: {}, history: { pushState() {} }, URLSearchParams,
     $: () => ({}), $$: () => [], clearSortedNodeCache() {}, updateBatchBar() {}, refreshNodeFacets() {},
-    renderNodes() {}, renderSubs() {}, refreshSummary() {}, api: path => new Promise(resolve => requests.push({ path, resolve })) };
+    renderNodes() {}, renderSubs() {}, renderTraffic() {}, refreshSummary() {}, api: path => new Promise(resolve => requests.push({ path, resolve })) };
   const section = (start, end) => app.slice(app.indexOf(start), app.indexOf(end, app.indexOf(start)));
   runInNewContext([
     section('const VALID_PAGES', 'function navigateFromLocation('),
@@ -438,6 +560,9 @@ test('dashboard widget order supports keyboard moves, drag drops, persistence an
   before.querySelector('[data-layout-move="earlier"]').events.click();
   assert.deepEqual(order().slice(0, 3), ['attention', 'metrics', 'generated']);
   assert.match(root.children[3].textContent, /优先关注 已移至第 1 项，共 6 项/);
+  assert.equal(before.querySelector('[data-layout-move="earlier"]').disabled, true);
+  assert.equal(api.document.activeElement, before.querySelector('[data-layout-move="later"]'),
+    'moving to the first position restores focus to the available opposite move button');
   assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), ['scope-nodes', 'scope-sources', 'empty', 'attention', 'limit', 'metrics', 'generated', 'distribution', 'evidence', 'origins']);
 
   const first = content.children[0], target = content.children[2];
@@ -450,6 +575,8 @@ test('dashboard widget order supports keyboard moves, drag drops, persistence an
   assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
   assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1:alice')), ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
   assert.equal(reset.disabled, true);
+  assert.equal(api.document.activeElement, root.children[2].children[0],
+    'reset returns focus to the available refresh action instead of its now-disabled button');
 });
 
 test('named dashboard layout profiles save, rename, apply and delete local widget orders', () => {
@@ -472,13 +599,14 @@ test('named dashboard layout profiles save, rename, apply and delete local widge
   const remove = layoutProfileControl(root, 'delete');
   const previewSummary = layoutProfileControl(root, 'preview-summary');
 
-  assert.equal(list.disabled, false);
+  assert.equal(list.disabled, true, 'an empty profile selector is not an action target');
   name.value = '运维看板'; name.events.input();
   save.events.click();
   let stored = JSON.parse(api.storage.get(key));
   assert.equal(stored.schema, 'subhub.dashboard-layout-profiles.v3');
   assert.equal(stored.version, 3);
   assert.deepEqual(stored.profiles[0], { name: '运维看板', order: completeOrder(), versions: [], tags: [], favorite: false });
+  assert.equal(list.disabled, false, 'saving the first profile restores the selector');
   const initialOrder = stored.profiles[0].order;
   assert.equal(list.value, '运维看板');
   assert.equal(apply.disabled, false);
@@ -517,6 +645,8 @@ test('named dashboard layout profiles save, rename, apply and delete local widge
   remove.events.click();
   assert.deepEqual(JSON.parse(api.storage.get(key)).profiles, []);
   assert.deepEqual(order(), beforeDeleteOrder, 'deleting a profile does not change the active layout');
+  assert.equal(list.disabled, true, 'deleting the final profile disables the empty selector');
+  assert.equal(api.document.activeElement, name, 'deleting the final profile restores focus to the usable name field');
 });
 
 test('layout profile tags normalize, search, favorite-pin, and survive updates', () => {
@@ -710,10 +840,71 @@ test('layout share copies tagged allowlisted JSON and keeps a manual-copy fallba
   fallback.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
   const fallbackRoot = fallback.mount(new Element()), fallbackName = layoutProfileControl(fallbackRoot, 'name');
   fallbackName.value = 'Manual copy'; fallbackName.events.input(); layoutProfileControl(fallbackRoot, 'save').events.click();
+  const fallbackJson = layoutProfileControl(fallbackRoot, 'json');
+  let selected = false;
+  fallbackJson.select = () => { selected = true; };
+  layoutProfileControl(fallbackRoot, 'share').focus();
   layoutProfileControl(fallbackRoot, 'share').events.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.match(layoutProfileControl(fallbackRoot, 'status').textContent, /剪贴板不可用.*手动复制/);
   assert.equal(JSON.parse(layoutProfileControl(fallbackRoot, 'json').value).profile.name, 'Manual copy');
+  assert.equal(fallback.document.activeElement, fallbackJson);
+  assert.equal(selected, true);
+});
+
+test('layout share clipboard completions preserve focus moved to another control', async () => {
+  for (const failed of [false, true]) {
+    let finish, reject;
+    const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise((resolve, fail) => { finish = resolve; reject = fail; }) });
+    api.bind({ authorized: () => true, epoch: () => 1, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+    const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+    name.value = 'Shareable'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+    const share = layoutProfileControl(root, 'share'), outside = new Element();
+    share.focus(); share.events.click(); outside.focus();
+    if (failed) reject(new Error('permission denied')); else finish();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(api.document.activeElement, outside);
+    assert.match(layoutProfileControl(root, 'status').textContent, failed ? /剪贴板不可用.*手动复制/ : /已复制.*不含账号或面板数据/);
+    assert.doesNotMatch(layoutProfileControl(root, 'status').textContent, /并选中/);
+  }
+});
+
+test('layout share completions cannot report an older profile after selection changes', async () => {
+  let finish;
+  const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise(resolve => { finish = resolve; }) });
+  api.bind({ authorized: () => true, epoch: () => 1, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+  const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+  const save = layoutProfileControl(root, 'save');
+  name.value = 'First'; name.events.input(); save.events.click();
+  name.value = 'Second'; name.events.input(); save.events.click();
+  const list = layoutProfileControl(root, 'list'); list.value = 'First'; list.events.change();
+  const share = layoutProfileControl(root, 'share'); share.focus(); share.events.click();
+  list.value = 'Second'; list.events.change();
+  const status = layoutProfileControl(root, 'status');
+  assert.match(status.textContent, /已选择本机布局方案/);
+  finish(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(status.textContent, /已选择本机布局方案/);
+  assert.doesNotMatch(status.textContent, /已复制/);
+});
+
+test('layout share clipboard completions cannot write status or steal focus after same-account re-login', async () => {
+  for (const failed of [false, true]) {
+    let finish, reject, authorized = true, epoch = 1;
+    const api = fixture(() => 'zh-CN', new Map(), { writeText: () => new Promise((resolve, fail) => { finish = resolve; reject = fail; }) });
+    api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+    const root = api.mount(new Element()), name = layoutProfileControl(root, 'name');
+    name.value = 'Shareable'; name.events.input(); layoutProfileControl(root, 'save').events.click();
+    const share = layoutProfileControl(root, 'share');
+    share.focus(); share.events.click();
+    authorized = false; epoch++; api.clear();
+    authorized = true; epoch++; api.update();
+    const status = layoutProfileControl(root, 'status'), outside = new Element();
+    status.textContent = 'New session status'; outside.focus();
+    if (failed) reject(new Error('permission denied')); else finish();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(status.textContent, 'New session status');
+    assert.equal(api.document.activeElement, outside);
+  }
 });
 
 test('dashboard layout profiles preserve hidden widget slots when visible widgets are reordered', () => {
@@ -1108,28 +1299,37 @@ test('layout file import rejects declared and actual UTF-8 size before storage c
   assert.match(layoutProfileControl(root, 'status').textContent, /实际 UTF-8 内容超过 8 KiB/);
   assert.deepEqual([...api.storage.entries()], before);
 
-  const transfer = JSON.stringify({ schema: 'subhub.dashboard-layout-profile-transfer.v1', version: 1,
-    profile: { name: 'Alice draft', order: ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'] } });
-  fileInput.files = [{ size: Buffer.byteLength(transfer), text: () => transfer }];
+  const transfer = name => JSON.stringify({ schema: 'subhub.dashboard-layout-profile-transfer.v1', version: 1,
+    profile: { name, order: ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'] } });
+  fileInput.files = [{ size: Buffer.byteLength(transfer('Alice draft')), text: () => transfer('Alice draft') }];
   fileInput.events.change();
   await new Promise(resolve => setImmediate(resolve));
   assert.match(layoutProfileControl(root, 'preview-summary').textContent, /导入预览/);
   assert.deepEqual([...api.storage.entries()], before, 'a valid file is previewed without committing it');
 
   let resolveFile;
-  fileInput.files = [{ size: Buffer.byteLength(transfer), text: () => new Promise(resolve => { resolveFile = resolve; }) }];
+  fileInput.files = [{ size: Buffer.byteLength(transfer('Alice pending')), text: () => new Promise(resolve => { resolveFile = resolve; }) }];
   fileInput.events.change();
   await Promise.resolve();
   user = 'bob'; api.update();
-  resolveFile(transfer);
+  const bobDraft = transfer('Bob draft');
+  const json = layoutProfileControl(root, 'json');
+  json.value = bobDraft; json.events.input();
+  layoutProfileControl(root, 'import-preview').events.click();
+  assert.match(layoutProfileControl(root, 'preview-summary').textContent, /Bob draft/);
+  resolveFile(transfer('Alice pending'));
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(layoutProfileControl(root, 'status').textContent, /账号已切换/);
+  assert.doesNotMatch(layoutProfileControl(root, 'status').textContent, /账号已切换/,
+    'a stale file completion does not report over the new account');
+  assert.equal(json.value, bobDraft, 'a stale file completion does not clear the new account’s draft');
+  assert.match(layoutProfileControl(root, 'preview-summary').textContent, /Bob draft/,
+    'a stale file completion does not cancel the new account’s staged preview');
   assert.equal(api.storage.has('subhub_dashboard_layout_profiles_v1:alice'), false);
   assert.equal(api.storage.has('subhub_dashboard_layout_profiles_v1:bob'), false);
   assert.deepEqual([...api.storage.entries()].filter(([key]) => key.startsWith('subhub_dashboard_layout_profiles_v1:')), []);
 });
 
-test('newer file or pasted layout imports invalidate older pending reads', async () => {
+test('newer file, pasted data and account changes invalidate older pending reads', async () => {
   const api = fixture();
   api.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
   const root = api.mount(new Element()), fileInput = layoutProfileControl(root, 'file'), json = layoutProfileControl(root, 'json');
@@ -1483,6 +1683,25 @@ test('dashboard marks a missing seven-day probe window unknown rather than zero 
   assert.equal(data.recentEvidence.failureRate, null);
 });
 
+test('dashboard omits empty evidence controls but retains current group metrics without historical samples', () => {
+  const api = fixture(() => 'zh-CN', new Map(), null, now);
+  const nodes = [{ source: 'manual', status: 'alive', history: [] }, { source: 'text', status: 'dead', history: [] }];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  const root = api.mount(new Element());
+  const elements = allElements(root);
+  assert.match(walk(root), /所选窗口内没有有效测活样本/);
+  assert.match(walk(root), /未知不按零失败计算/);
+  assert.equal(elements.some(item => item.className === 'panel-dashboard-v2-trend'), false);
+  assert.equal(elements.some(item => item.className === 'panel-dashboard-v2-evidence-source-matrix'), false);
+  assert.equal(elements.some(item => item.dataset?.dashboardEvidenceSourceSelect || item.dataset?.dashboardEvidenceCompare || item.dataset?.dashboardEvidenceExport), false);
+  const groups = dashboardGroupPanel(root);
+  assert.ok(groups);
+  const availability = walk(dashboardGroupMetricRow(groups, 'availability'));
+  assert.match(availability, /1 \/ 1 · 100\.0%/);
+  assert.match(availability, /0 \/ 1 · 0\.0%/);
+  assert.match(walk(dashboardGroupMetricRow(groups, 'failureRate')), /未知（无有效样本）/);
+});
+
 test('dashboard separates the latest complete UTC day from today partial evidence', () => {
   const api = fixture();
   const data = api.analyze([{ history: [
@@ -1669,7 +1888,10 @@ test('source comparison exports keep missing-day coverage unknown, not zero', ()
     setTimeout(callback) { callback(); },
   };
   const api = fixture(() => 'zh-CN', new Map(), null, now, browser);
-  api.bind({ authorized: () => true, getNodes: () => [{ source: 'manual', id: 'PRIVATE_EMPTY' }], getSubs: () => [] });
+  api.bind({ authorized: () => true, getNodes: () => [
+    { source: 'manual', id: 'PRIVATE_EMPTY' },
+    { source: 'text', history: [{ t: `${utcDay(-1)}T01:00:00Z`, ok: 1 }] },
+  ], getSubs: () => [] });
   const root = api.mount(new Element());
   const controls = allElements(root);
   const sourceSelect = controls.find(item => item.dataset?.dashboardEvidenceSourceSelect);
@@ -1688,6 +1910,9 @@ test('source comparison exports keep missing-day coverage unknown, not zero', ()
   assert.equal(report.comparison.baseline.node_coverage_percent, null);
   assert.equal(report.comparison.delta_target_minus_baseline, null);
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE_EMPTY/);
+  sourceSelect.value = '';
+  sourceSelect.events.change();
+  assert.match(walk(root), /7 日有效样本：1/);
 });
 
 test('dashboard complete-day comparison handles coverage, missing evidence and accessible controls', () => {
@@ -2011,6 +2236,127 @@ test('dashboard aggregate snapshot writes fail closed without cross-tab locks or
   assert.match(aggregateSnapshotControl(root, 'status').textContent, /保护|安全保存/);
 });
 
+test('queued dashboard snapshot saves cannot cross a clear, remount or same-account sign-in', async () => {
+  for (const reset of ['clear', 'remount', 'session']) {
+    for (const rejected of [false, true]) {
+      const requests = [];
+      let epoch = 1, authorized = true;
+      const api = fixture(() => 'zh-CN', new Map(), null, now, { navigator: { locks: {
+        request(_name, _options, callback) { return new Promise((resolve, reject) => requests.push({ callback, resolve, reject })); },
+      } } });
+      api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+      const parent = new Element();
+      let root = api.mount(parent);
+      const pending = aggregateSnapshotControl(root, 'save').events.click();
+      if (reset === 'session') { authorized = false; epoch++; }
+      else api.clear();
+      authorized = true;
+      if (reset === 'remount') root = api.mount(parent); else api.update();
+      const status = aggregateSnapshotControl(root, 'status'), outside = new Element();
+      status.textContent = 'New dashboard state'; outside.focus();
+      if (rejected) requests[0].reject(new Error('late lock failure'));
+      else requests[0].resolve(await requests[0].callback());
+      assert.equal(await pending, false, `${reset}: stale queued save is cancelled`);
+      assert.equal(api.storage.has('subhub_dashboard_aggregate_snapshots_v1:alice'), false, `${reset}: no new-session snapshot is written`);
+      assert.equal(status.textContent, 'New dashboard state', `${reset}: stale completion cannot replace status`);
+      assert.equal(api.document.activeElement, outside, `${reset}: stale completion cannot move focus`);
+    }
+  }
+});
+
+test('a queued dashboard clear cannot provide the first confirmation for a later session', async () => {
+  const requests = [];
+  let queueLocks = false, epoch = 1;
+  const api = fixture(() => 'zh-CN', new Map(), null, now, { navigator: { locks: {
+    request(_name, _options, callback) {
+      return queueLocks ? new Promise((resolve, reject) => requests.push({ callback, resolve, reject })) : Promise.resolve(callback());
+    },
+  } } });
+  api.bind({ authorized: () => true, epoch: () => epoch, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  await aggregateSnapshotControl(root, 'save').events.click();
+  const before = api.storage.get(key);
+  queueLocks = true;
+  const oldClear = aggregateSnapshotControl(root, 'clear').events.click();
+  epoch++; api.clear(); api.update();
+  const newClear = aggregateSnapshotControl(root, 'clear').events.click();
+  requests[0].resolve(await requests[0].callback());
+  assert.equal(await oldClear, false);
+  requests[1].resolve(await requests[1].callback());
+  assert.equal(await newClear, false, 'the later session still needs a separate confirmation');
+  assert.equal(api.storage.get(key), before, 'a previous-session activation cannot confirm deletion');
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /将清除本账号的 1 个/);
+});
+
+test('current dashboard snapshot operations still execute after waiting for a lock and refreshing', async () => {
+  const requests = [];
+  const api = fixture(() => 'zh-CN', new Map(), null, now, { navigator: { locks: {
+    request(_name, _options, callback) { return new Promise((resolve, reject) => requests.push({ callback, resolve, reject })); },
+  } } });
+  api.bind({ authorized: () => true, epoch: () => 1, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const save = aggregateSnapshotControl(root, 'save').events.click();
+  api.update();
+  requests[0].resolve(await requests[0].callback());
+  assert.equal(await save, true);
+  assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, 1);
+  const clearPreview = aggregateSnapshotControl(root, 'clear').events.click();
+  api.update();
+  requests[1].resolve(await requests[1].callback());
+  assert.equal(await clearPreview, false);
+  const clear = aggregateSnapshotControl(root, 'clear').events.click();
+  requests[2].resolve(await requests[2].callback());
+  assert.equal(await clear, true);
+  assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, 0);
+});
+
+test('queued dashboard snapshot actions preserve external focus without cancelling saves or confirmed clears', async () => {
+  for (const action of ['save', 'save-failure', 'clear-preview', 'clear-confirm', 'clear-failure']) {
+    for (const focus of ['outside', 'nontriggered', 'hidden-parent', 'hidden-root', 'hidden-document', 'css-hidden', 'inert', 'aria-hidden', 'disconnected-root']) {
+      const { api, root, parent, key, requests, control } = await queuedSnapshotFocusFixture(action);
+      const outside = new Element('input');
+      if (focus === 'nontriggered') outside.focus(); else control.focus();
+      const pending = control.events.click();
+      if (focus === 'outside') outside.focus();
+      if (focus === 'hidden-parent') parent.hidden = true;
+      if (focus === 'hidden-root') root.hidden = true;
+      if (focus === 'hidden-document') api.document.hidden = true;
+      if (focus === 'css-hidden') root.getClientRects = () => [];
+      if (focus === 'inert') parent.inert = true;
+      if (focus === 'aria-hidden') parent.ariaHidden = true;
+      if (focus === 'disconnected-root') root.isConnected = false;
+      if (!['outside', 'nontriggered'].includes(focus)) api.document.body.focus();
+      const expectedFocus = api.document.activeElement;
+      requests[0].resolve(await requests[0].callback());
+      const succeeds = action === 'save' || action === 'clear-confirm';
+      assert.equal(await pending, succeeds, `${action}/${focus}: focus does not cancel the current operation`);
+      assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, action === 'save' ? 2 : action === 'clear-confirm' ? 0 : 1,
+        `${action}/${focus}: the storage action still completes independently of focus`);
+      assert.equal(api.document.activeElement, expectedFocus, `${action}/${focus}: no focus is stolen`);
+    }
+  }
+});
+
+test('queued dashboard snapshot actions restore released focus only to an available action or heading', async () => {
+  for (const action of ['save', 'save-failure', 'clear-preview', 'clear-confirm', 'clear-failure']) {
+    for (const focus of ['origin', 'body', 'document', 'disconnected']) {
+      const { api, root, requests, control } = await queuedSnapshotFocusFixture(action);
+      control.focus();
+      const pending = control.events.click();
+      if (focus === 'body') api.document.body.focus();
+      if (focus === 'document') api.document.documentElement.focus();
+      if (focus === 'disconnected') { api.document.activeElement = new Element(); api.document.activeElement.isConnected = false; }
+      requests[0].resolve(await requests[0].callback());
+      assert.equal(await pending, action === 'save' || action === 'clear-confirm', `${action}/${focus}: expected result`);
+      const expected = action.endsWith('failure')
+        ? allElements(root).find(element => element.id === 'panel-dashboard-v2-aggregate-snapshots-title')
+        : action === 'clear-confirm' ? aggregateSnapshotControl(root, 'save') : control;
+      assert.equal(api.document.activeElement, expected, `${action}/${focus}: the target is available and belongs to the initiating action`);
+      assert.equal(expected.disabled, false);
+    }
+  }
+});
+
 test('dashboard aggregate snapshot trend selects allowlisted metrics and keeps unknown observations visible', () => {
   let language = 'zh-CN';
   const api = fixture(() => language, new Map(), null, now);
@@ -2047,13 +2393,20 @@ test('dashboard aggregate snapshot trend selects allowlisted metrics and keeps u
   assert.equal(walk(aggregateSnapshotControl(root, 'trend-list')).match(/未知/g)?.length, 2,
     'unsampled probe values remain unknown instead of being rendered as zero');
   assert.match(walk(chart), /未知/);
+  assert.equal(allElements(chart).some(item => item.tagName === 'svg'), false);
+  assert.match(walk(chart), /暂无可绘制值/);
   language = 'en';
   api.update();
   assert.equal(metric.value, 'evidence.failureRate', 'changing language preserves the chosen metric');
   assert.equal(metric.children.find(option => option.value === 'evidence.failureRate').textContent, '7-day failure share');
-  assert.match(aggregateSnapshotControl(root, 'trend-chart').children[0].getAttribute('aria-label'), /manually saved observations/);
+  assert.match(walk(aggregateSnapshotControl(root, 'trend-chart')), /No plottable values.*unknown manually saved observations/);
+  assert.equal(allElements(aggregateSnapshotControl(root, 'trend-chart')).some(item => item.tagName === 'svg'), false);
   language = 'zh-CN';
   api.update();
+  metric.value = 'remaining';
+  metric.events.change();
+  assert.ok(allElements(aggregateSnapshotControl(root, 'trend-chart')).some(item => item.tagName === 'svg'));
+  assert.match(walk(aggregateSnapshotControl(root, 'trend-list')), /0 B/);
 
   const archive = JSON.parse(api.storage.get('subhub_dashboard_aggregate_snapshots_v1:alice'));
   const [baselineId, targetId] = archive.snapshots.map(snapshot => snapshot.id);

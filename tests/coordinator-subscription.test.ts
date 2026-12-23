@@ -27,7 +27,7 @@ class MemoryD1 {
 
   constructor() {
     this.sqlite.exec('PRAGMA foreign_keys=ON');
-    for (const name of ['0001_initial', '0002_free_indexes', '0003_subscription_access']) {
+    for (const name of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0013_subscription_access_ledger']) {
       this.sqlite.exec(readFileSync(new URL(`../migrations/${name}.sql`, import.meta.url), 'utf8'));
     }
   }

@@ -1,9 +1,5 @@
-/* ============================================================
-   SubHub SVG 图标系统：动态图标 / 国旗（静态 sprite 在 index.html）
-   ============================================================ */
 'use strict';
 
-/* 动态插入的 UI 图标（Tabler 图标集，via xicons；sprite 在 index.html） */
 window.TABLER_ALIAS = {
   grid: 'layout-dashboard', layers: 'stack-2', download: 'download',
   upload: 'upload', link: 'link', sliders: 'adjustments-horizontal',
@@ -24,7 +20,6 @@ window.iconHTML = function (name, cls) {
   return '<svg class="ic ' + (cls || '') + '" aria-hidden="true"><use href="#t-' + t + '"></use></svg>';
 };
 
-/* 26 面 + 其他：简化国旗（viewBox 0 0 24 16） */
 window.FLAGS_SVG = {
   HK: '<rect width="24" height="16" fill="#DE2910"/>' +
       '<g fill="#fff"><circle cx="12" cy="8" r="1.5"/>' +

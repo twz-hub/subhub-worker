@@ -124,6 +124,26 @@ test('preview explains exact counts and unavailable rename/removal diff without 
   assert.equal(view.calls.length, 1);
 });
 
+test('import traffic preview does not invent zero usage for partial counters', async () => {
+  const cases = [
+    [{ total: 100, upload: 0, download: 0 }, /已用 0 B \/ 100 B/],
+    [{ total: 1024 }, /流量用量未知 \/ 1024 B/],
+    [{ total: 1024, download: 0 }, /流量用量未知 \/ 1024 B/],
+    [{ total: 1024, upload: 0 }, /流量用量未知 \/ 1024 B/],
+    [{ total: 1024, upload: -1, download: 0 }, /流量用量未知 \/ 1024 B/],
+    [{ total: 1024, upload: Number.MAX_SAFE_INTEGER, download: 1 }, /流量用量未知 \/ 1024 B/],
+  ];
+  for (const [traffic, expected] of cases) {
+    const view = harness([{ count: 0, new_count: 0, dup_count: 0, errors: [], items: [], traffic }]);
+    const pending = view.previewImport({ mode: 'text', value: 'sample' });
+    await new Promise(resolve => setImmediate(resolve));
+    const summary = flatten(view.elements.get('previewSummary'));
+    assert.match(summary, expected);
+    view.elements.get('previewCancel').onclick();
+    await pending;
+  }
+});
+
 test('fallback preview hides endpoints and enhanced preview receives the original data without intermediate rows', async () => {
   const data = { count: 2, new_count: 1, dup_count: 1, items: [
     { name: 'edge', type: 'ss', server: 'private.invalid', port: 8443, dup: true },

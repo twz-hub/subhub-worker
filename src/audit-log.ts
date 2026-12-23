@@ -13,14 +13,19 @@ const actions = new Set([
   'POST /api/nodes/import', 'POST /api/nodes/import/statistics/prune', 'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/nodes/test',
   'POST /api/nodes/rename', 'POST /api/nodes/set-group', 'POST /api/nodes/batch-group', 'POST /api/nodes/batch-disable',
   'POST /api/nodes/toggle-pin', 'POST /api/nodes/pin', 'POST /api/nodes/toggle-disable',
-  'POST /api/subs/sync', 'POST /api/subs/update', 'POST /api/subs/delete', 'POST /api/settings',
+  'POST /api/subs/sync', 'POST /api/subs/sync/preview', 'POST /api/subs/update', 'POST /api/subs/delete', 'POST /api/settings',
   'POST /api/tokens/create', 'POST /api/tokens/delete', 'POST /api/restore', 'POST /api/backups/restore', 'POST /api/backups/delete', 'POST /api/backups/refresh',
   'POST /api/clash/sync', 'POST /api/sample/load', 'POST /api/users/create', 'POST /api/users/password',
   'POST /api/users/delete', 'POST /api/users/wipe', 'POST /api/security/revoke-sessions',
-  'POST /api/subscription-requests/review', 'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke',
+  'POST /api/subscription-requests/review', 'GET /api/subscription-requests/history',
+  'POST /api/my/subscription/request', 'POST /api/my/subscription/rotate',
+  'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke',
+  'POST /api/subscriptions/signed-link/revoke-token',
   'POST /api/me/password', 'POST /api/me/sessions/revoke-all', 'GET /api/backup', 'GET /api/backups/download',
+  'GET /api/backups',
   'POST /api/subs/labels', 'POST /api/subs/governance', 'POST /api/health/regional',
   'POST /api/ops/consistency-repair',
+  'GET /api/backups/protections', 'POST /api/backups/protections',
   'POST /api/nodes/failed-cleanup',
   'ALARM /api/retention',
   'POST /api/backups/recovery-drill',
@@ -38,7 +43,8 @@ const actions = new Set([
   'GET /api/health/alert-subscriptions/audit/export', 'GET /api/audit/retention-policy/audit/export',
   'GET /api/audit/export-templates/audit/export', 'GET /api/rate-limits/report/export',
   'POST /api/distribution/order', 'POST /api/retention',
-  'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'GET /api/audit/export',
+  'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/subs/sync/circuit/repair',
+  'GET /api/subs/sync/staged/history/export', 'GET /api/subs/sync/history/export', 'GET /api/audit/export',
   'POST /api/audit/filter-presets/shares', 'POST /api/audit/filter-presets/shares/revoke',
   'POST /api/audit/filter-presets/shares/update', 'POST /api/audit/filter-presets/shares/redeem',
   'GET /api/export/validation-rules/audit', 'POST /api/export/validation-rules',
@@ -48,6 +54,11 @@ const actions = new Set([
   'POST /api/export/plans/history/retention-profiles/rollback',
   'GET /api/export/plans/history/retention-profiles/export',
   'POST /api/export/plans/history/retention-profiles/import',
+  'POST /api/export/plans/history/retention-alerts/batch',
+  'POST /api/export/plans/history/retention-alert-strategies',
+  'POST /api/export/plans/history/retention-alert-strategies/apply',
+  'POST /api/export/plans/history/retention-integrity/scheduler',
+  'POST /api/export/plans/history/retention-integrity/run',
   'GET /api/export/plans/history/retention-integrity/history/download',
   'POST /api/export/plans/history/retention-integrity/recover',
   'POST /api/export/plans/history/retention-evaluations/run',
@@ -59,6 +70,8 @@ const actions = new Set([
   'POST /api/audit/export-templates', 'POST /api/audit/export-templates/rollback', 'GET /api/audit/export-templates/execute',
   'GET /api/audit/export/integrity-report', 'POST /api/audit/export/signature/rotation-notices/ack',
   'POST /api/rate-limits/alerts/report-groups/permissions',
+  'POST /api/rate-limits/alerts/report-subscriptions/retry-policy',
+  'POST /api/rate-limits/alerts/report-subscriptions',
   'POST /api/rate-limits/alerts/report-subscriptions/dead-letters/retry',
   'POST /api/rate-limits/alerts/report-subscriptions/dead-letters/discard',
   'POST /api/audit/retention-policy/audit/repair', 'POST /api/rate-limits/report',
@@ -68,7 +81,9 @@ const actions = new Set([
   'POST /api/subs/changes/redrive-budget/subscriptions',
   'GET /api/export/profiles/audit/archive/export',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard',
+  'POST /api/audit/filter-presets/restore',
 ]);
+const readOnlyPostActions = new Set(['POST /api/backups/compare/evidence/attestation/verify']);
 
 export interface AdminAuditEvent { action: string; status: number }
 export interface AuditEntry extends AdminAuditEvent {
@@ -78,6 +93,35 @@ export interface AuditLogState { version: 1; sequence: number; entries: AuditEnt
 export function isAuditedAction(action: string): boolean { return actions.has(action); }
 export function isAuditedActionPrefix(prefix: string): boolean {
   return [...actions].some(action => action.startsWith(prefix));
+}
+
+export const AUDIT_COVERAGE_VERSION = 1 as const;
+
+export function auditActionCoverage(nowMs = Date.now()) {
+  const entries = [...actions].sort().map(action => {
+    const method = action.slice(0, action.indexOf(' '));
+    const kind = method === 'POST' && !readOnlyPostActions.has(action) || method === 'ALARM'
+      ? 'mutation' as const : 'read' as const;
+    return { action, method, kind, records: 'admin_session_only' as const,
+      payload: 'fixed_action_status_only' as const };
+  });
+  const mutationActions = entries.filter(entry => entry.kind === 'mutation');
+  return {
+    version: AUDIT_COVERAGE_VERSION,
+    scope: 'admin_audit_action_coverage' as const,
+    generatedAt: new Date(nowMs).toISOString(),
+    totalActions: entries.length,
+    mutationActions: mutationActions.length,
+    readActions: entries.length - mutationActions.length,
+    guarantees: {
+      statusRecordedOnSuccessAndFailure: true,
+      queryAndRequestBodyExcluded: true,
+      aliasesShareCanonicalAction: true,
+      rateLimitDenialsCanBeRecorded: true,
+      retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: AUDIT_RETENTION_MS / 86_400_000 },
+    },
+    actions: entries,
+  };
 }
 const validStatus = (status: unknown): status is number => Number.isInteger(status) && Number(status) >= 100 && Number(status) <= 599;
 const outcome = (status: number) => status < 400 ? 'success' as const : status < 500 ? 'rejected' as const : 'failed' as const;

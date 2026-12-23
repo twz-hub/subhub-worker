@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -13,6 +14,7 @@ class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');
   userReads = 0;
   failPasswordUpgrade = false;
+  failSessionRead = false;
   beforeUserRead?: () => Promise<void>;
 
   constructor() {
@@ -24,6 +26,9 @@ class MemoryD1 {
       sql, args: [] as any[],
       bind(...args: any[]) { this.args = args; return this; },
       async first() {
+        if (database.failSessionRead && sql === 'SELECT id,username,role,session_version FROM users WHERE id=?') {
+          throw new Error('synthetic session lookup failure');
+        }
         if (sql === 'SELECT * FROM users WHERE username=?') {
           database.userReads++;
           await database.beforeUserRead?.();
@@ -84,6 +89,11 @@ async function seedUser(db: MemoryD1, username = 'admin', hash?: string) {
 }
 function login(db: MemoryD1, supplied = 'wrong-password', username = 'admin', ip?: string) {
   return authRoutes['POST /api/login'](context(db, '/api/login', { username, password: supplied }, ip));
+}
+function signedCookie(payload: Record<string, unknown>) {
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = createHmac('sha256', sessionSecret).update(encoded).digest('hex');
+  return `__Host-subhub_panel=${encoded}.${signature}`;
 }
 function deferred() {
   let resolve!: () => void;
@@ -262,6 +272,23 @@ test('successful PBKDF2 and legacy logins retain signed sessions; legacy hashes 
   } finally { db.close(); }
 });
 
+test('session lookup infrastructure failures propagate instead of becoming anonymous sessions', async () => {
+  const db = new MemoryD1();
+  try {
+    await seedUser(db);
+    const ctx = context(db, '/api/me', {});
+    ctx.request = new Request(ctx.url, { headers: { Cookie: signedCookie({ id: 'admin-id', version: 'test-session-version', exp: Date.now() + 60_000 }) } });
+    db.failSessionRead = true;
+    await assert.rejects(getSession(ctx), /synthetic session lookup failure/);
+
+    db.failSessionRead = false;
+    ctx.env.CLOUD = { checkDeviceSession: async () => { throw new Error('synthetic device-session lookup failure'); } } as unknown as Env['CLOUD'];
+    ctx.request = new Request(ctx.url, { headers: { Cookie: signedCookie({ id: 'admin-id', version: 'test-session-version',
+      exp: Date.now() + 60_000, sid: 'a'.repeat(32) }) } });
+    await assert.rejects(getSession(ctx), /synthetic device-session lookup failure/);
+  } finally { db.close(); }
+});
+
 test('successful login work is bounded by one persistent budget across account names and IPs', async t => {
   const db = new MemoryD1();
   try {
@@ -286,6 +313,26 @@ test('successful login work is bounded by one persistent budget across account n
     assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE username LIKE 'auth-work:%'").get()!.n, 1);
     assert.equal(db.attempts('ip:203.0.113.50')?.failures, 0);
     assert.equal(db.attempts('login:203.0.113.50:first-user')?.failures, 0);
+  } finally { db.close(); }
+});
+
+test('unknown and non-PBKDF2 accounts perform password-hash work before returning the same login failure', async t => {
+  const db = new MemoryD1();
+  try {
+    await seedUser(db, 'legacy-user');
+    const deriveBits = crypto.subtle.deriveBits.bind(crypto.subtle);
+    let derivations = 0;
+    t.mock.method(crypto.subtle, 'deriveBits', (...args: Parameters<SubtleCrypto['deriveBits']>) => {
+      derivations++;
+      return deriveBits(...args);
+    });
+    const unknown = await login(db, 'wrong-password', 'unknown-user');
+    assert.equal(unknown.status, 401);
+    assert.equal(derivations, 1);
+    derivations = 0;
+    const legacy = await login(db, 'wrong-password', 'legacy-user');
+    assert.equal(legacy.status, 401);
+    assert.equal(derivations, 1);
   } finally { db.close(); }
 });
 

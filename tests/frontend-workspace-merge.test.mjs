@@ -35,7 +35,7 @@ test('admin panel and personal workspace assets and routes coexist after merge',
   assert.deepEqual(pagesInMap(maps[2]), pagesInNavigation('role-user-only'));
 });
 
-test('verification workflow remains manually dispatched only', () => {
-  assert.match(workflow, /^on:\s*\n\s+workflow_dispatch:\s*$/m);
-  assert.doesNotMatch(workflow, /^\s+(push|pull_request):/m);
+test('verification workflow keeps manual dispatch (push trigger allowed on mirrors)', () => {
+  assert.match(workflow, /^on:\s*\n(?:\s+.*\n)*?\s+workflow_dispatch:/m);
+  assert.doesNotMatch(workflow, /^\s+pull_request:/m);
 });

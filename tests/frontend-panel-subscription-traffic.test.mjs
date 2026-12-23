@@ -6,22 +6,32 @@ import { TextEncoder } from 'node:util';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-subscription-traffic.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/panel-subscription-traffic.css', import.meta.url), 'utf8');
 class Element {
   children = []; events = {}; attributes = {}; hidden = false; content = ''; style = {}; classes = new Set();
   classList = { add: value => this.classes.add(value) };
-  constructor(tag) { this.tag = tag; }
+  constructor(tag, ownerDocument = null) { this.tag = tag; this.ownerDocument = ownerDocument; }
   set className(value) { this.classes = new Set(String(value).split(/\s+/).filter(Boolean)); }
   get className() { return [...this.classes].join(' '); }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
   append(...values) { this.children.push(...values); }
   appendChild(value) { this.children.push(value); return value; }
-  replaceChildren(...values) { this.children = values; this.content = ''; }
+  contains(node) { return this === node || this.children.some(child => child.contains?.(node)); }
+  replaceChildren(...values) {
+    if (this.ownerDocument?.activeElement && this.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
+    this.children = values; this.content = '';
+  }
   setAttribute(key, value) { this.attributes[key] = value; }
   addEventListener(key, value) { this.events[key] = value; }
-  focus() { this.focused = true; }
+  focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   remove() {}
 }
+
+test('coarse-pointer subscription history actions keep 44px touch targets', () => {
+  assert.match(stylesheet, /@media\s*\(pointer:\s*coarse\)[\s\S]*?\.panel-subscription-traffic-history-actions button\s*\{\s*min-height:\s*44px;/);
+});
+
 function fixture(subs = [], options = {}) {
   const storage = options.storage || new Map();
   const localStorage = {
@@ -31,26 +41,48 @@ function fixture(subs = [], options = {}) {
     setItem(key, value) { storage.set(key, String(value)); },
     removeItem(key) { storage.delete(key); },
   };
-  const window = {}, context = {
+  const window = {}, document = { activeElement: null }, context = {
     window,
-    document: { createElement: tag => new Element(tag) },
+    document,
     localStorage,
-    crypto: webcrypto,
+    crypto: options.crypto || webcrypto,
     TextEncoder,
     confirm: () => options.confirmed !== false,
     fetch() { assert.fail('traffic panel must not fetch'); },
   };
+  document.body = new Element('body', document);
+  document.createElement = tag => new Element(tag, document);
   runInNewContext(script, context);
   let authorized = true, epoch = 1, accountId = options.accountId || 'admin-account';
   const api = window.SubHubPanelSubscriptionTraffic;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => accountId, getSubs: () => subs,
     confirm: message => { assert.match(message, /清除|Clear/); return options.confirmed !== false; } });
-  const parent = new Element('main'), root = api.mount(parent);
+  const parent = new Element('main', document), root = api.mount(parent);
   return { api, root, parent, storage, setSubs(value) { subs = value; },
     setAccount(value) { accountId = value; epoch++; api.update(); },
-    logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; api.update(); }, context };
+    logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; api.update(); }, context, document };
+}
+function gatedCrypto() {
+  const gates = [];
+  let immediate = true;
+  return {
+    crypto: { subtle: { digest(...args) {
+      if (immediate) return webcrypto.subtle.digest(...args);
+      return new Promise(resolve => gates.push({ release: () => resolve(webcrypto.subtle.digest(...args)) }));
+    } } },
+    gates,
+    pause() { immediate = false; },
+    resume() { immediate = true; },
+  };
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
+const waitFor = async predicate => {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  assert.fail('timed out waiting for local-history UI');
+};
 const DAY = 86400000;
 const clock = Date.parse('2026-12-12T00:00:00Z');
 const current = new Date(clock - DAY).toISOString();
@@ -198,6 +230,124 @@ test('invalid history is preserved until explicit account-scoped clearing', asyn
   assert.equal(storage.has(key), false);
 });
 
+test('clearing cancels a capture waiting on its account fingerprint', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const seed = fixture([source], { accountId: 'race-account', storage });
+  assert.equal((await seed.api.capture(clock)).saved, true);
+  const delayed = gatedCrypto();
+  const view = fixture([source], { accountId: 'race-account', storage, crypto: delayed.crypto });
+  await waitFor(() => descendants(view.root).some(node => node.tag === 'button' && node.textContent.includes('记录当前快照') && !node.disabled));
+  delayed.pause();
+  const capturing = view.api.capture(clock + DAY);
+  await waitFor(() => delayed.gates.length === 1);
+  const clearing = view.api.clearHistory();
+  await waitFor(() => delayed.gates.length === 2);
+  delayed.gates[0].release();
+  assert.equal((await capturing).state, 'operation-cancelled');
+  delayed.resume();
+  delayed.gates[1].release();
+  assert.equal((await clearing).cleared, true);
+  assert.equal([...storage.keys()].some(key => key.startsWith('subhub:subscription-traffic-history:v1:')), false);
+});
+
+test('clearing while source fingerprints are pending prevents stale UI writes and permits a fresh capture', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const seed = fixture([source], { accountId: 'race-account', storage });
+  assert.equal((await seed.api.capture(clock)).saved, true);
+  const delayed = gatedCrypto();
+  const view = fixture([source], { accountId: 'race-account', storage, crypto: delayed.crypto });
+  const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+  const findClear = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('清除本账号历史'));
+  await waitFor(() => findCapture() && !findCapture().disabled && !findClear().hidden);
+  delayed.pause();
+  const captureClick = findCapture().events.click();
+  await waitFor(() => delayed.gates.length === 1);
+  delayed.gates[0].release();
+  await waitFor(() => delayed.gates.length === 2);
+  const clearClick = findClear().events.click();
+  await waitFor(() => delayed.gates.length === 3);
+  delayed.gates[1].release();
+  await captureClick;
+  assert.match(view.root.textContent, /正在读取本账号的本机历史/);
+  assert.equal(findCapture().disabled, true);
+  assert.equal(findClear().disabled, true);
+  delayed.resume();
+  delayed.gates[2].release();
+  await clearClick;
+  await waitFor(() => findClear().hidden && !findCapture().disabled);
+  assert.equal([...storage.keys()].some(key => key.startsWith('subhub:subscription-traffic-history:v1:')), false);
+
+  const replacement = { ...source, traffic: { total: 200, upload: 10, download: 20 } };
+  view.setSubs([replacement]);
+  assert.equal((await view.api.capture(clock + DAY)).saved, true);
+  const key = await view.api.storageKey('race-account');
+  const history = JSON.parse(storage.get(key));
+  assert.equal(history.snapshots.length, 1);
+  assert.equal(history.snapshots[0].sources[0].used, 30);
+});
+
+test('a failed clear releases a capture button disabled by the superseded capture', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const seed = fixture([source], { accountId: 'race-account', storage });
+  assert.equal((await seed.api.capture(clock)).saved, true);
+  const delayed = gatedCrypto();
+  const view = fixture([source], { accountId: 'race-account', storage, crypto: delayed.crypto });
+  const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+  const findClear = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('清除本账号历史'));
+  await waitFor(() => findCapture() && !findCapture().disabled && !findClear().hidden);
+  delayed.pause();
+  const captureClick = findCapture().events.click();
+  await waitFor(() => delayed.gates.length === 1);
+  delayed.gates[0].release();
+  await waitFor(() => delayed.gates.length === 2);
+  const clearClick = findClear().events.click();
+  await waitFor(() => delayed.gates.length === 3);
+  delayed.gates[1].release();
+  await captureClick;
+  const removeItem = view.context.localStorage.removeItem;
+  view.context.localStorage.removeItem = () => { throw new Error('storage unavailable'); };
+  delayed.resume();
+  delayed.gates[2].release();
+  await clearClick;
+  assert.equal(findCapture().disabled, false);
+  assert.equal(findClear().disabled, false);
+  assert.match(view.root.textContent, /本机存储或安全摘要不可用/);
+  view.context.localStorage.removeItem = removeItem;
+  view.setSubs([{ ...source, traffic: { total: 100, upload: 3, download: 4 } }]);
+  await findCapture().events.click();
+  const key = await view.api.storageKey('race-account');
+  assert.equal(JSON.parse(storage.get(key)).snapshots.length, 2);
+});
+
+test('a capture started after a pending clear wins without losing the existing history', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const seed = fixture([source], { accountId: 'race-account', storage });
+  assert.equal((await seed.api.capture(clock)).saved, true);
+  const delayed = gatedCrypto();
+  const view = fixture([source], { accountId: 'race-account', storage, crypto: delayed.crypto });
+  await waitFor(() => descendants(view.root).some(node => node.tag === 'button' && node.textContent.includes('记录当前快照') && !node.disabled));
+  delayed.pause();
+  const clearing = view.api.clearHistory();
+  await waitFor(() => delayed.gates.length === 1);
+  view.setSubs([{ ...source, traffic: { total: 100, upload: 3, download: 4 }, traffic_updated: new Date(clock).toISOString() }]);
+  const capturing = view.api.capture(clock + DAY);
+  await waitFor(() => delayed.gates.length === 2);
+  delayed.gates[0].release();
+  assert.equal((await clearing).state, 'operation-cancelled');
+  delayed.resume();
+  delayed.gates[1].release();
+  assert.equal((await capturing).saved, true);
+  const key = await view.api.storageKey('race-account');
+  const history = JSON.parse(storage.get(key));
+  assert.equal(history.snapshots.length, 2);
+  assert.equal(history.snapshots[0].capturedAt, clock);
+  assert.equal(history.snapshots[1].capturedAt, clock + DAY);
+});
+
 test('account history slots cap at eight and a cleared slot can be reused', async () => {
   const storage = new Map();
   const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
@@ -239,18 +389,12 @@ test('accessible controls record and render only a qualified provider-counter de
   const source = { id: 'source-private', name: 'hidden name', traffic: { total: 1000, upload: 100, download: 100 }, traffic_updated: current };
   const view = fixture([source]);
   const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
-  const waitFor = async predicate => {
-    for (let attempt = 0; attempt < 50; attempt++) {
-      if (predicate()) return;
-      await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    assert.fail('timed out waiting for local-history UI');
-  };
   await waitFor(() => findCapture() && !findCapture().disabled);
   const firstCapture = findCapture();
   assert.equal(firstCapture.type, 'button');
   const historyStatus = descendants(view.root).find(node => node.id === 'panel-subscription-traffic-history-status');
   assert.equal(historyStatus.attributes['aria-live'], 'polite');
+  firstCapture.focus();
   await firstCapture.events.click();
   assert.equal(view.storage.size, 2);
   const focusedCapture = findCapture();
@@ -263,6 +407,74 @@ test('accessible controls record and render only a qualified provider-counter de
   await waitFor(() => view.root.textContent.includes('记录间增加 150 B'));
   assert.doesNotMatch(view.root.textContent, /source-private|hidden name/);
   assert.match(view.root.textContent, /不是速率/);
+});
+
+test('capture and clear history do not reclaim focus moved outside during async storage work', async () => {
+  const source = { id: 'focus-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const view = fixture([source]);
+  const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+  const findClear = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('清除本账号历史'));
+  await waitFor(() => findCapture() && !findCapture().disabled);
+  const capture = findCapture();
+  capture.focus();
+  const outsideCapture = new Element('button', view.document);
+  const captureWork = capture.events.click();
+  outsideCapture.focus();
+  await captureWork;
+  await waitFor(() => findClear() && !findClear().hidden && findCapture() && !findCapture().disabled);
+  assert.equal(view.document.activeElement, outsideCapture);
+
+  const clear = findClear();
+  clear.focus();
+  const outsideClear = new Element('button', view.document);
+  const clearWork = clear.events.click();
+  outsideClear.focus();
+  await clearWork;
+  await waitFor(() => findClear() && findClear().hidden);
+  assert.equal(view.document.activeElement, outsideClear);
+});
+
+test('capture controls require the same complete observation as storage without hiding retained history', async () => {
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const view = fixture([source]);
+  const findCapture = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+  const findClear = () => descendants(view.root).find(node => node.tag === 'button' && node.textContent.includes('清除本账号历史'));
+  const invalid = [
+    [],
+    [{ ...source, id: undefined }],
+    [{ ...source, id: '\u0000invalid' }],
+    [{ ...source, traffic: { total: 0, upload: 0, download: 0 } }],
+    [{ ...source, traffic: { total: 100, upload: 1 } }],
+    [{ ...source, traffic: { total: 100, upload: 1, download: Number.MAX_SAFE_INTEGER } }],
+    [{ ...source, traffic_updated: undefined }],
+    [{ ...source, traffic_updated: new Date(Date.now() + DAY).toISOString() }],
+  ];
+  for (const subscriptions of invalid) {
+    view.setSubs(subscriptions);
+    view.api.update();
+    await waitFor(() => view.root.textContent.includes('没有可记录的完整快照'));
+    assert.equal(findCapture().disabled, true);
+    assert.equal(findClear().hidden, true);
+    assert.equal(view.storage.size, 0);
+  }
+  view.setSubs([source]);
+  view.api.update();
+  await waitFor(() => !findCapture().disabled);
+  assert.equal((await view.api.capture(clock)).saved, true);
+  view.setSubs([]);
+  view.api.update();
+  await waitFor(() => view.root.textContent.includes('历史仍保留'));
+  assert.equal(findCapture().disabled, true);
+  assert.equal(findClear().hidden, false);
+  assert.match(view.root.textContent, /本机保存 1 次快照/);
+  assert.match(view.root.textContent, /没有可记录的完整快照/);
+  findClear().focus();
+  await findClear().events.click();
+  await waitFor(() => descendants(view.root).some(node => node.tag === 'h3' && node.focused));
+  assert.equal(findCapture().disabled, true);
+  assert.notEqual(findCapture().focused, true);
+  assert.equal(findClear().hidden, true);
+  assert.equal([...view.storage.keys()].some(key => key.startsWith('subhub:subscription-traffic-history:v1:')), false);
 });
 
 test('recorded observations survive panel remount while remaining account-specific', async () => {

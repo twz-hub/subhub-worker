@@ -30,7 +30,7 @@ function fixture() {
     ${app.slice(start, end)}
     return { showAuthMask, switchAuthMode, tryLogin };
   })()`, {
-    state, $: element, window: {}, document, AbortSignal,
+    state, $: element, window: {}, document, AbortSignal, SubHubSessionBoundary: {},
     setTimeout() {}, stopCheckPolling() {}, closeDetail() {},
     clearSortedNodeCache() {},
     closeDialogFocus(mask) { mask.hidden = true; mask.dialogCleanup?.(); },
@@ -44,7 +44,7 @@ function fixture() {
     init: async () => { initialized++; },
     fetch: (path, options) => new Promise((resolve, reject) => requests.push({
       path, payload: JSON.parse(options.body), reject,
-      reply: (ok = true) => resolve({ ok, json: async () => ({ ok, error: 'Synthetic rejection' }) }),
+      reply: (ok = true, data = {}) => resolve({ ok, json: async () => ({ ok, error: 'Synthetic rejection', ...data }) }),
     })),
   });
   return { ...actions, document, element, state, requests,
@@ -82,6 +82,16 @@ test('password reveal and conceal synchronize labels without changing the value 
     assert.equal(view.element('#authPassword').value, '  synthetic-password  ');
     assert.equal(view.focused, '#authPassword');
   }
+});
+
+test('logout clears and disables the now-empty country selector', () => {
+  const view = fixture();
+  const countryFilter = view.element('#countryFilter');
+  countryFilter.disabled = false;
+  countryFilter.innerHTML = '<option value="">Country</option><option value="CA">Canada</option>';
+  view.showAuthMask();
+  assert.equal(countryFilter.innerHTML, '<option value="">不限地区或分组</option>');
+  assert.equal(countryFilter.disabled, true);
 });
 
 test('switching either authentication mode clears both passwords and restores concealment', () => {
@@ -128,8 +138,26 @@ for (const mode of ['login', 'register', 'setup']) {
     assert.equal(view.element('#authPassword').value, '');
     assert.equal(view.element('#authConfirmPassword').value, '');
     assert.equal(view.initialized, mode === 'register' ? 0 : 1);
+    view.showAuthMask();
+    assert.equal(view.element('#authGo').disabled, false);
+    assert.equal(view.element('#authModeLogin').disabled, false);
+    assert.equal(view.element('#authModeRegister').disabled, false);
   });
 }
+
+test('a setup-required response releases the old login controls before opening initialization', async () => {
+  const view = fixture();
+  view.showAuthMask();
+  view.fill();
+  const pending = view.tryLogin();
+  view.requests[0].reply(false, { setup_required: true });
+  await pending;
+  assert.equal(view.element('#authSetupRow').hidden, false);
+  assert.equal(view.element('#authGo').disabled, false);
+  assert.equal(view.element('#authModeLogin').disabled, false);
+  assert.equal(view.element('#authModeRegister').disabled, false);
+  assert.equal(view.focused, '#authSetupToken');
+});
 
 test('registration submitted from the confirmation field restores focus to login password', async () => {
   const view = fixture();
@@ -177,4 +205,21 @@ test('a stale successful response does not alter visibility chosen in a new auth
   assertVisibility(view, true);
   assert.equal(view.element('#authPassword').value, '  synthetic-password  ');
   assert.equal(view.initialized, 0);
+});
+
+test('a stale login finally cannot release the current session submit control', async () => {
+  const view = fixture();
+  view.showAuthMask();
+  view.fill();
+  const stale = view.tryLogin();
+  view.showAuthMask();
+  view.fill();
+  const current = view.tryLogin();
+  assert.equal(view.element('#authGo').disabled, true);
+  view.requests[0].reply();
+  await stale;
+  assert.equal(view.element('#authGo').disabled, true);
+  view.requests[1].reply(false);
+  await current;
+  assert.equal(view.element('#authGo').disabled, false);
 });

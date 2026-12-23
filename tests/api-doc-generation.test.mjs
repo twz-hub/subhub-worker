@@ -5,7 +5,7 @@ import { buildOpenApi, generatedFiles, parseApiReference } from '../scripts/gene
 
 const reference = readFileSync(new URL('../docs/api-reference.md', import.meta.url), 'utf8');
 
-test('OpenAPI generation reflects each canonical route without inventing schemas', () => {
+test('OpenAPI generation reflects each canonical route and explicit route-specific request contracts', () => {
   const routes = parseApiReference(reference), document = buildOpenApi(reference);
   assert.equal(document.openapi, '3.1.0');
   assert.equal(Object.values(document.paths).reduce((sum, methods) => sum + Object.keys(methods).length, 0), routes.length);
@@ -14,7 +14,9 @@ test('OpenAPI generation reflects each canonical route without inventing schemas
     assert.equal(operation['x-subhub-access-class'], route.access);
     assert.ok(operation['x-subhub-api-aliases'].includes('/api/v1' + route.path.slice(4)));
     assert.deepEqual(operation.security, route.access === 'public' ? [] : [{ PanelSession: [] }]);
-    assert.equal(Object.hasOwn(operation, 'requestBody'), false);
+    const requiresRequestBody = route.method === 'post' && ['/api/subs/sync/circuit/repair', '/api/backups/protections',
+      '/api/subs/sync', '/api/subs/sync/preview', '/api/subscriptions/signed-link/revoke-token'].includes(route.path);
+    assert.equal(Object.hasOwn(operation, 'requestBody'), requiresRequestBody);
   }
   assert.equal(document.components.securitySchemes.PanelSession.name, '__Host-subhub_panel');
   const timeline = document.paths['/api/backups/recovery-drill/events'].get;
@@ -28,6 +30,32 @@ test('OpenAPI generation reflects each canonical route without inventing schemas
   assert.deepEqual(recoveryDrill.responses['409'], {
     description: 'Expected recovery drill next-step cursor is stale or ahead; no additional step is run.',
   });
+  const circuitRepair = document.paths['/api/subs/sync/circuit/repair'].post;
+  assert.equal(circuitRepair.requestBody.required, true);
+  assert.equal(circuitRepair.requestBody.content['application/json'].schema.oneOf.length, 2);
+  assert.equal(circuitRepair.requestBody.content['application/json'].schema.oneOf[0].properties.action.const, 'preview');
+  assert.equal(circuitRepair.requestBody.content['application/json'].schema.oneOf[1].properties.action.const, 'apply');
+  const backupProtection = document.paths['/api/backups/protections'].post;
+  assert.equal(backupProtection.requestBody.required, true);
+  assert.equal(backupProtection.requestBody.content['application/json'].schema.oneOf.length, 2);
+  assert.equal(backupProtection.requestBody.content['application/json'].schema.oneOf[0].properties.action.const, 'protect');
+  assert.equal(backupProtection.requestBody.content['application/json'].schema.oneOf[1].properties.action.const, 'release');
+  const sync = document.paths['/api/subs/sync'].post;
+  assert.equal(sync.requestBody.content['application/json'].schema.oneOf.length, 2);
+  assert.equal(sync.requestBody.content['application/json'].schema.oneOf[1].properties.expectedFingerprint.pattern, '^[a-f0-9]{64}$');
+  const syncPreview = document.paths['/api/subs/sync/preview'].post;
+  assert.deepEqual(syncPreview.requestBody.content['application/json'].schema.required, ['id', 'value']);
+  assert.equal(syncPreview.requestBody.content['application/json'].schema.additionalProperties, false);
+  const signedLinkRevocation = document.paths['/api/subscriptions/signed-link/revoke-token'].post;
+  assert.equal(signedLinkRevocation.requestBody.content['application/json'].schema.oneOf.length, 2);
+  assert.equal(signedLinkRevocation.requestBody.content['application/json'].schema.oneOf[0].properties.token.writeOnly, true);
+  assert.equal(signedLinkRevocation.requestBody.content['application/json'].schema.oneOf[1].properties.expectedCount.maximum, 1024);
+  assert.deepEqual(signedLinkRevocation.responses['409'], {
+    description: 'Signed-link registry revision or active match count changed since preview; no links are revoked.',
+  });
+  assert.equal(signedLinkRevocation['x-subhub-signed-link-revocation-contract'].conflictWrites, 0);
+  assert.deepEqual(signedLinkRevocation['x-subhub-signed-link-revocation-contract'].applyFields,
+    ['changed', 'revoked', 'stateRevision', 'preview']);
 });
 
 test('generation is deterministic and generated summary discloses contract limitations', () => {
