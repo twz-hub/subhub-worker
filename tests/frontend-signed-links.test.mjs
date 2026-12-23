@@ -172,6 +172,59 @@ test('failed and stale mutations never leak server errors or repaint another ses
   assert.equal(view.controls.children[3].disabled, false);
 });
 
+test('focused issue and revoke actions recover after disabled and replacement blur', async () => {
+  for (const outcome of ['success', 'failure']) {
+    const view = fixture();
+    let finish;
+    view.setHandler(() => new Promise((resolve, reject) => { finish = outcome === 'success' ? resolve : () => reject(new Error('denied')); }));
+    const generate = view.controls.children[3];
+    generate.focus();
+    const pending = view.generate();
+    assert.equal(view.document.activeElement, view.document.body, `issue/${outcome}`);
+    finish(outcome === 'success' ? view.response : undefined);
+    await pending;
+    assert.equal(view.document.activeElement, generate, `issue/${outcome}`);
+
+    const revokeView = fixture();
+    await revokeView.generate();
+    let finishRevoke;
+    revokeView.setHandler(path => path.endsWith('/revoke') ? new Promise((resolve, reject) => {
+      finishRevoke = outcome === 'success' ? resolve : () => reject(new Error('denied'));
+    }) : revokeView.response);
+    const oldCard = revokeView.root.children[4].children[0];
+    const trigger = oldCard.children.at(-1);
+    trigger.focus();
+    const revoking = trigger.events.click();
+    assert.equal(revokeView.document.activeElement, revokeView.document.body, `revoke/${outcome}`);
+    finishRevoke(outcome === 'success' ? { revoked: true } : undefined);
+    await revoking;
+    const expected = outcome === 'success'
+      ? revokeView.controls.children[3]
+      : revokeView.root.children[4].children[0].children.at(-1);
+    assert.equal(revokeView.document.activeElement, expected, `revoke/${outcome}`);
+  }
+});
+
+test('issue and revoke completion never steals external focus or restores hidden and stale actions', async () => {
+  for (const operation of ['issue', 'revoke']) for (const boundary of ['external', 'hidden', 'new-epoch']) {
+    const view = fixture();
+    if (operation === 'revoke') await view.generate();
+    let finish;
+    view.setHandler(path => path.endsWith('/revoke') ? new Promise(resolve => { finish = resolve; }) : new Promise(resolve => { finish = resolve; }));
+    const target = operation === 'issue' ? view.controls.children[3] : view.root.children[4].children[0].children.at(-1);
+    target.focus();
+    const pending = operation === 'issue' ? view.generate() : target.events.click();
+    if (boundary === 'external') {
+      const outside = view.document.createElement('input'); view.document.body.appendChild(outside); outside.focus();
+    } else if (boundary === 'hidden') view.root.hidden = true;
+    else view.expire();
+    const active = view.document.activeElement;
+    finish(operation === 'revoke' ? { revoked: true } : view.response);
+    await pending;
+    assert.equal(view.document.activeElement, active, `${operation}/${boundary}`);
+  }
+});
+
 test('late clipboard completion cannot overwrite signature revocation feedback', async () => {
   const view = fixture(); await view.generate();
   let finish; view.setCopy(() => new Promise(resolve => { finish = resolve; }));

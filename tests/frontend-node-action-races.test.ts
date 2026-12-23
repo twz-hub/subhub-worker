@@ -72,10 +72,10 @@ function fixture(pauseSummary = false) {
     ${section("$('#nodeList').addEventListener('click'", "$('#nodeList').addEventListener('change'")}
     ${section('let detailNodeId = null;', 'async function openDetail(nodeId) {')}
     ${section("for (const [selector, action] of [['#detailSaveGroup'", "\n$('#detailClose').addEventListener")}
-    ${section("$('#btnTestSelected').addEventListener", '/* 排序 */')}
+    ${section("$('#btnTestSelected').addEventListener", "\n$('#sortMode')")}
     ${section("$('#btnWipe').addEventListener", '/* 备份恢复 */')}
     ${section('async function requestNodeTest(', 'async function runTestAll() {')}
-    ${section('async function runTestAll() {', '/* ---------------- 导入 ---------------- */')}
+    ${section('async function runTestAll() {', 'let importPreviewOpen = false;')}
     return { api, expire: showAuthMask, runTestAll, ensureCheckPolling, pollChecks,
       setDetail(id) { detailNodeId = id; detailRequest++; }, closeDetail,
       get polling() { return checkPolling; }, get busy() { return !!checkPollBusy; } };

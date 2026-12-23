@@ -1510,7 +1510,7 @@ body.light .s-alive .status-dot { box-shadow: none; }
 
 @media (pointer: coarse) {
   .auth-modes button, .link-btn, #page-nodes .link-btn,
-  .inventory-maintenance summary, .dist-row, .switch-row {
+  .inventory-maintenance summary, .dist-row, .switch-row, .detail-legacy > summary {
     min-width: 44px;
     min-height: 44px;
   }

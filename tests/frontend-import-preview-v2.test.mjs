@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/import-preview-v2.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/import-preview-v2.css', import.meta.url), 'utf8');
 class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.disabled = false; this.inert = false; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
 function createApi(ElementType = Element) { const document = { activeElement: null, createElement: tag => new ElementType(tag, document) }; const window = {}; const blobs = [], revoked = []; const context = { document, window, Blob, URL: { createObjectURL: blob => { blobs.push(blob); return `blob:conflict-${blobs.length}`; }, revokeObjectURL: url => revoked.push(url) }, setTimeout: callback => callback(), globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; context.globalThis.Blob = Blob; context.globalThis.URL = context.URL; context.globalThis.setTimeout = context.setTimeout; runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document, blobs, revoked, window }; }
 const flatten = node => node.textContent;
@@ -15,6 +16,12 @@ const duplicatePreview = (duplicates, overrides = {}) => ({
 });
 const selectOption = (select, value) => { select.value = value; select.events.change(); };
 const sectionControl = (section, zh, en) => section.children.find(child => child.tagName === 'button' && (child.textContent.includes(zh) || child.textContent.includes(en)));
+
+test('all preview disclosures keep a visible 44px keyboard and touch target', () => {
+  assert.match(stylesheet, /@media \(pointer: coarse\) \{ \.import-preview-v2 > details > summary \{[^}]*min-height: 44px;[^}]*cursor: pointer;/);
+  assert.doesNotMatch(stylesheet, /@media \(pointer: coarse\) \{ \.import-preview-v2 > details > summary \{[^}]*display: flex;/);
+  assert.match(stylesheet, /\.import-preview-v2-protocols summary \{[^}]*min-height: 44px;[^}]*display: flex;[^}]*align-items: center;/);
+});
 
 test('duplicate name diffs render with browser-like HTMLCollection children', () => {
   class CollectionElement extends Element {

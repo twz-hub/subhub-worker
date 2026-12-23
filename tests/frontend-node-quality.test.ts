@@ -108,7 +108,7 @@ test('quality changes reuse loaded inventory, clear selection and reset paginati
   const reset = { hidden: true };
   const nodes = state.nodes;
   const code = quality + '\n' + sorting + '\n' +
-    section("$('#qualityFilter').addEventListener", '/* 批量操作 */');
+    section("$('#qualityFilter').addEventListener", "$('#btnTestSelected').addEventListener");
   const context = {
     state, api() { requests++; }, loadNodes() { requests++; },
     $: (selector: string) => selector === '#qualityFilter'
@@ -136,7 +136,7 @@ test('quality changes preserve a pending or failed list instead of rendering sta
     selected: new Set(['stale']), filters: { q: '', status: '', country: '' } };
   let change!: (event: { target: { value: string } }) => void;
   let renders = 0;
-  runInNewContext(section("$('#qualityFilter').addEventListener", '/* 批量操作 */'), {
+  runInNewContext(section("$('#qualityFilter').addEventListener", "\n$('#btnTestSelected').addEventListener"), {
     state, renderNodes() { renders++; },
     $: (selector: string) => selector === '#qualityFilter'
       ? { addEventListener(_event: string, handler: typeof change) { change = handler; } } : {},
@@ -155,7 +155,7 @@ test('select all and current-list checks only target the visible quality grade',
   runInNewContext([
     quality, sorting, nodeTest,
     section("$('#cbAll').addEventListener", "$('#btnClearSelection').addEventListener"),
-    section("$('#btnTestVisible').addEventListener", '/* 排序 */'),
+    section("$('#btnTestVisible').addEventListener", "\n$('#sortMode')"),
   ].join('\n'), {
     state, authEpoch: 0, isAdmin: () => true,
     $: (selector: string) => ({ addEventListener(_event: string, handler: (event?: any) => any) { handlers.set(selector, handler); } }),

@@ -99,7 +99,7 @@ test('sort changes preserve loading and retry states and take effect when the re
   const load = runInNewContext([
     section('let sortedNodeCache =', 'let detailNodeId = null;'),
     section('let nodeLoadFailNotified', 'const FAIL_REASON_LABELS'),
-    section("$('#sortMode').addEventListener", '/* 回车快捷提交'),
+    section("$('#sortMode').addEventListener", 'function activateImportMode('),
     "function renderNodes() { list.innerHTML = sortedNodes().map(n => n.name).join(','); }",
     'loadNodes',
   ].join('\n'), {

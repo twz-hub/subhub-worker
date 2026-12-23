@@ -20,6 +20,14 @@
     return Array.isArray(values) ? values.slice(0, 100).filter(item => item && typeof item.id === 'string' && typeof item.token === 'string' && tokenPattern.test(item.token)) : [];
   };
   const same = (capturedOwner, capturedRevision) => authorized() && owner === capturedOwner && epoch() === capturedOwner && revision === capturedRevision;
+  function restoreFocus(target, transferFocus, capturedOwner, capturedRevision) {
+    const active = document.activeElement;
+    if (!transferFocus || !same(capturedOwner, capturedRevision) ||
+      active && active !== document.body && active !== document.documentElement && active.isConnected !== false ||
+      !target || target.disabled || target.isConnected === false || target.closest?.('[hidden], [inert], [aria-hidden="true"]') ||
+      target.getClientRects?.().length === 0 || document.hidden || document.visibilityState === 'hidden') return;
+    target.focus?.({ preventScroll: true });
+  }
 
   function clear() {
     revision++; records = []; owner = null; pending = false;
@@ -101,15 +109,16 @@
       }
       const revoke = create('button', text('撤销此签名', 'Revoke this signature'), 'btn btn-danger-ghost'); revoke.type = 'button';
       revoke.disabled = record.revoked || pending;
-      revoke.addEventListener('click', () => revokeRecord(record)); card.appendChild(revoke); list.appendChild(card);
+      revoke.addEventListener('click', () => revokeRecord(record, revoke)); card.appendChild(revoke); list.appendChild(card);
     }
     if (!records.length) list.appendChild(create('p', text('本页尚未生成签名链接。刷新页面后无法在此找回先前签名；原密钥可从现有密钥管理撤销。', 'No links generated on this page. Previous signatures cannot be listed after reloading; revoke the original key in key management if needed.')));
     if (Number.isFinite(deadline) && typeof window.setTimeout === 'function') timer = window.setTimeout(() => { timer = null; if (authorized() && owner === epoch()) renderRecords(); else clear(); }, Math.max(1, deadline - Date.now()));
   }
 
-  async function revokeRecord(record) {
+  async function revokeRecord(record, trigger) {
     const capturedOwner = owner, capturedRevision = revision;
     if (!same(capturedOwner, capturedRevision) || record.revoked || pending) return;
+    const transferFocus = document.activeElement === trigger;
     pending = true; generate.disabled = true; renderRecords();
     try {
       const result = await dependencies.post('/api/subscriptions/signed-link/revoke', { nonce: record.nonce });
@@ -119,12 +128,21 @@
       feedback.textContent = text('此签名已撤销。原始订阅密钥仍可使用；要停止全部访问，请撤销原密钥。', 'This signature was revoked. The original subscription key still works; revoke that key to stop all access.');
     } catch {
       if (same(capturedOwner, capturedRevision)) feedback.textContent = text('撤销未确认。请联网后手动重试；不要将网络错误当作撤销成功。', 'Revocation is unconfirmed. Retry manually when connected; a network error does not confirm revocation.');
-    } finally { if (same(capturedOwner, capturedRevision)) { pending = false; generate.disabled = !tokens().length || records.length >= 20; renderRecords(); } }
+    } finally {
+      if (same(capturedOwner, capturedRevision)) {
+        pending = false; generate.disabled = !tokens().length || records.length >= 20; renderRecords();
+        const index = records.indexOf(record);
+        const card = index >= 0 ? list.children?.[index] : null;
+        const action = card?.children?.[card.children.length - 1];
+        restoreFocus(action && !action.disabled ? action : generate.disabled ? feedback : generate, transferFocus, capturedOwner, capturedRevision);
+      }
+    }
   }
 
   async function issue() {
     const capturedOwner = owner, capturedRevision = revision;
     if (!same(capturedOwner, capturedRevision) || pending || records.length >= 20) return;
+    const transferFocus = document.activeElement === generate;
     const selected = tokens().find(item => item.id === picker.value);
     const seconds = Number(ttl.value), selectedTarget = target.value;
     if (!selected || !formats.includes(selectedTarget) || !Number.isInteger(seconds) || seconds < 60 || seconds > 86400) {
@@ -141,7 +159,10 @@
     } catch {
       if (same(capturedOwner, capturedRevision)) feedback.textContent = text('生成未确认：接口可能尚未就绪或响应不完整。请核对后手动重试；请求可能已在服务端生效。', 'Issuance is unconfirmed: the endpoint may be unavailable or returned incomplete data. Check before retrying; the server may have processed the request.');
     } finally {
-      if (same(capturedOwner, capturedRevision)) { pending = false; generate.disabled = !tokens().length || records.length >= 20; generate.setAttribute('aria-busy', 'false'); renderRecords(); }
+      if (same(capturedOwner, capturedRevision)) {
+        pending = false; generate.disabled = !tokens().length || records.length >= 20; generate.setAttribute('aria-busy', 'false'); renderRecords();
+        restoreFocus(generate.disabled ? feedback : generate, transferFocus, capturedOwner, capturedRevision);
+      }
     }
   }
 
@@ -172,6 +193,7 @@
     ttl = create('input'); ttl.className = 'input'; ttl.type = 'number'; ttl.min = '60'; ttl.max = '86400'; ttl.step = '1'; ttl.value = '3600'; field(text('有效期（秒）', 'Expiry (seconds)'), ttl);
     generate = create('button', text('生成签名链接', 'Generate signed link'), 'btn btn-primary'); generate.type = 'button'; generate.addEventListener('click', issue); controls.appendChild(generate);
     feedback = create('p'); feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
+    feedback.tabIndex = -1;
     list = create('div', undefined, 'signed-link-list'); root.append(title, warning, controls, feedback, list); parent.appendChild(root); update(); return root;
   }
 

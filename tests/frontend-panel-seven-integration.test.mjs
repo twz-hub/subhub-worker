@@ -92,7 +92,7 @@ test('language changes refresh empty node counts while preserving loading and re
     renderNodes() { assert.fail('must not replace the node list'); },
   };
   runInNewContext(readFileSync(new URL('../static/node-workspace.js', import.meta.url), 'utf8'), context);
-  runInNewContext(app.slice(app.indexOf('function hasAnyNode()'), app.indexOf('/* 节点列表事件')), context);
+  runInNewContext(app.slice(app.indexOf('function hasAnyNode()'), app.indexOf("$('#nodeList').addEventListener('click'")), context);
   runInNewContext(app.slice(app.indexOf('globalThis.SubHubI18n?.bind({ onChange:'), app.indexOf('globalThis.SubHubI18n?.mount(')), context);
   onChange();
   assert.equal(count.textContent, 'en overview.count 0');

@@ -84,6 +84,16 @@ test('password reveal and conceal synchronize labels without changing the value 
   }
 });
 
+test('logout clears and disables the now-empty country selector', () => {
+  const view = fixture();
+  const countryFilter = view.element('#countryFilter');
+  countryFilter.disabled = false;
+  countryFilter.innerHTML = '<option value="">Country</option><option value="CA">Canada</option>';
+  view.showAuthMask();
+  assert.equal(countryFilter.innerHTML, '<option value="">不限地区或分组</option>');
+  assert.equal(countryFilter.disabled, true);
+});
+
 test('switching either authentication mode clears both passwords and restores concealment', () => {
   const view = fixture();
   view.showAuthMask();

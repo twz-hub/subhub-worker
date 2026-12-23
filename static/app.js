@@ -187,6 +187,7 @@ function showAuthMask(setup = false) {
   $('#previewGroup').disabled = false;
   $('#clashApiSecret').placeholder = 'secret（没有可留空）';
   $('#countryFilter').innerHTML = '<option value="">不限地区或分组</option>';
+  $('#countryFilter').disabled = true;
   setNodeFilters({ q: '', status: '', country: '' });
   state.nodeQueryKey = null; state.nodeTotal = null;
   applyRole();
@@ -1100,14 +1101,18 @@ function countryLabel(key) {
 }
 
 let countryLoadRequest = 0;
+function setDisabled(select, disabled) {
+  if (disabled && document.activeElement === select && !document.hidden && state.page === 'nodes') $('#nodeSearch').focus({ preventScroll: true });
+  select.disabled = disabled;
+}
 async function loadCountries() {
   const requestId = ++countryLoadRequest;
   const epoch = authEpoch;
+  const sel = $('#countryFilter');
   try {
     const d = await api('/api/countries');
     if (requestId !== countryLoadRequest || epoch !== authEpoch) return;
     state.countries = d.countries;
-    const sel = $('#countryFilter');
     const cur = state.filters.country;
     const options = (label, rows) => rows.length ? '<optgroup label="' + label + '">' + rows.map(c =>
       '<option value="' + esc(c[0]) + '">' + esc(c[2]) + ' (' + c[3] + ')</option>').join('') + '</optgroup>' : '';
@@ -1118,12 +1123,14 @@ async function loadCountries() {
       sel.innerHTML += '<option value="' + esc(cur) + '">' + esc(cur.replace(/^group:/, '')) + ' (0)</option>';
     }
     sel.value = cur;
+    setDisabled(sel, !cur && !state.countries.length);
     globalThis.SubHubI18n?.apply(sel);
-  } catch (e) { }
+  } catch (e) {
+    if (requestId === countryLoadRequest && epoch === authEpoch) setDisabled(sel, !state.filters.country && !state.countries.length);
+  }
 }
 
 
-/* ---------------- 节点列表 ---------------- */
 let nodeLoadFailNotified = false;
 let nodeLoadRequest = 0;
 let nodesFetchedAt = 0;
@@ -1638,7 +1645,6 @@ function updateBatchBar() {
   globalThis.SubHubPanelBatchExport?.update();
 }
 
-/* 节点列表事件（事件委托） */
 $('#nodeList').addEventListener('click', async e => {
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
@@ -1800,6 +1806,7 @@ function refreshNodeFacets() {
     }
     select.replaceChildren(option, ...options);
     select.value = state[field] || '';
+    setDisabled(select, !state[field] && !rows.some(row => row.value));
   }
 }
 function applyLocalNodeFacet(field, value) {
@@ -1822,7 +1829,6 @@ $('#qualityFilter').addEventListener('change', e => {
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
-/* 批量操作 */
 $('#btnTestSelected').addEventListener('click', async () => {
   if (!isAdmin()) return;
   const ids = globalThis.SubHubNodeBatch?.selectedIds?.() || Array.from(state.selected);
@@ -1892,14 +1898,12 @@ $('#btnTestVisible').addEventListener('click', async () => {
   await requestNodeTest(nodes.map(n => n.id));
 });
 
-/* 排序 */
 $('#sortMode').addEventListener('change', e => {
   state.sortMode = e.target.value;
   state.nodeOffset = 0;
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
-/* 回车快捷提交 */
 function activateImportMode(tab, focusInput = false) {
     if (tab.dataset.importMode === 'url' && !remoteHttpAvailable()) tab = $('#importTabPaste');
     const mode = tab.dataset.importMode;
@@ -2055,7 +2059,6 @@ function startCheckPolling() {
   ensureCheckPolling();
 }
 
-/* ---------------- 导入 ---------------- */
 let importPreviewOpen = false;
 let importPreviewOwner = null;
 function importCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
