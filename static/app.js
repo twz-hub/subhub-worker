@@ -2799,7 +2799,7 @@ async function openBackupManager() {
         '<span class="pv-addr">' + fmtBytes(b.size) + ' · ' + esc(b.mtime) + '</span>' +
         '<span class="pv-tag"><a class="link-btn" href="/api/backups/download?name=' + encodeURIComponent(b.name) + '">下载</a>' +
         ' · <button class="link-btn link-btn-danger" data-delbackup="' + esc(b.name) + '">删除</button></span></div>'
-      ).join('');
+      ).join('') + (d.nextBefore ? '<div class=empty-mini>仅显示最近 ' + d.backups.length + ' 个，共 ' + d.retained + ' 个备份</div>' : '');
     }
     mask.hidden = false;
     openDialogFocus(mask, $('#backupClose'), origin, closeBackupManager);

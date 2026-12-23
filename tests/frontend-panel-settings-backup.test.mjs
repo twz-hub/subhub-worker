@@ -547,3 +547,8 @@ test('backup component provides narrow-screen and visible keyboard focus styles'
   assert.match(css, /:focus-visible/);
   assert.match(css, /overflow-wrap: anywhere/);
 });
+
+test('backup manager discloses when older backups fall beyond the first page', () => {
+  const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+  assert.match(app, /d\.nextBefore \? '<div class=empty-mini>仅显示最近 ' \+ d\.backups\.length \+ ' 个，共 ' \+ d\.retained \+ ' 个备份<\/div>' : ''/);
+});
