@@ -58,12 +58,27 @@
     });
     copy.addEventListener('click', async () => {
       if (!current() || !preview || copy.disabled) return;
-      const captured = preview; copy.disabled = true;
+      const captured = preview, mounted = root, ownedFocus = document.activeElement === copy;
+      let copied = false;
+      copy.disabled = true;
       try {
         if (typeof dependencies.copyText !== 'function' || await dependencies.copyText(captured.text) === false) throw new Error('copy');
+        copied = true;
         if (current() && preview === captured) feedback.textContent = text('匿名摘要已复制；不包含订阅链接。', 'Anonymous summary copied; it contains no subscription link.');
       } catch { if (current() && preview === captured) feedback.textContent = text('复制未完成，请选中预览文字手动复制。', 'Copy did not finish. Select the preview text and copy manually.'); }
-      finally { if (current() && preview === captured) copy.disabled = false; }
+      finally {
+        if (current() && preview === captured) {
+          copy.disabled = false;
+          const active = document.activeElement, target = copied ? copy : output;
+          const focusLost = !active || active === document.body || active === document.documentElement || active.isConnected === false;
+          const dataCurrent = summary(aggregate(dependencies.getSubs?.()), includeQuota) === captured.text;
+          const visible = mounted === root && mounted.isConnected !== false && !mounted.hidden &&
+            !mounted.closest?.('[hidden], [inert], [aria-hidden="true"]') && mounted.getClientRects?.().length !== 0 &&
+            !document.hidden && document.visibilityState !== 'hidden';
+          if (ownedFocus && focusLost && dataCurrent && visible && target.isConnected !== false && !target.hidden && !target.disabled &&
+              !target.closest?.('[hidden], [inert], [aria-hidden="true"]') && target.getClientRects?.().length !== 0) target.focus?.({ preventScroll: true });
+        }
+      }
     });
     actions.append(generate, copy); body.append(quotaLabel, quotaNote, actions, output);
     feedback.textContent = text('尚未生成摘要。', 'No summary generated.');

@@ -57,15 +57,16 @@
   if (typeof nativeFetch === 'function') globalThis.fetch = async (path, options) => {
     const apiPath = typeof path === 'string' && path.startsWith('/api/') ? path : '';
     if (apiPath === '/api/login' || apiPath === '/api/setup') sessionBoundary.beginLogin();
-    const owner = apiPath ? sessionBoundary.capture(apiPath) : null;
+    const guardedApiPath = apiPath === '/api/register' ? '' : apiPath;
+    const owner = guardedApiPath ? sessionBoundary.capture(guardedApiPath) : null;
     let response;
     try { response = await nativeFetch.call(globalThis, path, options); }
     catch (error) {
-      if (apiPath) sessionBoundary.check(owner);
+      if (guardedApiPath) sessionBoundary.check(owner);
       throw error;
     }
-    if (apiPath) {
-      const nextOwner = sessionBoundary.changesCookie(apiPath) ? sessionBoundary.complete(owner, response.ok) : owner;
+    if (guardedApiPath) {
+      const nextOwner = sessionBoundary.changesCookie(guardedApiPath) ? sessionBoundary.complete(owner, response.ok) : owner;
       const current = () => {
         if (!sessionBoundary.check(nextOwner)) throw new Error('登录状态已变更，请重试');
       };

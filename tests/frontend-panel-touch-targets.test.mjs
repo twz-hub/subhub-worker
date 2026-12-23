@@ -4,6 +4,7 @@ import test from 'node:test';
 
 const files = {
   style: readFileSync(new URL('../static/style.css', import.meta.url), 'utf8'),
+  mobile: readFileSync(new URL('../static/mobile-ux.css', import.meta.url), 'utf8'),
   batch: readFileSync(new URL('../static/node-batch.css', import.meta.url), 'utf8'),
   onboarding: readFileSync(new URL('../static/panel-onboarding-stats.css', import.meta.url), 'utf8'),
   templates: readFileSync(new URL('../static/import-templates.css', import.meta.url), 'utf8'),
@@ -91,6 +92,7 @@ test('coarse-pointer interactive panel controls meet the 44px target size', () =
   ]) {
     assert.ok(ruleHas(filesToCheck, selector, property, 44), `${selector} must have ${property}: 44px in a coarse-pointer rule`);
   }
+  assert.match(files.mobile, /@media \(max-width: 760px\), \(pointer: coarse\) \{[^{}]*\.nav-item\s*\{[^}]*min-height: 44px;/s);
   for (const [file, selector] of [['healthCalendar', '.panel-health-calendar-grid'], ['subCalendar', '.sub-calendar-days']]) {
     const rule = coarseRules(files[file]).find(([selectors]) => selectors.split(',').some(item => item.trim() === selector));
     assert.ok(rule, `${selector} must retain a coarse-pointer rule`);

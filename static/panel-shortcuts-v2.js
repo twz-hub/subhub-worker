@@ -100,9 +100,11 @@
     reset.addEventListener('click', () => { if (!current()) return; search.value = ''; scope.value = 'all'; renderRows(); search.focus?.(); });
     copy.addEventListener('click', async () => {
       if (!current() || copyPending) return;
+      const ownedFocus = document.activeElement === copy;
       const filtered = renderRows();
       if (!filtered.length) return;
       const attempt = copyVersion;
+      const mountedRoot = root;
       const content = filtered.map(item => `${item.key}\t${item.label}\t${item.scope}${item.enabled ? '' : text('\t已停用', '\tDisabled')}`).join('\n');
       copyPending = true;
       copy.disabled = true;
@@ -119,6 +121,12 @@
         if (current()) {
           copy.setAttribute('aria-busy', 'false');
           copy.disabled = body.children.length === 0;
+          const active = document.activeElement;
+          const focusLostToDisable = active === document.body || active === document.documentElement || !active?.isConnected;
+          const rootVisible = mountedRoot === root && mountedRoot?.isConnected !== false && !mountedRoot?.hidden &&
+            !mountedRoot?.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+            mountedRoot?.getClientRects?.().length !== 0 && !document.hidden && document.visibilityState !== 'hidden';
+          if (ownedFocus && focusLostToDisable && rootVisible) (copy.disabled ? search : copy).focus?.({ preventScroll: true });
         }
       }
     });

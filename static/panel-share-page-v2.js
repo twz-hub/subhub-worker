@@ -101,6 +101,8 @@
     if (active && content.contains?.(active)) focusKey = active.getAttribute?.('data-share-v2-focus') || null;
     const owner = dependencies.epoch?.(), version = ++revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
+    const focusVisible = target => target?.isConnected !== false && !target?.hidden &&
+      !target?.closest?.('[hidden], [inert], [aria-hidden="true"]') && target?.getClientRects?.().length !== 0;
     root.hidden = false; content.replaceChildren();
     let preview = null, generatedAt = 0, previewInfo = null, generation = 0;
     const heading = create('h3', text('分享快照导出', 'Share snapshot export'));
@@ -137,7 +139,7 @@
     reviewLabel.append(reviewed, create('span', text('我已检查当前预览，确认可以分享。', 'I reviewed the current preview and confirm it is safe to share.')));
     const clearPreview = create('button', text('清除预览', 'Clear preview'), 'btn btn-ghost'); clearPreview.type = 'button'; clearPreview.disabled = true;
     clearPreview.setAttribute('data-share-v2-focus', 'clear');
-    let busy = false, operation = 0, reviewWasDisabled = null;
+    let busy = false, operation = 0, reviewWasDisabled = null, busyFocus = null;
     const enableActions = () => {
       copy.disabled = busy || !preview || !reviewed.checked;
       download.disabled = busy || copy.disabled || typeof dependencies.downloadText !== 'function';
@@ -155,11 +157,16 @@
     };
     const revokeReview = () => {
       const restoreFocus = [reviewed, copy, download].includes(document.activeElement);
+      const activeOperation = operation, pendingFocus = busyFocus;
       operation++;
+      busyFocus = null;
       reviewed.checked = false; reviewed.disabled = true;
       setBusy(false);
       reviewed.disabled = true;
       if (restoreFocus) generate.focus();
+      else if (pendingFocus?.token === activeOperation && pendingFocus.owned &&
+          (document.activeElement === document.body || document.activeElement === document.documentElement || !document.activeElement?.isConnected) &&
+          focusVisible(root) && focusVisible(generate) && !document.hidden && document.visibilityState !== 'hidden') generate.focus({ preventScroll: true });
     };
     const invalidate = () => {
       cancelReviewTimer();
@@ -221,7 +228,9 @@
         invalidate(); status.textContent = text('审核窗口已过期或来源数据已变化。请重新生成、检查并确认预览；尚未执行复制或下载。', 'The review window expired or source data changed. Regenerate, review and confirm the preview; nothing was copied or downloaded.');
         return;
       }
-      const captured = preview, selectedFormat = format, token = ++operation; setBusy(true);
+      const captured = preview, selectedFormat = format, token = ++operation, ownedFocus = document.activeElement === button;
+      if (ownedFocus) busyFocus = { token, owned: true };
+      setBusy(true);
       status.textContent = kind === 'copy' ? text('正在复制匿名快照…', 'Copying anonymous snapshot…') : text('正在准备匿名快照下载…', 'Preparing anonymous snapshot download…');
       try {
         const callback = kind === 'copy' ? dependencies.copyText : dependencies.downloadText;
@@ -229,7 +238,17 @@
         if (current() && token === operation && captured === preview) status.textContent = kind === 'copy' ? text('匿名快照已复制。', 'Anonymous snapshot copied.') : text('匿名快照已交给浏览器下载。', 'Anonymous snapshot sent to the browser for download.');
       } catch {
         if (current() && token === operation && captured === preview) status.textContent = text('操作未完成；可选中预览手动复制，或检查浏览器下载/剪贴板权限后重试。', 'Action failed. Select the preview to copy manually, or check browser download/clipboard permissions and retry.');
-      } finally { if (current() && token === operation && captured === preview) setBusy(false); }
+      } finally {
+        if (current() && token === operation && captured === preview) {
+          setBusy(false);
+          if (busyFocus?.token === token) {
+            busyFocus = null;
+            const active = document.activeElement;
+            if (ownedFocus && (active === document.body || active === document.documentElement || !active?.isConnected) &&
+                focusVisible(root) && focusVisible(button) && !document.hidden && document.visibilityState !== 'hidden') button.focus({ preventScroll: true });
+          }
+        }
+      }
     };
     copy.addEventListener('click', () => run('copy', copy)); download.addEventListener('click', () => run('download', download));
     controls.append(formatLabel, quotaLabel); actions.append(generate, copy, download);

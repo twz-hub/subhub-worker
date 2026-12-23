@@ -100,6 +100,7 @@ function browserFixture(shared = sharedBrowserState(), { autoLoadSession = true,
         if (path === '/api/me') result = response(200, { id: shared.cookie, username: shared.cookie, authenticated: !!shared.cookie, role: 'user' });
         else if (path === '/api/my/subscription') result = response(200, { subscription: { status: 'none' } });
         else if (path === '/api/my/subscription/request') result = response(200, { subscription: { status: 'pending', request_note: body.note } });
+        else if (path === '/api/register') result = response(202, { ok: true, message: '注册请求已处理，请使用所填账号登录。' });
         else if (path === '/api/login' || path === '/api/setup') result = response(200, { ok: true, username: body.username, role: 'user' });
         else if (path === '/api/logout') result = response(200, { ok: true });
         else throw new Error('Unexpected synthetic request: ' + path);
@@ -150,6 +151,13 @@ function browserFixture(shared = sharedBrowserState(), { autoLoadSession = true,
     login(username) {
       element('#authUsername').value = username;
       element('#authPassword').value = 'synthetic-password-long-enough';
+      return actions.tryLogin();
+    },
+    register(username) {
+      state.authMode = 'register';
+      element('#authUsername').value = username;
+      element('#authPassword').value = 'synthetic-password-long-enough';
+      element('#authConfirmPassword').value = 'synthetic-password-long-enough';
       return actions.tryLogin();
     },
   };
@@ -479,6 +487,119 @@ test('shared-cookie tabs reject a stale real form submit while the current accou
   assert.equal(submissions[0].cookie, 'account-b');
   assert.equal(submissions[0].body.note, 'current account draft');
   assert.equal(currentPage.element('#mySubscriptionNote').value, '');
+});
+
+test('real registration remains public after a cross-tab switch without adopting its session', async () => {
+  const shared = sharedBrowserState();
+  const oldPage = browserFixture(shared, { page: 'old' });
+  const currentPage = browserFixture(shared, { page: 'current' });
+  await oldPage.actions.loadMe();
+  const staleOwner = oldPage.context.SubHubSessionBoundary.token();
+  await currentPage.login('account-b');
+  const currentMarker = shared.values.get(key);
+  assert.notEqual(currentMarker, staleOwner);
+  assert.equal(oldPage.context.SubHubSessionBoundary.check(), false);
+  assert.equal(oldPage.state.me.authenticated, false);
+
+  await oldPage.register('new-account');
+  const registrations = shared.requests.filter(request => request.path === '/api/register');
+  assert.equal(registrations.length, 1);
+  assert.equal(registrations[0].page, 'old');
+  assert.equal(registrations[0].body.username, 'new-account');
+  assert.equal(shared.cookie, 'account-b');
+  assert.equal(shared.values.get(key), currentMarker);
+  assert.equal(oldPage.context.SubHubSessionBoundary.token(), staleOwner);
+  assert.equal(oldPage.context.SubHubSessionBoundary.check(), false);
+  assert.equal(currentPage.context.SubHubSessionBoundary.check(), true);
+  assert.equal(oldPage.state.authMode, 'login');
+  assert.equal(oldPage.state.me.authenticated, false);
+  assert.equal(oldPage.element('#panelShell').hidden, true);
+  assert.equal(oldPage.element('#authPassword').value, '');
+  assert.equal(oldPage.element('#authConfirmPassword').value, '');
+  assert.match(oldPage.element('#authNotice').textContent, /注册请求已处理/);
+  assert.equal(oldPage.element('#authGo').disabled, false);
+  assert.equal(oldPage.actions.initCalls, 0);
+  await assert.rejects(oldPage.actions.post('/api/my/subscription/request', { note: 'must stay blocked' }), /登录状态/);
+  assert.equal(shared.requests.filter(request => request.path === '/api/my/subscription/request').length, 0);
+
+  await oldPage.login('new-account');
+  assert.equal(oldPage.state.me.id, 'new-account');
+  assert.equal(oldPage.state.me.authenticated, true);
+  assert.equal(oldPage.context.SubHubSessionBoundary.check(), true);
+  assert.notEqual(shared.values.get(key), currentMarker);
+  await oldPage.actions.post('/api/my/subscription/request', { note: 'new explicit session' });
+  assert.equal(shared.requests.at(-1).cookie, 'new-account');
+  assert.equal(shared.requests.at(-1).body.note, 'new explicit session');
+});
+
+test('failed public registration can retry while the invalidated protected session stays closed', async () => {
+  for (const failure of ['network', 'server']) {
+    const shared = sharedBrowserState();
+    const oldPage = browserFixture(shared, { page: 'old' });
+    const currentPage = browserFixture(shared, { page: 'current' });
+    await oldPage.actions.loadMe();
+    const staleOwner = oldPage.context.SubHubSessionBoundary.token();
+    await currentPage.login('account-b');
+    const currentMarker = shared.values.get(key);
+    assert.equal(oldPage.context.SubHubSessionBoundary.check(), false);
+    const failures = [];
+    oldPage.context.SubHubAuthRecovery = { failure: value => failures.push(value), refresh: () => false };
+    let attempts = 0;
+    shared.handler = request => {
+      if (request.path !== '/api/register' || ++attempts > 1) return undefined;
+      return failure === 'network' ? Promise.reject(new Error('synthetic registration network failure'))
+        : response(503, { ok: false, error: '注册服务暂不可用' });
+    };
+
+    await oldPage.register('new-account');
+    assert.equal(shared.requests.filter(request => request.path === '/api/register').length, 1, failure);
+    assert.equal(failures.length, 1, failure);
+    assert.equal(failures[0].status, failure === 'network' ? 'network' : 503, failure);
+    assert.equal(failures[0].registering, true, failure);
+    assert.equal(oldPage.state.authMode, 'register', failure);
+    assert.equal(oldPage.element('#authGo').disabled, false, failure);
+    assert.equal(oldPage.element('#authModeRegister').disabled, false, failure);
+    assert.equal(oldPage.element('#authPassword').value, 'synthetic-password-long-enough', failure);
+    assert.equal(shared.values.get(key), currentMarker, failure);
+    assert.equal(oldPage.context.SubHubSessionBoundary.token(), staleOwner, failure);
+    await assert.rejects(oldPage.actions.post('/api/my/subscription/request', { note: 'must stay blocked' }), /登录状态/);
+    assert.equal(shared.requests.filter(request => request.path === '/api/my/subscription/request').length, 0, failure);
+
+    await oldPage.register('new-account');
+    assert.equal(shared.requests.filter(request => request.path === '/api/register').length, 2, failure);
+    assert.equal(oldPage.state.authMode, 'login', failure);
+    assert.equal(oldPage.state.me.authenticated, false, failure);
+    assert.equal(shared.cookie, 'account-b', failure);
+    assert.equal(shared.values.get(key), currentMarker, failure);
+    assert.equal(oldPage.context.SubHubSessionBoundary.token(), staleOwner, failure);
+    assert.equal(oldPage.context.SubHubSessionBoundary.check(), false, failure);
+    assert.match(oldPage.element('#authNotice').textContent, /注册请求已处理/, failure);
+    assert.equal(oldPage.actions.initCalls, 0, failure);
+  }
+});
+
+test('public registration remains independent of unavailable storage without reopening protected APIs', async () => {
+  const view = browserFixture();
+  await view.actions.loadMe();
+  const marker = view.shared.values.get(key);
+  const owner = view.context.SubHubSessionBoundary.token();
+  view.context.localStorage = {
+    getItem() { throw new Error('storage blocked'); },
+    setItem() { throw new Error('storage blocked'); },
+    removeItem() {},
+  };
+  assert.equal(view.context.SubHubSessionBoundary.check(), false);
+  await view.register('new-account');
+  assert.equal(view.shared.requests.filter(request => request.path === '/api/register').length, 1);
+  assert.equal(view.shared.values.get(key), marker);
+  assert.equal(view.context.SubHubSessionBoundary.token(), owner);
+  assert.equal(view.shared.cookie, 'account-a');
+  assert.equal(view.state.me.authenticated, false);
+  assert.equal(view.element('#panelShell').hidden, true);
+  assert.equal(view.state.authMode, 'login');
+  assert.equal(view.element('#authGo').disabled, false);
+  await assert.rejects(view.actions.post('/api/my/subscription/request', { note: 'must stay blocked' }), /登录状态/);
+  assert.equal(view.shared.requests.filter(request => request.path === '/api/my/subscription/request').length, 0);
 });
 
 test('an explicit tryLogin restores an invalidated tab without reopening its old account', async () => {

@@ -75,19 +75,27 @@
           if (!same(capturedOwner, capturedRevision) || record.revoked || record.expiresAt <= Date.now()) return;
           const current = () => same(capturedOwner, capturedRevision) && records.includes(record) && !record.revoked && record.expiresAt > Date.now();
           const transferFocus = document.activeElement === copy;
+          let failed = false;
           copy.disabled = true;
           try {
             if (typeof dependencies.copyText !== 'function' || await dependencies.copyText(url) === false) throw new Error('copy_failed');
             if (current()) feedback.textContent = text('已复制。链接包含原始密钥，请勿公开传播。', 'Copied. This link contains the original key; keep it private.');
           } catch {
+            failed = true;
             if (current()) {
               feedback.textContent = text('复制失败，请展开链接手动复制。', 'Copy failed. Expand the link and copy it manually.');
-              const active = document.activeElement;
-              if (transferFocus && (active === document.body || active === document.documentElement || active?.isConnected === false)) {
-                linkPreview.focus?.({ preventScroll: true });
+            }
+          } finally {
+            if (current()) {
+              copy.disabled = false;
+              const active = document.activeElement, destination = failed ? linkPreview : copy;
+              if (transferFocus && (active === document.body || active === document.documentElement || active?.isConnected === false) &&
+                destination.isConnected !== false && !destination.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+                destination.getClientRects?.().length !== 0 && !document.hidden && document.visibilityState !== 'hidden') {
+                destination.focus?.({ preventScroll: true });
               }
             }
-          } finally { if (current()) copy.disabled = false; }
+          }
         });
         preview.appendChild(copy); card.appendChild(preview);
       }

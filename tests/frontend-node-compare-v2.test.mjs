@@ -6,20 +6,36 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/node-compare-v2.js', import.meta.url), 'utf8');
 function fixture(language = 'zh-CN', clipboard) {
   class Element {
-    constructor(tag) { this.tagName = tag; this.children = []; this.attributes = {}; this.hidden = false; this.disabled = false; this.parent = null; this.text = ''; this.isConnected = true; }
-    set textContent(value) { this.text = String(value); this.children = []; }
+    constructor(tag) { this.tagName = tag; this.children = []; this.attributes = {}; this.hidden = false; this._disabled = false; this.parent = null; this.text = ''; this.focusCalls = 0; this.rendered = true; }
+    get disabled() { return this._disabled; }
+    set disabled(value) { this._disabled = value; if (value && document.activeElement === this) document.activeElement = document.body; }
+    get isConnected() { return this === document.documentElement || this.parent?.isConnected === true; }
+    set textContent(value) { this.replaceChildren(); this.text = String(value); }
     get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
-    append(...items) { items.forEach(item => { item.parent = this; this.children.push(item); }); }
+    append(...items) { items.forEach(item => { item.remove(); item.parent = this; this.children.push(item); }); }
     appendChild(item) { this.append(item); return item; }
-    replaceChildren(...items) { this.text = ''; this.children = []; this.append(...items); }
+    replaceChildren(...items) { for (const child of [...this.children]) child.remove(); this.text = ''; this.append(...items); }
     setAttribute(name, value) { this.attributes[name] = String(value); }
+    getAttribute(name) { return this.attributes[name] ?? null; }
     addEventListener(name, callback) { this.events ||= {}; this.events[name] = callback; }
     querySelector(tag) { return descendants(this).find(node => node.tagName === tag) ?? null; }
-    remove() { this.isConnected = false; this.parent?.replaceChildren(...this.parent.children.filter(item => item !== this)); }
-    focus() { document.activeElement = this; }
-    closest() { return null; }
+    contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+    remove() {
+      if (!this.parent) return;
+      if (this.contains(document.activeElement)) document.activeElement = document.body;
+      this.parent.children = this.parent.children.filter(item => item !== this); this.parent = null;
+    }
+    focus() { this.focusCalls++; if (!this.disabled && this.isConnected && !this.closest('[hidden], [inert]') && this.getClientRects().length) document.activeElement = this; }
+    closest(selector) {
+      for (let node = this; node; node = node.parent) {
+        if (selector.split(',').some(item => item.trim() === '[hidden]' && node.hidden || item.trim() === '[inert]' && node.inert || item.trim() === '[aria-hidden="true"]' && node.getAttribute('aria-hidden') === 'true')) return node;
+      }
+      return null;
+    }
+    getClientRects() { for (let node = this; node; node = node.parent) if (node.hidden || !node.rendered) return []; return this.isConnected ? [{}] : []; }
   }
-  const document = { activeElement: null, body: new Element('body'), createElement: tag => new Element(tag), createElementNS: (ns, tag) => new Element(tag), querySelectorAll: () => [] };
+  const document = { activeElement: null, hidden: false, visibilityState: 'visible', createElement: tag => new Element(tag), createElementNS: (ns, tag) => new Element(tag), querySelectorAll: () => [] };
+  document.documentElement = new Element('html'); document.body = new Element('body'); document.documentElement.appendChild(document.body); document.activeElement = document.body;
   const now = new Date().toISOString();
   const nodes = [
     { id: 'a', name: '<alpha>', type: 'vless', country: 'JP', status: 'alive', latency_ms: 40, history: [{ ok: 1, t: now }, { ok: 1, t: now }, { ok: 1, t: now }] },
@@ -33,6 +49,21 @@ function fixture(language = 'zh-CN', clipboard) {
 }
 
 const descendants = node => [node, ...node.children.flatMap(descendants)];
+
+function comparisonFixture(clipboard) {
+  const view = fixture('zh-CN', clipboard);
+  const state = { authorized: true, epoch: 1, nodes: view.nodes, selection: ['a', 'b'] };
+  view.api.bind({ authorized: () => state.authorized, epoch: () => state.epoch, getSelected: () => state.selection, getNodes: () => state.nodes });
+  const parent = view.document.createElement('main'); view.document.body.appendChild(parent);
+  view.api.mount(parent); view.api.open();
+  const elements = descendants(view.document.body);
+  const panel = elements.find(node => node.className === 'modal-mask node-compare-v2-mask');
+  const dialog = panel.children[0];
+  const copy = elements.find(node => node.textContent === '复制对比摘要');
+  const close = elements.find(node => node.textContent === '关闭');
+  const status = elements.find(node => node.className === 'node-compare-v2-status');
+  return { ...view, state, panel, dialog, copy, close, status };
+}
 
 test('summarize bounds fields, preserves unknown values and excludes connection metadata', () => {
   const view = fixture();
@@ -164,6 +195,140 @@ test('copy rejects a changed selection or lost access before the next update', a
     await copy.events.click();
     assert.equal(writes.length, 0);
     assert.equal(view.document.body.children[0].hidden, true);
+  }
+});
+
+test('comparison copy restores released keyboard focus after success and rejection', async () => {
+  for (const outcome of ['success', 'reject']) for (const destination of ['body', 'document', 'detached', 'null']) {
+    let resolveCopy, rejectCopy;
+    const write = new Promise((resolve, reject) => { resolveCopy = resolve; rejectCopy = reject; });
+    const view = comparisonFixture({ writeText: () => write });
+    view.copy.focus();
+    const pending = view.copy.events.click();
+    const context = `${outcome}/${destination}`;
+    assert.equal(view.copy.disabled, true, context);
+    assert.equal(view.document.activeElement === view.document.body, true, context);
+    if (destination === 'document') view.document.activeElement = view.document.documentElement;
+    else if (destination === 'detached') view.document.activeElement = view.document.createElement('input');
+    else if (destination === 'null') view.document.activeElement = null;
+    if (outcome === 'reject') rejectCopy(new Error('clipboard denied'));
+    else resolveCopy();
+    await pending;
+    assert.equal(view.copy.disabled, false, context);
+    assert.equal(view.document.activeElement === view.copy, true, context);
+    assert.equal(view.copy.focusCalls, 2, context);
+    assert.match(view.status.textContent, outcome === 'success' ? /对比摘要已复制/ : /复制失败/, context);
+  }
+});
+
+test('comparison copy falls back to a visible dialog control when its button becomes unavailable', async () => {
+  for (const outcome of ['success', 'reject']) for (const unavailable of ['hidden', 'inert', 'aria-hidden', 'css-hidden', 'disconnected', 'close-unavailable']) {
+    let resolveCopy, rejectCopy;
+    const write = new Promise((resolve, reject) => { resolveCopy = resolve; rejectCopy = reject; });
+    const view = comparisonFixture({ writeText: () => write });
+    view.copy.focus();
+    const pending = view.copy.events.click();
+    if (unavailable === 'hidden' || unavailable === 'close-unavailable') view.copy.hidden = true;
+    else if (unavailable === 'inert') view.copy.inert = true;
+    else if (unavailable === 'aria-hidden') view.copy.setAttribute('aria-hidden', 'true');
+    else if (unavailable === 'css-hidden') view.copy.rendered = false;
+    else view.copy.remove();
+    if (unavailable === 'close-unavailable') view.close.disabled = true;
+    if (outcome === 'reject') rejectCopy(new Error('clipboard denied'));
+    else resolveCopy();
+    await pending;
+    const target = unavailable === 'close-unavailable' ? view.dialog.querySelector('div') : view.close;
+    assert.equal(view.document.activeElement === target, true, `${outcome}/${unavailable}`);
+    assert.equal(view.copy.focusCalls, 1, `${outcome}/${unavailable}`);
+  }
+});
+
+test('comparison copy completion never steals focus or revives an invisible dialog', async () => {
+  const scenarios = ['external', 'unfocused', 'retained', 'hidden-panel', 'hidden-dialog', 'inert', 'aria-hidden', 'css-hidden', 'hidden-document', 'visibility-hidden', 'disconnected'];
+  for (const outcome of ['success', 'reject']) for (const scenario of scenarios) {
+    let resolveCopy, rejectCopy;
+    const write = new Promise((resolve, reject) => { resolveCopy = resolve; rejectCopy = reject; });
+    const view = comparisonFixture({ writeText: () => write });
+    if (scenario !== 'unfocused') view.copy.focus();
+    const pending = view.copy.events.click();
+    if (scenario === 'external') {
+      const outside = view.document.createElement('input'); view.document.body.appendChild(outside); outside.focus();
+    } else if (scenario === 'retained') view.document.activeElement = view.copy;
+    else if (scenario === 'hidden-panel') view.panel.hidden = true;
+    else if (scenario === 'hidden-dialog') view.dialog.hidden = true;
+    else if (scenario === 'inert') view.dialog.inert = true;
+    else if (scenario === 'aria-hidden') view.dialog.setAttribute('aria-hidden', 'true');
+    else if (scenario === 'css-hidden') view.dialog.rendered = false;
+    else if (scenario === 'hidden-document') view.document.hidden = true;
+    else if (scenario === 'visibility-hidden') view.document.visibilityState = 'hidden';
+    else if (scenario === 'disconnected') view.panel.remove();
+    const active = view.document.activeElement, focusCalls = view.copy.focusCalls;
+    if (outcome === 'reject') rejectCopy(new Error('clipboard denied'));
+    else resolveCopy();
+    await pending;
+    assert.equal(view.document.activeElement === active, true, `${outcome}/${scenario}`);
+    assert.equal(view.copy.focusCalls, focusCalls, `${outcome}/${scenario}`);
+  }
+});
+
+test('comparison copy completion ignores changed evidence, selection, authorization and operation owners', async () => {
+  const scenarios = ['clear', 'clear-reopen', 'close-reopen', 'refresh', 'filter', 'reference', 'selection', 'selection-refresh', 'data', 'data-refresh', 'authorization', 'epoch'];
+  for (const outcome of ['success', 'reject']) for (const scenario of scenarios) {
+    let resolveCopy, rejectCopy;
+    const write = new Promise((resolve, reject) => { resolveCopy = resolve; rejectCopy = reject; });
+    const view = comparisonFixture({ writeText: () => write });
+    view.copy.focus();
+    const pending = view.copy.events.click();
+    if (scenario === 'clear' || scenario === 'clear-reopen') view.api.clear();
+    if (scenario === 'clear-reopen') view.api.open();
+    else if (scenario === 'close-reopen') { view.api.close(false); view.api.open(); }
+    else if (scenario === 'refresh') view.api.update();
+    else if (scenario === 'filter') {
+      const filter = view.dialog.querySelector('input'); filter.checked = true; filter.events.change();
+    } else if (scenario === 'reference') {
+      const reference = view.dialog.querySelector('select'); reference.value = '1'; reference.events.change();
+    } else if (scenario.startsWith('selection')) {
+      view.state.selection = ['b', 'c']; if (scenario === 'selection-refresh') view.api.update();
+    } else if (scenario.startsWith('data')) {
+      view.state.nodes = [{ ...view.nodes[0], latency_ms: 100 }, ...view.nodes.slice(1)]; if (scenario === 'data-refresh') view.api.update();
+    } else if (scenario === 'authorization') view.state.authorized = false;
+    else if (scenario === 'epoch') view.state.epoch++;
+    const active = view.document.activeElement, focusCalls = view.copy.focusCalls, status = view.status.textContent;
+    if (outcome === 'reject') rejectCopy(new Error('clipboard denied'));
+    else resolveCopy();
+    await pending;
+    const context = `${outcome}/${scenario}`;
+    assert.equal(view.document.activeElement === active, true, context);
+    assert.equal(view.copy.focusCalls, focusCalls, context);
+    assert.equal(view.status.textContent, status, context);
+    assert.equal(view.copy.disabled, ['selection', 'data', 'authorization', 'epoch'].includes(scenario), context);
+  }
+});
+
+test('obsolete comparison copy cannot release or focus a replacement request', async () => {
+  for (const outcome of ['success', 'reject']) for (const replacement of ['refresh', 'clear', 'close']) {
+    let resolveFirst, rejectFirst, resolveSecond, writes = 0;
+    const firstWrite = new Promise((resolve, reject) => { resolveFirst = resolve; rejectFirst = reject; });
+    const secondWrite = new Promise(resolve => { resolveSecond = resolve; });
+    const view = comparisonFixture({ writeText: () => ++writes === 1 ? firstWrite : secondWrite });
+    view.copy.focus();
+    const first = view.copy.events.click();
+    if (replacement === 'refresh') view.api.update();
+    else { if (replacement === 'clear') view.api.clear(); else view.api.close(false); view.api.open(); }
+    view.copy.focus();
+    const second = view.copy.events.click();
+    const context = `${outcome}/${replacement}`, status = view.status.textContent, focusCalls = view.copy.focusCalls;
+    if (outcome === 'reject') rejectFirst(new Error('clipboard denied'));
+    else resolveFirst();
+    await first;
+    assert.equal(view.copy.disabled, true, context);
+    assert.equal(view.document.activeElement === view.document.body, true, context);
+    assert.equal(view.copy.focusCalls, focusCalls, context);
+    assert.equal(view.status.textContent, status, context);
+    resolveSecond(); await second;
+    assert.equal(view.copy.disabled, false, context);
+    assert.equal(view.document.activeElement === view.copy, true, context);
+    assert.match(view.status.textContent, /对比摘要已复制/, context);
   }
 });
 
@@ -436,6 +601,7 @@ test('clear retains controls and later update re-enables the mounted trigger aft
   const nodes = view.nodes;
   let admin = false;
   const parent = view.document.createElement('div');
+  view.document.body.appendChild(parent);
   view.api.bind({ authorized: () => admin, epoch: () => 1, getSelected: () => ['a', 'b'], getNodes: () => nodes });
   const trigger = view.api.mount(parent);
   assert.equal(trigger.hidden, true);

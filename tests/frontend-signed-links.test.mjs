@@ -7,41 +7,74 @@ const source = readFileSync(new URL('../static/signed-links.js', import.meta.url
 const token = 'sk-' + 'a'.repeat(32), nonce = 'b'.repeat(32);
 function fixture() {
   class Element {
-    children = []; attributes = {}; events = {}; value = ''; hidden = false; disabled = false; text = ''; parentNode = null;
+    children = []; attributes = {}; events = {}; value = ''; hidden = false; _disabled = false; text = ''; parentNode = null; rendered = true; focusCalls = 0;
     constructor(tag) { this.tag = tag; }
-    set textContent(value) { this.text = String(value); this.children = []; }
+    set textContent(value) { this.replaceChildren(); this.text = String(value); }
     get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
-    append(...children) { children.forEach(child => { child.parentNode = this; }); this.children.push(...children); }
-    appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
-    replaceChildren(...children) { this.children.forEach(child => { child.parentNode = null; }); this.children = children; this.text = ''; children.forEach(child => { child.parentNode = this; }); }
+    get disabled() { return this._disabled; }
+    set disabled(value) { this._disabled = value; if (value && document.activeElement === this) document.activeElement = document.body; }
+    get isConnected() { return this === document.documentElement || this.parentNode?.isConnected === true; }
+    append(...children) { children.forEach(child => this.appendChild(child)); }
+    appendChild(child) { child.remove(); child.parentNode = this; this.children.push(child); return child; }
+    replaceChildren(...children) { [...this.children].forEach(child => child.remove()); this.text = ''; this.append(...children); }
     setAttribute(key, value) { this.attributes[key] = value; }
     getAttribute(key) { return this.attributes[key]; }
     addEventListener(key, handler) { this.events[key] = handler; }
-    focus() {
-      for (let parent = this.parentNode; parent; parent = parent.parentNode) if (parent.tag === 'details' && !parent.open) return;
-      this.focused = true; if (this.document) this.document.activeElement = this;
+    contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+    closest(selector) {
+      for (let node = this; node; node = node.parentNode) {
+        if (selector.split(',').some(item => item.trim() === '[hidden]' && node.hidden || item.trim() === '[inert]' && node.inert || item.trim() === '[aria-hidden="true"]' && node.getAttribute('aria-hidden') === 'true')) return node;
+      }
+      return null;
     }
-    remove() {}
+    getClientRects() {
+      if (!this.isConnected || this.closest('[hidden]')) return [];
+      for (let node = this; node; node = node.parentNode) if (!node.rendered || node !== this && node.tag === 'details' && !node.open) return [];
+      return [{}];
+    }
+    focus() {
+      if (this.disabled || !this.isConnected || this.closest('[hidden], [inert]')) return;
+      for (let parent = this.parentNode; parent; parent = parent.parentNode) if (parent.tag === 'details' && !parent.open) return;
+      this.focusCalls++; this.focused = true; document.activeElement = this;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      if (this.contains(document.activeElement)) document.activeElement = document.body;
+      this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+      this.parentNode = null;
+    }
   }
   let admin = true, epoch = 1, copy = async () => true;
   let tokens = [{ id: 'key-one', token, remark: '<phone>' }];
-  const now = Date.now(), requests = [], timers = new Map();
+  let now = Date.now();
+  const requests = [], timers = new Map();
+  class Clock extends Date { static now() { return now; } }
   const response = { target: 'clash', nonce, expiresAt: Math.floor(now / 1000) * 1000 + 3600000,
     urlPath: '/sub/' + token + '?target=clash&sv=1&exp=' + (Math.floor(now / 1000) + 3600) + '&nonce=' + nonce + '&sig=' + 'c'.repeat(64) };
   let handler = async path => path.endsWith('/revoke') ? { revoked: true } : response;
   const window = { setTimeout(callback, delay) { timers.set(1, { callback, delay }); return 1; }, clearTimeout(key) { timers.delete(key); } };
   const forbidden = () => assert.fail('must not use storage or background requests');
-  const document = { body: new Element('body'), createElement: tag => { const element = new Element(tag); element.document = document; return element; } };
-  runInNewContext(source, { window, URL, location: { origin: 'https://panel.invalid' }, document, localStorage: { setItem: forbidden, getItem: forbidden }, fetch: forbidden });
+  const document = { body: new Element('body'), documentElement: new Element('html'), hidden: false, visibilityState: 'visible', createElement: tag => new Element(tag) };
+  document.documentElement.appendChild(document.body);
+  document.activeElement = document.body;
+  runInNewContext(source, { window, URL, Date: Clock, location: { origin: 'https://panel.invalid' }, document, localStorage: { setItem: forbidden, getItem: forbidden }, fetch: forbidden });
   const api = window.SubHubSignedLinks;
   api.bind({ authorized: () => admin, epoch: () => epoch, getTokens: () => tokens,
     post: (path, body) => { requests.push({ path, body }); return handler(path, body); }, copyText: value => copy(value) });
-  const root = api.mount(new Element('main'));
+  const parent = document.createElement('main'); document.body.appendChild(parent);
+  const root = api.mount(parent);
   const all = node => [node, ...node.children.flatMap(all)];
-  return { api, root, requests, response, timers, all, document, controls: root.children[2], feedback: root.children[3],
+  return { api, root, parent, requests, response, timers, all, document, controls: root.children[2], feedback: root.children[3],
     generate: () => root.children[2].children[3].events.click(),
     setTokens(value) { tokens = value; api.update(); },
-    setHandler(value) { handler = value; }, setCopy(value) { copy = value; }, logout() { admin = false; epoch++; api.clear(); }, login() { admin = true; epoch++; api.update(); } };
+    setHandler(value) { handler = value; }, setCopy(value) { copy = value; }, advanceTime(value) { now += value; }, expire() { epoch++; }, revokeAuthorization() { admin = false; }, logout() { admin = false; epoch++; api.clear(); }, login() { admin = true; epoch++; api.update(); } };
+}
+
+function copyControls(view, root = view.root) {
+  const card = root.children[4].children[0];
+  const preview = view.all(card).find(node => node.tag === 'details');
+  preview.open = true;
+  return { card, preview, copy: view.all(preview).find(node => node.tag === 'button'), link: view.all(preview).find(node => node.tag === 'pre') };
 }
 
 test('issues only on explicit action, enforces fixed formats/expiry, retains credentials in current page only', async () => {
@@ -149,4 +182,96 @@ test('late clipboard completion cannot overwrite signature revocation feedback',
   finish(true); await copying;
   assert.match(view.feedback.textContent, /此签名已撤销/);
   assert.doesNotMatch(view.feedback.textContent, /已复制/);
+});
+
+test('signed-link copy restores released keyboard focus on success and recovery', async () => {
+  for (const outcome of ['success', 'false', 'reject']) for (const destination of ['body', 'document', 'detached']) {
+    const view = fixture(); await view.generate();
+    let finish, reject;
+    view.setCopy(() => new Promise((resolve, rejectWrite) => { finish = resolve; reject = rejectWrite; }));
+    const { copy, link } = copyControls(view);
+    copy.focus();
+    const pending = copy.events.click();
+    const context = `${outcome}/${destination}`;
+    assert.equal(copy.disabled, true, context);
+    assert.equal(view.document.activeElement, view.document.body, context);
+    if (destination === 'document') view.document.activeElement = view.document.documentElement;
+    else if (destination === 'detached') view.document.activeElement = view.document.createElement('input');
+    if (outcome === 'reject') reject(new Error('clipboard denied'));
+    else finish(outcome === 'success');
+    await pending;
+    assert.equal(copy.disabled, false, context);
+    assert.equal(view.document.activeElement, outcome === 'success' ? copy : link, context);
+    assert.equal(copy.focusCalls, outcome === 'success' ? 2 : 1, context);
+    assert.equal(link.focusCalls, outcome === 'success' ? 0 : 1, context);
+    assert.match(view.feedback.textContent, outcome === 'success' ? /已复制/ : /复制失败.*手动复制/, context);
+  }
+});
+
+test('signed-link copy never steals focus or restores hidden, detached and obsolete controls', async () => {
+  const scenarios = ['external', 'unfocused', 'retained', 'closed-details', 'hidden-root', 'hidden-parent', 'inert', 'aria-hidden', 'css-hidden', 'hidden-document', 'visibility-hidden', 'disconnected', 'redraw', 'clear', 'clear-update', 'clear-remount', 'new-epoch', 'authorization-loss', 'expired', 'revoked'];
+  for (const outcome of ['success', 'false', 'reject']) for (const scenario of scenarios) {
+    const view = fixture(); await view.generate();
+    let finish, reject;
+    view.setCopy(() => new Promise((resolve, rejectWrite) => { finish = resolve; reject = rejectWrite; }));
+    const { card, preview, copy, link } = copyControls(view);
+    if (scenario !== 'unfocused') copy.focus();
+    const pending = copy.events.click(), copyFocusCalls = copy.focusCalls, linkFocusCalls = link.focusCalls;
+    if (scenario === 'external') { const outside = view.document.createElement('input'); view.document.body.appendChild(outside); outside.focus(); }
+    else if (scenario === 'retained') view.document.activeElement = copy;
+    else if (scenario === 'closed-details') preview.open = false;
+    else if (scenario === 'hidden-root') view.root.hidden = true;
+    else if (scenario === 'hidden-parent') view.parent.hidden = true;
+    else if (scenario === 'inert') view.parent.inert = true;
+    else if (scenario === 'aria-hidden') view.parent.setAttribute('aria-hidden', 'true');
+    else if (scenario === 'css-hidden') view.parent.rendered = false;
+    else if (scenario === 'hidden-document') view.document.hidden = true;
+    else if (scenario === 'visibility-hidden') view.document.visibilityState = 'hidden';
+    else if (scenario === 'disconnected') view.parent.remove();
+    else if (scenario === 'redraw') view.api.update();
+    else if (scenario === 'clear') view.api.clear();
+    else if (scenario === 'clear-update') { view.api.clear(); view.api.update(); }
+    else if (scenario === 'clear-remount') view.api.mount(view.parent);
+    else if (scenario === 'new-epoch') view.expire();
+    else if (scenario === 'authorization-loss') view.revokeAuthorization();
+    else if (scenario === 'expired') view.advanceTime(3600001);
+    else if (scenario === 'revoked') await card.children.at(-1).events.click();
+    const active = view.document.activeElement;
+    if (outcome === 'reject') reject(new Error('clipboard denied'));
+    else finish(outcome === 'success');
+    await pending;
+    const context = `${outcome}/${scenario}`;
+    assert.equal(view.document.activeElement, active, context);
+    assert.equal(copy.focusCalls, copyFocusCalls, context);
+    assert.equal(link.focusCalls, linkFocusCalls, context);
+  }
+});
+
+test('obsolete signed-link copies cannot release or focus a replacement copy', async () => {
+  for (const outcome of ['success', 'false', 'reject']) {
+    const view = fixture(); await view.generate();
+    let finishFirst, rejectFirst, finishSecond, writes = 0;
+    const firstWrite = new Promise((resolve, reject) => { finishFirst = resolve; rejectFirst = reject; });
+    const secondWrite = new Promise(resolve => { finishSecond = resolve; });
+    view.setCopy(() => ++writes === 1 ? firstWrite : secondWrite);
+    const previous = copyControls(view);
+    previous.copy.focus();
+    const obsoleteCopy = previous.copy.events.click();
+    const replacementRoot = view.api.mount(view.parent);
+    await replacementRoot.children[2].children[3].events.click();
+    const replacement = copyControls(view, replacementRoot);
+    replacement.copy.focus();
+    const currentCopy = replacement.copy.events.click();
+    if (outcome === 'reject') rejectFirst(new Error('clipboard denied'));
+    else finishFirst(outcome === 'success');
+    await obsoleteCopy;
+    assert.equal(replacement.copy.disabled, true, outcome);
+    assert.equal(replacement.copy.focusCalls, 1, outcome);
+    assert.equal(view.document.activeElement, view.document.body, outcome);
+    assert.doesNotMatch(replacementRoot.children[3].textContent, /已复制|复制失败/, outcome);
+    finishSecond(true); await currentCopy;
+    assert.equal(replacement.copy.disabled, false, outcome);
+    assert.equal(view.document.activeElement, replacement.copy, outcome);
+    assert.match(replacementRoot.children[3].textContent, /已复制/, outcome);
+  }
 });
