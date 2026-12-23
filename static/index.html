@@ -20,7 +20,6 @@
 </head>
 <body data-auth-state="checking">
 
-<!-- SVG 图标 sprite（feather 风格线性图标） -->
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
   <defs>
     <symbol id="t-activity" viewBox="0 0 24 24">
@@ -307,7 +306,6 @@
     </div>
   </section>
 
-  <!-- ============ 总览 ============ -->
   <section class="page" id="page-dashboard">
     <div class="hero">
       <div>
@@ -457,7 +455,6 @@
     </div>
   </section>
 
-  <!-- ============ 节点管理 ============ -->
   <section class="page" id="page-nodes" hidden>
     <div class="page-head">
       <div><h2 data-i18n="nodes.title">节点工作区</h2><p class="node-workspace-summary" id="nodeWorkspaceSummary" role="status" aria-live="polite">筛选节点，查看质量并管理当前结果。</p></div>
@@ -563,7 +560,6 @@
     </details>
   </section>
 
-  <!-- ============ 导入 ============ -->
   <section class="page" id="page-import" hidden>
     <div class="page-head"><h2>导入节点</h2></div>
     <p class="outbound-policy-notice" id="importPolicyNotice" role="status">当前部署已暂停远程抓取。可选择本地文件或粘贴订阅正文。已保存的订阅源会保留，远程同步已暂停。</p>
@@ -669,7 +665,6 @@
     </div>
   </section>
 
-  <!-- ============ 订阅 ============ -->
   <section class="page" id="page-sub" hidden>
     <div class="page-head"><h2>订阅生成</h2></div>
     <div id="panelSubscriptionTrafficMount">
@@ -752,7 +747,6 @@
     </div>
   </section>
 
-  <!-- ============ 设置 ============ -->
   <section class="page" id="page-settings" hidden>
     <div class="page-head"><h2>设置</h2></div>
     <div class="settings-browser-load">
@@ -1077,7 +1071,6 @@
   </section>
 </div>
 
-<!-- 登录页（启用面板密码时显示） -->
 <div class="auth-mask" id="authMask" hidden>
   <section class="auth-panel" role="dialog" aria-modal="true" aria-labelledby="authTitle" aria-describedby="authSub">
     <aside class="auth-brand">
@@ -1146,7 +1139,6 @@
   </section>
 </div>
 
-<!-- 节点详情弹窗 -->
 <div class="modal-mask" id="detailMask" hidden>
   <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
     <div class="modal-title" id="detailTitle">节点详情</div>
@@ -1165,7 +1157,6 @@
   </div>
 </div>
 
-  <!-- 导入预览弹窗 -->
   <div class="modal-mask" id="previewMask" hidden>
     <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
       <div class="modal-title" id="previewTitle">导入预览</div>
@@ -1182,7 +1173,6 @@
     </div>
   </div>
 
-<!-- 备份管理弹窗 -->
 <div class="modal-mask" id="backupMask" hidden>
   <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="backupTitle">
     <div class="modal-title" id="backupTitle"><svg class="ic ic-t" aria-hidden="true"><use href="#t-folder"/></svg>自动备份管理</div>
@@ -1194,7 +1184,6 @@
   </div>
 </div>
 
-<!-- SVG 国旗 / 动态图标 -->
 <script defer src="/icons.js"></script>
 <script defer src="/runtime-status.js"></script>
 <script defer src="/subscription-access.js"></script>

@@ -1812,6 +1812,7 @@
       if (!current()) {
         savedComparisonPicker.replaceChildren();
         savedComparisonRows.replaceChildren();
+        savedComparisonPicker.disabled = true;
         savedComparisonSave.disabled = savedComparisonRename.disabled = savedComparisonDelete.disabled = savedComparisonClear.disabled = true;
         savedComparisonRefresh.disabled = !savedComparisonKey;
         savedComparisonStatus.textContent = '当前账号不可用；本机已保存对比已隐藏。';
@@ -1829,6 +1830,7 @@
       savedComparisonPicker.value = savedComparisonRecords.some(entry => entry.name === selection) ? selection : '';
       const entry = selectedSavedComparison();
       const locked = savedComparisonSnapshot === undefined || !savedComparisonKey;
+      savedComparisonPicker.disabled = locked || !savedComparisonRecords.length;
       const currentReport = comparisonReport();
       const draft = safeReportTemplateName(savedComparisonName.value);
       const duplicate = savedComparisonRecords.some(record => record.name.toLocaleLowerCase() === draft.toLocaleLowerCase() && record !== entry);
@@ -14039,6 +14041,7 @@
     async function readHistoryArchiveFile() {
       const generation = ++archiveReadGeneration;
       if (!ready(archiveFile)) return;
+      const hadFocus = document.activeElement === archiveFile;
       const file = archiveFile.files?.[0];
       archiveFile.value = '';
       archivePreviewData = null;
@@ -14066,7 +14069,10 @@
         archiveStatus.textContent = '无法读取归档文件或文件超出大小上限；本机历史未更改。';
       }
       refresh();
-      archiveInput.focus();
+      const active = document.activeElement;
+      if (hadFocus && ready(archiveInput) && (!active || active === archiveFile || active === document.body || active === document.documentElement) &&
+          !document.hidden && document.visibilityState !== 'hidden' && !archiveInput.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+          archiveInput.getClientRects?.().length !== 0) archiveInput.focus({ preventScroll: true });
     }
 
     function healthPeriodTotals(timed, groupKey, start, end) {

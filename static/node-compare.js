@@ -12,6 +12,7 @@
   let owner = null;
   let origin = null;
   let copyOperation = 0;
+  let copySignature = null;
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const english = () => globalThis.SubHubI18n?.getLang() === 'en';
@@ -106,6 +107,7 @@
     copyOperation++;
     copyButton.disabled = false;
     copyButton.removeAttribute?.('aria-busy');
+    copySignature = null;
     owner = null;
     mask.hidden = true;
     content.replaceChildren();
@@ -116,6 +118,13 @@
   }
 
   function render(nodes) {
+    const nextCopySignature = JSON.stringify([english() ? 'en' : 'zh-CN', nodes.map(node => [node?.id, displayName(node?.name), Number.isFinite(node?.latency_ms) ? node.latency_ms : null])]);
+    if (copySignature !== null && copySignature !== nextCopySignature) {
+      copyOperation++;
+      copyButton.disabled = false;
+      copyButton.removeAttribute?.('aria-busy');
+    }
+    copySignature = nextCopySignature;
     content.replaceChildren();
     heading.textContent = copy('节点对比', 'Node comparison');
     closeButton.textContent = copy('关闭对比', 'Close comparison');
@@ -195,6 +204,7 @@
     if (!selected.valid) return;
     const operation = ++copyOperation;
     const current = () => operation === copyOperation && authorized() && owner === epoch() && !mask.hidden;
+    const restoreFocus = document.activeElement === copyButton;
     copyButton.disabled = true; copyButton.setAttribute('aria-busy', 'true');
     const value = selected.nodes.map(node => `${displayName(node.name) || copy('未命名节点', 'Unnamed node')}: ${Number.isFinite(node.latency_ms) ? node.latency_ms + ' ms' : copy('未知', 'Unknown')}`).join('\n');
     try {
@@ -202,7 +212,18 @@
       if (!write || await write(value) === false) throw new Error('clipboard_unavailable');
       if (current()) status.textContent = copy('对比摘要已复制。', 'Comparison summary copied.');
     } catch { if (current()) status.textContent = copy('复制未完成，请检查剪贴板权限。', 'Copy failed; check clipboard permission.'); }
-    finally { if (current()) { copyButton.disabled = false; copyButton.removeAttribute?.('aria-busy'); } }
+    finally {
+      if (current()) {
+        copyButton.disabled = false;
+        copyButton.removeAttribute?.('aria-busy');
+        const active = document.activeElement;
+        const focusLost = restoreFocus && (!active || active === document.body || active === document.documentElement || active.isConnected === false);
+        const visible = !document.hidden && document.visibilityState !== 'hidden' && copyButton.isConnected !== false &&
+          !copyButton.hidden && !copyButton.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+          (typeof copyButton.getClientRects !== 'function' || copyButton.getClientRects().length > 0);
+        if (focusLost && visible) copyButton.focus?.({ preventScroll: true });
+      }
+    }
   }
 
   function open() {

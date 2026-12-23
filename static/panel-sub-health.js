@@ -8,6 +8,9 @@
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const text = (chinese, translated) => english() ? translated : chinese;
+  const focusVisible = element => element && element.isConnected !== false && !element.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+    (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0);
+  const documentVisible = () => !document.hidden && document.visibilityState !== 'hidden';
   const create = (tag, value, className) => {
     const element = document.createElement(tag);
     if (value !== undefined) element.textContent = String(value);
@@ -130,7 +133,7 @@
   function update() {
     if (!root || !body) return null;
     if (dependencies.authorized?.() !== true) { clear(); return null; }
-    const restoreBatchStatusFocus = document.activeElement?.className === 'panel-sub-health-batch-status';
+    const restoreBatchStatusFocus = body.contains?.(document.activeElement) && document.activeElement?.className === 'panel-sub-health-batch-status';
     const loadedSubs = dependencies.getSubs?.();
     const subscriptions = Array.isArray(loadedSubs) ? loadedSubs.slice(0, 100) : [];
     const editableSubscriptions = subscriptions.filter(subscription => record(subscription) && typeof subscription.id === 'string' && subscription.id);
@@ -195,6 +198,7 @@
         const owner = dependencies.epoch?.();
         const generation = ++batchGeneration;
         const current = () => generation === batchGeneration && dependencies.authorized?.() === true && owner === dependencies.epoch?.();
+        const hadFocus = document.activeElement === apply || document.activeElement === batchStatus;
         batchBusy = true; apply.disabled = true; batchMessage = batchStatus.textContent = text('正在逐项保存…', 'Saving each source…');
         const results = [];
         for (const item of targets) {
@@ -215,12 +219,17 @@
           ? text('已保存 ', 'Saved ') + saved + text(' 项；', ' items; ') + failed + text(' 项失败。失败项保留原值，可重新选择重试。', ' failed. Failed items keep their previous values and can be retried.')
           : text('已逐项保存 ', 'Saved ') + saved + text(' 个来源。', ' sources individually.');
         if (saved) { selectedSources.clear(); void Promise.resolve(dependencies.onBatchUpdated?.()).catch(() => {}); }
+        if (!current()) return;
+        const active = document.activeElement;
+        const restoreFocus = hadFocus && (!active || active === apply || active === batchStatus || active === document.body ||
+          active === document.documentElement);
         update();
-        body.querySelector?.('.panel-sub-health-batch-status')?.focus?.();
+        const target = body.querySelector?.('.panel-sub-health-batch-status');
+        if (restoreFocus && current() && documentVisible() && focusVisible(root) && focusVisible(target)) target.focus?.({ preventScroll: true });
       });
       batch.appendChild(apply); batch.appendChild(batchStatus);
       body.appendChild(batch);
-      if (restoreBatchStatusFocus) batchStatus.focus?.({ preventScroll: true });
+      if (restoreBatchStatusFocus && documentVisible() && focusVisible(root) && focusVisible(batchStatus)) batchStatus.focus?.({ preventScroll: true });
     }
     const cards = create('div', undefined, 'panel-sub-health-cards');
     for (const source of data.sources) {

@@ -80,12 +80,22 @@
     syncVisibility();
   }
 
+  function restoreActionFocus(button, focused) {
+    const active = document.activeElement;
+    const lost = !active || active === document.body || active === document.documentElement || active.isConnected === false;
+    const visible = !document.hidden && document.visibilityState !== 'hidden' && button.isConnected !== false &&
+      !button.disabled && !button.hidden && !button.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+      (typeof button.getClientRects !== 'function' || button.getClientRects().length > 0);
+    if (focused && lost && visible) button.focus?.({ preventScroll: true });
+  }
+
   async function refresh() {
     const session = { admin: isAdmin(), epoch: epoch() };
     if (!session.admin || !api) { clear(); return; }
     const sequence = ++requestId;
     const current = () => sequence === requestId && session.epoch === epoch() && isAdmin();
     syncVisibility();
+    const restoreFocus = document.activeElement === refreshButton;
     refreshButton.disabled = true;
     status.textContent = '正在读取安全状态';
     try {
@@ -101,6 +111,7 @@
       if (current()) {
         syncVisibility();
         refreshButton.disabled = false;
+        restoreActionFocus(refreshButton, restoreFocus);
       }
     }
   }
@@ -116,6 +127,7 @@
     const accepted = await confirmModal('撤销账号会话',
       `将使“${target.username}”当前的登录会话全部失效，该账号需要重新登录。不会更改密码或订阅权限。`, '撤销会话');
     if (!accepted || !current() || busy || !users.some(user => user.id === selectedId)) return;
+    const restoreFocus = document.activeElement === revokeButton;
     busy = true;
     revokeButton.disabled = true;
     try {
@@ -128,6 +140,7 @@
       if (current()) {
         busy = false;
         revokeButton.disabled = !users.some(user => user.id === userSelect.value);
+        restoreActionFocus(revokeButton, restoreFocus);
       }
     }
   }

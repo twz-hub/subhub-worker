@@ -103,6 +103,7 @@
     if (!force && cache && Date.now() - cache.at >= 0 && Date.now() - cache.at < CACHE_MS) return render(cache.value, true);
     const token = { revision: ++revision, epoch: ownerEpoch, promise: null };
     const current = () => authorized() && token.epoch === epoch() && token.revision === revision;
+    const restoreFocus = document.activeElement === loadButton;
     pending = token;
     loadButton.disabled = true;
     loadButton.setAttribute('aria-busy', 'true');
@@ -127,6 +128,12 @@
         if (current() && loadButton) {
           loadButton.disabled = false;
           loadButton.setAttribute('aria-busy', 'false');
+          const active = document.activeElement;
+          const focusLost = restoreFocus && (!active || active === document.body || active === document.documentElement || active.isConnected === false);
+          const visible = !document.hidden && document.visibilityState !== 'hidden' && loadButton.isConnected !== false &&
+            !loadButton.hidden && !loadButton.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+            (typeof loadButton.getClientRects !== 'function' || loadButton.getClientRects().length > 0);
+          if (focusLost && visible) loadButton.focus?.({ preventScroll: true });
         }
       }
     })();

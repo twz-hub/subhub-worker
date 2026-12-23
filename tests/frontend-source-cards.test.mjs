@@ -6469,6 +6469,114 @@ test('undo export analytics compare adjacent UTC periods, persist named comparis
   assert.equal(JSON.parse(localStorage.getItem(storeKey)).entries.length, 0);
 });
 
+test('saved undo-export comparison picker recovers across empty, populated, storage and session boundaries', async () => {
+  const { control, view, reader, switchUser, localStorage } = await templateLibraryFixture([
+    { name: '日报', template: 'risk', favorite: true },
+  ]);
+  const prefix = 'bulk-history-undo-exports-saved-compare-';
+  const storeKey = 'subhub.report-filter-presets.v1.11ht1wn.exports.saved-comparisons.v1';
+  const picker = control(prefix + 'picker');
+  const name = control(prefix + 'name');
+  const choose = selection => {
+    picker.value = selection;
+    picker.dispatch('change');
+  };
+  const save = value => {
+    name.value = value;
+    name.dispatch('input');
+    control(prefix + 'save').click();
+  };
+  const remove = () => {
+    control(prefix + 'delete').click();
+    control(prefix + 'delete').click();
+  };
+  const choices = () => picker.children.map(option => option.value);
+  const savedNames = () => JSON.parse(localStorage.getItem(storeKey)).entries.map(entry => entry.name);
+  view.body.querySelector('[data-source-card-overview]').open = true;
+  view.body.querySelector('.source-card-trend-reader').open = true;
+  control('bulk-history').open = true;
+  control('bulk-history-undo-exports').open = true;
+  control(prefix + 'refresh').click();
+  assert.equal(picker.isConnected, true);
+  assert.equal(picker.closest('[hidden]'), null);
+  assert.deepEqual(choices(), ['']);
+  assert.match(picker.textContent, /暂无已保存对比/);
+  assert.equal(picker.disabled, true);
+
+  moveAllFavorites(control, '归档');
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  control('bulk-history-undo-stats-json').click();
+  control('bulk-history-undo-stats-csv').click();
+  control('bulk-history-undo-exports-compare-base').value = '1';
+  control('bulk-history-undo-exports-compare-target').value = '0';
+  control('bulk-history-undo-exports-compare-base').dispatch('change');
+  control('bulk-history-undo-exports-compare-target').dispatch('change');
+  save('首份对比');
+  assert.deepEqual(savedNames(), ['首份对比']);
+  assert.deepEqual(choices(), ['', '首份对比']);
+  assert.equal(picker.disabled, false);
+  choose('');
+  assert.equal(control(prefix + 'delete').disabled, true);
+  assert.equal(control(prefix + 'results').children.length, 0);
+  choose('首份对比');
+  assert.equal(name.value, '首份对比');
+  assert.equal(control(prefix + 'delete').disabled, false);
+  assert.match(control(prefix + 'results').textContent, /恢复项目/);
+
+  save('第二份对比');
+  assert.deepEqual(savedNames(), ['第二份对比', '首份对比']);
+  assert.deepEqual(choices(), ['', '第二份对比', '首份对比']);
+  assert.equal(picker.disabled, false);
+  remove();
+  assert.deepEqual(savedNames(), ['首份对比']);
+  assert.equal(picker.disabled, false);
+  choose('首份对比');
+  remove();
+  assert.deepEqual(savedNames(), []);
+  assert.deepEqual(choices(), ['']);
+  assert.equal(picker.disabled, true);
+  save('保留对比');
+  assert.equal(picker.disabled, false);
+
+  const saved = localStorage.getItem(storeKey);
+  localStorage.setItem(storeKey, '{damaged');
+  control(prefix + 'refresh').click();
+  assert.equal(picker.disabled, true);
+  assert.equal(control(prefix + 'save').disabled, true);
+  assert.deepEqual(choices(), ['']);
+  assert.equal(localStorage.getItem(storeKey), '{damaged');
+  localStorage.setItem(storeKey, saved);
+  control(prefix + 'refresh').click();
+  assert.equal(picker.disabled, false);
+  assert.deepEqual(choices(), ['', '保留对比']);
+
+  const oldRefresh = control(prefix + 'refresh');
+  switchUser('bob');
+  name.value = '旧会话不得写入';
+  name.dispatch('input');
+  assert.equal(picker.disabled, true);
+  assert.deepEqual(choices(), []);
+  oldRefresh.click();
+  choose('保留对比');
+  assert.equal(localStorage.getItem(storeKey), saved);
+  await reader.read(view.files[0].blob);
+  control(prefix + 'refresh').click();
+  assert.equal(control(prefix + 'picker').disabled, true);
+  assert.deepEqual(control(prefix + 'picker').children.map(option => option.value), ['']);
+  switchUser('alice');
+  await reader.read(view.files[0].blob);
+  control(prefix + 'refresh').click();
+  const restored = control(prefix + 'picker');
+  assert.notEqual(restored, picker);
+  assert.equal(restored.disabled, false);
+  assert.deepEqual(restored.children.map(option => option.value), ['', '保留对比']);
+  restored.value = '保留对比';
+  restored.dispatch('change');
+  assert.match(control(prefix + 'results').textContent, /恢复项目/);
+  assert.equal(localStorage.getItem(storeKey), saved);
+});
+
 test('undo export clearing confirms all formats, resets stale prompts and leaves undo statistics and stored history intact', async () => {
   const { control, view, localStorage } = await templateLibraryFixture([{ name: '日报', template: 'full', favorite: true }]);
   moveAllFavorites(control, '归档');
@@ -9980,4 +10088,80 @@ test('template retention trend leaves percentage shares null when either period 
     { full: 100, summary: 0, risk: 0, changes: 0 });
   assert.deepEqual(report.period_comparison.changes.template_share_percentage_point_changes,
     { full: null, summary: null, risk: null, changes: null });
+});
+
+function historyArchiveFocusFixture() {
+  const fixture = healthManagementFixture([]);
+  const file = fixture.control('comparison-history-archive-file');
+  const input = fixture.control('comparison-history-archive-input');
+  const disclosure = input.closest('.source-card-history-archive');
+  for (let ancestor = input.parentNode; ancestor; ancestor = ancestor.parentNode) if (ancestor.tagName === 'DETAILS') ancestor.open = true;
+  input.getClientRects = () => {
+    for (let ancestor = input; ancestor; ancestor = ancestor.parentNode) {
+      if (ancestor.hidden || ancestor.attributes.hidden !== undefined || ancestor.attributes.inert !== undefined ||
+        ancestor.attributes['aria-hidden'] === 'true' || ancestor.tagName === 'DETAILS' && !ancestor.open) return [];
+    }
+    return [{}];
+  };
+  let resolve, reject;
+  const request = new Promise((done, fail) => { resolve = done; reject = fail; });
+  file.files = [{ size: 2, text: () => request }];
+  return { ...fixture, file, input, disclosure, resolve, reject };
+}
+
+test('history archive file completion restores its own focused file action on success and failure', async () => {
+  for (const result of ['resolve', 'reject']) {
+    const fixture = historyArchiveFocusFixture();
+    fixture.file.focus(); fixture.file.dispatch('change');
+    fixture[result]('{}'); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(fixture.view.document.activeElement === fixture.input, true, result);
+    assert.equal(fixture.writes.length, 0);
+  }
+});
+
+test('history archive file completion never takes externally moved or unrelated focus', async () => {
+  for (const result of ['resolve', 'reject']) for (const focusedAtStart of [true, false]) {
+    const fixture = historyArchiveFocusFixture();
+    const external = fixture.view.document.createElement('input'); fixture.view.body.appendChild(external);
+    if (focusedAtStart) fixture.file.focus(); else external.focus();
+    fixture.file.dispatch('change');
+    if (focusedAtStart) external.focus();
+    fixture[result]('{}'); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(fixture.view.document.activeElement === external, true, result + ' / ' + focusedAtStart);
+    assert.equal(fixture.writes.length, 0);
+  }
+});
+
+test('history archive file completion never focuses hidden, folded or background controls', async () => {
+  for (const mode of ['hidden', 'inert', 'aria-hidden', 'folded', 'no-rect', 'document-hidden', 'document-visibility']) {
+    const fixture = historyArchiveFocusFixture();
+    fixture.file.focus(); fixture.file.dispatch('change');
+    if (['hidden', 'inert', 'aria-hidden'].includes(mode)) fixture.disclosure.setAttribute(mode, mode === 'aria-hidden' ? 'true' : '');
+    if (mode === 'folded') fixture.disclosure.open = false;
+    if (mode === 'no-rect') fixture.input.getClientRects = () => [];
+    if (mode === 'document-hidden') fixture.view.document.hidden = true;
+    if (mode === 'document-visibility') fixture.view.document.visibilityState = 'hidden';
+    fixture.resolve('{}'); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(fixture.view.document.activeElement === fixture.file, true, mode);
+    assert.equal(fixture.writes.length, 0);
+  }
+});
+
+test('history archive file focus and content cannot cross clears, account changes or replacement reads', async () => {
+  for (const mode of ['clear', 'account', 'replacement']) {
+    const fixture = historyArchiveFocusFixture();
+    fixture.file.focus(); fixture.file.dispatch('change');
+    const external = fixture.view.document.createElement('input'); fixture.view.body.appendChild(external); external.focus();
+    if (mode === 'clear') fixture.view.api.clear();
+    if (mode === 'account') fixture.switchUser('bob');
+    if (mode === 'replacement') {
+      fixture.file.files = [{ size: 2, async text() { return '[]'; } }];
+      fixture.file.dispatch('change');
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    fixture.resolve('{}'); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(fixture.view.document.activeElement === external, true, mode);
+    assert.equal(fixture.input.value, mode === 'replacement' ? '[]' : '', mode);
+    assert.equal(fixture.writes.length, 0);
+  }
 });

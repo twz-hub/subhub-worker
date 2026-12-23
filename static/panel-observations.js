@@ -115,6 +115,7 @@
     const scope = kind === 'regional' && ids.length ? '?ids=' + encodeURIComponent(ids.join(',')) : '';
     const key = kind + scope, previous = cache.get(key);
     if (previous && Date.now() - previous.at >= 0 && Date.now() - previous.at < 60000) { render(kind, previous.value); feedback.textContent = copy('复用 60 秒内的快照。', 'Reusing a snapshot from the last 60 seconds.'); return true; }
+    const restoreFocus = document.activeElement === button;
     const request = {}; pending = request; body.replaceChildren(); button.disabled = true; button.setAttribute('aria-busy', 'true');
     feedback.textContent = copy('正在读取…', 'Loading…');
     try {
@@ -132,6 +133,14 @@
     } finally {
       if (pending === request) pending = null;
       if (current()) { button.disabled = false; button.setAttribute('aria-busy', 'false'); }
+      if (current() && restoreFocus) {
+        const active = document.activeElement;
+        const focusLost = !active || active === document.body || active === document.documentElement || active.isConnected === false;
+        const visible = !document.hidden && document.visibilityState !== 'hidden' && button.isConnected !== false &&
+          !button.hidden && !button.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+          (typeof button.getClientRects !== 'function' || button.getClientRects().length > 0);
+        if (focusLost && visible) button.focus?.({ preventScroll: true });
+      }
     }
   }
 

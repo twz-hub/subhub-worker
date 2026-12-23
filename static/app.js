@@ -355,7 +355,6 @@ function post(path, body) {
 
 function toast(msg, type, ms) {
   const box = $('#toasts');
-  // 最多同时显示 4 条，超出时移除最旧的
   while (box.children.length >= 4) box.firstChild.remove();
   const el = document.createElement('div');
   el.className = 'toast ' + (type || 'ok');
@@ -614,7 +613,6 @@ function saveButtonFeedback(btn, feedback) {
   if (feedback.original) return;
   feedback.original = { html: btn.innerHTML, label: btn.getAttribute?.('aria-label') ?? null,
     inlineSize: btn.style?.inlineSize || '', blockSize: btn.style?.blockSize || '' };
-  // Keep the action's footprint while its label is temporarily replaced.
   if (btn.style && btn.offsetWidth > 0 && btn.offsetHeight > 0) {
     btn.style.inlineSize = btn.offsetWidth + 'px';
     btn.style.blockSize = btn.offsetHeight + 'px';
@@ -977,7 +975,6 @@ function renderRuntime(rt) {
   const pausedUntil = Number(cloud.health_paused_until) || 0;
   const paused = pausedUntil > Date.now();
   const pausedLabel = paused ? new Date(pausedUntil).toLocaleString('zh-CN') : '';
-  // 浏览器标签页标题随测活状态变化，切到别的页面也能一眼看到进度
   document.title = rt.checking ? '测活中… · WZ PROXY' : 'WZ PROXY · 订阅管家';
   const dot = $('#topStatusDot');
   const txt = $('#topStatusText');
@@ -1100,7 +1097,6 @@ $$('[data-node-status]').forEach(btn => btn.addEventListener('click', () => show
 
 const COUNTRY_FALLBACK = { OTHER: '其他' };
 function countryLabel(key) {
-  // 纯文本（不含旗帜图标）；flag 由 flagSVG 单独渲染
   const hit = state.countries.find(c => c[0] === key);
   if (hit) return hit[2];
   return COUNTRY_FALLBACK[key] || key;
@@ -1231,7 +1227,6 @@ async function loadNodes(showLoading) {
       list.innerHTML = '<div class="empty"><div class="empty-title">无法读取节点</div><div class="empty-sub">筛选条件已保留，请重试。</div><button type="button" class="btn btn-ghost" id="retryNodes">重新加载</button></div>';
       $('#retryNodes').onclick = () => loadNodes(true);
     }
-    // 轮询失败保持安静，首次失败时提示
     if (showLoading && !nodeLoadFailNotified) {
       nodeLoadFailNotified = true;
       toast('加载节点失败：' + e.message, 'err');
@@ -1264,7 +1259,6 @@ function statusBadge(n) {
     lat = '<span class="latency" title="' + FAIL_REASON_LABELS[n.fail_reason] + '">'
       + FAIL_REASON_LABELS[n.fail_reason] + '</span>';
   }
-  // Clash 真实延迟（第二行显示）
   let clash = '';
   if (n.clash_delay_ms != null) {
     clash = '<span class="latency clash-lat" title="Clash 客户端真实延迟">真 ' + n.clash_delay_ms + 'ms</span>';
@@ -1646,14 +1640,12 @@ function updateBatchBar() {
 $('#nodeList').addEventListener('click', async e => {
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
-  // 点击地区徽章 → 快速筛选该国
   const chip = e.target.closest('.country-chip[data-country]');
   if (chip) {
     applyNodeFilters({ country: chip.dataset.country, q: $('#nodeSearch').value.trim() });
     toast('已筛选：' + countryLabel(chip.dataset.country));
     return;
   }
-  // 点击节点名打开详情
   const nameEl = e.target.closest('.node-name');
   if (nameEl && !e.target.closest('[data-test],[data-del],[data-rename],[data-toggle],[data-check]')) {
     const row = nameEl.closest('.node-row');
@@ -3020,7 +3012,6 @@ function scheduleChanges(previous) {
   const changes = {};
   for (const [key, selector] of Object.entries(scheduleFields)) {
     const value = $(selector).value;
-    // A custom server value may not be represented by an option in this select.
     if (value !== '' && Number(value) !== previous[key]) changes[key] = Number(value);
   }
   return changes;

@@ -5,13 +5,22 @@ import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-sub-health.js', import.meta.url), 'utf8');
 class Element {
-  children = []; attributes = {}; handlers = {}; dataset = {}; hidden = false; content = ''; checked = false; disabled = false;
+  children = []; attributes = {}; handlers = {}; dataset = {}; hidden = false; content = ''; checked = false; parentNode = null; isConnected = true; visible = true; blocked = false;
   constructor(tag) { this.tag = tag; }
-  set textContent(value) { this.content = String(value); this.children = []; }
+  set textContent(value) { this.replaceChildren(); this.content = String(value); }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
-  appendChild(child) { this.children.push(child); return child; }
-  replaceChildren(...children) { this.children = children; this.content = ''; }
+  set disabled(value) { this.disabledValue = Boolean(value); if (this.disabledValue && this.ownerDocument?.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body; }
+  get disabled() { return this.disabledValue || false; }
+  appendChild(child) { child.parentNode = this; child.isConnected = this.isConnected; child.ownerDocument ||= this.ownerDocument; this.children.push(child); return child; }
+  replaceChildren(...children) {
+    if (this.contains(this.ownerDocument?.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
+    this.children.forEach(child => { child.parentNode = null; child.isConnected = false; }); this.children = []; this.content = ''; children.forEach(child => this.appendChild(child));
+  }
+  contains(value) { return value === this || this.children.some(child => child.contains(value)); }
   setAttribute(key, value) { this.attributes[key] = value; }
+  getAttribute(key) { return this.attributes[key] ?? null; }
+  closest() { for (let node = this; node; node = node.parentNode) if (node.hidden || node.inert || node.attributes['aria-hidden'] === 'true') return node; return null; }
+  getClientRects() { return this.visible && !this.closest() ? [{}] : []; }
   addEventListener(type, callback) { this.handlers[type] = callback; }
   querySelectorAll(selector) {
     const matches = item => selector.startsWith('.') ? item.className === selector.slice(1)
@@ -20,24 +29,26 @@ class Element {
     return this.children.flatMap(child => [child, ...child.querySelectorAll(selector)]).filter(matches);
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-  focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
-  remove() {}
+  focus() { this.focused = true; if (this.ownerDocument && !this.disabled) this.ownerDocument.activeElement = this; }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; this.isConnected = false; }
 }
 function fixture(subs = [], updateSource) {
   const window = {}, document = { activeElement: null, createElement: tag => { const element = new Element(tag); element.ownerDocument = document; return element; } };
+  document.body = document.createElement('body'); document.documentElement = document.createElement('html');
   const context = { window, document,
     fetch() { assert.fail('no network'); }, localStorage: { getItem() { assert.fail('no storage'); }, setItem() { assert.fail('no storage'); } } };
   runInNewContext(script, context);
   const api = window.SubHubPanelSubHealth;
   let authorized = true;
   api.bind({ authorized: () => authorized, epoch: () => 1, getSubs: () => subs, updateSource });
-  const root = api.mount(new Element('main'));
-  return { api, root, context, logout() { authorized = false; api.update(); } };
+  const parent = document.createElement('main'); document.body.appendChild(parent);
+  const root = api.mount(parent);
+  return { api, root, context, document, parent, logout() { authorized = false; api.update(); } };
 }
 function deferred() {
-  let resolve;
-  const promise = new Promise(done => { resolve = done; });
-  return { promise, resolve };
+  let resolve, reject;
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 const DAY = 86400000, clock = Date.parse('2026-12-12T00:00:00Z');
 const iso = offset => new Date(clock - offset).toISOString();
@@ -226,26 +237,32 @@ test('a stale batch save cannot release or redraw a later account operation', as
   oldCheckbox.checked = true; oldCheckbox.handlers.change();
   oldNodes.find(item => item.tag === 'input' && item.type === 'text').value = 'Old - ';
   const oldApply = oldNodes.find(item => item.tag === 'button' && item.textContent.includes('应用批量'));
+  oldApply.focus();
   const staleSave = oldApply.handlers.click();
 
   const newSources = [{ ...complete, id: 'new', name: 'New' }];
   old.api.bind({ authorized: () => true, epoch: () => 2, getSubs: () => newSources, updateSource: () => newRequest.promise });
-  const newRoot = old.api.mount(new Element('main'));
+  const newParent = old.document.createElement('main'); old.document.body.appendChild(newParent);
+  const newRoot = old.api.mount(newParent);
   const newNodes = descendants(newRoot);
   const newCheckbox = newNodes.find(item => item.tag === 'input' && item.type === 'checkbox');
   newCheckbox.checked = true; newCheckbox.handlers.change();
   newNodes.find(item => item.tag === 'input' && item.type === 'text').value = 'New - ';
   const newApply = newNodes.find(item => item.tag === 'button' && item.textContent.includes('应用批量'));
+  newApply.focus();
   const currentSave = newApply.handlers.click();
 
   oldRequest.resolve();
   await staleSave;
   assert.equal(newApply.disabled, true);
   assert.equal(newRoot.textContent.includes('正在逐项保存'), true);
+  assert.equal(old.document.activeElement, old.document.body);
+  assert.equal(newRoot.querySelector('.panel-sub-health-batch-status').focused, undefined);
 
   newRequest.resolve();
   await currentSave;
   assert.match(newRoot.textContent, /已逐项保存 1 个来源/);
+  assert.equal(old.document.activeElement, newRoot.querySelector('.panel-sub-health-batch-status'));
 });
 
 test('a source refresh restores focus to the batch status after rebuilding the panel', () => {
@@ -257,4 +274,68 @@ test('a source refresh restores focus to the batch status after rebuilding the p
   const replacement = view.root.querySelector('.panel-sub-health-batch-status');
   assert.notEqual(replacement, status);
   assert.equal(replacement.focused, true);
+});
+
+function pendingBatch() {
+  const request = deferred();
+  const view = fixture([{ ...complete, id: 'one', name: 'Alpha' }], () => request.promise);
+  const controls = descendants(view.root);
+  const checkbox = controls.find(item => item.tag === 'input' && item.type === 'checkbox');
+  checkbox.checked = true; checkbox.handlers.change();
+  controls.find(item => item.tag === 'input' && item.type === 'text').value = 'Work - ';
+  const apply = controls.find(item => item.tag === 'button' && item.textContent.includes('应用批量'));
+  return { ...view, request, apply };
+}
+
+test('batch completion restores only the focused initiating action after disabled blur', async () => {
+  for (const result of ['resolve', 'reject']) {
+    const view = pendingBatch();
+    view.apply.focus();
+    const saving = view.apply.handlers.click();
+    assert.equal(view.document.activeElement, view.document.body);
+    view.request[result](); await saving;
+    assert.equal(view.document.activeElement, view.root.querySelector('.panel-sub-health-batch-status'));
+  }
+});
+
+test('successful and failed batch completion do not steal externally moved or unrelated focus', async () => {
+  for (const result of ['resolve', 'reject']) for (const initiatedWithFocus of [true, false]) {
+    const view = pendingBatch();
+    const external = view.document.createElement('input'); view.document.body.appendChild(external);
+    if (initiatedWithFocus) view.apply.focus(); else external.focus();
+    const saving = view.apply.handlers.click();
+    if (initiatedWithFocus) external.focus();
+    view.request[result](); await saving;
+    assert.equal(view.document.activeElement === external, true, result + ' / ' + initiatedWithFocus);
+    assert.equal(view.root.querySelector('.panel-sub-health-batch-status').focused, undefined);
+  }
+});
+
+test('detached external focus remains external and is not replaced by completion feedback', async () => {
+  const view = pendingBatch();
+  view.apply.focus();
+  const external = view.document.createElement('input'); view.document.body.appendChild(external);
+  const saving = view.apply.handlers.click();
+  external.isConnected = false;
+  view.document.activeElement = external;
+  view.request.resolve(); await saving;
+  assert.equal(view.document.activeElement, external);
+  assert.equal(view.root.querySelector('.panel-sub-health-batch-status').focused, undefined);
+});
+
+test('batch completion never focuses a hidden, blocked or background panel', async () => {
+  for (const mode of ['hidden', 'inert', 'aria-hidden', 'no-rect', 'document-hidden', 'document-visibility']) {
+    const view = pendingBatch();
+    view.apply.focus();
+    const saving = view.apply.handlers.click();
+    if (mode === 'hidden') view.parent.hidden = true;
+    if (mode === 'inert') view.parent.inert = true;
+    if (mode === 'aria-hidden') view.parent.setAttribute('aria-hidden', 'true');
+    if (mode === 'no-rect') view.root.visible = false;
+    if (mode === 'document-hidden') view.document.hidden = true;
+    if (mode === 'document-visibility') view.document.visibilityState = 'hidden';
+    view.request.resolve(); await saving;
+    assert.equal(view.document.activeElement === view.document.body, true, mode);
+    assert.equal(view.root.querySelector('.panel-sub-health-batch-status').focused, undefined);
+  }
 });
