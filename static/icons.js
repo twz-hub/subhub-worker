@@ -20,7 +20,6 @@ window.iconHTML = function (name, cls) {
   return '<svg class="ic ' + (cls || '') + '" aria-hidden="true"><use href="#t-' + t + '"></use></svg>';
 };
 
-/* 26 面 + 其他：简化国旗（viewBox 0 0 24 16） */
 window.FLAGS_SVG = {
   HK: '<rect width="24" height="16" fill="#DE2910"/>' +
       '<g fill="#fff"><circle cx="12" cy="8" r="1.5"/>' +
