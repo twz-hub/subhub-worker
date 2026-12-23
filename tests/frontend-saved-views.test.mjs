@@ -13,31 +13,46 @@ const key = id => 'subhub_node_views_v2:' + id;
 function fixture(initial = '[]', initialUser = 'admin-a', values = new Map(), browser = {}) {
   if (initial !== null) values.set(key(initialUser), initial);
   const elements = new Map();
-  for (const id of ['savedNodeViews', 'savedNodeViewName', 'savedNodeViewStatus', 'btnSaveNodeView',
-    'btnApplyNodeView', 'btnUpdateNodeView', 'btnShareNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter', 'qualityFilter', 'protocolFilter', 'sourceFilter']) {
-    const handlers = new Map();
-    elements.set(id, { value: '', disabled: false, textContent: '', children: [], dataset: {},
-      replaceChildren(...children) { this.children = children; },
-      focus() { document.activeElement = this; },
-      addEventListener(type, callback) { handlers.set(type, callback); },
-      dispatch(type) { handlers.get(type)?.({ target: this }); },
-      click() { return handlers.get('click')?.({ target: this }); },
-    });
-  }
-  elements.get('sortMode').value = 'default';
-  elements.get('countryFilter').value = '';
-  const activeStatus = { dataset: { status: '' } };
-  const events = [];
-  const windowEvents = new Map();
-  let user = initialUser;
-  const window = { addEventListener(type, callback) { windowEvents.set(type, callback); } };
   const document = {
     activeElement: null,
+    body: {},
+    documentElement: {},
+    hidden: false,
+    visibilityState: 'visible',
     getElementById: id => elements.get(id),
     createElement: tag => ({ tag, value: '', textContent: '', focus() { document.activeElement = this; } }),
     querySelector: () => activeStatus,
     dispatchEvent: event => events.push(event),
   };
+  const activeStatus = { dataset: { status: '' } };
+  const events = [];
+  for (const id of ['savedNodeViews', 'savedNodeViewName', 'savedNodeViewStatus', 'btnSaveNodeView',
+    'btnApplyNodeView', 'btnUpdateNodeView', 'btnShareNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter', 'qualityFilter', 'protocolFilter', 'sourceFilter']) {
+    const handlers = new Map();
+    let disabled = false;
+    const control = { value: '', textContent: '', children: [], dataset: {}, isConnected: true,
+      replaceChildren(...children) { this.children = children; },
+      focus() { if (!this.disabled) document.activeElement = this; },
+      getClientRects() { return [this]; },
+      closest() { return this.hiddenAncestor || null; },
+      addEventListener(type, callback) { handlers.set(type, callback); },
+      dispatch(type) { handlers.get(type)?.({ target: this }); },
+      click() { return handlers.get('click')?.({ target: this }); },
+    };
+    Object.defineProperty(control, 'disabled', {
+      get: () => disabled,
+      set(value) {
+        disabled = Boolean(value);
+        if (disabled && document.activeElement === control) document.activeElement = document.body;
+      },
+    });
+    elements.set(id, control);
+  }
+  elements.get('sortMode').value = 'default';
+  elements.get('countryFilter').value = '';
+  const windowEvents = new Map();
+  let user = initialUser;
+  const window = { addEventListener(type, callback) { windowEvents.set(type, callback); } };
   runInNewContext(script, {
     window,
     URL, btoa, atob,
@@ -46,13 +61,13 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map(), br
     document,
     localStorage: {
       getItem: key => values.get(key) ?? null,
-      setItem(key, value) { values.set(key, value); },
+      setItem(key, value) { values.set(key, value); browser.onSet?.(key, value); },
       removeItem(key) { values.delete(key); },
     },
     CustomEvent: function (type, init) { return { type, ...init }; },
   });
   window.SubHubNodeSavedViews.bind({ getUser: () => user });
-  return { elements, values, activeStatus, events, document, savedViews: window.SubHubNodeSavedViews,
+  return { elements, values, activeStatus, events, document, browser, savedViews: window.SubHubNodeSavedViews,
     setUser(value, synchronize = true) { user = value; if (synchronize) window.SubHubNodeSavedViews.sync(); },
     storageChanged(changedKey) { windowEvents.get('storage')?.({ key: changedKey }); } };
 }
@@ -83,6 +98,53 @@ test('empty saved-view picker stays disabled without blocking creation', () => {
   assert.equal(list.disabled, true);
   assert.equal(view.elements.get('btnSaveNodeView').disabled, false);
   assert.equal(view.document.activeElement, view.elements.get('savedNodeViewName'));
+});
+
+test('deleting a saved view transfers focus to the remaining list then the name field', () => {
+  const initial = JSON.stringify([
+    { name: 'Alpha', status: '', country: '', sort: 'default' },
+    { name: 'Beta', status: '', country: '', sort: 'default' },
+  ]);
+  const view = fixture(initial);
+  const list = view.elements.get('savedNodeViews');
+  const remove = view.elements.get('btnDeleteNodeView');
+  const name = view.elements.get('savedNodeViewName');
+
+  list.value = 'Alpha';
+  list.dispatch('change');
+  remove.focus();
+  remove.click();
+  assert.deepEqual(JSON.parse(view.values.get(key('admin-a'))).map(saved => saved.name), ['Beta']);
+  assert.equal(remove.disabled, true);
+  assert.equal(view.document.activeElement, list);
+
+  list.value = 'Beta';
+  list.dispatch('change');
+  remove.focus();
+  remove.click();
+  assert.deepEqual(JSON.parse(view.values.get(key('admin-a'))), []);
+  assert.equal(view.document.activeElement, name);
+});
+
+test('delete focus restoration never steals external, hidden, detached, or stale-account focus', () => {
+  for (const mode of ['external', 'hidden', 'hidden-ancestor', 'detached', 'account-change']) {
+    const view = fixture(JSON.stringify([
+      { name: 'Only view', status: '', country: '', sort: 'default' },
+    ]));
+    const external = { isConnected: true };
+    view.elements.get('savedNodeViews').value = 'Only view';
+    view.elements.get('savedNodeViews').dispatch('change');
+    view.elements.get('btnDeleteNodeView').focus();
+    view.browser.onSet = () => {
+      if (mode === 'external') view.document.activeElement = external;
+      else if (mode === 'hidden') view.document.hidden = true;
+      else if (mode === 'hidden-ancestor') view.elements.get('savedNodeViewName').hiddenAncestor = {};
+      else if (mode === 'detached') view.elements.get('savedNodeViewName').isConnected = false;
+      else view.setUser('admin-b', false);
+    };
+    view.elements.get('btnDeleteNodeView').click();
+    assert.equal(view.document.activeElement, mode === 'external' ? external : view.document.body, mode);
+  }
 });
 
 test('views create, apply, update, and delete only bounded non-secret filters', () => {

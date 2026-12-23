@@ -298,7 +298,7 @@ async function tryLogin() {
       globalThis.SubHubAuthUx?.failure?.(d.setup_required ? 'setup' : r.status, d, r, registering);
       const panel = $('.auth-panel');
       panel.classList.remove('shake');
-      void panel.offsetWidth;   // 重置动画
+      void panel.offsetWidth;
       panel.classList.add('shake');
     }
   } catch {
@@ -465,7 +465,7 @@ function promptModal(title, body, placeholder, defaultValue, options) {
 function modalCore(title, body, okText, input, isInput, okClass) {
   if (cancelActiveModal) cancelActiveModal();
   return new Promise(resolve => {
-    const prevFocus = document.activeElement;   // 关闭后归还焦点（键盘/读屏）
+    const prevFocus = document.activeElement;
     $('#modalTitle').textContent = globalThis.SubHubI18n?.business(title) ?? title;
     $('#modalBody').textContent = globalThis.SubHubI18n?.business(body) ?? body;
     $('#modalOk').textContent = globalThis.SubHubI18n?.business(okText) ?? okText;
@@ -662,10 +662,7 @@ function applyRemoteHttpPolicy() {
   }
   updateClashChip();
 }
-
 /* ---------------- 页面切换 ---------------- */
-
-
 const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings',
   'my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']);
 const ADMIN_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
@@ -1301,7 +1298,6 @@ function sortedNodes() {
 }
 
 
-/* ---------------- 节点详情弹窗 ---------------- */
 let detailNodeId = null;
 let detailRequest = 0;
 let detailActionBusy = false;
@@ -1471,6 +1467,9 @@ function bindRenderMoreButton(button, list, nodes) {
     if (!footer) return;
     const target = Math.min(start + 300, nodes.length);
     const keepFocus = document.activeElement === button;
+    const visible = node => node?.isConnected && !node.closest('[hidden], [inert], [aria-hidden="true"]') && node.getClientRects().length > 0;
+    const canRestoreFocus = () => keepFocus && visible(list) && !document.hidden && document.visibilityState !== 'hidden' &&
+      (!document.activeElement?.isConnected || document.activeElement === button || document.activeElement === document.body || document.activeElement === document.documentElement);
     rendering = true;
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
@@ -1493,10 +1492,13 @@ function bindRenderMoreButton(button, list, nodes) {
       button.removeAttribute('aria-busy');
       updateBatchBar();
       if (end >= nodes.length) {
+        const restoreFocus = canRestoreFocus();
         footer.remove();
-        if (keepFocus) list.querySelector('.node-row:last-of-type .node-name')?.focus();
+        const lastName = list.querySelector('.node-row:last-of-type .node-name');
+        if (restoreFocus && visible(lastName)) lastName.focus({ preventScroll: true });
       } else {
         button.textContent = '显示更多（已显示 ' + end + ' / ' + nodes.length + '）';
+        if (canRestoreFocus() && visible(button)) button.focus({ preventScroll: true });
       }
     };
     const schedule = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
@@ -1972,7 +1974,6 @@ function debounce(fn, ms) {
 }
 
 
-/* ---------------- 测活 ---------------- */
 async function requestNodeTest(ids, button, confirm) {
   if (!isAdmin() || state.runtime?.checking || state.nodeTestEpoch === authEpoch) return;
   const epoch = state.nodeTestEpoch = authEpoch, current = () => epoch === authEpoch && isAdmin();
@@ -2313,7 +2314,7 @@ $('#btnImportPaste').addEventListener('click', async () => {
     if (!current()) return;
     const r = await previewImport({ mode: 'text', value: text }, btn);
     if (!current()) return;
-    if (r) $('#pasteBox').value = '';   // 仅确认导入后清空
+    if (r) $('#pasteBox').value = '';
   } catch (e) {
     if (current()) toast('' + e.message, 'err', 5200);
   } finally {
@@ -2732,7 +2733,7 @@ $('#btnSaveClash').addEventListener('click', async () => {
   try {
     const payload = { clash_api_url: $('#clashApiUrl').value.trim() };
     const secret = $('#clashApiSecret').value.trim();
-    if (secret) payload.clash_api_secret = secret;   // 留空 = 保持原 secret
+    if (secret) payload.clash_api_secret = secret;
     payload.clash_sync_min = parseInt($('#clashSyncMin').value, 10);
     const previous = state.settings;
     const saved = await post('/api/settings', payload);
@@ -3512,7 +3513,7 @@ async function init() {
   loadNodes(true);
   if (state.me.role === 'admin') loadTokens();
   refreshPreview();
-  if (state.me.role === 'admin') loadSettings();   // 设置接口仅管理员可读，普通用户跳过避免 403 toast
+  if (state.me.role === 'admin') loadSettings();
 }
 
 window.SubHubSubscriptionAccess?.bind({

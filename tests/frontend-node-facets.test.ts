@@ -25,7 +25,7 @@ function inventory() {
   ];
 }
 
-const sorting = section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗');
+const sorting = section('let sortedNodeCache =', 'let detailNodeId = null;');
 const facets = section('function applyLocalNodeFacet(', "$('#protocolFilter').addEventListener");
 const nodeTest = section('async function requestNodeTest(', 'async function runTestAll() {');
 

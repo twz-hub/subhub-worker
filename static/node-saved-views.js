@@ -154,6 +154,17 @@
     return selectionStillExists;
   }
 
+  function restoreDeleteFocus(focused, hasViews) {
+    if (!focused || owner !== currentUser()) return;
+    const active = document.activeElement;
+    if (active && active !== controls.remove && active !== document.body && active !== document.documentElement) return;
+    const target = hasViews ? controls.list : controls.name;
+    if (!target || target.disabled || target.hidden || target.isConnected === false ||
+        target.closest?.('[hidden], [inert], [aria-hidden="true"]') || target.getClientRects?.().length === 0 ||
+        document.hidden === true || document.visibilityState === 'hidden') return;
+    target.focus?.({ preventScroll: true });
+  }
+
   function currentFilters() {
     const active = document.querySelector('#statusChips [aria-pressed="true"]');
     const status = active?.dataset.status;
@@ -265,7 +276,7 @@
     views.splice(index, 1);
     if (!writeViews(views)) return;
     render();
-    if (restoreFocus && !views.length) controls.name.focus?.({ preventScroll: true });
+    restoreDeleteFocus(restoreFocus, views.length > 0);
     controls.status.textContent = '已删除';
   });
 

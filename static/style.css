@@ -1,8 +1,3 @@
-/* ============================================================
-   SubHub · 订阅管家 — 样式表
-   暗色玻璃质感 · 渐变强调色 · 响应式
-   ============================================================ */
-
 :root {
   --bg: #0a0e16;
   --panel: rgba(255, 255, 255, 0.035);
@@ -26,7 +21,6 @@
   --mono: "Cascadia Code", Consolas, "JetBrains Mono", monospace;
 }
 
-/* ---------------- 亮色主题 ---------------- */
 body.light {
   --bg: #eef2f9;
   --panel: rgba(255, 255, 255, 0.72);
@@ -76,7 +70,6 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* 背景光晕 */
 .bg-glow {
   position: fixed; inset: 0; z-index: -1; pointer-events: none;
   background:
@@ -91,7 +84,6 @@ body {
 ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,.24); }
 ::-webkit-scrollbar-track { background: transparent; }
 
-/* ---------------- 顶栏 ---------------- */
 .topbar {
   position: sticky; top: 0; z-index: 50;
   backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
@@ -152,7 +144,6 @@ body {
 .dot-run { background: var(--accent-2); box-shadow: 0 0 8px rgba(34, 211, 238, .8); animation: pulse 1.1s infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
 
-/* ---------------- 布局 ---------------- */
 .container { max-width: 1180px; margin: 0 auto; padding: 26px 22px 80px; }
 .page { animation: fadeUp .28s ease; }
 @keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } }
@@ -600,7 +591,6 @@ input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px;
   background: rgba(251, 191, 36, .1); padding: 1px 8px; border-radius: 6px; white-space: nowrap;
 }
 
-/* ---------------- 登录遮罩（旧单卡样式已由 auth-panel 双栏取代） ---------------- */
 .auth-err { color: var(--bad); font-size: 12.5px; }
 
 .modal-input-row { margin-bottom: 18px; }
@@ -953,7 +943,6 @@ body.light .flag { box-shadow: 0 0 0 1px rgba(15, 23, 42, .15); }
   }
 }
 
-/* Dense operations console overrides. */
 :root {
   --bg: #141616;
   --panel: #1c1f20;
@@ -1097,7 +1086,6 @@ body.light .auth-brand { background: #203a2a; }
 .empty-actions { flex-wrap: wrap; }
 body.light .stat-card, body.light .card { box-shadow: none; }
 
-/* Navigation shell and import workspace */
 @media (min-width: 761px) {
   .topbar { position: fixed; inset: 0 auto 0 0; width: 232px; border-right: 1px solid var(--border); border-bottom: 0; }
   .topbar-inner { height: 100%; max-width: none; padding: 20px 14px 16px; align-items: stretch; flex-direction: column; gap: 14px; }
@@ -1288,7 +1276,6 @@ body.light .stat-card, body.light .card { box-shadow: none; }
   .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-/* 应用预算与云端任务状态 */
 .runtime-status-card .card-head { flex-wrap: wrap; gap: 8px; }
 .runtime-status-card .kv { flex-wrap: wrap; gap: 4px 14px; }
 .runtime-status-card .kv-v { min-width: 0; overflow-wrap: anywhere; margin-left: auto; }
@@ -1299,7 +1286,6 @@ body.light .stat-card, body.light .card { box-shadow: none; }
 #cloudBudgetLevel[data-level="warn"] { color: var(--warn); }
 #cloudBudgetLevel[data-level="limit"] { color: var(--bad); }
 
-/* Interaction feedback keeps control dimensions and surrounding content stable. */
 .auth-form { min-inline-size: 0; }
 .btn[aria-busy="true"], .btn.copied-flash { min-inline-size: 0; max-inline-size: 100%; }
 .btn, .icon-btn, .nav-item, .import-tab, .auth-modes button, button.chip,
@@ -1401,7 +1387,6 @@ button.chip:not(:disabled):active {
   .check-progress-bar i { width: 100%; opacity: .55; transform: none; }
 }
 
-/* Node inventory: keep query controls together and reveal bulk tools on selection. */
 .node-filters { display: grid; grid-template-columns: minmax(0, 1.5fr) repeat(4, minmax(0, 1fr)); gap: 12px 14px; padding: 16px; margin-bottom: 12px; border: 1px solid var(--border); border-inline-start: 3px solid var(--accent-2); border-radius: var(--radius); background: var(--panel); }
 .node-workspace-summary { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; max-width: 62ch; color: var(--text-dim); font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
 #page-nodes .page-head { align-items: start; gap: 16px; }

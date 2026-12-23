@@ -8,20 +8,28 @@ const css = readFileSync(new URL('../static/panel-preferences.css', import.meta.
 
 function fixture(values = new Map(), blocked = false, system = null) {
   const listeners = new Map();
-  const makeElement = () => ({ children: [], attributes: {}, value: '', textContent: '', events: {}, parentNode: null,
+  const makeElement = () => ({ children: [], attributes: {}, value: '', textContent: '', events: {}, parentNode: null, rendered: true, focusCalls: 0,
     appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
     append(...children) { for (const child of children) this.appendChild(child); },
     setAttribute(key, value) { this.attributes[key] = value; },
     addEventListener(key, handler) { this.events[key] = handler; },
-    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; },
+    contains(node) { return node === this || this.children.some(child => child.contains(node)); },
+    get disabled() { return this._disabled === true; },
+    set disabled(value) { this._disabled = value; if (value && document.activeElement === this) document.activeElement = document.body; },
+    get isConnected() { return this === document.documentElement || this.parentNode?.isConnected === true; },
+    closest() { for (let node = this; node; node = node.parentNode) if (node.hidden || node.inert) return node; return null; },
+    getClientRects() { for (let node = this; node; node = node.parentNode) if (!node.rendered) return []; return this.isConnected && !this.closest() ? [{}] : []; },
+    focus(options) { if (this.disabled || !this.getClientRects().length) return; document.activeElement = this; this.focusCalls++; this.focusOptions = options; },
+    remove() { if (this.parentNode) { if (this.contains(document.activeElement)) document.activeElement = document.body; this.parentNode.children = this.parentNode.children.filter(child => child !== this); } this.parentNode = null; },
   });
   const buttons = [makeElement(), makeElement()];
   const classes = new Set();
-  const body = { dataset: {}, classList: { toggle(name, on) { on ? classes.add(name) : classes.delete(name); } } };
-  const document = { body, documentElement: { style: {} }, querySelectorAll: () => buttons, createElement: makeElement };
-  let language = 'zh-CN';
+  const body = Object.assign(makeElement(), { dataset: {}, classList: { toggle(name, on) { on ? classes.add(name) : classes.delete(name); } } });
+  const document = { body, documentElement: Object.assign(makeElement(), { style: {} }), activeElement: body, hidden: false, visibilityState: 'visible', querySelectorAll: () => buttons, createElement: makeElement };
+  document.documentElement.appendChild(body);
+  let language = 'zh-CN', languageHook = null;
   const window = { addEventListener(key, handler) { listeners.set(key, handler); },
-    SubHubI18n: { getLang: () => language, setLang(value) { language = value; } } };
+    SubHubI18n: { getLang: () => language, setLang(value) { language = value; languageHook?.(); } } };
   const media = new Map();
   if (system) window.matchMedia = query => {
     const result = { matches: query.includes('color-scheme') ? system.dark : system.reduce, events: [],
@@ -35,9 +43,9 @@ function fixture(values = new Map(), blocked = false, system = null) {
   runInNewContext(source, { window, document, localStorage });
   const api = window.SubHubPanelPreferences;
   api.bind({ iconHTML: name => name });
-  const parent = makeElement();
+  const parent = makeElement(); body.appendChild(parent);
   const root = api.mount(parent);
-  return { api, body, classes, buttons, root, parent, values, listeners, media, document };
+  return { api, body, classes, buttons, root, parent, values, listeners, media, document, setLanguageHook: callback => { languageHook = callback; } };
 }
 
 test('preferences reuse the existing theme key and persist density without storing account data', () => {
@@ -129,6 +137,41 @@ test('editing import JSON invalidates the captured preview before applying', () 
   assert.equal(transferPreview.tabIndex, -1);
   assert.equal(view.api.applyImport(), false);
   assert.equal(view.classes.has('light'), false);
+});
+
+test('applying a focused preference preview restores focus after the confirm button is disabled', () => {
+  for (const fallback of [false, true]) {
+    const view = fixture(), tools = view.root.children[3], input = tools.children[1].children[1], apply = tools.children[2].children[1], preview = tools.children[4];
+    view.api.previewImport(JSON.stringify({ version: 2, preferences: { theme: 'light', density: 'compact', language: 'en', motion: 'reduce' } }));
+    apply.focus(); assert.equal(view.document.activeElement, apply);
+    if (fallback) preview.hidden = true;
+    assert.equal(view.api.applyImport(), true);
+    assert.equal(apply.disabled, true);
+    assert.equal(view.document.activeElement, fallback ? input : preview);
+    assert.equal(view.document.activeElement.focusOptions.preventScroll, true);
+  }
+});
+
+test('preference application never steals external focus or focuses hidden and replaced content', () => {
+  for (const scenario of ['unfocused', 'external', 'hidden', 'inert', 'unrendered', 'document', 'visibility', 'detached', 'remounted']) {
+    const view = fixture(), tools = view.root.children[3], apply = tools.children[2].children[1], input = tools.children[1].children[1], preview = tools.children[4];
+    const outside = view.document.createElement('button'); view.body.appendChild(outside);
+    view.api.previewImport(JSON.stringify({ version: 1, preferences: { theme: 'light', density: 'compact', language: 'en' } }));
+    if (scenario === 'unfocused') outside.focus(); else apply.focus();
+    view.setLanguageHook(() => {
+      if (scenario === 'external') outside.focus();
+      if (scenario === 'hidden') view.root.hidden = true;
+      if (scenario === 'inert') view.root.inert = true;
+      if (scenario === 'unrendered') view.root.rendered = false;
+      if (scenario === 'document') view.document.hidden = true;
+      if (scenario === 'visibility') view.document.visibilityState = 'hidden';
+      if (scenario === 'detached') view.parent.remove();
+      if (scenario === 'remounted') view.api.mount(view.parent);
+    });
+    assert.equal(view.api.applyImport(), true);
+    assert.equal(view.document.activeElement, ['unfocused', 'external'].includes(scenario) ? outside : view.body, scenario);
+    assert.equal(preview.focusCalls, 0, scenario); assert.equal(input.focusCalls, 0, scenario);
+  }
 });
 
 test('export copy failure keeps a manual preview and stale clipboard completion cannot override new work', async () => {

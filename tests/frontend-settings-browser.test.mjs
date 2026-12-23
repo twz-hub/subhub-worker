@@ -2155,6 +2155,162 @@ test('chart sharing library saves per-account grouped codes, searches, previews,
   assert.equal(copy.disabled, true);
 });
 
+test('chart template library disables empty selectors and restores meaningful placeholder choices across 0 to many records', () => {
+  const { view, storage, chart } = chartSharing();
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, , preview, copy, remove] = library.querySelectorAll('button');
+  const [search, group, list, name, category] = library.querySelectorAll('input, select');
+  assert.equal(!!list.disabled, true);
+  assert.equal(!!group.disabled, true);
+  assert.equal(save.disabled, false);
+  assert.equal(receive.disabled, false);
+
+  name.value = '未分组模板';
+  save.dispatch('click');
+  assert.equal(list.children.length, 2);
+  assert.equal(list.disabled, false);
+  assert.equal(group.children.length, 1);
+  assert.equal(group.disabled, true);
+  list.value = '';
+  list.dispatch('change');
+  assert.equal(preview.disabled, true);
+  list.value = '未分组模板';
+  list.dispatch('change');
+  assert.equal(preview.disabled, false);
+  assert.equal(copy.disabled, false);
+  assert.equal(remove.disabled, false);
+
+  name.value = '分组模板';
+  category.value = '日报';
+  save.dispatch('click');
+  assert.equal(list.children.length, 3);
+  assert.equal(list.disabled, false);
+  assert.equal(group.children.length, 2);
+  assert.equal(group.disabled, false);
+  group.value = '日报';
+  group.dispatch('change');
+  assert.equal(list.children.length, 2);
+  assert.equal(list.disabled, false);
+  group.value = '';
+  group.dispatch('change');
+  assert.equal(list.children.length, 3);
+  search.focus();
+  search.value = '没有匹配';
+  search.dispatch('input');
+  assert.equal(list.children.length, 1);
+  assert.equal(list.disabled, true);
+  assert.equal(group.disabled, false);
+  assert.equal(view.document.activeElement, search);
+  search.value = '';
+  search.dispatch('input');
+  assert.equal(list.children.length, 3);
+  assert.equal(list.disabled, false);
+
+  list.value = '未分组模板';
+  list.dispatch('change');
+  remove.focus();
+  remove.dispatch('click');
+  remove.dispatch('click');
+  assert.equal(list.children.length, 2);
+  assert.equal(list.disabled, false);
+  assert.equal(view.document.activeElement, list);
+  list.value = '分组模板';
+  list.dispatch('change');
+  remove.focus();
+  remove.dispatch('click');
+  remove.dispatch('click');
+  assert.equal(list.children.length, 1);
+  assert.equal(list.disabled, true);
+  assert.equal(group.disabled, true);
+  assert.equal(view.document.activeElement, name);
+  assert.equal(save.disabled, false);
+  assert.equal(receive.disabled, false);
+  assert.equal(copy.disabled, true);
+  assert.equal(preview.disabled, true);
+  assert.equal(remove.disabled, true);
+  assert.equal(storage.getItem('subhub.reminder-chart-template-library.v1.admin%20one'), '[]');
+});
+
+test('chart template library selectors recover after malformed or unavailable storage without enabling another account', () => {
+  const entry = { name: '日报', group: '报表', code: 'subhub-reminder-chart.v1:full|blue|110' };
+  const { view, storage, chart } = chartSharing([entry]);
+  const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive] = library.querySelectorAll('button');
+  const [, group, list] = library.querySelectorAll('input, select');
+  const synchronize = () => view.windowEvents.get('storage')({ key });
+  assert.equal(!!list.disabled, false);
+  assert.equal(!!group.disabled, false);
+  storage.setItem(key, '[{"name":"malformed"}]');
+  synchronize();
+  assert.equal(!!list.disabled, true);
+  assert.equal(!!group.disabled, true);
+  assert.equal(save.disabled, true);
+  assert.equal(receive.disabled, true);
+  assert.equal(storage.getItem(key), '[{"name":"malformed"}]');
+  storage.setItem(key, JSON.stringify([entry]));
+  synchronize();
+  assert.equal(!!list.disabled, false);
+  assert.equal(!!group.disabled, false);
+
+  const getItem = storage.getItem;
+  storage.getItem = storedKey => {
+    if (storedKey === key) throw new Error('storage unavailable');
+    return getItem(storedKey);
+  };
+  synchronize();
+  assert.equal(!!list.disabled, true);
+  assert.equal(!!group.disabled, true);
+  storage.getItem = getItem;
+  synchronize();
+  assert.equal(!!list.disabled, false);
+  assert.equal(!!group.disabled, false);
+  assert.equal(save.disabled, false);
+
+  const other = auditFixture({ storage, user: 'other' });
+  const otherLibrary = customDecisionChart(other).editor.querySelector('.settings-chart-library');
+  const [, otherGroup, otherList] = otherLibrary.querySelectorAll('input, select');
+  assert.equal(!!otherList.disabled, true);
+  assert.equal(!!otherGroup.disabled, true);
+  assert.equal(storage.getItem('subhub.reminder-chart-template-library.v1.other'), null);
+  assert.equal(storage.getItem(key), JSON.stringify([entry]));
+});
+
+test('chart template library returns newly disabled selector focus only within the visible current library', () => {
+  for (const mode of ['list', 'group', 'external', 'closed', 'document-hidden', 'editor-hidden', 'hidden', 'inert', 'aria-hidden']) {
+    const { view, storage, chart } = chartSharing([{ name: '日报', group: '报表', code: 'subhub-reminder-chart.v1:full|blue|110' }]);
+    const library = chart.editor.querySelector('.settings-chart-library');
+    const [search, group, list] = library.querySelectorAll('input, select');
+    view.document.body = view.document.createElement('body');
+    library.open = true;
+    for (const control of [list, group]) {
+      let disabled = control.disabled;
+      Object.defineProperty(control, 'disabled', {
+        get() { return disabled; },
+        set(value) {
+          disabled = value;
+          if (value && view.document.activeElement === control) view.document.activeElement = view.document.body;
+        },
+      });
+    }
+    (mode === 'group' ? group : list).focus();
+    if (mode === 'external') chart.field('mode').focus();
+    if (mode === 'closed') library.open = false;
+    if (mode === 'document-hidden') view.document.hidden = true;
+    if (mode === 'editor-hidden') chart.editor.setAttribute('hidden', '');
+    if (mode === 'hidden') library.setAttribute('hidden', '');
+    if (mode === 'inert') library.setAttribute('inert', '');
+    if (mode === 'aria-hidden') library.setAttribute('aria-hidden', 'true');
+    const active = view.document.activeElement;
+    const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+    storage.setItem(key, '[]');
+    view.windowEvents.get('storage')({ key });
+    assert.equal(!!list.disabled, true, mode);
+    assert.equal(!!group.disabled, true, mode);
+    assert.equal(view.document.activeElement, mode === 'list' || mode === 'group' ? search : mode === 'external' ? active : view.document.body, mode);
+  }
+});
+
 test('chart sharing library only collects a reviewed external code and preserves malformed or stale storage', () => {
   const { storage, chart, paste } = chartSharing();
   const library = chart.editor.querySelector('.settings-chart-library');

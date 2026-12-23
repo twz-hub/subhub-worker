@@ -84,15 +84,21 @@
       if (transferStatus) transferStatus.textContent = '语言工具尚未就绪，请刷新面板后重新预览；偏好尚未应用。';
       return false;
     }
+    const initiator = applyButton, mountedRoot = root, wasFocused = !!initiator && document.activeElement === initiator;
     setTheme(value.preferences.theme);
     setDensity(value.preferences.density);
     setMotion(value.preferences.motion);
     languageApi().setLang(value.preferences.language);
     pendingImport = null;
     transferRevision++;
+    const restoreFocus = wasFocused && applyButton === initiator && root === mountedRoot && document.activeElement === initiator;
     if (applyButton) applyButton.disabled = true;
     render();
     if (transferStatus) transferStatus.textContent = '已应用本地偏好。语言与外观的保存状态请查看对应提示；未修改云端设置。';
+    if (restoreFocus && applyButton === initiator && root === mountedRoot && !document.hidden && document.visibilityState !== 'hidden' && [initiator, document.body].includes(document.activeElement)) {
+      const target = [transferPreview, transferInput].find(candidate => candidate?.isConnected && mountedRoot?.contains?.(candidate) && !candidate.disabled && !candidate.closest?.('[hidden], [inert]') && candidate.getClientRects?.().length);
+      target?.focus?.({ preventScroll: true });
+    }
     return true;
   }
 

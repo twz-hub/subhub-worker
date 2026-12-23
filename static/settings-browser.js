@@ -1995,15 +1995,18 @@
       return false;
     }
     function render(message = '', selectedName = list.value) {
+      const focused = document.activeElement;
       const query = search.value.trim().toLocaleLowerCase();
       const groups = [...new Set(rows.map(row => row.group).filter(Boolean))].sort((left, right) => left.localeCompare(right));
       const currentGroup = group.value;
       group.replaceChildren(settingsOption('', '全部分组'), ...groups.map(value => settingsOption(value, value)));
       group.value = groups.includes(currentGroup) ? currentGroup : '';
+      group.disabled = !store.available || !groups.length;
       const matching = rows.filter(row => (!group.value || row.group === group.value) &&
         (!query || `${row.name} ${row.group}`.toLocaleLowerCase().includes(query)));
       list.replaceChildren(settingsOption('', '选择模板'), ...matching.map(row => settingsOption(row.name, `${row.name}${row.group ? ` · ${row.group}` : ''}`)));
       list.value = matching.some(row => row.name === selectedName) ? selectedName : '';
+      list.disabled = !store.available || !matching.length;
       const chosen = selected();
       legend.textContent = `分享模板库 · ${rows.length}/${chartTemplateLimit}`;
       save.disabled = !store.available || !validChartStyle(read()) || rows.length >= chartTemplateLimit;
@@ -2013,6 +2016,11 @@
       remove.textContent = removing ? '再次确认删除所选模板' : '删除所选模板';
       status.textContent = message || (rows.length ? `显示 ${matching.length}/${rows.length} 个模板。仅保存分享码与名称、分组。` :
         store.available ? '本机模板库为空，修改当前样式后可保存。' : '无法读取本机模板库；保留原数据，不允许覆盖。');
+      const active = document.activeElement;
+      if ((focused === group && group.disabled || focused === list && list.disabled) && ready() && library.open &&
+          document.hidden !== true && document.visibilityState !== 'hidden' && search.isConnected !== false && search.getClientRects?.().length !== 0 &&
+          !library.closest('[hidden], [inert], [aria-hidden="true"]') &&
+          (!active || active === focused || active === document.body || active === document.documentElement || active.isConnected === false)) search.focus();
     }
     function changed() {
       removing = undefined;
@@ -2101,7 +2109,7 @@
       name.value = category.value = '';
       cancelRemoval();
       render(`已删除“${entry.name}”。已发出的分享码不受影响。`);
-      list.focus();
+      (list.disabled ? name : list).focus();
     });
     function sync() {
       rows = store.read();

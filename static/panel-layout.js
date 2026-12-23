@@ -237,12 +237,12 @@
     const selected = library.filter(item => librarySelected.has(item.id));
     if (!selected.length) { setStatus(text('请先选择要删除的方案。', 'Select layouts to delete first.')); return; }
     const signature = selected.map(item => item.id).sort().join('|');
-    if (deleteArmed !== signature) { deleteArmed = signature; setStatus(text(`再次确认删除 ${selected.length} 个方案：`, `Confirm deletion of ${selected.length} layouts: `) + selected.map(item => item.name).join('、')); render('library-delete'); return; }
+    if (deleteArmed !== signature) { deleteArmed = signature; setStatus(text(`再次确认删除 ${selected.length} 个方案：`, `Confirm deletion of ${selected.length} layouts: `) + selected.map(item => item.name).join('、')); render(); return; }
     const removed = new Set(selected.map(item => item.id)), next = library.filter(item => !removed.has(item.id));
     deleteArmed = false;
     if (!saveLibrary(next)) setStatus(text('浏览器无法保存删除结果，原方案未改动。', 'Could not save the deletion. Existing layouts are unchanged.'));
     else { library = next; librarySelected.clear(); for (const id of removed) { drafts.delete('library-edit-name:' + id); drafts.delete('library-edit-tags:' + id); } setStatus(text(`已删除 ${selected.length} 个方案。`, `Deleted ${selected.length} layouts.`)); }
-    render('library-delete');
+    render();
   }
   function setStatus(message) { announcement = message; if (status && status.textContent !== message) status.textContent = message; }
   function focusedControl() {
@@ -336,7 +336,9 @@
     }
     if (!matches.length) { const empty = create('p', library.length ? text('没有匹配的方案。', 'No layouts match these filters.') : text('还没有保存方案。', 'No saved layouts yet.')); empty.className = 'panel-layout-library-empty'; list.appendChild(empty); }
     panel.appendChild(list); group.appendChild(panel);
-    return focusId?.startsWith('library') ? findFocus(panel, focusId) : null;
+    if (!focusId?.startsWith('library')) return null;
+    const focusTarget = findFocus(panel, focusId);
+    return focusId === 'library-delete' && focusTarget?.disabled ? findFocus(panel, 'library-name') || findFocus(panel, 'library-search') : focusTarget;
   }
   function renderHistory(group, valid, focusId) {
     const panel = create('section'); panel.className = 'panel-layout-history'; panel.setAttribute('aria-label', text('布局撤销历史', 'Layout history')); panel.appendChild(create('h4', text('布局撤销历史', 'Layout history')));

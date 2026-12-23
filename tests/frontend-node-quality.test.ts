@@ -26,7 +26,7 @@ function inventory() {
   ];
 }
 
-const sorting = section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗');
+const sorting = section('let sortedNodeCache =', 'let detailNodeId = null;');
 const nodeTest = section('async function requestNodeTest(', 'async function runTestAll() {');
 
 test('quality badges expose the displayed score to assistive technology and distinguish zero from unrated', () => {
@@ -86,7 +86,7 @@ test('quality filters and ordering refresh cached scores after evidence ages', (
       return now < 61000 ? { grade: 'excellent', score: 100 } : { grade: 'good', score: 80 };
     } },
   };
-  const api = runInNewContext(section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') +
+  const api = runInNewContext(section('let sortedNodeCache =', 'let detailNodeId = null;') +
     ';({ sortedNodes, nodeQuality })', context) as { sortedNodes: () => any[]; nodeQuality: (item: unknown) => { score: number } };
 
   assert.deepEqual(Array.from(api.sortedNodes()), [node]);

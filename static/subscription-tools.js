@@ -136,6 +136,19 @@
     forget.disabled = !allowed || !!active || !generated;
   }
 
+  function restoreDisabledFocus(origin, owner, destination) {
+    if (!origin || origin === document.body || origin === document.documentElement) return;
+    const focused = document.activeElement;
+    const lost = focused === document.body || focused === document.documentElement || focused?.isConnected === false ||
+      focused === origin && (origin.disabled || origin.hidden);
+    if (!lost || !sameSession(owner.session, currentSession()) || panel.isConnected === false || panel.hidden ||
+        panel.closest?.('[hidden], [inert], [aria-hidden="true"]') || panel.getClientRects?.().length === 0 ||
+        !destination || destination.isConnected === false || destination.disabled || destination.hidden ||
+        destination.closest?.('[hidden], [inert], [aria-hidden="true"]') || destination.getClientRects?.().length === 0 ||
+        document.hidden || document.visibilityState === 'hidden') return;
+    destination.focus?.({ preventScroll: true });
+  }
+
   function clearGenerated() {
     generated = null;
     copying = null;
@@ -252,7 +265,7 @@
   }
 
   async function loadSources() {
-    const retryHadFocus = typeof document !== 'undefined' && document.activeElement === retry;
+    const focusOrigin = typeof document === 'undefined' ? null : document.activeElement;
     const owner = begin();
     if (!owner) return;
     status.textContent = '正在读取订阅来源…';
@@ -304,12 +317,14 @@
       retryAction = loadSources;
       retry.hidden = false;
     } finally {
-      const restoreRetryFocus = retryHadFocus && ownsRequest(owner);
+      const restoreFocus = !!focusOrigin && ownsRequest(owner);
       finish(owner);
-      if (restoreRetryFocus && sameSession(owner.session, currentSession()) && !panel.hidden && retry.hidden &&
-          (document.activeElement === retry || document.activeElement === document.body)) {
-        [source, target, refresh].find(control => !control.disabled && !control.hidden)?.focus?.({ preventScroll: true });
-      } else if (restoreRetryFocus && !retry.hidden && document.activeElement === document.body && panel.hidden === false) retry.focus?.({ preventScroll: true });
+      if (restoreFocus) {
+        const destination = retry.hidden
+          ? focusOrigin === retry ? [source, target, refresh].find(control => !control.disabled && !control.hidden) || focusOrigin : focusOrigin
+          : retry;
+        restoreDisabledFocus(focusOrigin, owner, destination);
+      }
     }
   }
 
@@ -340,6 +355,7 @@
       return;
     }
     const owner = generated;
+    const transferFocus = document.activeElement === copy;
     copying = owner;
     copy.disabled = true;
     copy.setAttribute('aria-busy', 'true');
@@ -360,11 +376,12 @@
         copy.setAttribute('aria-busy', 'false');
         copy.textContent = '复制刚生成配置';
         controls();
+        if (transferFocus) restoreDisabledFocus(copy, owner, generated === owner ? copy : download);
       }
     }
   });
   download.addEventListener('click', async () => {
-    const retryHadFocus = typeof document !== 'undefined' && document.activeElement === retry;
+    const focusOrigin = typeof document === 'undefined' ? null : document.activeElement;
     if (!synchronize()) return;
     const current = selected();
     if (!canExport(current) || !['clash', 'singbox', 'base64'].includes(target.value)) return;
@@ -423,11 +440,10 @@
         retry.hidden = false;
       }
     } finally {
+      const restoreFocus = !!focusOrigin && ownsRequest(owner);
       finish(owner);
-      if (retryHadFocus && sameSession(owner.session, currentSession()) && !panel.hidden &&
-          (document.activeElement === retry || document.activeElement === document.body)) {
-        (retry.hidden ? download : retry).focus?.({ preventScroll: true });
-      }
+      if (restoreFocus) restoreDisabledFocus(focusOrigin, owner,
+        retry.hidden ? focusOrigin === retry ? download : focusOrigin : retry);
     }
   });
 
