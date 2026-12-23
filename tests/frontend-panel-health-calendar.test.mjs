@@ -101,13 +101,25 @@ test('node refresh restores a focused date or falls back to the panel heading wh
   let nodes = [{ history: [entry(new Date(Date.now() - 1000).toISOString(), 1)] }];
   api.bind({ getNodes: () => nodes, authorized: () => true, epoch: () => 1 });
   const root = api.mount(new Element('main', document));
-  const button = descendants(root).find(element => element.tag === 'button');
-  button.focus(); api.update();
-  const refreshed = descendants(root).find(element => element.tag === 'button');
-  assert.notEqual(refreshed, button);
+  const buttons = descendants(root).filter(element => element.tag === 'button');
+  buttons[0].focus();
+  buttons[0].events.keydown({ key: 'ArrowRight', preventDefault() {} });
+  assert.equal(document.activeElement, buttons[1]);
+  assert.deepEqual(buttons.filter(button => button.tabIndex === 0), [buttons[1]]);
+  api.update();
+  const refreshedButtons = descendants(root).filter(element => element.tag === 'button');
+  const refreshed = refreshedButtons[1];
+  assert.notEqual(refreshed, buttons[1]);
   assert.equal(document.activeElement, refreshed);
+  assert.equal(refreshed.tabIndex, 0);
+  assert.equal(refreshedButtons[0].tabIndex, -1);
+  assert.deepEqual(refreshedButtons.filter(button => button.tabIndex === 0), [refreshed]);
 
-  refreshed.focus(); nodes = []; api.update();
+  const external = new Element('input', document);
+  external.focus(); api.update();
+  assert.equal(document.activeElement, external);
+
+  descendants(root).find(element => element.tag === 'button').focus(); nodes = []; api.update();
   assert.equal(document.activeElement, root.children[0]);
   assert.equal(root.children[0].tabIndex, -1);
 });

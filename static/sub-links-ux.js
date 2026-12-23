@@ -383,7 +383,7 @@
           tokenSelect.appendChild(opt);
         }
         tokenSelect.value = activeToken()?.id || '';
-        tokenSelect.disabled = false;
+        tokenSelect.disabled = currentTokens.length < 2;
       }
     }
 

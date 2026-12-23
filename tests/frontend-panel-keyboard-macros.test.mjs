@@ -39,7 +39,7 @@ test('empty macro libraries disable selection, run and delete while keeping save
   assert.equal(deleteButton.disabled, true);
   assert.match(view.root.children[7].textContent, /尚无已保存宏/);
   save(view);
-  assert.equal(select.disabled, false);
+  assert.equal(select.disabled, true);
   assert.equal(runButton.disabled, false);
   assert.equal(deleteButton.disabled, false);
   deleteButton.focus(); deleteButton.events.click();
@@ -47,6 +47,29 @@ test('empty macro libraries disable selection, run and delete while keeping save
   assert.equal(runButton.disabled, true);
   assert.equal(deleteButton.disabled, true);
   assert.equal(view.document.activeElement, saveButton);
+});
+test('macro selection enables only with multiple choices and recovers after deletion', () => {
+  const view = fixture();
+  const select = view.root.children[5].children[0], [, runButton, deleteButton] = view.root.children[6].children;
+  save(view);
+  assert.equal(select.children.length, 1);
+  assert.equal(select.disabled, true);
+  runButton.events.click();
+  assert.deepEqual(view.calls, ['nodes', 'search']);
+  save(view, '查看订阅', 'subscriptions');
+  assert.equal(select.children.length, 2);
+  assert.equal(select.disabled, false);
+  select.value = '1';
+  runButton.events.click();
+  assert.deepEqual(view.calls, ['nodes', 'search', 'subscriptions']);
+  deleteButton.events.click();
+  assert.equal(select.children.length, 1);
+  assert.equal(select.disabled, true);
+  assert.equal(runButton.disabled, false);
+  assert.equal(deleteButton.disabled, false);
+  save(view, '查看设置', 'settings');
+  assert.equal(select.children.length, 2);
+  assert.equal(select.disabled, false);
 });
 test('strict macro schema accepts only bounded fixed navigation and no injected commands', () => {
   const view = fixture();

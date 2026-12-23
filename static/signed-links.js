@@ -147,7 +147,7 @@
     for (const [index, token] of tokens().entries()) { const option = create('option', (typeof token.remark === 'string' && token.remark ? token.remark.slice(0, 80) : text('密钥 ', 'Key ') + (index + 1))); option.value = token.id; picker.appendChild(option); }
     if (tokens().some(item => item.id === selected)) picker.value = selected;
     else picker.value = tokens()[0]?.id || '';
-    picker.disabled = !tokens().length;
+    picker.disabled = tokens().length < 2;
     generate.disabled = pending || !tokens().length || records.length >= 20;
     renderRecords();
   }

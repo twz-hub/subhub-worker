@@ -24,6 +24,7 @@ function fixture() {
     remove() {}
   }
   let admin = true, epoch = 1, copy = async () => true;
+  let tokens = [{ id: 'key-one', token, remark: '<phone>' }];
   const now = Date.now(), requests = [], timers = new Map();
   const response = { target: 'clash', nonce, expiresAt: Math.floor(now / 1000) * 1000 + 3600000,
     urlPath: '/sub/' + token + '?target=clash&sv=1&exp=' + (Math.floor(now / 1000) + 3600) + '&nonce=' + nonce + '&sig=' + 'c'.repeat(64) };
@@ -33,12 +34,13 @@ function fixture() {
   const document = { body: new Element('body'), createElement: tag => { const element = new Element(tag); element.document = document; return element; } };
   runInNewContext(source, { window, URL, location: { origin: 'https://panel.invalid' }, document, localStorage: { setItem: forbidden, getItem: forbidden }, fetch: forbidden });
   const api = window.SubHubSignedLinks;
-  api.bind({ authorized: () => admin, epoch: () => epoch, getTokens: () => [{ id: 'key-one', token, remark: '<phone>' }],
+  api.bind({ authorized: () => admin, epoch: () => epoch, getTokens: () => tokens,
     post: (path, body) => { requests.push({ path, body }); return handler(path, body); }, copyText: value => copy(value) });
   const root = api.mount(new Element('main'));
   const all = node => [node, ...node.children.flatMap(all)];
   return { api, root, requests, response, timers, all, document, controls: root.children[2], feedback: root.children[3],
     generate: () => root.children[2].children[3].events.click(),
+    setTokens(value) { tokens = value; api.update(); },
     setHandler(value) { handler = value; }, setCopy(value) { copy = value; }, logout() { admin = false; epoch++; api.clear(); }, login() { admin = true; epoch++; api.update(); } };
 }
 
@@ -63,6 +65,40 @@ test('response validation prevents arbitrary paths, origins, format changes and 
   for (const patch of [{ urlPath: 'https://evil.invalid/sub/' + token }, { urlPath: view.response.urlPath + '&secret=1' }, { nonce: 'bad' }, { expiresAt: Date.now() - 1 }, { target: 'singbox' }, { urlPath: view.response.urlPath + '#secret' }]) {
     assert.equal(view.api.normalize({ ...view.response, ...patch }, token, 'clash'), null);
   }
+});
+
+test('token picker disables a single effective key but restores choices without blocking issuance', async () => {
+  const view = fixture();
+  const picker = view.controls.children[0].children[1];
+  assert.equal(picker.children.length, 1);
+  assert.equal(picker.disabled, true);
+  assert.equal(view.controls.children[3].disabled, false);
+  await view.generate();
+  assert.equal(view.requests[0].body.token, token);
+
+  const second = { id: 'key-two', token: 'sk-' + 'd'.repeat(32), remark: 'Tablet' };
+  const first = { id: 'key-one', token, remark: '<phone>' };
+  view.setTokens([first, second]);
+  assert.equal(picker.disabled, false);
+  picker.value = second.id;
+  view.api.update();
+  assert.equal(picker.value, second.id);
+  view.setTokens([second, { id: 'invalid', token: 'invalid' }]);
+  assert.equal(picker.disabled, true);
+  assert.equal(picker.value, second.id);
+  view.setTokens([first]);
+  assert.equal(picker.value, first.id);
+  assert.equal(picker.disabled, true);
+  view.setTokens([]);
+  assert.equal(picker.disabled, true);
+  assert.equal(view.controls.children[3].disabled, true);
+  view.setTokens([first, second]);
+  assert.equal(picker.disabled, false);
+  assert.equal(view.controls.children[3].disabled, false);
+  view.logout();
+  view.api.update();
+  assert.equal(view.root.hidden, true);
+  assert.equal(picker.children.length, 0);
 });
 
 test('copy false reports recovery and revoke clears URL without claiming key revocation', async () => {

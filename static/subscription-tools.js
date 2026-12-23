@@ -304,10 +304,12 @@
       retryAction = loadSources;
       retry.hidden = false;
     } finally {
+      const restoreRetryFocus = retryHadFocus && ownsRequest(owner);
       finish(owner);
-      if (retryHadFocus && sameSession(owner.session, currentSession()) && !panel.hidden && retry.hidden &&
-          (document.activeElement === retry || document.activeElement === document.body)) source.focus?.({ preventScroll: true });
-      else if (retryHadFocus && !retry.hidden && document.activeElement === document.body && panel.hidden === false) retry.focus?.({ preventScroll: true });
+      if (restoreRetryFocus && sameSession(owner.session, currentSession()) && !panel.hidden && retry.hidden &&
+          (document.activeElement === retry || document.activeElement === document.body)) {
+        [source, target, refresh].find(control => !control.disabled && !control.hidden)?.focus?.({ preventScroll: true });
+      } else if (restoreRetryFocus && !retry.hidden && document.activeElement === document.body && panel.hidden === false) retry.focus?.({ preventScroll: true });
     }
   }
 

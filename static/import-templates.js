@@ -243,6 +243,7 @@
       new Option(`前 ${index + 1} 版 · ${new Date(row.time).toLocaleString()} 存档`, String(index))));
     controls.VersionPicker.value = entries.length ? '0' : '';
     controls.VersionPicker.hidden = !entries.length;
+    controls.VersionPicker.disabled = entries.length < 2;
     controls.VersionHint.textContent = entries.length ? '当前保存值 → 选中版本。回滚前会存档当前值。' : '修改参数后可保存新版本。';
     compareVersion();
   }
@@ -255,7 +256,7 @@
     if (!persist(next)) return;
     apply();
     controls.Status.textContent = message;
-    controls.VersionPicker.focus();
+    (controls.VersionPicker.disabled ? controls.VersionRollback : controls.VersionPicker).focus();
   }
 
   function saveVersion() {
@@ -1174,7 +1175,7 @@
       return new Option(`${index + 1} · ${capturedAt.slice(0, 19).replace('T', ' ')} · ${windowLabel} · ${data.totals.total} 条`, id);
     }));
     picker.value = trendSnapshots[0]?.id || '';
-    picker.disabled = !trendSnapshots.length;
+    picker.disabled = trendSnapshots.length < 2;
     const validIds = new Set(trendSnapshots.map(snapshot => snapshot.id));
     if (!validIds.has(trendCompareBaseId)) trendCompareBaseId = '';
     if (!validIds.has(trendCompareTargetId)) trendCompareTargetId = '';
@@ -2317,11 +2318,12 @@
       if (plan) controls.BatchGroupStart.focus();
       return;
     }
+    const trigger = plan ? controls.BatchGroupConfirm : controls.BatchCopy;
+    const restoreTrigger = plan ? controls.BatchGroupCancel : trigger;
+    const triggerHadFocus = document.activeElement === trigger || document.activeElement === restoreTrigger;
     const operation = beginClipboardOperation();
     if (operation === null) return;
     const request = ++copySequence;
-    const trigger = plan ? controls.BatchGroupConfirm : controls.BatchCopy;
-    const restoreTrigger = plan ? controls.BatchGroupCancel : trigger;
     const restoreFocus = !document.activeElement || document.activeElement === trigger || document.activeElement === restoreTrigger ||
       document.activeElement === document.body || document.activeElement === document.documentElement;
     const output = controls.BatchOutput;
@@ -2333,8 +2335,10 @@
     output.hidden = false;
     refreshDeadlines();
     if (plan) controls.BatchGroupCancel.focus();
+    let copied = false;
     try {
       await navigator.clipboard.writeText(output.value);
+      copied = true;
       if (request === copySequence) controls.BatchResult.textContent = `${scope}已复制 ${codes.length} 个续期新码，按列表顺序每行一个。请分别发送给接收方。`;
     } catch {
       if (request !== copySequence) return;
@@ -2342,6 +2346,9 @@
       restoreClipboardFocus(restoreTrigger, output, restoreFocus);
     } finally {
       finishClipboardOperation(operation);
+      restoreClipboardFocus(restoreTrigger, restoreTrigger, copied && request === copySequence && triggerHadFocus &&
+        !controls.root.hidden && controls.root.open && !controls.BatchRenewal.hidden && controls.BatchRenewal.open &&
+        !restoreTrigger.disabled && !restoreTrigger.hidden);
     }
   }
 
@@ -2367,19 +2374,22 @@
       controls.Status.textContent = '无法生成分享码，请检查模板、有效期与备注。备注最多 80 字，不得含链接、密钥或特殊控制字符。';
       return;
     }
+    const trigger = renewed ? controls.RenewCopy : controls.ShareExport;
+    const triggerHadFocus = document.activeElement === trigger;
     const operation = beginClipboardOperation();
     if (operation === null) return;
     generatedShare = { template: row, expiresAt, note };
     rememberTimedShare(generatedShare);
     const request = ++copySequence;
-    const trigger = renewed ? controls.RenewCopy : controls.ShareExport;
     const restoreFocus = !document.activeElement || document.activeElement === trigger ||
       document.activeElement === document.body || document.activeElement === document.documentElement;
     controls.ShareOutput.value = code;
     controls.ShareGenerated.hidden = false;
     refreshDeadlines();
+    let copied = false;
     try {
       await navigator.clipboard.writeText(code);
+      copied = true;
       if (request === copySequence) controls.Status.textContent = `已复制「${row.name}」的${renewed ? '续期新码' : '分享码'} · ${controls.ShareDeadline.textContent}。` +
         (renewed ? '请将新码发给接收方，原码不变。' : '不含草稿和历史版本。');
     } catch {
@@ -2388,6 +2398,8 @@
       restoreClipboardFocus(trigger, controls.ShareOutput, restoreFocus);
     } finally {
       finishClipboardOperation(operation);
+      restoreClipboardFocus(trigger, trigger, copied && request === copySequence && triggerHadFocus &&
+        !controls.root.hidden && controls.root.open && !controls.ShareGenerated.hidden && !trigger.disabled && !trigger.hidden);
     }
   }
 

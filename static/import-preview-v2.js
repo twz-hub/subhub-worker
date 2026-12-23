@@ -396,7 +396,7 @@
         }
         const select = choice(label(`处理第 ${sourceLines[index] + 1} 行 · `, `Action for line ${sourceLines[index] + 1} · `) + item.name,
           targets.has(index) && label(`用此名称覆盖本批第 ${sourceLines[firstIndex] + 1} 行`, `Replace the name on line ${sourceLines[firstIndex] + 1}`));
-        if (first !== null) select.setAttribute('aria-describedby', row.children.find(child => child.className === 'import-preview-v2-diff').id);
+        if (first !== null) select.setAttribute('aria-describedby', Array.from(row.children).find(child => child.className === 'import-preview-v2-diff').id);
         select.value = choices.get(index) || 'keep';
         select.disabled = busy;
         visible.set(index, select);

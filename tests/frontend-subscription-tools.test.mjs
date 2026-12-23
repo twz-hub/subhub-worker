@@ -29,6 +29,11 @@ function fixture({ bind = true } = {}) {
   let document;
   class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.handlers = new Map(); this._value = ''; this.textContent = ''; this.disabled = false; this.hidden = false; }
+    get disabled() { return this._disabled; }
+    set disabled(value) {
+      this._disabled = value;
+      if (value && document?.activeElement === this) document.activeElement = document.body;
+    }
     get value() { return this._value; }
     set value(value) { this._value = value; }
     append(...children) {
@@ -40,7 +45,7 @@ function fixture({ bind = true } = {}) {
       if (this.tag === 'select') this._value = children[0]?.value || '';
     }
     setAttribute(name, value) { this[name] = value; }
-    focus() { document.activeElement = this; }
+    focus() { if (!this.disabled && !this.hidden) document.activeElement = this; }
     addEventListener(type, callback) { this.handlers.set(type, callback); }
     click() {
       if (this.tag === 'a') downloads.push({ href: this.href, name: this.download });
@@ -265,7 +270,9 @@ test('successful manual retries move focus away from controls that become hidden
   view.requests.at(-1).resolve(sourceResponse());
   await retriedLoad;
   assert.equal(view.retry.hidden, true);
-  assert.equal(view.document.activeElement, view.source);
+  assert.equal(view.source.disabled, true);
+  assert.equal(view.target.disabled, false);
+  assert.equal(view.document.activeElement, view.target);
 
   const failedExport = view.download.click();
   view.requests.at(-1).resolve({ ok: false, status: 500, json: async () => ({ error: '格式生成失败' }) });
@@ -276,6 +283,63 @@ test('successful manual retries move focus away from controls that become hidden
   await retriedExport;
   assert.equal(view.retry.hidden, true);
   assert.equal(view.document.activeElement, view.download);
+});
+
+test('successful source retries restore enabled pickers for multiple or empty sources', async () => {
+  for (const sources of [[], [
+    { id: 'source-a', name: 'Source A', node_count: 2 },
+    { id: 'source-b', name: 'Source B', node_count: 3 },
+  ]]) {
+    const view = fixture();
+    const failedLoad = view.tools.refresh();
+    view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: '暂时无法连接' }) });
+    await failedLoad;
+    view.retry.focus();
+    const retrying = view.retry.click();
+    assert.equal(view.source.disabled, true);
+    assert.equal(view.target.disabled, true);
+    assert.equal(view.refresh.disabled, true);
+    view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources }) });
+    await retrying;
+    assert.equal(view.retry.hidden, true);
+    assert.equal(view.source.disabled, sources.length === 0);
+    assert.equal(view.target.disabled, false);
+    assert.equal(view.refresh.disabled, false);
+    assert.equal(view.document.activeElement, sources.length ? view.source : view.target);
+  }
+});
+
+test('source retry completion does not steal focus after the user moves or the request is superseded', async () => {
+  for (const action of ['move-focus', 'close', 'close-reopen', 'switch-account']) {
+    const view = fixture();
+    const failedLoad = view.tools.refresh();
+    view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: '暂时无法连接' }) });
+    await failedLoad;
+    view.retry.focus();
+    const retrying = view.retry.click();
+    const request = view.requests.at(-1);
+    const other = view.document.createElement('button');
+    if (action === 'move-focus') other.focus();
+    else if (action === 'switch-account') view.setSession({ epoch: 2, id: 'admin-b', admin: true });
+    else {
+      view.page.hidden = true;
+      view.observer();
+      if (action === 'close-reopen') {
+        view.page.hidden = false;
+        view.observer();
+        view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources: [
+          { id: 'current', name: 'Current', node_count: 2 },
+          { id: 'other', name: 'Other', node_count: 1 },
+        ] }) });
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+    const focused = view.document.activeElement;
+    request.resolve(sourceResponse('Stale', 'stale'));
+    await retrying;
+    assert.equal(view.document.activeElement, focused, action);
+    if (action === 'close-reopen') assert.equal(view.source.value, 'current');
+  }
 });
 
 test('failed source refresh keeps stale inventory warnings and a retry across option changes', async () => {

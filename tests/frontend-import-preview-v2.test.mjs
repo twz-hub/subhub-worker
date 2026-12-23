@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/import-preview-v2.js', import.meta.url), 'utf8');
 class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.disabled = false; this.inert = false; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
-function createApi() { const document = { activeElement: null, createElement: tag => new Element(tag, document) }; const window = {}; const blobs = [], revoked = []; const context = { document, window, Blob, URL: { createObjectURL: blob => { blobs.push(blob); return `blob:conflict-${blobs.length}`; }, revokeObjectURL: url => revoked.push(url) }, setTimeout: callback => callback(), globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; context.globalThis.Blob = Blob; context.globalThis.URL = context.URL; context.globalThis.setTimeout = context.setTimeout; runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document, blobs, revoked, window }; }
+function createApi(ElementType = Element) { const document = { activeElement: null, createElement: tag => new ElementType(tag, document) }; const window = {}; const blobs = [], revoked = []; const context = { document, window, Blob, URL: { createObjectURL: blob => { blobs.push(blob); return `blob:conflict-${blobs.length}`; }, revokeObjectURL: url => revoked.push(url) }, setTimeout: callback => callback(), globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; context.globalThis.Blob = Blob; context.globalThis.URL = context.URL; context.globalThis.setTimeout = context.setTimeout; runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document, blobs, revoked, window }; }
 const flatten = node => node.textContent;
 const descendant = (node, predicate) => predicate(node) ? node : node.children?.map(child => descendant(child, predicate)).find(Boolean);
 const metric = (section, text) => descendant(section, node => node.className === 'import-preview-conflict-statistics')
@@ -15,6 +15,43 @@ const duplicatePreview = (duplicates, overrides = {}) => ({
 });
 const selectOption = (select, value) => { select.value = value; select.events.change(); };
 const sectionControl = (section, zh, en) => section.children.find(child => child.tagName === 'button' && (child.textContent.includes(zh) || child.textContent.includes(en)));
+
+test('duplicate name diffs render with browser-like HTMLCollection children', () => {
+  class CollectionElement extends Element {
+    set children(value) { this._children = value; }
+    get children() {
+      const owner = this;
+      return new Proxy({
+        item(index) { return owner._children[index] || null; },
+        [Symbol.iterator]() { return owner._children[Symbol.iterator](); },
+      }, {
+        get(target, key) {
+          if (key === 'length') return owner._children.length;
+          if (typeof key === 'string' && /^\d+$/.test(key)) return owner._children[Number(key)];
+          return Reflect.get(target, key);
+        },
+      });
+    }
+    set textContent(value) { this._text = String(value); this._children = []; }
+    get textContent() { return this._text + this._children.map(child => child.textContent).join(' '); }
+    appendChild(item) { this._children.push(item); return item; }
+  }
+  const { api, document } = createApi(CollectionElement);
+  const parent = document.createElement('main');
+  assert.equal(parent.children.find, undefined);
+  assert.equal(parent.children.map, undefined);
+  assert.equal(parent.children.forEach, undefined);
+  const payload = { mode: 'text', value: 'ss://private#Original\nss://private#Replacement' };
+  const view = api.render(parent, duplicatePreview([false, true]), {}, payload);
+  const row = view.list.children.item(1);
+  const diff = Array.from(row.children).find(child => child.className === 'import-preview-v2-diff');
+  const select = Array.from(row.children).find(child => child.tagName === 'select');
+  assert.equal(select.attributes['aria-describedby'], diff.id);
+  assert.equal(diff.children.item(0).textContent, '本批第 1 行新增名称：Item-0');
+  assert.equal(diff.children.item(1).textContent, '第 2 行重复项拟用名称：Item-1');
+  selectOption(select, 'overwrite');
+  assert.equal(view.resolve(payload.value), 'ss://private#Replacement');
+});
 
 test('conflict choices follow original line numbers across filters and bulk changes affect visible duplicates only', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);

@@ -86,7 +86,7 @@ class Element {
     if (!event.cancelBubble && this.parentNode) this.parentNode.dispatch(name, event);
   }
 
-  focus(options) { this.ownerDocument.activeElement = this; this.focusOptions = options; }
+  focus(options) { if (!this.disabled) { this.ownerDocument.activeElement = this; this.focusOptions = options; } }
 
   select() { this.selected = true; }
 
@@ -3442,6 +3442,28 @@ function alertPresets(view) {
   };
 }
 
+test('field preset selection disables a sole choice without blocking apply, delete or later choices', () => {
+  const view = auditFixture({ storage: auditStorage() });
+  const controls = alertPresets(view);
+  assert.equal(controls.select.disabled, true);
+  controls.add('唯一预设');
+  assert.equal(controls.select.children.length, 1);
+  assert.equal(controls.select.disabled, true);
+  assert.equal(controls.apply.disabled, false);
+  assert.equal(controls.remove.disabled, false);
+  assert.equal(view.document.activeElement, controls.apply);
+  controls.add('第二预设');
+  assert.equal(controls.select.disabled, false);
+  assert.equal(view.document.activeElement, controls.select);
+  controls.remove.dispatch('click');
+  controls.remove.dispatch('click');
+  assert.equal(controls.select.children.length, 1);
+  assert.equal(controls.select.disabled, true);
+  assert.equal(view.document.activeElement, controls.apply);
+  controls.add('再次新增');
+  assert.equal(controls.select.disabled, false);
+});
+
 test('named field presets preview and apply reusable selections without changing the default template or exporting names', async () => {
   const storage = auditStorage();
   const key = 'subhub.settings-alert-presets.v1.admin%20one';
@@ -3656,6 +3678,35 @@ function sharedLibrary(view) {
     collectCode(text) { shared.paste(`subhub-alert-fields.v1:${text}`); collect.dispatch('click'); },
   };
 }
+
+test('collected field selectors disable a sole match and recover after additions or filter changes', () => {
+  const view = auditFixture({ storage: auditStorage() });
+  const library = sharedLibrary(view);
+  assert.equal(library.saved.disabled, true);
+  library.collectCode('period|');
+  assert.equal(library.saved.children.length, 1);
+  assert.equal(library.saved.disabled, true);
+  assert.equal(library.previewSaved.disabled, false);
+  assert.equal(library.copySaved.disabled, false);
+  assert.equal(library.forget.disabled, false);
+  assert.equal(view.document.activeElement, library.previewSaved);
+  library.collectCode('records|');
+  assert.equal(library.saved.children.length, 2);
+  assert.equal(library.saved.disabled, false);
+  assert.equal(view.document.activeElement, library.saved);
+  library.source('generated');
+  assert.equal(library.saved.children.length, 0);
+  assert.equal(library.saved.disabled, true);
+  library.source('received');
+  assert.equal(library.saved.disabled, false);
+  library.forget.dispatch('click');
+  library.forget.dispatch('click');
+  assert.equal(library.saved.children.length, 1);
+  assert.equal(library.saved.disabled, true);
+  assert.equal(library.previewSaved.disabled, false);
+  library.collectCode('alerts|');
+  assert.equal(library.saved.disabled, false);
+});
 
 function libraryBatch(view) {
   const library = sharedLibrary(view);
@@ -4250,7 +4301,8 @@ test('collected presets keep their local group on duplicate collection and never
   library.group('none');
   library.moveTo('new', '  <夜班>  ');
   assert.equal(library.groups.value, 'group:<夜班>');
-  assert.equal(view.document.activeElement, library.saved);
+  assert.equal(library.saved.disabled, true);
+  assert.equal(view.document.activeElement, library.previewSaved);
   assert.equal(library.saved.querySelector('option').children.length, 0);
   assert.deepEqual(JSON.parse(storage.getItem(key)), [{ ...legacy, group: '<夜班>' }]);
   view.advance(600);
@@ -4377,7 +4429,7 @@ test('the share library only stores explicitly collected canonical fields and se
   assert.equal(storage.getItem(key), null);
   assert.equal(library.collect.disabled, false);
   library.collect.dispatch('click');
-  assert.equal(view.document.activeElement, library.saved);
+  assert.equal(view.document.activeElement, library.previewSaved);
   assert.equal(library.saved.children.length, 1);
   assert.match(library.saved.textContent, /本机生成/);
   assert.match(library.shelf.querySelector('#settingsShareLibraryColumns').textContent, /period, records, delta_alerts/);

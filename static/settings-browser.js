@@ -3772,7 +3772,7 @@
         const message = `已将 ${changes.length} 项收录预设移至${groupLabel(moved)}，跳过 ${checked.length - changes.length} 项。`;
         if (commit(next, message, { moved })) {
           history.add(group, source, changes, checked.length - changes.length);
-          select.focus();
+          focusSelection();
         } else {
           invalidate('移动未写入，已保留勾选，请重新预览后重试。');
           previewMove.focus();
@@ -3823,6 +3823,9 @@
       destination.value = item ? groupKey(item) : 'none';
       updateMove();
     }
+    function focusSelection() {
+      [select, preview, filter].find(control => !control.disabled && !control.hidden)?.focus();
+    }
     function render(message = '', preferred = '', scope = groupFilter.value) {
       cancelRemoval(message);
       const criteria = libraryFilterState();
@@ -3846,7 +3849,7 @@
         `${groupLabel(item)} · ${sources.get(item.source)} · ${new Date(item.time).toLocaleString()} · ${item.fields.length} 周期列 / ${item.delta.length} 差值列`)));
       const chosen = rows.find(item => identity(item) === preferred) || rows[0];
       select.value = chosen ? identity(chosen) : '';
-      select.disabled = !rows.length;
+      select.disabled = rows.length < 2;
       clear.disabled = !items.length;
       showSelection();
       batch.render(rows, groups);
@@ -3890,7 +3893,7 @@
       if (remaining.length >= limit) return cancelRemoval(`已满 ${limit} 项，请先移除不需要的分享码。`);
       const message = previous ? '相同来源和字段已收录，已更新收录时间，分组不变。' : '已收录分享码。';
       const next = [{ ...(previous || candidate), time: Date.now() }, ...remaining];
-      if (commit(next, message, { showAll: true })) select.focus();
+      if (commit(next, message, { showAll: true })) focusSelection();
     });
     filter.addEventListener('change', () => render());
     groupFilter.addEventListener('change', () => render());
@@ -3923,7 +3926,7 @@
       const moved = shareInGroup(item, group);
       if (moved.group === item.group) return;
       const next = items.map(row => row === item ? moved : row);
-      if (commit(next, `已从${groupLabel(item)}移至${groupLabel(moved)}，收录时间不变。`, { moved })) select.focus();
+      if (commit(next, `已从${groupLabel(item)}移至${groupLabel(moved)}，收录时间不变。`, { moved })) focusSelection();
     });
     preview.addEventListener('click', () => {
       const item = selected();
@@ -4152,7 +4155,7 @@
       title.textContent = `我的字段预设 · ${items.length}/${limit}`;
       name.value = '';
       name.disabled = save.disabled = !store?.available;
-      select.disabled = !items.length;
+      select.disabled = items.length < 2;
       select.replaceChildren(...items.map(item => settingsOption(item.name, item.name)));
       select.value = preferred || items[0]?.name || '';
       showSelection();
@@ -4179,7 +4182,7 @@
       if (!store.write(next.length ? next : null)) return reset('无法写入预设，请检查本机存储或其他标签页的修改。');
       items = next;
       render(preferred, message);
-      (items.length ? select : name).focus();
+      (select.disabled ? (items.length ? apply : name) : select).focus();
     }
     function confirmAction(action, item, button, text) {
       const signature = JSON.stringify([action, item]);

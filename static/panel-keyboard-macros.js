@@ -57,7 +57,7 @@
       const empty = create('option', text('暂无已保存的宏', 'No saved macros'));
       empty.value = ''; empty.disabled = true; selector.appendChild(empty); selector.value = '';
     }
-    selector.disabled = !macros.length;
+    selector.disabled = macros.length < 2;
     runButton.disabled = deleteButton.disabled = !macros.length;
     feedback.textContent = !macros.length ? text('尚无已保存宏；先输入名称和步骤并保存。', 'No saved macros yet. Enter a name and steps, then save one.')
       : persisted ? text('宏仅在本浏览器保存，最多 3 个，每个最多 5 步。', 'Macros are saved only in this browser: up to 3 macros with 5 steps each.') : text('浏览器无法保存，本页仍可使用；刷新后可能丢失。', 'Browser storage is unavailable. Macros work in this page but may be lost after refresh.');

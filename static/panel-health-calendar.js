@@ -60,6 +60,9 @@
       if (candidate?.getAttribute?.('data-panel-focus-key') === key) target = candidate;
       else pending.push(...(candidate?.children || []));
     }
+    if (target && key.startsWith('day:')) {
+      for (const sibling of target.parentNode?.children || []) sibling.tabIndex = sibling === target ? 0 : -1;
+    }
     (target || heading)?.focus?.({ preventScroll: true });
   }
   function update() {
