@@ -685,6 +685,8 @@
   .settings-group > h3 button { min-height: 44px; }
   .settings-decision-preview summary, .settings-share-batch summary,
   .settings-alert-template summary { min-height: 44px; }
+  .settings-alert-bars { grid-auto-columns: minmax(44px, 1fr); max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; }
+  .settings-alert-bars button { min-width: 44px; min-height: 44px; }
 }
 .settings-alert-metrics {
   display: grid;

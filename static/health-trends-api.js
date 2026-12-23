@@ -401,10 +401,20 @@
       updateLabels?.();
       if (displayed) {
         const expanded = content.querySelector('details')?.open;
-        const focusIndex = Array.from(content.querySelectorAll('circle, summary')).indexOf(document.activeElement);
+        const active = document.activeElement;
+        const charts = Array.from(content.querySelectorAll('svg'));
+        const focusedChartIndex = charts.findIndex(chart => Array.from(chart.querySelectorAll('circle')).includes(active));
+        const focusedPointIndex = focusedChartIndex < 0 ? -1 : Array.from(charts[focusedChartIndex].querySelectorAll('circle')).indexOf(active);
+        const focusedSummaryIndex = Array.from(content.querySelectorAll('summary')).indexOf(active);
         render(displayed);
         if (expanded) content.querySelector('details').open = true;
-        if (focusIndex >= 0) content.querySelectorAll('circle, summary')[focusIndex]?.focus({ preventScroll: true });
+        if (focusedChartIndex >= 0 && focusedPointIndex >= 0) {
+          const circles = Array.from(content.querySelectorAll('svg')[focusedChartIndex]?.querySelectorAll('circle') || []);
+          circles.forEach((circle, index) => circle.setAttribute('tabindex', String(index === focusedPointIndex ? 0 : -1)));
+          circles[focusedPointIndex]?.focus({ preventScroll: true });
+        } else if (focusedSummaryIndex >= 0) {
+          content.querySelectorAll('summary')[focusedSummaryIndex]?.focus({ preventScroll: true });
+        }
       }
       if (root) root.hidden = !authorized();
     },

@@ -2235,6 +2235,7 @@
     const bars = document.createElement('div');
     bars.className = 'settings-alert-bars';
     bars.setAttribute('role', 'group');
+    bars.tabIndex = 0;
     const summary = document.createElement('p');
     summary.setAttribute('role', 'status');
     const exports = document.createElement('div');
@@ -4607,6 +4608,7 @@
     const chart = document.createElement('div');
     chart.className = 'settings-alert-bars';
     chart.setAttribute('role', 'group');
+    chart.tabIndex = 0;
     const result = document.createElement('p');
     result.setAttribute('role', 'status');
     const reset = document.createElement('button');

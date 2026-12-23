@@ -67,13 +67,59 @@ test('empty or invalid charts hide unusable controls and restore them when evide
   assert.equal(label.hidden, true);
   assert.equal(button.hidden, true);
   assert.match(body.children[2].textContent, /当前没有可导出的图表/);
+  assert.equal(label.children[0].disabled, true);
   charts = [{ svg }]; view.api.update();
   assert.equal(label.hidden, false);
   assert.equal(button.hidden, false);
   assert.equal(button.disabled, false);
+  assert.equal(label.children[0].disabled, true);
+  charts = [{ svg }, { svg, label: '趋势' }]; view.api.update();
+  assert.equal(label.children[0].disabled, false);
   charts = [{ svg: 'invalid' }]; view.api.update();
   assert.equal(label.hidden, true);
   assert.equal(button.hidden, true);
+  assert.equal(label.children[0].disabled, true);
+});
+test('chart selection restores only lost focus to an available target as chart options shrink', () => {
+  const view = fixture(); let charts = [{ svg }, { svg, label: '趋势' }];
+  view.api.bind({ authorized: () => true, epoch: () => 1, getCharts: () => charts });
+  const parent = view.document.createElement('main'), root = view.api.mount(parent);
+  const heading = root.children[0], select = root.children[1].children[0].children[0], button = findButton(root);
+  const outside = view.document.createElement('button');
+  view.document.body = view.document.createElement('body');
+  view.document.documentElement = view.document.createElement('html');
+  root.closest = () => parent.hidden ? parent : null;
+  for (const control of [heading, button, outside]) control.focus = () => {
+    if (!control.disabled) view.document.activeElement = control;
+  };
+  let disabled = select.disabled;
+  Object.defineProperty(select, 'disabled', {
+    get: () => disabled,
+    set(value) {
+      disabled = value;
+      if (value && view.document.activeElement === select) view.document.activeElement = view.document.body;
+    },
+  });
+  view.document.activeElement = select;
+  charts = [{ svg }]; view.api.update();
+  assert.equal(select.disabled, true);
+  assert.equal(button.disabled, false);
+  assert.equal(view.document.activeElement, button);
+  charts = [{ svg }, { svg, label: '趋势' }]; view.api.update();
+  assert.equal(select.disabled, false);
+  view.document.activeElement = select;
+  charts = []; view.api.update();
+  assert.equal(heading.tabIndex, -1);
+  assert.equal(view.document.activeElement, heading);
+  charts = [{ svg }, { svg, label: '趋势' }]; view.api.update();
+  outside.focus();
+  charts = [{ svg }]; view.api.update();
+  assert.equal(view.document.activeElement, outside);
+  charts = [{ svg }, { svg, label: '趋势' }]; view.api.update();
+  view.document.activeElement = select;
+  parent.hidden = true;
+  charts = [{ svg }]; view.api.update();
+  assert.equal(view.document.activeElement, view.document.body);
 });
 test('existing chart mounts automatically refresh an initially empty export list without observing the export panel', () => {
   const view = fixture({ observe: true });
@@ -89,9 +135,13 @@ test('existing chart mounts automatically refresh an initially empty export list
   assert.equal(button.hidden, false);
   assert.equal(button.disabled, false);
   assert.equal(label.children[0].children.length, 1);
+  assert.equal(label.children[0].disabled, true);
   view.setChart('#healthAnalyticsMount', svg);
   assert.equal(label.children[0].children.length, 2);
+  assert.equal(label.children[0].disabled, false);
   view.setChart('#healthTrendsMount', null);
+  assert.equal(label.children[0].children.length, 1);
+  assert.equal(label.children[0].disabled, true);
   view.setChart('#healthAnalyticsMount', null);
   assert.equal(label.hidden, true);
   assert.equal(button.hidden, true);

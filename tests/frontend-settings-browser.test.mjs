@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/settings-browser.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../static/settings-browser.css', import.meta.url), 'utf8');
 
 class TextNode {
   constructor(text) { this.nodeType = 3; this.textContent = text; }
@@ -825,6 +826,7 @@ test('alert trend counts each retained record once, distinguishes missing days a
   view.advance(2 * 86400000);
   view.save({ clash_secret_set: true });
   assert.equal(graph.section.hidden, false);
+  assert.equal(graph.section.querySelector('.settings-alert-bars').tabIndex, 0);
   assert.equal(graph.range.disabled, true);
   assert.match(graph.range.textContent, /2026-04-27 至 2026-05-03/);
   assert.deepEqual(graph.values(), ['—', '—', '—', '0', '2', '—', '1']);
@@ -1617,6 +1619,7 @@ test('decision trends stack UTC days, skip empty bins by keyboard and export onl
   const bars = () => chart.querySelectorAll('[data-decision-time]');
   const [csv, json] = records.history.querySelectorAll('[data-decision-export]');
   assert.equal(chart.hidden, false);
+  assert.equal(chart.querySelector('.settings-alert-bars').tabIndex, 0);
   assert.match(chart.textContent, /2026-04-25 至 2026-05-01 UTC · 图中 4\/5 项，峰值 2 项/);
   assert.equal(bars().length, 7);
   assert.equal(bars()[5].disabled, true);
@@ -1649,6 +1652,14 @@ test('decision trends stack UTC days, skip empty bins by keyboard and export onl
   assert.equal(chart.querySelector('button').hidden, true);
   assert.equal(storage.getItem(key), JSON.stringify(rows));
   assert.deepEqual(view.calls, []);
+});
+
+test('coarse pointers keep day-filter bars at least 44px wide without widening the page or changing fine-pointer columns', () => {
+  assert.match(css, /\.settings-alert-bars\s*\{[^}]*grid-auto-columns:\s*minmax\(0,\s*1fr\)/);
+  const coarse = css.match(/@media \(pointer: coarse\)\s*\{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(coarse);
+  assert.match(coarse, /\.settings-alert-bars\s*\{[^}]*grid-auto-columns:\s*minmax\(44px,\s*1fr\)[^}]*max-width:\s*100%[^}]*overflow-x:\s*auto[^}]*overscroll-behavior-inline:\s*contain/);
+  assert.match(coarse, /\.settings-alert-bars button\s*\{[^}]*min-width:\s*44px[^}]*min-height:\s*44px/);
 });
 
 test('hourly decision trends follow the latest filtered entry and clear drilldown on scope or storage changes', async () => {

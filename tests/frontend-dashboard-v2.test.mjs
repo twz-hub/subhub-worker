@@ -65,6 +65,41 @@ const dashboardGroupControl = (root, name) => allElements(root).find(item => ite
 const dashboardGroupPanel = root => allElements(root).find(item => item.className === 'panel-dashboard-v2-group-comparison');
 const dashboardGroupMetricRow = (root, key) => allElements(root).find(item => item.dataset?.dashboardGroupComparisonMetric === key);
 
+async function queuedSnapshotFocusFixture(action) {
+  const requests = [];
+  let queueLocks = false;
+  const api = fixture(() => 'zh-CN', new Map(), null, now, {
+    navigator: { locks: { request(_name, _options, callback) {
+      return queueLocks ? new Promise((resolve, reject) => requests.push({ callback, resolve, reject })) : Promise.resolve(callback());
+    } } },
+    onElement(element) {
+      let disabled = element.disabled;
+      Object.defineProperty(element, 'disabled', {
+        get: () => disabled,
+        set(value) {
+          disabled = value;
+          if (value && activeDocument?.activeElement === element) activeDocument.activeElement = activeDocument.body;
+        },
+      });
+      element.focus = () => {
+        if (!element.disabled && !element.hidden && element.isConnected !== false &&
+            (element.tagName !== 'h3' || element.tabIndex === -1)) activeDocument.activeElement = element;
+      };
+    },
+  });
+  api.document.body = new Element('body');
+  api.document.documentElement = new Element('html');
+  api.bind({ authorized: () => true, epoch: () => 1, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const parent = new Element(), root = api.mount(parent), key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  root.closest = () => parent.hidden || parent.inert || parent.ariaHidden ? parent : null;
+  await aggregateSnapshotControl(root, 'save').events.click();
+  if (action === 'clear-confirm' || action === 'clear-failure') await aggregateSnapshotControl(root, 'clear').events.click();
+  if (action.endsWith('failure')) api.blockStorageKey(key);
+  queueLocks = true;
+  const control = aggregateSnapshotControl(root, action.startsWith('save') ? 'save' : 'clear');
+  return { api, root, parent, key, requests, control };
+}
+
 test('dashboard removes the unused legacy layout writer and retains guarded persistence paths', () => {
   assert.doesNotMatch(source, /\bpersistLayoutOrder\b/);
   assert.match(source, /function saveLayout\(/);
@@ -2199,6 +2234,127 @@ test('dashboard aggregate snapshot writes fail closed without cross-tab locks or
   assert.equal(api.storage.has(key), false);
   assert.equal(aggregateSnapshotControl(root, 'save').disabled, true);
   assert.match(aggregateSnapshotControl(root, 'status').textContent, /保护|安全保存/);
+});
+
+test('queued dashboard snapshot saves cannot cross a clear, remount or same-account sign-in', async () => {
+  for (const reset of ['clear', 'remount', 'session']) {
+    for (const rejected of [false, true]) {
+      const requests = [];
+      let epoch = 1, authorized = true;
+      const api = fixture(() => 'zh-CN', new Map(), null, now, { navigator: { locks: {
+        request(_name, _options, callback) { return new Promise((resolve, reject) => requests.push({ callback, resolve, reject })); },
+      } } });
+      api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+      const parent = new Element();
+      let root = api.mount(parent);
+      const pending = aggregateSnapshotControl(root, 'save').events.click();
+      if (reset === 'session') { authorized = false; epoch++; }
+      else api.clear();
+      authorized = true;
+      if (reset === 'remount') root = api.mount(parent); else api.update();
+      const status = aggregateSnapshotControl(root, 'status'), outside = new Element();
+      status.textContent = 'New dashboard state'; outside.focus();
+      if (rejected) requests[0].reject(new Error('late lock failure'));
+      else requests[0].resolve(await requests[0].callback());
+      assert.equal(await pending, false, `${reset}: stale queued save is cancelled`);
+      assert.equal(api.storage.has('subhub_dashboard_aggregate_snapshots_v1:alice'), false, `${reset}: no new-session snapshot is written`);
+      assert.equal(status.textContent, 'New dashboard state', `${reset}: stale completion cannot replace status`);
+      assert.equal(api.document.activeElement, outside, `${reset}: stale completion cannot move focus`);
+    }
+  }
+});
+
+test('a queued dashboard clear cannot provide the first confirmation for a later session', async () => {
+  const requests = [];
+  let queueLocks = false, epoch = 1;
+  const api = fixture(() => 'zh-CN', new Map(), null, now, { navigator: { locks: {
+    request(_name, _options, callback) {
+      return queueLocks ? new Promise((resolve, reject) => requests.push({ callback, resolve, reject })) : Promise.resolve(callback());
+    },
+  } } });
+  api.bind({ authorized: () => true, epoch: () => epoch, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  await aggregateSnapshotControl(root, 'save').events.click();
+  const before = api.storage.get(key);
+  queueLocks = true;
+  const oldClear = aggregateSnapshotControl(root, 'clear').events.click();
+  epoch++; api.clear(); api.update();
+  const newClear = aggregateSnapshotControl(root, 'clear').events.click();
+  requests[0].resolve(await requests[0].callback());
+  assert.equal(await oldClear, false);
+  requests[1].resolve(await requests[1].callback());
+  assert.equal(await newClear, false, 'the later session still needs a separate confirmation');
+  assert.equal(api.storage.get(key), before, 'a previous-session activation cannot confirm deletion');
+  assert.match(aggregateSnapshotControl(root, 'status').textContent, /将清除本账号的 1 个/);
+});
+
+test('current dashboard snapshot operations still execute after waiting for a lock and refreshing', async () => {
+  const requests = [];
+  const api = fixture(() => 'zh-CN', new Map(), null, now, { navigator: { locks: {
+    request(_name, _options, callback) { return new Promise((resolve, reject) => requests.push({ callback, resolve, reject })); },
+  } } });
+  api.bind({ authorized: () => true, epoch: () => 1, getUser: () => 'alice', getNodes: () => [{ status: 'alive' }], getSubs: () => [{}] });
+  const root = api.mount(new Element()), key = 'subhub_dashboard_aggregate_snapshots_v1:alice';
+  const save = aggregateSnapshotControl(root, 'save').events.click();
+  api.update();
+  requests[0].resolve(await requests[0].callback());
+  assert.equal(await save, true);
+  assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, 1);
+  const clearPreview = aggregateSnapshotControl(root, 'clear').events.click();
+  api.update();
+  requests[1].resolve(await requests[1].callback());
+  assert.equal(await clearPreview, false);
+  const clear = aggregateSnapshotControl(root, 'clear').events.click();
+  requests[2].resolve(await requests[2].callback());
+  assert.equal(await clear, true);
+  assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, 0);
+});
+
+test('queued dashboard snapshot actions preserve external focus without cancelling saves or confirmed clears', async () => {
+  for (const action of ['save', 'save-failure', 'clear-preview', 'clear-confirm', 'clear-failure']) {
+    for (const focus of ['outside', 'nontriggered', 'hidden-parent', 'hidden-root', 'hidden-document', 'css-hidden', 'inert', 'aria-hidden', 'disconnected-root']) {
+      const { api, root, parent, key, requests, control } = await queuedSnapshotFocusFixture(action);
+      const outside = new Element('input');
+      if (focus === 'nontriggered') outside.focus(); else control.focus();
+      const pending = control.events.click();
+      if (focus === 'outside') outside.focus();
+      if (focus === 'hidden-parent') parent.hidden = true;
+      if (focus === 'hidden-root') root.hidden = true;
+      if (focus === 'hidden-document') api.document.hidden = true;
+      if (focus === 'css-hidden') root.getClientRects = () => [];
+      if (focus === 'inert') parent.inert = true;
+      if (focus === 'aria-hidden') parent.ariaHidden = true;
+      if (focus === 'disconnected-root') root.isConnected = false;
+      if (!['outside', 'nontriggered'].includes(focus)) api.document.body.focus();
+      const expectedFocus = api.document.activeElement;
+      requests[0].resolve(await requests[0].callback());
+      const succeeds = action === 'save' || action === 'clear-confirm';
+      assert.equal(await pending, succeeds, `${action}/${focus}: focus does not cancel the current operation`);
+      assert.equal(JSON.parse(api.storage.get(key)).snapshots.length, action === 'save' ? 2 : action === 'clear-confirm' ? 0 : 1,
+        `${action}/${focus}: the storage action still completes independently of focus`);
+      assert.equal(api.document.activeElement, expectedFocus, `${action}/${focus}: no focus is stolen`);
+    }
+  }
+});
+
+test('queued dashboard snapshot actions restore released focus only to an available action or heading', async () => {
+  for (const action of ['save', 'save-failure', 'clear-preview', 'clear-confirm', 'clear-failure']) {
+    for (const focus of ['origin', 'body', 'document', 'disconnected']) {
+      const { api, root, requests, control } = await queuedSnapshotFocusFixture(action);
+      control.focus();
+      const pending = control.events.click();
+      if (focus === 'body') api.document.body.focus();
+      if (focus === 'document') api.document.documentElement.focus();
+      if (focus === 'disconnected') { api.document.activeElement = new Element(); api.document.activeElement.isConnected = false; }
+      requests[0].resolve(await requests[0].callback());
+      assert.equal(await pending, action === 'save' || action === 'clear-confirm', `${action}/${focus}: expected result`);
+      const expected = action.endsWith('failure')
+        ? allElements(root).find(element => element.id === 'panel-dashboard-v2-aggregate-snapshots-title')
+        : action === 'clear-confirm' ? aggregateSnapshotControl(root, 'save') : control;
+      assert.equal(api.document.activeElement, expected, `${action}/${focus}: the target is available and belongs to the initiating action`);
+      assert.equal(expected.disabled, false);
+    }
+  }
 });
 
 test('dashboard aggregate snapshot trend selects allowlisted metrics and keeps unknown observations visible', () => {

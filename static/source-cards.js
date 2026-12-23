@@ -17519,8 +17519,8 @@
         const empty = create('option');
         empty.textContent = '请先勾选分组';
         select.appendChild(empty);
-        select.disabled = true;
       } else select.value = String(index);
+      select.disabled = times.length < 2;
       select.addEventListener('change', () => {
         const next = Number(select.value);
         if (current() && selectors.contains(select) && integer(next) && next > 0 && next <= times.length) change(next);

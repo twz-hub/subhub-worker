@@ -156,19 +156,26 @@
     if (!root || !body) return [];
     if (!authorized()) { clear(); return []; }
     observeCharts();
+    const selectHadFocus = document.activeElement === select;
     const selected = Number(select.value);
     const items = charts(); select.replaceChildren();
     items.forEach((item, index) => { const option = create('option', item.label); option.value = String(index); select.appendChild(option); });
     select.value = String(items[selected] ? selected : 0);
+    select.disabled = items.length < 2;
     select.parentNode.hidden = button.hidden = !items.length;
     button.disabled = busy || !items.length; root.hidden = false;
     if (!busy) status.textContent = items.length ? text('仅导出图表本身为 PNG，不包含周边说明；选择后手动导出。', 'Exports chart graphics only as PNG; surrounding notes are not included. Choose a chart and export manually.') : text('当前没有可导出的图表。', 'No exportable charts are available.');
+    const active = document.activeElement;
+    if (selectHadFocus && root.isConnected !== false && !root.closest?.('[hidden], [inert]') &&
+        (!active || active === document.body || active === document.documentElement || active.isConnected === false)) {
+      (button.hidden || button.disabled ? root.children[0] : button)?.focus?.({ preventScroll: true });
+    }
     return items;
   }
   function mount(parent) {
     if (!parent) return null;
     clear(); root?.remove(); root = create('section'); root.className = 'panel-chart-png'; root.setAttribute('aria-labelledby', 'panelChartPngTitle');
-    const heading = create('h2', text('图表导出', 'Chart export')); heading.id = 'panelChartPngTitle';
+    const heading = create('h2', text('图表导出', 'Chart export')); heading.id = 'panelChartPngTitle'; heading.tabIndex = -1;
     const label = create('label', text('选择图表 ', 'Chart ')); select = create('select'); select.className = 'input'; label.appendChild(select);
     button = create('button', text('导出 PNG', 'Export PNG')); button.type = 'button'; button.className = 'btn btn-ghost';
     status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); body = create('div'); body.append(label, button, status); root.append(heading, body); parent.appendChild(root);

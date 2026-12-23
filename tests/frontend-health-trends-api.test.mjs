@@ -94,6 +94,53 @@ test('language changes preserve the expanded table and focus in the same trend s
   assert.ok(!content.querySelector('details').open);
 });
 
+test('language sync restores roving stops only in the focused trend chart', async () => {
+  const response = payload();
+  response.buckets[1] = { ...response.buckets[1], samples: 1, successes: 1, failures: 0, successRatePercent: 100, medianLatencyMs: 25 };
+  response.summary = { ...response.summary, samples: 2, successes: 2, failures: 0, successRatePercent: 100 };
+  const view = fixture(response);
+  const content = view.root.children[3];
+  const document = content.ownerDocument;
+  await view.api.refresh();
+  const charts = content.querySelectorAll('svg').filter(chart => chart.querySelectorAll('circle').length);
+  assert.equal(charts.length, 2);
+  const rateChart = charts.find(chart => /成功率/.test(chart.attributes['aria-label']));
+  const latencyChart = charts.find(chart => /延迟中位数/.test(chart.attributes['aria-label']));
+  assert.ok(rateChart && latencyChart);
+  const ratePoints = rateChart.querySelectorAll('circle');
+
+  ratePoints[0].events.keydown({ key: 'ArrowRight', preventDefault() {} });
+  view.setLanguage('en');
+  const englishCharts = content.querySelectorAll('svg').filter(chart => chart.querySelectorAll('circle').length);
+  const englishRate = englishCharts.find(chart => /success rate/.test(chart.attributes['aria-label']));
+  const englishLatency = englishCharts.find(chart => /latency trend/.test(chart.attributes['aria-label']));
+  assert.equal(document.activeElement, englishRate.querySelectorAll('circle')[1]);
+  assert.deepEqual(englishRate.querySelectorAll('circle').map(point => point.attributes.tabindex), ['-1', '0']);
+  assert.deepEqual(englishLatency.querySelectorAll('circle').map(point => point.attributes.tabindex), ['0', '-1']);
+
+  englishLatency.querySelectorAll('circle')[0].events.keydown({ key: 'ArrowRight', preventDefault() {} });
+  view.setLanguage('zh-CN');
+  const chineseCharts = content.querySelectorAll('svg').filter(chart => chart.querySelectorAll('circle').length);
+  const chineseRate = chineseCharts.find(chart => /成功率/.test(chart.attributes['aria-label']));
+  const chineseLatency = chineseCharts.find(chart => /延迟中位数/.test(chart.attributes['aria-label']));
+  assert.equal(document.activeElement, chineseLatency.querySelectorAll('circle')[1]);
+  assert.deepEqual(chineseRate.querySelectorAll('circle').map(point => point.attributes.tabindex), ['0', '-1']);
+  assert.deepEqual(chineseLatency.querySelectorAll('circle').map(point => point.attributes.tabindex), ['-1', '0']);
+
+  const details = content.querySelector('details'); details.open = true;
+  const summary = content.querySelector('summary'); summary.focus();
+  view.setLanguage('en');
+  assert.equal(content.querySelector('details').open, true);
+  assert.equal(document.activeElement, content.querySelector('summary'));
+  const summaryCharts = content.querySelectorAll('svg').filter(chart => chart.querySelectorAll('circle').length);
+  assert.deepEqual(summaryCharts.find(chart => /success rate/.test(chart.attributes['aria-label'])).querySelectorAll('circle').map(point => point.attributes.tabindex), ['0', '-1']);
+  assert.deepEqual(summaryCharts.find(chart => /latency trend/.test(chart.attributes['aria-label'])).querySelectorAll('circle').map(point => point.attributes.tabindex), ['0', '-1']);
+
+  const refreshButton = view.root.children[1].children[1]; refreshButton.focus();
+  view.setLanguage('zh-CN');
+  assert.equal(document.activeElement, refreshButton);
+});
+
 test('language sync never revives another scope while loading or after failure', async () => {
   let id = 'first';
   const view = fixture(payload(), () => [{ id }]);
