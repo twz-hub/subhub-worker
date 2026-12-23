@@ -1,9 +1,5 @@
-/* ============================================================
-   SubHub SVG 图标系统：动态图标 / 国旗（静态 sprite 在 index.html）
-   ============================================================ */
 'use strict';
 
-/* 动态插入的 UI 图标（Tabler 图标集，via xicons；sprite 在 index.html） */
 window.TABLER_ALIAS = {
   grid: 'layout-dashboard', layers: 'stack-2', download: 'download',
   upload: 'upload', link: 'link', sliders: 'adjustments-horizontal',

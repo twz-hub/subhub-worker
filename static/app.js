@@ -84,7 +84,7 @@ async function api(path, opts) {
 }
 
 
-/* ---------------- 面板登录 ---------------- */
+/* 面板登录 */
 let setupRequired = false;
 function showAuthMask(setup = false) {
   globalThis.SubHubAuth?.unauthenticated();
@@ -663,7 +663,7 @@ function applyRemoteHttpPolicy() {
   }
   updateClashChip();
 }
-/* ---------------- 页面切换 ---------------- */
+/* 页面切换 */
 const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings',
   'my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']);
 const ADMIN_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
@@ -2606,7 +2606,7 @@ $('#subSourceList').addEventListener('click', async e => {
 });
 
 
-/* ---------------- 订阅生成 ---------------- */
+/* 订阅生成 */
 const EXPORT_FORMATS = {
   clash: {
     label: 'Clash / Mihomo',
@@ -2780,7 +2780,7 @@ $('#optAutoBackup').addEventListener('change', async e => {
 });
 
 
-/* ---------------- 自动备份管理 ---------------- */
+/* 自动备份管理 */
 let backupRequest = 0;
 async function openBackupManager() {
   const mask = $('#backupMask');
@@ -2938,7 +2938,7 @@ $('#tokenList').addEventListener('click', async e => {
   }
 });
 
-/* ---------------- 设置 ---------------- */
+/* 设置 */
 let settingsLoadRequest = 0;
 const settingWrites = new Map();
 function settingWriteState(key) {
@@ -3203,7 +3203,7 @@ $('#restoreFile').addEventListener('change', async e => {
 });
 
 
-/* ---------------- 全局轮询 ---------------- */
+/* 全局轮询 */
 function applyTheme() {
   if (globalThis.SubHubPanelPreferences) {
     globalThis.SubHubPanelPreferences.applyTheme();
@@ -3498,7 +3498,7 @@ $('#userList').addEventListener('click', async e => {
 });
 
 
-/* ---------------- 启动 ---------------- */
+/* 启动 */
 async function init() {
   const epoch = authEpoch;
   applyTheme();

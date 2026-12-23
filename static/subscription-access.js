@@ -1,4 +1,3 @@
-/* Subscription access, administrator review and source traffic overview. */
 'use strict';
 
 window.SubHubSubscriptionAccess = (() => {

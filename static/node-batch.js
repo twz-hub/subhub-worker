@@ -1,4 +1,3 @@
-/* Bulk mutations use the exact selection shown in the confirmation dialog. */
 'use strict';
 
 (() => {
