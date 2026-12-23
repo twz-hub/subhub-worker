@@ -87,7 +87,7 @@ test('loadCountries ignores an older response that resolves after a newer reques
   const pending: Array<ReturnType<typeof deferred<{ countries: Country[] }>>> = [];
   const state = { countries: [] as Country[], filters: { country: 'US' } };
   const countryFilter = { value: 'US', innerHTML: '' };
-  const loadSource = section('async function loadCountries() {', '\n/* ---------------- 节点列表 ---------------- */');
+  const loadSource = section('function setDisabled(', '\nlet nodeLoadFailNotified = false;');
   const loadCountries = runInNewContext('(() => { let countryLoadRequest = 0; ' + loadSource + ' return loadCountries; })()', {
     api: () => { const next = deferred<{ countries: Country[] }>(); pending.push(next); return next.promise; },
     state,

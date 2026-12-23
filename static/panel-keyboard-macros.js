@@ -5,7 +5,7 @@
   const storageKey = 'subhub_navigation_macros_v1';
   const actions = { overview: '总览', nodes: '节点', search: '节点搜索', subscriptions: '订阅', settings: '设置' };
   const englishActions = { overview: 'Overview', nodes: 'Nodes', search: 'Node search', subscriptions: 'Subscriptions', settings: 'Settings' };
-  let dependencies = {}, root = null, feedback = null, editor = null, nameInput = null, selector = null;
+  let dependencies = {}, root = null, feedback = null, editor = null, nameInput = null, selector = null, saveButton = null, runButton = null, deleteButton = null;
   let macros = [], generation = 0, owner = null, persisted = true;
   const allowed = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -50,12 +50,20 @@
     if (!root) return;
     if (!allowed() || owner !== epoch()) { clear(); return; }
     selector.replaceChildren();
-    for (const [index, macro] of macros.entries()) { const option = create('option', macro.name + text('：', ': ') + macro.steps.map(step => text(actions[step], englishActions[step])).join(' → ')); option.value = String(index); selector.appendChild(option); }
-    selector.value = '0';
-    feedback.textContent = persisted ? text('宏仅在本浏览器保存，最多 3 个，每个最多 5 步。', 'Macros are saved only in this browser: up to 3 macros with 5 steps each.') : text('浏览器无法保存，本页仍可使用；刷新后可能丢失。', 'Browser storage is unavailable. Macros work on this page but may be lost after refresh.');
+    if (macros.length) {
+      for (const [index, macro] of macros.entries()) { const option = create('option', macro.name + text('：', ': ') + macro.steps.map(step => text(actions[step], englishActions[step])).join(' → ')); option.value = String(index); selector.appendChild(option); }
+      selector.value = '0';
+    } else {
+      const empty = create('option', text('暂无已保存的宏', 'No saved macros'));
+      empty.value = ''; empty.disabled = true; selector.appendChild(empty); selector.value = '';
+    }
+    selector.disabled = macros.length < 2;
+    runButton.disabled = deleteButton.disabled = !macros.length;
+    feedback.textContent = !macros.length ? text('尚无已保存宏；先输入名称和步骤并保存。', 'No saved macros yet. Enter a name and steps, then save one.')
+      : persisted ? text('宏仅在本浏览器保存，最多 3 个，每个最多 5 步。', 'Macros are saved only in this browser: up to 3 macros with 5 steps each.') : text('浏览器无法保存，本页仍可使用；刷新后可能丢失。', 'Browser storage is unavailable. Macros work in this page but may be lost after refresh.');
   }
   function clear() {
-    generation++; owner = null; macros = []; root?.replaceChildren(); if (root) root.hidden = true; feedback = editor = nameInput = selector = null;
+    generation++; owner = null; macros = []; root?.replaceChildren(); if (root) root.hidden = true; feedback = editor = nameInput = selector = saveButton = runButton = deleteButton = null;
   }
   function mount(parent) {
     if (!parent || !allowed()) return null;
@@ -71,14 +79,20 @@
     const note = create('p', text('允许动作：overview、nodes、search、subscriptions、settings。', 'Allowed actions: overview, nodes, search, subscriptions, settings.')); note.id = 'panelMacroActions';
     const choice = create('label', text('已保存的宏', 'Saved macros')); selector = create('select'); selector.className = 'input'; choice.appendChild(selector);
     const buttons = create('div'); buttons.className = 'panel-keyboard-macros-actions';
-    const button = (label, callback) => { const element = create('button', label); element.type = 'button'; element.className = 'btn btn-ghost'; element.addEventListener('click', () => { if (current()) callback(); }); buttons.appendChild(element); };
-    button(text('保存为新宏', 'Save as new macro'), () => {
+    const button = (label, callback) => { const element = create('button', label); element.type = 'button'; element.className = 'btn btn-ghost'; element.addEventListener('click', () => { if (current()) callback(); }); buttons.appendChild(element); return element; };
+    saveButton = button(text('保存为新宏', 'Save as new macro'), () => {
       const value = normalize({ version: 1, macros: [...macros, { name: nameInput.value, steps: editor.value.split(',').map(step => step.trim()) }] });
       if (!value) { feedback.textContent = text('无法保存：最多 3 个宏；名称为 1–32 个文字、数字、空格、横线或下划线；步骤仅允许列出的 1–5 项。', 'Cannot save: use up to 3 macros, a 1–32 character name containing letters, numbers, spaces, hyphens or underscores, and 1–5 allowed steps.'); return; }
       macros = value.macros; save(); update();
     });
-    button(text('执行所选导航宏', 'Run selected navigation macro'), () => run(Number(selector.value)));
-    button(text('删除所选宏', 'Delete selected macro'), () => { const index = Number(selector.value); if (!Number.isInteger(index) || !macros[index]) return; macros.splice(index, 1); save(); update(); });
+    runButton = button(text('执行所选导航宏', 'Run selected navigation macro'), () => run(Number(selector.value)));
+    deleteButton = button(text('删除所选宏', 'Delete selected macro'), () => {
+      const index = Number(selector.value);
+      if (!Number.isInteger(index) || !macros[index]) return;
+      const restoreFocus = document.activeElement === deleteButton;
+      macros.splice(index, 1); save(); update();
+      if (restoreFocus && !macros.length) saveButton.focus?.({ preventScroll: true });
+    });
     feedback = create('p'); feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
     root.append(nameLabel, stepsLabel, note, choice, buttons, feedback); if (!existing) parent.appendChild(root); update(); return root;
   }

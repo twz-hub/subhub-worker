@@ -14,7 +14,6 @@
 .connection-notice > span { max-width: 860px; }
 .connection-notice .btn { flex-shrink: 0; min-height: 44px; }
 .connection-notice[data-state="restored"] { border-color: var(--ok); }
-.mobile-nav-status { position: absolute; inset-inline-start: -10000px; }
 .mobile-page-gesture-toggle { min-height: 44px; }
 .mobile-page-gesture-hint { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text-dim); font-size: .85rem; overflow-wrap: anywhere; }
 .mobile-page-gesture-status { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text); font-size: .85rem; overflow-wrap: anywhere; }
@@ -77,7 +76,7 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .node-row { grid-template-columns: 44px minmax(0, 1fr) auto; }
   .node-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
   .node-name, .node-country-cell, .node-quality-cell, .sub-source-info,
-  .source-sync-feedback, .source-export-form > *, .toolbar > * { min-width: 0; }
+  .source-sync-feedback, .toolbar > * { min-width: 0; }
   .node-addr, .sub-source-url, .source-sync-feedback, .modal-body,
   .preview-errors, .quality-tooltip { overflow-wrap: anywhere; word-break: break-word; }
   .quality-tooltip { max-width: min(280px, calc(100vw - 90px)); }
@@ -94,7 +93,6 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .nav-badge { top: 1px; right: 12%; margin: 0; }
   body.role-user .nav { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .nav.mobile-bottom-nav { min-height: calc(58px + env(safe-area-inset-bottom)); }
-  .nav.mobile-bottom-nav .nav-item[tabindex="-1"] { outline: none; }
 }
 html body.light { color-scheme: light; }
 html body:not(.light) { color-scheme: dark; }

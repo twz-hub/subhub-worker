@@ -29,7 +29,6 @@ function fixture({ behavior = () => 'success' } = {}) {
         if (result === 'error') element.onerror?.();
         else if (result === 'success') {
           if (element.tagName === 'script') {
-            if (element.src.includes('panel-components')) context.SubHubPanelComponents = {};
             if (element.src.includes('import-preview-v2')) context.SubHubImportPreviewV2 = {};
           }
           element.onload?.();

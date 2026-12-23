@@ -11,6 +11,8 @@
   let heading = null;
   let owner = null;
   let origin = null;
+  let copyOperation = 0;
+  let copySignature = null;
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const english = () => globalThis.SubHubI18n?.getLang() === 'en';
@@ -48,31 +50,33 @@
     const axes = radarData(node);
     const labels = [copy('低延迟指数', 'Low-latency index'), copy('样本成功率', 'Sample success'), copy('历史覆盖', 'History coverage')];
     const figure = create('figure', 'node-compare-radar');
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 240 210');
-    svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', copy('三维 TCP 证据雷达图，等价数据见下方说明；缺失维度不绘制多边形', 'Three-axis TCP evidence radar; equivalent values follow. Missing axes prevent a polygon.'));
-    const vectors = [[0, -68], [59, 34], [-59, 34]];
-    const point = (index, value) => [120 + vectors[index][0] * value / 100, 92 + vectors[index][1] * value / 100];
-    const element = (tag, attributes) => {
-      const item = document.createElementNS('http://www.w3.org/2000/svg', tag);
-      for (const [key, value] of Object.entries(attributes)) item.setAttribute(key, String(value));
-      return item;
-    };
-    for (const level of [25, 50, 75, 100]) svg.appendChild(element('polygon', { points: vectors.map((vector, index) => point(index, level).join(',')).join(' '), class: 'node-radar-grid' }));
-    axes.forEach((axis, index) => {
-      const endpoint = point(index, 100);
-      svg.appendChild(element('line', { x1: 120, y1: 92, x2: endpoint[0], y2: endpoint[1], class: 'node-radar-grid' }));
-      const label = element('text', { x: index === 0 ? 120 : index === 1 ? 190 : 50, y: index === 0 ? 12 : 150, 'text-anchor': 'middle', class: 'node-radar-label' });
-      label.textContent = labels[index]; svg.appendChild(label);
-    });
-    if (axes.every(axis => axis.value !== null)) svg.appendChild(element('polygon', { points: axes.map((axis, index) => point(index, axis.value).join(',')).join(' '), class: 'node-radar-area' }));
-    axes.forEach((axis, index) => {
-      if (axis.value === null) return;
-      const position = point(index, axis.value);
-      svg.appendChild(element('circle', { cx: position[0], cy: position[1], r: 4, class: 'node-radar-point' }));
-    });
-    figure.appendChild(svg);
+    if (axes.some(axis => axis.value !== null)) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 240 210');
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', copy('三维 TCP 证据雷达图，等价数据见下方说明；缺失维度不绘制多边形', 'Three-axis TCP evidence radar; equivalent values follow. Missing axes prevent a polygon.'));
+      const vectors = [[0, -68], [59, 34], [-59, 34]];
+      const point = (index, value) => [120 + vectors[index][0] * value / 100, 92 + vectors[index][1] * value / 100];
+      const element = (tag, attributes) => {
+        const item = document.createElementNS('http://www.w3.org/2000/svg', tag);
+        for (const [key, value] of Object.entries(attributes)) item.setAttribute(key, String(value));
+        return item;
+      };
+      for (const level of [25, 50, 75, 100]) svg.appendChild(element('polygon', { points: vectors.map((vector, index) => point(index, level).join(',')).join(' '), class: 'node-radar-grid' }));
+      axes.forEach((axis, index) => {
+        const endpoint = point(index, 100);
+        svg.appendChild(element('line', { x1: 120, y1: 92, x2: endpoint[0], y2: endpoint[1], class: 'node-radar-grid' }));
+        const label = element('text', { x: index === 0 ? 120 : index === 1 ? 190 : 50, y: index === 0 ? 12 : 150, 'text-anchor': 'middle', class: 'node-radar-label' });
+        label.textContent = labels[index]; svg.appendChild(label);
+      });
+      if (axes.every(axis => axis.value !== null)) svg.appendChild(element('polygon', { points: axes.map((axis, index) => point(index, axis.value).join(',')).join(' '), class: 'node-radar-area' }));
+      axes.forEach((axis, index) => {
+        if (axis.value === null) return;
+        const position = point(index, axis.value);
+        svg.appendChild(element('circle', { cx: position[0], cy: position[1], r: 4, class: 'node-radar-point' }));
+      });
+      figure.appendChild(svg);
+    }
     const values = create('ul', 'node-radar-values');
     axes.forEach((axis, index) => values.appendChild(create('li', '', labels[index] + ': ' + (axis.value === null ? copy('未知', 'Unknown') : Math.round(axis.value) + '%'))));
     figure.appendChild(values);
@@ -100,6 +104,10 @@
   function close(restore = true) {
     if (!mask) return;
     const canRestore = restore && authorized() && owner === epoch();
+    copyOperation++;
+    copyButton.disabled = false;
+    copyButton.removeAttribute?.('aria-busy');
+    copySignature = null;
     owner = null;
     mask.hidden = true;
     content.replaceChildren();
@@ -110,6 +118,13 @@
   }
 
   function render(nodes) {
+    const nextCopySignature = JSON.stringify([english() ? 'en' : 'zh-CN', nodes.map(node => [node?.id, displayName(node?.name), Number.isFinite(node?.latency_ms) ? node.latency_ms : null])]);
+    if (copySignature !== null && copySignature !== nextCopySignature) {
+      copyOperation++;
+      copyButton.disabled = false;
+      copyButton.removeAttribute?.('aria-busy');
+    }
+    copySignature = nextCopySignature;
     content.replaceChildren();
     heading.textContent = copy('节点对比', 'Node comparison');
     closeButton.textContent = copy('关闭对比', 'Close comparison');
@@ -187,14 +202,28 @@
     if (!authorized() || owner !== epoch() || !copyButton) return;
     const selected = selection();
     if (!selected.valid) return;
+    const operation = ++copyOperation;
+    const current = () => operation === copyOperation && authorized() && owner === epoch() && !mask.hidden;
+    const restoreFocus = document.activeElement === copyButton;
     copyButton.disabled = true; copyButton.setAttribute('aria-busy', 'true');
     const value = selected.nodes.map(node => `${displayName(node.name) || copy('未命名节点', 'Unnamed node')}: ${Number.isFinite(node.latency_ms) ? node.latency_ms + ' ms' : copy('未知', 'Unknown')}`).join('\n');
     try {
       const write = dependencies.copyText || globalThis.navigator?.clipboard?.writeText?.bind(globalThis.navigator.clipboard);
       if (!write || await write(value) === false) throw new Error('clipboard_unavailable');
-      if (authorized() && owner === epoch()) status.textContent = copy('对比摘要已复制。', 'Comparison summary copied.');
-    } catch { if (authorized() && owner === epoch()) status.textContent = copy('复制未完成，请检查剪贴板权限。', 'Copy failed; check clipboard permission.'); }
-    finally { copyButton.disabled = false; copyButton.removeAttribute('aria-busy'); }
+      if (current()) status.textContent = copy('对比摘要已复制。', 'Comparison summary copied.');
+    } catch { if (current()) status.textContent = copy('复制未完成，请检查剪贴板权限。', 'Copy failed; check clipboard permission.'); }
+    finally {
+      if (current()) {
+        copyButton.disabled = false;
+        copyButton.removeAttribute?.('aria-busy');
+        const active = document.activeElement;
+        const focusLost = restoreFocus && (!active || active === document.body || active === document.documentElement || active.isConnected === false);
+        const visible = !document.hidden && document.visibilityState !== 'hidden' && copyButton.isConnected !== false &&
+          !copyButton.hidden && !copyButton.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+          (typeof copyButton.getClientRects !== 'function' || copyButton.getClientRects().length > 0);
+        if (focusLost && visible) copyButton.focus?.({ preventScroll: true });
+      }
+    }
   }
 
   function open() {

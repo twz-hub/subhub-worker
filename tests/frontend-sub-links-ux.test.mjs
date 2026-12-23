@@ -80,6 +80,7 @@ test('link selection, local QR and guides work without extra reads and clear rem
   const view = fixture();
   view.api.update([{ id: 'one', remark: '<unsafe>', token: 'private-one' }, { id: 'two', token: 'private-two' }]);
   const [, picker, formats, urlBox, actions, status, qr, guide] = view.root.children;
+  assert.equal(urlBox.tabIndex, 0);
   assert.match(urlBox.textContent, /private-one/);
   formats.children[1].click();
   assert.match(urlBox.textContent, /target=singbox/);
@@ -98,6 +99,51 @@ test('link selection, local QR and guides work without extra reads and clear rem
   view.api.clear();
   assert.doesNotMatch(view.root.textContent + qr.innerHTML, /private-one|private-two/);
   assert.equal(qr.hidden, true);
+});
+
+test('empty token state keeps the guidance text out of the tab order', () => {
+  const view = fixture();
+  view.api.update([]);
+  const urlBox = view.root.children[3];
+  assert.equal(urlBox.tabIndex, -1);
+  assert.match(urlBox.textContent, /请先在上方生成一个订阅密钥/);
+  view.api.update([{ id: 'one', token: 'private-one' }]);
+  assert.equal(urlBox.tabIndex, 0);
+});
+
+test('a single token picker stays disabled while links work and multiple choices restore selection', async () => {
+  const view = fixture();
+  const picker = view.root.children[1].children[0].children[1];
+  const first = { id: 'one', token: 'private-one' };
+  const second = { id: 'two', token: 'private-two' };
+  view.api.update([first]);
+  assert.equal(picker.children.length, 1);
+  assert.equal(picker.disabled, true);
+  await view.root.children[4].children[0].click();
+  assert.match(view.copies[0], /private-one/);
+  view.api.update([first, second]);
+  assert.equal(picker.disabled, false);
+  picker.value = second.id;
+  picker.events.change();
+  view.api.update([first, second]);
+  assert.equal(picker.value, second.id);
+  view.api.update([second]);
+  assert.equal(picker.disabled, true);
+  assert.equal(picker.value, second.id);
+  view.api.update([first]);
+  assert.equal(picker.disabled, true);
+  assert.equal(picker.value, first.id);
+  assert.match(view.root.children[3].textContent, /private-one/);
+  view.api.update([]);
+  assert.equal(picker.disabled, true);
+  assert.equal(view.root.children[4].children[0].disabled, true);
+  view.api.update([first, second]);
+  assert.equal(picker.disabled, false);
+  assert.equal(view.root.children[4].children[0].disabled, false);
+  view.setAuth(false);
+  view.api.update([first]);
+  assert.equal(view.root.hidden, true);
+  assert.equal(picker.children.length, 0);
 });
 
 test('late clipboard feedback cannot cross session or selected token changes', async () => {

@@ -12,6 +12,7 @@
   const MAX_ID_LENGTH = 128;
   const FINGERPRINT = /^[a-f0-9]{64}$/;
   let dependencies = {}, root = null, body = null, owner = null, renderVersion = 0;
+  let historyOperation = 0;
   let focusHistoryAfterRender = false;
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -230,20 +231,26 @@
     return { ...compareObservations(matches[1], matches[0]), latest: matches[0], previous: matches[1], sampleCount: 2 };
   }
 
+  function qualifiedObservation(subscription, capturedAt) {
+    if (!record(subscription) || !validId(subscription.id) || !record(subscription.traffic)) return null;
+    const traffic = subscription.traffic;
+    if (!safeBytes(traffic.total) || traffic.total === 0 || !safeBytes(traffic.upload) || !safeBytes(traffic.download) ||
+      !Number.isSafeInteger(traffic.upload + traffic.download)) return null;
+    const providerAt = timestamp(subscription.traffic_updated);
+    if (providerAt === null || providerAt > capturedAt) return null;
+    return { total: traffic.total, used: traffic.upload + traffic.download, providerAt };
+  }
+
   async function collectObservations(subs, capturedAt) {
     const observations = [];
     const seen = new Set();
     for (const subscription of Array.isArray(subs) ? subs.slice(0, MAX_SOURCES) : []) {
-      if (!record(subscription) || !validId(subscription.id) || !record(subscription.traffic)) continue;
-      const traffic = subscription.traffic;
-      if (!safeBytes(traffic.total) || traffic.total === 0 || !safeBytes(traffic.upload) || !safeBytes(traffic.download) ||
-        !Number.isSafeInteger(traffic.upload + traffic.download)) continue;
-      const providerAt = timestamp(subscription.traffic_updated);
-      if (providerAt === null || providerAt > capturedAt) continue;
+      const observation = qualifiedObservation(subscription, capturedAt);
+      if (!observation) continue;
       const key = await fingerprint('source', subscription.id.trim());
       if (seen.has(key)) continue;
       seen.add(key);
-      observations.push({ key, total: traffic.total, used: traffic.upload + traffic.download, providerAt });
+      observations.push({ key, ...observation });
     }
     return observations;
   }
@@ -259,13 +266,15 @@
 
   async function capture(now = Date.now()) {
     if (!authorized()) return { state: 'unauthorized', saved: false };
+    const operation = ++historyOperation;
+    const ownsOperation = () => operation === historyOperation;
     const capturedAt = Number.isSafeInteger(now) && now >= 0 && now <= MAX_DATE ? now : Date.now();
     const account = accountValue();
     if (!account) return { state: 'account-unavailable', saved: false };
     const capturedEpoch = epoch();
     let key;
     try { key = await storageKey(account); } catch { return { state: 'fingerprint-unavailable', saved: false }; }
-    if (!authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'account-changed', saved: false };
+    if (!ownsOperation() || !authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'operation-cancelled', saved: false };
     const existing = readHistory(key);
     if (!existing.history) return { state: existing.state, saved: false };
     const index = readAccountIndex();
@@ -277,7 +286,7 @@
     let sources;
     try { sources = await collectObservations(dependencies.getSubs?.(), capturedAt); }
     catch { return { state: 'fingerprint-unavailable', saved: false }; }
-    if (!authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'account-changed', saved: false };
+    if (!ownsOperation() || !authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'operation-cancelled', saved: false };
     if (!sources.length) return { state: 'no-valid-samples', saved: false };
     const snapshot = { capturedAt, sources };
     const snapshots = existing.history.snapshots;
@@ -298,12 +307,14 @@
 
   async function clearHistory() {
     if (!authorized()) return { state: 'unauthorized', cleared: false };
+    const operation = ++historyOperation;
+    const ownsOperation = () => operation === historyOperation;
     const account = accountValue();
     if (!account) return { state: 'account-unavailable', cleared: false };
     const capturedEpoch = epoch();
     let key;
     try { key = await storageKey(account); } catch { return { state: 'fingerprint-unavailable', cleared: false }; }
-    if (!authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'account-changed', cleared: false };
+    if (!ownsOperation() || !authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'operation-cancelled', cleared: false };
     try {
       if (!globalThis.localStorage || typeof globalThis.localStorage.removeItem !== 'function') return { state: 'unavailable', cleared: false };
       globalThis.localStorage.removeItem(key);
@@ -334,6 +345,7 @@
   }
 
   function clear() {
+    historyOperation++;
     renderVersion++;
     owner = null;
     focusHistoryAfterRender = false;
@@ -427,6 +439,7 @@
     clearButton.setAttribute('aria-describedby', status.id || '');
     actions.append(captureButton, clearButton);
     host.append(heading, note, actions, status, rows);
+    let actionVersion = 0;
 
     let key = null;
     try {
@@ -443,7 +456,11 @@
       clearButton.hidden = loaded.state !== 'corrupt';
     } else {
       const history = loaded.history;
-      status.textContent = history.snapshots.length ? statusText('ready', history.snapshots.length) : statusText('empty');
+      const capturedAt = Date.now();
+      const canCapture = (Array.isArray(subscriptions) ? subscriptions.slice(0, MAX_SOURCES) : [])
+        .some(subscription => qualifiedObservation(subscription, capturedAt));
+      status.textContent = history.snapshots.length ? statusText('ready', history.snapshots.length) : statusText(canCapture ? 'empty' : 'noValid');
+      if (history.snapshots.length && !canCapture) status.textContent += ' ' + statusText('noValid');
       clearButton.hidden = history.snapshots.length === 0;
       if (history.snapshots.length) {
         try {
@@ -455,42 +472,54 @@
           status.textContent = statusText('unavailable');
         }
       }
-      captureButton.disabled = false;
+      captureButton.disabled = !canCapture;
       if (focusHistoryAfterRender) {
+        const restoreFocus = focusHistoryAfterRender;
         focusHistoryAfterRender = false;
-        captureButton.focus?.();
+        const focusTarget = canCapture ? captureButton : clearButton.hidden ? heading : clearButton;
+        if (focusTarget === heading) heading.setAttribute('tabindex', '-1');
+        const active = document.activeElement;
+        const focusReleased = !active || active === document.body || active === document.documentElement || active.isConnected === false;
+        if (restoreFocus && focusReleased) focusTarget.focus?.({ preventScroll: true });
       }
     }
 
     captureButton.addEventListener('click', async () => {
+      const action = ++actionVersion;
+      const restoreFocus = document.activeElement === captureButton;
       captureButton.disabled = true;
       status.textContent = statusText('reading');
       const result = await capture();
-      if (!stillOwnsHistory(version, authOwner)) return;
+      if (!stillOwnsHistory(version, authOwner) || action !== actionVersion) return;
       if (result.saved) {
         status.textContent = statusText('saved');
-        focusHistoryAfterRender = true;
+        focusHistoryAfterRender = restoreFocus;
         update();
       } else {
         status.textContent = statusText(result.state === 'no-valid-samples' ? 'noValid' : result.state === 'duplicate' ? 'duplicate' :
           result.state === 'corrupt' ? 'corrupt' : result.state === 'unavailable' || result.state === 'fingerprint-unavailable' ? 'unavailable' :
             result.state === 'account-limit' ? 'accountLimit' : result.state === 'storage-limit' ? 'storageLimit' : result.state === 'clock-not-advanced' ? 'clockNotAdvanced' : result.state);
-        captureButton.disabled = false;
+        captureButton.disabled = result.state === 'no-valid-samples';
       }
     });
 
     clearButton.addEventListener('click', async () => {
+      const restoreFocus = document.activeElement === clearButton;
       const confirmClear = dependencies.confirm || globalThis.confirm;
       if (typeof confirmClear === 'function' && !confirmClear(text('清除当前账号在此浏览器保存的订阅流量历史？', 'Clear this account’s subscription traffic history from this browser?'))) return;
+      const action = ++actionVersion;
       clearButton.disabled = true;
       const result = await clearHistory();
       if (!stillOwnsHistory(version, authOwner)) return;
+      if (action !== actionVersion) { clearButton.disabled = false; return; }
       if (result.cleared) {
         status.textContent = text('已清除本账号的本机历史。', 'This account’s local history was cleared.');
-        focusHistoryAfterRender = true;
+        focusHistoryAfterRender = restoreFocus;
         update();
       } else {
         status.textContent = statusText(result.state === 'unavailable' ? 'unavailable' : result.state);
+        captureButton.disabled = !readHistory(key).history || !(Array.isArray(subscriptions) ? subscriptions.slice(0, MAX_SOURCES) : [])
+          .some(subscription => qualifiedObservation(subscription, Date.now()));
         clearButton.disabled = false;
       }
     });

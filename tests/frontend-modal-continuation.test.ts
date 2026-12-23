@@ -101,7 +101,7 @@ function harness() {
     section('function confirmModal(', 'async function copyText(') +
     section('let detailNodeId = null;', 'function trendBars(') +
     section('let importPreviewOpen = false;', "$('#btnImportPaste').addEventListener") +
-    section('async function openBackupManager()', "$('#backupList').addEventListener") +
+    section('let backupRequest = 0;', "$('#backupList').addEventListener") +
     section('/* Escape only closes the top dialog', 'setInterval(() => {') +
     ';({ openDetail, openBackupManager, closeDetail, closeDialogFocus, previewImport, confirmModal, promptModal })', context);
   opener.focus();

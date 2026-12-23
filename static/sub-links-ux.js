@@ -383,7 +383,7 @@
           tokenSelect.appendChild(opt);
         }
         tokenSelect.value = activeToken()?.id || '';
-        tokenSelect.disabled = false;
+        tokenSelect.disabled = currentTokens.length < 2;
       }
     }
 
@@ -395,7 +395,10 @@
     }
 
     const targetUrl = hasUrls ? urls[selectedFormat] : '';
-    if (urlBox) urlBox.textContent = hasUrls ? targetUrl : '请先在上方生成一个订阅密钥，即可查看多格式链接与本地二维码。';
+    if (urlBox) {
+      urlBox.textContent = hasUrls ? targetUrl : '请先在上方生成一个订阅密钥，即可查看多格式链接与本地二维码。';
+      urlBox.tabIndex = hasUrls ? 0 : -1;
+    }
     if (copyBtn) copyBtn.disabled = !hasUrls;
     if (qrToggle) {
       qrToggle.disabled = !hasUrls;
@@ -520,7 +523,7 @@
     }
 
     urlBox = el('div', 'sub-links-ux-url mono');
-    urlBox.setAttribute('tabindex', '0');
+    urlBox.tabIndex = -1;
     urlBox.setAttribute('aria-label', '当前选中的订阅链接');
 
     const actions = el('div', 'sub-links-ux-actions');

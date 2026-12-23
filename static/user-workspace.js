@@ -514,7 +514,7 @@
       const line = element('div', 'user-line-row');
       line.setAttribute('role', 'row'); line.setAttribute('data-node-id', id);
       const favorite = iconButton('收藏线路', 'star', () => {
-        if (sameSession(session, currentSession())) return toggleFavorite(id);
+        if (sameSession(session, currentSession())) return toggleFavorite(id, document.activeElement === favorite);
       });
       favorite.className += ' user-favorite-button';
       favorite.setAttribute('data-favorite-id', id); favorite.setAttribute('aria-pressed', String(favorites.has(id)));
@@ -577,7 +577,7 @@
     }
   }
 
-  async function toggleFavorite(id) {
+  async function toggleFavorite(id, restoreFocus = false) {
     if (!synchronize() || !ID.test(id)) return;
     if (favorites.has(id)) favorites.delete(id);
     else {
@@ -585,7 +585,12 @@
       favorites.add(id);
     }
     saveFavorites(); renderNodeRows();
-    if (query.favorites) { query.offset = 0; return loadNodes(); }
+    if (query.favorites) {
+      query.offset = 0;
+      if (restoreFocus) controls.nodes.search.focus?.({ preventScroll: true });
+      return loadNodes();
+    }
+    if (restoreFocus) controls.nodes.list.querySelector?.(`[data-favorite-id="${id}"]`)?.focus?.({ preventScroll: true });
   }
 
   async function clearFavorites() {

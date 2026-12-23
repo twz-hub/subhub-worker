@@ -2,7 +2,7 @@
 
 (() => {
   const MAX_CHARTS = 12, MAX_EDGE = 4096, MAX_PIXELS = 16777216, MAX_SVG = 1000000;
-  let dependencies = {}, root = null, body = null, select = null, button = null, status = null, generation = 0;
+  let dependencies = {}, root = null, body = null, select = null, button = null, status = null, generation = 0, observer = null, busy = false;
   const runtime = () => globalThis;
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -137,37 +137,71 @@
     }).filter(Boolean);
   }
 
-  function clear() { generation++; if (root) root.hidden = true; if (select) select.replaceChildren(); if (status) status.textContent = ''; if (button) button.disabled = true; }
+  function observeCharts() {
+    if (observer || typeof runtime().MutationObserver !== 'function') return;
+    const mounted = root, owner = epoch();
+    const monitor = new (runtime().MutationObserver)(() => {
+      if (observer !== monitor || mounted !== root) return;
+      if (!authorized() || owner !== epoch()) { clear(); return; }
+      update();
+    });
+    observer = monitor;
+    for (const selector of ['#healthAnalyticsMount', '#healthTrendsMount']) {
+      const parent = document.querySelector?.(selector);
+      if (parent) monitor.observe(parent, { childList: true, subtree: true, attributes: true, characterData: true });
+    }
+  }
+  function clear() { generation++; busy = false; observer?.disconnect(); observer = null; if (root) root.hidden = true; if (select) select.replaceChildren(); if (status) status.textContent = ''; if (button) button.disabled = true; }
   function update() {
     if (!root || !body) return [];
     if (!authorized()) { clear(); return []; }
+    observeCharts();
+    const selectHadFocus = document.activeElement === select;
+    const selected = Number(select.value);
     const items = charts(); select.replaceChildren();
     items.forEach((item, index) => { const option = create('option', item.label); option.value = String(index); select.appendChild(option); });
-    select.value = '0';
-    button.disabled = !items.length; root.hidden = false;
-    status.textContent = items.length ? text('仅导出图表本身为 PNG，不包含周边说明；选择后手动导出。', 'Exports chart graphics only as PNG; surrounding notes are not included. Choose a chart and export manually.') : text('当前没有可导出的图表。', 'No exportable charts are available.');
+    select.value = String(items[selected] ? selected : 0);
+    select.disabled = items.length < 2;
+    select.parentNode.hidden = button.hidden = !items.length;
+    button.disabled = busy || !items.length; root.hidden = false;
+    if (!busy) status.textContent = items.length ? text('仅导出图表本身为 PNG，不包含周边说明；选择后手动导出。', 'Exports chart graphics only as PNG; surrounding notes are not included. Choose a chart and export manually.') : text('当前没有可导出的图表。', 'No exportable charts are available.');
+    const active = document.activeElement;
+    if (selectHadFocus && root.isConnected !== false && !root.closest?.('[hidden], [inert]') &&
+        (!active || active === document.body || active === document.documentElement || active.isConnected === false)) {
+      (button.hidden || button.disabled ? root.children[0] : button)?.focus?.({ preventScroll: true });
+    }
     return items;
   }
   function mount(parent) {
     if (!parent) return null;
     clear(); root?.remove(); root = create('section'); root.className = 'panel-chart-png'; root.setAttribute('aria-labelledby', 'panelChartPngTitle');
-    const heading = create('h2', text('图表导出', 'Chart export')); heading.id = 'panelChartPngTitle';
+    const heading = create('h2', text('图表导出', 'Chart export')); heading.id = 'panelChartPngTitle'; heading.tabIndex = -1;
     const label = create('label', text('选择图表 ', 'Chart ')); select = create('select'); select.className = 'input'; label.appendChild(select);
     button = create('button', text('导出 PNG', 'Export PNG')); button.type = 'button'; button.className = 'btn btn-ghost';
     status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); body = create('div'); body.append(label, button, status); root.append(heading, body); parent.appendChild(root);
     const mounted = root;
     button.addEventListener('click', async () => {
-      if (!authorized() || mounted !== root || root.hidden || button.disabled) return;
+      if (!authorized() || mounted !== root || root.hidden || button.disabled || busy) return;
       const items = charts(), index = Number(select.value), item = items[index];
       if (!item) return;
       const owner = epoch(), run = ++generation;
-      button.disabled = true;
+      const transferFocus = document.activeElement === button;
+      busy = button.disabled = true;
       status.textContent = text('正在生成 PNG…', 'Generating PNG…');
       let result = false;
       try { result = await (typeof dependencies.download === 'function' ? dependencies.download(item.svg, safeFilename(item.filename)) : download(item.svg, item.filename)); } catch {}
       if (run !== generation || owner !== epoch() || !authorized()) return;
-      button.disabled = false;
-      status.textContent = result ? text('PNG 已下载。', 'PNG downloaded.') : text('无法导出 PNG；浏览器可能不支持画布下载，请重试或截图保存。', 'PNG export failed; the browser may not support canvas download. Retry or save a screenshot.');
+      const restoreFocus = transferFocus && document.hidden !== true && document.visibilityState !== 'hidden' && !root.hidden &&
+        root.isConnected !== false && !root.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+        (typeof root.getClientRects !== 'function' || root.getClientRects().length > 0);
+      busy = false;
+      if (update().length) status.textContent = result ? text('PNG 已下载。', 'PNG downloaded.') : text('无法导出 PNG；浏览器可能不支持画布下载，请重试或截图保存。', 'PNG export failed; the browser may not support canvas download. Retry or save a screenshot.');
+      const active = document.activeElement;
+      if (restoreFocus && (!active || active === document.body || active === document.documentElement || active.isConnected === false)) {
+        const target = button.hidden || button.disabled ? root.children[0] : button;
+        if (target && !target.hidden && !target.disabled && target.isConnected !== false && !target.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+            (typeof target.getClientRects !== 'function' || target.getClientRects().length > 0)) target.focus?.({ preventScroll: true });
+      }
     });
     update(); return root;
   }

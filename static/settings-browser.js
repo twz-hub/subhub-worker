@@ -56,6 +56,14 @@
   const reminderDescription = seconds => seconds === '0' ? '关闭' : `提前 ${seconds} 秒`;
   const retentionDays = [1, 7, 30, 90];
   const auditLabels = new Set(['设置已保存', 'Clash 配置已保存', '恢复历史设置', '恢复结果与目标不同']);
+
+  function restoreClipboardFocus(trigger, target, shouldRestore) {
+    if (!shouldRestore) return;
+    const active = document.activeElement;
+    if (active && active !== trigger && active !== document.body && active !== document.documentElement && active.isConnected !== false) return;
+    target.focus();
+    target.select?.();
+  }
   let policy = null, cleanupTimer = null, cleanupList, alertLog;
   const safeRanges = { check_interval_min: [0, 1440], check_timeout_s: [1, 10], auto_disable_n: [0, 99],
     auto_sync_min: [0, 1440], clash_sync_min: [0, 1440] };
@@ -1538,7 +1546,7 @@
     activityRows.dataset.chartShareActivity = 'rows';
     activityRows.setAttribute('role', 'list');
     activityRows.setAttribute('aria-label', '本页分享操作流水');
-    activityRows.tabIndex = 0;
+    activityRows.tabIndex = -1;
     const activityBreakdown = document.createElement('fieldset');
     activityBreakdown.className = 'settings-chart-share-activity-breakdown';
     const activityBreakdownTitle = document.createElement('legend');
@@ -1688,6 +1696,7 @@
         row.append(time, detail);
         return row;
       }));
+      activityRows.tabIndex = events.length ? 0 : -1;
       activityStart.setAttribute('aria-invalid', String(range.invalid === 'start' || range.invalid === 'range'));
       activityEnd.setAttribute('aria-invalid', String(range.invalid === 'end' || range.invalid === 'range'));
       activityJson.disabled = activityCsv.disabled = !range.valid || !events.length || chartShareMetricState !== metrics;
@@ -1833,7 +1842,7 @@
     }
     reset();
     input.addEventListener('input', () => reset());
-    async function copyCode(code, source = 'current', generated = false) {
+    async function copyCode(code, source = 'current', generated = false, trigger = copy) {
       if (!ready()) return;
       reset();
       panel.open = true;
@@ -1842,6 +1851,8 @@
         return;
       }
       const pending = ticket;
+      const restoreFocus = !document.activeElement || document.activeElement === trigger ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       output.value = code;
       output.hidden = discard.disabled = false;
       if (generated) recordMetric('generated');
@@ -1853,8 +1864,7 @@
         if (ticket === pending) feedback.textContent = '已复制图表模板分享码。';
       } catch {
         if (ticket !== pending || !ready()) return;
-        output.focus();
-        output.select();
+        restoreClipboardFocus(trigger, output, restoreFocus);
         feedback.textContent = '请手动复制已选中的分享码。';
       }
     }
@@ -1985,15 +1995,18 @@
       return false;
     }
     function render(message = '', selectedName = list.value) {
+      const focused = document.activeElement;
       const query = search.value.trim().toLocaleLowerCase();
       const groups = [...new Set(rows.map(row => row.group).filter(Boolean))].sort((left, right) => left.localeCompare(right));
       const currentGroup = group.value;
       group.replaceChildren(settingsOption('', '全部分组'), ...groups.map(value => settingsOption(value, value)));
       group.value = groups.includes(currentGroup) ? currentGroup : '';
+      group.disabled = !store.available || !groups.length;
       const matching = rows.filter(row => (!group.value || row.group === group.value) &&
         (!query || `${row.name} ${row.group}`.toLocaleLowerCase().includes(query)));
       list.replaceChildren(settingsOption('', '选择模板'), ...matching.map(row => settingsOption(row.name, `${row.name}${row.group ? ` · ${row.group}` : ''}`)));
       list.value = matching.some(row => row.name === selectedName) ? selectedName : '';
+      list.disabled = !store.available || !matching.length;
       const chosen = selected();
       legend.textContent = `分享模板库 · ${rows.length}/${chartTemplateLimit}`;
       save.disabled = !store.available || !validChartStyle(read()) || rows.length >= chartTemplateLimit;
@@ -2003,6 +2016,11 @@
       remove.textContent = removing ? '再次确认删除所选模板' : '删除所选模板';
       status.textContent = message || (rows.length ? `显示 ${matching.length}/${rows.length} 个模板。仅保存分享码与名称、分组。` :
         store.available ? '本机模板库为空，修改当前样式后可保存。' : '无法读取本机模板库；保留原数据，不允许覆盖。');
+      const active = document.activeElement;
+      if ((focused === group && group.disabled || focused === list && list.disabled) && ready() && library.open &&
+          document.hidden !== true && document.visibilityState !== 'hidden' && search.isConnected !== false && search.getClientRects?.().length !== 0 &&
+          !library.closest('[hidden], [inert], [aria-hidden="true"]') &&
+          (!active || active === focused || active === document.body || active === document.documentElement || active.isConnected === false)) search.focus();
     }
     function changed() {
       removing = undefined;
@@ -2072,7 +2090,7 @@
     copy.addEventListener('click', () => {
       const entry = selected();
       if (!entry || !live(copy)) return;
-      const copying = sharing.copyCode(entry.code, 'library');
+      const copying = sharing.copyCode(entry.code, 'library', false, copy);
       status.textContent = `已准备复制“${entry.name}”的分享码。`;
       return copying;
     });
@@ -2091,7 +2109,7 @@
       name.value = category.value = '';
       cancelRemoval();
       render(`已删除“${entry.name}”。已发出的分享码不受影响。`);
-      list.focus();
+      (list.disabled ? name : list).focus();
     });
     function sync() {
       rows = store.read();
@@ -2225,6 +2243,7 @@
     const bars = document.createElement('div');
     bars.className = 'settings-alert-bars';
     bars.setAttribute('role', 'group');
+    bars.tabIndex = 0;
     const summary = document.createElement('p');
     summary.setAttribute('role', 'status');
     const exports = document.createElement('div');
@@ -3762,7 +3781,7 @@
         const message = `已将 ${changes.length} 项收录预设移至${groupLabel(moved)}，跳过 ${checked.length - changes.length} 项。`;
         if (commit(next, message, { moved })) {
           history.add(group, source, changes, checked.length - changes.length);
-          select.focus();
+          focusSelection();
         } else {
           invalidate('移动未写入，已保留勾选，请重新预览后重试。');
           previewMove.focus();
@@ -3813,6 +3832,9 @@
       destination.value = item ? groupKey(item) : 'none';
       updateMove();
     }
+    function focusSelection() {
+      [select, preview, filter].find(control => !control.disabled && !control.hidden)?.focus();
+    }
     function render(message = '', preferred = '', scope = groupFilter.value) {
       cancelRemoval(message);
       const criteria = libraryFilterState();
@@ -3836,7 +3858,7 @@
         `${groupLabel(item)} · ${sources.get(item.source)} · ${new Date(item.time).toLocaleString()} · ${item.fields.length} 周期列 / ${item.delta.length} 差值列`)));
       const chosen = rows.find(item => identity(item) === preferred) || rows[0];
       select.value = chosen ? identity(chosen) : '';
-      select.disabled = !rows.length;
+      select.disabled = rows.length < 2;
       clear.disabled = !items.length;
       showSelection();
       batch.render(rows, groups);
@@ -3880,7 +3902,7 @@
       if (remaining.length >= limit) return cancelRemoval(`已满 ${limit} 项，请先移除不需要的分享码。`);
       const message = previous ? '相同来源和字段已收录，已更新收录时间，分组不变。' : '已收录分享码。';
       const next = [{ ...(previous || candidate), time: Date.now() }, ...remaining];
-      if (commit(next, message, { showAll: true })) select.focus();
+      if (commit(next, message, { showAll: true })) focusSelection();
     });
     filter.addEventListener('change', () => render());
     groupFilter.addEventListener('change', () => render());
@@ -3913,7 +3935,7 @@
       const moved = shareInGroup(item, group);
       if (moved.group === item.group) return;
       const next = items.map(row => row === item ? moved : row);
-      if (commit(next, `已从${groupLabel(item)}移至${groupLabel(moved)}，收录时间不变。`, { moved })) select.focus();
+      if (commit(next, `已从${groupLabel(item)}移至${groupLabel(moved)}，收录时间不变。`, { moved })) focusSelection();
     });
     preview.addEventListener('click', () => {
       const item = selected();
@@ -3921,7 +3943,7 @@
     });
     copy.addEventListener('click', () => {
       const item = selected();
-      if (item && ready()) return copyCode(item, item.source);
+      if (item && ready()) return copyCode(item, item.source, copy);
     });
     function requestRemoval(all) {
       if (!ready() || !items.length) return;
@@ -4018,10 +4040,12 @@
       if (clear) incoming.value = '';
       read.disabled = discard.disabled = !incoming.value;
     }
-    async function copyCode(item, source) {
+    async function copyCode(item, source, trigger = copy) {
       reset('', true);
       const ticket = request;
       const code = alertPresetCode(item);
+      const restoreFocus = !document.activeElement || document.activeElement === trigger ||
+        document.activeElement === document.body || document.activeElement === document.documentElement;
       outgoing.value = code;
       outgoing.hidden = false;
       discard.disabled = false;
@@ -4031,15 +4055,14 @@
         if (request === ticket && current()) preview.textContent = '已复制分享码，仅包含字段标识。';
       } catch {
         if (request !== ticket || !current()) return;
-        outgoing.focus();
-        outgoing.select();
+        restoreClipboardFocus(trigger, outgoing, restoreFocus);
         preview.textContent = '浏览器未允许复制，请手动复制已选中的分享码。';
       }
     }
     copy.addEventListener('click', () => {
       if (!ready()) return;
       const item = selected();
-      if (item) return copyCode(item, 'generated');
+      if (item) return copyCode(item, 'generated', copy);
     });
     incoming.addEventListener('input', () => reset());
     discard.addEventListener('click', () => {
@@ -4141,7 +4164,7 @@
       title.textContent = `我的字段预设 · ${items.length}/${limit}`;
       name.value = '';
       name.disabled = save.disabled = !store?.available;
-      select.disabled = !items.length;
+      select.disabled = items.length < 2;
       select.replaceChildren(...items.map(item => settingsOption(item.name, item.name)));
       select.value = preferred || items[0]?.name || '';
       showSelection();
@@ -4168,7 +4191,7 @@
       if (!store.write(next.length ? next : null)) return reset('无法写入预设，请检查本机存储或其他标签页的修改。');
       items = next;
       render(preferred, message);
-      (items.length ? select : name).focus();
+      (select.disabled ? (items.length ? apply : name) : select).focus();
     }
     function confirmAction(action, item, button, text) {
       const signature = JSON.stringify([action, item]);
@@ -4593,6 +4616,7 @@
     const chart = document.createElement('div');
     chart.className = 'settings-alert-bars';
     chart.setAttribute('role', 'group');
+    chart.tabIndex = 0;
     const result = document.createElement('p');
     result.setAttribute('role', 'status');
     const reset = document.createElement('button');

@@ -2,6 +2,7 @@
 
 (() => {
   let dependencies = {}, root = null, content = null, status = null, revision = 0;
+  let reviewTimer = null;
   let format = 'text', includeQuota = false;
   const allowed = () => dependencies.authorized?.() === true;
   const text = (zh, en) => globalThis.SubHubI18n?.getLang?.() === 'en' ? en : zh;
@@ -9,6 +10,25 @@
   const count = value => Number.isSafeInteger(value) && value >= 0;
   const reviewWindow = 10 * 60 * 1000;
   const now = () => typeof dependencies.now === 'function' ? dependencies.now() : Date.now();
+  function cancelReviewTimer() {
+    if (reviewTimer === null) return;
+    const handle = reviewTimer;
+    reviewTimer = null;
+    if (typeof dependencies.cancelSchedule === 'function') dependencies.cancelSchedule(handle);
+    else if (typeof dependencies.schedule !== 'function') clearTimeout(handle);
+  }
+  function scheduleReviewTimer(callback, delay) {
+    if (typeof dependencies.schedule === 'function') return dependencies.schedule(callback, delay);
+    return setTimeout(callback, delay);
+  }
+  function scheduleReviewExpiry(expire, delay) {
+    let handle;
+    handle = scheduleReviewTimer(() => {
+      if (reviewTimer === handle) reviewTimer = null;
+      expire();
+    }, delay);
+    reviewTimer = handle;
+  }
   const create = (tag, value, className) => {
     const element = document.createElement(tag);
     if (value !== undefined) element.textContent = String(value);
@@ -58,12 +78,14 @@
   }
 
   function clear() {
+    cancelReviewTimer();
     revision++; includeQuota = false; format = 'text'; content?.replaceChildren();
     if (status) status.textContent = '';
     if (root) root.hidden = true;
   }
 
   function update() {
+    cancelReviewTimer();
     if (!root || !content) return;
     if (!allowed()) { clear(); return; }
     const focusTarget = (node, key) => {
@@ -79,6 +101,8 @@
     if (active && content.contains?.(active)) focusKey = active.getAttribute?.('data-share-v2-focus') || null;
     const owner = dependencies.epoch?.(), version = ++revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
+    const focusVisible = target => target?.isConnected !== false && !target?.hidden &&
+      !target?.closest?.('[hidden], [inert], [aria-hidden="true"]') && target?.getClientRects?.().length !== 0;
     root.hidden = false; content.replaceChildren();
     let preview = null, generatedAt = 0, previewInfo = null, generation = 0;
     const heading = create('h3', text('分享快照导出', 'Share snapshot export'));
@@ -102,7 +126,7 @@
     download.setAttribute('data-share-v2-focus', 'download');
     for (const button of [generate, copy, download]) button.type = 'button';
     copy.disabled = download.disabled = true;
-    const output = create('pre', undefined, 'panel-share-v2-output'); output.tabIndex = 0;
+    const output = create('pre', undefined, 'panel-share-v2-output'); output.tabIndex = -1;
     output.setAttribute('data-share-v2-focus', 'preview');
     output.setAttribute('aria-label', text('匿名快照导出预览', 'Anonymous snapshot export preview'));
     previewInfo = create('p', undefined, 'panel-share-v2-preview-info');
@@ -115,7 +139,7 @@
     reviewLabel.append(reviewed, create('span', text('我已检查当前预览，确认可以分享。', 'I reviewed the current preview and confirm it is safe to share.')));
     const clearPreview = create('button', text('清除预览', 'Clear preview'), 'btn btn-ghost'); clearPreview.type = 'button'; clearPreview.disabled = true;
     clearPreview.setAttribute('data-share-v2-focus', 'clear');
-    let busy = false, operation = 0, reviewWasDisabled = null;
+    let busy = false, operation = 0, reviewWasDisabled = null, busyFocus = null;
     const enableActions = () => {
       copy.disabled = busy || !preview || !reviewed.checked;
       download.disabled = busy || copy.disabled || typeof dependencies.downloadText !== 'function';
@@ -133,15 +157,21 @@
     };
     const revokeReview = () => {
       const restoreFocus = [reviewed, copy, download].includes(document.activeElement);
+      const activeOperation = operation, pendingFocus = busyFocus;
       operation++;
+      busyFocus = null;
       reviewed.checked = false; reviewed.disabled = true;
       setBusy(false);
       reviewed.disabled = true;
       if (restoreFocus) generate.focus();
+      else if (pendingFocus?.token === activeOperation && pendingFocus.owned &&
+          (document.activeElement === document.body || document.activeElement === document.documentElement || !document.activeElement?.isConnected) &&
+          focusVisible(root) && focusVisible(generate) && !document.hidden && document.visibilityState !== 'hidden') generate.focus({ preventScroll: true });
     };
     const invalidate = () => {
+      cancelReviewTimer();
       revokeReview();
-      preview = null; output.textContent = ''; previewInfo.textContent = '';
+      preview = null; output.textContent = ''; output.tabIndex = -1; previewInfo.textContent = '';
       clearPreview.disabled = true;
       status.textContent = text('选项已变化；请重新生成预览。', 'Options changed; generate a new preview.');
     };
@@ -149,7 +179,7 @@
       const age = now() - generatedAt;
       if (!current() || !preview || generation !== captured || !Number.isFinite(age) || age < 0) return;
       if (age < reviewWindow) {
-        (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow - age);
+        scheduleReviewExpiry(() => expireReview(captured), reviewWindow - age);
         return;
       }
       revokeReview();
@@ -181,14 +211,15 @@
         invalidate(); status.textContent = noSources();
         return;
       }
+      cancelReviewTimer();
       operation++;
-      preview = serialize(data, format, includeQuota); output.textContent = preview;
+      preview = serialize(data, format, includeQuota); output.textContent = preview; output.tabIndex = 0;
       previewInfo.textContent = text('预览范围：' + data.rows.length + ' 个已加载来源' + (data.truncated ? '（已截断）' : '') + '；' + preview.length + ' 个字符，UTF-8 ' + utf8Bytes(preview) + ' 字节。计数只代表当前预览。',
         'Preview scope: ' + data.rows.length + ' loaded sources' + (data.truncated ? ' (truncated)' : '') + '; ' + preview.length + ' characters, ' + utf8Bytes(preview) + ' UTF-8 bytes. Counts describe this preview only.');
       generatedAt = now(); reviewed.checked = false; reviewed.disabled = clearPreview.disabled = false; enableActions();
       status.textContent = text('请检查预览并勾选确认。面板审核窗口为 10 分钟；来源数据变化后需重新生成。未知值保持未知，节点数不按来源求和。', 'Review the preview and confirm. The panel review window lasts 10 minutes; regenerate if source data changes. Unknown values stay unknown; source node counts are not summed.');
       const captured = ++generation;
-      (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow);
+      scheduleReviewExpiry(() => expireReview(captured), reviewWindow);
     });
     const run = async (kind, button) => {
       if (!current() || busy || !preview || !reviewed.checked || button.disabled) return;
@@ -197,7 +228,9 @@
         invalidate(); status.textContent = text('审核窗口已过期或来源数据已变化。请重新生成、检查并确认预览；尚未执行复制或下载。', 'The review window expired or source data changed. Regenerate, review and confirm the preview; nothing was copied or downloaded.');
         return;
       }
-      const captured = preview, selectedFormat = format, token = ++operation; setBusy(true);
+      const captured = preview, selectedFormat = format, token = ++operation, ownedFocus = document.activeElement === button;
+      if (ownedFocus) busyFocus = { token, owned: true };
+      setBusy(true);
       status.textContent = kind === 'copy' ? text('正在复制匿名快照…', 'Copying anonymous snapshot…') : text('正在准备匿名快照下载…', 'Preparing anonymous snapshot download…');
       try {
         const callback = kind === 'copy' ? dependencies.copyText : dependencies.downloadText;
@@ -205,7 +238,17 @@
         if (current() && token === operation && captured === preview) status.textContent = kind === 'copy' ? text('匿名快照已复制。', 'Anonymous snapshot copied.') : text('匿名快照已交给浏览器下载。', 'Anonymous snapshot sent to the browser for download.');
       } catch {
         if (current() && token === operation && captured === preview) status.textContent = text('操作未完成；可选中预览手动复制，或检查浏览器下载/剪贴板权限后重试。', 'Action failed. Select the preview to copy manually, or check browser download/clipboard permissions and retry.');
-      } finally { if (current() && token === operation && captured === preview) setBusy(false); }
+      } finally {
+        if (current() && token === operation && captured === preview) {
+          setBusy(false);
+          if (busyFocus?.token === token) {
+            busyFocus = null;
+            const active = document.activeElement;
+            if (ownedFocus && (active === document.body || active === document.documentElement || !active?.isConnected) &&
+                focusVisible(root) && focusVisible(button) && !document.hidden && document.visibilityState !== 'hidden') button.focus({ preventScroll: true });
+          }
+        }
+      }
     };
     copy.addEventListener('click', () => run('copy', copy)); download.addEventListener('click', () => run('download', download));
     controls.append(formatLabel, quotaLabel); actions.append(generate, copy, download);
@@ -214,7 +257,7 @@
     status.textContent = text('尚未生成快照；导出只读取当前已加载来源。', 'No snapshot generated; exports read only currently loaded sources.');
     if (focusKey) {
       const target = focusTarget(content, focusKey);
-      (target && !target.disabled ? target : focusTarget(content, 'generate'))?.focus?.();
+      (target && !target.disabled && (focusKey !== 'preview' || target.textContent) ? target : focusTarget(content, 'generate'))?.focus?.();
     }
   }
 

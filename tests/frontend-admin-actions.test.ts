@@ -41,7 +41,7 @@ function fixture() {
     ${section('async function api(path, opts) {', 'let setupRequired = false;')}
     ${section('let setupRequired = false;', 'function renderAuthMode() {')}
     ${section('function post(path, body) {', 'function toast(')}
-    ${section("$('#backupList').addEventListener", "$('#setAutoSync').addEventListener")}
+    ${section('let backupRequest = 0;', "$('#setAutoSync').addEventListener")}
     ${section("$('#btnCreateToken').addEventListener", '/* ---------------- 设置 ---------------- */')}
     ${section("$('#btnCreateUser').addEventListener", '/* ---------------- 启动 ---------------- */')}
     return { api, expire: showAuthMask };

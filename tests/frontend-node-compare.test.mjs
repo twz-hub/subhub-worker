@@ -5,22 +5,39 @@ import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/node-compare.js', import.meta.url), 'utf8');
 const quality = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
-function fixture() {
+function fixture(dependencies = {}) {
   class Element {
-    children = []; attributes = {}; events = {}; hidden = false; disabled = false; text = ''; isConnected = true;
+    children = []; attributes = {}; events = {}; hidden = false; text = ''; _disabled = false; focusCalls = 0; rendered = true;
     constructor(tag) { this.tag = tag; }
-    set textContent(value) { this.text = String(value); this.children = []; }
+    get disabled() { return this._disabled; }
+    set disabled(value) { this._disabled = value; if (value && document.activeElement === this) document.activeElement = document.body; }
+    get isConnected() { return this === document.documentElement || this.parent?.isConnected === true; }
+    set textContent(value) { this.replaceChildren(); this.text = String(value); }
     get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
-    append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
+    append(...children) { for (const child of children) { child.remove(); child.parent = this; this.children.push(child); } }
     appendChild(child) { this.append(child); return child; }
-    replaceChildren() { this.text = ''; this.children = []; }
-    setAttribute(name, value) { this.attributes[name] = value; }
+    replaceChildren() { for (const child of [...this.children]) child.remove(); this.text = ''; }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    getAttribute(name) { return this.attributes[name] ?? null; }
+    removeAttribute(name) { delete this.attributes[name]; }
     addEventListener(name, callback) { this.events[name] = callback; }
     contains(child) { return child === this || this.children.some(item => item.contains(child)); }
-    closest() { return this.hidden ? this : this.parent?.closest() || null; }
-    focus() { document.activeElement = this; }
+    closest(selector) {
+      for (let node = this; node; node = node.parent) {
+        if (selector.split(',').some(item => item.trim() === '[hidden]' && node.hidden || item.trim() === '[inert]' && node.inert || item.trim() === '[aria-hidden="true"]' && node.getAttribute('aria-hidden') === 'true')) return node;
+      }
+      return null;
+    }
+    getClientRects() { for (let node = this; node; node = node.parent) if (node.hidden || !node.rendered) return []; return this.isConnected ? [{}] : []; }
+    focus() { this.focusCalls++; if (!this.disabled && this.isConnected && !this.closest('[hidden], [inert]') && this.getClientRects().length) document.activeElement = this; }
+    remove() {
+      if (!this.parent) return;
+      if (this.contains(document.activeElement)) document.activeElement = document.body;
+      this.parent.children = this.parent.children.filter(child => child !== this); this.parent = null;
+    }
   }
-  const document = { createElement: tag => new Element(tag), createElementNS: (namespace, tag) => new Element(tag), body: new Element('body'), activeElement: new Element('button'), querySelectorAll: () => [] };
+  const document = { createElement: tag => new Element(tag), createElementNS: (namespace, tag) => new Element(tag), activeElement: null, hidden: false, visibilityState: 'visible', querySelectorAll: () => [] };
+  document.documentElement = new Element('html'); document.body = new Element('body'); document.documentElement.appendChild(document.body); document.activeElement = document.body;
   const parent = new Element('div');
   let admin = true, epoch = 1, selected = ['one', 'two'], language = 'zh-CN';
   const now = new Date().toISOString();
@@ -30,9 +47,10 @@ function fixture() {
   const context = { window, document, Set, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('comparison must stay local'); } };
   runInNewContext(quality + script, context);
   const api = window.SubHubNodeCompare;
-  api.bind({ authorized: () => admin, epoch: () => epoch, getNodes: () => nodes, getSelected: () => selected, countryLabel: () => '日本' });
+  api.bind({ authorized: () => admin, epoch: () => epoch, getNodes: () => nodes, getSelected: () => selected, countryLabel: () => '日本', ...dependencies });
   const trigger = api.mount(parent);
   const mask = document.body.children[0];
+  document.body.appendChild(parent);
   return { api, trigger, mask, nodes, document, context, select(value) { selected = value; api.update(); }, auth(value) { admin = value; epoch++; }, language(value) { language = value; } };
 }
 
@@ -134,21 +152,34 @@ test('comparison explains latency against a bounded selected-set median without 
   assert.match(view.mask.textContent, /相对所选节点中位数 未知/);
 });
 
-test('radar never draws a complete evidence polygon for missing dimensions and provides text equivalents', () => {
+test('radar omits empty grids for unknown evidence and preserves partial axes with text equivalents', () => {
   const view = fixture();
   for (const node of view.nodes) { delete node.latency_ms; node.history = []; node.status = 'unknown'; }
   view.language('en'); view.api.open();
   const descendants = node => [node, ...node.children.flatMap(descendants)];
   const elements = descendants(view.mask);
-  assert.equal(elements.filter(node => node.tag === 'svg').length, 2);
+  assert.equal(elements.filter(node => node.tag === 'svg').length, 0);
   assert.equal(elements.some(node => node.attributes.class === 'node-radar-area'), false);
   assert.equal(elements.some(node => node.attributes.class === 'node-radar-point'), false);
+  assert.equal(elements.filter(node => node.className === 'node-radar-values').length, 2);
+  assert.equal(elements.filter(node => node.className === 'node-compare-values').length, 2);
   assert.match(view.mask.textContent, /Low-latency index: Unknown/);
   assert.match(view.mask.textContent, /Missing data is unknown/);
+  assert.match(view.mask.textContent, /复制对比摘要/);
   view.nodes[0].latency_ms = 0;
   view.api.update();
+  assert.equal(descendants(view.mask).filter(node => node.tag === 'svg').length, 1);
   assert.equal(descendants(view.mask).filter(node => node.attributes.class === 'node-radar-point').length, 1);
   assert.equal(descendants(view.mask).some(node => node.attributes.class === 'node-radar-area'), false);
+  delete view.nodes[0].latency_ms;
+  view.nodes[0].history = [{ ok: 0, t: new Date().toISOString() }];
+  view.api.update();
+  assert.equal(descendants(view.mask).filter(node => node.tag === 'svg').length, 1);
+  assert.equal(descendants(view.mask).filter(node => node.attributes.class === 'node-radar-point').length, 2);
+  assert.match(view.mask.textContent, /Sample success: 0%/);
+  view.nodes[0].history = [];
+  view.api.update();
+  assert.equal(descendants(view.mask).some(node => node.tag === 'svg'), false);
   view.auth(false); view.api.update();
   assert.equal(descendants(view.mask).some(node => node.tag === 'svg'), false);
 });
@@ -216,6 +247,31 @@ test('comparison update closes when an authorization epoch changes while open', 
   assert.doesNotMatch(view.mask.textContent, /Node one/);
 });
 
+for (const staleResult of [true, false]) {
+  test(`a late comparison copy (${staleResult}) cannot update or unlock a newly opened dialog`, async () => {
+    const view = fixture(), copies = [];
+    view.api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => view.nodes,
+      getSelected: () => ['one', 'two'], copyText: () => new Promise(resolve => copies.push(resolve)) });
+    view.api.open();
+    const copyButton = view.mask.children[0].children.find(item => item.text === '复制对比摘要');
+    const older = copyButton.events.click();
+    view.mask.events.keydown({ key: 'Escape', preventDefault() {} });
+    view.api.open();
+    assert.equal(copyButton.disabled, false);
+    const newer = copyButton.events.click();
+    const status = view.mask.children[0].children[2], before = status.textContent;
+    copies[0](staleResult);
+    await older;
+    assert.equal(status.textContent, before);
+    assert.equal(copyButton.disabled, true);
+    assert.equal(copyButton.attributes['aria-busy'], 'true');
+    copies[1](true);
+    await newer;
+    assert.match(status.textContent, /对比摘要已复制/);
+    assert.equal(copyButton.disabled, false);
+  });
+}
+
 test('radar text alternatives remain synchronized with plotted evidence', () => {
   const view = fixture();
   view.api.open();
@@ -227,5 +283,64 @@ test('radar text alternatives remain synchronized with plotted evidence', () => 
     const list = figure.children.find(child => child.tag === 'ul');
     assert.ok(list && list.children.length === 3);
     assert.ok(figure.children.some(child => child.tag === 'figcaption'));
+  }
+});
+
+test('comparison copy keeps same-projection refreshes pending but invalidates changed evidence', async () => {
+  const writes = [], resolves = [];
+  const view = fixture({ copyText: value => {
+    writes.push(value);
+    return new Promise(resolve => resolves.push(resolve));
+  } });
+  view.api.open();
+  const dialog = view.mask.children[0];
+  const copyButton = dialog.children.find(item => item.text === '复制对比摘要');
+  const status = dialog.children[2];
+
+  copyButton.focus();
+  const unchanged = copyButton.events.click();
+  assert.equal(copyButton.disabled, true);
+  const outside = view.document.createElement('input'); view.document.body.appendChild(outside); outside.focus();
+  view.nodes[2].latency_ms = 99;
+  view.api.update();
+  assert.equal(copyButton.disabled, true);
+  assert.equal(view.document.activeElement, outside);
+  resolves.shift()(true);
+  await unchanged;
+  assert.equal(copyButton.disabled, false);
+  assert.match(status.textContent, /对比摘要已复制/);
+
+  const changed = copyButton.events.click();
+  assert.equal(copyButton.disabled, true);
+  view.nodes[0].latency_ms = 88;
+  view.api.update();
+  const refreshedStatus = status.textContent;
+  assert.equal(copyButton.disabled, false);
+  assert.equal(view.document.activeElement, outside);
+  resolves.shift()(true);
+  await changed;
+  assert.equal(copyButton.disabled, false);
+  assert.equal(status.textContent, refreshedStatus);
+
+  const replacement = copyButton.events.click();
+  resolves.shift()(true);
+  await replacement;
+  assert.equal(writes.length, 3);
+  assert.match(status.textContent, /对比摘要已复制/);
+});
+
+test('focused comparison copies restore their action after success or failure releases focus', async () => {
+  for (const result of [true, false]) {
+    const resolves = [];
+    const view = fixture({ copyText: () => new Promise(resolve => resolves.push(resolve)) });
+    view.api.open();
+    const copyButton = view.mask.children[0].children.find(item => item.text === '复制对比摘要');
+    copyButton.focus();
+    const copying = copyButton.events.click();
+    assert.equal(view.document.activeElement, view.document.body);
+    resolves[0](result);
+    await copying;
+    assert.equal(view.document.activeElement, copyButton, String(result));
+    assert.equal(copyButton.disabled, false, String(result));
   }
 });

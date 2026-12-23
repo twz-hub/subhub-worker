@@ -4,10 +4,17 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/command-palette.js', import.meta.url), 'utf8');
-function fixture(useFocusHelpers = false) {
+function fixture(useFocusHelpers = false, storedRecent = null) {
   let authorized = true, epoch = 1, modal = false, lang = 'zh-CN';
   let nodes = [];
   const calls = [], listeners = new Map();
+  const storage = new Map();
+  if (storedRecent) storage.set('subhub_command_recent_v2', JSON.stringify(storedRecent));
+  const localStorage = {
+    getItem(key) { return storage.get(key) ?? null; },
+    setItem(key, value) { storage.set(key, String(value)); },
+    removeItem(key) { storage.delete(key); },
+  };
   const document = { activeElement: null };
   class Element {
     constructor(tagName = 'div') { this.tagName = tagName; }
@@ -28,7 +35,7 @@ function fixture(useFocusHelpers = false) {
   }
   Object.assign(document, { body: new Element('body'), createElement: tag => new Element(tag),
     querySelectorAll: () => modal ? [new Element()] : [], addEventListener: (name, callback) => listeners.set(name, callback) });
-  const context = { window: {}, document, SubHubI18n: { getLang: () => lang }, fetch() { assert.fail('palette must not request'); } };
+  const context = { window: {}, document, localStorage, SubHubI18n: { getLang: () => lang }, fetch() { assert.fail('palette must not request'); } };
   runInNewContext(script, context);
   const api = context.window.SubHubCommandPalette;
   const dependencies = { authorized: () => authorized, epoch: () => epoch, getNodes: () => nodes,
@@ -49,6 +56,7 @@ function fixture(useFocusHelpers = false) {
     listeners.get('keydown')(event); return event;
   };
   return { api, parent, mask, dialog, input, results, status, close, document, calls, key,
+    storage,
     setNodes(value) { nodes = value; }, setSession(value, nextEpoch = epoch + 1) { authorized = value; epoch = nextEpoch; },
     setModal(value) { modal = value; }, setLang(value) { lang = value; },
     search(value) { input.value = value; input.events.input({ target: input }); } };
@@ -92,6 +100,42 @@ test('advanced node filters enforce latency and freshness boundaries', () => {
   assert.equal(view.api.nodeMatchScore({ id: 'b', name: 'B', latency_ms: 501, last_check: current }, query), -1);
   assert.equal(view.api.nodeMatchScore({ id: 'c', name: 'C', latency_ms: 200, last_check: '2020-01-01T00:00:00Z' }, query), -1);
   assert.equal(view.api.nodeMatchScore({ id: 'd', name: 'D', latency_ms: 200 }, view.api.parseQuery('fresh:missing')), 0);
+});
+
+test('latency filters accept each comparison operator and reject malformed combinations', () => {
+  const view = fixture();
+  for (const [prefix, operator] of [['<', 'lt'], ['<=', 'lte'], ['>', 'gt'], ['>=', 'gte']]) {
+    const parsed = view.api.parseQuery('latency:' + prefix + '300');
+    assert.equal(parsed.error, undefined, prefix);
+    assert.equal(parsed.filters.latency.operator, operator, prefix);
+    assert.equal(parsed.filters.latency.value, 300, prefix);
+  }
+  for (const value of ['<', '<=', '>', '>=', '<100-300', '>=100-300', '=>300', '-1', 'Infinity']) {
+    assert.match(view.api.parseQuery('latency:' + value).error, /无效|Invalid/, value);
+  }
+});
+
+test('latency comparison filters keep their inclusive and exclusive boundaries in search results', () => {
+  const view = fixture();
+  view.setNodes([299, 300, 301].map(latency => ({ id: 'node-' + latency, name: 'Latency ' + latency, latency_ms: latency })));
+  view.api.open();
+  for (const [prefix, names] of [['<', ['Latency 299']], ['<=', ['Latency 299', 'Latency 300']], ['>', ['Latency 301']], ['>=', ['Latency 300', 'Latency 301']]]) {
+    view.search('latency:' + prefix + '300');
+    assert.deepEqual(view.results.children.map(row => row.children[0].textContent), names, prefix);
+  }
+});
+
+test('latency filters exclude missing and invalid measurements without excluding a measured zero', () => {
+  const view = fixture();
+  for (const queryText of ['latency:300', 'latency:0-300', 'latency:<300', 'latency:<=300', 'latency:>0', 'latency:>=0']) {
+    const query = view.api.parseQuery(queryText);
+    for (const latency of [undefined, null, '', false, true, '10', -1, NaN, Infinity, {}]) {
+      assert.equal(view.api.nodeMatchScore({ id: 'invalid', name: 'Invalid', latency_ms: latency }, query), -1, queryText + ': ' + String(latency));
+    }
+  }
+  view.setNodes([{ id: 'missing', name: 'Missing', latency_ms: null }, { id: 'measured', name: 'Measured zero', latency_ms: 0 }]);
+  view.api.open(); view.search('latency:300');
+  assert.deepEqual(view.results.children.map(row => row.children[0].textContent), ['Measured zero']);
 });
 
 test('global search shortcut leaves editable controls and contenteditable regions alone', () => {
@@ -488,4 +532,20 @@ test('recent node restoration obeys the 5000-node local search window', () => {
   view.api.open();
   assert.doesNotMatch(view.results.textContent, /Recent edge|最近打开/);
   assert.equal(view.results.children.some(row => row.textContent.includes('节点详情')), false);
+});
+
+test('recent selections stay in memory and legacy persisted IDs are discarded', () => {
+  const view = fixture(false, [{ kind: 'node', id: 'previous-account-node' }]);
+  const key = 'subhub_command_recent_v2';
+  assert.equal(view.storage.has(key), false);
+  view.setNodes([{ id: 'current-node', name: 'Current account node' }]);
+  view.api.open(); view.search('Current account'); view.key('Enter');
+  assert.equal(view.storage.has(key), false);
+  view.api.open();
+  assert.match(view.results.textContent, /Current account node/);
+  assert.match(view.results.textContent, /最近打开/);
+  view.api.clear();
+  view.api.bind({ authorized: () => true, epoch: () => 2, getNodes: () => [], goto() {}, onNode() {} });
+  view.api.open();
+  assert.doesNotMatch(view.results.textContent, /previous-account-node|Current account node|最近打开/);
 });

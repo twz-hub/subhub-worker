@@ -1,4 +1,4 @@
-/* Personal subscription access and administrator review. */
+/* Subscription access, administrator review and source traffic overview. */
 'use strict';
 
 window.SubHubSubscriptionAccess = (() => {
@@ -27,6 +27,32 @@ window.SubHubSubscriptionAccess = (() => {
     if (format === 'singbox' || format === 'base64') query.set('target', format);
     if (download) query.set('download', '1');
     return origin + '/sub/' + encodeURIComponent(token) + (query.size ? '?' + query.toString() : '');
+  }
+
+  function renderTraffic(subs, loaded, failed, trafficBar) {
+    const session = deps.getSession();
+    if (!session.authenticated || !session.admin) return;
+    const box = deps.$('#trafficList'), hint = deps.$('#trafficHint');
+    if (!loaded) {
+      hint.textContent = '';
+      box.innerHTML = '<div class="empty-mini">' + (failed ? '订阅来源读取失败，请刷新重试' : '加载中') + '</div>';
+      return;
+    }
+    const tracked = subs.filter(item => Number.isSafeInteger(item.traffic?.total) && item.traffic.total > 0);
+    hint.textContent = tracked.length + '/' + subs.length;
+    if (!tracked.length) {
+      box.innerHTML = '<div class="empty-mini">' + (subs.length ? '订阅源暂未上报流量信息' : '暂无订阅流量<button class="link-btn" data-goto="import">添加订阅源 ' + deps.iconHTML('arrow-right', 'ic-xs') + '</button>') + '</div>';
+      return;
+    }
+    let total = 0, totalKnown = true, used = 0, expire = 0, known = true;
+    for (const { traffic } of tracked) {
+      if (Number.isSafeInteger(total + traffic.total)) total += traffic.total;
+      else totalKnown = false;
+      if (Number.isSafeInteger(traffic.upload) && traffic.upload >= 0 && Number.isSafeInteger(traffic.download) && traffic.download >= 0 && Number.isSafeInteger(used + traffic.upload + traffic.download)) used += traffic.upload + traffic.download;
+      else known = false;
+      if (Number.isFinite(traffic.expire) && traffic.expire > 0 && traffic.expire <= 253402271999 && (!expire || traffic.expire < expire)) expire = traffic.expire;
+    }
+    box.innerHTML = (totalKnown ? '<div class="tr-agg">' + trafficBar({ upload: known ? used : null, download: 0, total, expire }) + '</div>' : '') + tracked.map(item => '<div class="tr-row"><span class="tr-name" title="' + deps.esc(item.name) + '">' + deps.esc(item.name) + '</span>' + trafficBar(item.traffic) + '</div>').join('');
   }
 
   function current(session) {
@@ -349,5 +375,5 @@ window.SubHubSubscriptionAccess = (() => {
     clear();
   }
 
-  return { bind, clear, loadMine, loadRequests, subscriptionUrl, getUrl, copy, download };
+  return { bind, clear, loadMine, loadRequests, subscriptionUrl, getUrl, copy, download, renderTraffic };
 })();

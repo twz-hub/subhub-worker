@@ -35,7 +35,6 @@ let cancelActiveModal = null;
 let cancelImportPreview = null;
 
 
-/* ---------------- 基础工具 ---------------- */
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g,
     c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -58,7 +57,6 @@ async function api(path, opts) {
   try {
     resp = await fetch(path, {
       ...(opts || {}),
-      // 30s 兜底防永久假死；调用方显式传入 signal 时不覆盖
       signal: (opts && opts.signal) || AbortSignal.timeout(30000),
     });
   } catch (e) {
@@ -66,10 +64,9 @@ async function api(path, opts) {
       ? '请求超时（30 秒）' : ('网络错误：' + e.message));
   }
   let data = null;
-  try { data = await resp.json(); } catch (e) { /* 非 JSON（如反代错误页） */ }
+  try { data = await resp.json(); } catch (e) { }
   if (epoch !== authEpoch) throw new Error('登录状态已变更，请重试');
   if (data === null || typeof data !== 'object') {
-    // 200 但非 JSON：绝不能当作成功继续传播 undefined
     throw new Error(resp.ok ? '响应格式异常 (' + resp.status + ')'
       : '请求失败 (' + resp.status + ')');
   }
@@ -97,7 +94,6 @@ function showAuthMask(setup = false) {
   globalThis.SubHubPanelAccessibility?.clear();
   globalThis.SubHubMobileUX?.cancel();
   const authOrigin = typeof document === 'undefined' ? null : document.activeElement;
-  // Invalidate in-flight responses before clearing the previous account's data.
   authEpoch++;
   globalThis.SubHubImportTemplates?.clear();
   globalThis.SubHubSettingsBrowser?.clear();
@@ -184,12 +180,14 @@ function showAuthMask(setup = false) {
     'clashApiSecret', 'newUsername', 'newUserPwd', 'restoreFile']) {
     $('#' + id).value = '';
   }
-  // Expired requests must not own shared controls in the next session.
-  for (const id of ['btnImportPaste', 'btnImportSub', 'btnImportFile', 'previewConfirm', 'btnRefreshSubs', 'btnCreateToken', 'btnCreateUser']) btnBusy($('#' + id), false);
+  for (const id of ['authGo', 'btnRefreshSummary', 'btnCopyLinks', 'btnSyncClash', 'btnImportPaste', 'btnImportSub', 'btnImportFile', 'previewConfirm', 'btnRefreshSubs', 'btnCreateToken', 'btnCreateUser']) btnBusy($('#' + id), false);
+  $('#authModeLogin').disabled = false;
+  $('#authModeRegister').disabled = false;
   $('#previewCancel').disabled = false;
   $('#previewGroup').disabled = false;
   $('#clashApiSecret').placeholder = 'secret（没有可留空）';
   $('#countryFilter').innerHTML = '<option value="">不限地区或分组</option>';
+  $('#countryFilter').disabled = true;
   setNodeFilters({ q: '', status: '', country: '' });
   state.nodeQueryKey = null; state.nodeTotal = null;
   applyRole();
@@ -260,6 +258,8 @@ async function tryLogin() {
   $('#authModeRegister').disabled = true;
   btnBusy(loginButton, true, '正在验证…');
   try {
+    if (!registering && !globalThis.SubHubSessionBoundary && await globalThis.SubHubPanelDeferredAssets?.loadAsset?.('panelSession') !== true) throw new Error();
+    if (epoch !== authEpoch) return;
     const r = await fetch(setupRequired ? '/api/setup' : (registering ? '/api/register' : '/api/login'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -282,9 +282,9 @@ async function tryLogin() {
         return;
       }
       authEpoch++;
+      btnBusy(loginButton, false);
       err.hidden = true;
       $('#authNotice').hidden = true;
-      globalThis.SubHubAuth?.checking();
       const authMask = $('#authMask');
       if (typeof closeDialogFocus === 'function') closeDialogFocus(authMask);
       else authMask.hidden = true;
@@ -299,13 +299,14 @@ async function tryLogin() {
       globalThis.SubHubAuthUx?.failure?.(d.setup_required ? 'setup' : r.status, d, r, registering);
       const panel = $('.auth-panel');
       panel.classList.remove('shake');
-      void panel.offsetWidth;   // 重置动画
+      void panel.offsetWidth;
       panel.classList.add('shake');
     }
   } catch {
     if (epoch !== authEpoch) return;
     globalThis.SubHubAuthUx?.failure?.('network', null, null, registering);
   } finally {
+    if (epoch !== authEpoch) return;
     btnBusy(loginButton, false);
     globalThis.SubHubAuthUx?.afterRequest?.();
     $('#authModeLogin').disabled = false;
@@ -355,7 +356,6 @@ function post(path, body) {
 
 function toast(msg, type, ms) {
   const box = $('#toasts');
-  // 最多同时显示 4 条，超出时移除最旧的
   while (box.children.length >= 4) box.firstChild.remove();
   const el = document.createElement('div');
   el.className = 'toast ' + (type || 'ok');
@@ -466,7 +466,7 @@ function promptModal(title, body, placeholder, defaultValue, options) {
 function modalCore(title, body, okText, input, isInput, okClass) {
   if (cancelActiveModal) cancelActiveModal();
   return new Promise(resolve => {
-    const prevFocus = document.activeElement;   // 关闭后归还焦点（键盘/读屏）
+    const prevFocus = document.activeElement;
     $('#modalTitle').textContent = globalThis.SubHubI18n?.business(title) ?? title;
     $('#modalBody').textContent = globalThis.SubHubI18n?.business(body) ?? body;
     $('#modalOk').textContent = globalThis.SubHubI18n?.business(okText) ?? okText;
@@ -525,10 +525,13 @@ async function copyText(text, btn) {
   if (feedback && !feedback.busy) resetButtonFeedback(btn, feedback);
   const request = feedback ? ++feedback.request : 0;
   const epoch = typeof authEpoch === 'number' ? authEpoch : null;
+  const boundary = globalThis.SubHubSessionBoundary;
+  const boundaryOwner = boundary?.token?.();
   const current = () => (!feedback || feedback.request === request && !feedback.busy && btn.isConnected !== false) &&
-    (epoch === null || epoch === authEpoch);
+    (epoch === null || epoch === authEpoch) && (!boundary || boundary.check(boundaryOwner));
   let copied = false;
   try {
+    if (!current()) return false;
     await navigator.clipboard.writeText(text);
     copied = true;
   } catch (e) {
@@ -539,7 +542,7 @@ async function copyText(text, btn) {
       ta.value = text;
       document.body.appendChild(ta);
       ta.select();
-      copied = document.execCommand('copy') === true;
+      if (current()) copied = document.execCommand('copy') === true;
     } catch (fallbackError) {
       copied = false;
     } finally {
@@ -611,7 +614,6 @@ function saveButtonFeedback(btn, feedback) {
   if (feedback.original) return;
   feedback.original = { html: btn.innerHTML, label: btn.getAttribute?.('aria-label') ?? null,
     inlineSize: btn.style?.inlineSize || '', blockSize: btn.style?.blockSize || '' };
-  // Keep the action's footprint while its label is temporarily replaced.
   if (btn.style && btn.offsetWidth > 0 && btn.offsetHeight > 0) {
     btn.style.inlineSize = btn.offsetWidth + 'px';
     btn.style.blockSize = btn.offsetHeight + 'px';
@@ -661,10 +663,7 @@ function applyRemoteHttpPolicy() {
   }
   updateClashChip();
 }
-
 /* ---------------- 页面切换 ---------------- */
-
-
 const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings',
   'my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']);
 const ADMIN_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
@@ -826,15 +825,12 @@ $('#btnRegionBreakdown').addEventListener('click', () => {
 });
 
 
-/* ---------------- 总览 ---------------- */
 let summaryRequest = null;
 let summaryFetchedAt = 0;
-async function refreshSummary(showError) {
+async function refreshSummary(showError, refreshSources = true) {
   if (!isAdmin()) return false;
-  // Navigation, startup and polling may request the same summary together.
-  // Share only requests belonging to the current authenticated account.
   if (summaryRequest && summaryRequest.epoch === authEpoch) return summaryRequest.promise;
-  const request = { epoch: authEpoch, promise: null };
+  const request = { epoch: authEpoch, sources: subLoadRequest, refreshSources: refreshSources && subPendingRequest !== subLoadRequest, promise: null };
   const current = () => request.epoch === authEpoch && isAdmin();
   request.promise = (async () => {
     try {
@@ -843,6 +839,7 @@ async function refreshSummary(showError) {
       state.summary = d;
       state.runtime = d.runtime;
       summaryFetchedAt = Date.now();
+      if (request.refreshSources && request.sources === subLoadRequest) loadSubs(false, subsLoaded);
       renderSummary(d);
       if (state.page === 'dashboard' && isAdmin()) globalThis.SubHubHealthAnalytics?.refresh();
       if (d.runtime.checking) ensureCheckPolling();
@@ -866,9 +863,11 @@ async function refreshSummary(showError) {
 
 $('#btnRefreshSummary').addEventListener('click', async e => {
   const btn = e.currentTarget;
+  if (btn.disabled || !isAdmin()) return;
+  const epoch = authEpoch;
   btnBusy(btn, true);
   try { await refreshSummary(true); }
-  finally { btnBusy(btn, false); }
+  finally { if (epoch === authEpoch && isAdmin()) btnBusy(btn, false); }
 });
 
 function renderSummary(d) {
@@ -902,40 +901,17 @@ function renderSummary(d) {
   $('#dbTokens').textContent = d.tokens;
   renderRuntime(d.runtime);
   renderChips(d);
-  renderTraffic(d.traffic);
+  renderTraffic();
   renderDist();
   if (globalThis.SubHubPanelOffline) globalThis.SubHubPanelOffline.update(d);
   else void globalThis.SubHubPanelDeferredAssets?.ensure('offlinePanel');
   globalThis.SubHubPanelOnboarding?.update();
 }
 
-/* 总览：订阅流量聚合卡（后端 summary.traffic） */
-function renderTraffic(t) {
-  const box = $('#trafficList');
-  const hint = $('#trafficHint');
-  if (!t || !t.subs) {
-    hint.textContent = '0 个订阅源';
-    box.innerHTML = '<div class="empty-mini">暂无订阅流量' +
-      (isAdmin() ? '<button class="link-btn" data-goto="import">添加订阅源 ' + iconHTML('arrow-right', 'ic-xs') + '</button>' : '') + '</div>';
-    return;
-  }
-  if (!t.tracked) {
-    hint.textContent = '0/' + t.subs;
-    box.innerHTML = '<div class="empty-mini">订阅源暂未上报流量信息</div>';
-    return;
-  }
-  hint.textContent = t.tracked + '/' + t.subs + ' 已上报';
-  const rows = t.items.map(it =>
-    '<div class="tr-row"><span class="tr-name" title="' + esc(it.name) + '">' + esc(it.name) + '</span>' +
-    trafficBar({ upload: 0, download: it.used, total: it.total, expire: it.expire }) +
-    '</div>').join('');
-  box.innerHTML =
-    '<div class="tr-agg">' +
-    trafficBar({ upload: 0, download: t.used, total: t.total, expire: t.expire }) +
-    '</div>' + rows;
+function renderTraffic() {
+  window.SubHubSubscriptionAccess?.renderTraffic(state.subs, subsLoaded, subsLoadFailed, trafficBar);
 }
 
-/* 状态筛选 chips 显示全局计数 */
 function renderChips(d) {
   const counts = { '': d.total, alive: d.alive, dead: d.dead, unknown: d.unknown };
   const labels = { '': '全部', alive: '存活', dead: '失效', unknown: '未检测' };
@@ -997,7 +973,6 @@ function renderRuntime(rt) {
   const pausedUntil = Number(cloud.health_paused_until) || 0;
   const paused = pausedUntil > Date.now();
   const pausedLabel = paused ? new Date(pausedUntil).toLocaleString('zh-CN') : '';
-  // 浏览器标签页标题随测活状态变化，切到别的页面也能一眼看到进度
   document.title = rt.checking ? '测活中… · WZ PROXY' : 'WZ PROXY · 订阅管家';
   const dot = $('#topStatusDot');
   const txt = $('#topStatusText');
@@ -1120,21 +1095,24 @@ $$('[data-node-status]').forEach(btn => btn.addEventListener('click', () => show
 
 const COUNTRY_FALLBACK = { OTHER: '其他' };
 function countryLabel(key) {
-  // 纯文本（不含旗帜图标）；flag 由 flagSVG 单独渲染
   const hit = state.countries.find(c => c[0] === key);
   if (hit) return hit[2];
   return COUNTRY_FALLBACK[key] || key;
 }
 
 let countryLoadRequest = 0;
+function setDisabled(select, disabled) {
+  if (disabled && document.activeElement === select && !document.hidden && state.page === 'nodes') $('#nodeSearch').focus({ preventScroll: true });
+  select.disabled = disabled;
+}
 async function loadCountries() {
   const requestId = ++countryLoadRequest;
   const epoch = authEpoch;
+  const sel = $('#countryFilter');
   try {
     const d = await api('/api/countries');
     if (requestId !== countryLoadRequest || epoch !== authEpoch) return;
     state.countries = d.countries;
-    const sel = $('#countryFilter');
     const cur = state.filters.country;
     const options = (label, rows) => rows.length ? '<optgroup label="' + label + '">' + rows.map(c =>
       '<option value="' + esc(c[0]) + '">' + esc(c[2]) + ' (' + c[3] + ')</option>').join('') + '</optgroup>' : '';
@@ -1145,12 +1123,14 @@ async function loadCountries() {
       sel.innerHTML += '<option value="' + esc(cur) + '">' + esc(cur.replace(/^group:/, '')) + ' (0)</option>';
     }
     sel.value = cur;
+    setDisabled(sel, !cur && !state.countries.length);
     globalThis.SubHubI18n?.apply(sel);
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    if (requestId === countryLoadRequest && epoch === authEpoch) setDisabled(sel, !state.filters.country && !state.countries.length);
+  }
 }
 
 
-/* ---------------- 节点列表 ---------------- */
 let nodeLoadFailNotified = false;
 let nodeLoadRequest = 0;
 let nodesFetchedAt = 0;
@@ -1210,6 +1190,11 @@ async function loadNodes(showLoading) {
       globalThis.SubHubCommandPalette?.sync();
       globalThis.SubHubHealthAnalytics?.updateNodes([]);
       if (state.page === 'dashboard') globalThis.SubHubPanelDashboardV2?.update();
+      globalThis.SubHubNodeFavorites?.update();
+      globalThis.SubHubPanelRegions?.update();
+      globalThis.SubHubPanelNodeMap?.update();
+      globalThis.SubHubPanelHealthCalendar?.update();
+      globalThis.SubHubPanelWeeklyReport?.update();
       updateBatchBar();
       $('#btnTestVisible').disabled = true;
       list.innerHTML = '<div class="empty" role="status">正在读取节点…</div>';
@@ -1246,7 +1231,6 @@ async function loadNodes(showLoading) {
       list.innerHTML = '<div class="empty"><div class="empty-title">无法读取节点</div><div class="empty-sub">筛选条件已保留，请重试。</div><button type="button" class="btn btn-ghost" id="retryNodes">重新加载</button></div>';
       $('#retryNodes').onclick = () => loadNodes(true);
     }
-    // 后台轮询失败静默处理（服务离线时不轰炸用户），仅首次提示
     if (showLoading && !nodeLoadFailNotified) {
       nodeLoadFailNotified = true;
       toast('加载节点失败：' + e.message, 'err');
@@ -1279,7 +1263,6 @@ function statusBadge(n) {
     lat = '<span class="latency" title="' + FAIL_REASON_LABELS[n.fail_reason] + '">'
       + FAIL_REASON_LABELS[n.fail_reason] + '</span>';
   }
-  // Clash 真实延迟（第二行显示）
   let clash = '';
   if (n.clash_delay_ms != null) {
     clash = '<span class="latency clash-lat" title="Clash 客户端真实延迟">真 ' + n.clash_delay_ms + 'ms</span>';
@@ -1322,12 +1305,14 @@ function sortedNodes() {
 }
 
 
-/* ---------------- 节点详情弹窗 ---------------- */
 let detailNodeId = null;
 let detailRequest = 0;
+let detailActionBusy = false;
 
 function closeDetail() {
   detailRequest++;
+  detailActionBusy = false;
+  $('#detailSaveGroup').disabled = $('#detailTogglePin').disabled = false;
   detailNodeId = null;
   globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
   closeDialogFocus($('#detailMask'));
@@ -1394,50 +1379,53 @@ async function openDetail(nodeId) {
     () => $$('#nodeList .node-row').find(row => row.dataset.id === nodeId)?.querySelector('.node-name'));
 }
 
-$('#detailSaveGroup').addEventListener('click', async () => {
-  if (!detailNodeId) return;
-  const nodeId = detailNodeId, requestId = detailRequest, epoch = authEpoch;
-  try {
-    await post('/api/nodes/set-group', { id: nodeId, group: $('#detailGroup').value.trim() });
-    if (epoch !== authEpoch) return;
-    toast('分组已保存');
-    if (detailNodeId === nodeId && detailRequest === requestId) closeDetail();
-    loadNodes(); loadCountries(); refreshSummary(); refreshPreview();
-  } catch (e) { if (epoch === authEpoch) toast(e.message, 'err'); }
-});
-
-$('#detailTogglePin').addEventListener('click', async () => {
-  if (!detailNodeId) return;
-  const nodeId = detailNodeId, requestId = detailRequest, epoch = authEpoch;
-  try {
-    const d = await post('/api/nodes/toggle-pin', { id: nodeId });
-    if (epoch !== authEpoch) return;
-    toast(d.pinned ? '已置顶，该节点在分组内排最前' : '已取消置顶');
-    if (detailNodeId === nodeId && detailRequest === requestId) closeDetail();
-    loadNodes(); refreshPreview();
-  } catch (e) { if (epoch === authEpoch) toast(e.message, 'err'); }
-});
+for (const [selector, action] of [['#detailSaveGroup', 'set-group'], ['#detailTogglePin', 'toggle-pin']]) {
+  $(selector).addEventListener('click', async () => {
+    if (!detailNodeId || !isAdmin() || detailActionBusy) return;
+    const nodeId = detailNodeId, requestId = detailRequest, epoch = authEpoch;
+    const group = action === 'set-group';
+    const sessionCurrent = () => epoch === authEpoch && isAdmin();
+    const current = () => detailRequest === requestId && sessionCurrent();
+    detailActionBusy = true;
+    $('#detailSaveGroup').disabled = $('#detailTogglePin').disabled = true;
+    try {
+      const d = await post('/api/nodes/' + action, group ? { id: nodeId, group: $('#detailGroup').value.trim() } : { id: nodeId });
+      if (!sessionCurrent()) return;
+      const detailCurrent = current();
+      if (!group && !detailCurrent) return;
+      if (detailCurrent) closeDetail();
+      toast(group ? '分组已保存' : d.pinned ? '已置顶，该节点在分组内排最前' : '已取消置顶');
+      if (group) { loadCountries(); refreshSummary(); }
+      loadNodes(); refreshPreview();
+    } catch (e) { if (current()) toast(e.message, 'err'); }
+    finally { if (current()) { detailActionBusy = false; $('#detailSaveGroup').disabled = $('#detailTogglePin').disabled = false; } }
+  });
+}
 
 $('#detailClose').addEventListener('click', closeDetail);
 $('#detailMask').addEventListener('click', e => { if (e.target === $('#detailMask')) closeDetail(); });
 
 function trendBars(node) {
-  const hist = node.history || [];
-  if (!hist.length) return '<span class="node-trend-empty">暂无测活记录</span>';
-  const recent = hist.slice(-14);
-  const maxMs = Math.max(...recent.filter(h => h.ok).map(h => h.ms || 1), 1);
-  const last = hist[hist.length - 1];
-  const tip = '最近测活记录（绿=存活，条高=延迟）\n最近一次：' + last.t + ' · ' +
-    (last.ok ? '存活 ' + (last.ms != null ? last.ms + 'ms' : '') : '失效');
+  const skipped = new Set(['dns', 'udp_unsupported', 'platform_restricted']);
+  const recent = (Array.isArray(node.history) ? node.history : []).slice(-14).filter(entry =>
+    entry && (entry.ok === 0 || entry.ok === 1) && !skipped.has(entry.reason));
+  if (!recent.length) return '<span class="node-trend-empty">暂无有效测活记录</span>';
+  const maxMs = Math.max(...recent.filter(entry => entry.ok === 1 && Number.isFinite(entry.ms) && entry.ms >= 0).map(entry => entry.ms), 1);
+  const last = recent[recent.length - 1];
+  const latency = Number.isFinite(last.ms) && last.ms >= 0 ? last.ms + 'ms' : '延迟未知';
+  const tip = '有效 TCP 测活（绿=存活，红=失败，条高=已知延迟）\n最近一次：' + (last.t || '时间未知') + ' · ' +
+    (last.ok === 1 ? '存活 ' + latency : '失效');
   return '<div class="node-trend" title="' + esc(tip) + '">' +
-    recent.map(h => {
-      if (!h.ok) return '<i class="fail" style="height:9px"></i>';
-      const pct = Math.max(0.3, (h.ms || 1) / maxMs);
+    recent.map(entry => {
+      if (entry.ok === 0) return '<i class="fail" style="height:9px"></i>';
+      if (!Number.isFinite(entry.ms) || entry.ms < 0) return '<i class="ok" title="存活，延迟未知" style="height:4px"></i>';
+      const pct = Math.max(0.3, entry.ms / maxMs);
       return '<i class="ok" style="height:' + Math.round(4 + pct * 20) + 'px"></i>';
     }).join('') + '</div>';
 }
 
 function renderNodeRow(n) {
+  const id = esc(n.id);
   const rawQuality = nodeQuality(n);
   const quality = globalThis.SubHubI18n?.translateQuality(rawQuality) || rawQuality;
   const qualityLabel = globalThis.SubHubI18n?.t('quality.' + quality.grade) || quality.label;
@@ -1451,8 +1439,8 @@ function renderNodeRow(n) {
       (qualityExplanation.evidence.samples === null ? (qualityEnglish ? 'Samples unknown' : '样本未知') : qualityExplanation.evidence.samples + ' / ' + qualityExplanation.evidence.maximumSamples +
       (qualityEnglish ? ' valid TCP samples' : ' 个有效TCP样本')) + ' · ' + qualityExplanation.evidence.skipped
     : (quality.reasons.join('；') || '当前未扣分');
-  return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + n.id + '">' +
-    '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + n.id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
+  return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + id + '">' +
+    '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
     '<button class="node-name" type="button" aria-label="' + esc(globalThis.SubHubI18n?.t('nodes.details', { name: n.name }) || '查看节点详情：' + n.name) + '">' + flagSVG(n.country || 'OTHER') + '<span title="' + esc(n.name) + '">' + esc(n.name) + '</span>' +
     (n.pinned ? '<span class="pin-tag" title="已置顶">' + iconHTML('bookmark') + '</span>' : '') +
     (n.disabled ? '<span class="disabled-tag">已禁用</span>' : '') + '</button>' +
@@ -1464,10 +1452,10 @@ function renderNodeRow(n) {
     '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="' + esc(qualityEnglish ? 'Quality: ' + qualitySummary + ', scoring evidence' : '质量评分：' + qualitySummary + '，评分依据') + '">' + (quality.score == null ? '— ' : '') + esc(qualitySummary) + '</summary><div class="quality-tooltip">' + esc(qualityDetails) + '<br>' + (qualityEnglish ? 'Recent TCP evidence only, not proxy connectivity or throughput.' : '基于近期 TCP 测活，不代表代理连通或实际网速。') + '</div></details></div>' +
     '<div class="node-trend-cell">' + trendBars(n) + '</div>' +
     '<div class="node-actions">' +
-    '<button class="icon-btn" data-test="' + n.id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +
-    (isAdmin() ? '<button class="icon-btn" data-rename="' + n.id + '" title="重命名" aria-label="重命名 ' + esc(n.name) + '">' + iconHTML('edit') + '</button>' +
-    '<button class="icon-btn" data-toggle="' + n.id + '" title="' + (n.disabled ? '重新启用' : '禁用（移出订阅）') + '" aria-label="' + (n.disabled ? '重新启用 ' : '禁用 ') + esc(n.name) + '">' + iconHTML(n.disabled ? 'player-play' : 'ban') + '</button>' +
-    '<button class="icon-btn danger" data-del="' + n.id + '" title="删除" aria-label="删除 ' + esc(n.name) + '">' + iconHTML('trash') + '</button>' : '') +
+    '<button class="icon-btn" data-test="' + id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +
+    (isAdmin() ? '<button class="icon-btn" data-rename="' + id + '" title="重命名" aria-label="重命名 ' + esc(n.name) + '">' + iconHTML('edit') + '</button>' +
+    '<button class="icon-btn" data-toggle="' + id + '" title="' + (n.disabled ? '重新启用' : '禁用（移出订阅）') + '" aria-label="' + (n.disabled ? '重新启用 ' : '禁用 ') + esc(n.name) + '">' + iconHTML(n.disabled ? 'player-play' : 'ban') + '</button>' +
+    '<button class="icon-btn danger" data-del="' + id + '" title="删除" aria-label="删除 ' + esc(n.name) + '">' + iconHTML('trash') + '</button>' : '') +
     '</div></div>';
 }
 
@@ -1486,6 +1474,9 @@ function bindRenderMoreButton(button, list, nodes) {
     if (!footer) return;
     const target = Math.min(start + 300, nodes.length);
     const keepFocus = document.activeElement === button;
+    const visible = node => node?.isConnected && !node.closest('[hidden], [inert], [aria-hidden="true"]') && node.getClientRects().length > 0;
+    const canRestoreFocus = () => keepFocus && visible(list) && !document.hidden && document.visibilityState !== 'hidden' &&
+      (!document.activeElement?.isConnected || document.activeElement === button || document.activeElement === document.body || document.activeElement === document.documentElement);
     rendering = true;
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
@@ -1508,10 +1499,13 @@ function bindRenderMoreButton(button, list, nodes) {
       button.removeAttribute('aria-busy');
       updateBatchBar();
       if (end >= nodes.length) {
+        const restoreFocus = canRestoreFocus();
         footer.remove();
-        if (keepFocus) list.querySelector('.node-row:last-of-type .node-name')?.focus();
+        const lastName = list.querySelector('.node-row:last-of-type .node-name');
+        if (restoreFocus && visible(lastName)) lastName.focus({ preventScroll: true });
       } else {
         button.textContent = '显示更多（已显示 ' + end + ' / ' + nodes.length + '）';
+        if (canRestoreFocus() && visible(button)) button.focus({ preventScroll: true });
       }
     };
     const schedule = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
@@ -1611,7 +1605,7 @@ function renderNodes() {
 }
 
 function hasAnyNode() {
-  return (state.nodeTotal ?? state.summary?.total ?? state.nodes.length) > 0;
+  return Math.max(state.nodeTotal ?? 0, state.summary?.total ?? 0, state.nodes.length) > 0;
 }
 
 function renderNodeSummary(resultNodes) {
@@ -1651,18 +1645,15 @@ function updateBatchBar() {
   globalThis.SubHubPanelBatchExport?.update();
 }
 
-/* 节点列表事件（事件委托） */
 $('#nodeList').addEventListener('click', async e => {
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
-  // 点击地区徽章 → 快速筛选该国
   const chip = e.target.closest('.country-chip[data-country]');
   if (chip) {
     applyNodeFilters({ country: chip.dataset.country, q: $('#nodeSearch').value.trim() });
     toast('已筛选：' + countryLabel(chip.dataset.country));
     return;
   }
-  // 点击节点名打开详情
   const nameEl = e.target.closest('.node-name');
   if (nameEl && !e.target.closest('[data-test],[data-del],[data-rename],[data-toggle],[data-check]')) {
     const row = nameEl.closest('.node-row');
@@ -1672,11 +1663,7 @@ $('#nodeList').addEventListener('click', async e => {
   const testBtn = e.target.closest('[data-test]');
   if (testBtn) {
     if (!current() || testBtn.disabled) return;
-    try {
-      await post('/api/nodes/test', { ids: [testBtn.dataset.test] });
-      if (!current()) return;
-      startCheckPolling();
-    } catch (err) { if (current()) toast(err.message, 'err'); }
+    await requestNodeTest([testBtn.dataset.test], testBtn);
     return;
   }
   const renameBtn = e.target.closest('[data-rename]');
@@ -1753,7 +1740,6 @@ $('#btnClearSelection').addEventListener('click', () => {
   updateBatchBar();
 });
 
-/* 筛选 */
 $('#nodeSearch').addEventListener('input', debounce(() => {
   const q = $('#nodeSearch').value.trim();
   if (q !== state.filters.q) applyNodeFilters({ q });
@@ -1820,6 +1806,7 @@ function refreshNodeFacets() {
     }
     select.replaceChildren(option, ...options);
     select.value = state[field] || '';
+    setDisabled(select, !state[field] && !rows.some(row => row.value));
   }
 }
 function applyLocalNodeFacet(field, value) {
@@ -1842,22 +1829,14 @@ $('#qualityFilter').addEventListener('change', e => {
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
-/* 批量操作 */
 $('#btnTestSelected').addEventListener('click', async () => {
   if (!isAdmin()) return;
   const ids = globalThis.SubHubNodeBatch?.selectedIds?.() || Array.from(state.selected);
   if (!ids.length) return;
-  const epoch = authEpoch;
-  const current = () => epoch === authEpoch && isAdmin();
-  const confirmed = globalThis.SubHubNodeBatch?.confirmAction
-    ? await globalThis.SubHubNodeBatch.confirmAction('test', ids)
-    : await confirmModal('批量测活预览', '将为选中的 ' + ids.length + ' 个节点创建测活任务并消耗测活额度；任务可能分批执行。', '加入测活队列');
-  if (!confirmed || !current()) return;
-  try {
-    await post('/api/nodes/test', { ids });
-    if (!current()) return;
-    startCheckPolling();
-  } catch (err) { if (current()) toast(err.message, 'err'); }
+  const confirm = () => globalThis.SubHubNodeBatch?.confirmAction
+    ? globalThis.SubHubNodeBatch.confirmAction('test', ids)
+    : confirmModal('批量测活预览', '将为选中的 ' + ids.length + ' 个节点创建测活任务并消耗测活额度；任务可能分批执行。', '加入测活队列');
+  await requestNodeTest(ids, null, confirm);
 });
 
 $('#btnPinSelected').addEventListener('click', async () => {
@@ -1894,7 +1873,7 @@ $('#btnDelSelected').addEventListener('click', async () => {
   } catch (err) { if (current()) toast(err.message, 'err'); }
 });
 
-$('#btnClearAll').addEventListener('click', async () => {
+async function clearAllNodes() {
   if (!isAdmin()) return;
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
@@ -1908,29 +1887,23 @@ $('#btnClearAll').addEventListener('click', async () => {
     state.selected.clear();
     loadNodes(true); loadCountries(); refreshSummary();
   } catch (err) { if (current()) toast(err.message, 'err'); }
-});
+}
+
+$('#btnClearAll').addEventListener('click', clearAllNodes);
 
 $('#btnTestVisible').addEventListener('click', async () => {
   if (!isAdmin()) return;
-  const epoch = authEpoch;
-  const current = () => epoch === authEpoch && isAdmin();
   const nodes = sortedNodes();
   if (!nodes.length) { toast('当前列表没有节点', 'warn'); return; }
-  try {
-    await post('/api/nodes/test', { ids: nodes.map(n => n.id) });
-    if (!current()) return;
-    startCheckPolling();
-  } catch (err) { if (current()) toast(err.message, 'err'); }
+  await requestNodeTest(nodes.map(n => n.id));
 });
 
-/* 排序 */
 $('#sortMode').addEventListener('change', e => {
   state.sortMode = e.target.value;
   state.nodeOffset = 0;
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
-/* 回车快捷提交 */
 function activateImportMode(tab, focusInput = false) {
     if (tab.dataset.importMode === 'url' && !remoteHttpAvailable()) tab = $('#importTabPaste');
     const mode = tab.dataset.importMode;
@@ -1977,7 +1950,7 @@ $('#importUrlForm').addEventListener('submit', async e => {
     try {
       const host = new URL(url).hostname.replace(/^www\./, '');
       if (host) $('#subName').value = host;
-    } catch (e) { /* Non-URL text is handled by the server parser. */ }
+    } catch (e) { }
   }
   btnBusy(btn, true, '抓取中…');
   try {
@@ -2005,16 +1978,24 @@ function debounce(fn, ms) {
 }
 
 
-/* ---------------- 测活 ---------------- */
-async function runTestAll() {
-  if (!isAdmin()) return;
-  const epoch = authEpoch;
-  const current = () => epoch === authEpoch && isAdmin();
+async function requestNodeTest(ids, button, confirm) {
+  if (!isAdmin() || state.runtime?.checking || state.nodeTestEpoch === authEpoch) return;
+  const epoch = state.nodeTestEpoch = authEpoch, current = () => epoch === authEpoch && isAdmin();
+  if (button) btnBusy(button, true, '测活中…');
   try {
-    await post('/api/nodes/test', {});
-    if (!current()) return;
-    startCheckPolling();
+    if (confirm && !await confirm() || !current()) return;
+    await post('/api/nodes/test', ids && { ids });
+    if (current()) startCheckPolling();
   } catch (err) { if (current()) toast(err.message, 'err'); }
+  finally {
+    if (state.nodeTestEpoch !== epoch) return;
+    state.nodeTestEpoch = null;
+    if (button && current()) { btnBusy(button, false); button.disabled = !!state.runtime?.checking; }
+  }
+}
+
+async function runTestAll() {
+  return requestNodeTest();
 }
 
 $('#btnQuickTest').addEventListener('click', runTestAll);
@@ -2043,8 +2024,6 @@ async function pollChecks() {
   const current = () => checkPollBusy === owner && owner.epoch === authEpoch && isAdmin();
   checkPollBusy = owner;
   try {
-    // Durable Object alarms execute the job in the cloud. The browser only
-    // reads its progress and can be closed without interrupting the job.
     const d = await api('/api/runtime');
     if (!current() || !checkPolling || checkPollBusy !== owner) return;
     renderRuntime(d.runtime);
@@ -2080,10 +2059,6 @@ function startCheckPolling() {
   ensureCheckPolling();
 }
 
-
-
-/* ---------------- 导入 ---------------- */
-/* ---------------- 导入前预览 ---------------- */
 let importPreviewOpen = false;
 let importPreviewOwner = null;
 function importCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
@@ -2204,13 +2179,15 @@ async function previewImport(payload, origin) {
       $('#previewTitle').textContent = '导入预览（' + kindName(d.kind) + '）';
       renderImportDiff(d, errors);
       const traffic = d.traffic && typeof d.traffic === 'object' && !Array.isArray(d.traffic) ? d.traffic : null;
-      if (traffic && ['total', 'upload', 'download'].some(key => Number.isFinite(traffic[key]) && traffic[key] >= 0)) {
+      if (traffic && ['total', 'upload', 'download'].some(key => importCount(traffic[key]) !== null)) {
         const trafficNote = document.createElement('p'); trafficNote.className = 'import-traffic-note';
-        const total = Number.isFinite(traffic.total) && traffic.total >= 0 ? traffic.total : 0;
-        const used = (Number.isFinite(traffic.upload) && traffic.upload >= 0 ? traffic.upload : 0) +
-          (Number.isFinite(traffic.download) && traffic.download >= 0 ? traffic.download : 0);
-        trafficNote.textContent = total ? '订阅流量信息（供应商响应头）：已用 ' + fmtBytes(used) + ' / ' + fmtBytes(total) +
-          (Number.isFinite(traffic.expire) && traffic.expire > 0 && traffic.expire <= 8640000000000 ? ' · 到期 ' + new Date(traffic.expire * 1000).toLocaleDateString('zh-CN') : '') :
+        const total = importCount(traffic.total);
+        const used = ['upload', 'download'].every(key => importCount(traffic[key]) !== null) && importCount(traffic.upload + traffic.download) !== null
+          ? traffic.upload + traffic.download : null;
+        const expiry = Number.isSafeInteger(traffic.expire) && traffic.expire > 0 && traffic.expire <= 8640000000000
+          ? ' · 到期 ' + new Date(traffic.expire * 1000).toLocaleDateString('zh-CN') : '';
+        trafficNote.textContent = total ? '订阅流量信息（供应商响应头）：' +
+          (used === null ? '流量用量未知 / ' + fmtBytes(total) : '已用 ' + fmtBytes(used) + ' / ' + fmtBytes(total)) + expiry :
           '已读取供应商流量字段；供应商未提供总额度，无法计算剩余流量。';
         $('#previewSummary').appendChild(trafficNote);
       }
@@ -2292,7 +2269,7 @@ async function previewImport(payload, origin) {
             if (skipped !== 0) msg += '，跳过重复 ' + (skipped === null ? '计数未提供' : skipped + ' 个');
             if ((r.group || grp) && r.added) msg += '，已归入分组「' + (r.group || grp) + '」';
             toast(msg, 'ok', 5000);
-            loadSubs(); loadCountries(); refreshSummary();
+            loadSubs(); loadCountries(); refreshSummary(false, false);
             finish(r);
             if (r.added > 0) showNodeResults('');
           } catch (err) {
@@ -2340,7 +2317,7 @@ $('#btnImportPaste').addEventListener('click', async () => {
     if (!current()) return;
     const r = await previewImport({ mode: 'text', value: text }, btn);
     if (!current()) return;
-    if (r) $('#pasteBox').value = '';   // 仅确认导入后清空
+    if (r) $('#pasteBox').value = '';
   } catch (e) {
     if (current()) toast('' + e.message, 'err', 5200);
   } finally {
@@ -2386,7 +2363,6 @@ $('#importFile').addEventListener('change', async e => {
     text = text.trim();
     if (!text) throw new Error('文件内容为空');
     const payload = { mode: 'text', value: text };
-    // Allow for JSON escaping in the body and the optional 40-character group on confirmation.
     if (new Blob([JSON.stringify({ ...payload, group: '\0'.repeat(40) })]).size > IMPORT_FILE_MAX_BYTES) {
       throw new Error('文件编码后的导入请求超过 8 MiB，请拆分后导入');
     }
@@ -2406,23 +2382,41 @@ function kindName(k) {
 $('#btnClearPaste').addEventListener('click', () => { $('#pasteBox').value = ''; $('#pasteResult').textContent = ''; });
 
 async function loadSample() {
+  if (!isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   try {
     const d = await post('/api/sample/load', {});
+    if (!current()) return;
     if (d.added) toast('已载入 ' + d.added + ' 个示例节点（仅演示，不可连接）', 'ok', 4500);
     else toast('示例节点已存在', 'warn');
     loadCountries(); refreshSummary();
     if (state.page === 'nodes') loadNodes(true);
-  } catch (e) { toast(e.message, 'err'); }
+  } catch (e) { if (current()) toast(e.message, 'err'); }
 }
 $('#btnSample').addEventListener('click', loadSample);
 
 /* 订阅源列表 */
 let subLoadRequest = 0;
+let subPendingRequest = null;
 let subActionBusy = null;
+let deferredSubRefreshEpoch = null;
 let subsLoaded = false;
-async function loadSubs(showError) {
-  if (!isAdmin() || subActionBusy?.epoch === authEpoch) return false;
+let subsLoadFailed = false;
+function refreshSubsAfterAction() {
+  if (deferredSubRefreshEpoch !== authEpoch) return;
+  deferredSubRefreshEpoch = null;
+  loadSubs();
+}
+async function loadSubs(showError, overviewOnly = false) {
+  if (!isAdmin()) return false;
+  if (subActionBusy?.epoch === authEpoch) { deferredSubRefreshEpoch = authEpoch; return false; }
+  deferredSubRefreshEpoch = null;
+  subsLoaded = false;
+  subsLoadFailed = false;
+  renderTraffic();
   const requestId = ++subLoadRequest;
+  subPendingRequest = requestId;
   const epoch = authEpoch;
   const current = () => requestId === subLoadRequest && epoch === authEpoch && isAdmin() &&
     subActionBusy?.epoch !== epoch;
@@ -2431,15 +2425,19 @@ async function loadSubs(showError) {
     if (!current()) return false;
     state.subs = d.subs;
     subsLoaded = true;
+    renderTraffic();
+    if (overviewOnly) return true;
     if (state.page === 'dashboard') globalThis.SubHubPanelDashboardV2?.update();
     renderSubs();
     return true;
   } catch (e) {
     if (!current()) return false;
+    subsLoadFailed = true;
+    renderTraffic();
     if (!state.subs.length) $('#subSourceList').innerHTML = '<div class="empty-mini">订阅源加载失败</div>';
     if (showError) toast('加载订阅源失败：' + e.message, 'err');
     return false;
-  }
+  } finally { if (subPendingRequest === requestId) subPendingRequest = null; }
 }
 
 $('#btnRefreshSubs').addEventListener('click', async e => {
@@ -2465,20 +2463,23 @@ function fmtBytes(b) {
 }
 
 function trafficBar(t) {
-  if (!t || !t.total) return '';
-  const used = (t.upload || 0) + (t.download || 0);
-  const pct = Math.min(100, Math.round(used / t.total * 100));
+  if (!t || !Number.isSafeInteger(t.total) || t.total <= 0) return '';
+  const usageKnown = Number.isSafeInteger(t.upload) && t.upload >= 0 && Number.isSafeInteger(t.download) &&
+    t.download >= 0 && Number.isSafeInteger(t.upload + t.download);
+  const used = usageKnown ? t.upload + t.download : null;
+  const pct = usageKnown ? Math.min(100, Math.round(used / t.total * 100)) : null;
+  const expiry = Number.isFinite(t.expire) && t.expire > 0 && t.expire <= 253402271999 ? t.expire : 0;
   let expire = '';
-  if (t.expire) {
-    const remaining = t.expire * 1000 - Date.now();
+  if (expiry) {
+    const remaining = expiry * 1000 - Date.now();
     const days = Math.floor(remaining / 86400000);
     expire = remaining <= 0 ? ' · 已到期' : days > 0 ? (' · 剩 ' + days + ' 天') : ' · 剩余不足一天';
   }
-  const warn = pct >= 90 || (t.expire && t.expire * 1000 - Date.now() < 3 * 86400000);
+  const warn = (usageKnown && pct >= 90) || (expiry && expiry * 1000 - Date.now() < 3 * 86400000);
   return '<div class="traffic-wrap' + (warn ? ' traffic-warn' : '') + '">' +
-    '<div class="traffic-bar"><i style="width:' + pct + '%"></i></div>' +
-    '<div class="traffic-text">' + fmtBytes(used) + ' / ' + fmtBytes(t.total) +
-    ' · ' + pct + '%' + esc(expire) + '</div></div>';
+    (usageKnown ? '<div class="traffic-bar"><i style="width:' + pct + '%"></i></div>' : '') +
+    '<div class="traffic-text">' + (usageKnown ? fmtBytes(used) + ' / ' + fmtBytes(t.total) + ' · ' + pct + '%' : '流量用量未知 / ' + fmtBytes(t.total)) +
+    esc(expire) + '</div></div>';
 }
 
 function renderSubs() {
@@ -2548,6 +2549,7 @@ $('#subSourceList').addEventListener('click', async e => {
   const owner = { epoch: authEpoch };
   subActionBusy = owner;
   const current = () => subActionBusy === owner && owner.epoch === authEpoch && isAdmin();
+  if (subPendingRequest === subLoadRequest) deferredSubRefreshEpoch = authEpoch;
   subLoadRequest++;
   const buttons = $$('#subSourceList button, #btnRefreshSubs').filter(button => !button.disabled);
   buttons.forEach(button => { button.disabled = true; });
@@ -2597,7 +2599,8 @@ $('#subSourceList').addEventListener('click', async e => {
       buttons.forEach(button => { button.disabled = false; });
       subActionBusy = null;
       applyRemoteHttpPolicy();
-      if (changed) { loadSubs(true); refreshSummary(); }
+      if (changed) { loadSubs(true); refreshSummary(false, false); }
+      else refreshSubsAfterAction();
     }
   }
 });
@@ -2691,21 +2694,23 @@ $('#exportTarget').addEventListener('change', e => {
 updateExportControls();
 
 $('#btnCopyLinks').addEventListener('click', async e => {
-  const epoch = authEpoch;
   const btn = e.currentTarget;
+  if (btn.disabled || !isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   btnBusy(btn, true, '生成中…');
   try {
     const r = await fetch('/api/export/links?format=links',
       { signal: AbortSignal.timeout(30000) });
-    if (epoch !== authEpoch) return;
+    if (!current()) return;
     if (r.status === 401) { showAuthMask(); throw new Error('需要登录'); }
     if (!r.ok) throw new Error('请求失败 (' + r.status + ')');
     const text = await r.text();
-    if (epoch !== authEpoch) return;
+    if (!current()) return;
     if (!text.trim()) { toast('没有可导出的节点', 'warn'); return; }
     await copyText(text);
-  } catch (err) { toast(err.message, 'err'); }
-  finally { btnBusy(btn, false); }
+  } catch (err) { if (current()) toast(err.message, 'err'); }
+  finally { if (current()) btnBusy(btn, false); }
 });
 
 $('#optExcludeDead').addEventListener('change', event => {
@@ -2731,7 +2736,7 @@ $('#btnSaveClash').addEventListener('click', async () => {
   try {
     const payload = { clash_api_url: $('#clashApiUrl').value.trim() };
     const secret = $('#clashApiSecret').value.trim();
-    if (secret) payload.clash_api_secret = secret;   // 留空 = 保持原 secret
+    if (secret) payload.clash_api_secret = secret;
     payload.clash_sync_min = parseInt($('#clashSyncMin').value, 10);
     const previous = state.settings;
     const saved = await post('/api/settings', payload);
@@ -2747,22 +2752,23 @@ $('#btnSaveClash').addEventListener('click', async () => {
 });
 
 $('#btnSyncClash').addEventListener('click', async () => {
-  if (!requireRemoteHttp()) return;
-  const epoch = authEpoch;
   const btn = $('#btnSyncClash');
+  if (btn.disabled || !requireRemoteHttp()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   btnBusy(btn, true, '同步中…');
   try {
     const d = await post('/api/clash/sync', {});
-    if (epoch !== authEpoch || !remoteHttpAvailable()) return;
+    if (!current() || !remoteHttpAvailable()) return;
     $('#clashSyncResult').textContent = '匹配 ' + d.matched + ' · 失效 ' + d.failed + ' · 未匹配 ' + d.unmatched;
     toast('已同步 Clash 真实延迟：匹配 ' + d.matched + ' 个节点');
     if (state.page === 'nodes') loadNodes(false);
   } catch (e) {
-    if (epoch !== authEpoch) return;
+    if (!current()) return;
     $('#clashSyncResult').textContent = '';
     toast('' + e.message, 'err', 5200);
   } finally {
-    btnBusy(btn, false);
+    if (current()) btnBusy(btn, false);
   }
 });
 
@@ -2775,13 +2781,15 @@ $('#optAutoBackup').addEventListener('change', async e => {
 
 
 /* ---------------- 自动备份管理 ---------------- */
+let backupRequest = 0;
 async function openBackupManager() {
   const mask = $('#backupMask');
-  const epoch = authEpoch;
+  const request = ++backupRequest, epoch = authEpoch;
+  const current = () => request === backupRequest && epoch === authEpoch && isAdmin();
   const origin = document.activeElement;
   try {
     const d = await api('/api/backups');
-    if (epoch !== authEpoch || !isAdmin()) return;
+    if (!current()) return;
     const box = $('#backupList');
     if (!d.backups.length) {
       box.innerHTML = '<div class="empty-mini">还没有自动备份文件，等每日任务生成或先手动导出一份</div>';
@@ -2794,18 +2802,23 @@ async function openBackupManager() {
       ).join('');
     }
     mask.hidden = false;
-    openDialogFocus(mask, $('#backupClose'), origin);
-  } catch (e) { if (epoch === authEpoch && isAdmin()) toast(e.message, 'err'); }
+    openDialogFocus(mask, $('#backupClose'), origin, closeBackupManager);
+  } catch (e) { if (current()) toast(e.message, 'err'); }
+}
+
+function closeBackupManager() {
+  backupRequest++;
+  closeDialogFocus($('#backupMask'));
 }
 
 $('#btnManageBackups').addEventListener('click', openBackupManager);
-$('#backupClose').addEventListener('click', () => { closeDialogFocus($('#backupMask')); });
-$('#backupMask').addEventListener('click', e => { if (e.target === $('#backupMask')) closeDialogFocus($('#backupMask')); });
+$('#backupClose').addEventListener('click', closeBackupManager);
+$('#backupMask').addEventListener('click', e => { if (e.target === $('#backupMask')) closeBackupManager(); });
 $('#backupList').addEventListener('click', async e => {
   const del = e.target.closest('[data-delbackup]');
   if (!del || del.disabled || !isAdmin()) return;
-  const epoch = authEpoch;
-  const current = () => epoch === authEpoch && isAdmin();
+  const request = backupRequest, epoch = authEpoch;
+  const current = () => request === backupRequest && epoch === authEpoch && isAdmin();
   const name = del.dataset.delbackup;
   const yes = await confirmModal('删除备份', '确定删除备份文件「' + name + '」吗？', '删除');
   if (!yes || !current()) return;
@@ -2816,7 +2829,7 @@ $('#backupList').addEventListener('click', async e => {
     toast('备份已删除');
     openBackupManager();
   } catch (err) { if (current()) toast(err.message, 'err'); }
-  finally { if (current()) btnBusy(del, false); }
+  finally { btnBusy(del, false); }
 });
 
 $('#setAutoSync').addEventListener('change', async e => {
@@ -2840,7 +2853,7 @@ async function loadTokens() {
     if (requestId !== tokenLoadRequest || epoch !== authEpoch || !isAdmin()) return;
     state.tokens = d.tokens;
     renderTokens();
-  } catch (e) { /* ignore */ }
+  } catch (e) { }
 }
 
 function renderTokens() {
@@ -3003,7 +3016,6 @@ function scheduleChanges(previous) {
   const changes = {};
   for (const [key, selector] of Object.entries(scheduleFields)) {
     const value = $(selector).value;
-    // A custom server value may not be represented by an option in this select.
     if (value !== '' && Number(value) !== previous[key]) changes[key] = Number(value);
   }
   return changes;
@@ -3149,15 +3161,7 @@ $('#btnSaveSettings').addEventListener('click', async () => {
   }
 });
 
-$('#btnWipe').addEventListener('click', async () => {
-  const yes = await confirmModal('清空全部节点数据', '将删除全部节点（订阅源与密钥保留）。确定继续吗？', '全部删除');
-  if (!yes) return;
-  try {
-    const d = await post('/api/nodes/clear', {});
-    toast('已清空 ' + d.deleted + ' 个节点');
-    refreshSummary(); loadCountries();
-  } catch (e) { toast(e.message, 'err'); }
-});
+$('#btnWipe').addEventListener('click', clearAllNodes);
 
 /* 备份恢复 */
 let restoreRequest = null;
@@ -3179,8 +3183,6 @@ $('#restoreFile').addEventListener('change', async e => {
     const yes = await confirmModal('恢复备份',
       '将用「' + file.name + '」中的数据覆盖当前节点/密钥/订阅源/设置。确定继续吗？', '恢复');
     if (!current() || !yes) return;
-    // Upload the original bytes. Cloudflare validates/parses the backup within
-    // its bounded request-body path, so this remains usable on low-memory clients.
     const d = await api('/api/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3202,7 +3204,6 @@ $('#restoreFile').addEventListener('change', async e => {
 
 
 /* ---------------- 全局轮询 ---------------- */
-/* 主题切换 */
 function applyTheme() {
   if (globalThis.SubHubPanelPreferences) {
     globalThis.SubHubPanelPreferences.applyTheme();
@@ -3282,12 +3283,16 @@ document.addEventListener('visibilitychange', () => {
 });
 
 
-/* ---------------- 角色 / 用户管理 ---------------- */
-function isAdmin() { return state.me.authenticated && state.me.role === 'admin'; }
+function isAdmin() { return state.me.authenticated && globalThis.SubHubSessionBoundary?.check() !== false && state.me.role === 'admin'; }
 
 async function loadMe() {
   const epoch = authEpoch;
-  const data = await api('/api/me').catch(error => epoch === authEpoch && globalThis.SubHubAuth.failed(error));
+  if (!globalThis.SubHubSessionBoundary && await globalThis.SubHubPanelDeferredAssets?.loadAsset?.('panelSession') !== true) {
+    globalThis.SubHubAuth?.failed(new Error('会话检查未完成'));
+    return false;
+  }
+  if (epoch !== authEpoch) return false;
+  const data = await api('/api/me').catch(error => epoch === authEpoch && globalThis.SubHubAuth?.failed(error));
   if (epoch !== authEpoch || !data) return false;
   state.me = { id: typeof data.id === 'string' ? data.id : '', authenticated: !!data.authenticated, username: data.username || '',
     role: data.role || 'user', protected: !!data.protected };
@@ -3296,7 +3301,7 @@ async function loadMe() {
     return false;
   }
   applyRole();
-  return globalThis.SubHubAuth?.ready() || true;
+  return globalThis.SubHubAuth?.ready?.() || false;
 }
 
 function applyRole() {
@@ -3372,6 +3377,11 @@ function applyRole() {
   if (admin) {
     globalThis.SubHubPanelLayout?.mount($('#panelLayoutMount'));
     globalThis.SubHubPanelKeyboardMacros?.mount($('#panelKeyboardMacrosMount'));
+    globalThis.SubHubPanelSubTemplates?.update();
+    globalThis.SubHubPanelPerformanceBudget?.update();
+    globalThis.SubHubPanelChartPng?.update();
+    globalThis.SubHubPanelSyncTimeline?.update();
+    if (!$('#panelSettingsBackupLoad')) globalThis.SubHubPanelSettingsBackup?.mount($('#panelSettingsBackupMount'));
     globalThis.SubHubPanelDashboardV2?.update();
     globalThis.SubHubPanelSharePageV2?.update();
     globalThis.SubHubNodeCompareV2?.update();
@@ -3386,11 +3396,20 @@ function applyRole() {
 }
 
 $('#topLogout').addEventListener('click', async () => {
+  if ($('#authGo').disabled) return;
   stopCheckPolling();
-  const logout = post('/api/logout', {});
   showAuthMask();
-  try { await logout; } catch (e) { /* ignore */ }
-  location.reload();
+  const logoutEpoch = authEpoch;
+  btnBusy($('#authGo'), true, '正在退出…');
+  try {
+    await post('/api/logout', {});
+    if (logoutEpoch === authEpoch && !state.me.authenticated) location.reload();
+  } catch {
+    if (logoutEpoch !== authEpoch || state.me.authenticated) return;
+    btnBusy($('#authGo'), false);
+    $('#authNotice').hidden = false;
+    $('#authNotice').textContent = '退出请求未完成；确认网络后可重新登录。';
+  }
 });
 
 let userLoadRequest = 0;
@@ -3415,7 +3434,7 @@ async function loadUsers() {
       ' · <button class="link-btn link-btn-danger" data-deluser="' + esc(u.id) + '">删除</button>' +
       '</span></div>'
     ).join('');
-  } catch (e) { /* 普通用户 403，忽略 */ }
+  } catch (e) { }
 }
 
 $('#btnCreateUser').addEventListener('click', async () => {
@@ -3491,13 +3510,13 @@ async function init() {
   if (!isAdmin()) return;
   await loadCountries();
   if (epoch !== authEpoch) return;
-  await refreshSummary();
+  const summarized = await refreshSummary();
   if (epoch !== authEpoch) return;
+  if (!summarized && !subsLoaded && subPendingRequest !== subLoadRequest) loadSubs();
   loadNodes(true);
   if (state.me.role === 'admin') loadTokens();
   refreshPreview();
-  if (state.me.role === 'admin') loadSubs();
-  if (state.me.role === 'admin') loadSettings();   // 设置接口仅管理员可读，普通用户跳过避免 403 toast
+  if (state.me.role === 'admin') loadSettings();
 }
 
 window.SubHubSubscriptionAccess?.bind({
@@ -3541,7 +3560,7 @@ globalThis.SubHubPanelOnboarding?.bind({
   goto: page => goto(page),
   onAction: action => {
     if (!isAdmin()) return;
-    if (action === 'refresh') { refreshSummary(); loadNodes(true); loadSubs(); }
+    if (action === 'refresh') { refreshSummary(); loadNodes(true); }
     else if (action === 'resetFilters') { setNodeFilters({ q: '', status: '', country: '' }); goto('nodes'); }
     else if (action === 'wizard') {
       goto('settings'); setSettingsCategory('data');
@@ -3639,7 +3658,7 @@ globalThis.SubHubPanelDeferredAssets?.register('performanceBudget', parent => {
 globalThis.SubHubPanelDeferredAssets?.register('subHealth', parent => {
   globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs,
     updateSource: (id, patch) => post('/api/subs/update', { id, ...patch }),
-    onBatchUpdated: async () => { await loadSubs(true); await refreshSummary(); } });
+    onBatchUpdated: async () => { await loadSubs(true); await refreshSummary(false, false); } });
   globalThis.SubHubPanelSubHealth?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('nodeTags', parent => {
@@ -3762,7 +3781,6 @@ globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
   globalThis.SubHubPanelChartPng?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
-  globalThis.SubHubPanelSharePage?.update();
   globalThis.SubHubPanelSharePageV2?.update();
   globalThis.SubHubPanelDashboardV2?.update();
   globalThis.SubHubPanelShortcutsV2?.update();

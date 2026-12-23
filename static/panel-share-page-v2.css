@@ -9,3 +9,4 @@
 .panel-share-v2-review input { flex: 0 0 24px; width: 24px; height: 24px; }
 .panel-share-v2 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 640px) { .panel-share-v2 { padding: 12px; } .panel-share-v2-actions .btn { flex: 1 1 150px; min-height: 48px; } }
+@media (pointer: coarse) { .panel-share-v2-actions .btn { min-height: 44px; } }

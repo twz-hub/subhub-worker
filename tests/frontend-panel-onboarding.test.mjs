@@ -16,6 +16,7 @@ class ElementStub {
   open = false;
   id = '';
   type = '';
+  ownerDocument = null;
   dataset = {};
   attributes = new Map();
   _text = '';
@@ -27,6 +28,10 @@ class ElementStub {
   replaceChildren(...children) { this.children = []; this._text = ''; this.append(...children); }
   setAttribute(key, value) { this.attributes.set(key, String(value)); }
   getAttribute(key) { return this.attributes.get(key) ?? null; }
+  focus() {
+    for (let current = this; current; current = current.parentNode) if (current.disabled || current.hidden) return;
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
   addEventListener(type, callback) { this.listeners.set(type, callback); }
   dispatch(type, event = {}) { return this.listeners.get(type)?.({ target: this, ...event }); }
   click() { return this.listeners.get('click')?.({ target: this }); }
@@ -51,8 +56,11 @@ function fixture({ admin = true, snapshot = {} } = {}) {
     },
     setTimeout(callback) { callback(); },
   };
+  const document = { body: parent, activeElement: null };
+  parent.ownerDocument = document;
   const makeElement = tag => {
     const element = new ElementStub(tag);
+    element.ownerDocument = document;
     if (tag === 'a') {
       element.download = '';
       element.click = () => downloads.push({ name: element.download, blob: urls.get(element.href) });
@@ -60,8 +68,9 @@ function fixture({ admin = true, snapshot = {} } = {}) {
     }
     return element;
   };
-  const context = { window, Blob, URL: window.URL, document: { body: parent,
-    createElement: makeElement, createElementNS: (_namespace, tag) => makeElement(tag) },
+  document.createElement = makeElement;
+  document.createElementNS = (_namespace, tag) => makeElement(tag);
+  const context = { window, Blob, URL: window.URL, document,
     localStorage: {
       getItem() { assert.fail('onboarding statistics must not read localStorage'); },
       setItem() { assert.fail('onboarding statistics must not write localStorage'); },
@@ -93,6 +102,7 @@ function fixture({ admin = true, snapshot = {} } = {}) {
     window,
     onboarding,
     root,
+    document,
     navigated,
     actions,
     downloads,
@@ -317,8 +327,80 @@ test('session trend keeps only the latest 24 ordered snapshots', async () => {
   });
   const noDenominatorFigure = noDenominatorDetails.children.at(-1);
   assert.match(noDenominatorFigure.children[1].textContent, /当前 0\/0 次（暂无）/);
-  assert.equal(noDenominatorFigure.children[2].children.find(child => child.tagName === 'path' && child.getAttribute('stroke-width') === '2').getAttribute('d'), '');
-  assert.equal(noDenominatorFigure.children[2].children.filter(child => child.tagName === 'circle').length, 0);
+  assert.equal(noDenominatorFigure.children.some(child => child.tagName === 'svg'), false);
+  assert.match(noDenominatorFigure.children.at(-1).textContent, /面板导航点击.*就绪比例 暂无/);
+});
+
+test('session trend only attaches a chart for real readiness rates and removes it after clear', async () => {
+  const view = fixture({ snapshot: { totalNodes: 1, loadedNodes: 1, visibleNodes: 1, subsCount: 1 } });
+  const details = await view.openStats();
+  const figure = details.children[8];
+  const hasChart = () => figure.children.some(child => child.tagName === 'svg');
+  const points = () => figure.children.find(child => child.tagName === 'ol');
+  assert.equal(hasChart(), false);
+  assert.equal(points().children.length, 0);
+  assert.equal(details.children[5].disabled, true);
+  assert.equal(details.children[6].disabled, true);
+  assert.equal(details.children[7].disabled, true);
+
+  view.setState({ totalNodes: 1, loadedNodes: 0, visibleNodes: 0, hasFilters: true, subsCount: 1 });
+  view.onboarding.update();
+  view.root.children[3].children[0].click();
+  assert.equal(hasChart(), false);
+  assert.equal(points().children.length, 1);
+  assert.match(points().textContent, /面板导航点击.*就绪比例 暂无/);
+  assert.equal(details.children[5].disabled, false);
+  assert.equal(details.children[6].disabled, false);
+  assert.equal(details.children[7].disabled, false);
+
+  view.setState({ totalNodes: 0, loadedNodes: 0, visibleNodes: 0, subsCount: 0 });
+  view.onboarding.update();
+  assert.equal(hasChart(), true);
+  assert.equal(points().children.length, 2);
+  const plot = figure.children.find(child => child.tagName === 'svg');
+  assert.equal(plot.children.filter(child => child.tagName === 'circle').length, 1);
+  assert.match(points().textContent, /进入引导.*就绪比例 0%/);
+
+  const clear = details.children[5];
+  clear.click(); clear.click();
+  assert.equal(hasChart(), false);
+  assert.equal(points().children.length, 0);
+  assert.match(figure.children[1].textContent, /本次会话暂无可绘制事件/);
+  assert.equal(clear.disabled, true);
+  assert.equal(details.children[6].disabled, true);
+  assert.equal(details.children[7].disabled, true);
+});
+
+test('clearing statistics moves focus from the disabled action to the current summary and preserves later confirmation focus', async () => {
+  const view = fixture({ snapshot: { totalNodes: 0, loadedNodes: 0, visibleNodes: 0, subsCount: 0 } });
+  const details = await view.openStats(), summary = details.children[2], clear = details.children[5];
+  assert.equal(summary.className, 'onboarding-stats-summary');
+  assert.equal(summary.getAttribute('tabindex'), '-1');
+  clear.focus();
+  clear.click();
+  assert.equal(view.document.activeElement, clear);
+  assert.match(clear.textContent, /再次确认/);
+  details.dispatch('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(view.document.activeElement, clear);
+  assert.doesNotMatch(clear.textContent, /再次确认/);
+  clear.click(); clear.click();
+  assert.equal(clear.disabled, true);
+  assert.equal(view.document.activeElement, summary);
+  assert.match(summary.textContent, /完成 0\/0/);
+  clear.focus();
+  assert.equal(view.document.activeElement, summary, 'disabled controls do not accept browser focus');
+  const sample = view.root.children[4];
+  sample.focus();
+  assert.equal(view.document.activeElement, summary, 'hidden controls do not accept browser focus');
+
+  view.onboarding.update();
+  assert.equal(clear.disabled, false);
+  assert.match(summary.textContent, /完成 0\/1/);
+  clear.focus(); clear.click();
+  assert.equal(view.document.activeElement, clear);
+  assert.match(clear.textContent, /再次确认/);
+  clear.click();
+  assert.equal(view.document.activeElement, summary);
 });
 
 test('session guide statistics reset on logout and remain memory-only', () => {

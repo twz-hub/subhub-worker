@@ -289,7 +289,7 @@
     const chosen = savedViews.find(view => view.id === selectedSavedViewId);
     const usable = authorized() && !!savedViewOwnerKey && savedViewOwnerEpoch === epoch() &&
       savedViewKey() === savedViewOwnerKey && !savedViewStorageProblem;
-    savedViewSelect.disabled = !usable;
+    savedViewSelect.disabled = !usable || !savedViews.length;
     savedViewName.disabled = !usable;
     savedViewApply.disabled = !usable || !chosen || !report;
     savedViewUpdate.disabled = !usable || !chosen || !report;
@@ -388,7 +388,7 @@
     savedViewName.value = '';
     renderSavedViewControls();
     announce(`筛选视图“${selected.name}”已删除；当前证据和筛选保持不变。`);
-    savedViewSelect.focus?.({ preventScroll: true });
+    (savedViews.length ? savedViewSelect : savedViewName)?.focus?.({ preventScroll: true });
     return true;
   }
 
@@ -1481,6 +1481,7 @@
     }
     const token = ++requestVersion;
     const owner = epoch();
+    const restoreFocus = document.activeElement === previewButton;
     pending = true;
     preview = null;
     previewPage = 0;
@@ -1515,7 +1516,9 @@
         refreshButton.disabled = !authorized();
         setPolicyInputsDisabled(!authorized());
         previewButton.setAttribute('aria-busy', 'false');
-        previewButton.focus?.({ preventScroll: true });
+        const active = document.activeElement;
+        const focusReleased = !active || active === document.body || active === document.documentElement || active.isConnected === false;
+        if (restoreFocus && authorized() && !previewButton.disabled && focusReleased) previewButton.focus?.({ preventScroll: true });
       }
     }
   }

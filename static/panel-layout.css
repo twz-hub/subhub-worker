@@ -30,3 +30,4 @@
 .panel-layout-library :is(input, select, button):focus-visible, .panel-layout-history button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 760px) { .panel-layout-library-item input[type="text"], .panel-layout-library-filters > *, .panel-layout-library-editor > * { flex: 1 1 100%; min-width: 0; } }
 @media (max-width: 480px) { .panel-layout { padding: .75rem; } .panel-layout-list { padding-inline-start: 0; } }
+@media (pointer: coarse) { .panel-layout-library-item input[type="checkbox"] { min-height: 44px; } }

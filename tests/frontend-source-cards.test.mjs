@@ -5,6 +5,33 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/source-cards.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/source-cards.css', import.meta.url), 'utf8');
+
+test('clipboard fallbacks do not steal focus after the user moves elsewhere', () => {
+  assert.match(source, /function restoreClipboardFocus\(trigger, target, shouldRestore\)/);
+  const guardedFallbacks = [
+    'preferenceSyncOutput', 'output', 'shareBundleOutput', 'codeView',
+    'trendPresetShareOutput', 'snapshotCode', 'shareCode',
+  ];
+  for (const target of guardedFallbacks) {
+    assert.match(source, new RegExp(`restoreClipboardFocus\\([^,]+, ${target.replace(/[.*+?^${}()|[\\]\\]/g, '\\\\$&')}, restoreFocus\\)`), target);
+  }
+});
+
+test('coarse-pointer source card actions and disclosures keep full touch targets', () => {
+  assert.match(stylesheet, /@media\s*\(pointer:\s*coarse\)[\s\S]*?\.source-card-trend-statistics summary[\s\S]*?\.source-card-pick,\s*\.source-card-group-select,\s*\.source-card-move\s*\{\s*min-height:\s*44px;/);
+  const coarse = stylesheet.slice(stylesheet.indexOf('@media (pointer: coarse)'));
+  for (const selector of ['.source-card-overview summary', '.source-card-trend-report details > summary',
+    '.source-card-report-sharing > summary', '.source-card-preference-sync > summary', '.source-card-share-registry > summary',
+    '.source-card-comparison-history > summary', '.source-card-anomaly-template-versions > summary',
+    '.source-card-share-registry-history > summary', '.source-card-filter-preset-share-bundle > summary',
+    '.source-card-share-filter-bundle > summary', '.source-card-share-activity-comparison > summary',
+    '.source-card-share-filter-breakdown > summary', '.source-card-coverage-comparison > summary']) {
+    const rule = coarse.split('}').find(block => block.slice(0, block.indexOf('{')).split(',').some(value => value.trim() === selector));
+    assert.ok(rule?.includes('min-height: 44px;'), selector);
+  }
+});
+
 class Element {
   constructor(tag = 'div') { this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null; this.attributes = {}; this.dataset = {}; this.style = {}; this.events = {}; this.validity = { badInput: false }; this.hidden = false; this.text = ''; this.classNames = new Set(); this.classList = { add: value => this.classNames.add(value), remove: value => this.classNames.delete(value), contains: value => this.classNames.has(value), toggle: (value, force) => force === undefined ? (this.classNames.has(value) ? this.classNames.delete(value) : this.classNames.add(value)) : (force ? this.classNames.add(value) : this.classNames.delete(value)) }; }
   set className(value) { this.classNames = new Set(String(value).split(/\s+/).filter(Boolean)); }
@@ -190,12 +217,16 @@ test('custom groups can be created, renamed, assigned and removed with persisted
   first.api.update(box, sources, { user: 'alice' });
   const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
   const newGroup = toolbar.querySelector('[data-source-card-new-group]');
+  const cardGroup = box.querySelector('[data-id="a"]').querySelector('[data-source-card-group-select]');
+  assert.equal(cardGroup.children.length, 1);
+  assert.equal(cardGroup.disabled, true);
   newGroup.value = '稍后处理';
   toolbar.querySelector('[data-source-card-create-group]').click();
   let saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
   assert.deepEqual(saved.groups, ['稍后处理']);
   assert.equal(toolbar.querySelectorAll('[data-source-card-rename]').length, 1);
-  const cardGroup = box.querySelector('[data-id="a"]').querySelector('[data-source-card-group-select]');
+  assert.equal(cardGroup.disabled, false);
+  assert.equal(cardGroup.children.length, 2);
   cardGroup.value = '稍后处理';
   cardGroup.dispatch('change', { target: cardGroup });
   saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
@@ -235,6 +266,9 @@ test('custom groups can be created, renamed, assigned and removed with persisted
   saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
   assert.deepEqual(saved.groups, []);
   assert.deepEqual(saved.assignments, {});
+  assert.equal(cardGroup.disabled, true);
+  assert.equal(cardGroup.children.length, 1);
+  assert.equal(first.document.activeElement, newGroup);
 
   const second = make();
   const secondBox = sourceRows(second, ['a', 'b']);
@@ -643,6 +677,25 @@ test('trend history is bounded and layout-only actions do not create health obse
   assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 7 点 12-15 00:11 UTC/);
   assert.doesNotMatch(trend.querySelector('svg').getAttribute('aria-label'), /00:04/);
   assert.match(trend.textContent, /较首点持平/);
+});
+
+test('unassessed groups omit empty trend axes until an assessed observation exists', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', group: '工作' }];
+  view.api.update(box, sources, { now });
+  let trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.match(trend.textContent, /暂无已评估来源.*本页 1 次快照/);
+  assert.equal(trend.querySelector('svg'), null);
+  view.api.update(box, sources, { now: now + 60000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.match(trend.textContent, /本页最近 2 次快照 · 未知点不连线/);
+  assert.equal(trend.querySelector('svg'), null);
+  view.api.update(box, [{ ...sources[0], last_sync: now }], { now: now + 120000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.querySelectorAll('circle').length, 1);
+  assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 1 点.*待评估.*第 3 点.*健康 100%/);
 });
 
 test('unknown group samples remain unknown and interrupt chart connections rather than becoming healthy', () => {
@@ -1088,6 +1141,8 @@ test('JSON readback compares two selectable snapshots in refresh order and respe
   assert.match(view.body.textContent, /已读取 1 组、2 次快照/);
   assert.equal(reader.control('baseline').value, '2');
   assert.equal(reader.control('current').value, '3');
+  assert.equal(reader.control('baseline').disabled, false);
+  assert.equal(reader.control('current').disabled, false);
   assert.match(reader.control('baseline').textContent, /第 1 次 · 2026-12-15 00:00:00.123 UTC.*第 2 次 · 2026-12-15 00:00:00.123 UTC/);
   const value = () => reader.rows()[0].textContent;
   assert.match(value(), /日常 · 自动.*文件 · 0%.*本页 · 100%.*健康率 \+100 个百分点 · 健康 \+1 · 已评估 0 · 待评估 0/);
@@ -1099,15 +1154,32 @@ test('JSON readback compares two selectable snapshots in refresh order and respe
   period.value = '15';
   period.dispatch('change');
   assert.equal(reader.control('current').children.length, 1);
+  assert.equal(reader.control('current').disabled, true);
   assert.equal(reader.control('baseline').value, '1');
   assert.match(value(), /本页 · 100%/);
+  period.value = '0';
+  period.dispatch('change');
+  assert.equal(reader.control('current').children.length, 3);
+  assert.equal(reader.control('current').disabled, false);
+  period.value = '15';
+  period.dispatch('change');
   const pick = view.body.querySelector('[data-source-card-compare]');
   pick.checked = false;
   pick.dispatch('change');
   assert.equal(reader.control('current').disabled, true);
+  assert.match(reader.control('current').textContent, /请先勾选分组/);
   assert.match(value(), /勾选本页对应分组后可对比/);
+  period.value = '0';
+  period.dispatch('change');
+  assert.equal(reader.control('current').disabled, true);
   pick.checked = true;
   pick.dispatch('change');
+  assert.equal(reader.control('current').children.length, 3);
+  assert.equal(reader.control('current').disabled, false);
+  period.value = '15';
+  period.dispatch('change');
+  assert.equal(reader.control('current').children.length, 1);
+  assert.equal(reader.control('current').disabled, true);
   assert.match(value(), /本页 · 100%/);
   view.body.querySelector('[data-source-card-overview]').open = true;
   reader.control('baseline').focus();
@@ -1176,7 +1248,22 @@ test('trend readback accepts a valid empty-group sample with zero assessed and u
   const reader = trendReader(view);
   await reader.read(new Blob([JSON.stringify(data)]));
   assert.match(view.body.textContent, /已读取 1 组、1 次快照/);
+  assert.equal(reader.control('baseline').children.length, 1);
+  assert.equal(reader.control('current').children.length, 1);
+  assert.equal(reader.control('baseline').disabled, true);
+  assert.equal(reader.control('current').disabled, true);
   assert.match(reader.rows()[0].textContent, /文件 · 待评估（健康 0 \/ 已评估 0，待评估 0）/);
+  const report = reader.control('report-json');
+  assert.equal(report.disabled, false);
+  report.click();
+  assert.equal(view.files.length, 2);
+  assert.equal(view.files[1].name, 'subhub-group-health-comparison.json');
+  const exported = JSON.parse(await view.files[1].blob.text());
+  assert.equal(exported.schema, 'subhub.group-health-comparison.v1');
+  assert.equal(exported.groups.length, 1);
+  assert.equal(exported.groups[0].status, '待评估');
+  assert.equal(reader.control('baseline').disabled, true);
+  assert.equal(reader.control('current').disabled, true);
 });
 
 test('readback rejects malformed, inconsistent, duplicate or oversized input without replacing a valid comparison', async () => {
@@ -1326,6 +1413,9 @@ test('comparison report templates preview fields, filter risk and changes, and p
   update({ traffic: { total: 20, upload: 20, download: 0 } }, 30);
   await reader.read(view.files[0].blob);
   const template = reader.control('report-template');
+  assert.doesNotMatch(stylesheet, /\.source-card-report-template(?![\w-])/);
+  assert.equal(template.getAttribute('data-source-card-report-template'), 'true');
+  assert.equal(template.className, 'input source-card-layout-select');
   assert.deepEqual(template.children.map(option => option.value), ['full', 'summary', 'risk', 'changes']);
   assert.equal(template.value, 'full');
   reader.select('baseline', 1);
@@ -1854,12 +1944,15 @@ test('health summary snapshot codes require review, omit private identifiers, an
   receiver.api.update(receiverBox, [{ id: 'private-source-id', group: '本地组' }], { user: 'bob' });
   const receivedCode = receiverReader.control('snapshot-input');
   const preview = receiverReader.control('snapshot-preview');
+  const previewResult = receiverReader.control('snapshot-preview-result');
   const save = receiverReader.control('snapshot-import');
   const name = receiverReader.control('snapshot-name');
+  assert.equal(previewResult.tabIndex, -1);
   receivedCode.value = code;
   receivedCode.dispatch('input');
   preview.click();
   assert.match(receiverReader.control('snapshot-preview-result').textContent, /敏感组名.*100%/);
+  assert.equal(previewResult.tabIndex, 0);
   assert.match(receiverReader.control('snapshot-status').textContent, /请核对组名、观察时间和健康计数/);
   assert.equal(save.disabled, true);
   name.value = '收到的基准';
@@ -1870,6 +1963,7 @@ test('health summary snapshot codes require review, omit private identifiers, an
 
   receivedCode.value = `${code}x`;
   receivedCode.dispatch('input');
+  assert.equal(previewResult.tabIndex, -1);
   assert.equal(save.disabled, true);
   save.click();
   assert.equal(storage.has(key), false);
@@ -1955,6 +2049,9 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   assert.equal(rows.children.length, 1);
   assert.match(rows.children[0].textContent, /缺测/);
   assert.match(summary.textContent, /分析排除 2\/3/);
+  assert.equal(chart.querySelector('svg'), null);
+  assert.match(chart.querySelector('figcaption').textContent, /无可绘制/);
+  assert.equal(select('export-json').disabled, false);
   select('export-json').click();
   const report = JSON.parse(await view.files.at(-1).blob.text());
   assert.equal(report.schema, 'subhub.group-health-history-trend.v4');
@@ -1998,6 +2095,7 @@ test('saved health trends filter by UTC observation window and preserve gaps for
   assert.equal(stateFilter.value, 'all');
   assert.equal(minimum.value, '');
   assert.equal(rows.children.length, 3);
+  assert.ok(chart.querySelector('svg'));
   select('export-json').click();
   const unfilteredReport = JSON.parse(await view.files.at(-1).blob.text());
   assert.deepEqual(unfilteredReport.summary, {
@@ -2045,6 +2143,24 @@ test('health trend chart scales UTC spacing and preserves null gaps without chan
   assert.match(svg.getAttribute('aria-label'), /2026-12-01.*2026-12-11/);
   assert.equal(svg.querySelector('.source-card-trend-line').getAttribute('d'), 'M 30.0 45.2 L 51.8 18.8 M 248.0 36.4');
   assert.equal(control('history-trend-rows').children.length, 4);
+});
+
+test('saved pending health observations retain tables and exports without an empty health chart', () => {
+  const pending = { status: '待评估', healthy_sources: 0, assessed_sources: 0, unknown_sources: 4, health_percent: null };
+  const entries = [1, 2].map(index => savedHealthEntry(`待评估记录${index}`, `2026-12-0${index}T00:00:00.000Z`,
+    [{ group: '待评估组', group_type: '自动', status: '待评估', current: pending }]));
+  const { view, control } = healthManagementFixture(entries);
+  control('history-trend-group').value = '自动:待评估组';
+  control('history-trend-group').dispatch('change');
+  const chart = view.body.querySelector('.source-card-history-trend').querySelector('figure');
+  assert.equal(chart.querySelector('svg'), null);
+  assert.match(chart.querySelector('figcaption').textContent, /无可绘制的健康率/);
+  assert.equal(control('history-trend-rows').children.length, 2);
+  assert.equal(control('history-trend-export-json').disabled, false);
+  control('history-trend-metric').value = 'coverage';
+  control('history-trend-metric').dispatch('change');
+  assert.ok(chart.querySelector('svg'));
+  assert.equal(chart.querySelectorAll('circle').length, 2);
 });
 
 test('health trend marks robust statistical anomalies only after five distinct evaluated observations', async () => {
@@ -2252,6 +2368,7 @@ test('health anomaly templates load drafts, persist per account and protect cros
   const compareVersion = control('history-trend-anomaly-template-version-compare');
   const restoreVersion = control('history-trend-anomaly-template-version-restore');
   const versionPreview = control('history-trend-anomaly-template-version-preview');
+  assert.equal(versionPreview.tabIndex, -1, 'an unreviewed version hint is not a tab stop');
   versionName.value = '值班标准';
   versionName.dispatch('change');
   assert.equal(versionPicker.children.length, 2);
@@ -2261,6 +2378,8 @@ test('health anomaly templates load drafts, persist per account and protect cros
   assert.notEqual(versionPicker.value, '');
   assert.equal(compareVersion.disabled, false);
   compareVersion.click();
+  assert.equal(versionPreview.tabIndex, 0, 'a populated comparison becomes a tab stop');
+  assert.equal(fixture.view.document.activeElement, versionPreview, 'the comparison retains focus on its result');
   assert.match(versionPreview.textContent, /当前已无“值班标准”模板；恢复将重新创建/);
   assert.equal(restoreVersion.disabled, false);
   restoreVersion.click();
@@ -2333,16 +2452,21 @@ test('anomaly templates export portable files and import through conflict-safe v
   const input = receive('history-trend-anomaly-template-import');
   const conflict = receive('history-trend-anomaly-template-conflict');
   const preview = receive('history-trend-anomaly-template-preview');
+  const previewResult = receive('history-trend-anomaly-template-preview-result');
   const apply = receive('history-trend-anomaly-template-import-apply');
+  assert.equal(previewResult.tabIndex, -1);
   preview.click();
   assert.match(receive('history-trend-anomaly-template-preview-result').textContent, /新增 0 · 替换 0 · 保留本机 1/);
   assert.equal(apply.disabled, true);
+  assert.equal(previewResult.tabIndex, 0);
   conflict.value = 'replace';
   conflict.dispatch('change');
+  assert.equal(previewResult.tabIndex, -1);
   preview.click();
   assert.match(receive('history-trend-anomaly-template-preview-result').textContent, /新增 0 · 替换 1 · 保留本机 0/);
   assert.equal(apply.disabled, false);
   apply.click();
+  assert.equal(previewResult.tabIndex, -1);
   assert.equal(JSON.parse(receiver.storage.get(templatesKey)).entries[0].settings.minimumDeviation, 8);
   const importedHistory = JSON.parse(receiver.storage.get(versionsKey));
   assert.equal(importedHistory.entries[0].settings.minimumDeviation, 4,
@@ -2953,7 +3077,7 @@ test('report template library saves, updates, previews, copies and deletes accou
   assert.deepEqual(aliceList.children.map(option => option.value), ['']);
 });
 
-async function templateLibraryFixture(entries, denyWrites = false, crypto = webcrypto, ClockDate = Date) {
+async function templateLibraryFixture(entries, denyWrites = false, crypto = webcrypto, ClockDate = Date, browser = {}) {
   const schema = 'subhub.report-template-library.v1';
   const key = `${schema}.11ht1wn`;
   const storage = new Map();
@@ -2975,7 +3099,7 @@ async function templateLibraryFixture(entries, denyWrites = false, crypto = webc
     localStorage,
     crypto,
     Date: ClockDate,
-    navigator: { clipboard: { writeText: async value => { copied.push(value); } } },
+    navigator: browser.navigator || { clipboard: { writeText: async value => { copied.push(value); } } },
   };
   const view = trendDownloads(downloadOptions);
   const box = sourceRows(view, ['library-source']);
@@ -4124,6 +4248,42 @@ test('filter preset sharing selects a portable subset and requires a receiver-si
   assert.match(receiver.control('filter-preset-bundle-status').textContent, /预设库或分享预览已变化/);
 });
 
+test('late filter preset copy results cannot report a replaced share code as copied', async () => {
+  for (const reject of [false, true]) {
+    let resolveCopy, rejectCopy;
+    const clipboard = new Promise((resolve, rejectPromise) => { resolveCopy = resolve; rejectCopy = rejectPromise; });
+    const sender = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }], false, webcrypto, Date,
+      { navigator: { clipboard: { writeText: () => clipboard } } });
+    const savePreset = (name, search) => {
+      sender.control('search').value = search;
+      sender.control('search').dispatch('input');
+      sender.control('filter-preset-name').value = name;
+      sender.control('filter-preset-name').dispatch('input');
+      sender.control('filter-preset-save').click();
+    };
+    savePreset('每日检查', 'private daily');
+    savePreset('周末检查', 'private weekly');
+    const marker = '[data-source-card-read="share-template-filter-preset-share-bundle-choice"]';
+    const control = kind => sender.control(`filter-preset-share-bundle-${kind}`);
+    control('search').value = '检查';
+    control('search').dispatch('input');
+    control('select-visible').click();
+    control('generate').click();
+    const firstCode = control('output').value;
+    const copyPending = control('copy').events.click();
+    const firstChoice = sender.view.body.querySelectorAll(marker)[0];
+    firstChoice.checked = false;
+    firstChoice.dispatch('change');
+    control('generate').click();
+    assert.notEqual(control('output').value, firstCode);
+    if (reject) rejectCopy(new Error('clipboard denied')); else resolveCopy();
+    await copyPending;
+    const status = sender.control('filter-preset-bundle-status').textContent;
+    assert.doesNotMatch(status, /已复制多预设分享码/);
+    assert.match(status, /已生成 1 套/);
+  }
+});
+
 test('filter preset share codes reject malformed, oversized and cross-kind values without changing filters', async () => {
   const { control, localStorage, view } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
   const presetName = control('filter-preset-name');
@@ -5232,6 +5392,7 @@ test('undo trend reminder statistics count transitions, export private-safe summ
   control('bulk-history-undo-confirm').click();
   const trend = kind => control(`bulk-history-trend-${kind}`);
   const stats = kind => control(`bulk-history-trend-reminder-statistics-${kind}`);
+  assert.equal(stats('log').tabIndex, -1);
   trend('threshold').value = '1';
   trend('threshold').dispatch('change');
   assert.match(stats('totals').textContent, /新提醒 1 · 已读 0 · 暂缓 0 · 手动恢复 0/);
@@ -5244,6 +5405,7 @@ test('undo trend reminder statistics count transitions, export private-safe summ
   trend('acknowledge').click();
   assert.match(stats('totals').textContent, /新提醒 1 · 已读 1 · 暂缓 1 · 手动恢复 1/);
   assert.equal(stats('log').children.length, 4);
+  assert.equal(stats('log').tabIndex, 0);
   assert.match(stats('log').textContent, /已读.*手动恢复.*暂缓.*新提醒/);
   assert.doesNotMatch(stats('log').textContent, /日报|周报|工作|alice|template/);
 
@@ -5287,12 +5449,14 @@ test('undo trend reminder statistics count transitions, export private-safe summ
   stats('filter-to').value = '2000-01-01';
   stats('filter-to').dispatch('change');
   assert.equal(stats('log').children.length, 0);
+  assert.equal(stats('log').tabIndex, -1);
   assert.equal(stats('export').disabled, true);
   stats('filter-reset').click();
   assert.equal(stats('filter-operation').value, 'all');
   assert.equal(stats('filter-metric').value, 'all');
   assert.equal(stats('filter-period').value, 'all');
   assert.equal(stats('log').children.length, 4);
+  assert.equal(stats('log').tabIndex, 0);
   stats('filter-period').value = 'today';
   stats('filter-period').dispatch('change');
   assert.equal(stats('log').children.length, 0);
@@ -5305,6 +5469,7 @@ test('undo trend reminder statistics count transitions, export private-safe summ
   assert.match(stats('status').textContent, /再次点击清空/);
   stats('clear').click();
   assert.equal(stats('log').children.length, 0);
+  assert.equal(stats('log').tabIndex, -1);
   assert.match(stats('totals').textContent, /新提醒 0 · 已读 0 · 暂缓 0 · 手动恢复 0/);
   assert.equal(stats('export').disabled, true);
   assert.equal(localStorage.getItem('subhub.report-template-undo-reminders.v1.11ht1wn'), null);
@@ -5497,6 +5662,33 @@ test('undo reminder preferences sync through reviewed portable codes without imp
   assert.match(syncControl('status').textContent, /版本、长度或阈值无效/);
   assert.equal(trend('threshold').value, '2');
   assert.deepEqual(JSON.parse(localStorage.getItem(key)), stored);
+});
+
+test('late reminder-code clipboard results cannot describe or refocus an edited draft', async () => {
+  for (const reject of [false, true]) {
+    let resolveCopy, rejectCopy;
+    const clipboard = new Promise((resolve, rejectPromise) => { resolveCopy = resolve; rejectCopy = rejectPromise; });
+    const { control, view } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }], false, webcrypto, Date,
+      { navigator: { clipboard: { writeText: () => clipboard } } });
+    moveAllFavorites(control, '归档');
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+    const trend = kind => control(`bulk-history-trend-${kind}`);
+    const syncControl = kind => control(`bulk-history-trend-preference-${kind}`);
+    syncControl('export').click();
+    const output = syncControl('output');
+    const status = syncControl('status');
+    syncControl('copy').focus();
+    syncControl('copy').click();
+    trend('threshold').value = '2';
+    trend('threshold').dispatch('change');
+    view.document.activeElement = view.document.body;
+    if (reject) rejectCopy(new Error('clipboard denied'));
+    else resolveCopy();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.doesNotMatch(status.textContent, reject ? /无法自动复制/ : /已复制同步码/);
+    assert.equal(view.document.activeElement, view.document.body);
+  }
 });
 
 test('bulk undo statistics follow retained history, successful clearing and the current account panel', async () => {
@@ -6277,6 +6469,114 @@ test('undo export analytics compare adjacent UTC periods, persist named comparis
   assert.equal(JSON.parse(localStorage.getItem(storeKey)).entries.length, 0);
 });
 
+test('saved undo-export comparison picker recovers across empty, populated, storage and session boundaries', async () => {
+  const { control, view, reader, switchUser, localStorage } = await templateLibraryFixture([
+    { name: '日报', template: 'risk', favorite: true },
+  ]);
+  const prefix = 'bulk-history-undo-exports-saved-compare-';
+  const storeKey = 'subhub.report-filter-presets.v1.11ht1wn.exports.saved-comparisons.v1';
+  const picker = control(prefix + 'picker');
+  const name = control(prefix + 'name');
+  const choose = selection => {
+    picker.value = selection;
+    picker.dispatch('change');
+  };
+  const save = value => {
+    name.value = value;
+    name.dispatch('input');
+    control(prefix + 'save').click();
+  };
+  const remove = () => {
+    control(prefix + 'delete').click();
+    control(prefix + 'delete').click();
+  };
+  const choices = () => picker.children.map(option => option.value);
+  const savedNames = () => JSON.parse(localStorage.getItem(storeKey)).entries.map(entry => entry.name);
+  view.body.querySelector('[data-source-card-overview]').open = true;
+  view.body.querySelector('.source-card-trend-reader').open = true;
+  control('bulk-history').open = true;
+  control('bulk-history-undo-exports').open = true;
+  control(prefix + 'refresh').click();
+  assert.equal(picker.isConnected, true);
+  assert.equal(picker.closest('[hidden]'), null);
+  assert.deepEqual(choices(), ['']);
+  assert.match(picker.textContent, /暂无已保存对比/);
+  assert.equal(picker.disabled, true);
+
+  moveAllFavorites(control, '归档');
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  control('bulk-history-undo-stats-json').click();
+  control('bulk-history-undo-stats-csv').click();
+  control('bulk-history-undo-exports-compare-base').value = '1';
+  control('bulk-history-undo-exports-compare-target').value = '0';
+  control('bulk-history-undo-exports-compare-base').dispatch('change');
+  control('bulk-history-undo-exports-compare-target').dispatch('change');
+  save('首份对比');
+  assert.deepEqual(savedNames(), ['首份对比']);
+  assert.deepEqual(choices(), ['', '首份对比']);
+  assert.equal(picker.disabled, false);
+  choose('');
+  assert.equal(control(prefix + 'delete').disabled, true);
+  assert.equal(control(prefix + 'results').children.length, 0);
+  choose('首份对比');
+  assert.equal(name.value, '首份对比');
+  assert.equal(control(prefix + 'delete').disabled, false);
+  assert.match(control(prefix + 'results').textContent, /恢复项目/);
+
+  save('第二份对比');
+  assert.deepEqual(savedNames(), ['第二份对比', '首份对比']);
+  assert.deepEqual(choices(), ['', '第二份对比', '首份对比']);
+  assert.equal(picker.disabled, false);
+  remove();
+  assert.deepEqual(savedNames(), ['首份对比']);
+  assert.equal(picker.disabled, false);
+  choose('首份对比');
+  remove();
+  assert.deepEqual(savedNames(), []);
+  assert.deepEqual(choices(), ['']);
+  assert.equal(picker.disabled, true);
+  save('保留对比');
+  assert.equal(picker.disabled, false);
+
+  const saved = localStorage.getItem(storeKey);
+  localStorage.setItem(storeKey, '{damaged');
+  control(prefix + 'refresh').click();
+  assert.equal(picker.disabled, true);
+  assert.equal(control(prefix + 'save').disabled, true);
+  assert.deepEqual(choices(), ['']);
+  assert.equal(localStorage.getItem(storeKey), '{damaged');
+  localStorage.setItem(storeKey, saved);
+  control(prefix + 'refresh').click();
+  assert.equal(picker.disabled, false);
+  assert.deepEqual(choices(), ['', '保留对比']);
+
+  const oldRefresh = control(prefix + 'refresh');
+  switchUser('bob');
+  name.value = '旧会话不得写入';
+  name.dispatch('input');
+  assert.equal(picker.disabled, true);
+  assert.deepEqual(choices(), []);
+  oldRefresh.click();
+  choose('保留对比');
+  assert.equal(localStorage.getItem(storeKey), saved);
+  await reader.read(view.files[0].blob);
+  control(prefix + 'refresh').click();
+  assert.equal(control(prefix + 'picker').disabled, true);
+  assert.deepEqual(control(prefix + 'picker').children.map(option => option.value), ['']);
+  switchUser('alice');
+  await reader.read(view.files[0].blob);
+  control(prefix + 'refresh').click();
+  const restored = control(prefix + 'picker');
+  assert.notEqual(restored, picker);
+  assert.equal(restored.disabled, false);
+  assert.deepEqual(restored.children.map(option => option.value), ['', '保留对比']);
+  restored.value = '保留对比';
+  restored.dispatch('change');
+  assert.match(control(prefix + 'results').textContent, /恢复项目/);
+  assert.equal(localStorage.getItem(storeKey), saved);
+});
+
 test('undo export clearing confirms all formats, resets stale prompts and leaves undo statistics and stored history intact', async () => {
   const { control, view, localStorage } = await templateLibraryFixture([{ name: '日报', template: 'full', favorite: true }]);
   moveAllFavorites(control, '归档');
@@ -6429,9 +6729,14 @@ test('report template library fails closed on invalid storage and keeps saved co
   assert.match(invalidView.body.querySelector('.source-card-template-library').textContent, /格式无效，已锁定/);
 
   const storage = new Map();
+  let rejectCopy, copyCalls = 0;
   const deniedView = trendDownloads({
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
-    navigator: { clipboard: { writeText: async () => { throw new Error('clipboard denied'); } } },
+    navigator: { clipboard: { writeText: () => {
+      copyCalls++;
+      if (copyCalls === 1) return Promise.reject(new Error('clipboard denied'));
+      return new Promise((resolve, reject) => { rejectCopy = reject; });
+    } } },
   });
   const box = sourceRows(deniedView, ['copy-source']);
   const reader = trendReader(deniedView);
@@ -6448,6 +6753,13 @@ test('report template library fails closed on invalid storage and keeps saved co
   assert.ok(codeField.value.startsWith('subhub-report-template.v1:'));
   assert.equal(deniedView.document.activeElement, codeField);
   assert.match(reader.control('share-template-copy').parentNode.textContent, /无法自动复制，请手动复制已选中的模板码/);
+  const copyButton = reader.control('share-template-copy');
+  copyButton.focus();
+  const pendingCopy = copyButton.events.click();
+  name.focus();
+  rejectCopy(new Error('clipboard denied'));
+  await pendingCopy;
+  assert.equal(deniedView.document.activeElement, name, 'template fallback preserves focus moved during clipboard failure');
 });
 
 test('comparison CSV neutralizes formula-like group names and distinguishes zero from unknown or missing samples', async () => {
@@ -7540,6 +7852,105 @@ function healthManagementFixture(entries, presets = [], options = {}) {
 const evaluatedHealthGroup = { group: '运营', group_type: '自动', status: '已评估',
   current: { status: '已评估', healthy_sources: 1, assessed_sources: 1, unknown_sources: 1, health_percent: 100 } };
 
+test('empty history previews stay outside Tab order and selected snapshots rejoin only with content', () => {
+  const empty = healthManagementFixture([]);
+  for (const kind of ['comparison-history-review-favorite-import-preview-result', 'snapshot-selected',
+    'snapshot-preview-result', 'comparison-history-archive-preview-result', 'history-trend-anomaly-template-preview-result',
+    'template-trend-rows']) {
+    const container = empty.control(kind);
+    assert.equal(container.textContent, '', kind);
+    assert.equal(container.tabIndex, -1, kind);
+  }
+  const entry = savedHealthEntry('样本', '2026-12-10T00:00:00.000Z', [evaluatedHealthGroup]);
+  const populated = healthManagementFixture([entry]);
+  const picker = populated.control('comparison-history-list');
+  const snapshot = populated.control('snapshot-selected');
+  assert.equal(populated.control('template-trend-rows').tabIndex, 0);
+  picker.value = entry.name;
+  picker.dispatch('change');
+  assert.equal(snapshot.tabIndex, 0);
+  picker.value = '';
+  picker.dispatch('change');
+  assert.equal(snapshot.textContent, '');
+  assert.equal(snapshot.tabIndex, -1);
+});
+
+test('health trend group selector recalculates across empty, single, many, clear and restore states', async () => {
+  const first = savedHealthEntry('状态一', '2026-12-10T00:00:00.000Z', [evaluatedHealthGroup]);
+  const second = savedHealthEntry('状态二', '2026-12-11T00:00:00.000Z', [
+    { ...evaluatedHealthGroup, group: '研发' },
+  ]);
+  const { view, storage, control, historyKey } = healthManagementFixture([]);
+  const group = control('history-trend-group');
+  const metric = control('history-trend-metric');
+  const minimum = control('history-trend-minimum-percent');
+  const exportJson = control('history-trend-export-json');
+  const reload = entries => {
+    storage.set(historyKey, JSON.stringify({ schema: 'subhub.group-health-comparison-history.v1', entries }));
+    control('comparison-history-archive-input').value = '{}';
+    control('comparison-history-archive-input').dispatch('input');
+    control('comparison-history-archive-preview').click();
+  };
+  const filters = ['window', 'sample-limit', 'period-window', 'metric', 'state-filter', 'minimum-percent', 'maximum-percent',
+    'from', 'to', 'template'];
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 0);
+  assert.equal(exportJson.disabled, true);
+  for (const kind of filters) assert.equal(control(`history-trend-${kind}`).disabled, true, kind);
+
+  reload([first]);
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 1);
+  assert.equal(group.value, '自动:运营');
+  for (const kind of filters) assert.equal(control(`history-trend-${kind}`).disabled, false, kind);
+  metric.value = 'coverage';
+  metric.dispatch('change');
+  minimum.value = '51';
+  minimum.dispatch('input');
+  assert.equal(control('history-trend-rows').children.length, 0);
+  assert.equal(exportJson.disabled, true);
+  minimum.value = '50';
+  minimum.dispatch('input');
+  assert.equal(exportJson.disabled, false);
+  exportJson.click();
+  const singleReport = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(singleReport.rows.length, 1);
+  assert.equal(singleReport.metric, 'coverage');
+  assert.deepEqual(singleReport.group, { name: '运营', type: '自动' });
+  assert.equal(singleReport.filters.minimum_percent, 50);
+
+  reload([first, second]);
+  assert.equal(group.disabled, false);
+  assert.equal(group.children.length, 2);
+  group.value = '自动:研发';
+  group.dispatch('change');
+  exportJson.click();
+  const selectedReport = JSON.parse(await view.files.at(-1).blob.text());
+  assert.deepEqual(selectedReport.group, { name: '研发', type: '自动' });
+  assert.equal(selectedReport.rows.length, 1);
+  control('comparison-history-list').value = second.name;
+  control('comparison-history-list').dispatch('change');
+  control('comparison-history-delete').click();
+  control('comparison-history-delete').click();
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 1);
+  assert.equal(group.value, '自动:运营');
+  assert.equal(exportJson.disabled, false);
+  control('comparison-history-clear').click();
+  control('comparison-history-clear').click();
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 0);
+  assert.equal(exportJson.disabled, true);
+  for (const kind of filters) assert.equal(control(`history-trend-${kind}`).disabled, true, kind);
+  const undo = control('comparison-history-manage-undo');
+  undo.click();
+  undo.click();
+  assert.equal(group.disabled, true);
+  assert.equal(group.children.length, 1);
+  assert.equal(exportJson.disabled, false);
+  for (const kind of filters) assert.equal(control(`history-trend-${kind}`).disabled, false, kind);
+});
+
 test('history review export packages selected snapshots, scope, group differences and unavailable reasons', async () => {
   const evaluated = percent => ({ status: '已评估', healthy_sources: percent, assessed_sources: 100,
     unknown_sources: 0, health_percent: percent });
@@ -7839,17 +8250,22 @@ test('review favorite share packages require privacy review and merge only after
   imported.value = code;
   imported.dispatch('input');
   const preview = receive('comparison-history-review-favorite-import-preview');
+  const previewResult = receive('comparison-history-review-favorite-import-preview-result');
   const apply = receive('comparison-history-review-favorite-import-apply');
+  assert.equal(previewResult.tabIndex, -1);
   preview.click();
   assert.match(receive('comparison-history-review-favorite-import-preview-result').textContent, /新增 0 · 替换 0 · 保留本机 1/);
   assert.equal(apply.disabled, true, 'keeping an identical local name does not cause a write');
+  assert.equal(previewResult.tabIndex, 0);
   const conflict = receive('comparison-history-review-favorite-import-conflict');
   conflict.value = 'replace';
   conflict.dispatch('change');
+  assert.equal(previewResult.tabIndex, -1);
   preview.click();
   assert.match(receive('comparison-history-review-favorite-import-preview-result').textContent, /新增 0 · 替换 1 · 保留本机 0/);
   assert.equal(apply.disabled, false);
   apply.click();
+  assert.equal(previewResult.tabIndex, -1);
   const favoritesKey = `${receiver.historyKey}.review-favorites.v1`;
   const stored = JSON.parse(receiver.storage.get(favoritesKey));
   assert.equal(stored.entries[0].filters.query, '共同组');
@@ -7907,13 +8323,15 @@ test('history archive import validates and previews merge choices before one sna
   const control = fixture.control;
   const input = control('comparison-history-archive-input');
   const preview = control('comparison-history-archive-preview');
+  const previewResult = control('comparison-history-archive-preview-result');
   const apply = control('comparison-history-archive-apply');
+  assert.equal(previewResult.tabIndex, -1);
   const setArchive = value => { input.value = JSON.stringify(value); input.dispatch('input'); };
   const previewArchive = () => preview.click();
   setArchive(archive);
   assert.equal(apply.disabled, true);
   previewArchive();
-  const previewResult = control('comparison-history-archive-preview-result');
+  assert.equal(previewResult.tabIndex, 0);
   assert.match(previewResult.textContent, /新增 1 · 替换 0 · 保留本机 1/);
   assert.match(previewResult.textContent, /保留本机 · 归档候选差异/);
   assert.match(previewResult.textContent, /移除组：本机组/);
@@ -7921,6 +8339,7 @@ test('history archive import validates and previews merge choices before one sna
   assert.equal(apply.disabled, false);
   assert.equal(JSON.parse(fixture.storage.get(fixture.historyKey)).entries.length, 1, 'preview does not write');
   apply.click();
+  assert.equal(previewResult.tabIndex, -1);
   let saved = JSON.parse(fixture.storage.get(fixture.historyKey));
   assert.deepEqual(saved.entries.map(item => item.name), ['共享名称', '新历史']);
   assert.equal(saved.entries[0].groups[0].group, '本机组');
@@ -9669,4 +10088,80 @@ test('template retention trend leaves percentage shares null when either period 
     { full: 100, summary: 0, risk: 0, changes: 0 });
   assert.deepEqual(report.period_comparison.changes.template_share_percentage_point_changes,
     { full: null, summary: null, risk: null, changes: null });
+});
+
+function historyArchiveFocusFixture() {
+  const fixture = healthManagementFixture([]);
+  const file = fixture.control('comparison-history-archive-file');
+  const input = fixture.control('comparison-history-archive-input');
+  const disclosure = input.closest('.source-card-history-archive');
+  for (let ancestor = input.parentNode; ancestor; ancestor = ancestor.parentNode) if (ancestor.tagName === 'DETAILS') ancestor.open = true;
+  input.getClientRects = () => {
+    for (let ancestor = input; ancestor; ancestor = ancestor.parentNode) {
+      if (ancestor.hidden || ancestor.attributes.hidden !== undefined || ancestor.attributes.inert !== undefined ||
+        ancestor.attributes['aria-hidden'] === 'true' || ancestor.tagName === 'DETAILS' && !ancestor.open) return [];
+    }
+    return [{}];
+  };
+  let resolve, reject;
+  const request = new Promise((done, fail) => { resolve = done; reject = fail; });
+  file.files = [{ size: 2, text: () => request }];
+  return { ...fixture, file, input, disclosure, resolve, reject };
+}
+
+test('history archive file completion restores its own focused file action on success and failure', async () => {
+  for (const result of ['resolve', 'reject']) {
+    const fixture = historyArchiveFocusFixture();
+    fixture.file.focus(); fixture.file.dispatch('change');
+    fixture[result]('{}'); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(fixture.view.document.activeElement === fixture.input, true, result);
+    assert.equal(fixture.writes.length, 0);
+  }
+});
+
+test('history archive file completion never takes externally moved or unrelated focus', async () => {
+  for (const result of ['resolve', 'reject']) for (const focusedAtStart of [true, false]) {
+    const fixture = historyArchiveFocusFixture();
+    const external = fixture.view.document.createElement('input'); fixture.view.body.appendChild(external);
+    if (focusedAtStart) fixture.file.focus(); else external.focus();
+    fixture.file.dispatch('change');
+    if (focusedAtStart) external.focus();
+    fixture[result]('{}'); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(fixture.view.document.activeElement === external, true, result + ' / ' + focusedAtStart);
+    assert.equal(fixture.writes.length, 0);
+  }
+});
+
+test('history archive file completion never focuses hidden, folded or background controls', async () => {
+  for (const mode of ['hidden', 'inert', 'aria-hidden', 'folded', 'no-rect', 'document-hidden', 'document-visibility']) {
+    const fixture = historyArchiveFocusFixture();
+    fixture.file.focus(); fixture.file.dispatch('change');
+    if (['hidden', 'inert', 'aria-hidden'].includes(mode)) fixture.disclosure.setAttribute(mode, mode === 'aria-hidden' ? 'true' : '');
+    if (mode === 'folded') fixture.disclosure.open = false;
+    if (mode === 'no-rect') fixture.input.getClientRects = () => [];
+    if (mode === 'document-hidden') fixture.view.document.hidden = true;
+    if (mode === 'document-visibility') fixture.view.document.visibilityState = 'hidden';
+    fixture.resolve('{}'); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(fixture.view.document.activeElement === fixture.file, true, mode);
+    assert.equal(fixture.writes.length, 0);
+  }
+});
+
+test('history archive file focus and content cannot cross clears, account changes or replacement reads', async () => {
+  for (const mode of ['clear', 'account', 'replacement']) {
+    const fixture = historyArchiveFocusFixture();
+    fixture.file.focus(); fixture.file.dispatch('change');
+    const external = fixture.view.document.createElement('input'); fixture.view.body.appendChild(external); external.focus();
+    if (mode === 'clear') fixture.view.api.clear();
+    if (mode === 'account') fixture.switchUser('bob');
+    if (mode === 'replacement') {
+      fixture.file.files = [{ size: 2, async text() { return '[]'; } }];
+      fixture.file.dispatch('change');
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    fixture.resolve('{}'); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(fixture.view.document.activeElement === external, true, mode);
+    assert.equal(fixture.input.value, mode === 'replacement' ? '[]' : '', mode);
+    assert.equal(fixture.writes.length, 0);
+  }
 });

@@ -46,18 +46,21 @@ function fixture() {
   const requests = [], summaryRenders = [], tokenRenders = [], appliedRoles = [], effects = [];
   const actions = runInNewContext(`(() => {
     let authEpoch = 0, nodeLoadRequest = 0, subLoadRequest = 0, tokenLoadRequest = 0;
+    let subsLoaded = false, subPendingRequest = null;
     let cancelActiveModal = null, cancelImportPreview = null;
     ${section('async function api(path, opts) {', 'let setupRequired = false;')}
+    function post(path, body) { return api(path, { method: 'POST', body: JSON.stringify(body) }); }
     ${section('let setupRequired = false;', 'function renderAuthMode() {')}
     ${section('let summaryRequest = null;', "$('#btnRefreshSummary').addEventListener")}
     ${section('async function loadMe() {', '\nfunction applyRole() {')}
     ${section('async function loadTokens() {', '\nfunction renderTokens() {')}
+    ${section('async function loadSample() {', "$('#btnSample').addEventListener")}
     ${section('function isAdmin() {', '\nasync function loadMe() {')}
     ${section('async function init() {', '\nwindow.SubHubSubscriptionAccess?.bind')}
-    return { api, refreshSummary, loadMe, loadTokens, init, expire: showAuthMask,
+    return { api, refreshSummary, loadMe, loadTokens, loadSample, init, expire: showAuthMask,
       get epoch() { return authEpoch; } };
   })()`, {
-    state, $: element, $$: () => [], window: {}, AbortSignal,
+    state, $: element, $$: () => [], window: {}, AbortSignal, SubHubSessionBoundary: { check: () => true }, SubHubAuth: { ready: () => true, unauthenticated() {}, failed() {} },
     fetch: path => new Promise(complete => requests.push({ path, complete })),
     setTimeout() {}, stopCheckPolling() {}, closeDetail() {}, closeDialogFocus() {},
     resetScheduleForm() {}, btnBusy() {}, setNodeFilters() {}, renderAuthMode() {}, clearSortedNodeCache() {},
@@ -187,7 +190,7 @@ test('current administrator summaries succeed and concurrent callers share one r
   assert.deepEqual(await Promise.all([first, duplicate]), [true, true]);
   assert.equal(view.state.summary, payload);
   assert.equal(view.summaryRenders.length, 1);
-  assert.deepEqual(view.effects, ['poll']);
+  assert.deepEqual(view.effects, ['subs', 'poll']);
 });
 
 test('an old summary finally cannot release the new session summary request', async () => {
@@ -258,4 +261,33 @@ test('the existing token guard also blocks the same concurrent 401 continuation'
   assert.equal(view.state.me.authenticated, false);
   assert.equal(view.state.tokens.length, 0);
   assert.equal(view.tokenRenders.length, 0);
+});
+
+test('sample import cannot continue after a concurrent 401 or switched session', async () => {
+  const expired = fixture();
+  await expireAtCallerBoundary(expired, 'loadSample', { added: 3 });
+  assert.deepEqual(expired.effects, []);
+
+  for (const status of [200, 503]) {
+    const view = fixture();
+    const loading = view.actions.loadSample();
+    view.enterSession();
+    view.requests[0].complete(response(status, status === 200 ? { added: 3 } : { error: 'Old failure' }));
+    await loading;
+    assert.deepEqual(view.effects, []);
+    assert.equal(view.requests.length, 1);
+  }
+});
+
+test('sample import requires an administrator and current failures retain feedback', async () => {
+  const reader = fixture();
+  reader.state.me = identity('reader-b', 'user');
+  await reader.actions.loadSample();
+  assert.equal(reader.requests.length, 0);
+
+  const current = fixture();
+  const loading = current.actions.loadSample();
+  current.requests[0].complete(response(503, { error: 'Current failure' }));
+  await loading;
+  assert.deepEqual(current.effects, ['toast']);
 });

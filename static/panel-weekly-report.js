@@ -101,7 +101,8 @@
     owner = epoch(); revision++;
     const report = analyze(deps.getNodes?.(), deps.getSubs?.());
     reportText = format(report);
-    if (output) output.textContent = reportText;
+    if (output) { output.textContent = reportText; output.hidden = false; }
+    for (const button of Array.from(root?.children[2]?.children || []).slice(1)) button.disabled = false;
     renderVisuals(report);
     if (feedback) feedback.textContent = text('周报已在本页生成，无额外请求；可复制文本。', 'Report generated locally without requests. You can copy the text.');
     return true;
@@ -138,7 +139,8 @@
   function clear() {
     controlsVersion++;
     revision++; owner = null; reportText = '';
-    if (output) output.textContent = '';
+    if (output) { output.textContent = ''; output.hidden = true; }
+    for (const button of Array.from(root?.children[2]?.children || []).slice(1)) button.disabled = true;
     if (feedback) feedback.textContent = '';
     visuals?.replaceChildren();
     if (root) root.hidden = !allowed();
@@ -158,6 +160,7 @@
     actions.replaceChildren();
     for (const [label, action] of [[text('生成本地周报', 'Generate report'), generate], [text('复制周报', 'Copy report'), copy], [text('下载文本', 'Download text'), download]]) {
       const button = document.createElement('button'); button.type = 'button'; button.className = 'btn btn-ghost'; button.textContent = label;
+      button.disabled = action !== generate && !reportText;
       button.addEventListener('click', () => { if (controls === controlsVersion && mounted === mountVersion && capturedEpoch === epoch() && allowed()) action(); }); actions.appendChild(button);
     }
     output?.setAttribute('aria-label', text('本地周报文本，可选择复制', 'Local report text; select to copy'));
@@ -169,36 +172,42 @@
     const create = (tag, value) => { const node = document.createElement(tag); if (value !== undefined) node.textContent = value; return node; };
     visuals.appendChild(create('h3', text('七日 TCP 证据趋势', 'Seven-day TCP evidence trend')));
     visuals.appendChild(create('p', text('窗口内有样本节点：', 'Nodes with window evidence: ') + value.nodesWithSamples + ' / ' + value.total + text('；首尾日期可能不完整，无样本不等于零可用率。', '; boundary dates may be partial. No samples does not mean zero availability.')));
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 480 160'); svg.setAttribute('role', 'img'); svg.setAttribute('focusable', 'false');
-    svg.setAttribute('aria-label', text('逐日有效样本与失败数，完整数据见下方表格', 'Daily valid samples and failures; complete data follows in the table'));
-    const maximum = Math.max(1, ...value.trend.map(point => point.samples));
-    value.trend.forEach((point, index) => {
-      const left = 12 + index * 58;
-      for (const [count, offset, className] of [[point.samples, 0, 'weekly-samples'], [point.failures, 19, 'weekly-failures']]) {
-        if (!count) continue;
-        const bar = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        for (const [key, attribute] of Object.entries({ x: left + offset, y: 130 - count / maximum * 110, width: 16, height: count / maximum * 110, class: className })) bar.setAttribute(key, String(attribute));
-        svg.appendChild(bar);
+    if (!value.samples) visuals.appendChild(create('p', text('所选窗口内暂无有效 TCP 历史；测活并刷新节点后再查看趋势。', 'No valid TCP history in this window. Run health checks and refresh nodes to see a trend.')));
+    else {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 480 160'); svg.setAttribute('role', 'img'); svg.setAttribute('focusable', 'false');
+      svg.setAttribute('aria-label', text('逐日有效样本与失败数，完整数据见下方表格', 'Daily valid samples and failures; complete data follows in the table'));
+      const maximum = Math.max(1, ...value.trend.map(point => point.samples));
+      value.trend.forEach((point, index) => {
+        const left = 12 + index * 58;
+        for (const [count, offset, className] of [[point.samples, 0, 'weekly-samples'], [point.failures, 19, 'weekly-failures']]) {
+          if (!count) continue;
+          const bar = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+          for (const [key, attribute] of Object.entries({ x: left + offset, y: 130 - count / maximum * 110, width: 16, height: count / maximum * 110, class: className })) bar.setAttribute(key, String(attribute));
+          svg.appendChild(bar);
+        }
+        const label = document.createElementNS('http://www.w3.org/2000/svg', 'text'); label.setAttribute('x', String(left)); label.setAttribute('y', '150'); label.textContent = point.day.slice(5); svg.appendChild(label);
+      });
+      visuals.appendChild(svg);
+      visuals.appendChild(create('p', text('每日期左条：有效样本；右条：其中失败样本。条形为计数，不是在线时长。', 'Left bar per date: valid samples. Right bar: failed samples within them. Bars show counts, not online duration.')));
+      const table = create('table'), caption = create('caption', text('逐日 TCP 样本（北京时间）', 'Daily TCP samples (UTC+8)')), head = create('thead'), headings = create('tr');
+      for (const label of [text('日期', 'Date'), text('有效样本', 'Valid samples'), text('失败', 'Failures'), text('样本成功率', 'Sample success')]) { const cell = create('th', label); cell.setAttribute('scope', 'col'); headings.appendChild(cell); }
+      head.appendChild(headings); const body = create('tbody');
+      for (const point of value.trend) {
+        const row = create('tr');
+        for (const field of [point.day, point.samples, point.failures, point.samples ? Math.round((point.samples - point.failures) / point.samples * 1000) / 10 + '%' : text('未知（无样本）', 'Unknown (no samples)')]) row.appendChild(create('td', String(field)));
+        body.appendChild(row);
       }
-      const label = document.createElementNS('http://www.w3.org/2000/svg', 'text'); label.setAttribute('x', String(left)); label.setAttribute('y', '150'); label.textContent = point.day.slice(5); svg.appendChild(label);
-    });
-    visuals.appendChild(svg);
-    visuals.appendChild(create('p', text('每日期左条：有效样本；右条：其中失败样本。条形为计数，不是在线时长。', 'Left bar per date: valid samples. Right bar: failed samples within them. Bars show counts, not online duration.')));
-    const table = create('table'), caption = create('caption', text('逐日 TCP 样本（北京时间）', 'Daily TCP samples (UTC+8)')), head = create('thead'), headings = create('tr');
-    for (const label of [text('日期', 'Date'), text('有效样本', 'Valid samples'), text('失败', 'Failures'), text('样本成功率', 'Sample success')]) { const cell = create('th', label); cell.setAttribute('scope', 'col'); headings.appendChild(cell); }
-    head.appendChild(headings); const body = create('tbody');
-    for (const point of value.trend) {
-      const row = create('tr');
-      for (const field of [point.day, point.samples, point.failures, point.samples ? Math.round((point.samples - point.failures) / point.samples * 1000) / 10 + '%' : text('未知（无样本）', 'Unknown (no samples)')]) row.appendChild(create('td', String(field)));
-      body.appendChild(row);
+      table.append(caption, head, body); const scroll = create('div'); scroll.className = 'weekly-table-scroll'; scroll.setAttribute('tabindex', '0'); scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', text('逐日样本文字表，可横向滚动', 'Daily sample text table; scroll horizontally')); scroll.appendChild(table); visuals.appendChild(scroll);
     }
-    table.append(caption, head, body); const scroll = create('div'); scroll.className = 'weekly-table-scroll'; scroll.setAttribute('tabindex', '0'); scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', text('逐日样本文字表，可横向滚动', 'Daily sample text table; scroll horizontally')); scroll.appendChild(table); visuals.appendChild(scroll);
+    if (!value.total) {
+      visuals.appendChild(create('p', text('尚无节点；导入后可生成本地周报。', 'No nodes yet. Import nodes to generate a local report.')));
+      return;
+    }
     visuals.appendChild(create('h3', text('当前节点质量分布', 'Current node quality distribution')));
     const list = create('ul');
     grades.forEach((grade, index) => { list.appendChild(create('li', (english() ? ['Excellent', 'Good', 'Fair', 'Poor', 'Unrated'][index] : labels[index]) + ': ' + value.quality[grade])); });
     visuals.appendChild(list);
-    if (!value.total) visuals.appendChild(create('p', text('尚无节点；导入后可生成本地周报。', 'No nodes yet. Import nodes to generate a local report.')));
   }
 
   function mount(parent) {

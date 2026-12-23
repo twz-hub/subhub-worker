@@ -15,24 +15,54 @@ function deferred() {
 
 function fixture() {
   const elements = new Map();
+  const dialogOrigins = new Map();
+  const body = { isConnected: true };
+  const root = { isConnected: true };
+  let activeElement = body;
   for (const id of ['selfSecurityMask', ...fieldIds, 'selfSecurityError', 'btnSelfPassword',
     'btnSelfRevokeAll', 'topAccountSecurity', 'selfPasswordForm', 'selfSecurityClose']) {
     const handlers = new Map();
-    const element = { id, value: '', hidden: true, disabled: false, textContent: '',
+    const element = { id, value: '', hidden: id === 'selfSecurityMask' || id === 'selfSecurityError', textContent: '', isConnected: true,
+      get disabled() { return this._disabled || false; },
+      set disabled(value) { this._disabled = value; if (value && activeElement === this) activeElement = body; },
+      focus() { if (!this.disabled && !this.hidden && !this.closest('[hidden], [inert], [aria-hidden="true"]')) activeElement = this; },
+      closest(selector) {
+        const inDialog = id !== 'topAccountSecurity' && id !== 'selfSecurityMask';
+        const mask = elements.get('selfSecurityMask');
+        return inDialog && ((selector.includes('[hidden]') && mask.hidden) ||
+          (selector.includes('[inert]') && mask.inert) ||
+          (selector.includes('[aria-hidden="true"]') && mask.getAttribute?.('aria-hidden') === 'true')) ? mask : null;
+      },
+      getClientRects() {
+        const inDialog = id !== 'topAccountSecurity' && id !== 'selfSecurityMask';
+        return this.hidden || (inDialog && elements.get('selfSecurityMask').hidden) ? [] : [{}];
+      },
       addEventListener(type, listener) { handlers.set(type, listener); },
       fire(type = 'click', event = {}) { return handlers.get(type)?.({ target: element, preventDefault() {}, ...event }); },
     };
     elements.set(id, element);
   }
-  const document = { activeElement: elements.get('topAccountSecurity'), getElementById: id => elements.get(id) };
+  activeElement = elements.get('topAccountSecurity');
+  const document = { get activeElement() { return activeElement; }, hidden: false, visibilityState: 'visible',
+    documentElement: root, body, getElementById: id => elements.get(id) };
   const window = {};
   runInNewContext(source, { document, window, Error });
   const state = { epoch: 1, authenticated: true, signedOut: 0 };
   const calls = [], confirmations = [], focus = [];
   window.SubHubSelfSecurity.bind({
     epoch: () => state.epoch, authenticated: () => state.authenticated,
-    openDialogFocus(mask, initial, previous, close) { focus.push({ mask, initial, previous, close }); },
-    closeDialogFocus(mask) { mask.hidden = true; },
+    openDialogFocus(mask, initial, previous, close) {
+      focus.push({ mask, initial, previous, close });
+      dialogOrigins.set(mask, previous);
+      initial.focus();
+    },
+    closeDialogFocus(mask) {
+      const wasOpen = !mask.hidden;
+      mask.hidden = true;
+      const origin = dialogOrigins.get(mask);
+      dialogOrigins.delete(mask);
+      if (wasOpen) activeElement = origin?.isConnected !== false ? origin : body;
+    },
     signedOut() { state.signedOut++; state.epoch++; state.authenticated = false; },
     post(path, body) { const waiting = deferred(); calls.push({ path, body, ...waiting }); return waiting.promise; },
     confirmModal(...args) { const waiting = deferred(); confirmations.push({ args, ...waiting }); return waiting.promise; },
@@ -42,7 +72,9 @@ function fixture() {
     fieldIds.forEach((id, index) => { element(id).value = [oldPassword, password, confirmation][index]; });
   };
   const secrets = () => fieldIds.map(id => element(id).value);
-  return { element, state, calls, confirmations, focus, fill, secrets, security: window.SubHubSelfSecurity,
+  return { element, document, state, calls, confirmations, focus, fill, secrets, security: window.SubHubSelfSecurity,
+    setActive: id => element(id).focus(),
+    active: () => activeElement,
     open: () => element('topAccountSecurity').fire(),
     submit: () => element('selfPasswordForm').fire('submit'),
     revoke: () => element('btnSelfRevokeAll').fire(),
@@ -118,6 +150,145 @@ test('password failure retains no secrets and restores the submit controls', asy
   assert.equal(view.state.signedOut, 0);
 });
 
+test('password failure restores focus to the submit action that it disabled', async () => {
+  const view = fixture();
+  view.open();
+  view.fill();
+  view.setActive('btnSelfPassword');
+  const request = view.submit();
+  assert.equal(view.active(), view.document.body);
+  view.calls[0].reject(new Error('当前密码不正确'));
+  await request;
+  assert.equal(view.active(), view.element('btnSelfPassword'));
+});
+
+test('confirmed revoke failure restores focus to its action after confirmation closes', async () => {
+  const view = fixture();
+  view.open();
+  view.setActive('btnSelfRevokeAll');
+  const request = view.revoke();
+  view.confirmations[0].resolve(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.active(), view.document.body);
+  view.calls[0].reject(new Error('revoke failed'));
+  await request;
+  assert.equal(view.active(), view.element('btnSelfRevokeAll'));
+});
+
+for (const scenario of ['external focus', 'an initially unfocused action', 'a hidden document', 'a hidden dialog']) {
+  test('security action failure does not steal focus when ' + scenario, async () => {
+    const view = fixture();
+    view.open();
+    view.fill();
+    if (scenario !== 'an initially unfocused action') view.setActive('btnSelfPassword');
+    const request = view.submit();
+    if (scenario === 'external focus') view.setActive('topAccountSecurity');
+    if (scenario === 'a hidden document') view.document.hidden = true;
+    if (scenario === 'a hidden dialog') view.element('selfSecurityMask').hidden = true;
+    const expected = scenario === 'external focus'
+      ? view.element('topAccountSecurity')
+      : scenario === 'an initially unfocused action'
+        ? view.element('selfOldPassword')
+        : view.document.body;
+    view.calls[0].reject(new Error('request failed'));
+    await request;
+    assert.equal(view.active(), expected);
+  });
+}
+
+test('a failed action after same-session close and reopen does not restore its old focus', async () => {
+  const view = fixture();
+  view.open();
+  view.fill();
+  view.setActive('btnSelfPassword');
+  const request = view.submit();
+  view.close();
+  view.open();
+  view.calls[0].reject(new Error('old dialog failure'));
+  await request;
+  assert.equal(view.active(), view.element('selfOldPassword'));
+});
+
+test('successful password submission never restores the disabled action after sign-out', async () => {
+  const view = fixture();
+  view.open();
+  view.fill();
+  view.setActive('btnSelfPassword');
+  const request = view.submit();
+  view.calls[0].resolve({ ok: true });
+  await request;
+  assert.equal(view.state.signedOut, 1);
+  assert.notEqual(view.active(), view.element('btnSelfPassword'));
+});
+
+test('successful revoke never restores the disabled action after sign-out', async () => {
+  const view = fixture();
+  view.open();
+  view.setActive('btnSelfRevokeAll');
+  const request = view.revoke();
+  view.confirmations[0].resolve(true);
+  await new Promise(resolve => setImmediate(resolve));
+  view.calls[0].resolve({ ok: true });
+  await request;
+  assert.equal(view.state.signedOut, 1);
+  assert.notEqual(view.active(), view.element('btnSelfRevokeAll'));
+});
+
+test('closing and reopening the dialog preserves a pending same-session security operation lock', async () => {
+  const view = fixture();
+  view.open();
+  view.fill();
+  const request = view.submit();
+  view.close();
+  view.open();
+  view.fill('same session password', 'another new password');
+  assert.equal(view.element('btnSelfPassword').disabled, true);
+  assert.equal(view.element('btnSelfRevokeAll').disabled, true);
+  await view.submit();
+  await view.revoke();
+  assert.equal(view.calls.length, 1);
+  assert.equal(view.confirmations.length, 0);
+
+  view.calls[0].reject(new Error('old dialog failure'));
+  await request;
+  assert.equal(view.element('selfSecurityError').hidden, true);
+  assert.equal(view.element('btnSelfPassword').disabled, false);
+  assert.equal(view.element('btnSelfRevokeAll').disabled, false);
+  const next = view.submit();
+  assert.equal(view.calls.length, 2);
+  view.calls[1].resolve({ ok: true });
+  await next;
+  assert.equal(view.state.signedOut, 1);
+});
+
+test('an old security request cannot release the pending lock of a new login session', async () => {
+  const view = fixture();
+  view.open();
+  view.fill();
+  view.setActive('btnSelfPassword');
+  const previous = view.submit();
+  view.state.authenticated = false;
+  view.state.epoch++;
+  view.security.clear();
+  view.state.authenticated = true;
+  view.open();
+  view.fill('new session old password', 'new session password');
+  assert.equal(view.active(), view.element('selfOldPassword'));
+  const current = view.submit();
+  assert.equal(view.calls.length, 2);
+
+  view.calls[0].reject(new Error('previous session failure'));
+  await previous;
+  assert.equal(view.active(), view.element('selfOldPassword'));
+  assert.equal(view.element('btnSelfPassword').disabled, true);
+  assert.equal(view.element('btnSelfRevokeAll').disabled, true);
+  assert.equal(view.element('selfSecurityError').hidden, true);
+  view.calls[1].reject(new Error('current request failed'));
+  await current;
+  assert.equal(view.element('btnSelfPassword').disabled, false);
+  assert.equal(view.element('selfSecurityError').textContent, 'current request failed');
+});
+
 test('closing through the close button, overlay or focus handler clears passwords', () => {
   const view = fixture();
   for (const close of [view.close, () => view.element('selfSecurityMask').fire(),
@@ -136,6 +307,7 @@ for (const reopen of [false, true]) {
     const view = fixture();
     view.open();
     view.fill();
+    view.setActive('btnSelfPassword');
     const request = view.submit();
     view.close();
     if (reopen) {
@@ -147,6 +319,7 @@ for (const reopen of [false, true]) {
     assert.equal(view.state.signedOut, 1);
     assert.equal(view.element('selfSecurityMask').hidden, true);
     assert.deepEqual(view.secrets(), ['', '', '']);
+    assert.notEqual(view.active(), view.element('btnSelfPassword'));
   });
 }
 
@@ -155,6 +328,7 @@ for (const outcome of ['success', 'failure']) {
     const view = fixture();
     view.open();
     view.fill();
+    view.setActive('btnSelfPassword');
     const request = view.submit();
     view.state.authenticated = false;
     view.state.epoch++;
@@ -162,9 +336,11 @@ for (const outcome of ['success', 'failure']) {
     view.state.authenticated = true;
     view.open();
     view.fill('new session old password', 'new session password');
+    assert.equal(view.active(), view.element('selfOldPassword'));
     if (outcome === 'success') view.calls[0].resolve({ ok: true });
     else view.calls[0].reject(new Error('previous session error'));
     await request;
+    assert.equal(view.active(), view.element('selfOldPassword'));
     assert.equal(view.state.signedOut, 0);
     assert.equal(view.element('selfSecurityMask').hidden, false);
     assert.equal(view.element('selfSecurityError').hidden, true);

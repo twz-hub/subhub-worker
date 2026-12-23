@@ -100,7 +100,7 @@
   font-size: .875rem;
 }
 .settings-alert-log ol:empty { display: none; }
-.settings-audit-item:focus {
+.settings-audit-item:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   scroll-margin-block: 6rem;
@@ -680,6 +680,14 @@
 }
 .settings-alert-overview h3 { margin: 0; font-size: 1rem; }
 .settings-alert-overview button { white-space: normal; min-height: 44px; }
+
+@media (pointer: coarse) {
+  .settings-group > h3 button { min-height: 44px; }
+  .settings-decision-preview summary, .settings-share-batch summary,
+  .settings-alert-template summary { min-height: 44px; }
+  .settings-alert-bars { grid-auto-columns: minmax(44px, 1fr); max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; }
+  .settings-alert-bars button { min-width: 44px; min-height: 44px; }
+}
 .settings-alert-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));

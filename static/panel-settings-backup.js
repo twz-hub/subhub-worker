@@ -5,7 +5,7 @@
   const historyKey = 'subhub_panel_backup_history_v1', historySchema = 'subhub.settings-backup-history.v1';
   const storageLockName = 'subhub.panel-settings-backup.v1';
   const historyLimit = 5, historyByteLimit = 24576;
-  let dependencies = {}, root = null, input = null, output = null, status = null, apply = null;
+  let dependencies = {}, root = null, input = null, output = null, status = null, apply = null, saveButton = null;
   let checkpointSelect = null, checkpointList = null, checkpointPreview = null, checkpointSummary = null;
   let checkpointRestore = null, checkpointRemove = null, checkpointStatus = null;
   let appearanceChoice = null, shortcutsChoice = null;
@@ -115,6 +115,9 @@
     }
   }
   async function withStorageLock(operation) {
+    const owner = dependencies.epoch?.(), render = generation, request = revision;
+    const current = () => allowed() && owner === dependencies.epoch?.() && render === generation && request === revision;
+    if (!current()) return false;
     const locks = globalThis.navigator?.locks || window.navigator?.locks;
     if (!locks || typeof locks.request !== 'function') {
       say(text('当前浏览器不支持跨标签安全锁；为避免覆盖，本次本地更改未执行。可复制备份 JSON 手动迁移。',
@@ -122,12 +125,19 @@
       return false;
     }
     try {
-      return await locks.request(storageLockName, { mode: 'exclusive' }, operation);
+      return await locks.request(storageLockName, { mode: 'exclusive' }, () => current() ? operation() : false);
     } catch {
-      say(text('无法取得本地存储安全锁；为保护其他标签页的数据，本次更改未执行。',
+      if (current()) say(text('无法取得本地存储安全锁；为保护其他标签页的数据，本次更改未执行。',
         'Could not acquire the local storage lock. This change was not made to protect data in other tabs.'));
       return false;
     }
+  }
+  function restoreCheckpointFocus(origin, preferred) {
+    const active = document.activeElement;
+    if (!origin || !root || root.hidden || root.closest?.('[hidden], [inert], [aria-hidden="true"]') ||
+        active && active !== origin && active !== document.body && active !== document.documentElement && active.isConnected !== false) return;
+    const target = [preferred, checkpointSelect, saveButton].find(control => control && !control.disabled && !control.hidden);
+    target?.focus?.({ preventScroll: true });
   }
   function checkpointDifference(before, after, section) {
     const left = section === 'appearance' ? before.appearance.preferences : before.shortcuts;
@@ -328,7 +338,7 @@
     if (!allowed()) return null;
     const clean = parse(value);
     if (!clean) {
-      if (output) output.textContent = '';
+      if (output) { output.textContent = ''; output.tabIndex = -1; }
       say(text('无法预览：仅接受不超过 8192 字符的版本 1 外观与快捷键备份；未知字段或重复快捷键不允许。', 'Cannot preview: use a version 1 appearance and shortcuts backup under 8,192 characters. Unknown fields and duplicate keys are rejected.'));
       return null;
     }
@@ -338,23 +348,23 @@
       return null;
     }
     pending = { value: clean, current: JSON.stringify(current), owner: dependencies.epoch?.(), kind: 'import', sections: { appearance: true, shortcuts: true } };
-    if (output) output.textContent = JSON.stringify(clean, null, 2);
+    if (output) { output.textContent = JSON.stringify(clean, null, 2); output.tabIndex = 0; }
     if (apply) apply.disabled = false;
     say(text('预览就绪。确认将覆盖此浏览器的外观、语言和五项快捷键；不会修改云端设置。', 'Preview ready. Confirm to replace this browser’s appearance, language and five shortcuts. Cloud settings are not changed.'));
     return clean;
   }
   async function restore() {
     const requested = pending, requestedRevision = revision;
+    const origin = requested?.kind === 'checkpoint' && document.activeElement === checkpointRestore ? checkpointRestore : null;
     return withStorageLock(() => {
       if (!allowed() || !requested || pending !== requested || revision !== requestedRevision || requested.owner !== dependencies.epoch?.()) {
         invalidate();
         return false;
       }
-      return restoreLocked(requested);
+      return restoreLocked(requested, origin);
     });
   }
-  function restoreLocked(requested) {
-    const checkpointRestorePending = requested.kind === 'checkpoint';
+  function restoreLocked(requested, origin) {
     const clean = normalize(requested.value), appearance = preferences(), keys = shortcuts();
     const language = globalThis.SubHubI18n || window.SubHubI18n;
     const sections = requested.sections || { appearance: true, shortcuts: true };
@@ -412,14 +422,14 @@
       }
       invalidate();
       renderCheckpoints();
-      if (checkpointRestorePending) checkpointRestore.focus?.({ preventScroll: true });
+      restoreCheckpointFocus(origin, checkpointRestore);
       say(text(`已恢复${appearanceApplied ? '外观与语言' : ''}${appearanceApplied && shortcutsApplied ? '及' : ''}${shortcutsApplied ? '快捷键' : ''}到本浏览器；这不是云端同步。`,
         `Restored ${appearanceApplied ? 'appearance and language' : ''}${appearanceApplied && shortcutsApplied ? ' and ' : ''}${shortcutsApplied ? 'shortcuts' : ''} in this browser; this is not cloud sync.`));
       return true;
     } catch {
       invalidate();
       renderCheckpoints();
-      if (checkpointRestorePending) checkpointRestore.focus?.({ preventScroll: true });
+      restoreCheckpointFocus(origin, checkpointRestore);
       say(appearanceApplied ? text('外观已应用，但快捷键未完成。应用前检查点已保存；请检查快捷键区域。', 'Appearance applied, but shortcuts did not finish. A pre-restore checkpoint was saved; check shortcuts.')
         : shortcutsApplied ? text('快捷键已应用，但其他所选分区未完成。请检查并重新预览。', 'Shortcuts were applied, but another selected section did not finish. Review and preview again.')
           : text('应用未完成；检查点仍保留。请检查设置后重新预览。', 'Restore did not finish; the checkpoint remains available. Review settings and preview again.'));
@@ -458,7 +468,7 @@
     }
     pending = { value: target, owner: dependencies.epoch?.(), kind: 'checkpoint', sections,
       current: JSON.stringify(current), checkpointId: `${item.at}:${JSON.stringify(item.backup)}` };
-    output.textContent = JSON.stringify(target, null, 2);
+    output.textContent = JSON.stringify(target, null, 2); output.tabIndex = 0;
     checkpointRestore.disabled = false;
     checkpointRestore.textContent = text('确认恢复所选分区', 'Confirm selected-section restore');
     say(text(`已预览 ${item.at} 检查点；只恢复所选分区，应用前会再保存当前检查点。`,
@@ -466,9 +476,10 @@
     return true;
   }
   async function deleteSelectedCheckpoint() {
-    return withStorageLock(() => deleteSelectedCheckpointLocked());
+    const origin = document.activeElement === checkpointRemove ? checkpointRemove : null;
+    return withStorageLock(() => deleteSelectedCheckpointLocked(origin));
   }
-  function deleteSelectedCheckpointLocked() {
+  function deleteSelectedCheckpointLocked(origin) {
     if (!storageUnchanged()) { renderCheckpoints(); return false; }
     const index = selectedCheckpoint === '' ? -1 : Number(selectedCheckpoint), item = history[index];
     if (!item) { say(text('请先选择要删除的检查点。', 'Choose a checkpoint to delete first.')); return false; }
@@ -486,7 +497,7 @@
     pendingCheckpointDelete = '';
     invalidate();
     renderCheckpoints();
-    checkpointSelect.focus?.({ preventScroll: true });
+    restoreCheckpointFocus(origin, checkpointSelect);
     say(text('所选检查点已删除；其他检查点和最新备份保持不变。', 'Selected checkpoint deleted; other checkpoints and the latest backup remain.'));
     return true;
   }
@@ -502,7 +513,7 @@
       const value = capture();
       if (!value) { say(text('无法读取偏好，请刷新后重试。', 'Cannot read preferences. Refresh and retry.')); return false; }
       const serialized = JSON.stringify(value, null, 2);
-      if (output) output.textContent = serialized;
+      if (output) { output.textContent = serialized; output.tabIndex = 0; }
       const previous = parse(latestSnapshot);
       const next = checkpointEntries(value, previous);
       if (!writeBackupAndHistoryLocked(serialized, next)) return false;
@@ -559,7 +570,7 @@
     const value = capture();
     if (!value) return false;
     const serialized = JSON.stringify(value, null, 2), owner = dependencies.epoch?.(), render = generation, request = revision;
-    if (output) output.textContent = serialized;
+    if (output) { output.textContent = serialized; output.tabIndex = 0; }
     const current = () => allowed() && owner === dependencies.epoch?.() && render === generation && request === revision;
     try {
       if (typeof dependencies.copyText !== 'function' || await dependencies.copyText(serialized) === false) throw new Error('copy');
@@ -569,9 +580,9 @@
   function clear() {
     generation++; invalidate();
     if (input) input.value = '';
-    if (output) output.textContent = '';
+    if (output) { output.textContent = ''; output.tabIndex = -1; }
     if (root) { root.replaceChildren(); root.hidden = true; root.remove(); }
-    root = input = output = status = apply = null;
+    root = input = output = status = apply = saveButton = null;
     checkpointSelect = checkpointList = checkpointPreview = checkpointSummary = null;
     checkpointRestore = checkpointRemove = checkpointStatus = null;
     appearanceChoice = shortcutsChoice = null;
@@ -590,16 +601,16 @@
       const button = create('button', label); button.type = 'button'; button.className = 'btn';
       button.addEventListener('click', () => { if (allowed() && owner === dependencies.epoch?.() && render === generation) return callback(); }); actions.appendChild(button); return button;
     }
-    action(text('保存当前设置到本地', 'Save current settings locally'), saveLocal);
+    saveButton = action(text('保存当前设置到本地', 'Save current settings locally'), saveLocal);
     action(text('预览本地备份', 'Preview local backup'), loadLocal);
     action(text('复制当前设置', 'Copy current settings'), copy);
     action(text('删除本地备份', 'Delete local backup'), clearLocal);
     const label = create('label', text('粘贴备份 JSON（最多 8192 字符）', 'Paste backup JSON (up to 8,192 characters)'));
     input = create('textarea'); input.className = 'input'; input.rows = 5; input.maxLength = limit; input.spellcheck = false;
-    input.addEventListener('input', () => { if (owner !== dependencies.epoch?.() || render !== generation || !allowed()) return; invalidate(); output.textContent = ''; say(text('内容已更改，请重新预览。', 'Content changed. Preview again.')); }); label.appendChild(input);
+    input.addEventListener('input', () => { if (owner !== dependencies.epoch?.() || render !== generation || !allowed()) return; invalidate(); output.textContent = ''; output.tabIndex = -1; say(text('内容已更改，请重新预览。', 'Content changed. Preview again.')); }); label.appendChild(input);
     action(text('预览粘贴内容', 'Preview pasted backup'), () => preview(input.value));
     apply = action(text('确认应用预览', 'Confirm and apply preview'), restore); apply.disabled = true;
-    output = create('pre'); output.tabIndex = 0; output.setAttribute('aria-label', text('备份内容预览', 'Backup content preview'));
+    output = create('pre'); output.tabIndex = -1; output.setAttribute('aria-label', text('备份内容预览', 'Backup content preview'));
     status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     root.append(label, actions, output, status);
     const checkpoints = create('section'); checkpoints.className = 'panel-settings-backup-checkpoints';

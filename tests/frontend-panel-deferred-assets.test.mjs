@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
@@ -7,6 +7,16 @@ const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf
 const loader = readFileSync(new URL('../static/panel-deferred-assets.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const sourceSync = readFileSync(new URL('../static/source-sync-status.js', import.meta.url), 'utf8');
+
+test('unreachable legacy assets stay removed while the current share module remains wired', () => {
+  for (const file of ['panel-ux-enhancements.js', 'panel-share-page.js', 'panel-share-page.css']) {
+    assert.equal(existsSync(new URL('../static/' + file, import.meta.url)), false);
+    assert.equal(html.includes('/' + file), false);
+  }
+  assert.doesNotMatch(app, /SubHubPanelSharePage\?/);
+  assert.match(loader, /sharePage: \{[^}]*script: 'panel-share-page-v2'/);
+  assert.match(app, /SubHubPanelSharePageV2\?\.update\(\)/);
+});
 
 class Element {
   children = [];
@@ -20,7 +30,7 @@ class Element {
   ownerDocument = null;
   onclick = null;
   focused = false;
-  appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
+  appendChild(child) { child.parentNode = this; child.isConnected = this.isConnected; this.children.push(child); return child; }
   addEventListener(name, handler) { this.events[name] = handler; }
   setAttribute(name, value) { this.attributes[name] = value; }
   removeAttribute(name) { delete this.attributes[name]; }
@@ -32,7 +42,7 @@ class Element {
   click() { return this.onclick?.() ?? this.events.click?.(); }
 }
 
-function fixture({ failOnce = false, failResource = null } = {}) {
+function fixture({ failOnce = false, failResource = null, manualResourceLoading = false, setTimeout = globalThis.setTimeout, clearTimeout = globalThis.clearTimeout } = {}) {
   const document = { head: new Element(), body: new Element(), documentElement: new Element(), activeElement: null, elements: new Map(), resources: [], failOnce, failResource };
   document.head.ownerDocument = document;
   document.body.ownerDocument = document;
@@ -100,12 +110,15 @@ function fixture({ failOnce = false, failResource = null } = {}) {
     const fail = document.failOnce || document.failResource === resource;
     document.failOnce = false;
     if (document.failResource === resource) document.failResource = null;
-    queueMicrotask(() => fail ? child.onerror?.() : child.onload?.());
+    if (!manualResourceLoading) queueMicrotask(() => {
+      if (!fail && child.src === '/panel-session.js') window.SubHubSessionBoundary = {};
+      fail ? child.onerror?.() : child.onload?.();
+    });
     return child;
   };
   const window = {};
-  runInNewContext(loader, { window, document });
-  return { api: window.SubHubPanelDeferredAssets, document };
+  runInNewContext(loader, { window, document, setTimeout, clearTimeout });
+  return { api: window.SubHubPanelDeferredAssets, document, window };
 }
 
 test('new feature assets are absent from eager HTML and exposed as accessible explicit actions', () => {
@@ -142,6 +155,61 @@ test('saved node views load without styles only when entering the node workspace
   assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/node-saved-views.js']);
   assert.deepEqual(ready, ['nodeSavedViews']);
   assert.equal(view.document.getElementById('retrySavedNodeViews').hidden, true);
+});
+
+test('panel session script timeouts clear the pending request and allow a bounded retry', async () => {
+  const timers = [];
+  const view = fixture({ manualResourceLoading: true,
+    setTimeout(callback, delay) { timers.push({ callback, delay }); return timers.length; }, clearTimeout() {} });
+  const first = view.api.loadAsset('panelSession');
+  assert.equal(view.document.resources.length, 1);
+  assert.equal(view.document.resources[0].src, '/panel-session.js');
+  assert.equal(timers[0].delay, 5000);
+  timers[0].callback();
+  assert.equal(await first, false);
+  assert.equal(view.document.resources[0].isConnected, false);
+
+  const retry = view.api.loadAsset('panelSession');
+  assert.equal(view.document.resources.length, 2);
+  view.window.SubHubSessionBoundary = {};
+  view.document.resources[1].onload();
+  assert.equal(await retry, true);
+});
+
+test('late events from a timed-out session script cannot settle or disarm its retry', async () => {
+  for (const event of ['onload', 'onerror']) {
+    const timers = [];
+    const view = fixture({ manualResourceLoading: true,
+      setTimeout(callback) { timers.push(callback); return timers.length; }, clearTimeout() {} });
+    const first = view.api.loadAsset('panelSession');
+    const stale = view.document.resources[0];
+    timers[0]();
+    assert.equal(await first, false, event);
+    const retry = view.api.loadAsset('panelSession');
+    stale[event]();
+    timers[1]();
+    assert.equal(await retry, false, event);
+    assert.equal(view.document.resources[1].isConnected, false, event);
+    const next = view.api.loadAsset('panelSession');
+    assert.equal(view.document.resources.length, 3, event);
+    view.window.SubHubSessionBoundary = {};
+    view.document.resources[2].onload();
+    assert.equal(await next, true, event);
+  }
+});
+
+test('a completed script without a session boundary is a retryable loading failure', async () => {
+  const view = fixture({ manualResourceLoading: true });
+  const failed = view.api.loadAsset('panelSession');
+  view.document.resources[0].onload();
+  assert.equal(await failed, false);
+  assert.equal(view.document.resources[0].isConnected, false);
+
+  const retry = view.api.loadAsset('panelSession');
+  assert.equal(view.document.resources.length, 2);
+  view.window.SubHubSessionBoundary = {};
+  view.document.resources[1].onload();
+  assert.equal(await retry, true);
 });
 
 test('failed node-view loading offers an accessible in-place retry without leaving the node page', async () => {
@@ -365,13 +433,48 @@ test('a successful mount transfers trigger focus without stealing focus moved du
     const parent = view.document.getElementById('healthTrendsMount');
     const button = view.document.getElementById('healthTrendsLoad');
     let focused = 0;
-    parent.querySelector = () => ({ focus() { focused++; } });
+    parent.querySelectorAll = () => [{ focus() { focused++; } }];
     view.document.activeElement = button;
     view.api.register('healthTrends', () => {});
     const pending = view.api.ensure('healthTrends');
     if (moved) view.document.activeElement = {};
     assert.equal(await pending, true);
     assert.equal(focused, moved ? 0 : 1);
+  }
+});
+
+test('empty deferred panels keep keyboard focus on their heading instead of hidden controls', async () => {
+  for (const moved of [false, true]) {
+    const view = fixture();
+    const parent = view.document.getElementById('healthTrendsMount');
+    const button = view.document.getElementById('healthTrendsLoad');
+    const heading = new Element(), hiddenControl = new Element();
+    heading.ownerDocument = hiddenControl.ownerDocument = view.document;
+    hiddenControl.closest = () => ({});
+    parent.querySelectorAll = () => [hiddenControl];
+    parent.querySelector = () => heading;
+    view.document.activeElement = button;
+    view.api.register('healthTrends', () => {});
+    const pending = view.api.ensure('healthTrends');
+    if (moved) view.document.activeElement = view.document.body;
+    assert.equal(await pending, true);
+    assert.equal(hiddenControl.focused, false);
+    assert.equal(heading.focused, !moved);
+    assert.equal(heading.attributes.tabindex, moved ? undefined : '-1');
+  }
+});
+
+test('deferred mounts without headings focus their container only while it is visible', async () => {
+  for (const hidden of [false, true]) {
+    const view = fixture();
+    const parent = view.document.getElementById('healthTrendsMount');
+    parent.ownerDocument = view.document;
+    parent.getClientRects = () => hidden ? [] : [{}];
+    view.document.activeElement = view.document.getElementById('healthTrendsLoad');
+    view.api.register('healthTrends', () => {});
+    assert.equal(await view.api.ensure('healthTrends'), true);
+    assert.equal(parent.focused, !hidden);
+    assert.equal(parent.attributes.tabindex, hidden ? undefined : '-1');
   }
 });
 
@@ -393,6 +496,112 @@ test('no request before explicit action and shared loads deduplicate style and s
   assert.deepEqual(view.document.resources.map(resource => resource.href || resource.src), ['/signed-links.css', '/signed-links.js']);
   assert.equal(button.isConnected, false);
   assert.equal(await view.api.ensure('signedLinks'), true);
+});
+
+test('reset preserves successful modules restored by the current page lifecycle', async () => {
+  const view = fixture();
+  const parent = view.document.getElementById('signedLinksMount');
+  const button = view.document.getElementById('signedLinksLoad');
+  const status = view.document.getElementById('signedLinksLoadStatus');
+  status.textContent = '点击后加载签名链接工具；不会自动生成链接。';
+  let mounts = 0;
+  view.api.register('signedLinks', target => { assert.equal(target, parent); mounts++; });
+  assert.equal(await view.api.ensure('signedLinks'), true);
+  assert.equal(button.isConnected, false);
+  view.api.reset();
+  assert.equal(button.isConnected, false);
+  assert.equal(status.textContent, '点击后加载签名链接工具；不会自动生成链接。');
+  assert.equal(view.api.snapshot().loaded, 1);
+  assert.equal(await view.api.ensure('signedLinks'), true);
+  assert.equal(mounts, 1);
+});
+
+test('reset supports an explicit load trigger without a status element', async () => {
+  const view = fixture();
+  view.document.elements.delete('signedLinksLoadStatus');
+  view.api.register('signedLinks', () => {});
+  assert.equal(await view.api.ensure('signedLinks'), true);
+  assert.doesNotThrow(() => view.api.reset());
+  assert.equal(await view.api.ensure('signedLinks'), true);
+});
+
+test('reset preserves pending assets without letting the old load alter the new trigger state', async () => {
+  const view = fixture({ manualResourceLoading: true });
+  const button = view.document.getElementById('signedLinksLoad');
+  const status = view.document.getElementById('signedLinksLoadStatus');
+  let mounts = 0;
+  view.api.register('signedLinks', () => {
+    mounts++;
+    assert.equal(button.attributes['aria-disabled'], 'true');
+    assert.equal(button.attributes['aria-busy'], 'true');
+    assert.equal(status.textContent, '正在按需加载；尚未发出 API 请求。');
+  });
+  const first = view.api.ensure('signedLinks');
+  view.api.reset();
+  const second = view.api.ensure('signedLinks');
+  assert.equal(view.document.resources.length, 1, 'both sessions share the pending stylesheet');
+  view.document.resources[0].onload();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.document.resources.length, 2, 'both sessions share one script execution');
+  view.document.resources[1].onload();
+  assert.equal(await first, false);
+  assert.equal(await second, true);
+  assert.equal(mounts, 1);
+  assert.equal(view.api.snapshot().loaded, 1);
+});
+
+test('reset ignores stale page-ready callbacks and feedback while reusing pending assets', async () => {
+  for (const failed of [false, true]) {
+    const view = fixture({ manualResourceLoading: true });
+    const status = view.document.getElementById('savedNodeViewStatus');
+    const retry = view.document.getElementById('retrySavedNodeViews');
+    const ready = [];
+    const first = view.api.loadPage('nodes', name => ready.push('old:' + name));
+    view.api.reset();
+    const second = view.api.loadPage('nodes', name => ready.push('new:' + name));
+    assert.equal(view.document.resources.length, 1);
+    status.textContent = '新会话正在等待';
+    const resource = view.document.resources[0];
+    if (failed) resource.onerror();
+    else resource.onload();
+    await first;
+    await second;
+    assert.deepEqual(ready, failed ? [] : ['new:nodeSavedViews']);
+    assert.equal(retry.hidden, !failed);
+    assert.equal(status.textContent, failed ? '筛选视图加载失败；可在此重试，未发出 API 请求。' : '筛选视图已加载。');
+  }
+});
+
+test('an old retry completion cannot unlock a retry started after reset', async () => {
+  const view = fixture({ manualResourceLoading: true });
+  const status = view.document.getElementById('savedNodeViewStatus');
+  const retry = view.document.getElementById('retrySavedNodeViews');
+  status.textContent = '保存视图按需加载。';
+  const initial = view.api.loadPage('nodes', () => {});
+  view.document.resources[0].onerror();
+  await initial;
+  const first = retry.click();
+  assert.equal(retry.disabled, true);
+  view.document.resources[1].onerror();
+  view.api.reset();
+  assert.equal(status.textContent, '保存视图按需加载。');
+  assert.equal(retry.disabled, false);
+  assert.equal(retry.attributes['aria-busy'], undefined);
+  retry.hidden = false;
+  const ready = [];
+  const page = view.api.loadPage('nodes', name => ready.push(name));
+  const second = retry.click();
+  assert.equal(retry.disabled, true);
+  await first;
+  assert.equal(retry.disabled, true, 'the stale finally cannot release the new retry');
+  assert.equal(retry.attributes['aria-busy'], 'true');
+  view.document.resources[2].onload();
+  await page;
+  await second;
+  assert.equal(retry.disabled, false);
+  assert.equal(retry.attributes['aria-busy'], undefined);
+  assert.equal(retry.hidden, true);
+  assert.deepEqual(ready, ['nodeSavedViews', 'nodeSavedViews']);
 });
 
 test('layout editor stays out of eager resources and loads only after the admin action', async () => {

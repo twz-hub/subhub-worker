@@ -95,10 +95,11 @@
     if (!favorites.length) body.appendChild(create('p', text('当前没有可展示的收藏。先在节点列表选择节点，再点击收藏；原有收藏可能位于当前筛选之外。', 'No loaded favorites to show. Select nodes in the workspace, then favorite them. Existing favorites may be outside current filters.')));
     page = Math.max(0, Math.min(page, Math.ceil(favorites.length / pageSize) - 1));
     const list = create('ul', undefined, 'node-favorites-list');
-    for (const node of favorites.slice(page * pageSize, (page + 1) * pageSize)) {
+    for (const [index, node] of favorites.slice(page * pageSize, (page + 1) * pageSize).entries()) {
       const item = create('li'), name = typeof node.name === 'string' ? node.name.slice(0, 256) : text('未命名节点', 'Unnamed node');
-      action(item, name, () => dependencies.onNode?.(node.id), typeof dependencies.onNode !== 'function');
-      const remove = action(item, text('取消收藏', 'Remove favorite'), () => toggle(node.id));
+      action(item, name, () => dependencies.onNode?.(node.id), typeof dependencies.onNode !== 'function', 'open:' + node.id);
+      const remove = action(item, text('取消收藏', 'Remove favorite'), () => toggle(node.id), false, 'remove:' + node.id);
+      remove.favoriteIndex = page * pageSize + index;
       remove.setAttribute('aria-label', text('取消收藏：', 'Remove favorite: ') + name); item.appendChild(remove); list.appendChild(item);
     }
     body.appendChild(list);
@@ -109,7 +110,17 @@
       action(pages, text('下一页', 'Next'), () => { page++; update(); }, (page + 1) * pageSize >= favorites.length);
       body.appendChild(pages);
     }
-    if (restoreFocus) (focusTargets.get(focusKey) || focusTargets.values().next().value)?.focus?.({ preventScroll: true });
+    if (restoreFocus) {
+      let target = focusTargets.get(focusKey);
+      if (!target && typeof focusKey === 'string' && focusKey.startsWith('remove:')) {
+        const previousIndex = previousFocus?.favoriteIndex;
+        if (Number.isSafeInteger(previousIndex) && favorites.length) {
+          const nextIndex = Math.min(previousIndex, favorites.length - 1);
+          target = focusTargets.get('remove:' + favorites[nextIndex].id);
+        }
+      }
+      (target || focusTargets.values().next().value)?.focus?.({ preventScroll: true });
+    }
   }
   function clear() {
     generation++; owner = session = null; ids = new Set(); page = 0; removeArmed = false;

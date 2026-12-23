@@ -43,27 +43,42 @@
     quota.addEventListener('change', () => {
       if (!current()) return;
       includeQuota = quota.checked;
-      preview = null; output.textContent = ''; copy.disabled = true;
+      preview = null; output.textContent = ''; output.tabIndex = -1; copy.disabled = true;
       feedback.textContent = text('隐私范围已变化；请重新生成并检查预览。', 'Privacy scope changed; regenerate and inspect the preview.');
     });
     const actions = create('div'); actions.className = 'panel-share-card-actions';
     const generate = create('button', text('生成摘要预览', 'Generate summary preview')); generate.type = 'button'; generate.className = 'btn btn-ghost';
     const copy = create('button', text('复制已预览摘要', 'Copy previewed summary')); copy.type = 'button'; copy.className = 'btn btn-ghost'; copy.disabled = true;
-    const output = create('pre'); output.tabIndex = 0; output.setAttribute('aria-label', text('匿名摘要预览', 'Anonymous summary preview'));
+    const output = create('pre'); output.tabIndex = -1; output.setAttribute('aria-label', text('匿名摘要预览', 'Anonymous summary preview'));
     generate.addEventListener('click', () => {
       if (!current()) return;
       preview = { text: summary(aggregate(dependencies.getSubs?.()), includeQuota) };
-      output.textContent = preview.text; copy.disabled = false;
+      output.textContent = preview.text; output.tabIndex = 0; copy.disabled = false;
       feedback.textContent = text('请检查预览；确认后可复制。', 'Inspect the preview, then copy when ready.');
     });
     copy.addEventListener('click', async () => {
       if (!current() || !preview || copy.disabled) return;
-      const captured = preview; copy.disabled = true;
+      const captured = preview, mounted = root, ownedFocus = document.activeElement === copy;
+      let copied = false;
+      copy.disabled = true;
       try {
         if (typeof dependencies.copyText !== 'function' || await dependencies.copyText(captured.text) === false) throw new Error('copy');
+        copied = true;
         if (current() && preview === captured) feedback.textContent = text('匿名摘要已复制；不包含订阅链接。', 'Anonymous summary copied; it contains no subscription link.');
       } catch { if (current() && preview === captured) feedback.textContent = text('复制未完成，请选中预览文字手动复制。', 'Copy did not finish. Select the preview text and copy manually.'); }
-      finally { if (current() && preview === captured) copy.disabled = false; }
+      finally {
+        if (current() && preview === captured) {
+          copy.disabled = false;
+          const active = document.activeElement, target = copied ? copy : output;
+          const focusLost = !active || active === document.body || active === document.documentElement || active.isConnected === false;
+          const dataCurrent = summary(aggregate(dependencies.getSubs?.()), includeQuota) === captured.text;
+          const visible = mounted === root && mounted.isConnected !== false && !mounted.hidden &&
+            !mounted.closest?.('[hidden], [inert], [aria-hidden="true"]') && mounted.getClientRects?.().length !== 0 &&
+            !document.hidden && document.visibilityState !== 'hidden';
+          if (ownedFocus && focusLost && dataCurrent && visible && target.isConnected !== false && !target.hidden && !target.disabled &&
+              !target.closest?.('[hidden], [inert], [aria-hidden="true"]') && target.getClientRects?.().length !== 0) target.focus?.({ preventScroll: true });
+        }
+      }
     });
     actions.append(generate, copy); body.append(quotaLabel, quotaNote, actions, output);
     feedback.textContent = text('尚未生成摘要。', 'No summary generated.');

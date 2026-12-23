@@ -29,3 +29,6 @@
   .panel-subscription-traffic-history-row { grid-template-columns: minmax(0, 1fr); }
   .panel-subscription-traffic-history-actions > button { flex: 1 1 180px; }
 }
+@media (pointer: coarse) {
+  .panel-subscription-traffic-history-actions button { min-height: 44px; }
+}

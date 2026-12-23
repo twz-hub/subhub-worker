@@ -85,7 +85,7 @@ globalThis.SubHubMobileGesture = Object.freeze({ direction: mobileSwipeDirection
     const buttons = navButtons();
     for (const item of items) if (!buttons.includes(item)) item.removeAttribute?.('tabindex');
     if (!buttons.length) return;
-    const active = buttons.find(item => item.classList?.contains?.('active')) || buttons[0];
+    const active = buttons.includes(document.activeElement) ? document.activeElement : buttons.find(item => item.classList?.contains?.('active')) || buttons[0];
     buttons.forEach(item => item.setAttribute('tabindex', item === active ? '0' : '-1'));
   };
   syncNavTabs();

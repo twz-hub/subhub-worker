@@ -45,7 +45,7 @@ test('account switching hands off to existing logout, navigation macros dispatch
 });
 
 test('selection refresh updates favorites and preview without starting tests', () => {
-  const source = app.slice(app.indexOf('function updateBatchBar()'), app.indexOf('/* 节点列表事件'));
+  const source = app.slice(app.indexOf('function updateBatchBar()'), app.indexOf("$('#nodeList').addEventListener('click'"));
   assert.match(source, /SubHubNodeFavorites\?\.update\(\)/);
   assert.match(source, /SubHubPanelBatchSpeed\?\.update\(\)/);
   assert.doesNotMatch(source, /\.click\(|post\(/);

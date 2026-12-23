@@ -40,7 +40,7 @@ function harness() {
   const messages: string[] = [], requests: Array<{ path: string; data: unknown }> = [];
   const modes: string[] = [];
   const context: any = {
-    state, authEpoch: 0, subActionBusy: false, subLoadRequest: 0,
+    state, authEpoch: 0, subActionBusy: false, subLoadRequest: 0, subPendingRequest: null,
     isAdmin: () => state.me.authenticated && state.me.role === 'admin',
     $: (selector: string) => elements.get(selector),
     $$: (selector: string) => selector === '[data-remote-http]'

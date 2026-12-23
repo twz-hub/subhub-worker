@@ -6,25 +6,35 @@ import { runInNewContext } from 'node:vm';
 const script = readFileSync(new URL('../static/panel-regions.js', import.meta.url), 'utf8');
 const scoring = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 class Element {
-  children = []; events = {}; attributes = {}; hidden = false; value = ''; content = '';
-  constructor(tag) { this.tag = tag; }
+  children = []; events = {}; attributes = {}; hidden = false; value = ''; content = ''; parentNode = null; focused = false;
+  constructor(tag, document) { this.tag = tag; this.document = document; }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
-  append(...values) { this.children.push(...values); }
-  appendChild(value) { this.children.push(value); return value; }
-  replaceChildren(...values) { this.children = values; this.content = ''; }
+  append(...values) { values.forEach(value => { value.parentNode = this; }); this.children.push(...values); }
+  appendChild(value) { this.append(value); return value; }
+  replaceChildren(...values) {
+    if (this.contains(this.document?.activeElement)) this.document.activeElement = this.document.body;
+    this.children.forEach(child => { child.parentNode = null; }); this.children = []; this.content = ''; this.append(...values);
+  }
+  contains(value) { return this === value || this.children.some(child => child.contains(value)); }
   setAttribute(key, value) { this.attributes[key] = value; }
+  getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(key, value) { this.events[key] = value; }
+  focus() { this.focused = true; if (this.document) this.document.activeElement = this; }
   remove() {}
 }
-function fixture(nodes = []) {
-  const window = {}, context = { window, document: { createElement: tag => new Element(tag), createElementNS: (_namespace, tag) => new Element(tag) }, fetch() { assert.fail('local module must not fetch'); } };
+function fixture(initialNodes = []) {
+  const document = { activeElement: null };
+  document.body = new Element('body', document);
+  const window = {}, context = { window, document, fetch() { assert.fail('local module must not fetch'); } };
+  document.createElement = tag => new Element(tag, document);
+  document.createElementNS = (_namespace, tag) => new Element(tag, document);
   runInNewContext(scoring, context); runInNewContext(script, context);
-  let authorized = true, epoch = 1;
+  let authorized = true, epoch = 1, nodes = initialNodes;
   const filters = [], api = window.SubHubPanelRegions;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getNodes: () => nodes, countryLabel: code => code, onCountry: code => filters.push(code) });
-  const root = api.mount(new Element('main'));
-  return { api, root, filters, logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; }, context };
+  const root = api.mount(new Element('main', document));
+  return { api, root, filters, document, setNodes(value) { nodes = value; }, logout() { authorized = false; epoch++; api.clear(); }, changeAccount() { epoch++; }, context };
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
 
@@ -81,4 +91,17 @@ test('quality aggregate uses the shared scoring engine without accepting invalid
   assert.equal(view.api.aggregate([node], now).regions[0].averageScore, expected);
   view.context.SubHubNodeQuality = { scoreNodeQuality: () => ({ score: Infinity }) };
   assert.equal(view.api.aggregate([node]).regions[0].averageScore, null);
+});
+
+test('external refresh restores the focused region or moves focus to the panel heading when it disappears', () => {
+  const view = fixture([{ country: 'JP', status: 'alive' }]);
+  const button = descendants(view.root).find(node => node.tag === 'button');
+  button.focus(); view.api.update();
+  const refreshed = descendants(view.root).find(node => node.tag === 'button');
+  assert.notEqual(refreshed, button);
+  assert.equal(view.document.activeElement, refreshed);
+
+  refreshed.focus(); view.setNodes([]); view.api.update();
+  assert.equal(view.document.activeElement, view.root.children[0]);
+  assert.equal(view.root.children[0].tabIndex, -1);
 });

@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  let dependencies = {}, root = null, body = null, generation = 0, owner = null;
+  let dependencies = {}, root = null, body = null, heading = null, generation = 0, owner = null;
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
@@ -43,6 +43,25 @@
     return typeof value === 'string' && value.length <= 80 ? value : code;
   }
 
+  function focusedKey() {
+    const active = document.activeElement;
+    return body?.contains(active) ? active.getAttribute?.('data-panel-focus-key') || null : null;
+  }
+
+  function restoreFocus(key) {
+    if (!key) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && active.isConnected !== false) return;
+    const pending = [body];
+    let target = null;
+    while (pending.length && !target) {
+      const candidate = pending.shift();
+      if (candidate?.getAttribute?.('data-panel-focus-key') === key) target = candidate;
+      else pending.push(...(candidate?.children || []));
+    }
+    (target || heading)?.focus?.({ preventScroll: true });
+  }
+
   function clear() {
     generation++; owner = null;
     body?.replaceChildren();
@@ -52,6 +71,7 @@
   function update() {
     if (!root || !body) return null;
     if (!authorized()) { clear(); return null; }
+    const focusKey = focusedKey();
     owner = epoch();
     const capturedGeneration = ++generation, capturedOwner = owner;
     const data = aggregate(dependencies.getNodes?.());
@@ -60,6 +80,7 @@
     body.appendChild(create('p', text('范围：', 'Scope: ') + data.count + text(' 个节点 · 未知地区 ', ' nodes · Unknown region ') + data.unknownRegion));
     if (!data.count) {
       body.appendChild(create('p', text('暂无已加载节点。导入节点或刷新节点列表后可查看地区分布。', 'No loaded nodes. Import nodes or refresh the node list to see regional distribution.')));
+      restoreFocus(focusKey);
       return data;
     }
     body.appendChild(create('p', text('条形长度表示节点数量，不是速度。存活率仅以已检测节点为分母；平均质量分和评分覆盖率分别显示，待评估不计作零分。评分证据为近期最多 14 条有效 TCP 历史。', 'Bar length represents node count, not speed. Alive rate uses tested nodes only. Average quality and score coverage are separate; unevaluated nodes are not zero scores. Quality uses up to 14 recent valid TCP observations.'), 'panel-regions-note'));
@@ -90,6 +111,7 @@
     for (const row of visibleRows) {
       const line = create('tr'), nameCell = create('td'), button = create('button', label(row.code), 'btn btn-ghost btn-sm');
       button.type = 'button'; button.setAttribute('aria-label', text('筛选地区：', 'Filter region: ') + label(row.code));
+      button.setAttribute('data-panel-focus-key', 'region:' + row.code);
       button.addEventListener('click', () => {
         if (authorized() && capturedOwner === epoch() && capturedGeneration === generation) dependencies.onCountry?.(row.code);
       }); nameCell.appendChild(button); line.appendChild(nameCell);
@@ -97,16 +119,18 @@
       entries.appendChild(line);
     }
     table.append(caption, head, entries);
-    const scroll = create('div', undefined, 'panel-regions-table'); scroll.setAttribute('tabindex', '0'); scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', text('地区分布文字表，可横向滚动', 'Regional distribution table; scroll horizontally'));
+    const scroll = create('div', undefined, 'panel-regions-table'); scroll.setAttribute('tabindex', '0'); scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', text('地区分布文字表，可横向滚动', 'Regional distribution table; scroll horizontally')); scroll.setAttribute('data-panel-focus-key', 'table');
     scroll.appendChild(table); body.appendChild(scroll);
     if (data.regions.length > 12) body.appendChild(create('p', text('其余地区：', 'Other region labels: ') + (data.regions.length - 12) + text(' 个，合计 ', ', with ') + data.regions.slice(12).reduce((total, row) => total + row.total, 0) + text(' 个节点；请使用节点工作区地区筛选查看。', ' nodes. Use region filters in the node workspace to inspect them.')));
+    restoreFocus(focusKey);
     return data;
   }
 
   function mount(parent) {
     if (!parent) return null;
     clear(); root?.remove(); root = create('section', undefined, 'panel-regions');
-    root.appendChild(create('h2', text('地区标签分布与健康', 'Region label distribution and health')));
+    heading = create('h2', text('地区标签分布与健康', 'Region label distribution and health')); heading.tabIndex = -1;
+    root.appendChild(heading);
     body = create('div'); root.appendChild(body); parent.appendChild(root); update(); return root;
   }
 

@@ -4,10 +4,11 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/import-templates.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/import-templates.css', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const template = { name: '办公', format: 'clash', group: '工作', minimum: 12 };
 
-function fixture(clipboard, clock = Date) {
+function fixture(clipboard, clock = Date, strictFocus = false) {
   const download = {};
   const timers = new Map();
   const windowEvents = {};
@@ -27,12 +28,17 @@ function fixture(clipboard, clock = Date) {
     addEventListener(type, listener) { this.events[type] = listener; }
     setAttribute(name, value) { this[name] = value; }
     click() { download.filename = this.download; download.clicks = (download.clicks || 0) + 1; }
-    focus() { document.activeElement = this; }
+    set disabled(value) {
+      this.isDisabled = Boolean(value);
+      if (strictFocus && this.isDisabled && document.activeElement === this) document.activeElement = document.body;
+    }
+    get disabled() { return this.isDisabled; }
+    focus() { if (!strictFocus || !this.disabled && !this.hidden) document.activeElement = this; }
     select() { this.selected = true; }
   }
   const fields = Object.fromEntries([...html.matchAll(/id="(importTemplates|template\w+|pasteBox)"/g)]
     .map(([, id]) => [id, new Element()]));
-  const document = { getElementById: id => fields[id], createElement: () => new Element() };
+  const document = { getElementById: id => fields[id], createElement: () => new Element(), body: new Element() };
   const storage = new Map();
   const context = {
     document, Option: Element, localStorage: storage, Blob, TextEncoder, TextDecoder, btoa, atob, Date: clock, navigator: { clipboard },
@@ -97,11 +103,11 @@ function shareClock() {
   };
 }
 
-function batchFixture() {
+function batchFixture(strictFocus = false) {
   const clock = shareClock();
   const copies = [];
   const clipboard = { writeText: async code => copies.push(code) };
-  const panel = fixture(clipboard, clock.Date);
+  const panel = fixture(clipboard, clock.Date, strictFocus);
   const { fields } = panel;
   const issue = (duration, note = '') => {
     fields.templateShareDuration.value = duration;
@@ -1032,8 +1038,12 @@ test('reminder conflict trends bucket local hours and days, drill into rows and 
   assert.equal(chart['aria-describedby'], 'templateBatchTrendPreferenceHistoryTrendHelp templateBatchTrendPreferenceHistoryTrendSummary');
   assert.equal(hours['aria-pressed'], 'true');
   assert.equal(days['aria-pressed'], 'false');
-  assert.equal(chart.children.length, 6);
-  assert.ok(chart.children.every(bucket => /共 0 条/.test(bucket['aria-label'])));
+  assert.equal(chart.children.length, 0);
+  assert.equal(hours.disabled, true);
+  assert.equal(days.disabled, true);
+  assert.equal(fields.templateBatchTrendPreferenceHistoryTrendLegend.hidden, true);
+  assert.doesNotMatch(stylesheet, /\.template-conflict-snapshots(?![\w-])/);
+  assert.match(stylesheet, /\.template-conflict-snapshot-compare\s*\{/);
   assert.match(fields.templateBatchTrendPreferenceHistoryTrendSummary.textContent, /暂无冲突.*全部 0 条最近记录/);
   assert.match(fields.templateBatchTrendPreferenceHistoryHelp.textContent, /所有周期.*导出.*全部最近 10 条记录/);
   assert.match(fields.templateBatchTrendPreferenceHistoryTrendHelp.textContent, /本机整点.*本地日历日.*空柱/);
@@ -1043,6 +1053,9 @@ test('reminder conflict trends bucket local hours and days, drill into rows and 
   fields.templateBatchTrendPlanStart.events.click();
   storage.set(key, '5');
   windowEvents.storage({ key });
+  assert.equal(hours.disabled, false);
+  assert.equal(days.disabled, false);
+  assert.equal(fields.templateBatchTrendPreferenceHistoryTrendLegend.hidden, false);
   const runningDeadlines = [...timers];
   const runningStatus = fields.templateBatchTrendPlanStatus.textContent;
   history.open = true;
@@ -1095,7 +1108,9 @@ test('reminder conflict trends bucket local hours and days, drill into rows and 
 
   api.mount('bob');
   assert.equal(rows.children.length, 0);
-  assert.equal(chart.children.length, 6);
+  assert.equal(chart.children.length, 0);
+  assert.equal(hours.disabled, true);
+  assert.equal(days.disabled, true);
   assert.equal(hours['aria-pressed'], 'true');
   assert.equal(days['aria-pressed'], 'false');
   assert.match(fields.templateBatchTrendPreferenceHistoryTrendSummary.textContent, /暂无冲突/);
@@ -1131,6 +1146,9 @@ test('conflict trend snapshots freeze selected buckets, compare only aligned win
   capture.events.click();
   assert.match(fields.templateBatchTrendSnapshotsTitle.textContent, /1\/8/);
   assert.equal(picker.value, '1');
+  assert.equal(picker.disabled, true);
+  assert.equal(exportSnapshot.disabled, false);
+  assert.equal(remove.disabled, false);
   assert.equal(rows.children.length, 6);
   assert.ok(rows.children.some(row => /保存时选中/.test(row.textContent)));
   assert.match(summary.textContent, /窗口内 1 条，窗口外 0 条.*快照 → 当前.*待处理 1 → 1/);
@@ -1180,6 +1198,42 @@ test('conflict trend snapshots freeze selected buckets, compare only aligned win
   assert.equal(rows.children.length, 0);
   assert.equal(storage.has(storageKey), true);
   assert.equal(history.open, true);
+});
+
+test('snapshot selection enables for multiple choices and single-snapshot actions remain usable', async () => {
+  const { api, fields, storage, windowEvents, save, issue, download, document } = batchFixture(true);
+  api.mount('alice');
+  save();
+  await issue('1');
+  fields.templateBatchTrendPlanReminder.value = 'off';
+  fields.templateBatchTrendPlanReminder.events.change();
+  const key = reminderKey('60');
+  storage.set(key, '5');
+  windowEvents.storage({ key });
+  const capture = fields.templateBatchTrendSnapshotCapture;
+  const picker = fields.templateBatchTrendSnapshotPicker;
+  const remove = fields.templateBatchTrendSnapshotRemove;
+  const exportSnapshot = fields.templateBatchTrendSnapshotExport;
+  capture.events.click();
+  assert.equal(picker.children.length, 1);
+  assert.equal(picker.disabled, true);
+  assert.equal(remove.disabled, false);
+  assert.equal(exportSnapshot.disabled, false);
+  exportSnapshot.events.click();
+  assert.equal(download.clicks, 1);
+  capture.events.click();
+  assert.equal(picker.children.length, 2);
+  assert.equal(picker.disabled, false);
+  remove.focus();
+  remove.events.click();
+  assert.equal(picker.children.length, 1);
+  assert.equal(picker.disabled, true);
+  assert.equal(remove.disabled, false);
+  assert.equal(exportSnapshot.disabled, false);
+  assert.equal(document.activeElement, capture);
+  remove.events.click();
+  assert.equal(picker.children.length, 0);
+  assert.equal(picker.disabled, true);
 });
 
 test('conflict snapshots are isolated to the active page and cap retention without changing scheduled exports', async () => {
@@ -1577,6 +1631,10 @@ test('reminder conflict downloads reject empty history and stale clicks after cl
     assert.equal(summaryJson.disabled, true);
     assert.equal(summaryCsv.disabled, true);
     assert.match(fields.templateBatchTrendPreferenceHistoryTrendExportStatus.textContent, /暂无可导出/);
+    assert.equal(fields.templateBatchTrendPreferenceHistoryTrendChart.children.length, 0);
+    assert.equal(fields.templateBatchTrendPreferenceHistoryTrendHours.disabled, true);
+    assert.equal(fields.templateBatchTrendPreferenceHistoryTrendDays.disabled, true);
+    assert.equal(fields.templateBatchTrendPreferenceHistoryTrendLegend.hidden, true);
     summaryJson.events.click();
     summaryCsv.events.click();
     json.events.click();
@@ -1597,7 +1655,7 @@ test('reminder conflict downloads reject empty history and stale clicks after cl
   expectEmpty();
   assert.equal(fields.templateBatchTrendPreferenceHistoryTrendHours['aria-pressed'], 'true');
   assert.equal(fields.templateBatchTrendPreferenceHistoryTrendDays['aria-pressed'], 'false');
-  assert.equal(fields.templateBatchTrendPreferenceHistoryTrendChart.children.length, 6);
+  assert.equal(fields.templateBatchTrendPreferenceHistoryTrendChart.children.length, 0);
   storage.set(key, '15');
   windowEvents.storage({ key });
   assert.equal(csv.disabled, false);
@@ -2106,6 +2164,145 @@ test('whole-group renewal previews the filtered group, preserves individual pick
   assert.deepEqual([...storage], before);
 });
 
+test('blocks overlapping copy actions until a deferred clipboard write settles', async () => {
+  const { api, fields, issue, save, clipboard, clock, document } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('24');
+  fields.templateBatchAll.events.click();
+
+  const writes = [];
+  let clipboardValue = '';
+  clipboard.writeText = text => {
+    const deferred = Promise.withResolvers();
+    writes.push({ text, ...deferred });
+    return deferred.promise.then(() => { clipboardValue = text; });
+  };
+
+  const first = fields.templateBatchCopy.events.click();
+  assert.equal(writes.length, 1);
+  assert.equal(fields.templateBatchCopy.disabled, true);
+  assert.equal(fields.templateShareExport.disabled, true);
+  fields.templateBatchCopy.events.click();
+  fields.templateShareExport.events.click();
+  assert.equal(writes.length, 1);
+
+  writes[0].resolve();
+  await first;
+  assert.equal(clipboardValue, fields.templateBatchOutput.value);
+  assert.match(fields.templateBatchResult.textContent, /已复制 1 个续期新码/);
+  assert.equal(fields.templateBatchCopy.disabled, false);
+  assert.equal(fields.templateShareExport.disabled, false);
+
+  clock.advance(60000);
+  fields.templateBatchCopy.focus();
+  const retry = fields.templateBatchCopy.events.click();
+  assert.equal(writes.length, 2);
+  assert.equal(fields.templateBatchCopy.disabled, true);
+  fields.templateBatchDuration.focus();
+  writes[1].reject(new Error('clipboard unavailable'));
+  await retry;
+  assert.match(fields.templateBatchResult.textContent, /无法自动复制/);
+  assert.equal(document.activeElement, fields.templateBatchDuration, 'a user focus move during clipboard failure is preserved');
+  assert.equal(fields.templateBatchCopy.disabled, false);
+  assert.equal(fields.templateShareExport.disabled, false);
+});
+
+test('successful share, renewal and batch copies restore the focused trigger after disabled blur', async () => {
+  const { api, fields, save, clipboard, document } = batchFixture(true);
+  api.mount('alice');
+  fields.importTemplates.open = true;
+  save();
+  fields.templateShareDuration.value = '24';
+  fields.templateShareDuration.events.change();
+  const copy = async trigger => {
+    const pending = Promise.withResolvers();
+    clipboard.writeText = () => pending.promise;
+    trigger.focus();
+    const copying = trigger.events.click();
+    assert.equal(trigger.disabled, true);
+    assert.equal(document.activeElement, document.body);
+    pending.resolve();
+    await copying;
+    assert.equal(trigger.disabled, false);
+    assert.equal(document.activeElement, trigger);
+  };
+  await copy(fields.templateShareExport);
+  await copy(fields.templateRenewCopy);
+  fields.templateBatchRenewal.open = true;
+  fields.templateBatchAll.events.click();
+  await copy(fields.templateBatchCopy);
+
+  fields.templateBatchFilter.value = '';
+  fields.templateBatchFilter.events.change();
+  fields.templateBatchGroupStart.events.click();
+  const pending = Promise.withResolvers();
+  clipboard.writeText = () => pending.promise;
+  fields.templateBatchGroupConfirm.focus();
+  const copying = fields.templateBatchGroupConfirm.events.click();
+  assert.equal(document.activeElement, fields.templateBatchGroupCancel);
+  pending.resolve();
+  await copying;
+  assert.equal(document.activeElement, fields.templateBatchGroupCancel);
+});
+
+test('copy focus recovery respects moved focus, collapsed panels, invalidated output and account ownership', async () => {
+  for (const change of ['focus', 'closed', 'hidden', 'output', 'account', 'failure', 'unfocused']) {
+    const { api, fields, save, clipboard, document } = batchFixture(true);
+    api.mount('alice');
+    fields.importTemplates.open = true;
+    save();
+    const pending = Promise.withResolvers();
+    clipboard.writeText = () => pending.promise;
+    if (change === 'unfocused') document.activeElement = document.body;
+    else fields.templateShareExport.focus();
+    const copying = fields.templateShareExport.events.click();
+    assert.equal(document.activeElement, document.body);
+    if (change === 'focus') fields.templateName.focus();
+    if (change === 'closed') fields.importTemplates.open = false;
+    if (change === 'hidden') fields.importTemplates.hidden = true;
+    if (change === 'output') fields.templateShareNote.events.input();
+    if (change === 'account') {
+      api.clear();
+      api.mount('bob');
+      fields.importTemplates.open = true;
+      save({ ...template, name: '另一个账号' });
+    }
+    if (change === 'failure') pending.reject(new Error('clipboard unavailable'));
+    else pending.resolve();
+    await copying;
+    assert.equal(document.activeElement, change === 'focus' ? fields.templateName :
+      change === 'failure' ? fields.templateShareOutput : document.body, change);
+    if (change === 'failure') assert.equal(fields.templateShareOutput.selected, true);
+  }
+});
+
+test('successful batch copy focus recovery respects its disclosure, selection and user focus', async () => {
+  for (const change of ['focus', 'closed', 'hidden', 'output', 'account', 'unfocused']) {
+    const { api, fields, save, issue, clipboard, document } = batchFixture(true);
+    api.mount('alice');
+    fields.importTemplates.open = true;
+    save();
+    await issue('24');
+    fields.templateBatchRenewal.open = true;
+    fields.templateBatchAll.events.click();
+    const pending = Promise.withResolvers();
+    clipboard.writeText = () => pending.promise;
+    if (change === 'unfocused') document.activeElement = document.body;
+    else fields.templateBatchCopy.focus();
+    const copying = fields.templateBatchCopy.events.click();
+    assert.equal(document.activeElement, document.body);
+    if (change === 'focus') fields.templateName.focus();
+    if (change === 'closed') fields.templateBatchRenewal.open = false;
+    if (change === 'hidden') fields.templateBatchRenewal.hidden = true;
+    if (change === 'output') fields.templateBatchDuration.events.change();
+    if (change === 'account') { api.clear(); api.mount('bob'); }
+    pending.resolve();
+    await copying;
+    assert.equal(document.activeElement, change === 'focus' ? fields.templateName : document.body, change);
+  }
+});
+
 test('whole-group renewal skips blocked entries and provides a manual copy fallback', async () => {
   const { api, fields, issue, item, save, openCode, pick, clipboard, document, clock } = batchFixture();
   api.mount('alice');
@@ -2130,6 +2327,7 @@ test('whole-group renewal skips blocked entries and provides a manual copy fallb
   assert.doesNotMatch(item(0).text.textContent, /新码/);
   assert.match(item(1).text.textContent, /第 1 行/);
   clipboard.writeText = async () => { throw Error(); };
+  fields.templateBatchGroupConfirm.focus();
   await fields.templateBatchGroupConfirm.events.click();
   assert.match(fields.templateBatchResult.textContent, /测试组.*手动复制 1 个/);
   assert.equal(fields.templateBatchOutput.value, timedShareCode({ template: other, expiresAt: clock.Date.now() + 48 * 3600000, note: '' }));
@@ -2469,6 +2667,33 @@ test('manual batch copy and pending clipboard completions respect edits, clearin
   assert.equal(fields.templateBatchRenewal.hidden, true);
   assert.equal(fields.templateBatchList.children.length, 0);
   assert.doesNotMatch(JSON.stringify([...storage]), /SHT2|第一项|第二项|本机/);
+});
+
+test('clearing an account releases a pending clipboard operation before the next account copies', async () => {
+  const { api, fields, save, issue, clipboard } = batchFixture();
+  api.mount('alice');
+  save();
+  const writes = [];
+  clipboard.writeText = text => {
+    const deferred = Promise.withResolvers();
+    writes.push({ text, ...deferred });
+    return deferred.promise;
+  };
+
+  const first = issue('24');
+  assert.equal(writes.length, 1);
+  api.clear();
+  api.mount('bob');
+  save({ ...template, name: '新账号模板' });
+  const second = issue('24');
+  assert.equal(writes.length, 2, 'the new account can start copying while the old promise is pending');
+
+  writes[0].resolve();
+  await first;
+  assert.equal(fields.templateShareExport.disabled, true, 'the stale completion cannot unlock the new operation');
+  writes[1].resolve();
+  await second;
+  assert.equal(fields.templateShareExport.disabled, false);
 });
 
 test('sender can extend a timed code from its deadline, then reissue from the local clock after expiry', async () => {
@@ -3325,13 +3550,17 @@ test('template versions compare all settings and require explicit, reversible ro
   api.mount('alice');
   save();
   assert.equal(fields.templateVersionPicker.hidden, true);
+  assert.equal(fields.templateVersionPicker.disabled, true);
   fields.templateFormat.value = 'links';
   fields.templateGroup.value = '外出';
   fields.templateMinimum.value = '24';
   fields.templateVersionSave.events.click();
   const updated = { ...api.snapshot() };
   assert.deepEqual(updated, { name: template.name, format: 'links', group: '外出', minimum: 24 });
-  assert.equal(document.activeElement, fields.templateVersionPicker);
+  assert.equal(fields.templateVersionPicker.children.length, 1);
+  assert.equal(fields.templateVersionPicker.disabled, true);
+  assert.equal(fields.templateVersionRollback.disabled, false);
+  assert.equal(document.activeElement, fields.templateVersionRollback);
   api.clear();
   assert.equal(fields.templateVersionPicker.children.length, 0);
   assert.equal(fields.templateVersionDiff.children.length, 0);
@@ -3354,6 +3583,8 @@ test('template versions compare all settings and require explicit, reversible ro
   fields.templateVersionApply.events.click();
   assert.deepEqual({ ...api.snapshot() }, template);
   assert.equal(fields.templateVersionPicker.children.length, 2);
+  assert.equal(fields.templateVersionPicker.disabled, false);
+  assert.equal(document.activeElement, fields.templateVersionPicker);
   assert.match(fields.templateVersionDiff.children[1].textContent, /工作 → 外出/);
   fields.templateVersionRollback.events.click();
   fields.templateVersionApply.events.click();

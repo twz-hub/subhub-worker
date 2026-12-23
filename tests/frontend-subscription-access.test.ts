@@ -378,6 +378,7 @@ test('registration validates inputs and returns to login without treating the ac
     section('function setAuthPasswordVisible(', "\n$('#authGo').addEventListener") +
     '; return { tryLogin, switchAuthMode }; })()', {
     state, $: element, AbortSignal, btnBusy: (button: any, busy: boolean) => { button.disabled = busy; },
+    SubHubSessionBoundary: {},
     toast() {}, iconHTML: () => '<svg></svg>', init: async () => { initialized++; },
     fetch: async (path: string, options: RequestInit) => {
       calls.push({ path, body: JSON.parse(String(options.body)) });
