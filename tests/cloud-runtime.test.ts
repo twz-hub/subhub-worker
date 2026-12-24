@@ -417,4 +417,16 @@ test('health updates invalidate dependent views and retain unrelated cached data
   for (const key of retained) {
     assert.equal(await cache.memo(key, 1000, async () => `unexpected-${key}`), `old-${key}`);
   }
+
+  // Variant keys share the health-dependent selection and must not stay stale:
+  // ready-only exports, per-window analytics and personal compatibility checks.
+  const variants = new ApplicationCache();
+  const variantKeys = ['export-clash:ready-only', 'export-singbox:ready-only', 'export-links:ready-only',
+    'export-base64:ready-only', 'health-analytics-14', 'my-inventory', 'my-check-clash'];
+  for (const key of [...variantKeys, 'countries']) await variants.memo(key, 1000, async () => `old-${key}`);
+  invalidateHealthViews(variants);
+  for (const key of variantKeys) {
+    assert.equal(await variants.memo(key, 1000, async () => `fresh-${key}`), `fresh-${key}`);
+  }
+  assert.equal(await variants.memo('countries', 1000, async () => 'unexpected-countries'), 'old-countries');
 });

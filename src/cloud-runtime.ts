@@ -304,13 +304,17 @@ export class ApplicationCache {
   }
 }
 
-const HEALTH_VIEW_CACHE_KEYS = ['settings', 'nodes-list', 'summary', 'preview', 'export-clash', 'export-singbox', 'export-links', 'export-base64',
-  'health-analytics-7', 'health-analytics-14', 'health-analytics-30',
-  'my-inventory', 'my-check-clash', 'my-check-singbox', 'my-check-base64'] as const;
+const HEALTH_VIEW_CACHE_KEYS = ['settings', 'nodes-list', 'summary', 'preview', 'my-inventory'] as const;
 
 export function invalidateHealthViews(cache: ApplicationCache): void {
   cache.deletePrefix('health-trends:');
   cache.deletePrefix('probe-analytics-');
+  // Prefixes cover every variant (e.g. export-clash:ready-only), not just the
+  // plain per-format keys; ready-only exports share the same health-dependent
+  // node selection as regular exports.
+  cache.deletePrefix('export-');
+  cache.deletePrefix('health-analytics-');
+  cache.deletePrefix('my-check-');
   cache.delete(HEALTH_VIEW_CACHE_KEYS[0], ...HEALTH_VIEW_CACHE_KEYS.slice(1));
 }
 
