@@ -129,10 +129,10 @@ function browserFixture(shared = sharedBrowserState(), { autoLoadSession = true,
     globalThis.showAuthMask = showAuthMask;
     ${appSection('async function api(path, opts) {', 'let setupRequired = false;')}
     ${appSection('function post(path, body) {', '\nfunction toast(')}
-    ${appSection('async function loadMe() {', '\nfunction applyRole() {')}
+    ${appSection('function isAdmin() {', '\nfunction applyRole() {')}
     ${appSection('async function tryLogin() {', "\n$('#authGo').addEventListener")}
     async function init() { initCalls++; return loadMe(); }
-    return { api, post, loadMe, tryLogin, init,
+    return { api, post, loadMe, isAdmin, tryLogin, init,
       get epoch() { return authEpoch; }, get masks() { return masks; }, get initCalls() { return initCalls; } };
   })()`, context);
   context.SubHubPanelApp = { init: actions.init };
@@ -361,6 +361,47 @@ test('cold startup installs the deferred session boundary before the real accoun
   assert.equal(view.shared.requests[0].path, '/api/me');
   assert.equal(view.state.me.id, 'account-a');
   assert.equal(view.element('#panelShell').hidden, false);
+});
+
+test('a failed session write probe with readable storage cannot enable administrator reads before retry', async () => {
+  const view = browserFixture();
+  view.shared.handler = request => request.path === '/api/me'
+    ? response(200, { authenticated: true, id: 'admin-a', role: 'admin' }) : undefined;
+  const applied = [];
+  view.context.applyRole = () => applied.push(view.state.me.id);
+  const write = view.context.localStorage.setItem;
+  view.context.localStorage.setItem = () => { throw new Error('quota exceeded'); };
+
+  assert.equal(await view.actions.loadMe(), false);
+  assert.equal(view.context.SubHubAuth.snapshot().phase, 'unavailable');
+  assert.equal(view.element('#panelShell').hidden, true);
+  assert.equal(view.actions.isAdmin(), false);
+  assert.equal(view.state.me.authenticated, false);
+  assert.equal(view.state.me.id, '');
+  assert.deepEqual(applied, []);
+
+  view.context.localStorage.setItem = write;
+  assert.equal(await view.context.SubHubAuth.retry(), true);
+  assert.equal(view.actions.isAdmin(), true);
+  assert.deepEqual(applied, ['admin-a']);
+  assert.deepEqual(view.shared.requests.map(request => request.path), ['/api/me', '/api/me']);
+});
+
+test('personal subscription reads stay closed while session readiness is pending', async () => {
+  const view = browserFixture();
+  delete view.context.SubHubMobileUX;
+  const startup = view.actions.loadMe();
+  await flush();
+  const mobile = view.scripts.at(-1);
+  assert.equal(mobile.src, '/mobile-ux.js');
+  assert.equal(view.element('#panelShell').hidden, true);
+  await view.access.loadMine();
+  assert.deepEqual(view.shared.requests.map(request => request.path), ['/api/me']);
+
+  mobile.onload();
+  assert.equal(await startup, true);
+  await view.access.loadMine();
+  assert.deepEqual(view.shared.requests.map(request => request.path), ['/api/me', '/api/my/subscription']);
 });
 
 test('a timed-out session asset sends no API request and explicit retry installs a fresh boundary', async () => {

@@ -112,10 +112,11 @@ test('gateway HEAD cancels the discarded response stream without awaiting it', a
 test('HTTPS backend and asset failures receive protected 503 responses without exposing internals', async () => {
   const view = fixture();
   view.unavailable();
-  for (const path of ['/api/me', '/']) {
+  for (const path of ['/api/me', '/api/v1/me', '/sub/missing', '/']) {
     const response = await gateway.fetch(new Request('https://panel.example.invalid' + path), view.env);
     assert.equal(response.status, 503);
     assertSecurity(response);
+    assert.equal(response.headers.get('X-Subhub-API-Version'), path.startsWith('/api/') ? '1' : null, path);
     assert.equal(response.headers.get('Cache-Control'), 'no-store, private');
     assert.doesNotMatch(await response.text(), /private-(asset|coordinator)-internal-error/);
   }

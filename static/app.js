@@ -740,8 +740,7 @@ function goto(page, options) {
   if (!state.me.authenticated) return;
   if (page === 'my-subscription') { window.SubHubSubscriptionAccess?.loadMine(); return; }
   if (USER_PAGES.has(page)) {
-    if (window.SubHubUserWorkspace) window.SubHubUserWorkspace.load(page);
-    else void ensureUserWorkspace();
+    ensureUserWorkspace();
     return;
   }
   if (page === 'nodes') { loadPageStyles('/node-batch.css', '/node-compare.css'); loadNodes(true); }
@@ -2848,12 +2847,13 @@ async function loadTokens() {
   if (!isAdmin()) return;
   const requestId = ++tokenLoadRequest;
   const epoch = authEpoch;
+  const current = () => requestId === tokenLoadRequest && epoch === authEpoch && isAdmin();
   try {
     const d = await api('/api/tokens');
-    if (requestId !== tokenLoadRequest || epoch !== authEpoch || !isAdmin()) return;
+    if (!current()) return;
     state.tokens = d.tokens;
     renderTokens();
-  } catch (e) { }
+  } catch (error) { if (current()) toast('密钥列表加载失败：' + error.message, 'err'); }
 }
 
 function renderTokens() {
@@ -3294,14 +3294,15 @@ async function loadMe() {
   if (epoch !== authEpoch) return false;
   const data = await api('/api/me').catch(error => epoch === authEpoch && globalThis.SubHubAuth?.failed(error));
   if (epoch !== authEpoch || !data) return false;
-  state.me = { id: typeof data.id === 'string' ? data.id : '', authenticated: !!data.authenticated, username: data.username || '',
-    role: data.role || 'user', protected: !!data.protected };
-  if (!state.me.authenticated) {
+  if (!data.authenticated) {
     showAuthMask(!!data.setup_required);
     return false;
   }
+  if (await globalThis.SubHubAuth?.ready?.() !== true || epoch !== authEpoch) return false;
+  state.me = { id: typeof data.id === 'string' ? data.id : '', authenticated: true, username: data.username || '',
+    role: data.role || 'user', protected: !!data.protected };
   applyRole();
-  return globalThis.SubHubAuth?.ready?.() || false;
+  return true;
 }
 
 function applyRole() {
@@ -3417,9 +3418,10 @@ async function loadUsers() {
   if (!isAdmin()) return;
   const requestId = ++userLoadRequest;
   const epoch = authEpoch;
+  const current = () => requestId === userLoadRequest && epoch === authEpoch && isAdmin();
   try {
     const d = await api('/api/users');
-    if (requestId !== userLoadRequest || epoch !== authEpoch || !isAdmin()) return;
+    if (!current()) return;
     state.users = d.users;
     const box = $('#userList');
     if (!state.users.length) {
@@ -3434,7 +3436,7 @@ async function loadUsers() {
       ' · <button class="link-btn link-btn-danger" data-deluser="' + esc(u.id) + '">删除</button>' +
       '</span></div>'
     ).join('');
-  } catch (e) { }
+  } catch (error) { if (current()) toast('用户列表加载失败：' + error.message, 'err'); }
 }
 
 $('#btnCreateUser').addEventListener('click', async () => {
@@ -3838,20 +3840,24 @@ function bindUserWorkspace() {
   },
   });
 }
-let userWorkspaceLoading;
+let userWorkspaceLoading, boundUserWorkspace;
+function loadUserWorkspacePage() {
+  const workspace = window.SubHubUserWorkspace;
+  if (!workspace || !state.me.authenticated || isAdmin() || !USER_PAGES.has(state.page)) return;
+  if (boundUserWorkspace !== workspace) {
+    bindUserWorkspace();
+    boundUserWorkspace = workspace;
+  }
+  workspace.load(state.page);
+}
 function ensureUserWorkspace() {
-  if (window.SubHubUserWorkspace) { bindUserWorkspace(); return Promise.resolve(true); }
-  if (!state.me.authenticated || isAdmin()) return Promise.resolve(false);
-  if (!userWorkspaceLoading) userWorkspaceLoading = globalThis.SubHubPanelDeferredAssets?.loadAsset('userWorkspace')
+  if (userWorkspaceLoading) return;
+  if (window.SubHubUserWorkspace) return loadUserWorkspacePage();
+  userWorkspaceLoading = globalThis.SubHubPanelDeferredAssets?.loadAsset('userWorkspace')
     .then(loaded => {
       userWorkspaceLoading = null;
-      if (!loaded || !state.me.authenticated || isAdmin()) return false;
-      bindUserWorkspace();
-      if (USER_PAGES.has(state.page)) window.SubHubUserWorkspace?.load(state.page);
-      return true;
-    }) || Promise.resolve(false);
-  return userWorkspaceLoading;
+      if (loaded) loadUserWorkspacePage();
+    });
 }
-if (state.me.authenticated && !isAdmin()) void ensureUserWorkspace();
 init();
 

@@ -20,3 +20,9 @@ test('unsupported versions return fixed 404 without reflecting path', async () =
   assert.match(response.headers.get('X-Subhub-API-Version') || '', /^1$/);
   assert.doesNotMatch(await response.text(), /private-token/);
 });
+
+test('version aliases cannot normalize into a second version alias', () => {
+  for (const path of ['/api/v1/v1/login', '/api/v1/v2/me', '/api/v1/V1/setup']) {
+    assert.equal(canonicalApiPath(path), null, path);
+  }
+});

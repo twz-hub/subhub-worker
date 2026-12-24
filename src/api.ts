@@ -242,6 +242,24 @@ function previewRequest(plan: (input: unknown) => Record<string, unknown>): Hand
   };
 }
 
+type TokenTierSnapshot = Map<string, string | undefined>;
+
+async function captureTokenTierSnapshot(env: Env): Promise<TokenTierSnapshot> {
+  const rows = (await env.DB.prepare('SELECT id FROM tokens ORDER BY id LIMIT 501').all<{ id: string }>()).results;
+  return new Map(rows.map(row => [row.id, env.CLOUD?.tokenPermissionTier?.(row.id)]));
+}
+
+function restoreTokenTierSnapshot(env: Env, snapshot: TokenTierSnapshot, restoredTokenIds: string[]) {
+  const originalIds = new Set(snapshot.keys());
+  for (const id of restoredTokenIds) {
+    if (!originalIds.has(id)) env.CLOUD?.forgetTokenPermissionTier?.(id);
+  }
+  for (const [id, tier] of snapshot) {
+    if (tier === undefined) env.CLOUD?.forgetTokenPermissionTier?.(id);
+    else env.CLOUD?.setTokenPermissionTier?.(id, tier);
+  }
+}
+
 async function sourceSlaRows(env: Env) {
   const [rows, settings] = await Promise.all([
     env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>(), getSettings(env),
@@ -1492,19 +1510,14 @@ const routes: Record<string, Handler> = {
         new Set(formatOrder).size !== formatOrder.length)) throw new PublicError('导出兼容性查询参数无效');
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env)]);
     const template = ctx.env.CLOUD?.exportTemplate?.(), smartGroups = ctx.env.CLOUD?.smartGroups?.();
-    const assignmentBase = smartGroups ? applySmartGroups(inventory, smartGroups) : inventory;
-    const assignmentTarget = formatOrder[0] === 'mihomo' ? 'clash' : formatOrder[0];
-    const assignmentInventory = template ? applyExportTemplate(assignmentBase, template, assignmentTarget as ExportTemplateTarget) : assignmentBase;
-    const assignmentSelection = assignmentInventory.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'))
-      .slice(0, limit);
-    const assignmentPlan = assignmentOnly ? planExportFormatAssignments(assignmentSelection.map(node => ({ id: node.id, detail: node.detail })),
-      formatOrder as ExportCompatibilityFormat[]) : undefined;
+    const assignmentPlan = assignmentOnly ? planExportFormatAssignments(
+      selectExportNodes(inventory, formatOrder[0] as ExportCompatibilityFormat, settings, template, smartGroups)
+        .slice(0, limit).map(node => ({ id: node.id, detail: node.detail })), formatOrder as ExportCompatibilityFormat[]) : undefined;
     const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
     const samples: Array<{ format: ExportCompatibilityFormat; ready: Map<string, boolean> }> = [];
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
     const byFormat = formats.map(target => {
-      const grouped = selectExportNodes(inventory, target, template, smartGroups);
-      const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
+      const selected = selectExportNodes(inventory, target, settings, template, smartGroups);
       const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
       if (formats.length > 1) samples.push({ format: target,
         ready: new Map(plan.nodes.map(node => [node.id, !hasExportIssue(node.diagnostics[0])])) });
@@ -3472,31 +3485,38 @@ const routes: Record<string, Handler> = {
   'GET /api/preview': async ctx => {
     const target = ctx.url.searchParams.get('target');
     const load = async () => {
-    const st = await getSettings(ctx.env), nodes = await exportNodes(ctx.env);
-    const links = exportLinks(nodes, st.exclude_dead_in_sub);
-    const common = { links_skipped: links.skipped, excluded_count: nodes.filter(n => n.disabled ||
-      (st.exclude_dead_in_sub && n.status === 'dead') || !n.detail?.server || !n.detail.port).length };
-    const base64 = { target: 'base64', info: { ...common, singbox_skipped: null as number | null,
-      proxy_count: links.proxy_count, group_count: 0, countries: [] }, groups: [] };
-    let clash: ReturnType<typeof buildConfig>;
-    try {
-      clash = buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns);
-    } catch (error) {
-      if (!(error instanceof PublicError)) throw error;
-      // Structured validation must not block the independently convertible URI list.
-      return { clash: { error: error.message }, singbox: { error: error.message }, base64 };
-    }
-    const singbox = toSingboxConfig(nodes, st.exclude_dead_in_sub, clash);
-    const structuredCommon = { ...common, singbox_skipped: singbox.info.skipped };
-    base64.info.singbox_skipped = singbox.info.skipped;
-    return {
-      clash: { target: 'clash', info: { ...clash.info, ...structuredCommon },
-        groups: clash.config['proxy-groups'].map((g: any) => ({ name: g.name, type: g.type, count: g.proxies.length })) },
-      singbox: { target: 'singbox', info: { ...singbox.info, ...structuredCommon },
-        groups: singbox.config.outbounds.filter((g: any) => ['selector', 'urltest'].includes(g.type))
-          .map((g: any) => ({ name: g.tag, type: g.type, count: g.outbounds.length })) },
-      base64,
-    };
+      const settings = await getSettings(ctx.env), inventory = await exportNodes(ctx.env);
+      const template = ctx.env.CLOUD?.exportTemplate?.(), groups = ctx.env.CLOUD?.smartGroups?.();
+      const select = (format: SubscriptionTarget) => {
+        const nodes = selectExportNodes(inventory, format, settings, template, groups);
+        const excluded = inventory.length - nodes.filter(node => node.detail?.server && node.detail.port).length;
+        return { nodes, excluded };
+      };
+      const structured = (format: 'clash' | 'singbox') => {
+        try {
+          const { nodes, excluded } = select(format);
+          return { nodes, excluded, built: buildConfig(nodes, settings.exclude_dead_in_sub, settings.clash_dns) };
+        } catch (error) {
+          if (!(error instanceof PublicError)) throw error;
+          return { error: error.message };
+        }
+      };
+      const clash = structured('clash');
+      const source = template?.enabled && (template.target === 'clash' || template.target === 'singbox')
+        ? structured('singbox') : clash;
+      const singbox = source.built && toSingboxConfig(source.nodes, settings.exclude_dead_in_sub, source.built);
+      const base64 = select('base64');
+      const links = exportLinks(base64.nodes, settings.exclude_dead_in_sub);
+      const common = { links_skipped: links.skipped, singbox_skipped: singbox?.info.skipped ?? null };
+      return {
+        clash: !clash.built ? { error: clash.error } : { target: 'clash', info: { ...clash.built.info, ...common, excluded_count: clash.excluded },
+          groups: clash.built.config['proxy-groups'].map((group: any) => ({ name: group.name, type: group.type, count: group.proxies.length })) },
+        singbox: !singbox ? { error: source.error } : { target: 'singbox', info: { ...singbox.info, ...common, excluded_count: source.excluded },
+          groups: singbox.config.outbounds.filter(group => ['selector', 'urltest'].includes(group.type))
+            .map(group => ({ name: group.tag, type: group.type, count: group.outbounds.length })) },
+        base64: { target: 'base64', info: { ...common, excluded_count: base64.excluded,
+          proxy_count: links.proxy_count, group_count: 0, countries: [] }, groups: [] },
+      };
     };
     // Cache all formats together so switching clients shares one inventory read.
     const previews = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('preview', 300_000, load) : await load();
@@ -3524,9 +3544,15 @@ const routes: Record<string, Handler> = {
       return fail('元数据恢复需要有效备份段与云端协调器', 400);
     }
     const rollbackPayload = applyMetadata ? await backupPayload(ctx.env) : null;
+    const previousTokenTiers = applyMetadata ? await captureTokenTierSnapshot(ctx.env) : null;
     const rollbackJobs = applyMetadata ? (await ctx.env.DB.prepare('SELECT * FROM health_jobs').all<Record<string, unknown>>()).results : [];
     const rollbackMetadata = applyMetadata ? ctx.env.CLOUD!.exportMetadataBackup!() : null;
-    const result = await restoreBackup(ctx.env, ctx.data);
+    let committedTokenIds: string[] = [];
+    const resetRestoredPermissions = (tokenIds: string[]) => {
+      committedTokenIds = tokenIds;
+      ctx.env.CLOUD?.resetTokenPermissionTiers?.(tokenIds);
+    };
+    const result = await restoreBackup(ctx.env, ctx.data, [], resetRestoredPermissions);
     if (applyMetadata) {
       let restoredTargetSha256: string | null = null;
       try {
@@ -3548,12 +3574,14 @@ const routes: Record<string, Handler> = {
             rollbackComplete = true;
           }
         } catch {}
+        if (rollbackComplete && previousTokenTiers) {
+          const restoredIds = (await ctx.env.DB.prepare('SELECT id FROM tokens ORDER BY id LIMIT 501').all<{ id: string }>()).results.map(row => row.id);
+          restoreTokenTierSnapshot(ctx.env, previousTokenTiers, [...committedTokenIds, ...restoredIds]);
+        }
         return fail(rollbackComplete ? '元数据未能持久化，业务数据已回滚' : '元数据未能持久化，业务回滚也未完成；请立即检查状态', 503,
           { businessRestored: !rollbackComplete, metadataApplied: false, rollbackComplete });
       }
     }
-    const restoredTokens = await ctx.env.DB.prepare('SELECT id FROM tokens ORDER BY id LIMIT 501').all<{ id: string }>();
-    if (restoredTokens.results.length <= 500) ctx.env.CLOUD?.resetTokenPermissionTiers?.(restoredTokens.results.map(token => token.id));
     return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
   },
   'GET /api/backups': async ctx => {
@@ -3784,13 +3812,12 @@ const routes: Record<string, Handler> = {
     try {
       result = await restoreStoredBackup(ctx.env, ctx.data.name,
         { confirmed: ctx.data.confirmed, expectedSha256: ctx.data.expectedSha256,
-          expectedTargetSha256: ctx.data.expectedTargetSha256 });
+          expectedTargetSha256: ctx.data.expectedTargetSha256 },
+        tokenIds => ctx.env.CLOUD?.resetTokenPermissionTiers?.(tokenIds));
     } catch (error) {
       if (error instanceof PublicError && error.message.includes('目标数据已变化')) return fail(error.message, 409);
       throw error;
     }
-    const restoredTokens = await ctx.env.DB.prepare('SELECT id FROM tokens ORDER BY id LIMIT 501').all<{ id: string }>();
-    if (restoredTokens.results.length <= 500) ctx.env.CLOUD?.resetTokenPermissionTiers?.(restoredTokens.results.map(token => token.id));
     return ok(result);
   },
   'GET /api/backups/download': async ctx => {
@@ -3832,7 +3859,7 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const policy = ctx.env.CLOUD?.distributionOrder?.();
   const groups = ctx.env.CLOUD?.smartGroups?.();
   const template = ctx.env.CLOUD?.exportTemplate?.();
-  const grouped = selectExportNodes(inventory, target as ExportTemplateTarget, template, groups);
+  const grouped = selectExportNodes(inventory, target as ExportTemplateTarget, st, template, groups);
   const selectedNodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
   const readiness = readyOnly ? filterExportReadyNodes(selectedNodes, target as 'clash' | 'singbox' | 'links' | 'base64') : null;
   const nodes = readiness?.nodes ?? selectedNodes;

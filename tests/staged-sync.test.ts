@@ -205,6 +205,24 @@ test('a transient enqueue storage failure cleans the partial receipt and allows 
     current.rawCount);
 });
 
+test('a transient enqueue storage failure after raw writes removes the stored blocks', async context => {
+  const view = fixture(context), engine = view.engine();
+  const put = view.storage.put.bind(view.storage);
+  let storedBlocks = 0;
+  view.storage.put = async values => {
+    if ((values['staged-sync:job'] as { phase: string } | undefined)?.phase === 'parsing') {
+      storedBlocks = [...view.storage.values.keys()].filter(key => key.includes(':raw:')).length;
+      throw new Error('SYNTHETIC_PARSING_HEADER_FAILURE');
+    }
+    await put(values);
+  };
+  const body = links(1) + '\n#' + 'a'.repeat(STAGED_SYNC_LIMITS.chunkCharacters);
+  await assert.rejects(engine.enqueue(view.sub(), body), /SYNTHETIC_PARSING_HEADER_FAILURE/);
+  assert.equal(storedBlocks, 2);
+  assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
+  assert.equal((await engine.status()).job?.phase, 'failed');
+});
+
 test('clock rollback never writes a completion before job creation', async context => {
   const view = fixture(context), engine = view.engine();
   await engine.enqueue(view.sub(), links(1));

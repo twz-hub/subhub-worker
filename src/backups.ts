@@ -530,7 +530,8 @@ export async function inspectRecoveryPoints(env: Env, page: RecoveryPointPageReq
     nextBefore: hasNext && rows.length ? recoveryPointCursor({ created: rows[rows.length - 1].created, name: rows[rows.length - 1].name }) : null };
 }
 
-export async function restoreStoredBackup(env: Env, name: string, confirmation: Record<string, unknown>) {
+export async function restoreStoredBackup(env: Env, name: string, confirmation: Record<string, unknown>,
+  onCommit?: (tokenIds: string[]) => void | Promise<void>) {
   if (confirmation?.confirmed !== true || typeof confirmation.expectedSha256 !== 'string' ||
     !/^[a-f0-9]{64}$/.test(confirmation.expectedSha256) || typeof confirmation.expectedTargetSha256 !== 'string' ||
     !/^[a-f0-9]{64}$/.test(confirmation.expectedTargetSha256)) throw new PublicError('备份恢复确认无效，请重新预览并确认');
@@ -547,10 +548,11 @@ export async function restoreStoredBackup(env: Env, name: string, confirmation: 
   if (await backupRestoreTargetFingerprint(env) !== confirmation.expectedTargetSha256) {
     throw new PublicError('恢复目标数据已变化，请重新预览并确认');
   }
-  return restoreBackup(env, backup.payload);
+  return restoreBackup(env, backup.payload, [], onCommit);
 }
 
-export async function restoreBackup(env: Env, payload: Record<string, any>, finalStatements: D1PreparedStatement[] = []) {
+export async function restoreBackup(env: Env, payload: Record<string, any>, finalStatements: D1PreparedStatement[] = [],
+  onCommit?: (tokenIds: string[]) => void | Promise<void>) {
   serializeBackup(payload);
   const compatiblePayload = normalizeBackupForRestore(payload);
   const { nodes, restoredTokens, restoredSubs, patch, impact } = await prepareRestore(compatiblePayload, env);
@@ -569,6 +571,9 @@ export async function restoreBackup(env: Env, payload: Record<string, any>, fina
   ];
   for (const [key, value] of Object.entries(patch)) statements.push(env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key, JSON.stringify(value)));
   await env.DB.batch([...statements, ...finalStatements]);
+  const tokenIds = restoredTokens.map(token => token.id)
+    .filter((value): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value));
+  await onCommit?.(restoredTokens.length <= 500 ? tokenIds : []);
   await env.CLOUD?.cancelStagedSync?.();
   const resumableSourceId = await env.CLOUD?.resumableSyncSourceId?.();
   if (resumableSourceId) await env.CLOUD?.discardResumableSyncSource?.(resumableSourceId);

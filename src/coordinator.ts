@@ -67,7 +67,7 @@ import { alertActionEventCode, alertActionEventDetails, applyExportRetentionAler
 import { advanceExportRetentionEvaluationAlerts, readExportRetentionAlertState, recordExportRetentionEvaluationFailure } from './export-retention-alerts';
 import { exportExportRetentionAudit, queryExportRetentionAudit } from './export-retention-audit';
 import { previewExportRetentionAlertStrategy, readExportRetentionAlertStrategies, strategySelections,
-  updateExportRetentionAlertStrategies, type ExportRetentionAlertStrategyState } from './export-retention-alert-strategies';
+  updateExportRetentionAlertStrategies } from './export-retention-alert-strategies';
 import { applyExportRetentionIntegrityLeaseRecovery, claimExportRetentionIntegrityInspection,
   nextExportRetentionIntegrityInspectionAt, previewExportRetentionIntegrityLeaseRecovery,
   readExportRetentionIntegrityScheduler, updateExportRetentionIntegrityScheduler,
@@ -398,8 +398,6 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private exportRetentionProfilesDegraded = false;
   private exportRetentionEvaluations!: ExportRetentionEvaluationState;
   private exportRetentionEvaluationsDegraded = false;
-  private exportRetentionAlertStrategies!: ExportRetentionAlertStrategyState;
-  private exportRetentionAlertStrategiesDegraded = false;
   private exportRetentionIntegrityScheduler!: ExportRetentionIntegritySchedulerState;
   private exportRetentionIntegritySchedulerDegraded = false;
   private retentionEvaluationRequestedAt = Number.POSITIVE_INFINITY;
@@ -428,17 +426,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', AUDIT_RETENTION_POLICY,
         'alert-subscriptions', ALERT_SUBSCRIPTION_MATCH_AUDIT,
         'source-labels', 'regional-probes',
-        'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', API_RATE_LIMIT_ALERT_CONFIG,
-        API_RATE_LIMIT_ALERT_STATE, API_RATE_LIMIT_ALERT_SILENCE_AUDIT, API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS,
-        API_RATE_LIMIT_ALERT_DELIVERY_RETRY, API_RATE_LIMIT_ALERT_DELIVERY_DEAD_LETTERS,
-        API_RATE_LIMIT_ALERT_REPORT_GROUP_PERMISSIONS, AUDIT_SIGNING_ROTATION_NOTICES,
+        'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits',
+        API_RATE_LIMIT_ALERT_REPORT_SUBSCRIPTIONS, API_RATE_LIMIT_ALERT_DELIVERY_RETRY,
+        AUDIT_SIGNING_ROTATION_NOTICES,
         'config-history', 'usage-history', 'audit-alert-suppression',
-        AUDIT_ALERT_HISTORY, 'audit-alert-active', EXPORT_RETENTION_ALERT_ACTIONS, EXPORT_RETENTION_ALERT_STRATEGIES,
+        AUDIT_ALERT_HISTORY, 'audit-alert-active',
         EXPORT_RETENTION_INTEGRITY_SCHEDULER,
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
-        CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS, AUDIT_FILTER_PRESET_SHARES,
-        AUDIT_TREND_PROFILES, HEALTH_REPORT_PROFILES, EXPORT_EXECUTION_HISTORY, EXPORT_RETENTION_PROFILES,
+        EXPORT_RETENTION_PROFILES,
         EXPORT_RETENTION_EVALUATIONS]);
       const retentionProfiles = readExportRetentionProfiles(stored.get(EXPORT_RETENTION_PROFILES));
       this.exportRetentionProfiles = retentionProfiles.state;
@@ -446,9 +442,6 @@ export class SubHubCoordinator extends DurableObject<Env> {
       const retentionEvaluations = readExportRetentionEvaluations(stored.get(EXPORT_RETENTION_EVALUATIONS));
       this.exportRetentionEvaluations = retentionEvaluations.state;
       this.exportRetentionEvaluationsDegraded = retentionEvaluations.degraded;
-      const retentionStrategies = readExportRetentionAlertStrategies(stored.get(EXPORT_RETENTION_ALERT_STRATEGIES));
-      this.exportRetentionAlertStrategies = retentionStrategies.state;
-      this.exportRetentionAlertStrategiesDegraded = retentionStrategies.degraded;
       const integrityScheduler = readExportRetentionIntegrityScheduler(stored.get(EXPORT_RETENTION_INTEGRITY_SCHEDULER));
       this.exportRetentionIntegrityScheduler = integrityScheduler.state;
       this.exportRetentionIntegritySchedulerDegraded = integrityScheduler.degraded;
@@ -910,8 +903,6 @@ export class SubHubCoordinator extends DurableObject<Env> {
             if (update.changed) await transaction.put({ [EXPORT_RETENTION_ALERT_STRATEGIES]: update.state });
             return update;
           });
-          this.exportRetentionAlertStrategies = change.state;
-          this.exportRetentionAlertStrategiesDegraded = false;
           return change.result;
         },
         exportRetentionAlertAudit: async query => {
@@ -3052,7 +3043,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (smallJson) this.smallBodyPending++;
     try {
       const prepared = await prepareSmallJsonRequest(request);
-      if (prepared instanceof Response) return prepared;
+      if (prepared instanceof Response) return secureResponse(prepared, request.url);
       request = prepared;
       const path = new URL(request.url).pathname;
       const authentication = request.method === 'POST' && authenticationPaths.has(path);

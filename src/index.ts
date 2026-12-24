@@ -1,7 +1,7 @@
 import type { Env } from './types';
 import type { SubHubCoordinator } from './coordinator';
 export { SubHubCoordinator } from './coordinator';
-import { secureHeaders } from './util';
+import { secureResponse } from './application';
 
 interface GatewayEnv extends Env {
   COORDINATOR: DurableObjectNamespace<SubHubCoordinator>;
@@ -35,11 +35,11 @@ export default {
         status: 503, headers: { 'Cache-Control': 'no-store, private' },
       });
     }
-    if (request.method === 'HEAD') void response.body?.cancel().catch(() => {});
-    return new Response(request.method === 'HEAD' ? null : response.body, {
-      status: response.status, statusText: response.statusText,
-      headers: secureHeaders(response.headers, request.url),
-    });
+    if (request.method === 'HEAD') {
+      void response.body?.cancel().catch(() => {});
+      response = new Response(null, response);
+    }
+    return secureResponse(response, request.url);
   },
   // Hourly watchdog restores missing alarms; business work only runs in the DO.
   async scheduled(_event: ScheduledController, env: GatewayEnv): Promise<void> {

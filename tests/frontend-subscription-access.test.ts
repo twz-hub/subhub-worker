@@ -305,8 +305,9 @@ test('ordinary users have five routes and administrator paths resolve to their o
   const calls: string[] = [];
   const location = { hash: '#nodes' };
   const navigation = runInNewContext('(() => {' + section('const VALID_PAGES = ', '\nfunction navigateFromLocation()') +
+    section('let userWorkspaceLoading', '\ninit();') +
     '; return { goto, pageFromLocation }; })()', {
-    state, location, isAdmin: () => false, $$: () => [],
+    state, location, isAdmin: () => false, $$: () => [], bindUserWorkspace() {},
     history: { replaceState: (_state: unknown, _title: unknown, hash: string) => { location.hash = hash; } },
     window: { scrollTo() {}, SubHubSubscriptionAccess: { loadMine: () => calls.push('mine') },
       SubHubUserWorkspace: { load: (page: string) => calls.push(page) } },
@@ -332,10 +333,11 @@ test('ordinary user role loading preserves a requested personal route without ad
     const element = () => ({ hidden: true, textContent: '', title: '' });
     const run = runInNewContext('(() => {' +
       section('const VALID_PAGES = ', '\nfunction navigateFromLocation()') +
+      section('let userWorkspaceLoading', '\ninit();') +
       section('function applyRole() {', "\n$('#topLogout').addEventListener") +
       '; return applyRole; })()', {
       state: { page: 'dashboard', runtime: null, me: { authenticated: true, username: 'member' } },
-      location, isAdmin: () => false, $: element, $$: () => [],
+      location, isAdmin: () => false, $: element, $$: () => [], bindUserWorkspace() {},
       history: { replaceState: (_state: unknown, _title: unknown, hash: string) => { location.hash = hash; },
         pushState: (_state: unknown, _title: unknown, hash: string) => { pushes.push(hash); location.hash = hash; } },
       window: { scrollTo() {}, SubHubSubscriptionAccess: { loadMine: () => loads.push('mine') },
@@ -348,6 +350,44 @@ test('ordinary user role loading preserves a requested personal route without ad
     assert.deepEqual(pushes, []);
     assert.deepEqual(loads, [page === 'my-subscription' ? 'mine' : page]);
   }
+});
+
+test('a personal workspace script that arrives after logout binds once on the next ordinary session', async () => {
+  const state = { page: 'dashboard', me: { id: '', authenticated: false } };
+  const bindings: string[] = [], loads: string[] = [], assets: string[] = [];
+  let finish!: (loaded: boolean) => void, session: (() => { id: string }) | undefined;
+  const pending = new Promise<boolean>(resolve => { finish = resolve; });
+  const context = {
+    state, authEpoch: 0, location: { hash: '#my-home' }, history: { replaceState() {} },
+    isAdmin: () => state.me.id === 'admin', window: { scrollTo() {} }, refreshSummary() {},
+    SubHubPanelDeferredAssets: { loadAsset(name: string) { assets.push(name); return pending; } },
+    $() {}, $$: () => [], api() {}, post() {}, esc() {}, iconHTML() {}, toast() {}, copyText() {},
+    countryLabel() {}, timeAgo() {}, confirmModal() {},
+  };
+  const navigate = runInNewContext('(() => {' + section('const VALID_PAGES = ', '\nfunction navigateFromLocation()') +
+    section('function bindUserWorkspace() {', '\ninit();') +
+    '; return page => goto(page, { push: false }); })()', context);
+  navigate('my-home');
+  assert.deepEqual(assets, []);
+  state.me = { id: 'first', authenticated: true };
+  navigate('my-home');
+  context.authEpoch++;
+  state.me = { id: '', authenticated: false };
+  Object.assign(context.window, { SubHubUserWorkspace: {
+    bind(deps: { getSession: () => { id: string } }) { session = deps.getSession; bindings.push(session().id); },
+    load(page: string) { loads.push(`${session?.().id}:${page}`); },
+  } });
+  finish(true);
+  await flush();
+  state.me = { id: 'admin', authenticated: true };
+  navigate('my-home');
+  assert.deepEqual([bindings, loads], [[], []]);
+  state.me = { id: 'second', authenticated: true };
+  navigate('my-home');
+  navigate('my-account');
+  assert.deepEqual(assets, ['userWorkspace']);
+  assert.deepEqual(bindings, ['second']);
+  assert.deepEqual(loads, ['second:my-home', 'second:my-account']);
 });
 
 test('ordinary user initialization skips all inventory, settings and preview requests', async () => {
