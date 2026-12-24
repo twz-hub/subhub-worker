@@ -416,8 +416,54 @@ test('opt-in restore persists DO metadata across restart and filters non-restore
   assert.deepEqual(exported.metadata.regionalProbes.observations.map((row: any) => row.nodeId), ['node-a']);
 });
 
+async function checkRestoredAccess(view: ReturnType<typeof fixture>) {
+  const created = await view.call('/api/tokens/create', { permissionTier: 'standard' });
+  assert.equal(created.status, 200);
+  const { token } = await created.json() as { token: { token: string } };
+  return async (expected: 'basic' | 'standard') => {
+    view.restart();
+    const download = (target: string) => view.call('/sub/' + token.token + '?target=' + target);
+    assert.equal((await download('clash')).status, 200);
+    assert.equal((await download('base64')).status, expected === 'standard' ? 200 : 403);
+    assert.equal((await download('singbox')).status, 403);
+  };
+}
+
+test('a failed D1 restore transaction leaves the original token tier intact', async context => {
+  const view = fixture(context);
+  const assertAccess = await checkRestoredAccess(view);
+  const backup = await (await view.call('/api/backup')).json() as any;
+  backup.tokens = [];
+  view.db.sqlite.exec("CREATE TRIGGER fail_restore BEFORE DELETE ON settings BEGIN SELECT RAISE(ABORT,'synthetic rollback'); END;");
+  assert.equal((await view.call('/api/restore', backup)).status, 503);
+  await assertAccess('standard');
+});
+
+for (const stored of [false, true]) {
+  test(`${stored ? 'stored' : 'uploaded'} restore enforces basic access after post-commit sync cleanup fails`, async context => {
+    const view = fixture(context);
+    const assertAccess = await checkRestoredAccess(view);
+    let path = '/api/restore', body: unknown;
+    if (stored) {
+      const { name } = await (await view.call('/api/backups/refresh', { confirmed: true })).json() as any;
+      const preview = await (await view.call('/api/backups/restore-preview', { name })).json() as any;
+      path = '/api/backups/restore';
+      body = { name, confirmed: true, expectedSha256: preview.contentSha256, expectedTargetSha256: preview.targetSha256 };
+    } else {
+      body = await (await view.call('/api/backup')).json();
+    }
+    view.stored.set('staged-sync:job', { invalid: true });
+    const response = await view.call(path, body);
+    assert.equal(response.status, 400);
+    assert.equal((await response.json() as any).error, '分片同步存储损坏，拒绝操作');
+    view.stored.delete('staged-sync:job');
+    await assertAccess('basic');
+  });
+}
+
 test('opt-in restore compensates D1 business changes when DO metadata persistence fails', async context => {
   const view = fixture(context);
+  const assertAccess = await checkRestoredAccess(view);
   const backup = await (await view.call('/api/backup?metadata=1')).json() as any;
   backup.nodes[0].name = 'Replacement';
   backup.metadata.sourceLabels.entries['source-a'].group = 'Replacement';
@@ -430,11 +476,14 @@ test('opt-in restore compensates D1 business changes when DO metadata persistenc
   assert.deepEqual(view.db.sqlite.prepare('SELECT name FROM nodes WHERE id=?').get('node-a'), originalNode);
   assert.deepEqual(view.stored.get('source-labels'), view.labels);
   assert.deepEqual(view.stored.get('regional-probes'), view.regional);
+  await assertAccess('standard');
 });
 
 test('metadata failure compensation preserves a target changed after the restore commit', async context => {
   const view = fixture(context);
+  const assertAccess = await checkRestoredAccess(view);
   const backup = await (await view.call('/api/backup?metadata=1')).json() as any;
+  backup.tokens[0].id = '';
   backup.nodes[0].name = 'Replacement';
   backup.metadata.sourceLabels.entries['source-a'].group = 'Replacement';
   view.failNextStoragePut(true);
@@ -447,6 +496,7 @@ test('metadata failure compensation preserves a target changed after the restore
   assert.equal(view.db.sqlite.prepare('SELECT name FROM nodes WHERE id=?').get('node-a')!.name, 'Concurrent change');
   assert.deepEqual(view.stored.get('source-labels'), view.labels);
   assert.deepEqual(view.stored.get('regional-probes'), view.regional);
+  await assertAccess('basic');
 });
 
 test('metadata restore compares its DO target revision before applying and compensates D1 on drift', async context => {

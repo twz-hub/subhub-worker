@@ -82,6 +82,32 @@ test('loadUsers ignores an older response that resolves after a newer request', 
   assert.doesNotMatch(userList.innerHTML, /old-user/);
 });
 
+for (const [loader, path, label, source] of [
+  ['loadTokens', '/api/tokens', '密钥', section('let tokenLoadRequest = 0;', '\nfunction renderTokens() {')],
+  ['loadUsers', '/api/users', '用户', section('let userLoadRequest = 0;', "\n$('#btnCreateUser').addEventListener")],
+]) {
+  test(`${loader} reports only the current administrator's latest request failure`, async () => {
+    const requests: string[] = [], messages: string[][] = [];
+    let admin = true;
+    const context = {
+      authEpoch: 0, isAdmin: () => admin,
+      api: async (url: string) => { requests.push(url); throw new Error(`failure ${requests.length}`); },
+      toast: (message: string, type: string) => messages.push([message, type]),
+    };
+    const load = runInNewContext(`${source}\n${loader}`, context) as () => Promise<void>;
+    await Promise.all([load(), load()]);
+    assert.deepEqual(messages, [[`${label}列表加载失败：failure 2`, 'err']]);
+    const expired = load();
+    context.authEpoch++;
+    await expired;
+    const demoted = load();
+    admin = false;
+    await demoted;
+    assert.deepEqual(requests, [path, path, path, path]);
+    assert.deepEqual(messages, [[`${label}列表加载失败：failure 2`, 'err']]);
+  });
+}
+
 test('loadCountries ignores an older response that resolves after a newer request', async () => {
   type Country = [string, string, string, number];
   const pending: Array<ReturnType<typeof deferred<{ countries: Country[] }>>> = [];

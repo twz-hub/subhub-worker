@@ -29,21 +29,33 @@ export function parseExportPreflight(params: URLSearchParams, userAgent: string 
 }
 
 export function selectExportNodes(inventory: NodeRecord[], format: ExportCompatibilityFormat,
-  template?: ExportTemplatePolicy, groups?: SmartGroupsPolicy) {
+  settings: Pick<Settings, 'exclude_dead_in_sub'>, template?: ExportTemplatePolicy, groups?: SmartGroupsPolicy) {
   const templated = template ? applyExportTemplate(inventory, template, format === 'mihomo' ? 'clash' : format) : inventory;
-  return groups ? applySmartGroups(templated, groups) : templated;
+  const grouped = groups ? applySmartGroups(templated, groups) : templated;
+  return grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
 }
 
-export function serializeExport(nodes: NodeRecord[], format: ExportCompatibilityFormat,
+export function renderExport(nodes: NodeRecord[], format: ExportCompatibilityFormat,
   settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, options: { clashDownload?: boolean } = {}) {
   const excludeDead = settings.exclude_dead_in_sub;
-  if (format === 'singbox') return JSON.stringify(toSingboxConfig(nodes, excludeDead).config, null, 2);
-  if (format === 'links' || format === 'base64') return exportLinks(nodes, excludeDead, format === 'base64').text;
+  if (format === 'singbox') {
+    const built = toSingboxConfig(nodes, excludeDead);
+    return { text: JSON.stringify(built.config, null, 2), info: built.info };
+  }
+  if (format === 'links' || format === 'base64') {
+    const links = exportLinks(nodes, excludeDead, format === 'base64');
+    return { text: links.text, info: { proxy_count: links.proxy_count, group_count: 0 } };
+  }
   const built = buildConfig(nodes, excludeDead, settings.clash_dns,
     options.clashDownload ? { skipInvalidTls: true } : undefined);
   const text = configYAML(built.config);
   if (options.clashDownload) validateClashDownload(text, built.config.proxies.length);
-  return text;
+  return { text, info: built.info };
+}
+
+export function serializeExport(nodes: NodeRecord[], format: ExportCompatibilityFormat,
+  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, options: { clashDownload?: boolean } = {}) {
+  return renderExport(nodes, format, settings, options).text;
 }
 
 function validateClashDownload(text: string, expectedProxyCount: number) {
@@ -255,8 +267,7 @@ export function checkExportPage(nodes: NodeRecord[], format: ExportCompatibility
 export function negotiateExport(inventory: NodeRecord[], request: ReturnType<typeof parseExportNegotiation>,
   settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, template?: ExportTemplatePolicy, groups?: SmartGroupsPolicy) {
   const { profile, strategy, accepted, rejected, source } = request;
-  const eligible = selectExportNodes(inventory, profile.format, template, groups)
-    .filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
+  const eligible = selectExportNodes(inventory, profile.format, settings, template, groups);
   if (eligible.length > 500) throw new PublicError('协商导出最多处理 500 个节点，请先使用模板筛选');
   const excluded: Array<{ id: string; codes: string[] }> = [];
   const compatible: NodeRecord[] = [];
@@ -283,8 +294,7 @@ export function negotiateExport(inventory: NodeRecord[], request: ReturnType<typ
 export function exportPreflight(inventory: NodeRecord[], query: ReturnType<typeof parseExportPreflight>,
   settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, template?: ExportTemplatePolicy, groups?: SmartGroupsPolicy) {
   const reports = query.formats.map(format => {
-    const selected = selectExportNodes(inventory, format, template, groups)
-      .filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
+    const selected = selectExportNodes(inventory, format, settings, template, groups);
     const page = selected.slice(query.offset, query.offset + query.limit);
     const { checks, issues } = inspectExportPage(page, format, settings, query.clientProfile);
     const nextOffset = query.offset + page.length < selected.length ? query.offset + page.length : null;

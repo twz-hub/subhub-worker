@@ -1,5 +1,6 @@
 import type { Context, Handler } from './types';
-import { buildConfig, configYAML, exportLinks, toSingboxConfig } from './exporter';
+import { renderExport, selectExportNodes } from './export-preflight';
+import type { SubscriptionTarget } from './subscription-distribution';
 import { countryLabel } from './parser';
 import { exportNodes, getSettings } from './store';
 import { fail, now, ok, PublicError, randomHex } from './util';
@@ -119,32 +120,24 @@ function nodeFilters(params: URLSearchParams) {
   return { q, country, status, sort, offset, limit, ids };
 }
 
-async function compatibility(ctx: Context, target: string) {
+async function compatibility(ctx: Context, target: SubscriptionTarget) {
   const load = async () => {
     const settings = await getSettings(ctx.env);
-    let nodes;
-    try { nodes = await exportNodes(ctx.env, USER_PORTAL_MAX_NODES); }
+    let inventory;
+    try { inventory = await exportNodes(ctx.env, USER_PORTAL_MAX_NODES); }
     catch (error) {
       if (!(error instanceof PublicError) || !['节点数量超过导出处理上限', '节点详情超过导出处理上限'].includes(error.message)) throw error;
       return { target, eligible: 0, exported: 0, skipped: 0, groups: 0, ready: false,
         checked_at: now(), issues: ['线路目录超过个人工作台处理上限，请联系管理员。'] };
     }
-    const eligible = nodes.filter(node => !node.disabled && (!settings.exclude_dead_in_sub || node.status !== 'dead')).length;
+    const nodes = selectExportNodes(inventory, target, settings, ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.());
+    const eligible = nodes.length;
     let exported = 0, groups = 0;
     const issues: string[] = [];
     try {
-      if (target === 'base64') {
-        const result = exportLinks(nodes, settings.exclude_dead_in_sub, true);
-        exported = result.proxy_count;
-      } else if (target === 'singbox') {
-        const result = toSingboxConfig(nodes, settings.exclude_dead_in_sub);
-        JSON.stringify(result.config);
-        exported = result.info.proxy_count; groups = result.info.group_count;
-      } else {
-        const result = buildConfig(nodes, settings.exclude_dead_in_sub, settings.clash_dns);
-        configYAML(result.config);
-        exported = result.info.proxy_count; groups = result.info.group_count;
-      }
+      const { info } = renderExport(nodes, target, settings, { clashDownload: target === 'clash' });
+      exported = info.proxy_count;
+      groups = info.group_count;
     } catch (error) {
       if (!(error instanceof PublicError)) throw error;
       issues.push('线路配置暂时无法生成，请联系管理员检查。');
@@ -194,7 +187,7 @@ export const userPortalRoutes: Record<string, Handler> = {
     let invalidParameter = false;
     ctx.url.searchParams.forEach((_value, key) => { if (key !== 'target' || ctx.url.searchParams.getAll(key).length !== 1) invalidParameter = true; });
     if (invalidParameter || !formats.has(target)) return fail('订阅格式无效');
-    return ok({ check: await compatibility(ctx, target) });
+    return ok({ check: await compatibility(ctx, target as SubscriptionTarget) });
   },
   'POST /api/my/subscription/rotate': async ctx => {
     const owner = await account(ctx, true);

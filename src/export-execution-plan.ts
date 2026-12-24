@@ -103,8 +103,7 @@ export async function buildExportExecutionPlan(inventory: NodeRecord[], request:
       typeof settings.exclude_dead_in_sub !== 'boolean' || typeof settings.clash_dns !== 'boolean') {
     throw new PublicError('导出执行计划范围无效');
   }
-  const selected = selectExportNodes(inventory, intent.format, template, groups)
-    .filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
+  const selected = selectExportNodes(inventory, intent.format, settings, template, groups);
   const snapshot = await sha256(JSON.stringify({ format: intent.format, selectedNodeIds: selected.map(node => node.id) }));
   if (intent.cursor !== null) {
     const cursor = parseCursor(intent.cursor);
@@ -162,8 +161,7 @@ export async function executeExportExecutionPlan(inventory: NodeRecord[], input:
   if (plan.outcome === 'blocked') throw new PublicError('导出执行计划包含不能安全序列化的节点');
   if (plan.outcome === 'review_required') throw new PublicError('导出执行计划需要确认有损字段');
 
-  const selected = selectExportNodes(inventory, plan.intent.format, template, groups)
-    .filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
+  const selected = selectExportNodes(inventory, plan.intent.format, settings, template, groups);
   const page = selected.slice(plan.offset, plan.offset + plan.intent.limit);
   const text = serializeExport(page, plan.intent.format, settings, { clashDownload: plan.intent.format === 'clash' });
   const bytes = textEncoder.encode(text).byteLength;

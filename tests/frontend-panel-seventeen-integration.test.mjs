@@ -6,14 +6,20 @@ import { runInNewContext } from 'node:vm';
 const read = file => readFileSync(new URL('../static/' + file, import.meta.url), 'utf8');
 const app = read('app.js'), html = read('index.html'), loader = read('panel-deferred-assets.js');
 
+function applyRoleSource() {
+  const start = app.indexOf('function applyRole() {');
+  const end = app.indexOf("\n$('#topLogout').addEventListener", start);
+  assert.ok(start >= 0 && end > start, 'expected applyRole section');
+  return app.slice(start, end);
+}
+
 test('share summary stays explicitly deferred and clears across authorization boundaries', () => {
   assert.match(loader, /sharePage:\s*\{ mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '[^']+', script: 'panel-share-page-v2', style: 'panel-share-page-v2' \}/);
   assert.match(html, /id="panelSharePageLoad"[^>]+aria-controls="panelSharePageMount"/);
   assert.doesNotMatch(html, /(?:src|href)="\/panel-share-page(?:-v2)?\.(?:js|css)"/);
   const logout = app.slice(app.indexOf('function showAuthMask('), app.indexOf('function setAuthPasswordVisible('));
-  const role = app.slice(app.indexOf('function applyRole('), app.indexOf('function renderMe('));
   assert.match(logout, /SubHubPanelSharePageV2\?\.clear\(\)/);
-  assert.match(role, /SubHubPanelSharePageV2\?\.clear\(\)/);
+  assert.match(applyRoleSource(), /SubHubPanelSharePageV2\?\.clear\(\)/);
 
   let registered, binding, mounted;
   const parent = { id: 'panelSharePageMount' };
@@ -64,9 +70,7 @@ test('quality explanation is produced from the pure scorer and escaped before HT
 });
 
 test('layout preset and shortcut recording remain local settings, without a new global recorder route', () => {
-  const roleStart = app.indexOf('function applyRole(');
-  const roleEnd = app.indexOf('function renderMe(', roleStart);
-  const role = app.slice(roleStart, roleEnd);
+  const role = applyRoleSource();
   assert.match(role, /SubHubPanelLayout\?\.mount\(\$\('#panelLayoutMount'\)\)/);
   assert.match(role, /SubHubPanelLayout\?\.clear\(\)/);
   assert.ok(html.includes('id="panelLayoutMount"'));

@@ -273,6 +273,46 @@ test('compatibility checks use the actual target converters and reveal counts wi
   assert.doesNotMatch(JSON.stringify([clash, singbox, base64]), /PRIVATE_|uk-|server|password|outbounds|proxies/);
 });
 
+test('personal checks match template-filtered downloads and smart groups without disclosing policies', async context => {
+  const { db, env, json, context: request } = fixture(context, true);
+  db.approve();
+  db.node('first', 'First');
+  db.node('second', 'Second');
+  db.node('third', 'Third', { country: 'JP' });
+  db.sqlite.exec("UPDATE nodes SET node_group=''");
+  env.CLOUD!.exportTemplate = () => ({ version: 1, enabled: true, target: 'base64', includeCountries: ['DE'],
+    includeProtocols: [], namePrefix: 'PRIVATE_PREFIX' });
+  env.CLOUD!.smartGroups = () => ({ version: 1, enabled: true, dimension: 'country' });
+  const base64 = (await json('GET /api/my/subscription/check', '?target=base64')).check;
+  const download = await subscriptionResponse(request('/sub/' + token + '?target=base64'));
+  assert.equal(download.status, 200);
+  assert.equal(await download.text(), '');
+  assert.equal(base64.eligible, 0);
+  assert.equal(base64.exported, 0);
+  assert.equal(base64.ready, false);
+  const singbox = (await json('GET /api/my/subscription/check', '?target=singbox')).check;
+  const config = await (await subscriptionResponse(request('/sub/' + token + '?target=singbox'))).json() as any;
+  assert.equal(singbox.exported, 3);
+  assert.equal(singbox.groups, config.outbounds.filter((item: any) => ['selector', 'urltest'].includes(item.type)).length);
+  assert.doesNotMatch(JSON.stringify([base64, singbox]), /PRIVATE_|includeCountries|server|password/);
+});
+
+test('a malformed TLS flag does not block a usable personal Clash download', async context => {
+  const { db, json, context: request } = fixture(context);
+  db.approve();
+  db.node('valid', 'Valid');
+  db.node('invalid', 'Invalid', { detail: { tls: 'false' } });
+  const check = (await json('GET /api/my/subscription/check', '?target=clash')).check;
+  const download = await subscriptionResponse(request('/sub/' + token + '?target=clash'));
+  assert.equal(download.status, 200);
+  const text = await download.text();
+  assert.match(text, /name: Valid/);
+  assert.doesNotMatch(text, /name: Invalid/);
+  assert.equal(check.ready, true);
+  assert.equal(check.exported, 1);
+  assert.equal(check.skipped, 1);
+});
+
 test('compatibility reports an explicit bounded result when inventory exceeds the workspace limit', async t => {
   const { db, call } = fixture(t); db.approve();
   const insert = db.sqlite.prepare(`INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,status,created)

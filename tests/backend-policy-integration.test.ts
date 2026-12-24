@@ -3063,6 +3063,37 @@ test('export template changes invalidate format cache and rollback survives rest
   assert.equal(view.changes(), before);
 });
 
+test('cached previews follow each download template and smart group without filtering unrelated formats', async context => {
+  const view = fixture(context);
+  const preview = async (target: string) => {
+    const response = await view.call('/api/preview?target=' + target, 'admin');
+    assert.equal(response.status, 200);
+    return await response.json() as any;
+  };
+  assert.equal((await preview('clash')).info.proxy_count, 2);
+  assert.equal((await view.call('/api/distribution/groups', 'admin', {
+    policy: { version: 1, enabled: true, dimension: 'country' },
+  })).status, 200);
+  for (const target of ['clash', 'singbox', 'base64']) {
+    const policy = { version: 1, enabled: true, target, includeCountries: ['JP'], includeProtocols: [], namePrefix: '' };
+    assert.equal((await view.call('/api/distribution/template', 'admin', { policy })).status, 200);
+    const clash = await preview('clash'), singbox = await preview('singbox'), base64 = await preview('base64');
+    const yaml = parse(await (await view.call('/api/export/yaml', 'admin')).text());
+    const json = await (await view.call('/api/export/singbox', 'admin')).json() as any;
+    const encoded = await (await view.call('/api/export/links?format=base64', 'admin')).text();
+    assert.equal(clash.info.proxy_count, yaml.proxies.length);
+    assert.deepEqual(clash.groups.map((group: any) => group.name), yaml['proxy-groups'].map((group: any) => group.name));
+    assert.equal(singbox.info.proxy_count, json.outbounds.filter((item: any) => item.type === 'trojan').length);
+    assert.deepEqual(singbox.groups.map((group: any) => group.name), json.outbounds
+      .filter((item: any) => ['selector', 'urltest'].includes(item.type)).map((item: any) => item.tag));
+    assert.equal(base64.info.proxy_count, Buffer.from(encoded, 'base64').toString('utf8').split('\n').filter(Boolean).length);
+    for (const report of [clash, singbox, base64]) {
+      assert.equal(report.info.proxy_count, report.target === target ? 1 : 2);
+      assert.equal(report.info.excluded_count, report.target === target ? 1 : 0);
+    }
+  }
+});
+
 test('configuration rollback and its audit commit together and recover after storage failure', async context => {
   const view = fixture(context);
   const policy = { version: 1, enabled: true, target: 'clash', includeCountries: ['US'], includeProtocols: [], namePrefix: 'Changed · ' };

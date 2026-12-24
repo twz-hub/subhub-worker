@@ -72,8 +72,10 @@ test('v1 and legacy coordinator aliases share admission, recovery and prequeue s
   const beforeOversize = JSON.stringify(stored.get('api-rate-limits'));
   const oversize = await request('/api/v1/me/sessions/revoke', { id: 'x'.repeat(9000) });
   assert.equal(oversize.status, 413);
+  assert.equal(oversize.headers.get('X-Subhub-API-Version'), '1');
   assert.equal(JSON.stringify(stored.get('api-rate-limits')), beforeOversize);
   assert.equal((await request('/api/v2/retention')).status, 404);
+  assert.equal((await request('/api/v1/v1/me/sessions')).status, 404);
   assert.equal((await request('/api/v1/me%2Fsessions')).status, 404);
   assert.equal(changes(), baseline);
 });

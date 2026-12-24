@@ -200,6 +200,41 @@ test('format export can opt into lossless credential-complete nodes only', async
   await assert.rejects(apiRoutes['GET /api/export/yaml'](context('/api/export/yaml?readyOnly=0')), /无损导出筛选参数无效/);
 });
 
+test('ready-only exports diagnose only active nodes and refresh bodies and exclusions after health changes', async context => {
+  const db = new MemoryD1();
+  context.after(() => db.close());
+  db.excludeDead();
+  const detail = { type: 'trojan', server: 'valid.example.invalid', port: 443, password: 'synthetic-password' };
+  db.addNode('kept', detail);
+  db.addNode('removed', { ...detail, server: 'removed.example.invalid' });
+  db.addNode('unsupported', { ...detail, tls: 'false' });
+  const cache = new ApplicationCache();
+  const env = { DB: db, CLOUD: { memo: cache.memo.bind(cache) } } as unknown as Env;
+  const download = async (path: string) => {
+    const url = new URL(path, 'https://exports.example.invalid');
+    url.searchParams.set('readyOnly', '1');
+    const response = await apiRoutes['GET ' + url.pathname]({ env, url, request: new Request(url), data: {} } as Context);
+    const text = await response.text();
+    return { body: url.searchParams.has('format') ? Buffer.from(text, 'base64').toString('utf8') : text,
+      etag: response.headers.get('ETag'), excluded: JSON.parse(response.headers.get('X-Subhub-Export-Excluded')!) };
+  };
+  const paths = ['/api/export/yaml', '/api/export/singbox', '/api/export/links', '/api/export/links?format=base64'];
+  const before = await Promise.all(paths.map(download));
+  db.setHealth('removed', 'dead');
+  db.setHealth('unsupported', 'alive', 1);
+  assert.deepEqual(await Promise.all(paths.map(download)), before);
+  invalidateHealthViews(cache);
+  for (const [index, path] of paths.entries()) {
+    const updated = await download(path);
+    assert.match(before[index].body, /removed\.example\.invalid/);
+    assert.match(updated.body, /valid\.example\.invalid/);
+    assert.doesNotMatch(updated.body, /removed\.example\.invalid/);
+    assert.notEqual(updated.etag, before[index].etag);
+    assert.deepEqual(before[index].excluded, { partial: 0, unsupported: 1, missingCredentials: 0 });
+    assert.deepEqual(updated.excluded, { partial: 0, unsupported: 0, missingCredentials: 0 });
+  }
+});
+
 for (const firstTarget of ['clash', 'base64']) {
   test(`Base64 preview survives grouped export limits when ${firstTarget} is requested first`, async t => {
     const db = new MemoryD1();
