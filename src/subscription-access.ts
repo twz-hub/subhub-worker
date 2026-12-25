@@ -1,7 +1,8 @@
 import type { Context, Handler } from './types';
 import { fail, now, ok, PublicError, randomHex, sha256, textEncoder } from './util';
 import { parseSubscriptionAccessHistoryQuery, querySubscriptionAccessLedger, readSubscriptionAccessLedger,
-  serializeSubscriptionAccessHistory, SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID, subscriptionAccessLedgerGuardIsValid, subscriptionAccessLedgerGuardStatement,
+  serializeSubscriptionAccessHistory, SUBSCRIPTION_ACCESS_LEDGER_LIMITS, SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID,
+  subscriptionAccessLedgerGuardIsValid, subscriptionAccessLedgerGuardStatement,
   subscriptionAccessLedgerInsertStatement, subscriptionAccessLedgerPruneStatement,
   subscriptionAccessLedgerReturnedRow, SubscriptionAccessHistoryCursorError } from './subscription-access-ledger';
 
@@ -143,8 +144,8 @@ export const subscriptionAccessRoutes: Record<string, Handler> = {
     const results = await ctx.env.DB.batch([
       ctx.env.DB.prepare(`SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='user_subscription_access_events'),0) AS sequence,
         (SELECT COUNT(*) FROM user_subscription_access_events) AS retainedCount`),
-      ctx.env.DB.prepare(`SELECT revision,user_id,event_code,previous_status,status,actor_id,actor_role,occurred_at
-        FROM user_subscription_access_events ORDER BY revision LIMIT 4097`),
+      ctx.env.DB.prepare(`SELECT revision,schema_version,user_id,event_code,previous_status,status,actor_id,actor_role,occurred_at
+        FROM user_subscription_access_events ORDER BY revision LIMIT ${SUBSCRIPTION_ACCESS_LEDGER_LIMITS.entries + 1}`),
     ]);
     const metaRows = (results[0] as { results?: unknown[] })?.results;
     const rows = (results[1] as { results?: unknown[] })?.results;

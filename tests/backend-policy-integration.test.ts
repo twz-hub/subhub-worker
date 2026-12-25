@@ -2243,6 +2243,45 @@ test('source governance exposes quality-based suspension and merges duplicate fe
   assert.ok((view.stored.get('audit-log') as any).entries.some((entry: any) => entry.action === 'POST /api/subs/governance' && entry.status === 200));
 });
 
+test('duplicate source confirmation stays within the request limit and binds large membership snapshots', async context => {
+  const view = fixture(context);
+  const nodeIds = Array.from({ length: 100 }, (_, index) => `member-${String(index).padStart(3, '0')}-${'x'.repeat(110)}`);
+  for (const [index, nodeId] of nodeIds.entries()) {
+    const fingerprintPart = index.toString(16).padStart(2, '0');
+    view.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,created) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(nodeId, nodeId, '{}', 'trojan', 'local', 443, fingerprintPart.repeat(32), 'US', '2026-12-01');
+  }
+  const keepIds = nodeIds.slice(0, 75);
+  const removeIds = nodeIds.slice(25);
+  const keepSnapshot = JSON.stringify(keepIds);
+  const removeSnapshot = JSON.stringify(removeIds);
+  view.sqlite.prepare('UPDATE subscriptions SET url=?,node_ids=? WHERE id=?')
+    .run('https://feed.example.invalid/shared', keepSnapshot, 'source-a');
+  view.sqlite.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run('source-b', 'duplicate', 'https://feed.example.invalid/shared#duplicate', removeSnapshot, '2026-12-02');
+  view.sqlite.prepare('UPDATE nodes SET source=? WHERE id IN (SELECT value FROM json_each(?))')
+    .run('sub:source-b', removeSnapshot);
+
+  const planResponse = await view.call('/api/subs/governance', 'admin', { action: 'plan', keepId: 'source-a', removeId: 'source-b' });
+  assert.equal(planResponse.status, 200);
+  const stalePlan = await planResponse.json() as any;
+  view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?')
+    .run(JSON.stringify([...removeIds.slice(1), nodeIds[0]]), 'source-b');
+  assert.equal((await view.call('/api/subs/governance', 'admin', {
+    action: 'apply', confirmed: true, planToken: stalePlan.planToken,
+  })).status, 400);
+
+  view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run(removeSnapshot, 'source-b');
+  const currentPlanResponse = await view.call('/api/subs/governance', 'admin', { action: 'plan', keepId: 'source-a', removeId: 'source-b' });
+  assert.equal(currentPlanResponse.status, 200);
+  const currentPlan = await currentPlanResponse.json() as any;
+  const applied = await view.call('/api/subs/governance', 'admin', {
+    action: 'apply', confirmed: true, planToken: currentPlan.planToken,
+  });
+  assert.equal(applied.status, 200);
+  assert.equal(JSON.parse(view.sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids as string).length, 100);
+});
+
 test('SLA and stored restore previews authenticate and reject invalid input before reading business data', async context => {
   const view = fixture(context), before = view.changes();
   for (const prefix of ['/api', '/api/v1']) {

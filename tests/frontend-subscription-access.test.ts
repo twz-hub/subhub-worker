@@ -35,8 +35,9 @@ function fixture(admin = false) {
   const window = {} as any;
   runInNewContext(moduleSource, { window, location: { origin }, URLSearchParams, AbortController });
   const access = window.SubHubSubscriptionAccess;
-  let prompt: string | null = '';
+  let prompt: string | null | Promise<string | null> = '';
   let confirmation: boolean | Promise<boolean> = true;
+  let downloadResult: boolean | undefined = true;
   access.bind({
     $: element, getSession: () => ({ ...session }), esc: escapeHtml,
     api: (path: string) => new Promise((resolve, reject) => calls.push({ path, resolve, reject })),
@@ -47,13 +48,14 @@ function fixture(admin = false) {
     confirmModal: async () => confirmation,
     copyText: async (text: string) => { copies.push(text); return true; },
     downloadFile: async (url: string, format: string, owner: any) => {
-      downloads.push({ url, format, owner }); return true;
+      downloads.push({ url, format, owner }); return downloadResult;
     },
   });
   return {
     access, element, session, calls, messages, copies, downloads,
-    setPrompt: (value: string | null) => { prompt = value; },
+    setPrompt: (value: typeof prompt) => { prompt = value; },
     setConfirmation: (value: boolean | Promise<boolean>) => { confirmation = value; },
+    setDownloadResult: (value: boolean | undefined) => { downloadResult = value; },
     expire() { session.epoch++; session.authenticated = false; access.clear(); },
     event: (selector: string, event = 'click', payload = {}) => element(selector).listeners[event](payload),
     respond(status: string, extra = {}) { calls.at(-1)!.resolve({ subscription: { status, ...extra } }); },
@@ -167,6 +169,39 @@ test('tool bridge downloads only approved formats and links of the active sessio
   assert.equal(view.downloads[0].owner.current(), false);
   assert.equal(view.access.getUrl('clash'), '');
   assert.equal(await view.access.copy('clash'), false);
+});
+
+test('personal download reports an unavailable download module and permits retry', async () => {
+  const view = fixture();
+  const loading = view.access.loadMine();
+  view.respond('approved', { token });
+  await loading;
+  const click = () => view.event('#btnDownloadMySubscription', 'click', { preventDefault() {} });
+  for (const result of [false, undefined]) {
+    view.setDownloadResult(result);
+    assert.equal(await click(), false);
+    assert.match(view.messages.pop() || '', /下载失败.*重试/);
+  }
+  view.setDownloadResult(true);
+  assert.equal(await click(), true);
+  assert.match(view.messages.pop() || '', /已开始下载/);
+  assert.equal(view.messages.length, 0);
+});
+
+test('aborted and expired downloads do not report missing-module failures', async () => {
+  const view = fixture();
+  const loading = view.access.loadMine();
+  view.respond('approved', { token });
+  await loading;
+  view.setDownloadResult(false);
+  const aborted = view.access.download();
+  view.downloads[0].owner.controller.abort();
+  assert.equal(await aborted, false);
+  const expired = view.access.download();
+  view.expire();
+  assert.equal(await expired, false);
+  assert.equal(view.downloads.length, 2);
+  assert.equal(view.messages.length, 0);
 });
 
 test('personal links use the public origin and selected format for copy and download', async () => {
@@ -284,6 +319,34 @@ test('admin request list escapes notes and supports approval and disable with re
     assert.equal(view.element('#btnRefreshSubscriptionRequests').disabled, false);
   }
 });
+
+for (const timing of ['before review', 'during confirmation']) {
+  test(`an admin list refresh ${timing} prevents reviewing a replaced request`, async () => {
+    const view = fixture(true);
+    const item = { user_id: 'u1', username: 'alice', status: 'pending', request_note: 'first' };
+    const loading = view.access.loadRequests();
+    view.calls[0].resolve({ requests: [item] });
+    await loading;
+    let confirm!: (note: string) => void;
+    view.setPrompt(new Promise<string>(resolve => { confirm = resolve; }));
+    const review = () => view.event('#subscriptionRequestList', 'click', {
+      target: { closest: () => ({ dataset: { reviewUser: item.user_id, reviewAction: 'approve' } }) },
+    });
+    const first = timing === 'during confirmation' ? review() : null;
+    const refresh = view.access.loadRequests();
+    const reviewing = first || review();
+    if (timing === 'before review') assert.match(view.messages.at(-1) || '', /重试/);
+    view.calls[1].resolve({ requests: [{ ...item, request_note: 'replacement' }] });
+    await refresh;
+    confirm('');
+    await flush();
+    assert.equal(view.calls.length, 2);
+    await reviewing;
+    assert.match(view.element('#subscriptionRequestList').innerHTML, /replacement/);
+    assert.equal(view.element('#btnRefreshSubscriptionRequests').disabled, false);
+    assert.match(view.messages.at(-1) || '', /重试/);
+  });
+}
 
 test('user cannot request administrator data and stale admin lists cannot repopulate after logout', async () => {
   const user = fixture();

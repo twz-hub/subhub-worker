@@ -320,6 +320,10 @@
     renderFavoriteCounts();
   }
 
+  function resetCountryOptions() {
+    controls.nodes.country.replaceChildren(); option(controls.nodes.country, '', '全部地区');
+  }
+
   function clear() {
     sequence++; clearTimeout(searchTimer); searchTimer = null;
     active.overview = active.nodes = active.tools = null;
@@ -339,7 +343,7 @@
     for (const value of [controls.home.refresh, controls.account.refresh, controls.nodes.refresh, controls.tools.refresh]) value.disabled = false;
     controls.tools.target.value = 'clash';
     controls.tools.description.textContent = '';
-    controls.nodes.country.replaceChildren(); option(controls.nodes.country, '', '全部地区');
+    resetCountryOptions();
     syncFilters(); updateNodeControls(); updateToolControls();
     controls.account.clear.disabled = false;
   }
@@ -396,6 +400,8 @@
   function invalidatePublished(keepOverview = false) {
     nodeRows = []; nodeData = null; nodeAt = 0; report = null; toolBusy = null;
     active.nodes = active.tools = null;
+    query.country = ''; query.offset = 0;
+    resetCountryOptions(); syncFilters();
     controls.nodes.list.replaceChildren(); controls.nodes.count.textContent = '';
     controls.home.inventory.hidden = true;
     controls.home.countryList.replaceChildren(); controls.home.health.replaceChildren();
@@ -540,7 +546,7 @@
     nodeData = response;
     nodeRows = rows(response.nodes).slice(0, query.limit);
     const countries = rows(record(response.summary).countries);
-    controls.nodes.country.replaceChildren(); option(controls.nodes.country, '', '全部地区');
+    resetCountryOptions();
     for (const country of countries) option(controls.nodes.country, text(country.country, 16), region(country.country) + ' (' + count(country.count) + ')');
     if (query.country && !countries.some(country => country.country === query.country)) option(controls.nodes.country, query.country, region(query.country));
     syncFilters(); renderNodeRows();

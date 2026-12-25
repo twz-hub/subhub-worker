@@ -103,7 +103,7 @@ export function forgetSourceGovernance(input: SourceGovernanceState, sourceId: s
 export const SOURCE_GOVERNANCE_LIMITS = Object.freeze({ sources: SOURCE_LIMIT, failureLimit: FAILURE_LIMIT,
   suspensionMs: FAILURE_SUSPENSION_MS });
 
-interface DuplicateSourcePlan { version: 1; expiresAt: number; keepId: string; removeId: string; beforeKeep: string; beforeRemove: string; afterKeep: string }
+export interface DuplicateSourcePlan { version: 1; expiresAt: number; keepId: string; removeId: string; keepSnapshotHash: string; removeSnapshotHash: string }
 
 function encode(value: Uint8Array) {
   let binary = '';
@@ -151,31 +151,59 @@ function parseIds(raw: string): string[] {
   } catch { return []; }
 }
 
+function parseMembershipSnapshot(raw: unknown): string[] | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!Array.isArray(value) || value.length > 5000 || value.some(id => typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id)) ||
+        new Set(value).size !== value.length) return null;
+    return value;
+  } catch { return null; }
+}
+
+async function hashMembershipSnapshot(value: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
+  return [...digest].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export async function sealDuplicateSourcePlan(keep: { id: string; node_ids: string }, remove: { id: string; node_ids: string }, secret: string, nowMs = Date.now()) {
   if (!secret || secret.length < 32 || !validId(keep.id) || !validId(remove.id) || keep.id === remove.id) throw new PublicError('重复来源计划无效');
-  const beforeKeepIds = parseIds(keep.node_ids), beforeRemoveIds = parseIds(remove.node_ids);
-  if (beforeKeepIds.length === 0 && keep.node_ids !== '[]' || beforeRemoveIds.length === 0 && remove.node_ids !== '[]') {
+  const beforeKeepIds = parseMembershipSnapshot(keep.node_ids), beforeRemoveIds = parseMembershipSnapshot(remove.node_ids);
+  if (!beforeKeepIds || !beforeRemoveIds) {
     throw new PublicError('来源节点引用损坏或超限');
   }
-  const afterKeep = JSON.stringify([...new Set([...beforeKeepIds, ...beforeRemoveIds])]);
+  if (new Set([...beforeKeepIds, ...beforeRemoveIds]).size > 5000) throw new PublicError('合并后节点引用超过限制');
   const plan: DuplicateSourcePlan = { version: 1, expiresAt: nowMs + 5 * 60_000, keepId: keep.id, removeId: remove.id,
-    beforeKeep: keep.node_ids, beforeRemove: remove.node_ids, afterKeep };
+    keepSnapshotHash: await hashMembershipSnapshot(keep.node_ids), removeSnapshotHash: await hashMembershipSnapshot(remove.node_ids) };
   const body = encode(new TextEncoder().encode(JSON.stringify(plan)));
   return body + '.' + await signPlan(secret, body);
 }
 
 export async function readDuplicateSourcePlan(token: unknown, secret: string, nowMs = Date.now()): Promise<DuplicateSourcePlan> {
-  if (typeof token !== 'string' || token.length > 100_000 || !secret || secret.length < 32) throw new PublicError('重复来源计划无效');
+  if (typeof token !== 'string' || token.length > 4096 || !secret || secret.length < 32) throw new PublicError('重复来源计划无效');
   const [body, signature, extra] = token.split('.');
   if (!body || !signature || extra || !await safeSignature(await signPlan(secret, body), signature)) throw new PublicError('重复来源计划签名无效');
   let plan: DuplicateSourcePlan;
   try { plan = JSON.parse(new TextDecoder().decode(decode(body))) as DuplicateSourcePlan; }
   catch { throw new PublicError('重复来源计划无效'); }
   if (plan.version !== 1 || !validTimestamp(plan.expiresAt) || plan.expiresAt <= nowMs || !validId(plan.keepId) || !validId(plan.removeId) ||
-      plan.keepId === plan.removeId || typeof plan.beforeKeep !== 'string' || typeof plan.beforeRemove !== 'string' ||
-      typeof plan.afterKeep !== 'string' || parseIds(plan.beforeKeep).length + parseIds(plan.beforeRemove).length > 10_000 ||
-      !Array.isArray(JSON.parse(plan.afterKeep)) || JSON.parse(plan.afterKeep).length > 10_000) throw new PublicError('重复来源计划过期或无效');
+      plan.keepId === plan.removeId || !/^[a-f0-9]{64}$/.test(plan.keepSnapshotHash) || !/^[a-f0-9]{64}$/.test(plan.removeSnapshotHash)) {
+    throw new PublicError('重复来源计划过期或无效');
+  }
   return plan;
+}
+
+export async function resolveDuplicateSourcePlan(plan: DuplicateSourcePlan, keep: { id: string; node_ids: string }, remove: { id: string; node_ids: string }) {
+  if (keep.id !== plan.keepId || remove.id !== plan.removeId) throw new PublicError('订阅来源已变化，请重新生成合并计划');
+  const beforeKeepIds = parseMembershipSnapshot(keep.node_ids), beforeRemoveIds = parseMembershipSnapshot(remove.node_ids);
+  if (!beforeKeepIds || !beforeRemoveIds) throw new PublicError('来源节点引用损坏或超限');
+  if (await hashMembershipSnapshot(keep.node_ids) !== plan.keepSnapshotHash ||
+      await hashMembershipSnapshot(remove.node_ids) !== plan.removeSnapshotHash) {
+    throw new PublicError('订阅来源已变化，请重新生成合并计划');
+  }
+  const mergedIds = [...new Set([...beforeKeepIds, ...beforeRemoveIds])];
+  if (mergedIds.length > 5000) throw new PublicError('合并后节点引用超过限制');
+  return { beforeKeep: keep.node_ids, beforeRemove: remove.node_ids, afterKeep: JSON.stringify(mergedIds) };
 }
 
 async function safeSignature(a: string, b: string) {

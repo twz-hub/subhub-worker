@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { duplicateSourcePairs, normalizeSourceGovernance, readDuplicateSourcePlan, recordSourceGovernance,
-  sealDuplicateSourcePlan, sourceGovernanceProfile } from '../src/source-governance';
+  resolveDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from '../src/source-governance';
 
 const secret = 'synthetic-source-governance-secret-at-least-32-characters';
 
@@ -44,11 +44,34 @@ test('duplicate source suggestions are bounded, canonicalized and require a sign
   const plan = await readDuplicateSourcePlan(token, secret, 1_800_000_000_001);
   assert.equal(plan.keepId, 'source-a');
   assert.equal(plan.removeId, 'source-b');
-  assert.equal(plan.afterKeep, '["node-a","node-b"]');
+  assert.deepEqual(await resolveDuplicateSourcePlan(plan, rows[0], rows[1]), {
+    beforeKeep: rows[0].node_ids,
+    beforeRemove: rows[1].node_ids,
+    afterKeep: '["node-a","node-b"]',
+  });
+  await assert.rejects(resolveDuplicateSourcePlan(plan, rows[0], { ...rows[1], node_ids: '[]' }), /来源已变化/);
   await assert.rejects(readDuplicateSourcePlan(token, 'wrong-secret-that-is-long-enough-to-pass-validation', 1_800_000_000_001),
     /重复来源计划签名无效/);
   await assert.rejects(readDuplicateSourcePlan(token, secret, plan.expiresAt), /重复来源计划过期或无效/);
   await assert.rejects(readDuplicateSourcePlan(token.split('.')[0] + '.%', secret, 1_800_000_000_001), /签名无效/);
+});
+
+test('duplicate source plans stay small for large snapshots and reject oversized merged membership', async () => {
+  const largeIds = Array.from({ length: 100 }, (_, index) => `member-${String(index).padStart(3, '0')}-${'x'.repeat(110)}`);
+  const keepIds = largeIds.slice(0, 75);
+  const removeIds = largeIds.slice(25);
+  const keep = { id: 'source-a', name: 'Primary', url: 'https://feed.example.invalid/sub', node_ids: JSON.stringify(keepIds) };
+  const remove = { id: 'source-b', name: 'Duplicate', url: 'https://feed.example.invalid/sub', node_ids: JSON.stringify(removeIds) };
+  const token = await sealDuplicateSourcePlan(keep, remove, secret);
+  assert.ok(Buffer.byteLength(token) < 8 * 1024);
+  const plan = await readDuplicateSourcePlan(token, secret);
+  const resolved = await resolveDuplicateSourcePlan(plan, keep, remove);
+  assert.equal(JSON.parse(resolved.afterKeep).length, 100);
+
+  const disjointIds = Array.from({ length: 5002 }, (_, index) => `limit-${String(index).padStart(4, '0')}`);
+  const disjointKeep = { ...keep, node_ids: JSON.stringify(disjointIds.slice(0, 2501)) };
+  const disjointRemove = { ...remove, node_ids: JSON.stringify(disjointIds.slice(2501)) };
+  await assert.rejects(sealDuplicateSourcePlan(disjointKeep, disjointRemove, secret), /合并后节点引用超过限制/);
 });
 
 test('source governance ignores outcomes that arrive after the clock moved backwards', () => {

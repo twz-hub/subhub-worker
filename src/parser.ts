@@ -358,7 +358,9 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
       if (['net', 'path', 'host', 'alpn', 'sni', 'scy', 'type'].some(field => j[field] != null && typeof j[field] !== 'string') ||
           typeof j.type === 'string' && j.type !== '' && j.type.toLowerCase() !== 'none') return null;
-      if (j.tls != null && typeof j.tls !== 'string' && typeof j.tls !== 'boolean' && j.tls !== 0 && j.tls !== 1) return null;
+      const tls = typeof j.tls === 'string' ? j.tls.toLowerCase() : j.tls;
+      const tlsEnabled = ['tls', 'true', '1', true, 1].includes(tls);
+      if (!tlsEnabled && tls != null && !['', 'none', 'false', '0', false, 0].includes(tls)) return null;
       if (j.port != null && !['number', 'string'].includes(typeof j.port)) return null;
       if (typeof j.id !== 'string' || !j.id) return null;
       if (j.aid !== undefined) {
@@ -369,7 +371,7 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       const numericPort = normalizeSubscriptionPort(j.port ?? 443);
       if (numericPort === null) return null;
       const d: Record<string, any> = { type: 'vmess', server: j.add, port: numericPort, uuid: j.id, alterId: j.aid === undefined ? 0 : j.aid, cipher: j.scy || 'auto', udp: true };
-      if (['tls', 'true', true, 1].includes(j.tls)) d.tls = true;
+      if (tlsEnabled) d.tls = true;
       if (j.sni || (j.sni == null && d.tls && j.host)) d.servername = j.sni || j.host;
       if (j.net && str(j.net).toLowerCase() !== 'tcp') netOptions(new URLSearchParams({ type: str(j.net), path: j.path || '/', host: j.host || '', serviceName: j.path || '' }), d);
       if (j.alpn) d.alpn = str(j.alpn).split(',');

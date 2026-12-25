@@ -415,6 +415,27 @@ test('permission denial clears published metadata and check results across works
   assert.equal(f.element('userToolCopy').disabled, true);
   assert.doesNotMatch(f.element('userToolResult').textContent, /42/);
   assert.equal(f.element('userNodeList').children.length, 0);
+  assert.equal(f.element('userNodeCountry').textContent, '全部地区');
+});
+
+test('revocation in the overview removes published regions and resets the next line query', async () => {
+  const view = fixture();
+  let loading = view.workspace.load('my-nodes'); view.respond(nodes()); await loading;
+  const country = view.element('userNodeCountry');
+  assert.equal(country.children.length, 3);
+  country.value = 'JP';
+  loading = country.fire('change'); view.respond(nodes()); await loading;
+  loading = view.element('userNodeNext').fire(); view.respond(nodes()); await loading;
+  assert.match(view.calls.at(-1).path, /country=JP/);
+  assert.match(view.calls.at(-1).path, /offset=20/);
+  loading = view.workspace.load('my-home'); view.respond(overview('disabled')); await loading;
+  assert.equal(country.value, '');
+  assert.equal(country.textContent, '全部地区');
+  loading = view.workspace.load('my-nodes');
+  assert.doesNotMatch(view.calls.at(-1).path, /country=/);
+  assert.match(view.calls.at(-1).path, /offset=0/);
+  view.respond(nodes()); await loading;
+  assert.equal(country.children.length, 3);
 });
 
 test('line load failures remove old rows and permit retry', async () => {
