@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { subscriptionTarget } from '../src/subscription-distribution.ts';
 
 const source = readFileSync(new URL('../static/sub-links-ux.js', import.meta.url), 'utf8');
 
@@ -41,9 +42,11 @@ function fixture() {
 test('multi-format URLs follow existing subscription contract and reject unsafe origins', () => {
   const { api } = fixture();
   const urls = api.buildUrls('https://panel.invalid', 'abc+123');
-  assert.equal(urls.clash, 'https://panel.invalid/sub/abc%2B123');
-  assert.equal(urls.singbox, urls.clash + '?target=singbox');
-  assert.equal(urls.base64, urls.clash + '?target=base64');
+  const browser = 'Mozilla/5.0 (X11; Linux x86_64; rv:137.0) Gecko/20100101 Firefox/137.0';
+  for (const target of ['clash', 'singbox', 'base64']) {
+    assert.equal(subscriptionTarget(new URL(urls[target]), browser), target);
+    assert.equal(urls[target], 'https://panel.invalid/sub/abc%2B123?target=' + target);
+  }
   for (const origin of ['javascript:alert(1)', 'https://user:pass@panel.invalid', 'https://panel.invalid/path', 'https://panel.invalid/?secret=1']) {
     assert.equal(api.buildUrls(origin, 'token'), null);
   }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { subscriptionTarget } from '../src/subscription-distribution.ts';
 
 const moduleSource = readFileSync(new URL('../static/subscription-access.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
@@ -99,7 +100,7 @@ test('link rotation requires confirmation, compares the current token and replac
   assert.equal(view.calls.length, 2);
   view.calls.at(-1)!.resolve({ token: 'uk-' + 'a'.repeat(48), updated: 'after' });
   await rotation;
-  assert.match(view.element('#mySubscriptionUrl').value, /uk-a{48}$/);
+  assert.match(new URL(view.element('#mySubscriptionUrl').value).pathname, /uk-a{48}$/);
   assert.equal(view.element('#mySubscriptionUpdated').textContent, 'after');
   assert.equal(view.element('#btnRotateMySubscription').disabled, false);
   assert.equal(view.element('#btnCopyMySubscription').disabled, false);
@@ -119,7 +120,35 @@ test('pending rotation confirmation cannot mutate after an account change', asyn
   await rotation;
   assert.equal(view.calls.length, 1);
   assert.equal(view.element('#mySubscriptionUrl').value, '');
+  assert.deepEqual(view.messages, []);
 });
+
+for (const timing of ['before rotation', 'during confirmation']) {
+  test(`a subscription refresh ${timing} explains why rotation needs a retry`, async () => {
+    const view = fixture();
+    const loading = view.access.loadMine();
+    view.respond('approved', { token });
+    await loading;
+    let confirm!: (value: boolean) => void;
+    view.setConfirmation(new Promise(resolve => { confirm = resolve; }));
+    const rotate = () => view.event('#btnRotateMySubscription');
+    const first = timing === 'during confirmation' ? rotate() : null;
+    const refresh = view.access.loadMine();
+    const rotation = first || rotate();
+    if (timing === 'before rotation') confirm(true);
+    await flush();
+    assert.equal(view.calls.length, 2);
+    view.respond('approved', { token });
+    await refresh;
+    if (timing === 'during confirmation') confirm(true);
+    await flush();
+    assert.equal(view.calls.length, 2);
+    await rotation;
+    assert.match(view.messages.at(-1) || '', /刷新.*重试/);
+    assert.equal(view.element('#btnRotateMySubscription').disabled, false);
+    assert.equal(view.element('#btnRefreshMySubscription').disabled, false);
+  });
+}
 
 test('failed or stale rotation clears uncertain links and preserves a newer session', async () => {
   const view = fixture();
@@ -146,7 +175,7 @@ test('failed or stale rotation clears uncertain links and preserves a newer sess
   await newer;
   pending.resolve({ token: 'old-session', updated: 'old' });
   await oldRotation;
-  assert.match(view.element('#mySubscriptionUrl').value, /new-session$/);
+  assert.match(new URL(view.element('#mySubscriptionUrl').value).pathname, /new-session$/);
   assert.equal(view.element('#btnRotateMySubscription').disabled, false);
 });
 
@@ -209,11 +238,17 @@ test('personal links use the public origin and selected format for copy and down
   const loading = view.access.loadMine();
   view.respond('approved', { token });
   await loading;
-  for (const [target, suffix] of [['clash', ''], ['singbox', '?target=singbox'], ['base64', '?target=base64']]) {
+  const browser = 'Mozilla/5.0 (X11; Linux x86_64; rv:137.0) Gecko/20100101 Firefox/137.0';
+  for (const target of ['clash', 'singbox', 'base64']) {
     view.event('#mySubscriptionTarget', 'change', { target: { value: target } });
-    const url = origin + '/sub/' + encodeURIComponent(token) + suffix;
+    await view.event('#btnDownloadMySubscription', 'click', { preventDefault() {} });
+    const download = view.downloads.at(-1);
+    assert.equal(subscriptionTarget(new URL(download.url), browser), target);
+    assert.equal(download.format, target);
+    const url = origin + '/sub/' + encodeURIComponent(token) + '?target=' + target;
     assert.equal(view.element('#mySubscriptionUrl').value, url);
-    assert.equal(view.element('#btnDownloadMySubscription').href, url + (suffix ? '&' : '?') + 'download=1');
+    assert.equal(download.url, url + '&download=1');
+    assert.equal(view.element('#btnDownloadMySubscription').href, download.url);
     await view.event('#btnCopyMySubscription');
     assert.equal(view.copies.at(-1), url);
   }
@@ -257,6 +292,30 @@ test('conflicting application reports the server error and retains the unsaved d
   assert.equal(view.element('#btnRefreshMySubscription').disabled, false);
 });
 
+test('an unconfirmed application keeps the draft and does not leave a dead submit button', async () => {
+  const view = fixture();
+  const loading = view.access.loadMine();
+  view.respond('none');
+  await loading;
+  const submit = () => view.event('#mySubscriptionForm', 'submit', { preventDefault() {} });
+  view.element('#mySubscriptionNote').value = 'Draft';
+  for (const subscription of [undefined, { status: 'unknown' }, { status: 'none' }]) {
+    const before = view.calls.length;
+    const pending = submit();
+    assert.equal(view.calls.length, before + 1);
+    view.calls.at(-1)!.resolve({ ok: true, subscription });
+    await pending;
+    assert.match(view.messages.at(-1) || '', /刷新/);
+    assert.equal(view.element('#mySubscriptionNote').value, 'Draft');
+    assert.equal(view.element('#btnRequestSubscription').disabled, false);
+  }
+  const retry = submit();
+  view.respond('pending');
+  await retry;
+  assert.equal(view.element('#mySubscriptionForm').hidden, true);
+  assert.equal(view.element('#mySubscriptionNote').value, '');
+});
+
 test('account switching clears links and discards both stale successes and failures', async () => {
   const view = fixture();
   const loading = view.access.loadMine();
@@ -296,6 +355,31 @@ test('failed status refresh removes previously approved link and latest response
   assert.equal(view.element('#mySubscriptionError').textContent, 'offline');
 });
 
+test('a failed or malformed review list is not displayed as a successful empty result', async () => {
+  const view = fixture(true);
+  const loading = view.access.loadRequests();
+  view.calls.at(-1)!.resolve({ requests: [{ user_id: 'u1', username: 'alice', status: 'pending' }] });
+  await loading;
+  assert.match(view.element('#subscriptionRequestList').innerHTML, /alice/);
+  for (const failure of ['offline', 'malformed']) {
+    const refresh = view.event('#btnRefreshSubscriptionRequests');
+    if (failure === 'offline') view.calls.at(-1)!.reject(new Error('offline'));
+    else view.calls.at(-1)!.resolve({ ok: true });
+    await refresh;
+    assert.equal(view.element('#subscriptionRequestCount').textContent, '');
+    assert.equal(view.element('#subscriptionRequestList').innerHTML, '');
+    assert.equal(view.element('#subscriptionRequestsError').hidden, false);
+    assert.match(view.element('#subscriptionRequestsError').textContent, /offline|刷新/);
+    assert.equal(view.element('#btnRefreshSubscriptionRequests').disabled, false);
+  }
+  const retry = view.event('#btnRefreshSubscriptionRequests');
+  view.calls.at(-1)!.resolve({ requests: [] });
+  await retry;
+  assert.match(view.element('#subscriptionRequestCount').textContent, /0 条待审核/);
+  assert.match(view.element('#subscriptionRequestList').innerHTML, /暂无订阅申请/);
+  assert.equal(view.element('#subscriptionRequestsError').hidden, true);
+});
+
 test('admin request list escapes notes and supports approval and disable with refresh', async () => {
   const view = fixture(true);
   const loading = view.access.loadRequests();
@@ -311,11 +395,33 @@ test('admin request list escapes notes and supports approval and disable with re
     await flush();
     assert.equal(view.calls.at(-1)!.path, '/api/subscription-requests/review');
     assert.equal(JSON.stringify(view.calls.at(-1)!.body), JSON.stringify({ user_id: 'u1', action, note: '' }));
-    view.calls.at(-1)!.resolve({ ok: true });
+    view.calls.at(-1)!.resolve({ ok: true, subscription: { user_id: item.user_id, status } });
     await flush();
+    assert.match(view.messages.at(-1) || '', /成功/);
     assert.equal(view.calls.at(-1)!.path, '/api/subscription-requests');
     view.calls.at(-1)!.resolve({ requests: [{ ...item, status }] });
     await reviewing;
+    assert.equal(view.element('#btnRefreshSubscriptionRequests').disabled, false);
+  }
+});
+
+test('an unconfirmed review reloads the list without reporting a successful decision', async () => {
+  const view = fixture(true);
+  const item = { user_id: 'u1', username: 'alice', status: 'pending' };
+  const loading = view.access.loadRequests();
+  view.calls[0].resolve({ requests: [item] });
+  await loading;
+  for (const subscription of [undefined, { ...item, user_id: 'u2', status: 'rejected' }, item]) {
+    const review = view.event('#subscriptionRequestList', 'click', {
+      target: { closest: () => ({ dataset: { reviewUser: item.user_id, reviewAction: 'reject' } }) },
+    });
+    await flush();
+    view.calls.at(-1)!.resolve({ ok: true, subscription });
+    await flush();
+    assert.equal(view.calls.at(-1)!.path, '/api/subscription-requests');
+    view.calls.at(-1)!.resolve({ requests: [item] });
+    await review;
+    assert.match(view.messages.at(-1) || '', /未能确认/);
     assert.equal(view.element('#btnRefreshSubscriptionRequests').disabled, false);
   }
 });

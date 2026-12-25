@@ -2629,10 +2629,7 @@ const EXPORT_FORMATS = {
 
 function subscriptionUrl(token, origin = location.origin, download = false) {
   const target = state.exportTarget || 'clash';
-  const params = [];
-  if (target !== 'clash') params.push('target=' + encodeURIComponent(target));
-  if (download) params.push('download=1');
-  return origin + '/sub/' + encodeURIComponent(token) + (params.length ? '?' + params.join('&') : '');
+  return origin + '/sub/' + encodeURIComponent(token) + '?target=' + encodeURIComponent(target) + (download ? '&download=1' : '');
 }
 
 function updateExportControls() {

@@ -22,10 +22,7 @@ window.SubHubSubscriptionAccess = (() => {
   const formats = new Set(['clash', 'singbox', 'base64']);
 
   function subscriptionUrl(token, format, origin, download = false) {
-    const query = new URLSearchParams();
-    if (format === 'singbox' || format === 'base64') query.set('target', format);
-    if (download) query.set('download', '1');
-    return origin + '/sub/' + encodeURIComponent(token) + (query.size ? '?' + query.toString() : '');
+    return origin + '/sub/' + encodeURIComponent(token) + '?target=' + encodeURIComponent(format) + (download ? '&download=1' : '');
   }
 
   function renderTraffic(subs, loaded, failed, trafficBar) {
@@ -114,12 +111,13 @@ window.SubHubSubscriptionAccess = (() => {
       : '订阅按来源或导入批次分组，自定义分组优先。';
   }
 
-  function renderMine() {
-    if (!subscription) return;
-    const status = subscription.status;
+  function renderMine(next, session) {
+    const status = next?.status;
+    if (!Object.hasOwn(statuses, status)) throw new Error('订阅状态异常，请刷新后重试');
+    if (status === 'approved' && !next.token) throw new Error('订阅链接暂不可用，请刷新后重试');
+    subscription = next;
+    subscriptionOwner = session;
     const description = statuses[status];
-    if (!description) throw new Error('订阅状态异常，请刷新后重试');
-    if (status === 'approved' && !subscription.token) throw new Error('订阅链接暂不可用，请刷新后重试');
     deps.$('#mySubscriptionBody').hidden = false;
     deps.$('#mySubscriptionError').hidden = true;
     deps.$('#mySubscriptionStatus').textContent = description[0];
@@ -143,10 +141,7 @@ window.SubHubSubscriptionAccess = (() => {
     try {
       const result = await deps.api('/api/my/subscription');
       if (!current(session) || request !== mineRequest) return;
-      subscription = result.subscription;
-      subscriptionOwner = session;
-      if (!subscription) throw new Error('订阅状态暂不可用');
-      renderMine();
+      renderMine(result.subscription, session);
       return subscription;
     } catch (error) {
       if (!current(session) || request !== mineRequest) return;
@@ -179,10 +174,8 @@ window.SubHubSubscriptionAccess = (() => {
     try {
       const result = await deps.post('/api/my/subscription/request', { note });
       if (!current(session) || request !== mineRequest) return;
-      subscription = result.subscription;
-      subscriptionOwner = session;
-      if (!subscription) throw new Error('申请状态暂不可用，请刷新确认');
-      renderMine();
+      if (result.subscription?.status === 'none') throw new Error('申请状态暂不可用，请刷新确认');
+      renderMine(result.subscription, session);
       if (deps.$('#mySubscriptionNote').value === inputNote) deps.$('#mySubscriptionNote').value = '';
       deps.toast('订阅申请已提交');
     } catch (error) {
@@ -200,12 +193,14 @@ window.SubHubSubscriptionAccess = (() => {
   async function rotate() {
     const session = deps.getSession();
     if (!getUrl() || applying || rotating) return;
+    const retry = () => deps.toast('订阅状态刷新后请重试', 'warn');
+    if (deps.$('#btnRefreshMySubscription').disabled) return retry();
     const expectedToken = subscription.token;
     const beforeConfirmation = mineRequest;
     const confirmed = await deps.confirmModal('重置订阅链接',
       '原订阅链接将立即失效。重置后需要在所有客户端更新订阅地址，确定继续？', '重置链接');
-    if (!confirmed || !current(session) || beforeConfirmation !== mineRequest || rotating || applying ||
-      subscription?.token !== expectedToken || !getUrl()) return;
+    if (!confirmed || !current(session) || rotating || applying) return;
+    if (beforeConfirmation !== mineRequest || subscription?.token !== expectedToken || !getUrl()) return retry();
     rotating = true;
     const request = ++mineRequest;
     if (activeDownload) activeDownload.controller.abort();
@@ -217,10 +212,8 @@ window.SubHubSubscriptionAccess = (() => {
       if (typeof result.token !== 'string' || !/^uk-[a-f0-9]{48}$/.test(result.token)) {
         throw new Error('新链接未能确认，请刷新订阅状态');
       }
-      subscription = { ...subscription, token: result.token, updated: result.updated };
-      subscriptionOwner = session;
       rotating = false;
-      renderMine();
+      renderMine({ ...subscription, token: result.token, updated: result.updated }, session);
       deps.toast('订阅链接已重置，请更新客户端中的订阅地址');
     } catch (error) {
       if (!current(session) || request !== mineRequest) return;
@@ -309,13 +302,15 @@ window.SubHubSubscriptionAccess = (() => {
     try {
       const result = await deps.api('/api/subscription-requests');
       if (!current(session) || request !== listRequest) return;
-      requests = Array.isArray(result.requests) ? result.requests : [];
+      if (!Array.isArray(result.requests)) throw new Error('申请列表读取失败，请刷新重试');
+      requests = result.requests;
       deps.$('#subscriptionRequestsError').hidden = true;
       renderRequests();
     } catch (error) {
       if (!current(session) || request !== listRequest) return;
       requests = [];
-      renderRequests();
+      deps.$('#subscriptionRequestCount').textContent = '';
+      deps.$('#subscriptionRequestList').innerHTML = '';
       deps.$('#subscriptionRequestsError').textContent = error.message;
       deps.$('#subscriptionRequestsError').hidden = false;
     } finally {
@@ -345,8 +340,12 @@ window.SubHubSubscriptionAccess = (() => {
     renderRequests();
     deps.$('#btnRefreshSubscriptionRequests').disabled = true;
     try {
-      await deps.post('/api/subscription-requests/review', { user_id: userId, action, note: note.trim() });
+      const result = await deps.post('/api/subscription-requests/review', { user_id: userId, action, note: note.trim() });
       if (!current(session) || request !== listRequest) return;
+      const expected = { approve: 'approved', reject: 'rejected', disable: 'disabled' }[action];
+      if (result.subscription?.user_id !== userId || result.subscription.status !== expected) {
+        throw new Error('未能确认审核结果，请核对刷新后的申请列表');
+      }
       deps.toast(labels[action] + '成功');
     } catch (error) {
       if (!current(session) || request !== listRequest) return;
