@@ -141,12 +141,12 @@
     } catch {
       return { state: 'unavailable', history: null };
     }
-    if (raw === null) return { state: 'empty', history: { version: HISTORY_VERSION, snapshots: [] } };
+    if (raw === null) return { state: 'empty', raw, history: { version: HISTORY_VERSION, snapshots: [] } };
     if (typeof raw !== 'string' || raw.length > MAX_HISTORY_CHARS) return { state: 'corrupt', history: null };
     let parsed;
     try { parsed = JSON.parse(raw); } catch { return { state: 'corrupt', history: null }; }
     const history = validateHistory(parsed);
-    return history ? { state: 'ready', history } : { state: 'corrupt', history: null };
+    return history ? { state: 'ready', raw, history } : { state: 'corrupt', history: null };
   }
 
   function readAccountIndex() {
@@ -264,30 +264,46 @@
     });
   }
 
+  async function withHistoryLock(operation, failed) {
+    try {
+      const locks = globalThis.navigator?.locks;
+      if (typeof locks?.request !== 'function') return operation();
+      return await locks.request(HISTORY_INDEX_KEY, { mode: 'exclusive' }, operation);
+    } catch { return { state: 'unavailable', ...failed }; }
+  }
+
   async function capture(now = Date.now()) {
     if (!authorized()) return { state: 'unauthorized', saved: false };
     const operation = ++historyOperation;
-    const ownsOperation = () => operation === historyOperation;
     const capturedAt = Number.isSafeInteger(now) && now >= 0 && now <= MAX_DATE ? now : Date.now();
     const account = accountValue();
     if (!account) return { state: 'account-unavailable', saved: false };
     const capturedEpoch = epoch();
+    const current = () => operation === historyOperation && authorized() && epoch() === capturedEpoch && accountValue() === account;
     let key;
     try { key = await storageKey(account); } catch { return { state: 'fingerprint-unavailable', saved: false }; }
-    if (!ownsOperation() || !authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'operation-cancelled', saved: false };
+    if (!current()) return { state: 'operation-cancelled', saved: false };
+    const baseline = readHistory(key);
+    if (!baseline.history) return { state: baseline.state, saved: false };
+    let sources;
+    try { sources = await collectObservations(dependencies.getSubs?.(), capturedAt); }
+    catch { return { state: 'fingerprint-unavailable', saved: false }; }
+    if (!current()) return { state: 'operation-cancelled', saved: false };
+    if (!sources.length) return { state: 'no-valid-samples', saved: false };
+    return withHistoryLock(() => current() ? saveCapture(key, baseline.raw, capturedAt, sources)
+      : { state: 'operation-cancelled', saved: false }, { saved: false });
+  }
+
+  function saveCapture(key, expected, capturedAt, sources) {
     const existing = readHistory(key);
     if (!existing.history) return { state: existing.state, saved: false };
+    if (existing.raw !== expected) return { state: 'storage-changed', saved: false };
     const index = readAccountIndex();
     if (index.state === 'unavailable' || index.state === 'corrupt') return { state: index.state, saved: false };
     const accountFingerprint = key.slice(key.lastIndexOf(':') + 1);
     const tracked = index.accounts.includes(accountFingerprint);
     if (!tracked && index.accounts.length >= MAX_HISTORY_ACCOUNTS) return { state: 'account-limit', saved: false };
     if (index.state === 'recovered' && !writeAccountIndex(index.accounts)) return { state: 'storage-limit', saved: false };
-    let sources;
-    try { sources = await collectObservations(dependencies.getSubs?.(), capturedAt); }
-    catch { return { state: 'fingerprint-unavailable', saved: false }; }
-    if (!ownsOperation() || !authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'operation-cancelled', saved: false };
-    if (!sources.length) return { state: 'no-valid-samples', saved: false };
     const snapshot = { capturedAt, sources };
     const snapshots = existing.history.snapshots;
     if (snapshots.length && snapshots[snapshots.length - 1].capturedAt >= capturedAt) return { state: 'clock-not-advanced', saved: false };
@@ -308,14 +324,15 @@
   async function clearHistory() {
     if (!authorized()) return { state: 'unauthorized', cleared: false };
     const operation = ++historyOperation;
-    const ownsOperation = () => operation === historyOperation;
     const account = accountValue();
     if (!account) return { state: 'account-unavailable', cleared: false };
     const capturedEpoch = epoch();
+    const current = () => operation === historyOperation && authorized() && epoch() === capturedEpoch && accountValue() === account;
     let key;
     try { key = await storageKey(account); } catch { return { state: 'fingerprint-unavailable', cleared: false }; }
-    if (!ownsOperation() || !authorized() || epoch() !== capturedEpoch || accountValue() !== account) return { state: 'operation-cancelled', cleared: false };
-    try {
+    if (!current()) return { state: 'operation-cancelled', cleared: false };
+    return withHistoryLock(() => {
+      if (!current()) return { state: 'operation-cancelled', cleared: false };
       if (!globalThis.localStorage || typeof globalThis.localStorage.removeItem !== 'function') return { state: 'unavailable', cleared: false };
       globalThis.localStorage.removeItem(key);
       const index = readAccountIndex();
@@ -324,9 +341,7 @@
         if (index.accounts.includes(accountFingerprint)) writeAccountIndex(index.accounts.filter(value => value !== accountFingerprint));
       }
       return { state: 'cleared', cleared: true };
-    } catch {
-      return { state: 'unavailable', cleared: false };
-    }
+    }, { cleared: false });
   }
 
   function formatBytes(value) {
@@ -422,7 +437,7 @@
     }
   }
 
-  async function renderHistory(host, subscriptions, version, authOwner) {
+  async function renderHistory(host, subscriptions, version, authOwner, storageChanged = false) {
     host.replaceChildren();
     const heading = create('h3', text('本机观察对比', 'Local observation comparison'));
     const note = create('p', text('历史仅在明确点击后保存于此浏览器，并按账号隔离；最多保留 8 个账号、每账号 12 次 / 192 KiB、每次 100 个来源，绝不上传或导出。只比较同一来源且配额未变、供应商更新时间递增的计数；计划变化、时间回退或计数器重置只标注原因，不推算速率。', 'History is saved in this browser only after an explicit action and is isolated by account; up to 8 accounts, 12 observations / 192 KiB per account, and 100 sources per observation. It is never uploaded or exported. Deltas require the same source, unchanged quota, and a later provider timestamp. Plan changes, timestamp regression, and counter resets are labeled without estimating a rate.'), 'panel-subscription-traffic-note');
@@ -461,6 +476,7 @@
         .some(subscription => qualifiedObservation(subscription, capturedAt));
       status.textContent = history.snapshots.length ? statusText('ready', history.snapshots.length) : statusText(canCapture ? 'empty' : 'noValid');
       if (history.snapshots.length && !canCapture) status.textContent += ' ' + statusText('noValid');
+      if (storageChanged) status.textContent += ' ' + text('其他标签页已更改历史；本次未保存，请核对后重试。', 'Another tab changed history. This snapshot was not saved; review and retry.');
       clearButton.hidden = history.snapshots.length === 0;
       if (history.snapshots.length) {
         try {
@@ -495,6 +511,9 @@
         status.textContent = statusText('saved');
         focusHistoryAfterRender = restoreFocus;
         update();
+      } else if (result.state === 'storage-changed') {
+        focusHistoryAfterRender = restoreFocus;
+        await renderHistory(host, subscriptions, version, authOwner, true);
       } else {
         status.textContent = statusText(result.state === 'no-valid-samples' ? 'noValid' : result.state === 'duplicate' ? 'duplicate' :
           result.state === 'corrupt' ? 'corrupt' : result.state === 'unavailable' || result.state === 'fingerprint-unavailable' ? 'unavailable' :

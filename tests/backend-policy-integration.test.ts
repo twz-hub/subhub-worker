@@ -2447,7 +2447,7 @@ test('consistency repair requires a signed dry-run plan and applies missing-refe
     action: 'rollback', confirmed: true, planToken: applied.rollbackToken,
   })).status, 400);
   const log = await (await view.call('/api/audit', 'admin')).json() as any;
-  assert.ok(log.entries.filter((entry: any) => entry.action === 'POST /api/ops/consistency-repair' && entry.outcome === 'success').length >= 2);
+  assert.equal(log.entries.filter((entry: any) => entry.action === 'POST /api/ops/consistency-repair' && entry.outcome === 'success').length, 3);
 });
 
 test('recovery drill API persists dry-run, confirmation, one-step advances and queryable synthetic failures', async context => {

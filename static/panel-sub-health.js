@@ -2,6 +2,7 @@
 
 (() => {
   const DAY = 86400000;
+  const BEIJING_OFFSET = 8 * 3600000;
   const MAX_DATE = 8640000000000000;
   let dependencies = {}, root = null, body = null, selectedSources = new Set(), batchBusy = false, batchMessage = '', batchGeneration = 0;
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -44,8 +45,8 @@
       const score = sync === null && trafficTime === null ? null : Math.max(0, 100 - deductions.reduce((sum, reason) => sum + reason.points, 0));
       const expiry = Number.isSafeInteger(traffic.expire) && traffic.expire > 0 && traffic.expire <= Math.floor(MAX_DATE / 1000)
         ? traffic.expire * 1000 : null;
-      let expiryDays = expiry === null ? null : Math.ceil((expiry - clock) / DAY);
-      if (expiry !== null && expiry <= clock && expiryDays === 0) expiryDays = -1;
+      let expiryDays = expiry === null ? null : Math.floor((expiry + BEIJING_OFFSET) / DAY) - Math.floor((clock + BEIJING_OFFSET) / DAY);
+      if (expiry !== null && expiry <= clock && expiryDays >= 0) expiryDays = -1;
       sources.push({ labelIndex: sources.length + 1, score, nodeCount, deductions, expiryDays,
         newerAttempt: attempt !== null && (sync === null || attempt > sync) });
     }

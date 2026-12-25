@@ -411,16 +411,14 @@ const routes: Record<string, Handler> = {
     if (typeof planToken !== 'string') throw new PublicError('一致性修复计划无效');
     const secret = ctx.env.SESSION_SECRET;
     const plan = await readConfirmedConsistencyRepair(planToken, secret);
+    if (plan.action !== action) throw new PublicError('一致性修复计划与操作不符');
     return withDataLock(ctx.env, async () => {
-      for (const update of plan.updates) {
-        const current = await ctx.env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id=?').bind(update.id).first<{ node_ids: string }>();
-        if (!current || current.node_ids !== update.before) throw new PublicError('订阅已变化，请重新生成修复计划');
-      }
-      if (plan.updates.length) {
-        try { await applyConsistencyRepairPlan(ctx.env.DB, plan.updates); }
-        catch { throw new PublicError('一致性修复发生并发冲突或事务失败，请重新审计'); }
-      }
       const rollbackToken = action === 'apply' ? await createConsistencyRollbackToken(plan, secret) : null;
+      try { await applyConsistencyRepairPlan(ctx.env.DB, plan); }
+      catch (error) {
+        if (error instanceof PublicError || error instanceof AppSignal && (error.code === 'FREE_D1_BUDGET' || error.code === 'FREE_D1_QUOTA')) throw error;
+        throw new PublicError('一致性修复发生并发冲突或事务失败，请重新审计');
+      }
       return ok({ applied: action === 'apply', rolledBack: action === 'rollback', affectedSubscriptions: plan.updates.length,
         removedMissingReferences: plan.updates.reduce((sum, update) => sum + update.removedMissingReferences, 0),
         removedDuplicateReferences: plan.updates.reduce((sum, update) => sum + update.removedDuplicateReferences, 0),
@@ -438,8 +436,7 @@ const routes: Record<string, Handler> = {
         subscriptions: inventory.subscriptions.map(({ node_ids }) => ({ node_ids })) }, policy);
       const expiresAt = Date.now() + 5 * 60_000;
       const token = await sealFailedNodeCleanupPlan({ version: 1, expiresAt, subscriptionSnapshot: inventory.subscriptionSnapshot,
-        candidates: plan.candidates.map(candidate => ({ ...candidate,
-          nodeSnapshot: inventory.nodes.find(node => node.id === candidate.id)! })) }, ctx.env.SESSION_SECRET);
+        candidates: plan.candidates }, ctx.env.SESSION_SECRET);
       return ok({ version: plan.version, scope: plan.scope, dryRun: true, policy: plan.policy,
         expiresAt: new Date(expiresAt).toISOString(), candidates: plan.candidates.map(({ id: nodeId, reason }) => ({ id: nodeId, reason })),
         retained: plan.retained, planToken: token });
@@ -452,21 +449,25 @@ const routes: Record<string, Handler> = {
     return withDataLock(ctx.env, async () => {
       const inventory = await failedNodeCleanupInventory(ctx.env);
       if (inventory.subscriptionSnapshot !== confirmed.subscriptionSnapshot) throw new PublicError('订阅引用已变化，请重新生成清理计划');
+      const nodes = new Map(inventory.nodes.map(node => [node.id, node]));
+      const matched: FailedNodeCleanupNode[] = [];
       for (const candidate of confirmed.candidates) {
-        const current = inventory.nodes.find(node => node.id === candidate.id);
+        const current = nodes.get(candidate.id);
         if (!current || !await failedNodeCleanupMatchesSnapshot(current, candidate)) throw new PublicError('节点状态已变化，请重新生成清理计划');
+        matched.push(current);
       }
-      if (!confirmed.candidates.length) return ok({ applied: true, deleted: 0 });
-      const snapshots = JSON.stringify(confirmed.candidates);
+      if (confirmed.expiresAt <= Date.now()) throw new PublicError('失效节点清理计划已过期，请重新生成清理计划');
+      if (!matched.length) return ok({ applied: true, deleted: 0 });
+      const snapshots = JSON.stringify(matched);
       const result = await ctx.env.DB.prepare(`DELETE FROM nodes
         WHERE id IN (SELECT json_extract(value,'$.id') FROM json_each(?))
           AND (SELECT COUNT(*) FROM nodes AS n JOIN json_each(?) AS c ON n.id=json_extract(c.value,'$.id')
-            WHERE n.fingerprint=json_extract(c.value,'$.nodeSnapshot.fingerprint')
-              AND n.status=json_extract(c.value,'$.nodeSnapshot.status')
-              AND n.fail_streak=json_extract(c.value,'$.nodeSnapshot.fail_streak')
-              AND n.last_check IS json_extract(c.value,'$.nodeSnapshot.last_check')
-              AND n.source=json_extract(c.value,'$.nodeSnapshot.source')
-              AND n.pinned=json_extract(c.value,'$.nodeSnapshot.pinned'))=json_array_length(?)
+            WHERE n.fingerprint=json_extract(c.value,'$.fingerprint')
+              AND n.status=json_extract(c.value,'$.status')
+              AND n.fail_streak=json_extract(c.value,'$.fail_streak')
+              AND n.last_check IS json_extract(c.value,'$.last_check')
+              AND n.source=json_extract(c.value,'$.source')
+              AND n.pinned=json_extract(c.value,'$.pinned'))=json_array_length(?)
           AND NOT EXISTS (SELECT 1 FROM subscriptions AS s, json_each(s.node_ids) AS refs
             JOIN json_each(?) AS c ON refs.value=json_extract(c.value,'$.id'))`)
         .bind(snapshots, snapshots, snapshots, snapshots).run();
