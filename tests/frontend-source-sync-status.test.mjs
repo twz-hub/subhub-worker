@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/source-sync-status.js', import.meta.url), 'utf8');
+const timeSource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../static/source-sync-status.css', import.meta.url), 'utf8');
 
 function deferred() {
@@ -91,8 +92,9 @@ function fixture({ admin = true, loadPreviewAsset = async () => true } = {}) {
     node.closest = () => page;
     return node;
   };
-  runInNewContext(script, { window, document, Date, navigator, MutationObserver: MutationObserverStub,
-    SubHubPanelDeferredAssets: { loadAsset(name) { return loadPreviewAsset(name); } }, SubHubPanelSourceSla: previewPanel });
+  const context = { window, document, Date, navigator, MutationObserver: MutationObserverStub,
+    SubHubPanelDeferredAssets: { loadAsset(name) { return loadPreviewAsset(name); } }, SubHubPanelSourceSla: previewPanel };
+  runInNewContext(timeSource, context); runInNewContext(script, context);
   const panel = window.SubHubSourceSyncStatus;
   panel.bind(panelDependencies);
   const root = panel.mount(parent);
@@ -141,6 +143,13 @@ test('future automatic sync estimates remain visible without accepting future hi
   assert.doesNotMatch(report.details.join(' · '), /最近尝试/);
   const tooFar = panel.describe(source({ nextSyncAt: '2026-12-15T12:00:00.000Z' }), now);
   assert.doesNotMatch(tooFar.details.join(' · '), /预计最早自动同步/);
+});
+
+test('impossible last-success dates remain unknown rather than creating stale status', () => {
+  const { panel } = fixture();
+  const report = panel.describe(source({ lastSyncAt: '2026-02-30T12:00:00Z', observedSince: null }), now);
+  assert.match(report.freshness, /新鲜度未知/);
+  assert.equal(report.warning, false);
 });
 
 test('unknown, disabled and quota-paused sources avoid false stale alerts', () => {

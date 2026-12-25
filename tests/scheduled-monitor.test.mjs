@@ -16,13 +16,15 @@ test('backup timestamps preserve Shanghai wall time independently of scheduler t
       backupTimestamp('2026-12-12T08:30:45+08:00'),
       backupTimestamp('2026-12-12T02:30:45+02:00'),
       backupTimestamp('2026-12-12'),
+      backupTimestamp('2026-02-30T12:00:00Z'),
+      backupTimestamp('2026-02-30'),
       backupTimestamp('invalid')
     ]));`;
   for (const timezone of ['UTC', 'America/Los_Angeles', 'Asia/Shanghai']) {
     const result = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '--eval', source], {
       encoding: 'utf8', env: { ...process.env, TZ: timezone },
     }));
-    assert.deepEqual(result, Array(5).fill('2026-12-12T00:30:45.000Z').concat(['2026-12-11T16:00:00.000Z', null]), timezone);
+    assert.deepEqual(result, Array(5).fill('2026-12-12T00:30:45.000Z').concat(['2026-12-11T16:00:00.000Z', null, null, null]), timezone);
   }
 });
 function fixture(overrides = {}) {

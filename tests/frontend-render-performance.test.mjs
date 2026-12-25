@@ -18,6 +18,15 @@ test('static application scripts defer parsing without changing dependency order
   assert.ok(sources.indexOf('/app.js') < sources.indexOf('/node-batch.js'));
 });
 
+test('relative time distinguishes impossible dates from actual Shanghai check times', () => {
+  const application = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+  const context = { Date: class extends Date { static now() { return Date.parse('2026-03-02T04:00:00Z'); } } };
+  runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
+  const timeAgo = runInNewContext(application.slice(application.indexOf('function timeAgo('), application.indexOf('async function api(')) + ';timeAgo', context);
+  assert.equal(timeAgo('2026-03-02 12:00:00'), '刚刚');
+  assert.equal(timeAgo('2026-02-30 12:00:00'), '时间暂不可用');
+});
+
 test('large-list appends stay within a bounded frame budget', () => {
   const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
   assert.match(app, /state\.renderLimit \+ 50/);

@@ -26,11 +26,7 @@
   const displayName = value => typeof value === 'string'
     ? value.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 256)
     : '';
-  const timestamp = value => {
-    if (typeof value !== 'string' || value.length > 64) return NaN;
-    const normalized = value.trim().replace(' ', 'T');
-    return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(normalized) ? normalized : normalized + '+08:00');
-  };
+  const timestamp = value => globalThis.SubHubTime?.parse(value);
   const history = node => (Array.isArray(node.history) ? node.history : []).slice(-14).filter(sample => sample &&
     (sample.ok === 0 || sample.ok === 1) && !['udp_unsupported', 'platform_restricted', 'dns'].includes(sample.reason) &&
     Number.isFinite(timestamp(sample.t)) && timestamp(sample.t) <= Date.now() + 300000);

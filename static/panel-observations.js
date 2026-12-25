@@ -9,7 +9,8 @@
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const count = (value, maximum) => Number.isSafeInteger(value) && value >= 0 && value <= maximum;
-  const timestamp = value => typeof value === 'string' && value.length <= 32 && Number.isFinite(Date.parse(value)) && Date.parse(value) <= Date.now() + 60000;
+  const timestamp = value => typeof value === 'string' && value.length <= 32 &&
+    (!globalThis.SubHubTime || globalThis.SubHubTime.validCalendarDate(value)) && Number.isFinite(Date.parse(value)) && Date.parse(value) <= Date.now() + 60000;
   const safeLabel = (value, maximum) => typeof value === 'string' && [...value].length <= maximum && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]|https?:\/\/|www\.|@/i.test(value);
   const actions = new Set([
     ...['import', 'delete', 'clear', 'test', 'rename', 'set-group', 'batch-group', 'batch-disable', 'toggle-pin', 'pin', 'toggle-disable'].map(action => 'POST /api/nodes/' + action),

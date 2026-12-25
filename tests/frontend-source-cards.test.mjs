@@ -84,6 +84,7 @@ function fixture(timers = {}) {
   const body = new Element('body'); const document = { body, activeElement: null, createElement: tag => { const node = new Element(tag); node.ownerDocument = document; return node; }, addEventListener() {} };
   document.createElementNS = (namespace, tag) => { const element = document.createElement(tag); element.namespaceURI = namespace; return element; };
   const context = { document, setTimeout, clearTimeout, Date, console, innerWidth: 320, innerHeight: 480, ...timers };
+  runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
   runInNewContext(source, context);
   return { api: context.SubHubSourceCards, document, body };
 }
@@ -105,6 +106,17 @@ function card(document, id, traffic = true) {
   }
   root.append(info, actions); return root;
 }
+test('source card rejects impossible wall dates but retains valid leap days with offsets', () => {
+  const { api } = fixture();
+  const clock = Date.parse('2026-03-03T00:00:00Z');
+  const invalid = api.healthInfo({ last_sync: '2026-02-30 12:00:00', traffic_updated: '2026-02-30T12:00:00Z' }, clock);
+  assert.equal(invalid.age, null);
+  assert.equal(invalid.trafficAt, null);
+  assert.equal(invalid.state, 'unknown');
+  const leap = '2024-02-29T00:30:00+14:00';
+  assert.equal(api.healthInfo({ last_sync: leap }, clock).age, clock - Date.parse(leap));
+});
+
 test('health and traffic projection handles missing, stale, expired and over-quota evidence', () => {
   const { api } = fixture(); const now = Date.parse('2026-12-14T00:00:00Z');
   const healthy = api.healthInfo({ last_sync: new Date(now - 3600000).toISOString(), traffic_updated: new Date(now - 3600000).toISOString(), traffic: { total: 100, upload: 10, download: 20, expire: Math.floor((now + 3 * 86400000) / 1000) } }, now);

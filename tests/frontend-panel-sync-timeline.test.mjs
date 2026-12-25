@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-sync-timeline.js', import.meta.url), 'utf8');
+const timeSource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 
 function fixture(options = {}) {
   let now = Date.parse('2026-12-12T12:00:00Z'), authorized = true, epoch = 3;
@@ -31,7 +32,7 @@ function fixture(options = {}) {
   document.createElement = tag => new Element(tag); document.body = new Element('body'); document.activeElement = document.body;
   const window = {};
   const context = { window, document, Date: FakeDate };
-  runInNewContext(source, context);
+  runInNewContext(timeSource, context); runInNewContext(source, context);
   const api = window.SubHubPanelSyncTimeline;
   api.bind({ authorized: () => authorized, epoch: () => epoch, api: async path => { calls.push(path); return options.response; } });
   const parent = new Element('main');
@@ -57,6 +58,13 @@ test('normalizer filters only valid manual subscription sync audit rows and sort
   assert.equal(view.api.normalize(audit({ entries: Array(51).fill(audit().entries[0]) })), null);
   assert.equal(view.api.normalize(audit({ entries: [{ ...audit().entries[0], outcome: 'failed' }] })), null);
   assert.equal(view.api.normalize(audit({ entries: [{ ...audit().entries[0], at: '2027-01-01T00:00:00Z' }] })), null);
+});
+
+test('normalizer rejects impossible calendar dates in audit timestamps', () => {
+  const view = fixture({ response: audit() });
+  assert.equal(view.api.normalize(audit({ entries: [{
+    ...audit().entries[0], at: '2026-02-30T12:00:00Z',
+  }] })), null);
 });
 
 test('mount is inert; explicit read renders redacted text and never paginates automatically', async () => {

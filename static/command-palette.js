@@ -189,7 +189,8 @@
       if (rule.operator === 'range' && (latency < rule.min || latency > rule.max)) return -1;
     }
     if (filters.fresh) {
-      const stamp = Date.parse(node.last_check || ''), age = Number.isFinite(stamp) ? Date.now() - stamp : Infinity;
+      const stamp = globalThis.SubHubTime?.parse(node.last_check);
+      const age = Date.now() - stamp;
       const recent = age >= 0 && age <= 24 * 60 * 60 * 1000;
       if (filters.fresh === 'recent' && !recent) return -1;
       if (filters.fresh === 'stale' && recent) return -1;

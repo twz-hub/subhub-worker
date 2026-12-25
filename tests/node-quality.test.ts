@@ -17,6 +17,11 @@ test('missing measurements remain unscored rather than looking healthy or failed
   }
 });
 
+test('impossible history dates are excluded from quality evidence', () => {
+  const result = scoreNodeQuality({ ...healthy, history: [{ t: '2026-02-30T12:00:00Z', ok: 1, ms: 1 }] }, now);
+  assert.equal(result.samples, 0);
+});
+
 test('recent successful TCP measurements receive an explained excellent score without mutating input', () => {
   const original = JSON.stringify(healthy);
   assert.deepEqual(scoreNodeQuality(healthy, now), { score: 100, grade: 'excellent', label: '优秀',

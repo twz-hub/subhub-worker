@@ -322,10 +322,10 @@ export interface HealthReservation {
 
 function reserveHealth(input: SchedulerState, writes: number, nowMs: number): HealthReservation {
   const state = copyState(input, nowMs);
-  const allowed = state.quotaPausedUntil <= nowMs && state.healthPausedUntil <= nowMs &&
-    state.healthWrites + writes <= FREE_HEALTH_DAILY_WRITES;
+  const withinBudget = state.healthWrites + writes <= FREE_HEALTH_DAILY_WRITES;
+  const allowed = state.quotaPausedUntil <= nowMs && state.healthPausedUntil <= nowMs && withinBudget;
   if (allowed) state.healthWrites += writes;
-  else state.healthPausedUntil = Math.max(state.healthPausedUntil, state.quotaPausedUntil, nextUtcDay(nowMs));
+  else state.healthPausedUntil = Math.max(state.healthPausedUntil, state.quotaPausedUntil, withinBudget ? 0 : nextUtcDay(nowMs));
   return { state, allowed, nextAvailableMs: allowed ? nowMs : state.healthPausedUntil, estimatedWrites: writes };
 }
 
@@ -430,30 +430,25 @@ export async function runScheduledStep(
           else {
             const maxNodes = Math.max(0, Math.min(state.nodeCount,
               Math.floor(Math.max(0, FREE_HEALTH_DAILY_WRITES - state.healthWrites - HEALTH_QUEUE_OVERHEAD_WRITES) / HEALTH_QUEUE_WRITES_PER_NODE)));
+            const plan = maxNodes && deps.planHealth ? await deps.planHealth(env, policy.effective_check_interval_min, nowMs, maxNodes, state.probeFairness) : null;
             if (!maxNodes) {
               const reserved = reserveHealthQueue(state, 1, nowMs);
               state = reserved.state;
               state.due.health = reserved.allowed ? nowMs + IDLE_INTERVAL : reserved.nextAvailableMs;
-              state.failures[phase] = 0;
-              return { state, nextAlarmMs: nextAlarm(state, nowMs), changed: false, phase };
-            }
-            const plan = deps.planHealth ? await deps.planHealth(env, policy.effective_check_interval_min, nowMs, maxNodes, state.probeFairness) : null;
-            if (plan && !plan.ids.length) {
+            } else if (plan && !plan.ids.length) {
               if (plan.fairness) state.probeFairness = plan.fairness;
               state.due.health = plan.nextDueAt && plan.nextDueAt > nowMs ? plan.nextDueAt : nowMs + IDLE_INTERVAL;
-              state.failures[phase] = 0;
-              return { state, nextAlarmMs: nextAlarm(state, nowMs), changed: false, phase };
-            }
-            const plannedIds = plan?.ids;
-            const plannedCount = plannedIds?.length ?? state.nodeCount;
-            const reserved = reserveHealthQueue(state, plannedCount, nowMs);
-            state = reserved.state;
-            if (!reserved.allowed) state.due.health = reserved.nextAvailableMs;
-            else {
-              const result = await deps.queueHealth(env, plannedIds);
-              changed = result.queued;
-              if (result.queued && plan?.fairness) state.probeFairness = plan.fairness;
-              state.due.health = nowMs + HEALTH_BATCH_INTERVAL;
+            } else {
+              const plannedIds = plan?.ids;
+              const reserved = reserveHealthQueue(state, plannedIds?.length ?? state.nodeCount, nowMs);
+              state = reserved.state;
+              if (!reserved.allowed) state.due.health = reserved.nextAvailableMs;
+              else {
+                const result = await deps.queueHealth(env, plannedIds);
+                changed = result.queued;
+                if (result.queued && plan?.fairness) state.probeFairness = plan.fairness;
+                state.due.health = nowMs + HEALTH_BATCH_INTERVAL;
+              }
             }
           }
         }

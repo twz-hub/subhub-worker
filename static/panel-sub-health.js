@@ -20,6 +20,7 @@
   };
   function timestamp(value, clock) {
     if (typeof value !== 'string' || !value.trim() || value.length > 64) return null;
+    if (globalThis.SubHubTime && !globalThis.SubHubTime.validCalendarDate(value)) return null;
     const normalized = value.trim().replace(' ', 'T');
     const parsed = Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized) ? normalized : normalized + '+08:00');
     return integer(parsed) && parsed <= clock ? parsed : null;

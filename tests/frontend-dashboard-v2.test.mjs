@@ -527,6 +527,16 @@ test('seven-day dashboard evidence excludes skipped, invalid, future and out-of-
   assert.equal(data.recentEvidence.failureRate, 33.3);
 });
 
+test('seven-day dashboard evidence excludes impossible calendar dates', () => {
+  const api = fixture();
+  const invalid = '2026-02-30T12:00:00Z';
+  const result = api.analyze([{ history: [{ t: invalid, ok: 1 }] }], [{ last_sync: invalid }], Date.parse('2026-03-03T12:00:00Z'));
+  assert.equal(result.sources, 1);
+  assert.ok(result.recentTrend.every(day => day.samples === 0));
+  assert.equal(result.sourceFresh, 0);
+  assert.equal(result.sourceStale, 1);
+});
+
 test('rare failures remain visible on cards, daily evidence and the distribution legend', () => {
   const api = fixture();
   api.bind({ authorized: () => true });

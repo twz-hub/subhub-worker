@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-sub-health.js', import.meta.url), 'utf8');
+const timeSource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 class Element {
   children = []; attributes = {}; handlers = {}; dataset = {}; hidden = false; content = ''; checked = false; parentNode = null; isConnected = true; visible = true; blocked = false;
   constructor(tag) { this.tag = tag; }
@@ -37,7 +38,7 @@ function fixture(subs = [], updateSource) {
   document.body = document.createElement('body'); document.documentElement = document.createElement('html');
   const context = { window, document,
     fetch() { assert.fail('no network'); }, localStorage: { getItem() { assert.fail('no storage'); }, setItem() { assert.fail('no storage'); } } };
-  runInNewContext(script, context);
+  runInNewContext(timeSource, context); runInNewContext(script, context);
   const api = window.SubHubPanelSubHealth;
   let authorized = true;
   api.bind({ authorized: () => authorized, epoch: () => 1, getSubs: () => subs, updateSource });
@@ -63,6 +64,17 @@ test('missing and malformed evidence stays unrated without creation-time fallbac
   assert.equal(data.unrated, 3);
   assert.equal(data.average, null);
   assert.equal(data.sources[0].score, null);
+});
+
+test('impossible calendar dates cannot become sync or traffic evidence', () => {
+  const now = Date.parse('2026-03-03T12:00:00Z');
+  const data = fixture().api.aggregate([{
+    ...complete,
+    last_sync: '2026-02-30T12:00:00Z',
+    traffic_updated: '2026-02-30T12:00:00Z',
+  }], now);
+  assert.equal(data.sources[0].score, null);
+  assert.equal(data.sources[0].newerAttempt, false);
 });
 
 test('rubric separates fresh evidence, stale windows and missing dimensions', () => {

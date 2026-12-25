@@ -45,7 +45,7 @@ function fixture(dependencies = {}) {
     source: 'secret-source', server: 'secret-address', detail: { password: 'secret-password' }, history: [{ ok: 1, ms: 32, t: now }, { ok: 0, t: now }, { ok: 0, reason: 'dns', t: now }] }));
   const window = {};
   const context = { window, document, Set, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('comparison must stay local'); } };
-  runInNewContext(quality + script, context);
+  runInNewContext(quality, context); runInNewContext(script, context);
   const api = window.SubHubNodeCompare;
   api.bind({ authorized: () => admin, epoch: () => epoch, getNodes: () => nodes, getSelected: () => selected, countryLabel: () => '日本', ...dependencies });
   const trigger = api.mount(parent);
@@ -127,7 +127,7 @@ test('radar preserves unknown axes and bounds latency and retained TCP evidence'
   const sample = { ok: 1, t: now };
   const extreme = view.api.radarData({ latency_ms: Number.MAX_VALUE, history: Array(20).fill(sample) });
   assert.deepEqual(Array.from(extreme, axis => axis.value), [0, 100, 100]);
-  const skipped = view.api.radarData({ latency_ms: -1, history: [{ ok: 0, reason: 'dns', t: now }, { ok: 1, t: 'invalid' }, { ok: 1, t: '2099-01-01T00:00:00Z' }] });
+  const skipped = view.api.radarData({ latency_ms: -1, history: [{ ok: 0, reason: 'dns', t: now }, { ok: 1, t: 'invalid' }, { ok: 1, t: '2099-01-01T00:00:00Z' }, { ok: 1, t: '2026-02-30T12:00:00Z' }] });
   assert.deepEqual(Array.from(skipped, axis => axis.value), [null, null, null]);
   const mixed = view.api.radarData(view.nodes[0]);
   assert.equal(mixed[0].value, 96.8);

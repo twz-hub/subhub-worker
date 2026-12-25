@@ -27,10 +27,11 @@ class ElementStub {
 function fixture(options: any = {}) {
   const { ClockDate = Date, ...dependencies } = options;
   const window = {} as any;
-  runInNewContext(scoring + '\n' + source, { window, document: {
+  const context = { window, document: {
     createElement: (name: string) => new ElementStub(name),
     createElementNS: (_namespace: string, name: string) => new ElementStub(name),
-  }, fetch: () => { throw Error('Unexpected network request'); }, Date: ClockDate });
+  }, fetch: () => { throw Error('Unexpected network request'); }, Date: ClockDate };
+  runInNewContext(scoring, context); runInNewContext(source, context);
   const analytics = window.SubHubHealthAnalytics;
   analytics.bind({ authorized: () => true, ...dependencies });
   const root = analytics.mount(new ElementStub('main')) as ElementStub;
@@ -118,6 +119,16 @@ test('trend aggregates only the last fourteen valid samples and matches skipped-
   const active = report.trend.find((point: any) => point.day === '2026-12-12');
   assert.equal(active?.checks, 10);
   assert.equal(active?.failures, 0);
+});
+
+test('trend ignores a nonexistent date that rolls into the selected window', () => {
+  const { analytics } = fixture();
+  const report = analytics.analyze([{ history: [
+    { t: '2026-03-01T12:00:00Z', ok: 1 }, { t: '2026-02-30T12:00:00Z', ok: 1 },
+  ] }], Date.parse('2026-03-03T12:00:00Z'), 14);
+  assert.equal(report.trend.length, 14);
+  assert.equal(report.trend.find((point: any) => point.day === '2026-03-01')?.checks, 1);
+  assert.equal(report.trend.find((point: any) => point.day === '2026-03-02')?.checks, 0);
 });
 
 test('trend fills each selected calendar window while keeping sample-free days disconnected', () => {

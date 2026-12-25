@@ -6,11 +6,7 @@
   const sourceLabels = { text: '粘贴导入', manual: '手动添加', url: '链接导入', subscription: '订阅来源', restore: '备份恢复', sample: '示例', demo: '示例' };
   const skipped = new Set(['udp_unsupported', 'platform_restricted', 'dns']);
   const text = value => typeof value === 'string' ? value : '';
-  const stamp = value => {
-    if (typeof value !== 'string' || value.length > 64) return NaN;
-    const normalized = value.trim().replace(' ', 'T');
-    return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(normalized) ? normalized : normalized + '+08:00');
-  };
+  const stamp = value => globalThis.SubHubTime?.parse(value);
   const samples = history => (Array.isArray(history) ? history : []).slice(-14).filter(item => item &&
     (item.ok === 0 || item.ok === 1) && !skipped.has(item.reason) && Number.isFinite(stamp(item.t)) && stamp(item.t) <= Date.now() + 300000);
   const latency = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;

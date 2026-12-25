@@ -23,7 +23,8 @@
     for (const entry of input.entries) {
       if (entry?.action !== 'POST /api/subs/sync') continue;
       if (!validStatus(entry.status) || entry.actor !== 'admin' || typeof entry.at !== 'string' || entry.at.length > 32 ||
-        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(entry.at)) return null;
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(entry.at) ||
+        (globalThis.SubHubTime && !globalThis.SubHubTime.validCalendarDate(entry.at))) return null;
       const stamp = Date.parse(entry.at);
       if (!Number.isFinite(stamp) || stamp > now + 5 * 60 * 1000) return null;
       const auditOutcome = entry.status < 400 ? 'success' : entry.status < 500 ? 'rejected' : 'failed';

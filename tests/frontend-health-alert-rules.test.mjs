@@ -22,14 +22,22 @@ const payload = () => ({ enabled: true, evaluatedAt: new Date().toISOString(), s
 function fixture() {
   let admin = true, epoch = 1, handler = async () => payload(), language = 'zh-CN', clock = Date.now(), copy = async () => true;
   const requests = [], copies = [], window = {}, Clock = class extends Date { static now() { return clock; } };
-  runInNewContext(script, { window, Date: Clock, document: { createElement: tag => new Element(tag) },
+  const context = { window, Date: Clock, document: { createElement: tag => new Element(tag) },
     SubHubI18n: { getLang: () => language }, fetch() { assert.fail('all requests must use injected API'); },
-    localStorage: { setItem() { assert.fail('draft must not persist'); } }, navigator: {} });
+    localStorage: { setItem() { assert.fail('draft must not persist'); } }, navigator: {} };
+  runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
+  runInNewContext(script, context);
   const api = window.SubHubHealthAlertRules;
   api.bind({ authorized: () => admin, epoch: () => epoch, api: path => { requests.push(path); return handler(); }, copyText: text => { copies.push(text); return copy(text); } });
   const root = api.mount(new Element('main'));
   return { api, root, requests, copies, setHandler(value) { handler = value; }, advance(ms) { clock += ms; }, auth(value) { admin = value; epoch++; api.sync(); }, language(value) { language = value; }, copyWith(value) { copy = value; } };
 }
+
+test('alert reports reject impossible evaluation dates', () => {
+  const { api } = fixture();
+  assert.ok(api.normalizeReport({ ...payload(), evaluatedAt: '2024-02-29T12:00:00Z' }));
+  assert.equal(api.normalizeReport({ ...payload(), evaluatedAt: '2026-02-30T12:00:00Z' }), null);
+});
 
 test('rules validate backend boundaries, duplicate IDs and strict known fields without changing inputs', () => {
   const { api } = fixture();

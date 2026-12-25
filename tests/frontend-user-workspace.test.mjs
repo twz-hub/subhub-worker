@@ -68,6 +68,7 @@ function fixture(initial = {}, suppliedStorage = new Map()) {
     for (const [id, fn] of [...timers]) { timers.delete(id); fn(); }
     await flush();
   }
+  runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
   runInNewContext(source, context);
   const workspace = window.SubHubUserWorkspace;
   workspace.bind({
@@ -111,6 +112,15 @@ const overview = (status = 'approved', extra = {}) => ({ ok: true,
 const nodes = (items = [node('line-1')], extra = {}) => ({ ok: true, nodes: items, total: 45, filtered: 45, offset: 0, limit: 20, summary, ...extra });
 const check = (target = 'clash', extra = {}) => ({ ok: true, check: { target, eligible: 45, exported: 42, skipped: 3,
   groups: 5, ready: true, checked_at: '2026-12-12T05:00:00Z', issues: ['3 个节点不支持此格式'], ...extra } });
+
+test('workspace does not show a rolled last check for impossible dates', async () => {
+  const view = fixture();
+  const loading = view.workspace.load('my-home');
+  view.respond(overview('approved', { inventory: { ...summary, last_check: '2026-02-30 12:00:00' } }));
+  await loading;
+  assert.equal(view.element('userHomeInventory').hidden, false);
+  assert.equal(view.element('userHomeLastCheck').textContent, '最近检测：时间暂不可用');
+});
 
 test('mobile workspace controls override compact desktop touch sizes', () => {
   assert.doesNotMatch(stylesheet, /\.user-line-table-head\s*\{[^}]*display:\s*none/);

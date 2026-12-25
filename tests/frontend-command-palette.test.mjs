@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/command-palette.js', import.meta.url), 'utf8');
-function fixture(useFocusHelpers = false, storedRecent = null) {
+function fixture(useFocusHelpers = false, storedRecent = null, clock = null) {
   let authorized = true, epoch = 1, modal = false, lang = 'zh-CN';
   let nodes = [];
   const calls = [], listeners = new Map();
@@ -36,6 +36,8 @@ function fixture(useFocusHelpers = false, storedRecent = null) {
   Object.assign(document, { body: new Element('body'), createElement: tag => new Element(tag),
     querySelectorAll: () => modal ? [new Element()] : [], addEventListener: (name, callback) => listeners.set(name, callback) });
   const context = { window: {}, document, localStorage, SubHubI18n: { getLang: () => lang }, fetch() { assert.fail('palette must not request'); } };
+  if (clock !== null) context.Date = class extends Date { static now() { return clock; } };
+  runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
   runInNewContext(script, context);
   const api = context.window.SubHubCommandPalette;
   const dependencies = { authorized: () => authorized, epoch: () => epoch, getNodes: () => nodes,
@@ -100,6 +102,24 @@ test('advanced node filters enforce latency and freshness boundaries', () => {
   assert.equal(view.api.nodeMatchScore({ id: 'b', name: 'B', latency_ms: 501, last_check: current }, query), -1);
   assert.equal(view.api.nodeMatchScore({ id: 'c', name: 'C', latency_ms: 200, last_check: '2020-01-01T00:00:00Z' }, query), -1);
   assert.equal(view.api.nodeMatchScore({ id: 'd', name: 'D', latency_ms: 200 }, view.api.parseQuery('fresh:missing')), 0);
+});
+
+test('freshness filters distinguish impossible dates from real recent checks', () => {
+  const { api } = fixture(false, null, Date.parse('2026-03-02T13:00:00Z'));
+  const match = (last_check, filter) => api.nodeMatchScore({ id: 'test-node', name: 'test', last_check }, api.parseQuery(filter));
+  assert.equal(match('2026-03-02T12:00:00Z', 'fresh:recent'), 0);
+  assert.equal(match('2026-02-30T12:00:00Z', 'fresh:recent'), -1);
+  assert.equal(match('2026-02-30T12:00:00Z', 'fresh:missing'), 0);
+});
+
+test('freshness filters read zone-less checks in Shanghai time', () => {
+  const { api } = fixture(false, null, Date.parse('2026-03-02T13:00:00Z'));
+  const query = api.parseQuery('fresh:recent');
+  const match = last_check => api.nodeMatchScore({ id: 'test-node', name: 'test', last_check }, query);
+  assert.equal(match('2026-03-02 20:00:00'), 0);
+  assert.equal(match('2026-03-02T20:00:00Z'), -1);
+  assert.equal(match('2026-03-01 21:00:00'), 0);
+  assert.equal(match('2026-03-01 20:59:59'), -1);
 });
 
 test('latency filters accept each comparison operator and reject malformed combinations', () => {

@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-observations.js', import.meta.url), 'utf8');
+const timeSource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 class Element {
   children = []; events = {}; attributes = {}; hidden = false; value = ''; text = ''; parentNode = null; _disabled = false;
   constructor(tag, document) { this.tag = tag; this.ownerDocument = document; }
@@ -31,7 +32,8 @@ function fixture() {
   const document = { hidden: false, visibilityState: 'visible' };
   document.body = new Element('body', document); document.activeElement = document.body;
   document.createElement = tag => new Element(tag, document);
-  runInNewContext(source, { window, Date: Clock, document, setInterval() { assert.fail('no polling'); } });
+  const context = { window, Date: Clock, document, setInterval() { assert.fail('no polling'); } };
+  runInNewContext(timeSource, context); runInNewContext(source, context);
   const api = window.SubHubPanelObservations;
   api.bind({ authorized: () => admin, epoch: () => epoch, api: path => { requests.push(path); return handler(); }, getNodes: () => [{ id: 'PRIVATE_NODE' }] });
   const parent = document.createElement('main'); document.body.appendChild(parent);
@@ -54,6 +56,14 @@ test('audit unknown actions and contradictory outcomes reject without exposing d
     const view = fixture(), value = audit(); change(value); view.handler(async () => value);
     assert.equal(await view.api.refresh(), false); assert.match(view.root.textContent, /暂不可用/); assert.doesNotMatch(view.root.textContent, /PRIVATE/);
   }
+});
+
+test('audit rejects impossible calendar dates', async () => {
+  const view = fixture(), value = audit();
+  value.entries[0].at = '2026-02-30T12:00:00Z';
+  view.handler(async () => value);
+  assert.equal(await view.api.refresh(), false);
+  assert.match(view.root.textContent, /暂不可用/);
 });
 
 test('labels show safe free text with anonymous numbers and reject credential-like URLs', async () => {

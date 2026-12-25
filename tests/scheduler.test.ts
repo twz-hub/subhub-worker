@@ -138,6 +138,26 @@ test('automatic health queue plans adaptive candidates and reserves budget only 
   assert.equal(result.state.healthWrites, 22);
 });
 
+test('health retries clear stale errors even when there is no work to queue', async () => {
+  const failed = await runScheduledStep(env, only('health'), { nowMs: START, dependencies: dependencies({
+    planHealth: async () => { throw new Error('test-plan-failure'); },
+  }) });
+  assert.equal(failed.state.lastError?.code, 'task_failed');
+  const retry = { nowMs: failed.state.due.health, dependencies: dependencies({
+    planHealth: async () => ({ ids: [], due: 0, selected: 0, deferredByBudget: 0, isolated: 0, recovery: 0, nextDueAt: START + 600_000 }),
+  }) };
+  for (const healthWrites of [0, FREE_HEALTH_DAILY_WRITES]) {
+    const result = await runScheduledStep(env, { ...failed.state, healthWrites }, retry);
+    assert.equal(result.phase, 'health');
+    assert.equal(result.changed, false);
+    assert.equal(result.state.failures.health, 0);
+    assert.equal(result.state.lastError, undefined);
+  }
+  const lastError = { phase: 'sync' as const, code: 'task_failed', at: START };
+  const unrelated = await runScheduledStep(env, { ...failed.state, lastError }, retry);
+  assert.deepEqual(unrelated.state.lastError, lastError);
+});
+
 test('failed health queue does not advance persisted source fairness', async () => {
   const previous = { lastSource: 'source-a', cursors: { 'source-a': 1 }, recent: [], sourceLedger: [] };
   const planned = { lastSource: 'source-b', cursors: { 'source-b': 2 }, recent: [], sourceLedger: [] };
@@ -573,6 +593,20 @@ test('scheduler repair does not clear an active pause at a UTC day transition', 
   assert.equal(step.nextAlarmMs, nextDay + 60_000);
   assert.equal(step.state.quotaPausedUntil, nextDay + 60_000);
   assert.equal(step.state.healthPausedUntil, nextDay + 30_000);
+});
+
+test('manual retries in the UTC reset grace minute do not extend a pause by a day', () => {
+  const reset = nextUtcDay(START);
+  for (const field of ['healthPausedUntil', 'quotaPausedUntil'] as const) {
+    const state = createSchedulerState(START);
+    state.healthWrites = FREE_HEALTH_DAILY_WRITES;
+    state[field] = reset;
+    const blocked = reserveHealthQueue(state, 1, reset - 30_000);
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.state.healthWrites, 0);
+    assert.equal(blocked.nextAvailableMs, reset);
+    assert.equal(reserveHealthQueue(blocked.state, 1, reset).allowed, true);
+  }
 });
 
 test('manual retries cannot bypass a recorded health or global daily pause', () => {
