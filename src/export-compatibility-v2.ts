@@ -220,7 +220,8 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
       typeof value === 'string' && value.includes(','))) return report('unsupported', [], ['LINK_ALPN_UNSUPPORTED']);
   if (!supportedConnectionFields(detail, target, true)) return report('unsupported', [],
     [type === 'vless' && detail.network === 'xhttp' && target === 'singbox' ? 'TRANSPORT_UNSUPPORTED' : 'FIELDS_NOT_ENCODABLE']);
-  if (target === 'link' && toLink(detail, 'compatibility-preview', true) === null) {
+  const linkProbe = target === 'link' && detail.udp === false ? { ...detail, udp: true } : detail;
+  if (target === 'link' && toLink(linkProbe, 'compatibility-preview', true) === null) {
     const codes: string[] = [];
     if (type === 'anytls') {
       if (detail['ech-opts'] && (detail['ech-opts'] as Record<string, unknown>).enable) codes.push('LINK_ECH_UNSUPPORTED');

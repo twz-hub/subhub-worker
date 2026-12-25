@@ -93,6 +93,12 @@ test('Shadowsocks exports reject orphan plugin options instead of treating them 
   assert.equal(buildConfig([asNode(orphanOptions)]).info.proxy_count, 0);
 });
 
+test('link exports skip nodes with UDP disabled rather than silently restoring UDP', () => {
+  const disabledUdp = { ...endpoint, type: 'vless', uuid, udp: false };
+  assert.equal(toLink(disabledUdp, 'disabled UDP'), null);
+  assert.deepEqual(exportLinks([asNode(disabledUdp)]), { text: '', proxy_count: 0, skipped: 1 });
+});
+
 test('sing-box mappings preserve TLS, Reality, transport, credentials and supported protocol parameters', () => {
   const detail = { ...endpoint, type: 'vless', uuid, tls: true, flow: 'xtls-rprx-vision', servername: 'tls.example.invalid',
     alpn: ['h2'], 'client-fingerprint': 'chrome', 'skip-cert-verify': true,

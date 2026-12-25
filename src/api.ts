@@ -3157,9 +3157,15 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/nodes/delete': async ctx => {
     const ids = cleanIds(ctx.data.ids); if (!ids.length) return fail('未选择节点');
+    const encodedIds = JSON.stringify(ids);
     const result = await ctx.env.DB.batch([
-      ctx.env.DB.prepare('DELETE FROM nodes WHERE id IN(SELECT value FROM json_each(?))').bind(JSON.stringify(ids)),
-      ctx.env.DB.prepare('UPDATE subscriptions SET content_hash=NULL WHERE EXISTS (SELECT 1 FROM json_each(node_ids) WHERE value IN (SELECT value FROM json_each(?)))').bind(JSON.stringify(ids)),
+      ctx.env.DB.prepare('DELETE FROM nodes WHERE id IN(SELECT value FROM json_each(?))').bind(encodedIds),
+      ctx.env.DB.prepare(`UPDATE subscriptions SET node_ids=(
+        SELECT json_group_array(value) FROM json_each(subscriptions.node_ids)
+        WHERE value NOT IN (SELECT value FROM json_each(?))
+      ),content_hash=NULL WHERE EXISTS (
+        SELECT 1 FROM json_each(node_ids) WHERE value IN (SELECT value FROM json_each(?))
+      )`).bind(encodedIds, encodedIds),
     ]);
     return ok({ deleted: result[0].meta.changes });
   },
