@@ -299,6 +299,22 @@ test('Base64 preview skips invalid TLS nodes when structured exports reject them
   await assert.rejects(apiRoutes['GET /api/preview'](context('clash')), /TLS/);
 });
 
+test('plain and Base64 link downloads reject empty output after every candidate is skipped', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  db.addNode('udp-disabled', { type: 'vless', server: 'udp-disabled.example.invalid', port: 443,
+    uuid: 'test-uuid-udp-disabled', tls: true, udp: false });
+  const context = (path: string) => ({ env: { DB: db } as unknown as Env,
+    url: new URL(path, 'https://synthetic.example.invalid'),
+    request: new Request(new URL(path, 'https://synthetic.example.invalid')), data: {} } as Context);
+
+  for (const format of ['links', 'base64']) {
+    const response = await apiRoutes['GET /api/export/links'](context('/api/export/links?format=' + format));
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), { ok: false, error: '没有可导出的节点' });
+  }
+});
+
 test('Clash downloads skip invalid TLS nodes and return validated YAML attachment headers', async t => {
   const db = new MemoryD1();
   t.after(() => db.close());

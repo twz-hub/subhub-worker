@@ -245,7 +245,7 @@
     retryAction = null;
     if (canExport(current)) {
       const format = target.value === 'singbox' ? 'sing-box JSON' : target.value === 'base64' ? 'Base64 链接文本' : 'Clash / Mihomo YAML';
-      status.textContent = current.node_count + ' 个已关联节点可导出；当前格式：' + format + '。未关联来源的节点不会包含在导出中。';
+      status.textContent = current.node_count + ' 个已关联节点；当前格式：' + format + '。实际导出数量取决于节点状态和格式兼容性。';
     } else if (current) {
       status.textContent = current.node_count
         ? current.node_count + ' 个已关联节点超过单次导出上限 ' + MAX_EXPORT_NODES + ' 个。请减少关联节点后刷新来源列表。'
@@ -405,6 +405,8 @@
       }
       const blob = await response.blob();
       if (!ownsRequest(owner)) return;
+      const exported = response.headers?.get('X-Subhub-Proxy-Count');
+      if (blob.size === 0 || exported === '0') throw new Error('当前格式没有可导出的节点，请检查节点状态或尝试其他格式。');
       const extension = format === 'clash' ? 'yaml' : format === 'singbox' ? 'json' : 'txt';
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
@@ -429,8 +431,9 @@
       }
       if (!ownsRequest(owner)) return;
       const size = formatBytes(blob.size);
-      status.textContent = current.name + ' · ' + current.node_count + ' 个关联节点已下载为 ' +
+      status.textContent = current.name + ' · 已下载 ' +
         (format === 'clash' ? 'Clash / Mihomo YAML' : format === 'singbox' ? 'sing-box JSON' : 'Base64 链接文本') +
+        (/^[1-9]\d*$/.test(exported) ? '，包含 ' + exported + ' 个节点' : '') +
         (size ? '，文件大小 ' + size : '') +
         (generated ? '。可复制刚生成的配置正文；内容含敏感连接信息，可随时清除页面暂存。' : tooLarge ? '；配置超过 2 MiB 暂存上限，不在页面保留正文，请从下载文件中复制。' : '；此浏览器暂不能读取已下载正文，仍可从下载文件中复制。');
     } catch (error) {

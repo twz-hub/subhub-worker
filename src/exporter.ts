@@ -462,8 +462,8 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
       group_count: outbounds.filter(o => ['selector', 'urltest'].includes(o.type)).length, countries } };
 }
 
-export function toLink(d: Record<string, any>, name: string, allowMissingCredentials = false): string | null {
-  if (typeof name !== 'string' || !hasValidTlsFlags(d) || !wellFormedStrings(d) || !wellFormedText(name) ||
+export function toLink(d: Record<string, any>, name: string, allowMissingCredentials = false, allowDisabledUdp = false): string | null {
+  if (typeof name !== 'string' || d.udp === false && !allowDisabledUdp || !hasValidTlsFlags(d) || !wellFormedStrings(d) || !wellFormedText(name) ||
       !supportedConnectionFields(d, 'link', allowMissingCredentials)) return null;
   const port = normalizeExportPort(d.port);
   const server = normalizeSubscriptionServer(d.server);
@@ -558,9 +558,9 @@ function wellFormedStrings(value: unknown, seen = new WeakSet<object>()): boolea
   return valid;
 }
 
-export function exportLinks(nodes: NodeRecord[], excludeDead = false, base64 = false) {
+export function exportLinks(nodes: NodeRecord[], excludeDead = false, base64 = false, allowDisabledUdp = false) {
   const active = nodes.filter(n => !n.disabled && (!excludeDead || n.status !== 'dead'));
-  const links = active.map(n => toLink(n.detail, n.name)).filter((x): x is string => Boolean(x));
+  const links = active.map(n => toLink(n.detail, n.name, false, allowDisabledUdp)).filter((x): x is string => Boolean(x));
   const text = links.join('\n');
   return { text: base64 ? base64Encode(text) : text, proxy_count: links.length, skipped: active.length - links.length };
 }

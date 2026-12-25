@@ -1,6 +1,5 @@
 import type { Context, Handler, NodeRecord } from './types';
-import { exportLinks, toSingboxConfig } from './exporter';
-import { serializeExport } from './export-preflight';
+import { renderExport } from './export-preflight';
 import { groupNodesBySource } from './source-groups';
 import { parseNode, getSettings } from './store';
 import { fail, ok, parseJSON, PublicError } from './util';
@@ -31,7 +30,7 @@ export const subscriptionToolRoutes: Record<string, Handler> = {
     const sourceId = ctx.url.searchParams.get('id') || '';
     if (!sourceIdPattern.test(sourceId)) return fail('订阅源编号无效');
     const target = ctx.url.searchParams.get('target') || 'clash';
-    if (!['clash', 'singbox', 'base64'].includes(target)) return fail('导出格式无效');
+    if (target !== 'clash' && target !== 'singbox' && target !== 'base64') return fail('导出格式无效');
 
     const source = await ctx.env.DB.prepare('SELECT id,name,node_ids FROM subscriptions WHERE id=?').bind(sourceId).first<any>();
     if (!source) return fail('订阅源不存在', 404);
@@ -50,20 +49,19 @@ export const subscriptionToolRoutes: Record<string, Handler> = {
     if (!nodes.length) throw new PublicError('此订阅源没有可导出的节点');
 
     const settings = await getSettings(ctx.env);
-    let body: string, contentType: string, filename: string;
+    const { text, info } = renderExport(nodes, target, settings, { clashDownload: true });
+    let contentType: string, filename: string;
     if (target === 'singbox') {
-      body = JSON.stringify(toSingboxConfig(nodes, settings.exclude_dead_in_sub).config, null, 2);
       contentType = 'application/json; charset=utf-8'; filename = 'subhub-source-singbox.json';
     } else if (target === 'base64') {
-      body = exportLinks(nodes, settings.exclude_dead_in_sub, true).text;
       contentType = 'text/plain; charset=utf-8'; filename = 'subhub-source-base64.txt';
     } else {
-      body = serializeExport(nodes, 'clash', settings, { clashDownload: true });
       contentType = 'text/yaml; charset=utf-8'; filename = 'subhub-source-clash.yaml';
     }
-    return new Response(body, { headers: {
+    return new Response(text, { headers: {
       'Content-Type': contentType,
       'Content-Disposition': `attachment; filename="${filename}"`,
+      'X-Subhub-Proxy-Count': String(info.proxy_count),
       'Cache-Control': 'no-store, private',
     } });
   },

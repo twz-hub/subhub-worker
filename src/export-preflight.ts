@@ -36,14 +36,15 @@ export function selectExportNodes(inventory: NodeRecord[], format: ExportCompati
 }
 
 export function renderExport(nodes: NodeRecord[], format: ExportCompatibilityFormat,
-  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, options: { clashDownload?: boolean } = {}) {
+  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>,
+  options: { clashDownload?: boolean; allowLossyLinks?: boolean } = {}) {
   const excludeDead = settings.exclude_dead_in_sub;
   if (format === 'singbox') {
     const built = toSingboxConfig(nodes, excludeDead);
     return { text: JSON.stringify(built.config, null, 2), info: built.info };
   }
   if (format === 'links' || format === 'base64') {
-    const links = exportLinks(nodes, excludeDead, format === 'base64');
+    const links = exportLinks(nodes, excludeDead, format === 'base64', options.allowLossyLinks);
     return { text: links.text, info: { proxy_count: links.proxy_count, group_count: 0 } };
   }
   const built = buildConfig(nodes, excludeDead, settings.clash_dns,
@@ -54,7 +55,8 @@ export function renderExport(nodes: NodeRecord[], format: ExportCompatibilityFor
 }
 
 export function serializeExport(nodes: NodeRecord[], format: ExportCompatibilityFormat,
-  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, options: { clashDownload?: boolean } = {}) {
+  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>,
+  options: { clashDownload?: boolean; allowLossyLinks?: boolean } = {}) {
   return renderExport(nodes, format, settings, options).text;
 }
 

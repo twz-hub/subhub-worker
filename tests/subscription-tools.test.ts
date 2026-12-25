@@ -66,6 +66,7 @@ test('source exports include only nodes referenced by the selected source in eac
 
   const clash = await subscriptionToolRoutes['GET /api/subs/export'](context('/api/subs/export?id=source-a&target=clash'));
   const yaml = await clash.text();
+  assert.equal(clash.headers.get('X-Subhub-Proxy-Count'), '2');
   assert.equal(clash.headers.get('cache-control'), 'no-store, private');
   assert.equal(clash.headers.get('content-disposition'), 'attachment; filename="subhub-source-clash.yaml"');
   assert.match(yaml, /a\.example\.net/);
@@ -75,12 +76,14 @@ test('source exports include only nodes referenced by the selected source in eac
 
   const singbox = await subscriptionToolRoutes['GET /api/subs/export'](context('/api/subs/export?id=source-a&target=singbox'));
   const singboxConfig = await singbox.json() as any;
+  assert.equal(singbox.headers.get('X-Subhub-Proxy-Count'), '2');
   assert.ok(singboxConfig.outbounds.some((item: any) => item.server === 'a.example.net'));
   assert.ok(singboxConfig.outbounds.some((item: any) => item.server === 'c.example.net'));
   assert.ok(!singboxConfig.outbounds.some((item: any) => item.server === 'b.example.net'));
 
   const base64 = await subscriptionToolRoutes['GET /api/subs/export'](context('/api/subs/export?id=source-a&target=base64'));
   const decoded = atob(await base64.text());
+  assert.equal(base64.headers.get('X-Subhub-Proxy-Count'), '2');
   assert.match(decoded, /a\.example\.net/);
   assert.match(decoded, /c\.example\.net/);
   assert.doesNotMatch(decoded, /b\.example\.net/);
@@ -101,6 +104,20 @@ test('source Clash download skips invalid TLS nodes and remains an attached YAML
   assert.deepEqual(parsed.errors, []);
   assert.equal(parsed.kind, 'clash');
   assert.deepEqual(parsed.nodes.map(node => node.detail.server), ['good.example.net']);
+  assert.equal(response.headers.get('X-Subhub-Proxy-Count'), '1');
+});
+
+test('source export counts exclude disabled nodes even for nonempty config wrappers', async t => {
+  const { db, context } = fixture(t);
+  db.addNode('node-a', 'Node A', 'a.example.net');
+  db.addSubscription('source-a', ['node-a'], 'https://test.invalid/');
+  db.sqlite.exec('UPDATE nodes SET disabled=1');
+  for (const target of ['clash', 'singbox', 'base64']) {
+    const response = await subscriptionToolRoutes['GET /api/subs/export'](context('/api/subs/export?id=source-a&target=' + target));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('X-Subhub-Proxy-Count'), '0');
+    assert.equal((await response.text()).length === 0, target === 'base64');
+  }
 });
 
 test('source export rejects unknown sources, invalid IDs and unsupported formats', async t => {

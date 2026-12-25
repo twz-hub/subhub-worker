@@ -236,22 +236,43 @@ test('source tools load and download the selected format in the current session'
   assert.match(view.status.textContent, /当前格式：sing-box JSON/);
   const exporting = view.download.click();
   assert.match(view.requests.at(-1).url, /target=singbox/);
-  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, size: 1536, text: async () => 'sensitive singbox config' }) });
+  view.requests.at(-1).resolve({ ok: true, status: 200, headers: new Headers({ 'X-Subhub-Proxy-Count': '1' }),
+    blob: async () => ({ synthetic: true, size: 1536, text: async () => 'test config' }) });
   await exporting;
   assert.equal(view.downloads.length, 1);
   assert.equal(view.downloads[0].name, 'subhub-source.json');
   assert.match(view.status.textContent, /已下载/);
+  assert.match(view.status.textContent, /1 个节点/);
+  assert.doesNotMatch(view.status.textContent, /2 个/);
   assert.match(view.status.textContent, /sing-box JSON/);
   assert.match(view.status.textContent, /文件大小 1\.5 KiB/);
   assert.match(view.status.textContent, /可复制刚生成的配置正文/);
   assert.equal(view.copy.hidden, false);
   const requestCount = view.requests.length;
   await view.copy.click();
-  assert.deepEqual(view.copied, ['sensitive singbox config']);
+  assert.deepEqual(view.copied, ['test config']);
   assert.equal(view.requests.length, requestCount);
   assert.match(view.status.textContent, /含敏感连接信息/);
   assert.equal(view.status.getAttribute?.('aria-atomic') || view.status['aria-atomic'], 'true');
   assert.equal(view.source.disabled, true);
+});
+
+test('source exports never download or stage a zero-node config or a legacy empty body', async () => {
+  for (const format of ['clash', 'singbox', 'base64']) {
+    const view = fixture();
+    await load(view);
+    view.target.value = format;
+    await view.target.dispatch('change');
+    const exporting = view.download.click();
+    const headers = format === 'base64' ? new Headers() : new Headers({ 'X-Subhub-Proxy-Count': '0' });
+    view.requests.at(-1).resolve({ ok: true, headers, blob: async () => new Blob([format === 'base64' ? '' : 'empty config wrapper']) });
+    await exporting;
+    assert.equal(view.objectUrls.length, 0);
+    assert.equal(view.downloads.length, 0);
+    assert.equal(view.copy.hidden, true);
+    assert.match(view.status.textContent, /没有可导出的节点/);
+    assert.equal(view.retry.hidden, false);
+  }
 });
 
 test('load and export failures offer safe retry actions with useful guidance', async () => {
@@ -276,6 +297,7 @@ test('load and export failures offer safe retry actions with useful guidance', a
   view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, text: async () => 'retry config' }) });
   await retrying;
   assert.equal(view.downloads.length, 1);
+  assert.doesNotMatch(view.status.textContent, /2 个/);
 });
 
 test('successful manual retries move focus away from controls that become hidden', async () => {
@@ -381,7 +403,7 @@ test('failed source refresh keeps stale inventory warnings and a retry across op
   ] }) });
   await retrying;
   assert.equal(view.retry.hidden, true);
-  assert.match(view.status.textContent, /3 个已关联节点可导出/);
+  assert.match(view.status.textContent, /3 个已关联节点；/);
   assert.doesNotMatch(view.status.textContent, /上次成功读取的结果/);
 });
 
@@ -480,7 +502,7 @@ test('refresh never silently changes an unavailable source selection to another 
   view.source.value = 'replacement';
   await view.source.dispatch('change');
   assert.equal(view.download.disabled, false);
-  assert.match(view.status.textContent, /4 个已关联节点可导出/);
+  assert.match(view.status.textContent, /4 个已关联节点；/);
   await load(view, 'Replacement source', 'replacement');
   assert.equal(view.source.value, 'replacement');
   assert.equal(view.source.children.length, 1);

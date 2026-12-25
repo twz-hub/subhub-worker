@@ -555,6 +555,26 @@ test('account shows the current profile and opens the existing security flow', a
   assert.equal(f.security(), 1);
 });
 
+test('failed favorites clear keeps the persisted list visible and retryable without success feedback', async () => {
+  const key = 'subhub:user-favorites:v1:alice';
+  const view = fixture({}, new Map([[key, JSON.stringify(['line-1'])]]));
+  const loading = view.workspace.load('my-account'); view.respond(overview()); await loading;
+  const clear = view.element('userClearFavorites');
+  view.setStorageFailure(true);
+  await clear.fire();
+  assert.deepEqual(JSON.parse(view.suppliedStorage.get(key)), ['line-1']);
+  assert.match(view.element('userAccountFavorites').textContent, /已收藏 1 条/);
+  assert.equal(clear.disabled, false);
+  assert.match(view.messages.at(-1).text, /清理失败/);
+  assert.equal(view.messages.some(message => message.text.includes('已清理')), false);
+  view.setStorageFailure(false);
+  await clear.fire();
+  assert.deepEqual(JSON.parse(view.suppliedStorage.get(key)), []);
+  assert.match(view.element('userAccountFavorites').textContent, /已收藏 0 条/);
+  assert.equal(clear.disabled, true);
+  assert.match(view.messages.at(-1).text, /已清理/);
+});
+
 test('clear favorites confirms the captured list and preserves additions made after confirmation opened', async () => {
   const f = fixture({}, new Map([['subhub:user-favorites:v1:alice', JSON.stringify(['saved-1'])]]));
   let loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;

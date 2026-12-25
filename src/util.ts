@@ -140,7 +140,8 @@ export function parseJSON<T>(value: unknown, fallback: T): T {
 }
 
 export function cleanIds(value: unknown): string[] {
-  return Array.isArray(value) ? [...new Set(value.filter(x => typeof x === 'string' && x.length <= 128))].slice(0, 5000) : [];
+  return Array.isArray(value) && value.length <= 5000 && value.every(item => typeof item === 'string' && item.length <= 128)
+    ? [...new Set(value as string[])] : [];
 }
 
 export function jsonBatches(rows: unknown[], maxRows = 100, maxBytes = 500000): string[] {

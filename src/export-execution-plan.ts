@@ -163,7 +163,9 @@ export async function executeExportExecutionPlan(inventory: NodeRecord[], input:
 
   const selected = selectExportNodes(inventory, plan.intent.format, settings, template, groups);
   const page = selected.slice(plan.offset, plan.offset + plan.intent.limit);
-  const text = serializeExport(page, plan.intent.format, settings, { clashDownload: plan.intent.format === 'clash' });
+  const text = serializeExport(page, plan.intent.format, settings, {
+    clashDownload: plan.intent.format === 'clash', allowLossyLinks: plan.intent.acceptLossy,
+  });
   const bytes = textEncoder.encode(text).byteLength;
   return { plan: { ...plan, steps: plan.steps.map(step => step.id === 'serialize' ? { ...step, status: 'complete' } : step) },
     text, ...outputMetadata(plan.intent.format), bytes, sha256: await sha256(text) };

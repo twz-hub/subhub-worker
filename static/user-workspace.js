@@ -308,13 +308,11 @@
     } catch { return new Set(); }
   }
 
-  function saveFavorites() {
-    try { localStorage.setItem(FAVORITES_PREFIX + owner.id, JSON.stringify([...favorites])); }
-    catch {
-      if (!storageWarning) deps.toast('浏览器存储不可用，收藏仅在当前页面保留。', 'warn');
-      storageWarning = true;
-    }
-    renderFavoriteCounts();
+  function persistFavorites(next) {
+    try { localStorage.setItem(FAVORITES_PREFIX + owner.id, JSON.stringify([...next])); }
+    catch { return false; }
+    storageWarning = false;
+    return true;
   }
 
   function resetCountryOptions() {
@@ -592,7 +590,11 @@
       if (favorites.size >= FAVORITES_LIMIT) { deps.toast('最多收藏 100 条线路，请先取消部分收藏。', 'warn'); return; }
       favorites.add(id);
     }
-    saveFavorites(); renderNodeRows();
+    if (!persistFavorites(favorites) && !storageWarning) {
+      deps.toast('浏览器存储不可用，收藏仅在当前页面保留。', 'warn');
+      storageWarning = true;
+    }
+    renderFavoriteCounts(); renderNodeRows();
     if (query.favorites) {
       query.offset = 0;
       if (restoreFocus) controls.nodes.search.focus?.({ preventScroll: true });
@@ -608,8 +610,14 @@
     try {
       const confirmed = await deps.confirmModal('清空本机收藏', '将清除本账号在当前浏览器中的 ' + captured.length + ' 条收藏，是否继续？', '清空收藏');
       if (!sameSession(session, currentSession()) || !confirmed) return;
-      for (const id of captured) favorites.delete(id);
-      saveFavorites(); renderNodeRows();
+      const remaining = new Set(favorites);
+      for (const id of captured) remaining.delete(id);
+      if (!persistFavorites(remaining)) {
+        deps.toast('本机收藏清理失败，请检查浏览器存储权限后重试。', 'err');
+        return;
+      }
+      favorites = remaining;
+      renderFavoriteCounts(); renderNodeRows();
       deps.toast('本机收藏已清理');
       if (query.favorites) { query.offset = 0; await loadNodes(); }
     } finally {
