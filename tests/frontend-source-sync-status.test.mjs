@@ -131,6 +131,18 @@ test('status descriptions report contract timestamps, counters and high hash-hit
   assert.ok(report.details.some(value => value.includes('预计最早自动同步')));
 });
 
+test('future automatic sync estimates remain visible without accepting future history', () => {
+  const { panel } = fixture();
+  const report = panel.describe(source({
+    nextSyncAt: '2026-12-12T13:00:00.000Z',
+    lastAttemptAt: '2026-12-12T13:00:00.000Z',
+  }), now);
+  assert.ok(report.details.some(value => value.includes('预计最早自动同步')));
+  assert.doesNotMatch(report.details.join(' · '), /最近尝试/);
+  const tooFar = panel.describe(source({ nextSyncAt: '2026-12-15T12:00:00.000Z' }), now);
+  assert.doesNotMatch(tooFar.details.join(' · '), /预计最早自动同步/);
+});
+
 test('unknown, disabled and quota-paused sources avoid false stale alerts', () => {
   const { panel } = fixture();
   assert.equal(panel.describe(source({ scheduleReason: 'remote_disabled' }), now).warning, false);

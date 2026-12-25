@@ -1,8 +1,15 @@
-import { PublicError } from './util';
+import { PublicError, sha256 } from './util';
 
 const lifetimeMs = 5 * 60_000;
+const inventoryQuery = 'SELECT id FROM nodes ORDER BY id LIMIT 5001';
 type RepairUpdate = { id: string; before: string; after: string; removedMissingReferences: number; removedDuplicateReferences: number };
-type RepairPlan = { version: 1; expiresAt: number; updates: RepairUpdate[] };
+type RepairPlan = { version: 1; action: 'apply' | 'rollback'; nodeSnapshot: string; expiresAt: number; updates: RepairUpdate[] };
+
+async function readNodeIds(db: D1Database) {
+  const nodes = await db.prepare(inventoryQuery).all<{ id: string }>();
+  if (nodes.results.length > 5000) throw new PublicError('一致性修复超出库存上限');
+  return nodes.results.map(row => row.id);
+}
 
 function encode(value: Uint8Array) {
   let binary = '';
@@ -37,12 +44,12 @@ async function decryptPlan(secret: string, token: string) {
 
 export async function createConsistencyRepairPlan(db: D1Database, secret: string, nowMs = Date.now()) {
   if (!secret || secret.length < 32) throw new PublicError('一致性修复需要有效会话密钥');
-  const [subscriptions, nodes] = await Promise.all([
+  const [subscriptions, nodeIds] = await Promise.all([
     db.prepare('SELECT id,node_ids FROM subscriptions ORDER BY id LIMIT 101').all<{ id: string; node_ids: string | null }>(),
-    db.prepare('SELECT id FROM nodes ORDER BY id LIMIT 5001').all<{ id: string }>(),
+    readNodeIds(db),
   ]);
-  if (subscriptions.results.length > 100 || nodes.results.length > 5000) throw new PublicError('一致性修复超出库存上限');
-  const inventory = new Set(nodes.results.map(row => row.id));
+  if (subscriptions.results.length > 100) throw new PublicError('一致性修复超出库存上限');
+  const inventory = new Set(nodeIds);
   const updates: RepairUpdate[] = [];
   for (const row of subscriptions.results) {
     if (typeof row.node_ids !== 'string' || row.node_ids.length > 131072) throw new PublicError('订阅节点引用损坏或超限');
@@ -62,7 +69,8 @@ export async function createConsistencyRepairPlan(db: D1Database, secret: string
     if (removedMissingReferences || removedDuplicateReferences) updates.push({ id: row.id, before: row.node_ids,
       after: JSON.stringify(next), removedMissingReferences, removedDuplicateReferences });
   }
-  const plan: RepairPlan = { version: 1, expiresAt: nowMs + lifetimeMs, updates };
+  const plan: RepairPlan = { version: 1, action: 'apply', nodeSnapshot: await sha256(JSON.stringify(nodeIds)),
+    expiresAt: nowMs + lifetimeMs, updates };
   const token = await encryptPlan(secret, plan);
   if (token.length > 1_000_000) throw new PublicError('一致性修复计划过大，请缩小库存后重试');
   return { version: 1, dryRun: true, expiresAt: new Date(plan.expiresAt).toISOString(), affectedSubscriptions: updates.length,
@@ -74,7 +82,8 @@ export async function createConsistencyRepairPlan(db: D1Database, secret: string
 export async function readConfirmedConsistencyRepair(token: unknown, secret: string, nowMs = Date.now()) {
   if (typeof token !== 'string' || token.length > 1_000_000 || !secret || secret.length < 32) throw new PublicError('一致性修复计划无效');
   const plan = await decryptPlan(secret, token);
-  if (!plan || plan.version !== 1 || !Number.isSafeInteger(plan.expiresAt) || plan.expiresAt <= nowMs || !Array.isArray(plan.updates) || plan.updates.length > 100 ||
+  if (!plan || plan.version !== 1 || !['apply', 'rollback'].includes(plan.action) || !/^[a-f0-9]{64}$/.test(plan.nodeSnapshot) ||
+      !Number.isSafeInteger(plan.expiresAt) || plan.expiresAt <= nowMs || !Array.isArray(plan.updates) || plan.updates.length > 100 ||
       plan.updates.some(update => !update || typeof update.id !== 'string' || !/^[\w-]{1,128}$/.test(update.id) ||
         typeof update.before !== 'string' || typeof update.after !== 'string' || update.before === update.after ||
         !Number.isSafeInteger(update.removedMissingReferences) || update.removedMissingReferences < 0 ||
@@ -86,18 +95,24 @@ export async function readConfirmedConsistencyRepair(token: unknown, secret: str
 }
 
 export async function createConsistencyRollbackToken(plan: RepairPlan, secret: string, nowMs = Date.now()) {
-  if (!secret || secret.length < 32 || plan.version !== 1 || plan.expiresAt <= nowMs) throw new PublicError('一致性回滚计划无效');
+  if (!secret || secret.length < 32 || plan.version !== 1 || plan.action !== 'apply' || plan.expiresAt <= nowMs) throw new PublicError('一致性回滚计划无效');
   const updates = plan.updates.map(update => ({ ...update, before: update.after, after: update.before }));
-  const token = await encryptPlan(secret, { version: 1, expiresAt: Math.min(plan.expiresAt, nowMs + lifetimeMs), updates });
+  const token = await encryptPlan(secret, { ...plan, action: 'rollback', expiresAt: Math.min(plan.expiresAt, nowMs + lifetimeMs), updates });
   if (token.length > 1_000_000) throw new PublicError('一致性回滚计划过大');
   return token;
 }
 
-export function applyConsistencyRepairPlan(db: D1Database, updates: RepairUpdate[]) {
-  if (!updates.length) return db.batch([]);
-  const writes = updates.flatMap(update => [
-    db.prepare('UPDATE subscriptions SET node_ids=? WHERE id=? AND node_ids=?').bind(update.after, update.id, update.before),
-    db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json('consistency repair transaction conflict') END AS valid"),
-  ]);
-  return db.batch(writes);
+export async function applyConsistencyRepairPlan(db: D1Database, plan: RepairPlan) {
+  const nodeIds = JSON.stringify(await readNodeIds(db));
+  if (await sha256(nodeIds) !== plan.nodeSnapshot) throw new PublicError('节点库存已变化，请重新生成修复计划');
+  if (plan.expiresAt <= Date.now()) throw new PublicError('一致性修复计划已过期，请重新生成修复计划');
+  if (!plan.updates.length) return;
+  const guard = db.prepare(`SELECT CASE WHEN (SELECT json_group_array(id) FROM (${inventoryQuery}))=?
+    THEN 1 ELSE json('consistency repair inventory conflict') END AS valid`).bind(nodeIds);
+  const write = db.prepare(`UPDATE subscriptions SET node_ids=json_extract(change.value,'$.after'),content_hash=NULL
+    FROM json_each(?) AS change WHERE subscriptions.id=json_extract(change.value,'$.id')
+      AND subscriptions.node_ids=json_extract(change.value,'$.before')`).bind(JSON.stringify(plan.updates));
+  const check = db.prepare("SELECT CASE WHEN changes()=? THEN 1 ELSE json('consistency repair transaction conflict') END AS valid")
+    .bind(plan.updates.length);
+  return db.batch([guard, write, check]);
 }

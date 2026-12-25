@@ -111,6 +111,20 @@ test('recently expired supplier snapshots are expired rather than a negative-zer
   assert.equal(descendants(view.root).some(item => item.className === 'panel-sub-health-calendar'), false);
 });
 
+test('expiry days follow Beijing calendar dates rather than remaining hours', () => {
+  const now = Date.parse('2026-12-12T15:00:00Z');
+  const view = fixture([0, 3599, 3600].map(seconds => ({ traffic: { expire: now / 1000 + seconds } })));
+  view.context.Date = class extends Date { static now() { return now; } };
+  const data = view.api.update();
+  assert.deepEqual(Array.from(data.sources, source => source.expiryDays), [-1, 0, 1]);
+  const today = view.root.querySelector('.panel-sub-health-calendar').querySelectorAll('button')[0];
+  assert.equal(today.disabled, false);
+  today.handlers.click();
+  const cards = view.root.querySelector('.panel-sub-health-cards').children;
+  assert.deepEqual(cards.map(card => card.hidden), [true, false, true]);
+  assert.match(cards[1].textContent, /今天到期/);
+});
+
 test('expiry reminders use only bounded provider expiry snapshots and trends link locally', () => {
   const now = Math.floor(Date.now() / 1000) * 1000;
   const expired = Math.floor((now - DAY) / 1000), soon = Math.floor((now + 5 * DAY) / 1000);

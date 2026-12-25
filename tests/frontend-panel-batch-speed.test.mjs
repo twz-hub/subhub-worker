@@ -18,5 +18,42 @@ test('English batch preview keeps user node names and explains the TCP evidence'
   assert.match(root.textContent, /我的节点/);
   root.children[1].children[0].onclick();
   assert.equal(started, 1);
-  assert.match(root.children[2].textContent, /Handed to the existing batch/);
+  assert.match(root.children[2].textContent, /Requested the existing batch/);
+  assert.match(root.children[2].textContent, /Confirm task status/);
+});
+
+test('batch preview reports an uncertain handoff and retries when the main test flow is available', () => {
+  const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+  const view = fixture(), parent = view.document.createElement('main');
+  const state = { nodes: [{ id: 'a', name: 'A' }], selected: new Set(['a']), runtime: { checking: false } };
+  let started = 0;
+  const main = { disabled: true, click() {
+    if (!this.disabled && !state.runtime?.checking && state.nodeTestEpoch !== 1) started++;
+  } };
+  const registration = name => app.indexOf(`globalThis.SubHubPanelDeferredAssets?.register('${name}'`);
+  runInNewContext(app.slice(app.indexOf('async function requestNodeTest('), app.indexOf('async function runTestAll()')) +
+    app.slice(registration('batchSpeed'), registration('shareCard')), {
+    state, authEpoch: 1, isAdmin: () => true, $: selector => selector === '#btnTestSelected' ? main : null,
+    SubHubPanelBatchSpeed: view.api, SubHubPanelDeferredAssets: { register(name, mount) { mount(parent); } },
+  });
+  const [, controls, status] = parent.children[0].children;
+  const button = controls.children[0];
+  button.onclick();
+  assert.match(status.textContent, /稍后重试/);
+  assert.doesNotMatch(status.textContent, /已交给/);
+  main.disabled = false;
+  state.runtime.checking = true;
+  button.onclick();
+  assert.match(status.textContent, /已尝试.*确认/);
+  assert.equal(started, 0);
+  state.runtime.checking = false;
+  state.nodeTestEpoch = 1;
+  button.onclick();
+  assert.match(status.textContent, /已尝试.*确认/);
+  assert.equal(started, 0);
+  state.nodeTestEpoch = null;
+  button.onclick();
+  assert.equal(started, 1);
+  assert.match(status.textContent, /已尝试/);
+  assert.match(status.textContent, /若未启动.*重试/);
 });

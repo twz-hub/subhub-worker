@@ -19,7 +19,7 @@ function finiteNumber(value: unknown): number | null {
   return Number.isFinite(number) ? number : null;
 }
 
-function timestamp(value: unknown): number | null {
+export function healthTimestamp(value: unknown): number | null {
   if (typeof value !== 'string' || value.length > 64 || !value.trim()) return null;
   const text = value.replace('t', 'T').replace(' ', 'T');
   const normalized = /(?:[zZ]|[+-]\d{2}:\d{2})$/.test(text) ? text : text + '+08:00';
@@ -41,7 +41,7 @@ function timestamp(value: unknown): number | null {
 }
 
 function dayOf(value: unknown): string | null {
-  const at = timestamp(value);
+  const at = healthTimestamp(value);
   if (at === null) return null;
   return BEIJING_DAY.format(at);
 }
@@ -122,7 +122,7 @@ export function buildHealthAnalytics(rows: AnalyticsRow[], days = 14, nowMs = Da
     for (const raw of history.slice(-40)) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const item = raw as HistoryEntry;
-      const at = timestamp(item.t);
+      const at = healthTimestamp(item.t);
       if (at === null || at < cutoff || at > nowMs) continue;
       const day = BEIJING_DAY.format(at);
       const point = trend.get(day) || { checks: 0, alive: 0, dead: 0, skipped: 0, latencies: [] };
@@ -221,7 +221,7 @@ export function buildProbeAggregates(rows: AnalyticsRow[], days = 14, group: Pro
     for (const raw of parsed.slice(-40)) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { malformed++; continue; }
       const item = raw as HistoryEntry;
-      const at = timestamp(item.t);
+      const at = healthTimestamp(item.t);
       if (at === null || at > nowMs) { malformed++; continue; }
       if (at < cutoff) { outsideWindow++; continue; }
       const success = probeOutcome(item);

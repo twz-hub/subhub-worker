@@ -348,6 +348,71 @@ test('a capture started after a pending clear wins without losing the existing h
   assert.equal(history.snapshots[1].capturedAt, clock + DAY);
 });
 
+for (const change of ['clear', 'replace', 'new account']) {
+  test(`capture respects another tab's ${change} during source fingerprinting`, async () => {
+    const storage = new Map();
+    const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+    const seed = fixture([source], { accountId: 'race-account', storage });
+    if (change !== 'new account') assert.equal((await seed.api.capture(clock)).saved, true);
+    const delayed = gatedCrypto();
+    const pendingSource = { ...source, traffic: { ...source.traffic, upload: 4 }, traffic_updated: new Date(clock).toISOString() };
+    const tabA = fixture([pendingSource], { accountId: 'race-account', storage, crypto: delayed.crypto });
+    const tabB = fixture([{ ...pendingSource, traffic: { ...source.traffic, upload: 8 } }], {
+      accountId: change === 'new account' ? 'another-account' : 'race-account', storage,
+    });
+    const findCapture = () => descendants(tabA.root).find(node => node.tag === 'button' && node.textContent.includes('记录当前快照'));
+    await waitFor(() => !findCapture().disabled);
+    delayed.pause();
+    const capturing = findCapture().events.click();
+    await waitFor(() => delayed.gates.length === 1);
+    delayed.gates[0].release();
+    await waitFor(() => delayed.gates.length === 2);
+    if (change === 'clear') assert.equal((await tabB.api.clearHistory()).cleared, true);
+    else assert.equal((await tabB.api.capture(clock + DAY)).saved, true);
+    const latest = new Map(storage);
+    delayed.resume();
+    delayed.gates[1].release();
+    await capturing;
+    if (change === 'new account') {
+      const index = JSON.parse(storage.get('subhub:subscription-traffic-history:index:v1'));
+      const accountKeys = [...storage.keys()].filter(key => key.startsWith('subhub:subscription-traffic-history:v1:'));
+      assert.equal(accountKeys.length, 2);
+      assert.deepEqual(index.accounts.sort(), accountKeys.map(key => key.slice(key.lastIndexOf(':') + 1)).sort());
+    } else {
+      assert.deepEqual(storage, latest, 'a stale capture cannot restore deleted history or overwrite newer snapshots');
+      await waitFor(() => !findCapture().disabled);
+      assert.match(tabA.root.textContent, /其他标签页.*重试/);
+    }
+  });
+}
+
+test('history writes share an exclusive lock and check the session after waiting for it', async () => {
+  const storage = new Map();
+  const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };
+  const waiting = [];
+  const locks = { request(name, options, task) {
+    return new Promise(resolve => waiting.push({ name, mode: options.mode, run: () => resolve(task()) }));
+  } };
+  const tabA = fixture([source], { accountId: 'race-account', storage });
+  const tabB = fixture([source], { accountId: 'another-account', storage });
+  assert.equal((await tabB.api.capture(clock)).saved, true);
+  const latest = new Map(storage);
+  tabA.context.navigator = tabB.context.navigator = { locks };
+  const capturing = tabA.api.capture(clock);
+  await waitFor(() => waiting.length === 1);
+  const clearing = tabB.api.clearHistory();
+  await waitFor(() => waiting.length === 2);
+  assert.equal(waiting[0].name, waiting[1].name);
+  assert.deepEqual(waiting.map(request => request.mode), ['exclusive', 'exclusive']);
+  assert.deepEqual(storage, latest, 'nothing is written while waiting for the lock');
+  tabA.logout();
+  tabB.logout();
+  waiting.forEach(request => request.run());
+  assert.equal((await capturing).state, 'operation-cancelled');
+  assert.equal((await clearing).state, 'operation-cancelled');
+  assert.deepEqual(storage, latest);
+});
+
 test('account history slots cap at eight and a cleared slot can be reused', async () => {
   const storage = new Map();
   const source = { id: 'stable-source', traffic: { total: 100, upload: 1, download: 2 }, traffic_updated: current };

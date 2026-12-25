@@ -8,6 +8,7 @@
   const POLL_INTERVAL_MS = 60000;
   const MAX_POLL_DELAY_MS = 900000;
   const MAX_FAILURES = 5;
+  const MAX_FUTURE_SYNC_MS = 48 * 60 * 60 * 1000;
   const SCHEDULES = {
     remote_disabled: '部署策略已暂停远程同步',
     auto_sync_disabled: '自动同步未启用',
@@ -115,10 +116,11 @@
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
   }
 
-  function validTimestamp(value, now = Date.now()) {
+  function validTimestamp(value, now = Date.now(), allowFuture = false) {
     if (typeof value !== 'string' || value.length > 40 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value)) return null;
     const stamp = Date.parse(value);
-    return Number.isFinite(stamp) && stamp <= now + 5 * 60 * 1000 ? stamp : null;
+    const latest = now + (allowFuture ? MAX_FUTURE_SYNC_MS : 5 * 60 * 1000);
+    return Number.isFinite(stamp) && stamp <= latest ? stamp : null;
   }
 
   function describe(source, now = Date.now()) {
@@ -154,7 +156,7 @@
     const error = typeof errorCode === 'string' && Object.hasOwn(ERRORS, errorCode) ? ERRORS[errorCode] : null;
     const errorAt = validTimestamp(source?.lastError?.at, now);
     const errorMessage = error ? error + (errorAt ? '（' + time(errorAt) + '）' : '') + '。' : null;
-    const nextSync = validTimestamp(source?.nextSyncAt, now);
+    const nextSync = validTimestamp(source?.nextSyncAt, now, true);
     const lastAttempt = validTimestamp(source?.lastAttemptAt, now);
     const lastChanged = validTimestamp(source?.lastContentChangedAt, now);
     const lastHitAt = validTimestamp(source?.lastHashHitAt, now);

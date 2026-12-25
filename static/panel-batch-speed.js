@@ -26,8 +26,14 @@
       table.appendChild(create('li', (typeof node.name === 'string' ? node.name.slice(0, 120) : text('未命名节点', 'Unnamed node')) + ' · ' + state + ' · TCP ' + latency));
     }
     body.appendChild(table);
-    button.disabled = !list.length;
-    button.onclick = () => { if (allowed() && owner === epoch() && render === generation && list.length) { status.textContent = text('已交给现有批量测活流程；请查看节点状态更新。', 'Handed to the existing batch health-check flow. Watch for node status updates.'); dependencies.start?.(); } };
+    button.disabled = !list.length || typeof dependencies.start !== 'function';
+    button.onclick = () => {
+      if (!allowed() || owner !== epoch() || render !== generation || button.disabled) return;
+      status.textContent = dependencies.start() === false
+        ? text('批量测活暂不可用，请稍后重试。', 'Batch health checks are unavailable. Please try again later.')
+        : text('已尝试触发原有批量测活流程；请查看节点状态确认，若未启动请稍后重试。',
+          'Requested the existing batch health-check flow. Confirm task status; retry if it did not start.');
+    };
     return list;
   }
   function clear() { generation++; owner = null; if (root) root.hidden = true; body?.replaceChildren(); if (button) button.disabled = true; }

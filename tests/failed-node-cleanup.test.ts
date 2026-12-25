@@ -3,6 +3,7 @@ import test from 'node:test';
 import { failedNodeCleanupMatchesSnapshot, normalizeFailedNodeCleanupPolicy, planFailedNodeCleanup } from '../src/failed-node-cleanup';
 import { buildDedupPolicyV2 } from '../src/dedup-policy-v2';
 import { scoreNodeQuality } from '../src/node-quality';
+import { createImportSource } from '../src/source-groups';
 
 const now = Date.parse('2026-12-14T12:00:00Z');
 const old = '2026-12-01T00:00:00.000Z';
@@ -73,4 +74,27 @@ test('failed exact duplicates retain one stable keeper while protocol conflicts 
   const protocols = await planFailedNodeCleanup({ nodes: [node('vless', { fingerprint: 'b'.repeat(64) }),
     node('trojan', { fingerprint: 'c'.repeat(64) })], subscriptions: [] }, undefined, now);
   assert.equal(protocols.candidates.length, 2);
+});
+
+test('failed-node cleanup never treats a normalized invalid calendar date as deletion evidence', async () => {
+  const dates = ['2026-02-29T00:00:00Z', '2026-02-30 00:00:00', '2026-01-10T24:00:00+08:00', '2024-02-29 12:00:00'];
+  const nodes = dates.map((last_check, index) => node(`row-${index}`, { last_check, fingerprint: String(index).repeat(64) }));
+  const plan = await planFailedNodeCleanup({ nodes, subscriptions: [] }, undefined, now);
+  assert.deepEqual(plan.candidates.map(candidate => candidate.id), ['row-3']);
+  assert.deepEqual(plan.retained, nodes.slice(0, 3).map(row => ({ id: row.id, reason: 'invalid_evidence' })));
+});
+
+test('failed-node cleanup protects current and legacy manual ownership unless explicitly included', async () => {
+  const manualSources = ['manual', 'text', 'url', 'restore', createImportSource()];
+  const rows = manualSources.map((source, index) => node('manual-' + index, {
+    fingerprint: String(index + 1).repeat(64), source,
+  }));
+  rows.push(node('orphaned-subscription', { fingerprint: 'f'.repeat(64), source: 'sub:removed-feed' }));
+  const plan = await planFailedNodeCleanup({ nodes: rows, subscriptions: [] }, undefined, now);
+  assert.deepEqual(plan.candidates.map(candidate => candidate.id), ['orphaned-subscription']);
+  assert.deepEqual(plan.retained.map(entry => [entry.id, entry.reason]),
+    manualSources.map((_source, index) => ['manual-' + index, 'manual_source']));
+  const explicit = await planFailedNodeCleanup({ nodes: rows, subscriptions: [] }, { includeManual: true }, now);
+  assert.deepEqual(explicit.candidates.map(candidate => candidate.id), rows.map(row => row.id));
+  assert.deepEqual(explicit.retained, []);
 });

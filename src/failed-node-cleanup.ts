@@ -1,8 +1,8 @@
+import { healthTimestamp } from './health-analytics';
 import { PublicError, sha256 } from './util';
 
 export const FAILED_NODE_CLEANUP_LIMITS = Object.freeze({ nodes: 5000, subscriptions: 100, deleteBatch: 500,
   maxAgeHours: 24 * 365, maxFailStreak: 9999 });
-const DAY_MS = 86_400_000;
 
 export interface FailedNodeCleanupPolicy {
   minFailStreak: number;
@@ -41,7 +41,7 @@ export interface FailedNodeCleanupPlan {
 export interface ConfirmedFailedNodeCleanup {
   version: 1;
   expiresAt: number;
-  candidates: Array<FailedNodeCleanupCandidate & { nodeSnapshot: FailedNodeCleanupNode }>;
+  candidates: FailedNodeCleanupCandidate[];
   subscriptionSnapshot: string;
 }
 
@@ -71,13 +71,6 @@ export function normalizeFailedNodeCleanupPolicy(input: unknown = undefined): Fa
   }
   return { minFailStreak, minDeadHours, maxDeletes, includePinned: value.includePinned === true,
     includeManual: value.includeManual === true };
-}
-
-function validTimestamp(value: unknown): number | null {
-  if (typeof value !== 'string' || value.length > 64 || !/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)?$/i.test(value)) return null;
-  const text = value.replace(' ', 'T');
-  const timestamp = Date.parse(text + (/(?:Z|[+-]\d\d:\d\d)$/i.test(text) ? '' : '+08:00'));
-  return Number.isFinite(timestamp) ? timestamp : null;
 }
 
 function normalizeNode(value: unknown): FailedNodeCleanupNode {
@@ -114,14 +107,14 @@ export async function planFailedNodeCleanup(input: unknown, policyInput?: unknow
   const retained: FailedNodeCleanupPlan['retained'] = [], eligible: Array<{ node: FailedNodeCleanupNode; reason: FailedNodeCleanupCandidate['reason'];
     checkedAt: number }> = [];
   for (const node of nodes) {
-    const at = validTimestamp(node.last_check);
+    const at = healthTimestamp(node.last_check);
     let reason: FailedNodeCleanupPlan['retained'][number]['reason'] | null = null;
     if (node.status !== 'dead') reason = 'not_failed';
     else if (node.fail_streak < policy.minFailStreak) reason = 'insufficient_failures';
     else if (at === null) reason = 'invalid_evidence';
     else if (at > nowMs || nowMs - at < policy.minDeadHours * 3_600_000) reason = 'too_recent';
     else if (node.pinned && !policy.includePinned) reason = 'pinned';
-    else if (node.source === 'manual' && !policy.includeManual) reason = 'manual_source';
+    else if (!node.source.startsWith('sub:') && !policy.includeManual) reason = 'manual_source';
     else if (references.has(node.id)) reason = 'source_referenced';
     if (reason) { retained.push({ id: node.id, reason }); continue; }
     eligible.push({ node, reason: 'stale_failed_node', checkedAt: at! });
@@ -136,7 +129,7 @@ export async function planFailedNodeCleanup(input: unknown, policyInput?: unknow
   for (const members of allByIdentity.values()) {
     if (members.length < 2 || !members.every(member => eligibleById.has(member.id))) continue;
     const keeper = [...members].sort((left, right) => left.fail_streak - right.fail_streak ||
-      (validTimestamp(right.last_check) ?? 0) - (validTimestamp(left.last_check) ?? 0) || compare(left.id, right.id))[0];
+      (healthTimestamp(right.last_check) ?? 0) - (healthTimestamp(left.last_check) ?? 0) || compare(left.id, right.id))[0];
     eligibleById.delete(keeper.id);
     retained.push({ id: keeper.id, reason: 'identity_keeper' });
   }
@@ -207,9 +200,7 @@ export async function readConfirmedFailedNodeCleanupPlan(token: unknown, secret:
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw invalid();
     const candidate = item as Record<string, unknown>;
     if (!validId(candidate.id) || !validFingerprint(candidate.snapshotKey) ||
-        !['stale_failed_node', 'redundant_failed_identity'].includes(String(candidate.reason)) ||
-        !candidate.nodeSnapshot || typeof candidate.nodeSnapshot !== 'object' || Array.isArray(candidate.nodeSnapshot) ||
-        !await failedNodeCleanupMatchesSnapshot(candidate.nodeSnapshot, candidate as unknown as FailedNodeCleanupCandidate)) throw invalid();
+        !['stale_failed_node', 'redundant_failed_identity'].includes(String(candidate.reason))) throw invalid();
   }
   return value as unknown as ConfirmedFailedNodeCleanup;
 }
