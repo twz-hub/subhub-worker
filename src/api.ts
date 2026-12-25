@@ -3533,7 +3533,10 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash', false, true),
   'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox', false, true),
-  'GET /api/export/links': async ctx => exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links', false, true),
+  'GET /api/export/links': async ctx => {
+    const response = await exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links', false, true);
+    return response.headers.get('Content-Length') === '0' ? fail('没有可导出的节点', 409) : response;
+  },
   'GET /api/backup': async ctx => {
     const payload = await backupPayload(ctx.env);
     if (ctx.url.searchParams.has('metadata')) {
