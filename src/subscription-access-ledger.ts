@@ -45,8 +45,8 @@ export interface SubscriptionAccessLedgerRead {
 }
 
 const eventSet = new Set<string>(SUBSCRIPTION_ACCESS_EVENTS);
-const statusSet = new Set<string>(['pending', 'approved', 'rejected', 'disabled']);
-const identifier = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
+const identifier = (value: unknown): value is string => typeof value === 'string' &&
+  /^[\w-]{1,128}$/.exec(value)?.[0] === value;
 const timestamp = (value: unknown): value is string => {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value)) return false;
   const parsed = Date.parse(value.replace(' ', 'T') + '+08:00');
@@ -61,19 +61,18 @@ function ledgerValid(maximumEntries: number) {
     AND ((SELECT COUNT(*) FROM user_subscription_access_events)=0 OR
       (SELECT MIN(revision) FROM user_subscription_access_events) =
         (SELECT MAX(revision) FROM user_subscription_access_events) - (SELECT COUNT(*) FROM user_subscription_access_events) + 1)
-    AND NOT EXISTS (SELECT 1 FROM user_subscription_access_events WHERE schema_version<>1 OR
-      length(user_id)<1 OR length(user_id)>128 OR user_id GLOB '*[^A-Za-z0-9_-]*' OR
-      length(actor_id)<1 OR length(actor_id)>128 OR actor_id GLOB '*[^A-Za-z0-9_-]*' OR
-      event_code NOT IN ('requested','reapplied','approved','rejected','disabled','rotated') OR
-      status NOT IN ('pending','approved','rejected','disabled') OR actor_role NOT IN ('user','admin') OR
+    AND NOT EXISTS (SELECT 1 FROM user_subscription_access_events WHERE schema_version IS NOT 1 OR
+      revision NOT BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER} OR
+      typeof(user_id)<>'text' OR instr(user_id,char(0))>0 OR length(user_id) NOT BETWEEN 1 AND 128 OR user_id GLOB '*[^A-Za-z0-9_-]*' OR
+      typeof(actor_id)<>'text' OR instr(actor_id,char(0))>0 OR length(actor_id) NOT BETWEEN 1 AND 128 OR actor_id GLOB '*[^A-Za-z0-9_-]*' OR
       occurred_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]' OR
-      strftime('%Y-%m-%d %H:%M:%S',occurred_at) IS NOT occurred_at OR
-      NOT ((event_code='requested' AND previous_status IS NULL AND status='pending' AND actor_role='user') OR
+      strftime('%Y-%m-%d %H:%M:%S',occurred_at,'+0 seconds') IS NOT occurred_at OR
+      ((event_code='requested' AND previous_status IS NULL AND status='pending' AND actor_role='user') OR
         (event_code='reapplied' AND previous_status IN ('rejected','disabled') AND status='pending' AND actor_role='user') OR
         (event_code='approved' AND previous_status='pending' AND status='approved' AND actor_role='admin') OR
         (event_code='rejected' AND previous_status='pending' AND status='rejected' AND actor_role='admin') OR
         (event_code='disabled' AND previous_status='approved' AND status='disabled' AND actor_role='admin') OR
-        (event_code='rotated' AND previous_status='approved' AND status='approved' AND actor_role='user')))
+        (event_code='rotated' AND previous_status='approved' AND status='approved' AND actor_role='user')) IS NOT TRUE)
   )`;
 }
 
@@ -113,7 +112,7 @@ export function subscriptionAccessLedgerReturnedRow(result: unknown): Record<str
 function isEventTransition(event: unknown, previousStatus: unknown, status: unknown, actorRole: unknown): boolean {
   switch (event) {
     case 'requested': return previousStatus === null && status === 'pending' && actorRole === 'user';
-    case 'reapplied': return ['rejected', 'disabled'].includes(String(previousStatus)) && status === 'pending' && actorRole === 'user';
+    case 'reapplied': return (previousStatus === 'rejected' || previousStatus === 'disabled') && status === 'pending' && actorRole === 'user';
     case 'approved': return previousStatus === 'pending' && status === 'approved' && actorRole === 'admin';
     case 'rejected': return previousStatus === 'pending' && status === 'rejected' && actorRole === 'admin';
     case 'disabled': return previousStatus === 'approved' && status === 'disabled' && actorRole === 'admin';
@@ -125,13 +124,11 @@ function isEventTransition(event: unknown, previousStatus: unknown, status: unkn
 function readEvent(value: unknown): SubscriptionAccessLedgerEvent | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
-  const previousStatus = row.previous_status ?? null;
-  if (!Number.isSafeInteger(row.revision) || Number(row.revision) < 1 || !identifier(row.user_id) || !eventSet.has(String(row.event_code)) ||
-      previousStatus !== null && !statusSet.has(String(previousStatus)) || !statusSet.has(String(row.status)) ||
-      !identifier(row.actor_id) || !['user', 'admin'].includes(String(row.actor_role)) || !timestamp(row.occurred_at) ||
-      !isEventTransition(row.event_code, previousStatus, row.status, row.actor_role)) return null;
+  if (row.schema_version !== 1 || !Number.isSafeInteger(row.revision) || Number(row.revision) < 1 ||
+      !identifier(row.user_id) || !identifier(row.actor_id) || !timestamp(row.occurred_at) ||
+      !isEventTransition(row.event_code, row.previous_status, row.status, row.actor_role)) return null;
   return { revision: Number(row.revision), userId: row.user_id, event: row.event_code as SubscriptionAccessEventCode,
-    previousStatus: previousStatus as SubscriptionAccessStatus | null, status: row.status as SubscriptionAccessStatus,
+    previousStatus: row.previous_status as SubscriptionAccessStatus | null, status: row.status as SubscriptionAccessStatus,
     actorId: row.actor_id, actorRole: row.actor_role as SubscriptionAccessRole, at: row.occurred_at };
 }
 

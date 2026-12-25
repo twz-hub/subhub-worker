@@ -306,8 +306,33 @@ test('lifecycle event rows roll back with failed transitions, idempotent review,
   assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM user_subscription_access_events').get()!.count, 2);
 });
 
+for (const [damage, assignment] of [
+  ['missing previous approval status', 'previous_status=NULL'],
+  ['noncanonical time', "occurred_at='2026-12-21 24:00:00'"],
+  ['embedded NUL in an identifier', "actor_id='admin'||char(0)||'suffix'"],
+  ['embedded NUL in a user ID', "user_id='alice'||char(0)||'suffix'"],
+  ['binary identifier', "actor_id=CAST('admin' AS BLOB)"],
+  ['zero revision with a contiguous sequence', 'revision=0'],
+  ['unsupported schema version', 'schema_version=2'],
+]) {
+  test(`subscription history and mutations both reject ${damage}`, async t => {
+    const { db, approve, call, review, request, view } = fixture(t);
+    const token = await approve();
+    if (assignment === 'schema_version=2') db.db.exec('PRAGMA ignore_check_constraints=ON');
+    db.db.exec(`UPDATE user_subscription_access_events SET ${assignment} WHERE revision=2`);
+    db.db.exec('PRAGMA ignore_check_constraints=OFF');
+    if (assignment === 'revision=0') db.db.exec("UPDATE sqlite_sequence SET seq=1 WHERE name='user_subscription_access_events'");
+    assert.equal((await call('GET /api/subscription-requests/history', 'admin')).status, 503);
+    assert.equal((await review('disable')).status, 503);
+    assert.equal((await request('bob')).status, 503);
+    assert.equal((await view()).token, token);
+    assert.equal((await view('bob')).status, 'none');
+    assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM user_subscription_access_events').get()!.count, 2);
+  });
+}
+
 test('ledger reader enforces exact versioned contiguous state and byte/count bounds', () => {
-  const rows = Array.from({ length: SUBSCRIPTION_ACCESS_LEDGER_LIMITS.entries }, (_, index) => ({ revision: index + 1,
+  const rows = Array.from({ length: SUBSCRIPTION_ACCESS_LEDGER_LIMITS.entries }, (_, index) => ({ revision: index + 1, schema_version: 1,
     user_id: 'u'.repeat(128), event_code: 'rotated', previous_status: 'approved', status: 'approved',
     actor_id: 'a'.repeat(128), actor_role: 'user', occurred_at: '2026-12-21 12:34:56' }));
   const read = readSubscriptionAccessLedger({ sequence: rows.length, retainedCount: rows.length }, rows);
@@ -319,6 +344,14 @@ test('ledger reader enforces exact versioned contiguous state and byte/count bou
   assert.equal(tooMany.degraded, true);
   const invalidSequence = readSubscriptionAccessLedger({ sequence: rows.length + 1, retainedCount: rows.length }, rows);
   assert.equal(invalidSequence.degraded, true);
+  for (const schema_version of [undefined, '1', 2]) {
+    assert.equal(readSubscriptionAccessLedger({ sequence: 1, retainedCount: 1 }, [{ ...rows[0], schema_version }]).degraded, true);
+  }
+  for (const [event_code, previous_status] of [['requested', undefined], ['reapplied', ['disabled']]]) {
+    const event = { ...rows[0], event_code, previous_status, status: 'pending' };
+    assert.equal(readSubscriptionAccessLedger({ sequence: 1, retainedCount: 1 }, [event]).degraded, true);
+  }
+  assert.equal(readSubscriptionAccessLedger({ sequence: 1, retainedCount: 1 }, [{ ...rows[0], user_id: 'user\n' }]).degraded, true);
 });
 
 test('approved personal subscriptions export Clash, sing-box and URI formats from the same inventory', async t => {

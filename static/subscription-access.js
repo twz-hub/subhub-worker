@@ -250,15 +250,16 @@ window.SubHubSubscriptionAccess = (() => {
     const url = getUrl(format, true);
     if (!url || activeDownload || !deps.downloadFile) return false;
     const session = deps.getSession(), token = subscription.token;
-    const owner = { controller: new AbortController(), current: () => current(session) &&
+    const owner = { controller: new AbortController(), current: () => !owner.controller.signal.aborted && current(session) &&
       !rotating && subscription?.token === token && subscription?.status === 'approved' };
     activeDownload = owner;
     deps.$('#btnDownloadMySubscription').setAttribute?.('aria-busy', 'true');
     try {
       const saved = await deps.downloadFile(url, format, owner);
       if (!owner.current()) return false;
-      if (saved) deps.toast('已开始下载订阅配置');
-      return saved === true;
+      if (saved !== true) throw new Error('配置下载失败，请重试');
+      deps.toast('已开始下载订阅配置');
+      return true;
     } catch (error) {
       if (owner.current()) {
         if (error.status === 403) {
@@ -331,9 +332,13 @@ window.SubHubSubscriptionAccess = (() => {
     const item = requests.find(entry => entry.user_id === userId);
     if (!item || !(item.status === 'pending' && ['approve', 'reject'].includes(action) ||
       item.status === 'approved' && action === 'disable')) return;
+    const retry = () => deps.toast('申请列表刷新后请重试', 'warn');
+    if (deps.$('#btnRefreshSubscriptionRequests').disabled) return retry();
+    const beforeConfirmation = listRequest;
     const labels = { approve: '开通订阅', reject: '拒绝申请', disable: '停用订阅' };
     const note = await deps.promptModal(labels[action], '用户：' + item.username, '审核说明（选填，最多 500 字）', '');
     if (note === null || !current(session) || reviewing) return;
+    if (beforeConfirmation !== listRequest) return retry();
     if (note.length > 500) { deps.toast('审核说明不能超过 500 字', 'warn'); return; }
     reviewing = true;
     const request = ++listRequest;

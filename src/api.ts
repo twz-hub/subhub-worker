@@ -81,7 +81,8 @@ import { parseAuditTrendComparisonListQuery } from './audit-trend-comparison-man
 import { exportHealthReportProfiles, healthReportProfileQueryParams, parseHealthReportProfileListQuery } from './health-report-profiles';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
-import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
+import { duplicateSourcePairs, readDuplicateSourcePlan, resolveDuplicateSourcePlan, sealDuplicateSourcePlan,
+  sourceGovernanceProfile } from './source-governance';
 import { canTokenReadTarget, normalizeTokenTier, tokenAllowedTargets } from './token-permissions';
 import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
@@ -3287,18 +3288,17 @@ const routes: Record<string, Handler> = {
       const rows = await ctx.env.DB.prepare('SELECT id,name,url,node_ids FROM subscriptions WHERE id IN(?,?) ORDER BY id')
         .bind(plan.keepId, plan.removeId).all<any>();
       const keep = rows.results.find(row => row.id === plan.keepId), remove = rows.results.find(row => row.id === plan.removeId);
-      if (!keep || !remove || keep.node_ids !== plan.beforeKeep || remove.node_ids !== plan.beforeRemove) {
-        throw new PublicError('订阅来源已变化，请重新生成合并计划');
-      }
+      if (!keep || !remove) throw new PublicError('订阅来源已变化，请重新生成合并计划');
+      const merge = await resolveDuplicateSourcePlan(plan, keep, remove);
       const pairs = duplicateSourcePairs(rows.results.map(row => ({ id: str(row.id), name: str(row.name), url: str(row.url), node_ids: str(row.node_ids) })));
       if (!pairs.some(pair => pair.sources.some(source => source.id === keep.id) && pair.sources.some(source => source.id === remove.id))) {
         throw new PublicError('来源不再重复，请重新生成建议');
       }
       const statements = [
-        ctx.env.DB.prepare('UPDATE subscriptions SET node_ids=?,content_hash=NULL WHERE id=? AND node_ids=?').bind(plan.afterKeep, plan.keepId, plan.beforeKeep),
+        ctx.env.DB.prepare('UPDATE subscriptions SET node_ids=?,content_hash=NULL WHERE id=? AND node_ids=?').bind(merge.afterKeep, plan.keepId, merge.beforeKeep),
         ctx.env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json('source merge update conflict') END AS valid"),
         ctx.env.DB.prepare('UPDATE nodes SET source=? WHERE source=?').bind('sub:' + plan.keepId, 'sub:' + plan.removeId),
-        ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=? AND node_ids=?').bind(plan.removeId, plan.beforeRemove),
+        ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=? AND node_ids=?').bind(plan.removeId, merge.beforeRemove),
         ctx.env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json('source merge delete conflict') END AS valid"),
       ];
       await ctx.env.DB.batch(statements);
@@ -3306,7 +3306,7 @@ const routes: Record<string, Handler> = {
       ctx.env.CLOUD?.forgetSourceSync?.(plan.removeId);
       ctx.env.CLOUD?.forgetSourceLabels?.(plan.removeId);
       return ok({ applied: true, keepId: plan.keepId, removedSourceId: plan.removeId,
-        mergedNodeReferences: JSON.parse(plan.afterKeep).length });
+        mergedNodeReferences: JSON.parse(merge.afterKeep).length });
     }
     throw new PublicError('来源治理请求无效');
   },

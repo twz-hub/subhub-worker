@@ -199,9 +199,21 @@ test('VMess URI rejects malformed optional connection fields before coercion', (
     }
     for (const value of [undefined, null, '']) assert.ok(parseURI(uriFor({ [field]: value })), field);
   }
-  for (const tls of [[], ['tls'], {}, 2, -1]) assert.equal(parseURI(uriFor({ tls })), null, JSON.stringify(tls));
-  for (const tls of ['tls', 'true', true, 1, '', 'false', false, 0]) {
-    assert.equal(parseURI(uriFor({ tls }))?.detail.tls === true, ['tls', 'true', true, 1].includes(tls));
+  for (const tls of [[], ['tls'], {}, 2, -1, 'xtls', 'future', '2']) {
+    const uri = uriFor({ tls });
+    assert.ok(!parseURI(uri), JSON.stringify(tls));
+    const mixed = parsePayload(`${uri}\n${uriFor({ tls: 'tls' })}`);
+    assert.equal(mixed.errors.length, 1);
+    assert.equal(mixed.nodes.length, 1);
+    assert.equal(mixed.nodes[0].detail.tls, true);
+  }
+  for (const tls of ['tls', 'TLS', 'true', 'TRUE', true, 1, '1']) {
+    assert.equal(parseURI(uriFor({ tls }))?.detail.tls, true, String(tls));
+  }
+  for (const tls of [undefined, null, '', 'none', 'NONE', 'false', 'FALSE', false, 0, '0']) {
+    const parsed = parseURI(uriFor({ tls }));
+    assert.ok(parsed, String(tls));
+    assert.notEqual(parsed.detail.tls, true, String(tls));
   }
   const parsed = parseURI(uriFor({ path: '/路径 + %', host: 'front.example.invalid', alpn: 'h2,http/1.1' }));
   assert.ok(parsed);
