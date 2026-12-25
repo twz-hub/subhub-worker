@@ -14,8 +14,8 @@
   const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
   const text = (value, max = 500) => typeof value === 'string' ? value.slice(0, max) : '';
   const rows = value => Array.isArray(value) ? value : [];
-  let deps = null, controls = null, owner = null, overview = null, overviewAt = 0;
-  let page = '', sequence = 0, searchTimer = null, storageWarning = false;
+  let deps = null, controls = null, owner = null, overviewAt = 0;
+  let page = '', searchTimer = null, storageWarning = false;
   let favorites = new Set(), nodeRows = [], nodeData = null, nodeAt = 0;
   let query = { q: '', country: '', status: '', sort: 'default', offset: 0, limit: 20, favorites: false };
   let target = 'clash', report = null, toolBusy = null, clearingFavorites = false;
@@ -102,7 +102,7 @@
   }
 
   function buildHome(root) {
-    const head = heading('我的总览', '个人订阅与已发布线路', () => loadOverview(true), 'userHomeRefresh');
+    const head = heading('我的总览', '个人订阅与已发布线路', loadOverview, 'userHomeRefresh');
     const message = statusLine('userHomeMessage');
     const body = element('div', 'user-home-body', undefined, 'userHomeBody');
     body.hidden = true;
@@ -162,7 +162,6 @@
     onlyFavorites.append(checkbox, element('span', '', '只看收藏'));
     const reset = button('重置筛选', 'x', () => {
       if (!synchronize()) return;
-      clearTimeout(searchTimer); searchTimer = null;
       query = { ...query, q: '', country: '', status: '', sort: 'default', offset: 0, favorites: false };
       syncFilters(); return loadNodes();
     }, 'btn btn-ghost btn-sm', 'userNodeReset');
@@ -197,21 +196,19 @@
     search.addEventListener('input', () => {
       if (!synchronize()) return;
       query.q = search.value.trim().slice(0, 100); query.offset = 0;
-      clearTimeout(searchTimer);
-      active.nodes = null; sequence++; nodeAt = 0;
-      controls.nodes.list.replaceChildren(); nodeRows = []; nodeData = null;
-      setMessage(controls.nodes.message, '正在搜索线路...'); updateNodeControls();
+      active.nodes = null;
+      clearNodeResults();
       const session = owner;
       searchTimer = setTimeout(() => {
         searchTimer = null;
-        if (sameSession(session, currentSession()) && page === 'my-nodes') loadNodes();
+        if (sameSession(session, currentSession()) && (deps.getPage?.() || page) === 'my-nodes') loadNodes();
       }, 250);
+      setMessage(controls.nodes.message, '正在搜索线路...'); updateNodeControls();
     });
     for (const [input, key, read] of [[country.input, 'country'], [status.input, 'status'], [sort.input, 'sort'],
       [checkbox, 'favorites', () => checkbox.checked], [pageSize.input, 'limit', () => Number(pageSize.input.value)]]) {
       input.addEventListener('change', () => {
         if (!synchronize()) return;
-        clearTimeout(searchTimer); searchTimer = null;
         query[key] = read ? read() : input.value; query.offset = 0;
         return loadNodes();
       });
@@ -247,7 +244,7 @@
   }
 
   function buildAccount(root) {
-    const head = heading('账户中心', '账号资料与登录安全', () => loadOverview(true), 'userAccountRefresh');
+    const head = heading('账户中心', '账号资料与登录安全', loadOverview, 'userAccountRefresh');
     const message = statusLine('userAccountMessage');
     const body = element('div', 'user-account-body', undefined, 'userAccountBody');
     const profile = element('section', 'user-account-section');
@@ -324,21 +321,27 @@
     controls.nodes.country.replaceChildren(); option(controls.nodes.country, '', '全部地区');
   }
 
+  function clearNodeResults() {
+    clearTimeout(searchTimer); searchTimer = null;
+    nodeRows = []; nodeData = null; nodeAt = 0;
+    controls.nodes.list.replaceChildren(); controls.nodes.count.textContent = '';
+  }
+
   function clear() {
-    sequence++; clearTimeout(searchTimer); searchTimer = null;
     active.overview = active.nodes = active.tools = null;
-    owner = null; overview = null; overviewAt = 0; nodeAt = 0; nodeData = null; nodeRows = [];
+    owner = null; overviewAt = 0;
     favorites = new Set(); report = null; toolBusy = null; clearingFavorites = false; storageWarning = false;
     target = 'clash'; page = '';
     query = { q: '', country: '', status: '', sort: 'default', offset: 0, limit: 20, favorites: false };
     if (!controls) return;
+    clearNodeResults();
     controls.home.body.hidden = controls.account.body.hidden = true;
     controls.home.inventory.hidden = true;
     for (const value of [controls.home.greeting, controls.home.status, controls.home.hint, controls.home.review,
       controls.home.total, controls.home.alive, controls.home.countries, controls.home.favorites, controls.home.lastCheck,
       controls.account.name, controls.account.role, controls.account.created, controls.account.subscription, controls.account.favorites,
-      controls.nodes.count, controls.nodes.pageNumber]) value.textContent = '';
-    for (const value of [controls.home.countryList, controls.home.health, controls.nodes.list, controls.tools.result]) value.replaceChildren();
+      controls.nodes.pageNumber]) value.textContent = '';
+    for (const value of [controls.home.countryList, controls.home.health, controls.tools.result]) value.replaceChildren();
     for (const value of [controls.home.message, controls.nodes.message, controls.tools.message, controls.account.message]) setMessage(value, '');
     for (const value of [controls.home.refresh, controls.account.refresh, controls.nodes.refresh, controls.tools.refresh]) value.disabled = false;
     controls.tools.target.value = 'clash';
@@ -360,7 +363,7 @@
 
   function begin(kind) {
     if (!synchronize()) return null;
-    const value = { session: owner, sequence: ++sequence };
+    const value = { session: owner };
     active[kind] = value;
     return value;
   }
@@ -398,27 +401,28 @@
   }
 
   function invalidatePublished(keepOverview = false) {
-    nodeRows = []; nodeData = null; nodeAt = 0; report = null; toolBusy = null;
+    clearNodeResults();
+    report = null; toolBusy = null;
     active.nodes = active.tools = null;
     query.country = ''; query.offset = 0;
     resetCountryOptions(); syncFilters();
-    controls.nodes.list.replaceChildren(); controls.nodes.count.textContent = '';
     controls.home.inventory.hidden = true;
     controls.home.countryList.replaceChildren(); controls.home.health.replaceChildren();
     for (const value of [controls.home.total, controls.home.alive, controls.home.countries, controls.home.lastCheck]) value.textContent = '';
     controls.tools.result.replaceChildren();
+    for (const panel of [controls.nodes, controls.tools]) setMessage(panel.message, '订阅尚未开通或已停用，请在“我的订阅”确认权限。', true);
     if (!keepOverview) {
-      overview = null; overviewAt = 0; active.overview = null;
+      overviewAt = 0; active.overview = null;
       controls.home.body.hidden = controls.account.body.hidden = true;
       controls.home.refresh.disabled = controls.account.refresh.disabled = false;
+      for (const panel of [controls.home, controls.account]) setMessage(panel.message, '订阅权限已变化，请刷新重试。', true);
     }
     updateNodeControls(); updateToolControls();
   }
 
   function accessDenied(failure) { return failure?.status === 403 && failure?.code === 'SUBSCRIPTION_REQUIRED'; }
 
-  function renderOverview() {
-    if (!overview || !owner) return;
+  function renderOverview(overview) {
     const profile = record(overview.profile), subscription = record(overview.subscription);
     const status = Object.hasOwn(STATUS, subscription.status) ? subscription.status : 'none';
     if (status !== 'approved') invalidatePublished(true);
@@ -466,9 +470,7 @@
     renderFavoriteCounts();
   }
 
-  async function loadOverview(force = false) {
-    if (!synchronize()) return;
-    if (!force && overview && Date.now() - overviewAt < 15000) { renderOverview(); return; }
+  async function loadOverview() {
     const request = begin('overview');
     if (!request) return;
     controls.home.refresh.disabled = controls.account.refresh.disabled = true;
@@ -478,12 +480,12 @@
       const response = await deps.api('/api/my/overview');
       if (!current('overview', request)) return;
       if (!response?.profile || !response?.subscription || response.profile.id !== request.session.id) throw new Error('账号资料暂不可用，请刷新重试');
-      overview = response; overviewAt = Date.now(); renderOverview();
+      overviewAt = Date.now(); renderOverview(response);
       setMessage(controls.home.message, ''); setMessage(controls.account.message, '');
     } catch (failure) {
       if (!current('overview', request)) return;
       if (accessDenied(failure)) invalidatePublished();
-      overview = null; overviewAt = 0;
+      overviewAt = 0;
       controls.home.body.hidden = controls.account.body.hidden = true;
       const message = text(failure?.message) || '读取失败，请刷新重试';
       setMessage(controls.home.message, message, true); setMessage(controls.account.message, message, true);
@@ -562,7 +564,7 @@
     const params = new URLSearchParams({ offset: String(query.offset), limit: String(query.limit), sort: query.sort });
     for (const key of ['q', 'country', 'status']) if (query[key]) params.set(key, query[key]);
     if (query.favorites) params.set('ids', [...favorites].join(','));
-    nodeRows = []; nodeData = null; controls.nodes.list.replaceChildren(); controls.nodes.count.textContent = '';
+    clearNodeResults();
     setMessage(controls.nodes.message, '正在读取线路...'); updateNodeControls();
     try {
       const response = await deps.api('/api/my/nodes?' + params.toString());
@@ -576,7 +578,7 @@
     } catch (failure) {
       if (!current('nodes', request)) return;
       if (accessDenied(failure)) invalidatePublished();
-      nodeRows = []; nodeData = null; nodeAt = 0; controls.nodes.list.replaceChildren();
+      else clearNodeResults();
       setMessage(controls.nodes.message, text(failure?.message) || '线路读取失败，请刷新重试', true);
     } finally {
       if (current('nodes', request)) { active.nodes = null; updateNodeControls(); }
@@ -679,7 +681,6 @@
       if (!loaded) throw new Error('订阅链接暂不可用，请在“我的订阅”刷新状态');
       if (loaded.status !== 'approved') {
         invalidatePublished();
-        setMessage(controls.tools.message, '订阅尚未开通或已停用，请在“我的订阅”确认权限。', true);
         return;
       }
       const success = await deps.subscription[action](operation.target);
@@ -696,14 +697,14 @@
   async function load(name) {
     if (!PAGES.has(name) || !synchronize()) return;
     page = name;
-    if (name === 'my-home' || name === 'my-account') return loadOverview(true);
+    if (name === 'my-home' || name === 'my-account') return loadOverview();
     if (name === 'my-nodes') return loadNodes();
     if (name === 'my-tools') return loadTools();
   }
 
   function refresh(name) {
     if (!PAGES.has(name) || !synchronize() || page !== name) return;
-    if ((name === 'my-home' || name === 'my-account') && !active.overview && Date.now() - overviewAt >= 60000) return loadOverview(true);
+    if ((name === 'my-home' || name === 'my-account') && !active.overview && Date.now() - overviewAt >= 60000) return loadOverview();
     if (name === 'my-nodes' && !active.nodes && !searchTimer && Date.now() - nodeAt >= 60000) return loadNodes();
   }
 

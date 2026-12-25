@@ -49,7 +49,7 @@ function fixture(initial = {}, suppliedStorage = new Map()) {
   const session = { epoch: 1, id: 'alice', username: 'alice', authenticated: true, admin: false, ...initial };
   const calls = [], messages = [], navigations = [], actions = [], timers = new Map();
   const document = { activeElement: null };
-  let timerNumber = 0, security = 0, storageFails = false, confirmation = async () => true, subscriptionLoad = async () => ({ status: 'approved' });
+  let currentPage = '', timerNumber = 0, security = 0, storageFails = false, confirmation = async () => true, subscriptionLoad = async () => ({ status: 'approved' });
   const element = id => roots.get(id) || [...roots.values()].map(root => find(root, item => item.id === id)).find(Boolean);
   const localStorage = {
     getItem(key) { if (storageFails) throw new Error('storage blocked'); return suppliedStorage.get(key) ?? null; },
@@ -64,12 +64,16 @@ function fixture(initial = {}, suppliedStorage = new Map()) {
     setTimeout(fn) { const id = ++timerNumber; timers.set(id, fn); return id; },
     clearTimeout(id) { timers.delete(id); },
   };
+  async function runTimers() {
+    for (const [id, fn] of [...timers]) { timers.delete(id); fn(); }
+    await flush();
+  }
   runInNewContext(source, context);
   const workspace = window.SubHubUserWorkspace;
   workspace.bind({
     api: path => new Promise((resolve, reject) => calls.push({ path, resolve, reject })),
     getSession: () => ({ ...session }), iconHTML: name => '<svg data-icon="' + name + '"></svg>',
-    goto: page => navigations.push(page), toast: (text, kind) => messages.push({ text, kind }),
+    getPage: () => currentPage, goto: page => navigations.push(page), toast: (text, kind) => messages.push({ text, kind }),
     countryLabel: country => ({ JP: '日本', US: '美国' }[country] || country || '其他'),
     timeAgo: value => value ? '最近检测' : '未检测',
     openSecurity: () => { security++; },
@@ -82,15 +86,16 @@ function fixture(initial = {}, suppliedStorage = new Map()) {
   });
   return { workspace, roots, element, session, calls, messages, navigations, actions, suppliedStorage, document,
     security: () => security,
+    setPage(value) { currentPage = value; },
     setStorageFailure(value) { storageFails = value; },
     setConfirmation(value) { confirmation = value; },
     setSubscriptionLoad(value) { subscriptionLoad = value; },
     respond(body) { calls.at(-1).resolve(body); },
+    runTimers,
     async search(value) {
       element('userNodeSearch').value = value;
       await element('userNodeSearch').fire('input');
-      for (const [id, fn] of [...timers]) { timers.delete(id); fn(); }
-      await flush();
+      await runTimers();
     },
   };
 }
@@ -192,6 +197,45 @@ test('line search filters, sorting and pagination use server queries over the fu
   assert.match(f.element('userNodeList').textContent, /<svg onload=bad\(\)>/);
   assert.equal(f.element('userNodeNext').disabled, true);
   assert.equal(find(f.element('userNodeList'), item => item.tagName === 'svg'), undefined);
+});
+
+test('a queued line search clears stale counts and holds refresh until the result arrives', async () => {
+  const view = fixture();
+  const lines = view.workspace.load('my-nodes'); view.respond(nodes()); await lines;
+  assert.match(view.element('userNodeCount').textContent, /45/);
+  view.element('userNodeSearch').value = 'Tokyo';
+  await view.element('userNodeSearch').fire('input');
+  assert.equal(view.element('userNodesRefresh').disabled, true);
+  assert.equal(view.element('userNodeCount').textContent, '');
+  await view.runTimers();
+  assert.equal(view.calls.length, 2);
+  assert.equal(view.element('userNodesRefresh').disabled, true);
+  view.respond(nodes([node('tokyo')], { filtered: 1 })); await flush();
+  assert.equal(view.element('userNodesRefresh').disabled, false);
+  assert.match(view.element('userNodeCount').textContent, /1-1 \/ 1 /);
+});
+
+test('reopening lines consumes the pending search without a second request', async () => {
+  const view = fixture();
+  const lines = view.workspace.load('my-nodes'); view.respond(nodes()); await lines;
+  view.element('userNodeSearch').value = 'Tokyo';
+  await view.element('userNodeSearch').fire('input');
+  const reopened = view.workspace.load('my-nodes');
+  assert.match(view.calls[1].path, /q=Tokyo/);
+  await view.runTimers();
+  assert.equal(view.calls.length, 2);
+  view.respond(nodes()); await reopened;
+  assert.equal(view.element('userNodesRefresh').disabled, false);
+});
+
+test('switching to my subscription before search runs does not fetch lines in the background', async () => {
+  const view = fixture();
+  const lines = view.workspace.load('my-nodes'); view.respond(nodes()); await lines;
+  view.element('userNodeSearch').value = 'Tokyo';
+  await view.element('userNodeSearch').fire('input');
+  view.setPage('my-subscription');
+  await view.runTimers();
+  assert.equal(view.calls.length, 1);
 });
 
 test('home region shortcuts start a fresh line query rather than retain unrelated filters', async () => {
@@ -413,9 +457,58 @@ test('permission denial clears published metadata and check results across works
   f.calls.at(-1).reject(failure); await loading;
   assert.equal(f.element('userHomeInventory').hidden, true);
   assert.equal(f.element('userToolCopy').disabled, true);
+  assert.match(f.element('userToolMessage').textContent, /停用|权限/);
   assert.doesNotMatch(f.element('userToolResult').textContent, /42/);
   assert.equal(f.element('userNodeList').children.length, 0);
   assert.equal(f.element('userNodeCountry').textContent, '全部地区');
+});
+
+test('a revoked overview replaces pending line and tool messages and ignores late successes', async () => {
+  const view = fixture();
+  const home = view.workspace.load('my-home');
+  const lines = view.workspace.load('my-nodes');
+  const tools = view.workspace.load('my-tools');
+  view.calls[0].resolve(overview('disabled')); await home;
+  view.calls[1].resolve(nodes()); view.calls[2].resolve(check()); await Promise.all([lines, tools]);
+  assert.match(view.element('userNodeMessage').textContent, /停用|权限/);
+  assert.match(view.element('userToolMessage').textContent, /停用|权限/);
+  assert.equal(view.element('userHomeMessage').textContent, '');
+  assert.equal(view.element('userHomeBody').hidden, false);
+  assert.equal(view.element('userNodeList').children.length, 0);
+  assert.equal(view.element('userToolDownload').disabled, true);
+  assert.equal(view.element('userNodesRefresh').disabled, false);
+  assert.equal(view.element('userToolCheck').disabled, false);
+});
+
+test('a permission denial during overview loading leaves the profile pages ready for retry', async () => {
+  const view = fixture();
+  const tools = view.workspace.load('my-tools');
+  const account = view.workspace.load('my-account');
+  view.calls[0].reject(Object.assign(new Error('订阅已停用'), { status: 403, code: 'SUBSCRIPTION_REQUIRED' }));
+  await tools;
+  view.calls[1].resolve(overview()); await account;
+  for (const prefix of ['userHome', 'userAccount']) {
+    assert.match(view.element(prefix + 'Message').textContent, /刷新/);
+    assert.equal(view.element(prefix + 'Body').hidden, true);
+    assert.equal(view.element(prefix + 'Refresh').disabled, false);
+  }
+  const retry = view.element('userAccountRefresh').fire();
+  view.respond(overview('disabled')); await retry;
+  assert.equal(view.element('userAccountBody').hidden, false);
+  assert.equal(view.element('userAccountMessage').textContent, '');
+});
+
+test('a revoked overview cancels a queued line search instead of replacing the permission notice', async () => {
+  const view = fixture();
+  const home = view.workspace.load('my-home');
+  const lines = view.workspace.load('my-nodes'); view.respond(nodes()); await lines;
+  view.element('userNodeSearch').value = 'Tokyo';
+  await view.element('userNodeSearch').fire('input');
+  view.calls[0].resolve(overview('disabled')); await home;
+  await view.runTimers();
+  assert.equal(view.calls.length, 2);
+  assert.equal(view.element('userNodesRefresh').disabled, false);
+  assert.match(view.element('userNodeMessage').textContent, /停用|权限/);
 });
 
 test('revocation in the overview removes published regions and resets the next line query', async () => {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { subscriptionTarget } from '../src/subscription-distribution.ts';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 function section(startMarker: string, endMarker: string) {
@@ -74,13 +75,15 @@ test('format selection keeps package downloads, subscription links and copied UR
     assert.equal(view.element('#btnDownloadYaml').href, download);
     assert.equal(view.element('#clashDnsRow').hidden, target !== 'clash');
     assert.equal(view.element('#exportGroupDetails').hidden, target === 'base64');
-    const expected = origin + '/sub/' + token + suffix;
+    await view.copy();
+    const browser = 'Mozilla/5.0 (X11; Linux x86_64; rv:137.0) Gecko/20100101 Firefox/137.0';
+    assert.equal(subscriptionTarget(new URL(view.copied.at(-1)!), browser), target);
+    const expected = origin + '/sub/' + token + '?target=' + target;
     const html = view.element('#tokenList').innerHTML;
     assert.ok(html.includes('title="' + expected + '"'));
-    assert.ok(html.includes('href="' + escapeHtml(expected + (suffix ? '&' : '?') + 'download=1') + '"'));
+    assert.ok(html.includes('href="' + escapeHtml(expected + '&download=1') + '"'));
     assert.doesNotMatch(html, /data-copyv2ray|<img/);
     assert.match(html, /&lt;img/);
-    await view.copy();
     assert.equal(view.copied.at(-1), expected);
     request.resolve(preview(target));
     await pending;

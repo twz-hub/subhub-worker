@@ -294,7 +294,7 @@
     if (!cleanToken || /[\s\u0000-\u001f\u007f]/.test(cleanToken)) return null;
     const base = cleanOrigin + '/sub/' + encodeURIComponent(cleanToken);
     return {
-      clash: base,
+      clash: base + '?target=clash',
       singbox: base + '?target=singbox',
       base64: base + '?target=base64',
     };
