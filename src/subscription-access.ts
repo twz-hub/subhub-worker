@@ -2,6 +2,7 @@ import type { Context, Handler } from './types';
 import { fail, now, ok, PublicError, randomHex, sha256, textEncoder } from './util';
 import { parseSubscriptionAccessHistoryQuery, querySubscriptionAccessLedger, readSubscriptionAccessLedger,
   serializeSubscriptionAccessHistory, SUBSCRIPTION_ACCESS_LEDGER_LIMITS, SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID,
+  subscriptionAccessLedgerSchemaInstalled,
   subscriptionAccessLedgerGuardIsValid, subscriptionAccessLedgerGuardStatement,
   subscriptionAccessLedgerInsertStatement, subscriptionAccessLedgerPruneStatement,
   subscriptionAccessLedgerReturnedRow, SubscriptionAccessHistoryCursorError } from './subscription-access-ledger';
@@ -68,22 +69,25 @@ export const subscriptionAccessRoutes: Record<string, Handler> = {
     const at = now();
     const previous = await subscriptionFor(ctx, userId);
     const reapplication = previous?.status === 'rejected' || previous?.status === 'disabled';
-    const results = await ctx.env.DB.batch([
-      subscriptionAccessLedgerGuardStatement(ctx.env.DB),
-      ctx.env.DB.prepare(`INSERT INTO user_subscriptions(user_id,status,request_note,created,updated)
-      SELECT id,'pending',?,?,? FROM users WHERE id=? AND role='user' AND ${SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID}
+    const ledgerInstalled = await subscriptionAccessLedgerSchemaInstalled(ctx.env.DB);
+    const ledgerGuard = ledgerInstalled ? ` AND ${SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID}` : '';
+    const statements = ledgerInstalled ? [subscriptionAccessLedgerGuardStatement(ctx.env.DB)] : [];
+    statements.push(ctx.env.DB.prepare(`INSERT INTO user_subscriptions(user_id,status,request_note,created,updated)
+      SELECT id,'pending',?,?,? FROM users WHERE id=? AND role='user'${ledgerGuard}
       ON CONFLICT(user_id) DO UPDATE SET status='pending',token=NULL,request_note=excluded.request_note,
         review_note='',updated=excluded.updated,reviewed_at=NULL
-      WHERE ?=1 AND user_subscriptions.status=? AND ${SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID} RETURNING user_id,status`)
-        .bind((ctx.data.note || '').trim(), at, at, userId, reapplication ? 1 : 0, previous?.status ?? 'pending'),
+      WHERE ?=1 AND user_subscriptions.status=?${ledgerGuard} RETURNING user_id,status`)
+      .bind((ctx.data.note || '').trim(), at, at, userId, reapplication ? 1 : 0, previous?.status ?? 'pending'));
+    if (ledgerInstalled) statements.push(
       subscriptionAccessLedgerInsertStatement(ctx.env.DB, { userId, event: reapplication ? 'reapplied' : 'requested',
         previousStatus: previous?.status ?? null, status: 'pending', actorId: userId, actorRole: 'user', at }),
-      subscriptionAccessLedgerPruneStatement(ctx.env.DB),
-    ]);
-    if (!subscriptionAccessLedgerGuardIsValid(results[0])) return fail('订阅授权历史账本损坏，拒绝更改', 503);
+      subscriptionAccessLedgerPruneStatement(ctx.env.DB));
+    const results = await ctx.env.DB.batch(statements);
+    if (ledgerInstalled && !subscriptionAccessLedgerGuardIsValid(results[0])) return fail('订阅授权历史账本损坏，拒绝更改', 503);
+    const writeResult = results[ledgerInstalled ? 1 : 0];
     const current = await subscriptionFor(ctx, userId);
     if (!current) return fail('账号不可用', 403);
-    if (!subscriptionAccessLedgerReturnedRow(results[1])) {
+    if (!subscriptionAccessLedgerReturnedRow(writeResult)) {
       return fail(current.status === 'pending' ? '申请正在审核中，无法重复提交' :
         current.status === 'approved' ? '订阅已开通，无需重复申请' : '申请状态已变化，请刷新后重试', 409);
     }
@@ -113,18 +117,20 @@ export const subscriptionAccessRoutes: Record<string, Handler> = {
     if (current.status !== expected) return fail('申请状态已变化，请刷新后重试', 409);
     const status = action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'disabled';
     const at = now();
-    const results = await ctx.env.DB.batch([
-      subscriptionAccessLedgerGuardStatement(ctx.env.DB),
-      ctx.env.DB.prepare(`UPDATE user_subscriptions SET status=?,token=?,review_note=?,updated=?,reviewed_at=?
+    const ledgerInstalled = await subscriptionAccessLedgerSchemaInstalled(ctx.env.DB);
+    const ledgerGuard = ledgerInstalled ? ` AND ${SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID}` : '';
+    const statements = ledgerInstalled ? [subscriptionAccessLedgerGuardStatement(ctx.env.DB)] : [];
+    statements.push(ctx.env.DB.prepare(`UPDATE user_subscriptions SET status=?,token=?,review_note=?,updated=?,reviewed_at=?
         WHERE user_id=? AND status=? AND EXISTS(SELECT 1 FROM users WHERE id=? AND role='user')
-          AND ${SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID} RETURNING *`)
-        .bind(status, action === 'approve' ? 'uk-' + randomHex(24) : null, (note || '').trim(), at, at, userId, expected, userId),
+          ${ledgerGuard} RETURNING *`)
+      .bind(status, action === 'approve' ? 'uk-' + randomHex(24) : null, (note || '').trim(), at, at, userId, expected, userId));
+    if (ledgerInstalled) statements.push(
       subscriptionAccessLedgerInsertStatement(ctx.env.DB, { userId, event: action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'disabled',
         previousStatus: expected, status, actorId: ctx.session!.id, actorRole: 'admin', at }),
-      subscriptionAccessLedgerPruneStatement(ctx.env.DB),
-    ]);
-    if (!subscriptionAccessLedgerGuardIsValid(results[0])) return fail('订阅授权历史账本损坏，拒绝更改', 503);
-    const updated = subscriptionAccessLedgerReturnedRow(results[1]) as unknown as SubscriptionAccess | null;
+      subscriptionAccessLedgerPruneStatement(ctx.env.DB));
+    const results = await ctx.env.DB.batch(statements);
+    if (ledgerInstalled && !subscriptionAccessLedgerGuardIsValid(results[0])) return fail('订阅授权历史账本损坏，拒绝更改', 503);
+    const updated = subscriptionAccessLedgerReturnedRow(results[ledgerInstalled ? 1 : 0]) as unknown as SubscriptionAccess | null;
     if (updated) return ok({ subscription: { user_id: userId, ...subscriptionView(updated, false) } });
     const latest = await subscriptionFor(ctx, userId);
     if (action === 'approve' && latest?.status === 'approved') {
@@ -135,6 +141,7 @@ export const subscriptionAccessRoutes: Record<string, Handler> = {
   'GET /api/subscription-requests/history': async ctx => {
     const denied = requireRole(ctx, 'admin');
     if (denied) return denied;
+    if (!await subscriptionAccessLedgerSchemaInstalled(ctx.env.DB)) return fail('订阅授权历史账本尚未迁移', 503);
     let query;
     try { query = parseSubscriptionAccessHistoryQuery(ctx.url.searchParams); }
     catch (error) {

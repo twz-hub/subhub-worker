@@ -41,6 +41,15 @@ function invalidState(): never {
   throw new PublicError('备份保护持久状态损坏，拒绝读取或覆盖');
 }
 
+export async function backupProtectionSchemaInstalled(db: D1Database) {
+  const result = await db.prepare(`SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table'
+    AND name IN ('backup_protection_state','backup_protections')`).first<{ count: number }>();
+  const count = Number(result?.count);
+  if (count === 0) return false;
+  if (count !== 2) invalidState();
+  return true;
+}
+
 function parseProtection(value: unknown): StoredProtection | null {
   if (!isRecord(value) || Object.keys(value).sort().join(',') !==
       'content_sha256,expires_at,name,protected_at,revision' ||
@@ -53,6 +62,7 @@ function parseProtection(value: unknown): StoredProtection | null {
 
 async function readRegistry(db: D1Database, nowMs = Date.now()): Promise<ProtectionRegistry> {
   try {
+    if (!await backupProtectionSchemaInstalled(db)) throw new PublicError('备份保护功能尚未迁移');
     const results = await db.batch([
       db.prepare('SELECT revision FROM backup_protection_state WHERE singleton=1'),
       db.prepare('SELECT name,revision,protected_at,expires_at,content_sha256 FROM backup_protections ORDER BY protected_at DESC,name ASC LIMIT ?')
@@ -67,8 +77,7 @@ async function readRegistry(db: D1Database, nowMs = Date.now()): Promise<Protect
     if (valid.filter(value => value.expiresAt > nowMs).length > MAX_PROTECTIONS) invalidState();
     return { revision: Number(stateRows[0].revision), protections: valid };
   } catch (error) {
-    if (error instanceof PublicError && error.message.includes('持久状态损坏')) throw error;
-    if (!(error instanceof PublicError)) throw error;
+    if (error instanceof PublicError) throw error;
     throw new PublicError('备份保护持久状态损坏，拒绝读取或覆盖');
   }
 }
@@ -161,9 +170,12 @@ export async function changeBackupProtection(db: D1Database, commandInput: unkno
 
 export async function deleteBackupIfUnprotected(db: D1Database, name: string, nowMs = Date.now()) {
   if (!backupNamePattern.test(name) || !timestamp(nowMs)) throw new PublicError('备份名称无效');
-  await readRegistry(db, nowMs);
-  const result = await db.prepare('DELETE FROM backups WHERE name=? AND NOT EXISTS(' +
-    'SELECT 1 FROM backup_protections WHERE name=? AND expires_at>?)').bind(name, name, nowMs).run();
+  const protectionsInstalled = await backupProtectionSchemaInstalled(db);
+  if (protectionsInstalled) await readRegistry(db, nowMs);
+  const result = protectionsInstalled
+    ? await db.prepare('DELETE FROM backups WHERE name=? AND NOT EXISTS(' +
+      'SELECT 1 FROM backup_protections WHERE name=? AND expires_at>?)').bind(name, name, nowMs).run()
+    : await db.prepare('DELETE FROM backups WHERE name=?').bind(name).run();
   if (Number(result.meta.changes) > 0) return { deleted: true };
   const backup = await db.prepare('SELECT name FROM backups WHERE name=?').bind(name).first();
   if (!backup) return { deleted: false, reason: 'missing' as const };

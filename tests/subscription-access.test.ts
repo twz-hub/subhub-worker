@@ -27,9 +27,10 @@ class MemoryD1 {
   queries: string[] = [];
   batchTail: Promise<void> = Promise.resolve();
 
-  constructor() {
+  constructor(withLedger = true) {
     this.db.exec('PRAGMA foreign_keys=ON');
-    for (const name of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0013_subscription_access_ledger']) {
+    const migrations = ['0001_initial', '0002_free_indexes', '0003_subscription_access', ...(withLedger ? ['0013_subscription_access_ledger'] : [])];
+    for (const name of migrations) {
       this.db.exec(readFileSync(new URL(`../migrations/${name}.sql`, import.meta.url), 'utf8'));
     }
     this.db.prepare("INSERT INTO settings(key,value) VALUES('fingerprint_version',?)").run(String(FINGERPRINT_VERSION));
@@ -85,8 +86,8 @@ class MemoryD1 {
   close() { this.db.close(); }
 }
 
-function fixture(t: { after: (fn: () => void) => void }, cached = false) {
-  const db = new MemoryD1();
+function fixture(t: { after: (fn: () => void) => void }, cached = false, withLedger = true) {
+  const db = new MemoryD1(withLedger);
   t.after(() => db.close());
   const cache = new ApplicationCache();
   const memoCalls: string[] = [];
@@ -123,6 +124,25 @@ test('subscription handlers independently enforce login and role boundaries', as
   for (const route of ['GET /api/my/subscription', 'POST /api/my/subscription/request']) {
     assert.equal((await call(route, 'deleted-user')).status, 403, route);
   }
+});
+
+test('legacy subscription mutations remain usable before ledger migration 0013', async t => {
+  const { db, call, request, review, view } = fixture(t, false, false);
+  assert.equal((await request()).status, 200);
+  assert.equal((await review('approve')).status, 200);
+  const approved = await view();
+  assert.equal(approved.status, 'approved');
+  const rotateContext = (path: string, data: Record<string, unknown>) => ({
+    env: { DB: db } as unknown as Env, data, url: new URL(path, 'https://subscription.example.invalid'),
+    request: new Request('https://subscription.example.invalid' + path),
+    session: { id: 'alice', username: 'alice', role: 'user', version: '' } as Session,
+  });
+  const { userPortalRoutes } = await import('../src/user-portal.ts');
+  const rotated = await userPortalRoutes['POST /api/my/subscription/rotate'](rotateContext('/api/my/subscription/rotate', {
+    expected_token: approved.token,
+  }));
+  assert.equal(rotated.status, 200);
+  assert.equal((await call('GET /api/subscription-requests/history', 'admin')).status, 503);
 });
 
 test('personal requests are isolated and body user identifiers cannot impersonate another user', async t => {

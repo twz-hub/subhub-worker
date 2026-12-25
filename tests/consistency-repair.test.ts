@@ -20,9 +20,11 @@ function fixture(beforeBatch?: (sqlite: DatabaseSync) => void) {
     return statement;
   };
   const db = { prepare, async batch(statements: Array<{ all(): Promise<unknown> }>) {
-    beforeBatch?.(sqlite);
     sqlite.exec('BEGIN');
-    try { const results = []; for (const statement of statements) results.push(await statement.all()); sqlite.exec('COMMIT'); return results; }
+    try {
+      beforeBatch?.(sqlite);
+      const results = []; for (const statement of statements) results.push(await statement.all()); sqlite.exec('COMMIT'); return results;
+    }
     catch (error) { sqlite.exec('ROLLBACK'); throw error; }
   } };
   return { sqlite, db: db as never };
@@ -75,7 +77,7 @@ test('repair batch checks the node inventory again inside the write transaction'
   const plan = await readConfirmedConsistencyRepair((await createConsistencyRepairPlan(db, secret)).planToken, secret);
   await assert.rejects(() => applyConsistencyRepairPlan(db, plan), /malformed JSON/);
   assert.equal(sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids, before);
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM nodes').get()!.count, 2);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM nodes').get()!.count, 1);
 });
 
 test('a confirmed repair cannot write after its deadline passes', async t => {
