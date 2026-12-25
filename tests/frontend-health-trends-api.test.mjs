@@ -22,8 +22,7 @@ class Element {
   addEventListener(key, callback) { this.events[key] = callback; }
   remove() {}
 }
-function payload(empty = false) {
-  const now = new Date();
+function payload(empty = false, now = new Date()) {
   const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - 6 * 86400000;
   const zero = { samples: 0, successes: 0, failures: 0, successRatePercent: null, medianLatencyMs: null };
   const stats = empty ? zero : { samples: 1, successes: 1, failures: 0, successRatePercent: 100, medianLatencyMs: 25 };
@@ -40,8 +39,10 @@ function fixture(response = payload(), getNodes) {
   const Clock = class extends Date { static now() { return clock; } };
   const requests = [], window = {};
   const document = { activeElement: null, createElement: tag => new Element(tag, document), createElementNS: (_namespace, tag) => new Element(tag, document) };
-  runInNewContext(script, { window, document,
-    Date: Clock, SubHubI18n: { getLang: () => language }, encodeURIComponent, setInterval: () => assert.fail('no polling') });
+  const context = { window, document,
+    Date: Clock, SubHubI18n: { getLang: () => language }, encodeURIComponent, setInterval: () => assert.fail('no polling') };
+  runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
+  runInNewContext(script, context);
   const api = window.SubHubHealthTrends;
   api.bind({ authorized: () => admin, epoch: () => epoch, getNodes, api: path => { requests.push(path); return handler(); } });
   const root = api.mount(new Element('main'));
@@ -192,6 +193,14 @@ test('trends load on demand, cache for the scope and expose only bounded aggrega
   assert.match(view.root.textContent, /完整 UTC 日采样：0\/6 天达到 3 个样本/);
   assert.match(view.root.textContent, /最长采样空白：5 天/);
   assert.match(view.root.textContent, /（未结束）/);
+});
+
+test('trend reports reject impossible dates even when the rolled timestamp matches the window', async () => {
+  const response = payload(false, new Date('2026-03-02T12:00:00Z'));
+  assert.equal(await fixture(response).api.refresh(), true);
+  const invalid = fixture({ ...response, generatedAt: '2026-02-30T12:00:00Z' });
+  assert.equal(await invalid.api.refresh(), false);
+  assert.match(invalid.root.textContent, /暂不可用/);
 });
 
 test('invalid and contradictory contracts degrade without leaking payload fields', async () => {

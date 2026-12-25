@@ -64,6 +64,17 @@ test('seven-day retained TCP evidence uses the same skipped reasons and last-fou
   assert.equal(bounded.samples, 14);
 });
 
+test('impossible calendar dates do not count as weekly health or sync evidence', () => {
+  const { api } = fixture();
+  const now = Date.parse('2026-03-03T12:00:00Z');
+  const result = api.analyze([{ history: [history('2026-02-30T12:00:00Z', 1)] }], [
+    { last_sync: '2026-02-30T12:00:00Z' },
+  ], now);
+  assert.equal(result.samples, 0);
+  assert.equal(result.syncKnown, 0);
+  assert.equal(result.syncRecent, 0);
+});
+
 test('safe aggregate projection never includes arbitrary names, IDs, endpoints or origin values', () => {
   const { api } = fixture();
   const result = api.analyze([{ id: 'PRIVATE-ID', name: 'PRIVATE-NAME', server: 'PRIVATE-IP', source: 'PRIVATE-SOURCE', country: 'PRIVATE-COUNTRY', status: 'unknown', clash_latency_ms: 1 }],

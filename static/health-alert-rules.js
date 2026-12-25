@@ -34,7 +34,9 @@
 
   function normalizeReport(value) {
     if (!record(value) || typeof value.enabled !== 'boolean' || value.scope !== 'selected_nodes_retained_tcp_observations' ||
-      typeof value.evaluatedAt !== 'string' || value.evaluatedAt.length > 32 || !Number.isFinite(Date.parse(value.evaluatedAt)) || Date.parse(value.evaluatedAt) > Date.now() + 300000 ||
+      typeof value.evaluatedAt !== 'string' || value.evaluatedAt.length > 32 ||
+      (globalThis.SubHubTime && !globalThis.SubHubTime.validCalendarDate(value.evaluatedAt)) ||
+      !Number.isFinite(Date.parse(value.evaluatedAt)) || Date.parse(value.evaluatedAt) > Date.now() + 300000 ||
       !Number.isInteger(value.nodeCount) || value.nodeCount < 0 || value.nodeCount > 50 || !Array.isArray(value.active) || value.active.length > 8 ||
       !Array.isArray(value.notifications) || value.notifications.length > 3 || new Set(value.notifications).size !== value.notifications.length || value.notifications.some(code => !codes.includes(code))) return null;
     const seen = new Set(), active = [];

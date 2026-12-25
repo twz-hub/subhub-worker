@@ -42,9 +42,9 @@ function esc(s) {
 
 function timeAgo(s) {
   if (!s) return '—';
-  const d = new Date(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s) ? s.replace(' ', 'T') + '+08:00' : s);
-  if (isNaN(d)) return s;
-  const diff = (Date.now() - d.getTime()) / 1000;
+  const stamp = typeof s === 'string' ? globalThis.SubHubTime?.parse(s) : new Date(s).getTime();
+  if (!Number.isFinite(stamp)) return '时间暂不可用';
+  const diff = (Date.now() - stamp) / 1000;
   if (diff < 60) return '刚刚';
   if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
   if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';

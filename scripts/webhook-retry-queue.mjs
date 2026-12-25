@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, rename, unlink, lstat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import '../static/node-quality.js';
 
 export const WEBHOOK_QUEUE_LIMITS = Object.freeze({ entries: 64, bytes: 262144, attempts: 5, ageMs: 86400000, batch: 4,
   dedupeMs: 30000, cooldownMs: 900000, escalationWindowMs: 3600000, escalationThreshold: 3 });
@@ -14,7 +15,8 @@ const codes = new Set(['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'NODE_ALIVE_
 const criticalCodes = new Set(['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'BACKUP_LAST_ATTEMPT_FAILED']);
 
 export function queuedReport(report) {
-  const date = typeof report?.checkedAt === 'string' ? Date.parse(report.checkedAt) : NaN;
+  const dateValue = report?.checkedAt;
+  const date = globalThis.SubHubTime.validCalendarDate(dateValue) ? Date.parse(dateValue) : NaN;
   const alerts = Array.isArray(report?.alerts) ? [...new Set(report.alerts.filter(code => codes.has(code)))].slice(0, 20) : [];
   const severity = alerts.length ? (alerts.some(code => criticalCodes.has(code)) ? 'critical' : 'alert') : 'notice';
   return { checkedAt: Number.isFinite(date) ? new Date(date).toISOString() : null,
@@ -147,17 +149,20 @@ export async function deliverQueuedWebhook(report, options = {}) {
     if (stat && (!stat.isFile() || stat.isSymbolicLink())) throw new Error('INVALID_QUEUE');
     const queue = await readQueue(path), targetId = digest(target.href);
     queue.alertState = normalizeAlertState(queue.alertState, targetId, now);
-    const previousAlertState = structuredClone(queue.alertState);
-    const summary = applyAlertPolicy(report, queue.alertState, now);
+    const nextAlertState = structuredClone(queue.alertState);
+    const summary = applyAlertPolicy(report, nextAlertState, now);
     const targetSummary = summary ?? queuedReport({ ...report, alerts: [] });
     const id = digest(targetId + '\n' + JSON.stringify(targetSummary));
     queue.entries = queue.entries.filter(entry => entry.target === targetId && now >= entry.createdAt &&
       now - entry.createdAt < WEBHOOK_QUEUE_LIMITS.ageMs);
     const exhausted = queue.entries.some(entry => entry.attempts >= WEBHOOK_QUEUE_LIMITS.attempts);
     queue.entries = queue.entries.filter(entry => entry.attempts < WEBHOOK_QUEUE_LIMITS.attempts);
-    const deferred = !queue.entries.some(entry => entry.id === id) && queue.entries.length >= WEBHOOK_QUEUE_LIMITS.entries;
-    if (summary && !deferred && !queue.entries.some(entry => entry.id === id)) {
-      queue.entries.push({ id, target: targetId, createdAt: now, nextAt: now, attempts: 0, report: summary });
+    const pending = summary && !queue.entries.some(entry => entry.id === id)
+      ? { id, target: targetId, createdAt: now, nextAt: now, attempts: 0, report: summary } : null;
+    const deferred = pending && queue.entries.length >= WEBHOOK_QUEUE_LIMITS.entries;
+    if (!deferred) {
+      queue.alertState = nextAlertState;
+      if (pending) queue.entries.push(pending);
     }
     await saveQueue(path, queue);
     let processed = 0, sentCount = 0;
@@ -175,13 +180,10 @@ export async function deliverQueuedWebhook(report, options = {}) {
       }
       await saveQueue(path, queue);
     }
-    if (deferred && summary) {
-      if (queue.entries.length >= WEBHOOK_QUEUE_LIMITS.entries) {
-        queue.alertState = previousAlertState;
-        await saveQueue(path, queue);
-        return 'failed';
-      }
-      queue.entries.push({ id, target: targetId, createdAt: now, nextAt: now, attempts: 0, report: summary });
+    if (deferred) {
+      if (queue.entries.length >= WEBHOOK_QUEUE_LIMITS.entries) return 'failed';
+      queue.alertState = nextAlertState;
+      queue.entries.push(pending);
       await saveQueue(path, queue);
     }
     return exhausted || queue.entries.some(entry => entry.attempts >= WEBHOOK_QUEUE_LIMITS.attempts) ? 'failed' :

@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/node-compare-v2.js', import.meta.url), 'utf8');
+const timeSource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 function fixture(language = 'zh-CN', clipboard) {
   class Element {
     constructor(tag) { this.tagName = tag; this.children = []; this.attributes = {}; this.hidden = false; this._disabled = false; this.parent = null; this.text = ''; this.focusCalls = 0; this.rendered = true; }
@@ -44,6 +45,7 @@ function fixture(language = 'zh-CN', clipboard) {
   ];
   const context = { document, globalThis: null, navigator: clipboard ? { clipboard } : undefined, SubHubI18n: { getLang: () => language }, SubHubNodeQuality: { scoreNodeQuality: node => ({ score: node.id === 'a' ? 95 : node.id === 'b' ? 42 : null }) }, Set, Date, Math };
   context.globalThis = context;
+  context.SubHubTime = runInNewContext(timeSource + ';SubHubTime', { Date });
   runInNewContext(source, context);
   return { api: context.SubHubNodeCompareV2, nodes, document };
 }
@@ -76,6 +78,12 @@ test('summarize bounds fields, preserves unknown values and excludes connection 
   assert.equal(values[2].successRate, null);
   assert.equal(Object.hasOwn(values[0], 'server'), false);
   assert.equal(view.api.summarize(view.nodes.concat(view.nodes)).length, 0);
+});
+
+test('summarize excludes impossible dates from success-rate evidence', () => {
+  const view = fixture();
+  const sample = { ...view.nodes[0], history: Array.from({ length: 3 }, () => ({ t: '2026-02-30T12:00:00Z', ok: 1 })) };
+  assert.equal(view.api.summarize([sample, view.nodes[1]])[0].successRate, null);
 });
 
 test('plain-text comparison summary includes bounded evidence and never includes node identifiers or endpoints', () => {

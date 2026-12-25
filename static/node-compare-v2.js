@@ -29,11 +29,7 @@
     return node;
   };
   const finite = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
-  const timestamp = value => {
-    if (typeof value !== 'string' || value.length > 64) return NaN;
-    const normalized = value.trim().replace(' ', 'T');
-    return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(normalized) ? normalized : normalized + '+08:00');
-  };
+  const timestamp = value => globalThis.SubHubTime?.parse(value);
   const samples = node => (Array.isArray(node?.history) ? node.history : []).slice(-MAX_HISTORY)
     .filter(entry => entry && (entry.ok === 0 || entry.ok === 1) &&
       !['dns', 'udp_unsupported', 'platform_restricted'].includes(entry.reason) &&

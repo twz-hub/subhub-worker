@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import '../static/node-quality.js';
 import { normalizeTarget, runPublicSmoke } from './public-smoke.mjs';
 import { deliverQueuedWebhook } from './webhook-retry-queue.mjs';
 
@@ -68,6 +69,7 @@ function count(value) {
 
 export function backupTimestamp(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:[T ][\d:.+Z-]+)?$/.test(value)) return null;
+  if (!globalThis.SubHubTime.validCalendarDate(value)) return null;
   const normalized = value.length === 10 ? value + 'T00:00:00+08:00' :
     value.replace(' ', 'T') + (/(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? '' : '+08:00');
   const date = new Date(normalized);

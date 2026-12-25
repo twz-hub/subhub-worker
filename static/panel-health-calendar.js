@@ -14,6 +14,7 @@
   };
   const timestamp = value => {
     if (typeof value !== 'string' || !value.trim() || value.length > 64) return NaN;
+    if (globalThis.SubHubTime && !globalThis.SubHubTime.validCalendarDate(value)) return NaN;
     const normalized = value.trim().replace(' ', 'T');
     return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized) ? normalized : normalized + '+08:00');
   };

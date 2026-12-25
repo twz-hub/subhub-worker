@@ -27,6 +27,7 @@ function fixture(withDocument = false) {
   document.body = new Element('body', document);
   document.createElement = tag => new Element(tag, document);
   const context = { window: {}, document, fetch() { assert.fail('calendar must not fetch'); } };
+  runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
   runInNewContext(readFileSync(new URL('../static/panel-health-calendar.js', import.meta.url), 'utf8'), context);
   const api = context.window.SubHubPanelHealthCalendar;
   return withDocument ? { api, document } : api;
@@ -44,6 +45,13 @@ test('health calendar includes Beijing date edges, skips invalid, skipped and fu
   assert.equal(result.days[26].failures, 1);
   assert.equal(result.days[26].successRate, 0);
   assert.equal(result.samples, 2);
+});
+
+test('health calendar skips impossible calendar dates instead of counting rollover samples', () => {
+  const api = fixture();
+  const result = api.aggregate([{ history: [entry('2026-02-30T12:00:00Z')] }], Date.parse('2026-03-03T12:00:00Z'));
+  assert.equal(result.samples, 0);
+  assert.ok(result.days.every(day => day.samples === 0));
 });
 
 test('health calendar bounds loaded nodes and retained entries, distinguishes unknown', () => {

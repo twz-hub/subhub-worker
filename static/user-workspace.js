@@ -379,6 +379,7 @@
   function formatTime(value) {
     const raw = text(value, 80);
     if (!raw) return '尚无记录';
+    if (globalThis.SubHubTime && !globalThis.SubHubTime.validCalendarDate(raw)) return '时间暂不可用';
     const parsed = new Date(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw) ? raw.replace(' ', 'T') + '+08:00' : raw);
     return Number.isFinite(parsed.getTime()) ? parsed.toLocaleString('zh-CN', { hour12: false }) : '时间暂不可用';
   }

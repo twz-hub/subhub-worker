@@ -1,3 +1,5 @@
+import '../static/node-quality.js';
+
 export const textEncoder = new TextEncoder();
 export const textDecoder = new TextDecoder();
 export const SECURITY_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
@@ -65,8 +67,10 @@ export function now(): string {
   return new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' });
 }
 
+const calendar = (globalThis as unknown as { SubHubTime: { validCalendarDate(value: string): boolean } }).SubHubTime;
+
 export function timestamp(date: string): number {
-  if (!date) return 0;
+  if (!date || !calendar.validCalendarDate(date)) return 0;
   const text = date.replace('t', 'T');
   const normalized = /(?:Z|[+-]\d{2}:\d{2})$/i.test(text)
     ? text : (text.includes('T') ? text : text.replace(' ', 'T')) + '+08:00';

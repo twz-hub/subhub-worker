@@ -7,6 +7,7 @@
   const safeText = (value, fallback = '未知') => typeof value === 'string' && value.trim() ? value.slice(0, 120) : fallback;
   const time = value => {
     if (typeof value !== 'string' || !value.trim() || value.length > 64) return NaN;
+    if (globalThis.SubHubTime && !globalThis.SubHubTime.validCalendarDate(value)) return NaN;
     const valueText = value.trim().replace(' ', 'T');
     return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(valueText) ? valueText : valueText + '+08:00');
   };

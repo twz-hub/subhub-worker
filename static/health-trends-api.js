@@ -11,7 +11,8 @@
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const count = (value, maximum = 4000) => Number.isSafeInteger(value) && value >= 0 && value <= maximum;
-  const date = value => typeof value === 'string' && value.length <= 32 && Number.isFinite(Date.parse(value));
+  const date = value => typeof value === 'string' && value.length <= 32 &&
+    (!globalThis.SubHubTime || globalThis.SubHubTime.validCalendarDate(value)) && Number.isFinite(Date.parse(value));
   const create = (tag, text, className) => {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;

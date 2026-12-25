@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/node-detail.js', import.meta.url), 'utf8');
+const timeSource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 function fixture() {
   const document = { activeElement: null, visibilityState: 'visible' };
   class Element {
@@ -29,7 +30,8 @@ function fixture() {
   document.createElement = tag => new Element(tag);
   document.createElementNS = (_namespace, tag) => new Element(tag);
   const window = {};
-  runInNewContext(script, { window, document });
+  const context = { window, document };
+  runInNewContext(timeSource, context); runInNewContext(script, context);
   const container = new Element('div');
   document.body.appendChild(container);
   return { api: window.SubHubNodeDetail, container, document };
@@ -37,6 +39,7 @@ function fixture() {
 const descendants = root => [root, ...root.children.flatMap(descendants)];
 const node = { id: 'n1', type: 'vless', server: 'safe.invalid', port: 443, source: 'https://secret.invalid/token', group: '', detail: { password: 'private-secret' }, history: [
   { t: '2026-01-01T00:00:00Z', ok: 1, ms: 50 }, { t: '2026-01-02T00:00:00Z', ok: 0 }, { t: '2026-01-03T00:00:00Z', ok: 1, ms: 30 },
+  { t: '2026-02-30T12:00:00Z', ok: 1, ms: 20 },
 ] };
 
 test('detail renders safe metadata and bounded health evidence without requests or provider identifiers', () => {

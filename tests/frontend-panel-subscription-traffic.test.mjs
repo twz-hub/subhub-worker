@@ -6,6 +6,7 @@ import { TextEncoder } from 'node:util';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-subscription-traffic.js', import.meta.url), 'utf8');
+const timeSource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 const stylesheet = readFileSync(new URL('../static/panel-subscription-traffic.css', import.meta.url), 'utf8');
 class Element {
   children = []; events = {}; attributes = {}; hidden = false; content = ''; style = {}; classes = new Set();
@@ -52,7 +53,7 @@ function fixture(subs = [], options = {}) {
   };
   document.body = new Element('body', document);
   document.createElement = tag => new Element(tag, document);
-  runInNewContext(script, context);
+  runInNewContext(timeSource, context); runInNewContext(script, context);
   let authorized = true, epoch = 1, accountId = options.accountId || 'admin-account';
   const api = window.SubHubPanelSubscriptionTraffic;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => accountId, getSubs: () => subs,
@@ -122,6 +123,18 @@ test('freshness and expiry distinguish absent, stale, future, and expired eviden
   assert.equal(data.sources[1].expiryState, 'expired');
   assert.equal(data.sources[2].updateState, 'unknown');
   assert.equal(data.freshness.unknown, 2);
+});
+
+test('impossible calendar dates do not make traffic timestamps look fresh', () => {
+  const now = Date.parse('2026-03-03T12:00:00Z');
+  const data = fixture().api.aggregate([{
+    traffic: { total: 100, upload: 10, download: 20 },
+    traffic_updated: '2026-02-30T12:00:00Z',
+  }], now);
+  assert.equal(data.sources[0].updateState, 'unknown');
+  assert.equal(data.freshness.unknown, 1);
+  assert.equal(data.freshness.fresh, 0);
+  assert.equal(data.freshness.stale, 0);
 });
 
 test('empty, malformed, and overlarge data degrade safely with explicit unknown state', () => {

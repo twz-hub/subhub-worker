@@ -4,12 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { deliverQueuedWebhook } from '../scripts/webhook-retry-queue.mjs';
+import { deliverQueuedWebhook, queuedReport } from '../scripts/webhook-retry-queue.mjs';
 import { main } from '../scripts/scheduled-monitor.mjs';
 
 const report = { checkedAt: '2026-12-12T00:00:00.000Z', healthy: false, worker: { status: 'unavailable' },
   metrics: { cookie: 'SECRET_COOKIE' }, alerts: ['WORKER_UNAVAILABLE', 'SECRET_ALERT'], url: 'https://SECRET_SOURCE' };
 const now = Date.parse(report.checkedAt);
+
+test('queued report rejects impossible calendar timestamps', () => {
+  assert.equal(queuedReport({ ...report, checkedAt: '2026-02-30T12:00:00Z' }).checkedAt, null);
+  assert.equal(queuedReport({ ...report, checkedAt: '2024-02-29T12:00:00Z' }).checkedAt, '2024-02-29T12:00:00.000Z');
+});
 
 async function fixture(run) {
   const directory = await mkdtemp(join(tmpdir(), 'subhub-webhook-'));
@@ -86,25 +91,57 @@ test('dedupe and cooldown state is isolated by alert code and destination', asyn
   });
 });
 
+async function fillQueue(path, targetUrl, firstDue = false) {
+  const target = createHash('sha256').update(new URL(targetUrl).href).digest('hex');
+  const entries = Array.from({ length: 64 }, (_, index) => ({
+    id: createHash('sha256').update(String(index)).digest('hex'), target, createdAt: now,
+    nextAt: firstDue && index === 0 ? now : now + 60000, attempts: 0,
+    report: queuedReport({ ...report, checkedAt: new Date(now - index).toISOString(), alerts: [] }),
+  }));
+  await writeFile(path, JSON.stringify({ version: 1, entries, alertState: { target, streams: [] } }), { mode: 0o600 });
+}
+
 test('fixed code severity overrides caller input and a full queue does not consume cooldown', async () => {
   await fixture(async path => {
     const targetUrl = 'https://hooks.invalid/full';
-    const target = createHash('sha256').update(targetUrl).digest('hex');
-    const entries = Array.from({ length: 64 }, (_, index) => ({ id: String(index), target, createdAt: now,
-      nextAt: now + 60000, attempts: 0, report: {} }));
-    await writeFile(path, JSON.stringify({ version: 1, entries, alertState: { target, streams: [] } }), { mode: 0o600 });
+    await fillQueue(path, targetUrl);
     const event = { checkedAt: new Date(now).toISOString(), healthy: false, worker: { status: 'ok' },
       alerts: ['METRICS_UNAVAILABLE'], alertSeverity: 'critical' };
     const options = { enabled: 'true', url: targetUrl, path, now };
     assert.equal(await deliverQueuedWebhook(event, { ...options, send: async () => 'sent' }), 'failed');
     let queue = JSON.parse(await readFile(path, 'utf8'));
     assert.equal(queue.alertState.streams.length, 0);
-    queue.entries = [];
+    queue.entries.pop();
     await writeFile(path, JSON.stringify(queue), { mode: 0o600 });
+    const calls = [];
     assert.equal(await deliverQueuedWebhook(event, { ...options, send: async payload => {
-      assert.equal(payload.alertSeverity, 'alert');
+      calls.push(payload);
       return 'sent';
-    } }), 'sent');
+    } }), 'queued');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].alertSeverity, 'alert');
+    queue = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(queue.entries.length, 63);
+    assert.equal(queue.alertState.streams.length, 1);
+  });
+});
+
+test('a deferred alert is not marked notified on disk before its queue entry fits', async () => {
+  await fixture(async path => {
+    const url = 'https://test.invalid/webhook';
+    await fillQueue(path, url, true);
+    let duringSend;
+    const result = await deliverQueuedWebhook(report, { enabled: 'true', url, path, now, send: async () => {
+      duringSend = JSON.parse(await readFile(path, 'utf8'));
+      return 'sent';
+    } });
+    assert.equal(result, 'queued');
+    assert.equal(duringSend.entries.length, 64);
+    assert.equal(duringSend.alertState.streams.length, 0);
+    const saved = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(saved.entries.length, 64);
+    assert.deepEqual(saved.entries.at(-1).report.alerts, ['WORKER_UNAVAILABLE']);
+    assert.equal(saved.alertState.streams[0].lastNotifiedAt, now);
   });
 });
 

@@ -118,6 +118,7 @@
 
   function validTimestamp(value, now = Date.now(), allowFuture = false) {
     if (typeof value !== 'string' || value.length > 40 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value)) return null;
+    if (globalThis.SubHubTime && !globalThis.SubHubTime.validCalendarDate(value)) return null;
     const stamp = Date.parse(value);
     const latest = now + (allowFuture ? MAX_FUTURE_SYNC_MS : 5 * 60 * 1000);
     return Number.isFinite(stamp) && stamp <= latest ? stamp : null;

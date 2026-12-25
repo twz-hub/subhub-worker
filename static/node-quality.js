@@ -2,13 +2,19 @@
 
 (() => {
   const HOUR = 3600000;
+  const validCalendarDate = value => {
+    if (typeof value !== 'string') return false;
+    const date = /^\d{4}-\d{2}-\d{2}(?=[Tt ]|$)/.exec(value.trim())?.[0];
+    return !date || new Date(date).getUTCDate() === Number(date.slice(8));
+  };
   const labels = { excellent: '优秀', good: '良好', fair: '一般', poor: '较差', unknown: '待评估' };
   const finite = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
   const time = value => {
-    if (typeof value !== 'string' || !value.trim() || value.length > 64) return NaN;
+    if (typeof value !== 'string' || value.length > 64 || !validCalendarDate(value)) return NaN;
     const text = value.trim().replace(' ', 'T');
     return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text) ? text : text + '+08:00');
   };
+  globalThis.SubHubTime = Object.freeze({ validCalendarDate, parse: time });
   const skipped = new Set(['udp_unsupported', 'platform_restricted', 'dns']);
   const explanationText = {
     grades: { excellent: ['优秀', 'Excellent'], good: ['良好', 'Good'], fair: ['一般', 'Fair'], poor: ['较差', 'Poor'], unknown: ['待评估', 'Unrated'] },
