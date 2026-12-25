@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
-import { changeBackupProtection } from '../src/backup-protection.ts';
+import { changeBackupProtection, deleteBackupIfUnprotected } from '../src/backup-protection.ts';
 import { inspectRecoveryPoints, normalizeBackupForRestore, parseRecoveryPointPageRequest, previewBackupRestore,
   previewStoredBackupRestore, restoreBackup, backupRestoreTargetFingerprint, restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
@@ -14,8 +14,9 @@ import type { Env, NodeRecord } from '../src/types.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 type Row = Record<string, any>;
-const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql',
-  '0012_backup_retention_protections.sql', '0014_backup_recovery_point_page_index.sql']
+const legacySchema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql']
+  .map(name => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8')).join('\n');
+const protectionSchema = ['0012_backup_retention_protections.sql', '0014_backup_recovery_point_page_index.sql']
   .map(name => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8')).join('\n');
 
 class MemoryStatement {
@@ -43,7 +44,7 @@ class MemoryD1 {
   readonly connection = new DatabaseSync(':memory:');
   reads = 0;
   writes = 0;
-  constructor() { this.connection.exec(schema); }
+  constructor(withProtections = true) { this.connection.exec(legacySchema + (withProtections ? '\n' + protectionSchema : '')); }
   prepare(sql: string) { return new MemoryStatement(this, sql); }
   async batch(statements: MemoryStatement[]) {
     this.connection.exec('BEGIN');
@@ -61,8 +62,8 @@ class MemoryD1 {
   }
 }
 
-function fixture(t: TestContext) {
-  const db = new MemoryD1();
+function fixture(t: TestContext, withProtections = true) {
+  const db = new MemoryD1(withProtections);
   t.after(() => db.connection.close());
   return { db, env: { DB: db } as unknown as Env };
 }
@@ -247,6 +248,15 @@ test('automatic backup stores per-chunk hashes and recovery-point inspection ide
   const damaged = (await inspectRecoveryPoints(env)).points[0];
   assert.equal(damaged.state, 'damaged');
   assert.deepEqual(damaged.failure, { code: 'BACKUP_CHUNK_DIGEST_MISMATCH', part: 0 });
+});
+
+test('automatic backup and deletion remain available before protection migration 0012', async context => {
+  const { env, db } = fixture(context, false);
+  const refreshed = await saveAutoBackup(env);
+  assert.equal(refreshed.changed, true);
+  assert.equal(db.rows('SELECT COUNT(*) AS count FROM backups')[0].count, 1);
+  assert.deepEqual(await deleteBackupIfUnprotected(env.DB, refreshed.name), { deleted: true });
+  assert.equal(db.rows('SELECT COUNT(*) AS count FROM backups')[0].count, 0);
 });
 
 test('recovery-point inventory pages all retained points with a stable bounded keyset cursor', async context => {

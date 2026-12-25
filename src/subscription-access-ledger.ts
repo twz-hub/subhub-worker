@@ -53,6 +53,12 @@ const timestamp = (value: unknown): value is string => {
   return Number.isFinite(parsed) && new Date(parsed + 8 * 60 * 60_000).toISOString().slice(0, 19).replace('T', ' ') === value;
 };
 
+export async function subscriptionAccessLedgerSchemaInstalled(db: D1Database) {
+  const row = await db.prepare(`SELECT 1 AS installed FROM sqlite_master WHERE type='table'
+    AND name='user_subscription_access_events'`).first<{ installed: number }>();
+  return row?.installed === 1;
+}
+
 function ledgerValid(maximumEntries: number) {
   return `(
     (SELECT COUNT(*) FROM user_subscription_access_events) <= ${maximumEntries}

@@ -3603,7 +3603,7 @@ const routes: Record<string, Handler> = {
       }
       return ok(report);
     } catch (error) {
-      if (error instanceof PublicError && /保护持久状态损坏|完整性校验/u.test(error.message)) return fail(error.message, 503);
+      if (error instanceof PublicError && /保护持久状态损坏|保护功能尚未迁移|完整性校验/u.test(error.message)) return fail(error.message, 503);
       throw error;
     }
   },
@@ -3629,7 +3629,7 @@ const routes: Record<string, Handler> = {
       if (!(error instanceof PublicError)) throw error;
       if (error.message.includes('不存在')) return fail(error.message, 404);
       if (error.message.includes('冲突') || error.message.includes('数量已达上限')) return fail(error.message, 409);
-      if (/持久状态损坏|摘要不匹配|内容完整性/u.test(error.message)) return fail(error.message, 503);
+      if (/持久状态损坏|功能尚未迁移|摘要不匹配|内容完整性/u.test(error.message)) return fail(error.message, 503);
       throw error;
     }
   },

@@ -4,7 +4,7 @@ import { detectCountry, fingerprint, FINGERPRINT_VERSION, normalizeNode, regionO
 import { AppSignal, base64Decode, base64Encode, id, int, jsonBatches, now, parseJSON, PublicError, sha256, str, textEncoder } from './util';
 import { publicURL } from './fetch';
 import { BACKUP_MAX_BODY, backupUtf8ByteLength, parseBackup, serializeBackup } from './backup-format';
-import { backupProtectionForName } from './backup-protection';
+import { backupProtectionForName, backupProtectionSchemaInstalled } from './backup-protection';
 import { isImportSource } from './source-groups';
 import { normalizeNodeMergePolicy } from './node-merge-policy';
 import { normalizeHealthAlertRules } from './health-alerts';
@@ -213,7 +213,8 @@ export async function readVerifiedBackup(env: Env, name: string) {
 export async function saveAutoBackup(env: Env) {
   const date = now().slice(0, 10), defaultName = 'subhub-auto-' + date.replace(/-/g, '') + '.json';
   const payload = serializeBackup(await backupPayload(env));
-  const protection = await backupProtectionForName(env.DB, defaultName);
+  const protectionsInstalled = await backupProtectionSchemaInstalled(env.DB);
+  const protection = protectionsInstalled ? await backupProtectionForName(env.DB, defaultName) : null;
   const existing = await loadVerifiedBackup(env, defaultName);
   const comparable = (body: string) => {
     const parsed = parseBackup(body);
@@ -242,10 +243,15 @@ export async function saveAutoBackup(env: Env) {
     start = end;
   }
   const nowMs = Date.now();
-  statements.push(env.DB.prepare('DELETE FROM backup_protections WHERE expires_at<=?').bind(nowMs));
-  statements.push(env.DB.prepare('DELETE FROM backups WHERE NOT EXISTS(SELECT 1 FROM backup_protections p WHERE p.name=backups.name AND p.expires_at>?) ' +
-    'AND name NOT IN(SELECT b.name FROM backups b WHERE NOT EXISTS(SELECT 1 FROM backup_protections p WHERE p.name=b.name AND p.expires_at>?) ' +
-    'ORDER BY b.created DESC,b.name DESC LIMIT 7)').bind(nowMs, nowMs));
+  if (protectionsInstalled) {
+    statements.push(env.DB.prepare('DELETE FROM backup_protections WHERE expires_at<=?').bind(nowMs));
+    statements.push(env.DB.prepare('DELETE FROM backups WHERE NOT EXISTS(SELECT 1 FROM backup_protections p WHERE p.name=backups.name AND p.expires_at>?) ' +
+      'AND name NOT IN(SELECT b.name FROM backups b WHERE NOT EXISTS(SELECT 1 FROM backup_protections p WHERE p.name=b.name AND p.expires_at>?) ' +
+      'ORDER BY b.created DESC,b.name DESC LIMIT 7)').bind(nowMs, nowMs));
+  } else {
+    statements.push(env.DB.prepare('DELETE FROM backups WHERE name NOT IN(' +
+      'SELECT name FROM backups ORDER BY created DESC,name DESC LIMIT 7)'));
+  }
   statements.push(env.DB.prepare("INSERT INTO settings(key,value) VALUES('last_backup_date',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(date)));
   await env.DB.batch(statements);
   return { changed: true, name };
