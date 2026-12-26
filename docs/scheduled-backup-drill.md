@@ -18,6 +18,15 @@ process ID and removes the lock only when the OS confirms that process no longer
 exists and the lock contents have not changed; live, unknown or unreadable owners
 fail closed. This recovery is local to one host and does not coordinate across
 hosts. The lock is held during the drill; notification is sent after its release.
+When `--state-file` is used, a companion local lock serializes that state file's
+due-time check, completed-run checkpoint and release. The drill lock is released
+before notification and checkpoint writing. A schedule-lock cleanup failure is
+reported separately as a coordination error; it does not rewrite the persisted
+health of a drill that completed successfully.
+
+Persistent successful reports require at least one passing validation test and no
+failed, cancelled, skipped or todo tests. A schedule checkpoint is written only
+after an actual due run; lock contention and not-yet-due reports do not advance it.
 
 Reports contain a version, timestamp, scope, fixed check identifiers, healthy flag,
 fixed error code and notification result. Child stdout/stderr and paths are never

@@ -44,7 +44,7 @@ function find(root, predicate) {
   for (const child of root.children) { const match = find(child, predicate); if (match) return match; }
 }
 
-function fixture(initial = {}, suppliedStorage = new Map()) {
+function fixture(initial = {}, suppliedStorage = new Map(), locks) {
   const roots = new Map(['my-home', 'my-nodes', 'my-tools', 'my-account'].map(page => ['page-' + page, new Element('section')]));
   const session = { epoch: 1, id: 'alice', username: 'alice', authenticated: true, admin: false, ...initial };
   const calls = [], messages = [], navigations = [], actions = [], timers = new Map();
@@ -55,11 +55,11 @@ function fixture(initial = {}, suppliedStorage = new Map()) {
     getItem(key) { if (storageFails) throw new Error('storage blocked'); return suppliedStorage.get(key) ?? null; },
     setItem(key, value) { if (storageFails) throw new Error('storage blocked'); suppliedStorage.set(key, value); },
   };
-  const window = {};
+  const window = { addEventListener(name, listener) { if (name === 'storage') this.storage = listener; } };
   Object.assign(document, { getElementById: element, createElement: tag => {
     const created = new Element(tag); created.ownerDocument = document; return created;
   } });
-  const context = { window, document,
+  const context = { window, document, navigator: { locks },
     localStorage, URLSearchParams, Intl, Date,
     setTimeout(fn) { const id = ++timerNumber; timers.set(id, fn); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -86,6 +86,7 @@ function fixture(initial = {}, suppliedStorage = new Map()) {
     },
   });
   return { workspace, roots, element, session, calls, messages, navigations, actions, suppliedStorage, document,
+    storageEvent(key, storageArea = localStorage) { window.storage({ key, storageArea }); },
     security: () => security,
     setPage(value) { currentPage = value; },
     setStorageFailure(value) { storageFails = value; },
@@ -286,6 +287,7 @@ test('favorites store only bounded opaque IDs and work beyond the currently disp
   favorite = find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2');
   favorite.focus();
   loading = favorite.fire();
+  await flush();
   assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('ids'), '');
   assert.equal(f.document.activeElement, f.element('userNodeSearch'), 'removing the focused row returns focus to search');
   f.respond(nodes([], { filtered: 0 })); await loading;
@@ -310,6 +312,74 @@ test('favorites are separated by account and reject invalid or oversized local r
   assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('ids'), 'line-b');
   f.respond(nodes()); await loading;
   assert.equal(storage.has('subhub:user-favorites:v1:alice'), true);
+});
+
+test('stale favorite tabs cancel overwrites and load other-tab additions and removals', async () => {
+  const storage = new Map(), key = 'subhub:user-favorites:v1:alice';
+  const first = fixture({}, storage), second = fixture({}, storage);
+  let loading = first.workspace.load('my-nodes'); first.respond(nodes([node('line-1'), node('line-2')])); await loading;
+  loading = second.workspace.load('my-nodes'); second.respond(nodes([node('line-1'), node('line-2')])); await loading;
+
+  await find(first.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').fire();
+  await find(second.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2').fire();
+  assert.deepEqual(JSON.parse(storage.get(key)), ['line-1']);
+  assert.match(second.messages.at(-1).text, /其他标签页已更新/);
+  assert.equal(find(second.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').attributes.get('aria-pressed'), 'true');
+  await find(second.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2').fire();
+  assert.deepEqual(JSON.parse(storage.get(key)), ['line-1', 'line-2']);
+  first.storageEvent(key, {});
+  assert.equal(find(first.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2').attributes.get('aria-pressed'), 'false');
+  first.storageEvent(key);
+  assert.equal(find(first.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2').attributes.get('aria-pressed'), 'true');
+
+  await find(first.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').fire();
+  second.storageEvent(key);
+  assert.equal(find(second.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').attributes.get('aria-pressed'), 'false');
+  assert.equal(find(second.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2').attributes.get('aria-pressed'), 'true');
+});
+
+test('queued favorites use the locked list and cannot cross a session change', async () => {
+  const key = 'subhub:user-favorites:v1:alice', storage = new Map(), queue = [];
+  const view = fixture({}, storage, { request(name, options, write) {
+    return new Promise(resolve => queue.push({ name, mode: options.mode, release: () => resolve(write()) }));
+  } });
+  let loading = view.workspace.load('my-nodes'); view.respond(nodes([node('line-1'), node('line-2')])); await loading;
+  const toggle = id => find(view.element('userNodeList'), item => item.attributes.get('data-favorite-id') === id).fire();
+  const first = toggle('line-1'), second = toggle('line-2');
+  assert.equal(queue.length, 2);
+  assert.equal(queue[0].name, key);
+  assert.equal(queue[0].mode, 'exclusive');
+  storage.set(key, JSON.stringify(['other-tab']));
+  view.storageEvent(key);
+  queue.shift().release(); await first;
+  queue.shift().release(); await second;
+  assert.deepEqual(JSON.parse(storage.get(key)), ['other-tab', 'line-1', 'line-2']);
+  const late = toggle('line-1');
+  view.session.epoch++; view.session.id = 'bob'; view.workspace.clear();
+  loading = view.workspace.load('my-nodes'); view.respond(nodes()); await loading;
+  queue.shift().release(); await late;
+  assert.deepEqual(JSON.parse(storage.get(key)), ['other-tab', 'line-1', 'line-2']);
+  assert.equal(storage.has('subhub:user-favorites:v1:bob'), false);
+  assert.match(view.element('userAccountFavorites').textContent, /已收藏 0 条/);
+  assert.deepEqual(view.messages, []);
+});
+
+test('unseen cross-tab writes cancel a confirmed clear without hidden node requests', async () => {
+  const key = 'subhub:user-favorites:v1:alice', storage = new Map([[key, JSON.stringify(['line-1'])]]);
+  const view = fixture({}, storage);
+  let loading = view.workspace.load('my-nodes'); view.respond(nodes()); await loading;
+  view.element('userNodeFavorites').checked = true;
+  loading = view.element('userNodeFavorites').fire('change'); view.respond(nodes()); await loading;
+  view.setPage('my-account');
+  const clearing = view.element('userClearFavorites').fire();
+  storage.set(key, JSON.stringify(['line-1', 'line-2']));
+  await clearing;
+  assert.match(view.messages.at(-1).text, /清空已取消/);
+  assert.deepEqual(JSON.parse(storage.get(key)), ['line-1', 'line-2']);
+  assert.match(view.element('userAccountFavorites').textContent, /已收藏 2 条/);
+  storage.clear(); view.storageEvent(null);
+  assert.match(view.element('userAccountFavorites').textContent, /已收藏 0 条/);
+  assert.equal(view.calls.length, 2);
 });
 
 test('favorite capacity and unavailable browser storage produce actionable feedback', async () => {
