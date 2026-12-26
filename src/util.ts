@@ -68,6 +68,7 @@ export function now(): string {
 }
 
 const calendar = (globalThis as unknown as { SubHubTime: { validCalendarDate(value: string): boolean } }).SubHubTime;
+export const validCalendarDate = calendar.validCalendarDate;
 
 export function timestamp(date: string): number {
   if (!date || !calendar.validCalendarDate(date)) return 0;

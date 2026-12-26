@@ -5,18 +5,29 @@ import { runRecoveryDrill } from '../scripts/backup-recovery-drill.mjs';
 test('recovery drill launches only isolated synthetic fixtures and emits no child output', () => {
   let invocation;
   const report = runRecoveryDrill({ spawn: (...args) => { invocation = args; return { status: 0,
-    stdout: 'ℹ tests 7\nℹ pass 6\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nPRIVATE_DATA', stderr: 'PRIVATE_DATA' }; } });
+    stdout: 'ℹ tests 7\nℹ suites 0\nℹ pass 6\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0\nPRIVATE_DATA', stderr: 'PRIVATE_DATA' }; } });
   assert.equal(report.healthy, true);
   assert.equal(report.scope, 'synthetic_isolated_memory_sqlite');
   assert.deepEqual(report.validation, { tests: 7, passed: 6, failed: 0, cancelled: 0, skipped: 1 });
+  assert.ok(invocation[1].includes('--test-reporter=spec'));
   assert.ok(invocation[1].includes('tests/backup-recovery-drill.test.ts'));
   assert.equal(invocation[2].env.SUBHUB_BACKUP_PASSPHRASE, undefined);
   assert.equal(invocation[2].env.SUBHUB_MONITOR_COOKIE, undefined);
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE_DATA/);
   const inconsistent = runRecoveryDrill({ spawn: () => ({ status: 0,
-    stdout: 'ℹ tests 7\nℹ pass 5\nℹ fail 1\nℹ cancelled 0\nℹ skipped 1' }) });
+    stdout: 'ℹ tests 7\nℹ suites 0\nℹ pass 5\nℹ fail 1\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0' }) });
   assert.equal(inconsistent.healthy, false);
   assert.equal(inconsistent.validation.failed, 1);
+  for (const stdout of [
+    'ℹ tests 7\nℹ suites 0\nℹ pass 6\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0',
+    'ℹ tests 0\nℹ suites 0\nℹ pass 0\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0',
+    'ℹ tests 7\nℹ suites 0\nℹ pass 0\nℹ fail 0\nℹ cancelled 0\nℹ skipped 7\nℹ todo 0',
+    'ℹ tests 7\nℹ suites 0\nℹ pass 6\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 1',
+    'ℹ tests 7\nℹ suites 0\nℹ pass 7\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0',
+  ]) {
+    const falseGreen = runRecoveryDrill({ spawn: () => ({ status: 0, stdout }) });
+    assert.equal(falseGreen.healthy, false);
+  }
   for (const result of [{ status: 1 }, { status: null, error: new Error('PRIVATE_DATA') },
     { status: 0, stdout: 'PRIVATE_DATA' }]) {
     const failure = runRecoveryDrill({ spawn: () => result });

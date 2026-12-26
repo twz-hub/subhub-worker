@@ -215,6 +215,31 @@ test('retained sequence gaps use audit ID order, ignore the unobserved prefix, a
   assert.deepEqual(empty.retention.sequenceGaps, { adjacentGapCount: 0, omittedIdCount: 0, largestGap: null });
 });
 
+test('audit normalization rejects rolled calendar dates instead of recording a different day', () => {
+  const checkedAt = Date.parse('2026-03-03T12:00:00.000Z');
+  for (const at of ['2026-02-29T12:00:00.000Z', '2026-02-30T12:00:00.000Z',
+    '2026-02-30T20:00:00.000+08:00', '2026-02-30T04:00:00.000-08:00']) {
+    const state = normalizeAuditLog({ version: 1, sequence: 1, entries: [
+      { id: 1, at, action: 'POST /api/settings', status: 200 },
+    ] }, checkedAt);
+    assert.deepEqual(state.entries, [], at);
+    assert.equal(state.sequence, 1);
+  }
+});
+
+test('audit normalization preserves leap days, milliseconds and offsets crossing UTC dates', () => {
+  for (const [at, expected, checkedAt] of [
+    ['2024-02-29T20:00:00.123+08:00', '2024-02-29T12:00:00.123Z', '2024-03-02T12:00:00.000Z'],
+    ['2026-02-28T23:30:00.000-02:00', '2026-03-01T01:30:00.000Z', '2026-03-03T12:00:00.000Z'],
+    ['2026-02-28T24:00:00.000Z', '2026-03-01T00:00:00.000Z', '2026-03-03T12:00:00.000Z'],
+  ]) {
+    const state = normalizeAuditLog({ version: 1, sequence: 1, entries: [
+      { id: 1, at, action: 'POST /api/settings', status: 200 },
+    ] }, Date.parse(checkedAt));
+    assert.deepEqual(state.entries.map(entry => entry.at), [expected], at);
+  }
+});
+
 test('audit normalization strips arbitrary payload and only retains fixed actions and result metadata', () => {
   const state = normalizeAuditLog({ version: 1, sequence: 5, entries: [
     { id: 2, at: new Date(now).toISOString(), action: 'POST /api/settings', status: 403, actor: 'PRIVATE_USERNAME', detail: 'PRIVATE_PASSWORD' },

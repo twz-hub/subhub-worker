@@ -31,6 +31,15 @@ test('history TTL respects timezone conventions, keeps boundary and unparseable 
   for (const malformed of ['{', '{}', 'x'.repeat(65_537)]) assert.equal(retainedNodeHistory(malformed, undefined, current), malformed);
 });
 
+test('history TTL preserves nonexistent calendar dates as unparseable evidence and still expires valid dates', () => {
+  const invalid = ['2026-02-29T12:00:00Z', '2026-02-31 12:00:00', '2026-04-31T12:00:00-05:00', '2025-02-29T12:00:00+08:00']
+    .map(t => ({ t, ok: 1 }));
+  const original = JSON.stringify(invalid, null, 2);
+  assert.equal(retainedNodeHistory(original, undefined, current), original);
+  const expired = [{ t: '2024-02-29T12:00:00Z' }, { t: '2026-10-31T24:00:00Z' }];
+  assert.deepEqual(JSON.parse(retainedNodeHistory(JSON.stringify([...expired, ...invalid]), undefined, current)), invalid);
+});
+
 test('metadata tier cleanup removes expired observations while retaining audits and live authorization state', () => {
   const audit = { version: 1, sequence: 2, entries: [
     { id: 1, at: iso(6), action: 'POST /api/settings', status: 200 },

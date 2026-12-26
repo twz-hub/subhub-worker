@@ -4,7 +4,7 @@ import { normalizeRegionalProbes } from './regional-probes';
 import { normalizeScoreSnapshots } from './score-explanations';
 import { normalizeSignedLinks } from './signed-link-state';
 import { normalizeDeviceSessions } from './device-sessions';
-import { PublicError, sha256, textEncoder } from './util';
+import { PublicError, sha256, textEncoder, validCalendarDate } from './util';
 
 const DAY_MS = 86_400_000;
 export const RETENTION_BATCH_SIZE = 50;
@@ -54,7 +54,7 @@ export function pruneRetainedMetadata(input: RetainedMetadataInput, policy: unkn
 }
 
 function historyTimestamp(value: unknown): number | null {
-  if (typeof value !== 'string' || value.length > 64 ||
+  if (typeof value !== 'string' || value.length > 64 || !validCalendarDate(value) ||
       !/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:[zZ]|[+-]\d{2}:\d{2})?$/.test(value)) return null;
   const normalized = value.replace(' ', 'T');
   const result = Date.parse(normalized + (/(?:z|[+-]\d{2}:\d{2})$/i.test(normalized) ? '' : '+08:00'));

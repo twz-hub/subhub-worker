@@ -1,6 +1,6 @@
 import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, normalizeAuditLog,
   type AuditEntry } from './audit-log';
-import { PublicError } from './util';
+import { PublicError, validCalendarDate } from './util';
 
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
 const MAX_BATCH_ITEMS = 20;
@@ -62,7 +62,7 @@ function validRawEntry(value: unknown, nowMs: number, retentionMs: number): {
     'invalid_status' | 'unexpected_fields' | 'invalid_actor' | 'invalid_outcome' | null;
 } {
   if (!isRecord(value)) return { entry: null, expired: false, reason: 'invalid_shape' };
-  if (typeof value.at !== 'string') return { entry: null, expired: false, reason: 'invalid_timestamp' };
+  if (typeof value.at !== 'string' || !validCalendarDate(value.at)) return { entry: null, expired: false, reason: 'invalid_timestamp' };
   const at = Date.parse(value.at);
   if (!Number.isFinite(at)) return { entry: null, expired: false, reason: 'invalid_timestamp' };
   if (at > nowMs) return { entry: null, expired: false, reason: 'future_timestamp' };

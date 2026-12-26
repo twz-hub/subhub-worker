@@ -96,6 +96,10 @@ test('deployment inspection identifies placeholder D1 IDs and ignores dotenv val
       assert.equal(inspectDeployment(root, {}).issues.some((issue) => issue.includes('migrations_dir 必须')), true);
     }
 
+    writeConfig({ ...baseConfig, compatibility_date: '2026-02-31' });
+    const invalidCalendarDate = inspectDeployment(root, {});
+    assert.equal(invalidCalendarDate.issues.some(issue => issue.includes('compatibility_date 格式无效')), true);
+
     rmSync(join(root, 'src'), { recursive: true, force: true });
     symlinkSync(outside, join(root, 'src'), process.platform === 'win32' ? 'junction' : 'dir');
     writeConfig(baseConfig);

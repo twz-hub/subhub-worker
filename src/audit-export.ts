@@ -1,5 +1,5 @@
 import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, normalizeAuditLog, type AuditEntry, selectAuditEntries, summarizeAuditEntries } from './audit-log';
-import { PublicError, sha256, textEncoder } from './util';
+import { PublicError, sha256, textEncoder, validCalendarDate } from './util';
 
 export async function auditAttachmentIntegrity(text: string): Promise<{ sha256: string; bytes: number }> {
   return { sha256: await sha256(text), bytes: textEncoder.encode(text).byteLength };
@@ -156,7 +156,7 @@ function auditExportEvidence(input: unknown, retained: AuditEntry[], sequence: n
       continue;
     }
     const entry = candidate as Record<string, unknown>;
-    const at = typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
+    const at = typeof entry.at === 'string' && validCalendarDate(entry.at) ? Date.parse(entry.at) : NaN;
     if (Number.isFinite(at) && at <= nowMs - retentionMs) continue;
     const valid = Number.isSafeInteger(entry.id) && Number(entry.id) >= 1 && typeof entry.action === 'string' &&
       isAuditedAction(entry.action) && Number.isInteger(entry.status) && Number(entry.status) >= 100 &&
@@ -382,7 +382,8 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?
   const order = orderValue === null ? 'desc' : orderValue === 'asc' || orderValue === 'desc' ? orderValue : undefined;
   const limitText = url.searchParams.get('limit');
   const limit = limitText === null ? null : /^(?:[1-9]\d?|1\d\d|200)$/.test(limitText) ? Number(limitText) : undefined;
-  if (outcomeRateValues.length > 1 || outcomeRateValues.length === 1 && outcomeRateValues[0] !== 'true' && outcomeRateValues[0] !== 'false' ||
+  if (['minGroupCount', 'minFailedRatePercentage', 'rankBy', 'order', 'limit'].some(key => url.searchParams.getAll(key).length > 1) ||
+      outcomeRateValues.length > 1 || outcomeRateValues.length === 1 && outcomeRateValues[0] !== 'true' && outcomeRateValues[0] !== 'false' ||
       outcomeRateValues.length > 0 && (scope !== 'statistics' || groupBy === null || groupBy.includes('outcome')) ||
       minGroupCountText !== null && (minGroupCount === undefined || minGroupCount === null || minGroupCount > AUDIT_MAX_ENTRIES ||
         scope !== 'statistics' || groupBy === null) ||

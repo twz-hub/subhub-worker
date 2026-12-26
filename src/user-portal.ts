@@ -3,7 +3,7 @@ import { renderExport, selectExportNodes } from './export-preflight';
 import type { SubscriptionTarget } from './subscription-distribution';
 import { countryLabel } from './parser';
 import { exportNodes, getSettings } from './store';
-import { fail, now, ok, PublicError, randomHex } from './util';
+import { fail, now, ok, PublicError, randomHex, validCalendarDate } from './util';
 import { SUBSCRIPTION_ACCESS_LEDGER_SQL_VALID, subscriptionAccessLedgerGuardIsValid, subscriptionAccessLedgerGuardStatement,
   subscriptionAccessLedgerInsertStatement, subscriptionAccessLedgerPruneStatement, subscriptionAccessLedgerSchemaInstalled,
   subscriptionAccessLedgerReturnedRow } from './subscription-access-ledger';
@@ -53,7 +53,7 @@ async function account(ctx: Context, approved = false): Promise<PortalAccount | 
 function latestCheck(nodes: PublishedNode[]): string | null {
   let latest: string | null = null, latestMs = -Infinity;
   for (const node of nodes) {
-    if (!node.last_check) continue;
+    if (!node.last_check || !validCalendarDate(node.last_check)) continue;
     const normalized = node.last_check.replace(' ', 'T').replace('t', 'T').replace(/z$/, 'Z');
     const ms = Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/.test(normalized) ? normalized : normalized + '+08:00');
     if (Number.isFinite(ms) && ms > latestMs) { latest = node.last_check; latestMs = ms; }
