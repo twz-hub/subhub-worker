@@ -13,16 +13,20 @@ or real backup is accepted. Passing this drill demonstrates the synthetic restor
 path, not the freshness or recoverability of a real operational backup.
 
 An exclusive local lock in the OS temporary directory prevents overlapping drills
-on the same host. If a lock remains after a crash, the script checks the recorded
-process ID and removes the lock only when the OS confirms that process no longer
-exists and the lock contents have not changed; live, unknown or unreadable owners
-fail closed. This recovery is local to one host and does not coordinate across
-hosts. The lock is held during the drill; notification is sent after its release.
+on the same host. If a lock remains after a crash, stale-owner reclamation checks
+the recorded process ID and is serialized by an exclusive `.reclaim` sidecar;
+live, unknown or unreadable owners fail closed. If a `.reclaim` sidecar remains
+after a crash during reclamation, the script also fails closed. After confirming
+no runner remains, remove that sidecar before retrying. This recovery is local to
+one host and does not coordinate across hosts. The lock is held during the drill;
+notification is sent after its release.
 When `--state-file` is used, a companion local lock serializes that state file's
 due-time check, completed-run checkpoint and release. The drill lock is released
 before notification and checkpoint writing. A schedule-lock cleanup failure is
 reported separately as a coordination error; it does not rewrite the persisted
 health of a drill that completed successfully.
+The companion schedule lock uses the same guarded stale-owner reclamation. Its
+sidecar is `<configured-state-file>.schedule.lock.reclaim`.
 
 Persistent successful reports require at least one passing validation test and no
 failed, cancelled, skipped or todo tests. A schedule checkpoint is written only

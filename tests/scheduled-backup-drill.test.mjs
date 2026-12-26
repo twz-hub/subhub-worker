@@ -193,6 +193,32 @@ test('lock contention does not persist a completed schedule or suppress the next
   assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).completedRuns, 1);
 });
 
+test('stale schedule reclamation fails closed while another reclaimer holds the gate', async context => {
+  const options = await fixture(context), stateFile = join(options.lockPath, '..', 'stale-schedule-state.json'), reports = [];
+  const scheduleLock = stateFile + '.schedule.lock';
+  const reclaimLock = scheduleLock + '.reclaim';
+  const staleLock = JSON.stringify({ token: 'test-token-stale-schedule', pid: 2_000_000_000, startedAt: Date.now() });
+  const heldReclaimLock = JSON.stringify({ token: 'test-token-active-reclaimer', pid: process.pid, startedAt: Date.now() });
+  let runs = 0;
+  await writeFile(scheduleLock, staleLock);
+  await writeFile(reclaimLock, heldReclaimLock);
+  const blocked = await scheduledDrillMain(['--state-file', stateFile, '--interval-seconds', '300'], { ...options,
+    now: 2000, run: () => { runs++; return passingDrill(); }, emit: value => reports.push(JSON.parse(value)) });
+  assert.equal(blocked, 1);
+  assert.equal(reports[0].error, 'DRILL_ALREADY_RUNNING');
+  assert.equal(runs, 0);
+  assert.equal(await readFile(scheduleLock, 'utf8'), staleLock);
+  assert.equal(await readFile(reclaimLock, 'utf8'), heldReclaimLock);
+  await assert.rejects(readFile(stateFile), { code: 'ENOENT' });
+
+  await unlink(reclaimLock);
+  const retried = await scheduledDrillMain(['--state-file', stateFile, '--interval-seconds', '300'], { ...options,
+    now: 2000, run: () => { runs++; return passingDrill(); }, emit: value => reports.push(JSON.parse(value)) });
+  assert.equal(retried, 0);
+  assert.equal(runs, 1);
+  assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).completedRuns, 1);
+});
+
 test('scheduled lock covers notification and state commit before rechecking due time', async context => {
   const options = await fixture(context), stateFile = join(options.lockPath, '..', 'notification-lock-state.json'), reports = [];
   let releaseNotification;

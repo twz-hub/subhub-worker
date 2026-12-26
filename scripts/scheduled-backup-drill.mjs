@@ -107,9 +107,20 @@ async function acquireLock(path, token) {
     } catch (error) {
       if (handle) await handle.close().catch(() => {});
       if (error?.code !== 'EEXIST' || attempt > 0) throw error;
-      let prior;
+      const reclaimPath = `${path}.reclaim`;
+      const reclaimContent = JSON.stringify({ token: randomUUID(), pid: process.pid, startedAt: Date.now() });
+      let reclaimHandle;
       try {
-        prior = await readFile(path, 'utf8');
+        reclaimHandle = await open(reclaimPath, 'wx', 0o600);
+        await reclaimHandle.writeFile(reclaimContent);
+      } catch (reclaimError) {
+        if (reclaimHandle) await reclaimHandle.close().catch(() => {});
+        if (reclaimError?.code === 'EEXIST') return null;
+        throw reclaimError;
+      }
+      let reclaimed = false;
+      try {
+        const prior = await readFile(path, 'utf8');
         if (Buffer.byteLength(prior) > 1024) throw new Error('invalid');
         const owner = JSON.parse(prior);
         if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid < 1 || typeof owner.token !== 'string' ||
@@ -118,10 +129,17 @@ async function acquireLock(path, token) {
         catch (probeError) {
           if (probeError?.code !== 'ESRCH') return null;
         }
+        if (await readFile(path, 'utf8') === prior) {
+          await unlink(path);
+          reclaimed = true;
+        }
       } catch { return null; }
-      try {
-        if (await readFile(path, 'utf8') === prior) await unlink(path);
-      } catch { return null; }
+      finally {
+        await reclaimHandle.close().catch(() => {});
+        try { if (await readFile(reclaimPath, 'utf8') === reclaimContent) await unlink(reclaimPath); }
+        catch {}
+      }
+      if (!reclaimed) return null;
     }
   }
   return null;
