@@ -246,6 +246,18 @@ test('portal summary chooses the latest observation across timezone formats and 
   assert.equal((await json('GET /api/my/overview')).inventory.last_check, '2026-12-12T03:00:00Z');
 });
 
+test('portal summaries reject nonexistent calendar dates without changing valid end-of-day timestamps', async t => {
+  const { db, json } = fixture(t); db.approve();
+  for (const [index, last_check] of ['2026-02-29T12:00:00Z', '2026-02-31 12:00:00', '2026-04-31T12:00:00-05:00'].entries()) {
+    db.node('invalid-' + index, 'Invalid date', { last_check });
+  }
+  assert.equal((await json('GET /api/my/overview')).inventory.last_check, null);
+  assert.equal((await json('GET /api/my/nodes')).summary.last_check, null);
+  db.node('valid', 'Valid end of day', { last_check: '2026-02-28T24:00:00Z' });
+  assert.equal((await json('GET /api/my/overview')).inventory.last_check, '2026-02-28T24:00:00Z');
+  assert.equal((await json('GET /api/my/nodes')).summary.last_check, '2026-02-28T24:00:00Z');
+});
+
 test('all portal features share the account admission limit and a rejected admission never touches D1', async t => {
   const { env, call, db } = fixture(t, true);
   env.CLOUD!.subscriptionDownload = async () => new Response('{"ok":false,"error":"Synthetic throttle"}', {

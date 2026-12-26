@@ -25,8 +25,9 @@ function parseUtcCutoff(value: string): number | null {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) return null;
   const timestamp = Date.parse(value);
   if (!Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp > 8_640_000_000_000_000) return null;
-  const canonical = new Date(timestamp).toISOString().replace(/\.000Z$/, 'Z');
-  const normalized = value.replace(/\.(\d{1,3})Z$/, (_match, fraction: string) => `.${fraction.padEnd(3, '0')}Z`);
+  const canonical = new Date(timestamp).toISOString();
+  const normalized = value.replace(/(\d{2}:\d{2}:\d{2})Z$/, '$1.000Z')
+    .replace(/\.(\d{1,3})Z$/, (_match, fraction: string) => `.${fraction.padEnd(3, '0')}Z`);
   return canonical === normalized ? timestamp : null;
 }
 

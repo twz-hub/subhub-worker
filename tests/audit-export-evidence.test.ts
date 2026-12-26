@@ -18,6 +18,38 @@ test('verifies a complete retained log and returns a download-safe summary', () 
   assert.equal(verifyAuditExportEvidence(null, now).integrity, 'verified');
 });
 
+test('invalid calendar dates cannot verify or hide as expired audit evidence', () => {
+  for (const checkedAt of [Date.parse('2026-03-03T12:00:00.000Z'), now]) {
+    const log = { version: 1, sequence: 1, entries: [
+      { id: 1, at: '2026-02-30T12:00:00.000Z', action: 'POST /api/settings', status: 200 },
+    ] };
+    const report = verifyAuditExportEvidence(log, checkedAt);
+    assert.equal(report.integrity, 'invalid');
+    assert.equal(report.retainedEntries, 0);
+    assert.equal(report.invalidRetainedEntries, 1);
+    assert.deepEqual(report.invalidEntryIds, [1]);
+    assert.equal(report.expiredEntries, 0);
+    const batch = verifyAuditExportEvidenceBatch({ items: [{ id: 'test-rolled-date', log }] }, checkedAt);
+    assert.equal(batch.invalid, 1);
+    assert.equal(batch.verified, 0);
+    assert.deepEqual(batch.entries[0].report, report);
+  }
+});
+
+test('audit evidence preserves valid leap dates and offsets across UTC date boundaries', () => {
+  for (const [at, checkedAt] of [
+    ['2024-02-29T20:00:00.123+08:00', '2024-03-02T12:00:00.000Z'],
+    ['2026-02-28T23:30:00.000-02:00', '2026-03-03T12:00:00.000Z'],
+  ]) {
+    const report = verifyAuditExportEvidence({ version: 1, sequence: 1, entries: [
+      { id: 1, at, action: 'POST /api/settings', status: 200 },
+    ] }, Date.parse(checkedAt));
+    assert.equal(report.integrity, 'verified', at);
+    assert.equal(report.retainedEntries, 1);
+    assert.equal(report.invalidRetainedEntries, 0);
+  }
+});
+
 test('reports missing sequence ranges as partial without inventing retained rows', () => {
   const state = { version: 1, sequence: 5, entries: [
     { id: 1, at: new Date(now - 1000).toISOString(), action: 'POST /api/settings', status: 200 },

@@ -1,4 +1,4 @@
-import { PublicError } from './util';
+import { PublicError, validCalendarDate } from './util';
 
 export const AUDIT_MAX_ENTRIES = 200;
 export const AUDIT_RETENTION_MS = 7 * 86_400_000;
@@ -132,7 +132,7 @@ export function normalizeAuditLog(input: unknown, nowMs = Date.now(), retentionM
   let sequence = Number.isSafeInteger(raw.sequence) && Number(raw.sequence) >= 0 ? Number(raw.sequence) : 0;
   if (raw.version === 1 && Array.isArray(raw.entries)) for (const value of raw.entries.slice(-AUDIT_MAX_ENTRIES)) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-    const entry = value as Record<string, unknown>, at = typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
+    const entry = value as Record<string, unknown>, at = typeof entry.at === 'string' && validCalendarDate(entry.at) ? Date.parse(entry.at) : NaN;
     if (!Number.isSafeInteger(entry.id) || Number(entry.id) < 1 || entries.some(previous => previous.id === entry.id) ||
         typeof entry.action !== 'string' || !actions.has(entry.action) || !validStatus(entry.status) ||
         !Number.isFinite(at) || at > nowMs || at <= nowMs - retentionMs) continue;

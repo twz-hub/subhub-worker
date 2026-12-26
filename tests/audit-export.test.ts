@@ -535,6 +535,17 @@ test('audit exports disclose retained evidence loss instead of implying a comple
   assert.equal(JSON.parse(rows[1][6]).integrity, 'partial');
 });
 
+test('audit export evidence rejects impossible dates instead of counting them as expired', () => {
+  const now = Date.parse('2026-03-03T12:00:00.000Z');
+  const log = { version: 1, sequence: 1, entries: [
+    { id: 1, at: '2026-02-30T12:00:00.000Z', action: 'POST /api/settings', status: 200 },
+  ] };
+  const output = JSON.parse(auditExport(log, new URL('https://panel.invalid/api/audit/export'), now).text);
+  assert.equal(output.exportEvidence.integrity, 'invalid');
+  assert.equal(output.exportEvidence.rejectedRetainedEntries, 1);
+  assert.equal(output.count, 0);
+});
+
 test('paged CSV exports keep a fixed row width and expose pagination proof', () => {
   const now = Date.parse('2026-12-12T12:00:00.000Z');
   let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 1000);
@@ -811,6 +822,26 @@ test('grouped audit risk reports filter low-volume groups and rank action failur
   const volume = JSON.parse(auditExport(state, new URL('https://panel.invalid/api/audit/export?scope=statistics&groupBy=action&rankBy=count&order=asc'), now).text);
   assert.deepEqual(volume.statistics.map((row: { action: string }) => row.action),
     ['POST /api/nodes/import', 'POST /api/settings', 'POST /api/restore']);
+});
+
+test('grouped audit risk reports reject repeated aggregation selectors in every format', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  const state = appendAuditLog(null, { action: 'POST /api/settings', status: 500 }, now);
+  const aggregationSelectors = { minGroupCount: '1', minFailedRatePercentage: '0', rankBy: 'count', order: 'desc', limit: '1' };
+  for (const format of ['json', 'ndjson', 'csv']) {
+    for (const [selector, value] of Object.entries(aggregationSelectors)) {
+      for (const repeated of [value, 'invalid']) {
+        const query = new URL('https://panel.invalid/api/audit/export');
+        query.searchParams.set('format', format);
+        query.searchParams.set('scope', 'statistics');
+        query.searchParams.set('groupBy', 'action');
+        query.searchParams.set('includeOutcomeRates', 'true');
+        for (const [key, selectedValue] of Object.entries(aggregationSelectors)) query.searchParams.set(key, selectedValue);
+        query.searchParams.append(selector, repeated);
+        assert.throws(() => auditExport(state, query, now), /^PublicError: 审计导出结果率参数无效$/);
+      }
+    }
+  }
 });
 
 test('paged outcome-rate reports bind their cursor to the exported metrics', () => {

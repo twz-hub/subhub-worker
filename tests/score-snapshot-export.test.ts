@@ -25,6 +25,17 @@ test('snapshot comparison query applies defaults and validates bounded filters a
   ]) assert.throws(() => parseScoreSnapshotComparisonExportQuery(params), PublicError);
 });
 
+test('UTC cutoff parser accepts supported fractional-second widths and rejects impossible dates', () => {
+  for (const fraction of ['.0', '.00', '.000']) {
+    assert.equal(parseScoreSnapshotComparisonExportQuery(new URLSearchParams({
+      currentBefore: `2026-12-12T12:00:00${fraction}Z`, previousBefore: '2026-12-11T12:00:00Z',
+    })).currentBefore, now);
+  }
+  assert.throws(() => parseScoreSnapshotComparisonExportQuery(new URLSearchParams({
+    currentBefore: '2026-02-30T12:00:00.0Z', previousBefore: '2026-02-28T12:00:00Z',
+  })), PublicError);
+});
+
 test('comparison pairs the latest same-window snapshots and reports evidence-based rate and score changes', async () => {
   const baselineAt = now - 86_400_000;
   const state = { version: 1, snapshots: [measured('node-a', baselineAt, 7, 2), measured('node-a', now, 7, 4),
