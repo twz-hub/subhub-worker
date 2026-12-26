@@ -16,7 +16,7 @@
   const rows = value => Array.isArray(value) ? value : [];
   let deps = null, controls = null, owner = null, overviewAt = 0;
   let page = '', searchTimer = null, storageWarning = false;
-  let favorites = new Set(), nodeRows = [], nodeData = null, nodeAt = 0;
+  let favorites = new Set(), favoriteSnapshot = null, nodeRows = [], nodeData = null, nodeAt = 0;
   let query = { q: '', country: '', status: '', sort: 'default', offset: 0, limit: 20, favorites: false };
   let target = 'clash', report = null, toolBusy = null, clearingFavorites = false;
   const active = { overview: null, nodes: null, tools: null };
@@ -300,19 +300,43 @@
   }
 
   function readFavorites() {
+    favoriteSnapshot = null;
     if (!owner) return new Set();
     try {
       const raw = localStorage.getItem(FAVORITES_PREFIX + owner.id);
+      favoriteSnapshot = raw;
       if (!raw || raw.length > 14000) return new Set();
       return new Set(rows(JSON.parse(raw)).filter(value => typeof value === 'string' && ID.test(value)).slice(0, FAVORITES_LIMIT));
     } catch { return new Set(); }
   }
 
-  function persistFavorites(next) {
-    try { localStorage.setItem(FAVORITES_PREFIX + owner.id, JSON.stringify([...next])); }
-    catch { return false; }
-    storageWarning = false;
-    return true;
+  async function persistFavorites(session, edit, allowLocal = false) {
+    const key = FAVORITES_PREFIX + session.id;
+    const write = (localOnly = false) => {
+      if (owner !== session || !sameSession(session, currentSession())) return;
+      const next = new Set(favorites);
+      const edited = edit(next);
+      if (edited === false) return 'full';
+      if (next.size > FAVORITES_LIMIT) return 'full';
+      if (!localOnly) {
+        try {
+          if (localStorage.getItem(key) !== favoriteSnapshot) {
+            favorites = readFavorites();
+            return 'conflict';
+          }
+          const serialized = JSON.stringify([...next]);
+          localStorage.setItem(key, serialized);
+          favoriteSnapshot = serialized; storageWarning = false; favorites = next;
+          return 'saved';
+        } catch {}
+      }
+      if (allowLocal) favorites = next;
+      return 'unavailable';
+    };
+    try {
+      const locks = globalThis.navigator?.locks;
+      return locks?.request ? await locks.request(key, { mode: 'exclusive' }, () => write()) : write();
+    } catch { return write(true); }
   }
 
   function resetCountryOptions() {
@@ -327,7 +351,7 @@
 
   function clear() {
     active.overview = active.nodes = active.tools = null;
-    owner = null; overviewAt = 0;
+    owner = null; favoriteSnapshot = null; overviewAt = 0;
     favorites = new Set(); report = null; toolBusy = null; clearingFavorites = false; storageWarning = false;
     target = 'clash'; page = '';
     query = { q: '', country: '', status: '', sort: 'default', offset: 0, limit: 20, favorites: false };
@@ -584,24 +608,35 @@
     }
   }
 
+  function refreshFavorites(focusId) {
+    renderFavoriteCounts();
+    if ((deps.getPage?.() || page) !== 'my-nodes') return;
+    if (query.favorites) {
+      query.offset = 0;
+      if (focusId) controls.nodes.search.focus?.({ preventScroll: true });
+      return loadNodes();
+    }
+    if (nodeData) renderNodeRows();
+    if (focusId) controls.nodes.list.querySelector?.(`[data-favorite-id="${focusId}"]`)?.focus?.({ preventScroll: true });
+  }
+
   async function toggleFavorite(id, restoreFocus = false) {
     if (!synchronize() || !ID.test(id)) return;
-    if (favorites.has(id)) favorites.delete(id);
-    else {
-      if (favorites.size >= FAVORITES_LIMIT) { deps.toast('最多收藏 100 条线路，请先取消部分收藏。', 'warn'); return; }
-      favorites.add(id);
-    }
-    if (!persistFavorites(favorites) && !storageWarning) {
+    const session = owner;
+    const result = await persistFavorites(session, next => {
+      if (next.has(id)) next.delete(id);
+      else if (next.size < FAVORITES_LIMIT) next.add(id);
+      else return false;
+    }, true);
+    if (owner !== session || !sameSession(session, currentSession())) return;
+    if (result === 'full') { deps.toast('最多收藏 100 条线路，请先取消部分收藏。', 'warn'); return; }
+    if (result === 'conflict') {
+      deps.toast('其他标签页已更新收藏，本次操作未覆盖存档，请核对后重试。', 'warn');
+    } else if (result === 'unavailable' && !storageWarning) {
       deps.toast('浏览器存储不可用，收藏仅在当前页面保留。', 'warn');
       storageWarning = true;
     }
-    renderFavoriteCounts(); renderNodeRows();
-    if (query.favorites) {
-      query.offset = 0;
-      if (restoreFocus) controls.nodes.search.focus?.({ preventScroll: true });
-      return loadNodes();
-    }
-    if (restoreFocus) controls.nodes.list.querySelector?.(`[data-favorite-id="${id}"]`)?.focus?.({ preventScroll: true });
+    return refreshFavorites(restoreFocus ? id : null);
   }
 
   async function clearFavorites() {
@@ -610,19 +645,19 @@
     clearingFavorites = true; renderFavoriteCounts();
     try {
       const confirmed = await deps.confirmModal('清空本机收藏', '将清除本账号在当前浏览器中的 ' + captured.length + ' 条收藏，是否继续？', '清空收藏');
-      if (!sameSession(session, currentSession()) || !confirmed) return;
-      const remaining = new Set(favorites);
-      for (const id of captured) remaining.delete(id);
-      if (!persistFavorites(remaining)) {
+      if (owner !== session || !sameSession(session, currentSession()) || !confirmed) return;
+      const result = await persistFavorites(session, next => { for (const id of captured) next.delete(id); });
+      if (owner !== session || !sameSession(session, currentSession())) return;
+      if (result === 'unavailable') {
         deps.toast('本机收藏清理失败，请检查浏览器存储权限后重试。', 'err');
         return;
       }
-      favorites = remaining;
-      renderFavoriteCounts(); renderNodeRows();
-      deps.toast('本机收藏已清理');
-      if (query.favorites) { query.offset = 0; await loadNodes(); }
+      if (result === 'conflict') {
+        deps.toast('其他标签页已更新收藏，本次清空已取消；请核对列表后重试。', 'warn');
+      } else if (result === 'saved') deps.toast('本机收藏已清理');
+      await refreshFavorites();
     } finally {
-      if (sameSession(session, currentSession())) { clearingFavorites = false; renderFavoriteCounts(); }
+      if (owner === session && sameSession(session, currentSession())) { clearingFavorites = false; renderFavoriteCounts(); }
     }
   }
 
@@ -719,5 +754,11 @@
 
   window.SubHubUserWorkspace = Object.freeze({
     bind(value) { deps = value; mount(); clear(); }, clear, load, refresh, sync: synchronize,
+  });
+  window.addEventListener?.('storage', event => {
+    if (!owner || !sameSession(owner, currentSession()) || (event.key !== null && event.key !== FAVORITES_PREFIX + owner.id)) return;
+    try { if (event.storageArea !== localStorage) return; } catch { return; }
+    favorites = readFavorites(); storageWarning = false;
+    void refreshFavorites();
   });
 })();

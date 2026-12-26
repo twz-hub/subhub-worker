@@ -61,12 +61,29 @@ async function readScheduleState(path) {
     const state = JSON.parse(text);
     if (!state || state.version !== 1 || !Number.isSafeInteger(state.nextRunAt) || state.nextRunAt < 0 ||
         !Number.isSafeInteger(state.completedRuns) || state.completedRuns < 0 || state.lastReport !== null &&
-        (!state.lastReport || typeof state.lastReport.healthy !== 'boolean')) throw new Error('invalid');
+        !validScheduleReport(state.lastReport) || (state.completedRuns === 0) !== (state.lastReport === null) ||
+        state.completedRuns === 0 && state.nextRunAt !== 0) throw new Error('invalid');
     return state;
   } catch (error) {
     if (error?.code === 'ENOENT') return { version: 1, nextRunAt: 0, completedRuns: 0, lastReport: null };
     throw new Error('DRILL_STATE_INVALID');
   }
+}
+
+function validScheduleReport(report) {
+  if (!report || typeof report !== 'object' || Array.isArray(report) || typeof report.healthy !== 'boolean') return false;
+  const notifications = ['disabled', 'sent', 'failed', 'invalid_configuration'];
+  if (Object.hasOwn(report, 'notification') && !notifications.includes(report.notification)) return false;
+  const notificationFailed = ['failed', 'invalid_configuration'].includes(report.notification);
+  if (report.healthy ? report.error !== null || notificationFailed :
+      (typeof report.error !== 'string' || !report.error) && !notificationFailed) return false;
+  if (!report.healthy) return true;
+  const validation = report.validation;
+  if (!validation || typeof validation !== 'object' || Array.isArray(validation) ||
+      ['tests', 'passed', 'failed', 'cancelled', 'skipped'].some(key => !Number.isSafeInteger(validation[key]) || validation[key] < 0) ||
+      validation.tests <= 0 || validation.tests !== validation.passed + validation.failed + validation.cancelled + validation.skipped ||
+      Object.hasOwn(validation, 'todo') && validation.todo !== 0) return false;
+  return validation.passed > 0 && validation.failed === 0 && validation.cancelled === 0 && validation.skipped === 0;
 }
 
 async function writeScheduleState(path, state) {
@@ -90,9 +107,20 @@ async function acquireLock(path, token) {
     } catch (error) {
       if (handle) await handle.close().catch(() => {});
       if (error?.code !== 'EEXIST' || attempt > 0) throw error;
-      let prior;
+      const reclaimPath = `${path}.reclaim`;
+      const reclaimContent = JSON.stringify({ token: randomUUID(), pid: process.pid, startedAt: Date.now() });
+      let reclaimHandle;
       try {
-        prior = await readFile(path, 'utf8');
+        reclaimHandle = await open(reclaimPath, 'wx', 0o600);
+        await reclaimHandle.writeFile(reclaimContent);
+      } catch (reclaimError) {
+        if (reclaimHandle) await reclaimHandle.close().catch(() => {});
+        if (reclaimError?.code === 'EEXIST') return null;
+        throw reclaimError;
+      }
+      let reclaimed = false;
+      try {
+        const prior = await readFile(path, 'utf8');
         if (Buffer.byteLength(prior) > 1024) throw new Error('invalid');
         const owner = JSON.parse(prior);
         if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid < 1 || typeof owner.token !== 'string' ||
@@ -101,10 +129,17 @@ async function acquireLock(path, token) {
         catch (probeError) {
           if (probeError?.code !== 'ESRCH') return null;
         }
+        if (await readFile(path, 'utf8') === prior) {
+          await unlink(path);
+          reclaimed = true;
+        }
       } catch { return null; }
-      try {
-        if (await readFile(path, 'utf8') === prior) await unlink(path);
-      } catch { return null; }
+      finally {
+        await reclaimHandle.close().catch(() => {});
+        try { if (await readFile(reclaimPath, 'utf8') === reclaimContent) await unlink(reclaimPath); }
+        catch {}
+      }
+      if (!reclaimed) return null;
     }
   }
   return null;
@@ -125,21 +160,31 @@ export async function runScheduledBackupDrill(options = {}) {
     return report;
   }
   try {
-    const result = await (options.run ?? runRecoveryDrill)();
-    report.healthy = result?.healthy === true;
-    report.error = report.healthy ? null : 'RECOVERY_DRILL_FAILED';
-    report.checks = Array.isArray(result?.checks) ? result.checks :
+    try {
+      const result = await (options.run ?? runRecoveryDrill)();
+      report.healthy = result?.healthy === true;
+      report.error = report.healthy ? null : 'RECOVERY_DRILL_FAILED';
+      report.checks = Array.isArray(result?.checks) ? result.checks :
       ['archive_authentication', 'backup_integrity', 'business_restore', 'account_retention', 'transaction_rollback'];
-    report.validation = result?.validation ?? null;
-  } catch { report.error = 'RECOVERY_DRILL_FAILED'; }
-  finally {
-    await lock.handle.close();
+      report.validation = result?.validation ?? null;
+      if (report.healthy && !validScheduleReport(report)) {
+        report.healthy = false;
+        report.error = 'RECOVERY_DRILL_FAILED';
+      }
+    } catch { report.error = report.error ?? 'RECOVERY_DRILL_FAILED'; }
+  } finally {
+    try { await lock.handle.close(); } catch { report.healthy = false; report.error = 'DRILL_LOCK_CLEANUP_FAILED'; }
     try { if (await readFile(lockPath, 'utf8') === lock.content) await unlink(lockPath); }
     catch { report.healthy = false; report.error = 'DRILL_LOCK_CLEANUP_FAILED'; }
   }
-  const notification = await notify(report, env, options.fetch ?? fetch, options);
-  report.notification = typeof notification === 'string' ? notification : notification.status;
-  report.notificationAttempts = typeof notification === 'string' ? 0 : notification.attempts;
+  try {
+    const notification = options.notify ? await options.notify(report) : await notify(report, env, options.fetch ?? fetch, options);
+    report.notification = typeof notification === 'string' ? notification : notification.status;
+    report.notificationAttempts = typeof notification === 'string' ? 0 : notification.attempts;
+  } catch {
+    report.notification = 'failed';
+    report.notificationAttempts = 0;
+  }
   if (['failed', 'invalid_configuration'].includes(report.notification)) report.healthy = false;
   return report;
 }
@@ -148,27 +193,45 @@ export async function scheduledDrillMain(args, options = {}) {
   let config;
   try { config = parseDrillArguments(args); }
   catch { (options.emit ?? console.log)(JSON.stringify({ version: 1, healthy: false, error: 'INVALID_ARGUMENTS' })); return 1; }
-  let state;
-  try { state = await readScheduleState(config.stateFile); }
-  catch { (options.emit ?? console.log)(JSON.stringify({ version: 1, healthy: false, error: 'DRILL_STATE_INVALID' })); return 1; }
-  if (config.stateFile && state.nextRunAt > (options.now ?? Date.now())) {
-    const healthy = state.lastReport?.healthy === true;
-    (options.emit ?? console.log)(JSON.stringify({ version: 1, healthy, due: false, nextRunAt: state.nextRunAt,
-      completedRuns: state.completedRuns, lastReport: state.lastReport }));
-    return healthy ? 0 : 1;
-  }
   let failed = false;
   for (let index = 0; index < config.runs; index++) {
-    const report = await runScheduledBackupDrill(options);
+    let report;
     if (config.stateFile) {
-      try {
-        state = { version: 1, completedRuns: state.completedRuns + 1,
-          nextRunAt: (options.now ?? Date.now()) + config.intervalSeconds * 1000, lastReport: report };
-        await writeScheduleState(config.stateFile, state);
-      } catch { report.healthy = false; report.error = 'DRILL_STATE_WRITE_FAILED'; }
-    }
+      const scheduleLockPath = config.stateFile + '.schedule.lock';
+      let lock;
+      try { lock = await acquireLock(scheduleLockPath, randomUUID()); }
+      catch { report = { version: 1, healthy: false, error: 'DRILL_SCHEDULE_LOCK_FAILED' }; }
+      if (!report && !lock) report = { version: 1, healthy: false, error: 'DRILL_ALREADY_RUNNING' };
+      if (lock) {
+        let releaseFailed = false;
+        try {
+          let state;
+          try { state = await readScheduleState(config.stateFile); }
+          catch { report = { version: 1, healthy: false, error: 'DRILL_STATE_INVALID' }; }
+          if (!report && state.nextRunAt > (options.now ?? Date.now())) {
+            report = { version: 1, healthy: state.lastReport?.healthy === true, due: false,
+              nextRunAt: state.nextRunAt, completedRuns: state.completedRuns, lastReport: state.lastReport };
+          }
+          if (!report) {
+            report = await runScheduledBackupDrill(options);
+            if (!['DRILL_ALREADY_RUNNING', 'DRILL_LOCK_FAILED'].includes(report.error)) {
+              try {
+                await writeScheduleState(config.stateFile, { version: 1, completedRuns: state.completedRuns + 1,
+                  nextRunAt: (options.now ?? Date.now()) + config.intervalSeconds * 1000, lastReport: report });
+              } catch { report.healthy = false; report.error = 'DRILL_STATE_WRITE_FAILED'; }
+            }
+          }
+        } finally {
+          try { await lock.handle.close(); } catch { releaseFailed = true; }
+          try { if (await readFile(scheduleLockPath, 'utf8') === lock.content) await unlink(scheduleLockPath); }
+          catch { releaseFailed = true; }
+          if (releaseFailed) report.coordinationError = 'DRILL_SCHEDULE_LOCK_CLEANUP_FAILED';
+        }
+      }
+    } else report = await runScheduledBackupDrill(options);
     (options.emit ?? console.log)(JSON.stringify(report));
-    failed ||= !report.healthy;
+    failed ||= !report.healthy || !!report.coordinationError;
+    if (report.error === 'DRILL_STATE_INVALID' || report.due === false || report.coordinationError) break;
     if (index + 1 < config.runs) await (options.delay ?? delay)(config.intervalSeconds * 1000);
   }
   return failed ? 1 : 0;

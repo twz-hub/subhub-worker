@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-node-tags.js', import.meta.url), 'utf8');
-function fixture(blocked = false) {
+function fixture(blocked = false, options = {}) {
   class Element {
     children = []; events = {}; attributes = {}; value = ''; text = '';
     constructor(tag) { this.tag = tag; }
@@ -17,22 +17,82 @@ function fixture(blocked = false) {
     focus() { document.activeElement = this; }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
   }
-  const storage = new Map(), document = { createElement: tag => new Element(tag) };
+  const storage = options.storage || new Map(), listeners = options.listeners || [], document = { createElement: tag => new Element(tag) };
   let user = 'one', epoch = 1, authorized = true, selected = ['n1', 'n2'], lang = 'zh';
   const nodes = [{ id: 'n1', name: 'secret-name', server: 'secret-server' }, { id: 'n2' }];
-  const context = { document, SubHubI18n: { getLang: () => lang }, localStorage: {
+  const localStorage = {
     getItem(key) { if (blocked) throw Error('blocked'); return storage.get(key) || null; },
     setItem(key, value) { if (blocked) throw Error('blocked'); storage.set(key, value); },
-  } };
+  };
+  const context = { document, window: { addEventListener(name, callback) { if (name === 'storage') listeners.push(callback); } },
+    navigator: { locks: options.locks }, SubHubI18n: { getLang: () => lang }, localStorage };
   runInNewContext(source, context);
   const api = context.SubHubPanelNodeTags;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => user, getNodes: () => nodes, getSelected: () => selected });
   const root = api.mount(new Element('div'));
-  return { api, root, storage, changeUser(value) { user = value; epoch++; api.update(); },
+  return { api, root, storage, listeners, changeUser(value) { user = value; epoch++; api.update(); },
+    storageEvent(key, storageArea = localStorage) { for (const listener of listeners) listener({ key, storageArea }); },
     selected(value, refresh = true) { selected = value; if (refresh) api.update(); },
+    expire() { authorized = false; epoch++; },
     logout() { authorized = false; epoch++; api.update(); }, english() { lang = 'en'; api.update(); } };
 }
 function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
+test('stale local-label previews do not overwrite changes from another tab', () => {
+  const storage = new Map(), listeners = [];
+  const first = fixture(false, { storage, listeners }), second = fixture(false, { storage, listeners });
+  assert.equal(first.api.preview('add', 'first'), true);
+  assert.equal(first.api.commit(), true);
+  assert.equal(second.api.preview('add', 'second'), true);
+  assert.equal(second.api.commit(), false);
+  assert.deepEqual(JSON.parse(storage.values().next().value).entries, [['n1', ['first']], ['n2', ['first']]]);
+  assert.match(second.root.textContent, /其他标签页已更新本地标签/);
+  second.storageEvent(storage.keys().next().value, {});
+  assert.doesNotMatch(second.root.textContent, /已载入其他标签页/);
+  second.storageEvent(storage.keys().next().value);
+  assert.match(first.root.textContent, /first/);
+  assert.equal(second.api.preview('add', 'second'), true);
+  assert.equal(second.api.commit(), true);
+  assert.deepEqual(JSON.parse(storage.values().next().value).entries, [['n1', ['first', 'second']], ['n2', ['first', 'second']]]);
+});
+test('label writes serialize through same-origin locks before snapshot validation', async () => {
+  const storage = new Map(); let tail = Promise.resolve(); const lockNames = [];
+  const locks = { request(name, options, callback) {
+    lockNames.push([name, options.mode]);
+    const previous = tail;
+    let release;
+    tail = new Promise(resolve => { release = resolve; });
+    return previous.then(callback).finally(release);
+  } };
+  const first = fixture(false, { storage, locks }), second = fixture(false, { storage, locks });
+  first.api.preview('add', 'first'); second.api.preview('add', 'second');
+  assert.deepEqual(await Promise.all([first.api.commit(), second.api.commit()]), [true, false]);
+  assert.deepEqual(lockNames, [['subhub_node_tags_v1:one', 'exclusive'], ['subhub_node_tags_v1:one', 'exclusive']]);
+  assert.deepEqual(JSON.parse(storage.values().next().value).entries, [['n1', ['first']], ['n2', ['first']]]);
+  assert.match(second.root.textContent, /其他标签页已更新本地标签/);
+});
+test('a storage event while a label commit waits for its lock invalidates the preview', async () => {
+  let grant;
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { grant = () => resolve(callback()); }); } };
+  const storage = new Map(), view = fixture(false, { storage, locks });
+  view.api.preview('add', 'local');
+  const pending = view.api.commit();
+  const key = 'subhub_node_tags_v1:one';
+  storage.set(key, JSON.stringify({ version: 1, entries: [['n1', ['remote']], ['n2', ['remote']]] }));
+  view.storageEvent(key);
+  grant();
+  assert.equal(await pending, false);
+  assert.deepEqual(JSON.parse(storage.get(key)).entries, [['n1', ['remote']], ['n2', ['remote']]]);
+  assert.doesNotMatch(view.root.textContent, /local/);
+});
+test('storage events clear labels after authorization changes before another render', () => {
+  const view = fixture();
+  assert.equal(view.api.preview('add', 'local'), true);
+  assert.equal(view.api.commit(), true);
+  view.expire();
+  view.storageEvent('subhub_node_tags_v1:one');
+  assert.equal(view.root.hidden, true);
+  assert.equal(view.root.children[1].textContent, '');
+});
 test('node labels enforce bounded versioned identifier-only storage and label validation', () => {
   const { api } = fixture();
   assert.ok(api.normalize({ version: 1, entries: [['n1', ['工作', 'work']]] }));

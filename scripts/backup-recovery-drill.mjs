@@ -13,8 +13,8 @@ export function runRecoveryDrill(options = {}) {
   const validation = summary ? { tests: Number(summary[1]), passed: Number(summary[2]), failed: Number(summary[3]),
     cancelled: Number(summary[4]), skipped: Number(summary[5]) } : null;
   const healthy = !result.error && result.status === 0 && validation !== null && Object.values(validation).every(Number.isSafeInteger) &&
-    validation.failed === 0 && validation.cancelled === 0 && Number(summary[6]) === 0 && validation.passed > 0 &&
-    validation.tests === validation.passed + validation.skipped;
+    validation.failed === 0 && validation.cancelled === 0 && validation.skipped === 0 && Number(summary[6]) === 0 &&
+    validation.passed > 0 && validation.tests === validation.passed;
   return { startedAt, completedAt: new Date().toISOString(), scope: 'synthetic_isolated_memory_sqlite',
     healthy, checks: ['archive_authentication', 'backup_integrity', 'business_restore', 'account_retention', 'transaction_rollback'],
     validation, error: healthy ? null : 'RECOVERY_DRILL_FAILED' };

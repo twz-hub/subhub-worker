@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/node-favorites.js', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../static/node-favorites.css', import.meta.url), 'utf8');
 
-function fixture({ blocked = false } = {}) {
+function fixture({ blocked = false, storage = new Map(), listeners = [], locks } = {}) {
   class Element {
     children = [];
     attributes = {};
@@ -27,7 +27,7 @@ function fixture({ blocked = false } = {}) {
     focus() { document.activeElement = this; }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(item => item !== this); this.parent = null; }
   }
-  const storage = new Map(), document = { createElement: tag => new Element(tag) };
+  const document = { createElement: tag => new Element(tag) };
   const localStorage = {
     getItem(key) { if (blocked) throw new Error('blocked'); return storage.get(key) ?? null; },
     setItem(key, value) { if (blocked) throw new Error('blocked'); storage.set(key, value); },
@@ -35,7 +35,8 @@ function fixture({ blocked = false } = {}) {
   const nodes = Array.from({ length: 120 }, (_, index) => ({ id: 'node-' + index, name: 'Edge ' + index, server: 'server-' + index, password: 'secret-' + index }));
   let authorized = true, epoch = 1, user = 'admin-1', selected = ['node-1', 'node-2'];
   const calls = [];
-  const context = { document, localStorage, window: {}, SubHubI18n: { getLang: () => 'zh-CN' }, fetch() { calls.push('fetch'); } };
+  const window = { addEventListener(name, callback) { if (name === 'storage') listeners.push(callback); } };
+  const context = { document, localStorage, window, navigator: { locks }, SubHubI18n: { getLang: () => 'zh-CN' }, fetch() { calls.push('fetch'); } };
   runInNewContext(source, context);
   const api = context.SubHubNodeFavorites;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getUser: () => user, getNodes: () => nodes,
@@ -43,7 +44,8 @@ function fixture({ blocked = false } = {}) {
   const parent = new Element('div');
   const root = api.mount(parent);
   return {
-    api, root, parent, nodes, storage, calls, document,
+    api, root, parent, nodes, storage, calls, document, listeners,
+    storageEvent(key, storageArea = localStorage) { for (const listener of listeners) listener({ key, storageArea }); },
     setUser(value) { user = value; epoch++; api.update(); },
     setAuthorized(value) { authorized = value; epoch++; api.update(); },
     setSelected(value) { selected = value; api.update(); },
@@ -51,6 +53,76 @@ function fixture({ blocked = false } = {}) {
 }
 
 function buttons(element) { return element.children.filter(child => child.tag === 'button'); }
+
+test('stale favorite tabs cancel overwrites and apply cross-tab storage events', () => {
+  const storage = new Map(), listeners = [];
+  const first = fixture({ storage, listeners }), second = fixture({ storage, listeners });
+  assert.equal(first.api.toggle('node-1'), true);
+  assert.equal(second.api.toggle('node-2'), false);
+  assert.equal(second.api.isFavorite('node-1'), true);
+  assert.match(second.root.textContent, /其他标签页已更新/);
+  assert.deepEqual(JSON.parse(storage.values().next().value).ids, ['node-1']);
+  second.storageEvent(storage.keys().next().value, {});
+  assert.doesNotMatch(second.root.textContent, /已载入其他标签页/);
+  second.storageEvent(storage.keys().next().value);
+  assert.match(second.root.textContent, /Edge 1/);
+  assert.equal(second.api.toggle('node-2'), true);
+  assert.deepEqual(JSON.parse(storage.values().next().value).ids, ['node-1', 'node-2']);
+  assert.equal(first.api.toggle('node-1'), false);
+  first.storageEvent(storage.keys().next().value);
+  assert.equal(first.api.toggle('node-1'), true);
+  second.storageEvent(storage.keys().next().value);
+  assert.equal(second.api.isFavorite('node-1'), false);
+  assert.doesNotMatch(second.root.textContent, /Edge 1/);
+  assert.match(second.root.textContent, /Edge 2/);
+});
+
+test('favorite writes serialize through same-origin locks before snapshot validation', async () => {
+  const storage = new Map(); let tail = Promise.resolve(); const lockNames = [];
+  const locks = { request(name, options, callback) {
+    lockNames.push([name, options.mode]);
+    const previous = tail;
+    let release;
+    tail = new Promise(resolve => { release = resolve; });
+    return previous.then(callback).finally(release);
+  } };
+  const first = fixture({ storage, locks }), second = fixture({ storage, locks });
+  const results = await Promise.all([first.api.toggle('node-1'), second.api.toggle('node-2')]);
+  assert.deepEqual(results, [true, false]);
+  assert.deepEqual(lockNames, [
+    ['subhub_node_favorites_v1:admin-1', 'exclusive'],
+    ['subhub_node_favorites_v1:admin-1', 'exclusive'],
+  ]);
+  assert.deepEqual(JSON.parse(storage.values().next().value).ids, ['node-1']);
+  assert.equal(second.api.isFavorite('node-1'), true);
+});
+test('a storage event while a favorite write waits for its lock cancels the queued intent', async () => {
+  let grant;
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { grant = () => resolve(callback()); }); } };
+  const storage = new Map(), view = fixture({ storage, locks });
+  const pending = view.api.toggle('node-1');
+  const key = 'subhub_node_favorites_v1:admin-1';
+  storage.set(key, JSON.stringify({ version: 1, ids: ['node-2'] }));
+  view.storageEvent(key);
+  grant();
+  assert.equal(await pending, false);
+  assert.deepEqual(JSON.parse(storage.get(key)).ids, ['node-2']);
+  assert.equal(view.api.isFavorite('node-1'), false);
+  assert.match(view.root.textContent, /本次操作已取消/);
+});
+test('snapshot mismatch invalidates later queued favorite writes without a storage event', async () => {
+  const callbacks = [];
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { callbacks.push(() => resolve(callback())); }); } };
+  const storage = new Map(), view = fixture({ storage, locks });
+  const first = view.api.toggle('node-1'), second = view.api.toggle('node-2');
+  const key = 'subhub_node_favorites_v1:admin-1';
+  storage.set(key, JSON.stringify({ version: 1, ids: ['node-3'] }));
+  callbacks.shift()(); callbacks.shift()();
+  assert.deepEqual(await Promise.all([first, second]), [false, false]);
+  assert.deepEqual(JSON.parse(storage.get(key)).ids, ['node-3']);
+  assert.equal(view.api.isFavorite('node-1'), false);
+  assert.equal(view.api.isFavorite('node-2'), false);
+});
 
 test('favorites schema is versioned, bounded, unique, and contains only IDs', () => {
   const view = fixture();

@@ -3,7 +3,7 @@
 (() => {
   const prefix = 'subhub_node_tags_v1:', maximum = 5000;
   let dependencies = {}, root = null, body = null, heading = null, owner = null, session = null;
-  let entries = new Map(), pending = null, revision = 0, persisted = true, draft = '', message = '';
+  let entries = new Map(), pending = null, revision = 0, persisted = true, storageSnapshot = null, draft = '', message = '';
   let staged = [], inputField = null;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const validId = value => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
@@ -26,7 +26,7 @@
     return { version: 1, entries: clean };
   }
   function clear() {
-    revision++; entries = new Map(); pending = null; owner = session = null; draft = message = '';
+    revision++; entries = new Map(); pending = null; owner = session = null; storageSnapshot = null; draft = message = '';
     staged = []; inputField = null;
     body?.replaceChildren(); if (root) root.hidden = true;
   }
@@ -34,15 +34,19 @@
     const account = allowed() ? user() : null, epoch = dependencies.epoch?.();
     if (!account) { clear(); return false; }
     if (account === owner && epoch === session) return true;
-    clear(); owner = account; session = epoch; persisted = true;
+    clear(); owner = account; session = epoch;
+    loadStored();
+    return true;
+  }
+  function loadStored() {
+    entries = new Map(); storageSnapshot = null; persisted = true;
     try {
-      const stored = localStorage.getItem(prefix + owner);
-      if (stored && stored.length <= 5000000) {
-        const clean = normalize(JSON.parse(stored));
+      storageSnapshot = localStorage.getItem(prefix + owner);
+      if (storageSnapshot && storageSnapshot.length <= 5000000) {
+        const clean = normalize(JSON.parse(storageSnapshot));
         if (clean) entries = new Map(clean.entries);
       }
     } catch { persisted = false; }
-    return true;
   }
   function selection() {
     const nodes = dependencies.getNodes?.(), selected = dependencies.getSelected?.();
@@ -72,11 +76,33 @@
   function commit() {
     const plan = pending;
     if (!plan || !synchronize() || plan !== pending || plan.owner !== user() || plan.session !== dependencies.epoch?.() || plan.ids !== selection().join('\n')) { pending = null; render(); return false; }
-    entries = plan.next; pending = null; staged = []; draft = '';
-    try { localStorage.setItem(prefix + owner, JSON.stringify({ version: 1, entries: [...entries] })); persisted = true; }
-    catch { persisted = false; }
-    message = text('已更新本地标签：', 'Local labels updated: ') + plan.changed;
-    render(); return true;
+    const key = prefix + owner;
+    const write = () => {
+      if (!synchronize() || plan !== pending || plan.owner !== user() || plan.session !== dependencies.epoch?.() || plan.ids !== selection().join('\n')) {
+        pending = null; render(); return false;
+      }
+      try {
+        if (localStorage.getItem(key) !== storageSnapshot) {
+          loadStored(); pending = null;
+          message = text('其他标签页已更新本地标签；未覆盖新数据，请刷新预览后重试。', 'Another tab updated local labels. Newer data was preserved; preview again before retrying.');
+          render(); return false;
+        }
+        const serialized = JSON.stringify({ version: 1, entries: [...plan.next] });
+        localStorage.setItem(key, serialized); storageSnapshot = serialized; persisted = true; entries = plan.next;
+      } catch { entries = plan.next; persisted = false; }
+      pending = null; staged = []; draft = '';
+      message = text('已更新本地标签：', 'Local labels updated: ') + plan.changed;
+      render(); return true;
+    };
+    const locks = globalThis.navigator?.locks;
+    if (!locks?.request) return write();
+    return locks.request(key, { mode: 'exclusive' }, write).catch(() => {
+      if (plan === pending && plan.owner === user() && plan.session === dependencies.epoch?.()) {
+        message = text('浏览器无法协调跨标签写入；预览仍保留，请重试。', 'The browser could not coordinate cross-tab writes. The preview is preserved; retry.');
+        render();
+      }
+      return false;
+    });
   }
   function render() {
     if (!root || !body || !owner) return;
@@ -163,5 +189,12 @@
     root = create('section', undefined, 'panel-node-tags'); heading = create('h2'); root.appendChild(heading);
     body = create('div'); root.appendChild(body); parent.appendChild(root); update(); return root;
   }
+  globalThis.window?.addEventListener?.('storage', event => {
+    if (!synchronize() || event?.key !== null && event?.key !== prefix + owner) return;
+    try { if (event.storageArea !== localStorage) return; } catch { return; }
+    loadStored(); pending = null;
+    message = text('已载入其他标签页的本地标签更新；请重新预览待处理操作。', 'Loaded local-label changes from another tab. Preview pending changes again.');
+    render();
+  });
   globalThis.SubHubPanelNodeTags = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, normalize, preview, commit, focusInput });
 })();
