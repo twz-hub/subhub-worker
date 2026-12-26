@@ -32,9 +32,11 @@
   }
   function save() {
     if (!allowed() || owner !== epoch()) return false;
+    const session = owner, render = generation;
+    const current = () => allowed() && owner === session && epoch() === session && generation === render;
     const revision = storageRevision;
     const write = () => {
-      if (!allowed() || owner !== epoch()) return false;
+      if (!current()) return false;
       if (revision !== storageRevision) {
         message = text('其他标签页已更新宏存档；未覆盖新内容，请核对后重试。', 'Another tab updated saved macros. Newer data was preserved; review and retry.');
         return 'conflict';
@@ -52,7 +54,7 @@
       } catch { persisted = false; return 'unavailable'; }
     };
     const locks = globalThis.navigator?.locks;
-    return locks?.request ? locks.request(storageKey, { mode: 'exclusive' }, write).catch(() => { persisted = false; return 'unavailable'; }) : write();
+    return locks?.request ? locks.request(storageKey, { mode: 'exclusive' }, write).catch(() => { if (current()) persisted = false; return 'unavailable'; }) : write();
   }
   const macroKey = macro => JSON.stringify([macro.name, macro.steps]);
   function run(index) {
@@ -114,11 +116,14 @@
     const buttons = create('div'); buttons.className = 'panel-keyboard-macros-actions';
     const button = (label, callback) => { const element = create('button', label); element.type = 'button'; element.className = 'btn btn-ghost'; element.addEventListener('click', () => { if (current()) callback(); }); buttons.appendChild(element); return element; };
     saveButton = button(text('保存为新宏', 'Save as new macro'), () => {
+      const session = owner, render = generation;
+      const current = () => allowed() && owner === session && epoch() === session && generation === render;
       const value = normalize({ version: 1, macros: [...macros, { name: nameInput.value, steps: editor.value.split(',').map(step => step.trim()) }] });
       if (!value) { feedback.textContent = text('无法保存：最多 3 个宏；名称为 1–32 个文字、数字、空格、横线或下划线；步骤仅允许列出的 1–5 项。', 'Cannot save: use up to 3 macros, a 1–32 character name containing letters, numbers, spaces, hyphens or underscores, and 1–5 allowed steps.'); return; }
       macros = value.macros;
       const result = save();
       const complete = outcome => {
+        if (!current()) return;
         if (outcome === 'saved') { selectedMacro = macroKey(macros.at(-1)); selectionRequired = false; }
         update();
       };
@@ -126,6 +131,8 @@
     });
     runButton = button(text('执行所选导航宏', 'Run selected navigation macro'), () => run(Number(selector.value)));
     deleteButton = button(text('删除所选宏', 'Delete selected macro'), () => {
+      const session = owner, render = generation;
+      const current = () => allowed() && owner === session && epoch() === session && generation === render;
       const index = macros.findIndex(macro => macroKey(macro) === selectedMacro);
       if (!Number.isInteger(index) || !macros[index]) return;
       const restoreFocus = document.activeElement === deleteButton;
@@ -134,6 +141,7 @@
       if (selectedMacro === macroKey(deleted)) { selectedMacro = null; selectionRequired = true; }
       const result = save();
       const complete = outcome => {
+        if (!current()) return;
         if (outcome === 'conflict') selectionRequired = true;
         update();
         if (restoreFocus && !macros.length) saveButton?.focus?.({ preventScroll: true });

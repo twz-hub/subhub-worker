@@ -141,6 +141,19 @@ test('queued favorite writes cannot persist a new account snapshot under the old
   assert.equal(storage.has('subhub_node_favorites_v1:admin-1'), false);
 });
 
+test('queued favorite writes stay invalid after switching away and back to the same account', async () => {
+  const callbacks = [];
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { callbacks.push(() => resolve(callback())); }); } };
+  const storage = new Map(), view = fixture({ storage, locks });
+  const pending = view.api.toggle('node-1');
+  view.setUser('admin-2');
+  view.setUser('admin-1');
+  callbacks.shift()();
+  assert.equal(await pending, false);
+  assert.equal(storage.has('subhub_node_favorites_v1:admin-1'), false);
+  assert.equal(view.api.isFavorite('node-1'), false);
+});
+
 test('favorites schema is versioned, bounded, unique, and contains only IDs', () => {
   const view = fixture();
   assert.equal(JSON.stringify(view.api.normalize({ version: 1, ids: ['node-1'] })), JSON.stringify({ version: 1, ids: ['node-1'] }));

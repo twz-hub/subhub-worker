@@ -96,6 +96,21 @@ test('a newer preview survives an older queued lock callback', async () => {
   assert.match(view.root.textContent, /second/);
   assert.match(view.root.textContent, /将更改 2/);
 });
+test('three queued previews leave only the newest plan eligible to commit', async () => {
+  const callbacks = [];
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { callbacks.push(() => resolve(callback())); }); } };
+  const view = fixture(false, { locks });
+  view.api.preview('add', 'first');
+  const first = view.api.commit();
+  view.api.preview('add', 'second');
+  const second = view.api.commit();
+  view.api.preview('add', 'third');
+  const third = view.api.commit();
+  callbacks[0](); callbacks[1](); callbacks[2]();
+  assert.deepEqual(await Promise.all([first, second, third]), [false, false, true]);
+  assert.deepEqual(JSON.parse(view.storage.get('subhub_node_tags_v1:one')).entries,
+    [['n1', ['third']], ['n2', ['third']]]);
+});
 test('storage events clear labels after authorization changes before another render', () => {
   const view = fixture();
   assert.equal(view.api.preview('add', 'local'), true);
