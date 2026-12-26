@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { deliverQueuedWebhook, queuedReport } from '../scripts/webhook-retry-queue.mjs';
@@ -25,6 +25,21 @@ test('webhook queue defaults off without touching disk or calling sender', async
   await fixture(async path => {
     assert.equal(await deliverQueuedWebhook(report, { path, send: () => assert.fail('send') }), 'disabled');
     await assert.rejects(stat(path), { code: 'ENOENT' });
+  });
+});
+
+test('relative queue paths fail closed without delivering or creating queue state', async () => {
+  await fixture(async path => {
+    const calls = [];
+    const relativePath = relative(process.cwd(), path);
+    const result = await deliverQueuedWebhook(report, {
+      enabled: 'true', url: 'https://hooks.invalid/notify', path: relativePath, now,
+      send: async () => { calls.push(true); return 'sent'; },
+    });
+
+    assert.equal(result, 'failed');
+    assert.deepEqual(calls, []);
+    await assert.rejects(stat(relativePath), { code: 'ENOENT' });
   });
 });
 
