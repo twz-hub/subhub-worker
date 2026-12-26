@@ -364,6 +364,26 @@ test('queued favorites use the locked list and cannot cross a session change', a
   assert.deepEqual(view.messages, []);
 });
 
+test('queued favorite toggles keep their initiated state when another tab already applied it', async () => {
+  const key = 'subhub:user-favorites:v1:alice', storage = new Map(), queue = [];
+  const view = fixture({}, storage, { request(_name, _options, write) {
+    return new Promise(resolve => queue.push(() => resolve(write())));
+  } });
+  let loading = view.workspace.load('my-nodes'); view.respond(nodes([node('line-1')])); await loading;
+
+  const adding = find(view.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').fire();
+  storage.set(key, JSON.stringify(['line-1'])); view.storageEvent(key);
+  queue.shift()(); await adding;
+  assert.deepEqual(JSON.parse(storage.get(key)), ['line-1']);
+  assert.equal(find(view.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').attributes.get('aria-pressed'), 'true');
+
+  const removing = find(view.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').fire();
+  storage.set(key, JSON.stringify([])); view.storageEvent(key);
+  queue.shift()(); await removing;
+  assert.deepEqual(JSON.parse(storage.get(key)), []);
+  assert.equal(find(view.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').attributes.get('aria-pressed'), 'false');
+});
+
 test('unseen cross-tab writes cancel a confirmed clear without hidden node requests', async () => {
   const key = 'subhub:user-favorites:v1:alice', storage = new Map([[key, JSON.stringify(['line-1'])]]);
   const view = fixture({}, storage);

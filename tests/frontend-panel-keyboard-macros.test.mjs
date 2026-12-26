@@ -75,6 +75,52 @@ test('a storage event while a macro save waits for its lock cancels the queued i
   assert.match(view.root.children[7].textContent, /其他标签页已更新/);
   assert.doesNotMatch(view.root.children[5].children[0].children.map(option => option.textContent).join(' '), /本地宏/);
 });
+test('a queued delete completion after logout skips stale focus recovery', async () => {
+  let grant;
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { grant = () => resolve(callback()); }); } };
+  const view = fixture({ locks });
+  save(view, '待删除', 'nodes');
+  const deleteButton = view.root.children[6].children[2];
+  deleteButton.focus();
+  deleteButton.events.click();
+  view.authorize(false);
+  view.api.clear();
+  grant();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.root.hidden, true);
+});
+test('a queued delete completion after logout and relogin cannot repaint the new session', async () => {
+  const key = 'subhub_navigation_macros_v1';
+  const storage = new Map([[key, JSON.stringify({ version: 1, macros: [{ name: '旧宏', steps: ['nodes'] }] })]]);
+  let grant;
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { grant = () => resolve(callback()); }); } };
+  const view = fixture({ storage, locks });
+  const deleteButton = view.root.children[6].children[2];
+  deleteButton.focus(); deleteButton.events.click();
+  view.authorize(false); view.nextSession(); view.api.clear();
+  view.authorize(true); view.nextSession(); view.api.mount(view.parent);
+  const freshFeedback = view.root.children[7];
+  assert.match(freshFeedback.textContent, /宏仅在本浏览器保存/);
+  grant();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(freshFeedback.textContent, /宏仅在本浏览器保存/);
+  assert.deepEqual(JSON.parse(storage.get(key)).macros, [{ name: '旧宏', steps: ['nodes'] }]);
+});
+test('a rejected old-session macro lock cannot mark the relogged session storage unavailable', async () => {
+  const key = 'subhub_navigation_macros_v1';
+  const storage = new Map([[key, JSON.stringify({ version: 1, macros: [{ name: '已存宏', steps: ['nodes'] }] })]]);
+  let rejectLock;
+  const locks = { request() { return new Promise((_resolve, reject) => { rejectLock = () => reject(new Error('test lock rejection')); }); } };
+  const view = fixture({ storage, locks });
+  save(view, '待保存', 'nodes');
+  view.authorize(false); view.nextSession(); view.api.clear();
+  view.authorize(true); view.nextSession(); view.api.mount(view.parent);
+  rejectLock();
+  await new Promise(resolve => setImmediate(resolve));
+  view.api.update();
+  assert.match(view.root.children[7].textContent, /宏仅在本浏览器保存/);
+  assert.doesNotMatch(view.root.children[7].textContent, /浏览器无法保存/);
+});
 test('snapshot mismatch invalidates later queued macro writes without a storage event', async () => {
   const callbacks = [];
   const locks = { request(_name, _options, callback) { return new Promise(resolve => { callbacks.push(() => resolve(callback())); }); } };

@@ -48,10 +48,11 @@
   }
   function save() {
     if (!allowed() || owner !== currentUser() || session !== dependencies.epoch?.()) return false;
-    const key = prefix + owner;
+    const account = owner, accountSession = session, snapshot = [...ids];
+    const key = prefix + account;
     const revision = storageRevision;
     const write = () => {
-      if (!allowed() || owner !== currentUser() || session !== dependencies.epoch?.()) return false;
+      if (!allowed() || owner !== account || currentUser() !== account || session !== accountSession || accountSession !== dependencies.epoch?.()) return false;
       if (revision !== storageRevision) {
         message = text('其他标签页已更新收藏，本次操作已取消；请核对最新列表后重试。', 'Another tab updated favorites. This change was canceled; review the latest list and retry.');
         return false;
@@ -63,7 +64,7 @@
           message = text('其他标签页已更新收藏，本次操作已取消；请核对最新列表后重试。', 'Another tab updated favorites. This change was canceled; review the latest list and retry.');
           return false;
         }
-        const serialized = JSON.stringify({ version: 1, ids: [...ids] });
+        const serialized = JSON.stringify({ version: 1, ids: snapshot });
         localStorage.setItem(key, serialized); storageSnapshot = serialized; persisted = true; message = '';
       } catch { persisted = false; }
       return true;

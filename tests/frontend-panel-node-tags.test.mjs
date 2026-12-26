@@ -84,6 +84,33 @@ test('a storage event while a label commit waits for its lock invalidates the pr
   assert.deepEqual(JSON.parse(storage.get(key)).entries, [['n1', ['remote']], ['n2', ['remote']]]);
   assert.doesNotMatch(view.root.textContent, /local/);
 });
+test('a newer preview survives an older queued lock callback', async () => {
+  let grant;
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { grant = () => resolve(callback()); }); } };
+  const view = fixture(false, { locks });
+  view.api.preview('add', 'first');
+  const pending = view.api.commit();
+  assert.equal(view.api.preview('add', 'second'), true);
+  grant();
+  assert.equal(await pending, false);
+  assert.match(view.root.textContent, /second/);
+  assert.match(view.root.textContent, /将更改 2/);
+});
+test('three queued previews leave only the newest plan eligible to commit', async () => {
+  const callbacks = [];
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { callbacks.push(() => resolve(callback())); }); } };
+  const view = fixture(false, { locks });
+  view.api.preview('add', 'first');
+  const first = view.api.commit();
+  view.api.preview('add', 'second');
+  const second = view.api.commit();
+  view.api.preview('add', 'third');
+  const third = view.api.commit();
+  callbacks[0](); callbacks[1](); callbacks[2]();
+  assert.deepEqual(await Promise.all([first, second, third]), [false, false, true]);
+  assert.deepEqual(JSON.parse(view.storage.get('subhub_node_tags_v1:one')).entries,
+    [['n1', ['third']], ['n2', ['third']]]);
+});
 test('storage events clear labels after authorization changes before another render', () => {
   const view = fixture();
   assert.equal(view.api.preview('add', 'local'), true);
