@@ -139,6 +139,12 @@ function isNonEmpty(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+function validCalendarDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
 function isControlledPath(projectRoot, configuredPath, rootDirectory, kind) {
   if (!isNonEmpty(configuredPath) || configuredPath !== configuredPath.trim() ||
       configuredPath.includes('\\') || isAbsolute(configuredPath) || /^[a-z]:/i.test(configuredPath)) return false;
@@ -209,7 +215,7 @@ function validateConfig(config, projectRoot, environment) {
   if (!isControlledPath(projectRoot, config.main, 'src', 'file')) {
     issues.push('Worker main 必须指向仓库内受控的 src/ 文件，且路径组件不得为符号链接。');
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(config.compatibility_date ?? '')) {
+  if (!validCalendarDate(config.compatibility_date)) {
     issues.push('wrangler.jsonc 的 compatibility_date 格式无效。');
   }
   const requiredFlags = ['nodejs_compat', 'global_fetch_strictly_public'];
