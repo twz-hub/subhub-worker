@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, rename, unlink, lstat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { isAbsolute } from 'node:path';
 import '../static/node-quality.js';
 
 export const WEBHOOK_QUEUE_LIMITS = Object.freeze({ entries: 64, bytes: 262144, attempts: 5, ageMs: 86400000, batch: 4,
@@ -136,7 +136,7 @@ async function lockQueue(path) {
 export async function deliverQueuedWebhook(report, options = {}) {
   if (options.enabled !== 'true') return 'disabled';
   let locked = false;
-  const path = typeof options.path === 'string' && options.path ? resolve(options.path) : null;
+  const path = typeof options.path === 'string' && isAbsolute(options.path) ? options.path : null;
   if (!path) return 'failed';
   const lock = path + '.lock';
   try {
