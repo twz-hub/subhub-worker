@@ -136,7 +136,7 @@
       const complete = outcome => {
         if (outcome === 'conflict') selectionRequired = true;
         update();
-        if (restoreFocus && !macros.length) saveButton.focus?.({ preventScroll: true });
+        if (restoreFocus && !macros.length) saveButton?.focus?.({ preventScroll: true });
       };
       if (result && typeof result.then === 'function') result.then(complete); else complete(result);
     });

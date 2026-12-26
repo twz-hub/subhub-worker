@@ -623,10 +623,12 @@
   async function toggleFavorite(id, restoreFocus = false) {
     if (!synchronize() || !ID.test(id)) return;
     const session = owner;
+    const shouldFavorite = !favorites.has(id);
     const result = await persistFavorites(session, next => {
-      if (next.has(id)) next.delete(id);
-      else if (next.size < FAVORITES_LIMIT) next.add(id);
-      else return false;
+      if (shouldFavorite) {
+        if (!next.has(id) && next.size >= FAVORITES_LIMIT) return false;
+        next.add(id);
+      } else next.delete(id);
     }, true);
     if (owner !== session || !sameSession(session, currentSession())) return;
     if (result === 'full') { deps.toast('最多收藏 100 条线路，请先取消部分收藏。', 'warn'); return; }

@@ -84,6 +84,18 @@ test('a storage event while a label commit waits for its lock invalidates the pr
   assert.deepEqual(JSON.parse(storage.get(key)).entries, [['n1', ['remote']], ['n2', ['remote']]]);
   assert.doesNotMatch(view.root.textContent, /local/);
 });
+test('a newer preview survives an older queued lock callback', async () => {
+  let grant;
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { grant = () => resolve(callback()); }); } };
+  const view = fixture(false, { locks });
+  view.api.preview('add', 'first');
+  const pending = view.api.commit();
+  assert.equal(view.api.preview('add', 'second'), true);
+  grant();
+  assert.equal(await pending, false);
+  assert.match(view.root.textContent, /second/);
+  assert.match(view.root.textContent, /将更改 2/);
+});
 test('storage events clear labels after authorization changes before another render', () => {
   const view = fixture();
   assert.equal(view.api.preview('add', 'local'), true);

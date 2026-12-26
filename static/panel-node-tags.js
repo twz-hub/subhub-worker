@@ -79,7 +79,8 @@
     const key = prefix + owner;
     const write = () => {
       if (!synchronize() || plan !== pending || plan.owner !== user() || plan.session !== dependencies.epoch?.() || plan.ids !== selection().join('\n')) {
-        pending = null; render(); return false;
+        if (plan === pending) { pending = null; render(); }
+        return false;
       }
       try {
         if (localStorage.getItem(key) !== storageSnapshot) {

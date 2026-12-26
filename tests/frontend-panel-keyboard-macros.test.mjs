@@ -75,6 +75,20 @@ test('a storage event while a macro save waits for its lock cancels the queued i
   assert.match(view.root.children[7].textContent, /其他标签页已更新/);
   assert.doesNotMatch(view.root.children[5].children[0].children.map(option => option.textContent).join(' '), /本地宏/);
 });
+test('a queued delete completion after logout skips stale focus recovery', async () => {
+  let grant;
+  const locks = { request(_name, _options, callback) { return new Promise(resolve => { grant = () => resolve(callback()); }); } };
+  const view = fixture({ locks });
+  save(view, '待删除', 'nodes');
+  const deleteButton = view.root.children[6].children[2];
+  deleteButton.focus();
+  deleteButton.events.click();
+  view.authorize(false);
+  view.api.clear();
+  grant();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.root.hidden, true);
+});
 test('snapshot mismatch invalidates later queued macro writes without a storage event', async () => {
   const callbacks = [];
   const locks = { request(_name, _options, callback) { return new Promise(resolve => { callbacks.push(() => resolve(callback())); }); } };
