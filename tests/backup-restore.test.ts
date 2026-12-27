@@ -488,6 +488,28 @@ test('restore only clears coordinator sync state after the D1 transaction commit
   assert.deepEqual(events, ['cancel:node-3', 'read-resumable:node-3', 'discard:source-1:node-3']);
 });
 
+test('restore reports post-commit callback and sync cleanup failures without skipping later cleanup', async context => {
+  const { db, env } = fixture(context), events: string[] = [];
+  env.CLOUD = {
+    cancelStagedSync: async () => { events.push('cancel'); throw new Error('test-stage-secret'); },
+    resumableSyncSourceId: async () => { events.push('read-resumable'); return 'source-1'; },
+    discardResumableSyncSource: async () => { events.push('discard'); throw new Error('test-resume-secret'); },
+  } as unknown as Env['CLOUD'];
+
+  const result = await restoreBackup(env, payload([node(7)]), [], () => {
+    events.push('permissions');
+    throw new Error('test-permission-secret');
+  });
+
+  assert.deepEqual(db.rows('SELECT id FROM nodes ORDER BY id'), [{ id: 'node-7' }]);
+  assert.deepEqual(events, ['permissions', 'cancel', 'read-resumable', 'discard']);
+  assert.deepEqual(result.warnings, [
+    '恢复已提交，但令牌权限缓存未能刷新；请检查访问权限。',
+    '恢复已提交，但分片同步状态未能清理；请检查同步任务。',
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /test-(?:stage|resume|permission)-secret/);
+});
+
 test('preview rejects the same invalid business payloads as restore', async context => {
   const { env, db } = fixture(context);
   for (const input of [{ nodes: [null] }, { nodes: [], version: 4 }, { nodes: [], tokens: [{ token: 'PRIVATE' }] },
