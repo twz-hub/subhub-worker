@@ -3,7 +3,7 @@ import test from 'node:test';
 import { probeTcpHost, resolvePublicProbeAddresses, type ProbeSocket } from '../src/health-probe.ts';
 import { MAX_DNS_BODY } from '../src/fetch.ts';
 
-type FetchCall = { url: URL };
+type FetchCall = { url: URL; redirect: RequestRedirect | undefined };
 
 async function withDnsMock(
   answer: (hostname: string, type: 'A' | 'AAAA') => unknown,
@@ -11,9 +11,10 @@ async function withDnsMock(
 ) {
   const originalFetch = globalThis.fetch;
   const calls: FetchCall[] = [];
-  globalThis.fetch = async input => {
+  globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
-    calls.push({ url });
+    calls.push({ url, redirect: init?.redirect });
+    assert.equal(init?.redirect, 'manual');
     if (url.origin !== 'https://cloudflare-dns.com') throw new Error('unexpected network request');
     const type = url.searchParams.get('type');
     assert.ok(type === 'A' || type === 'AAAA');
