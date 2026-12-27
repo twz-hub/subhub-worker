@@ -1133,6 +1133,41 @@ test('dashboard layout profiles isolate accounts and reject stale or malformed l
   assert.equal(layoutProfileControl(invalidTagsRoot, 'save').disabled, true, 'invalid v3 metadata locks writes rather than replacing the archive');
 });
 
+test('dashboard layout JSON reports actual download dispatch, preserves the copy fallback and releases URLs', () => {
+  for (const mode of ['unavailable', 'create-failed', 'no-click', 'click-failed', 'started']) {
+    const revoked = [], downloads = [];
+    const browser = mode === 'unavailable' ? {} : {
+      Blob, URL: {
+        createObjectURL() {
+          if (mode === 'create-failed') throw new Error('test-create-failed');
+          return 'blob:test-layout';
+        },
+        revokeObjectURL: url => revoked.push(url),
+      },
+      setTimeout: callback => callback(),
+      onElement(element) {
+        if (element.tagName !== 'a') return;
+        element.click = mode === 'no-click' ? undefined : () => {
+          if (mode === 'click-failed') throw new Error('test-click-failed');
+          downloads.push([element.href, element.download]);
+        };
+      },
+    };
+    const panel = fixture(() => 'zh-CN', new Map(), null, null, browser);
+    panel.bind({ authorized: () => true, getUser: () => 'alice', getNodes: () => [], getSubs: () => [] });
+    const root = panel.mount(new Element());
+    const control = kind => layoutProfileControl(root, kind);
+    control('name').value = '测试布局'; control('name').events.input();
+    control('save').events.click();
+    const started = mode === 'started';
+    assert.equal(control('export').events.click(), started, mode);
+    assert.equal(JSON.parse(control('json').value).profile.name, '测试布局');
+    assert.match(control('status').textContent, started ? /已发起.*下载/ : /未能发起布局 JSON 下载.*复制/, mode);
+    assert.deepEqual(downloads, started ? [['blob:test-layout', 'subhub-dashboard-layout.json']] : [], mode);
+    assert.deepEqual(revoked, ['unavailable', 'create-failed'].includes(mode) ? [] : ['blob:test-layout'], mode);
+  }
+});
+
 test('dashboard layout JSON export is allowlisted and import previews then resolves case-insensitive conflicts', () => {
   const exporter = fixture();
   exporter.bind({ authorized: () => true, getUser: () => 'alice',

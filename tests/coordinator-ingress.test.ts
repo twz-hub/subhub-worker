@@ -701,9 +701,16 @@ test('admin audit writes do not block requests and ordered snapshots retain conc
 
 test('failed audit persistence retries and a later audit retries the latest snapshot', async t => {
   const { coordinator, state, env } = await fixture(t);
+  const messages: unknown[][] = [];
+  t.mock.method(console, 'error', (...args: unknown[]) => { messages.push(args); });
+  const attempts = new Map<number, number>();
   let failuresRemaining = 1000;
   const originalPut = state.storage.put.bind(state.storage);
   t.mock.method(state.storage, 'put', async (values: Record<string, unknown>) => {
+    if (Object.hasOwn(values, 'audit-log')) {
+      const count = (values['audit-log'] as { entries: unknown[] }).entries.length;
+      attempts.set(count, (attempts.get(count) ?? 0) + 1);
+    }
     if (Object.hasOwn(values, 'audit-log') && failuresRemaining-- > 0) throw new Error('synthetic-audit-storage-failure');
     return originalPut(values);
   });
@@ -711,6 +718,10 @@ test('failed audit persistence retries and a later audit retries the latest snap
   assert.equal(first.status, 400);
   await promptResponse((coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence);
   assert.equal((await state.storage.get(['audit-log'])).has('audit-log'), false);
+  assert.equal(attempts.get(1), 3);
+  assert.equal(messages.length, attempts.size, 'one diagnostic per exhausted snapshot, not per caller');
+  assert.ok(messages.every(args => args.length === 1 && args[0] === 'audit_persistence_failed'),
+    'never log raw storage errors');
   failuresRemaining = 0;
   const second = await coordinator.fetch(post('/api/nodes/rename', { id: 'missing-b', name: 'B' }, signedCookie(env, 'admin')));
   assert.equal(second.status, 400);
