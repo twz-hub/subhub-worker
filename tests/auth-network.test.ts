@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { authRoutes, getSession } from '../src/auth';
 import { clashStatus, syncClash } from '../src/clash';
+import { publicURL } from '../src/fetch';
 import type { Context, Env } from '../src/types';
 import { isPrivateHost, sha256 } from '../src/util';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
@@ -102,6 +103,10 @@ function deferred() {
 }
 
 test('IPv6 screening rejects special-use and reserved ranges while allowing public unicast', () => {
+  for (const hostname of ['localhost.', 'service.local.']) {
+    assert.equal(isPrivateHost(hostname), true, hostname);
+    assert.throws(() => publicURL(`http://${hostname}/feed`));
+  }
   for (const address of [
     '2001:2::1',
     '2001:0002:0000:0000:0000:0000:0000:0001',

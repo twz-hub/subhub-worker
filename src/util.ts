@@ -109,7 +109,7 @@ export function safeEqual(a: string, b: string): boolean {
 }
 
 export function isPrivateHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
   if (host.includes(':')) {
     // Only use global-unicast IPv6 space and reject its special-use/documentation ranges.

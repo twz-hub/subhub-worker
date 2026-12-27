@@ -25,6 +25,12 @@ for (const route of Object.keys(routes)) {
 
 export const isApplicationRoute = (path: string) => methods.has(path);
 
+function methodNotAllowed(path: string, allowed = methods.get(path)): Response {
+  const response = fail('方法不允许', 405);
+  if (allowed?.length) response.headers.set('Allow', allowed.join(', '));
+  return response;
+}
+
 const preparedBodies = new WeakMap<Request, Record<string, any>>();
 const admittedRequests = new WeakMap<Request, { env: Env; owner: string }>();
 const rateLimitedAdminAuditActions = new Set([
@@ -62,7 +68,7 @@ async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Co
   const url = new URL(request.url);
   const ctx: Context = { request, url, env, data: {} };
   const route = routes[request.method + ' ' + url.pathname];
-  if (!route) return fail(methods.has(url.pathname) ? '方法不允许' : '接口不存在', methods.has(url.pathname) ? 405 : 404);
+  if (!route) return methods.has(url.pathname) ? methodNotAllowed(url.pathname) : fail('接口不存在', 404);
   if (request.method === 'POST') {
     if (request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') return fail('请求必须为 application/json', 415);
     const origin = request.headers.get('Origin');
@@ -121,7 +127,7 @@ export async function preauthorizeApplicationRequest(request: Request, env: Env)
     if (canonical instanceof Response) return secureResponse(canonical, request.url);
     request = canonical;
     const pathname = new URL(request.url).pathname;
-    if (pathname.startsWith('/sub/')) return secureResponse(fail('方法不允许', 405), request.url);
+    if (pathname.startsWith('/sub/')) return secureResponse(methodNotAllowed(pathname, ['GET']), request.url);
     const dispatch = await prepareApiDispatch(request, env);
     return dispatch instanceof Response ? secureResponse(dispatch, request.url) : null;
   } catch (error) {
@@ -147,7 +153,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   if (request.signal.aborted) return cancelledRequestResponse(request);
   if (url.pathname.startsWith('/sub/')) {
-    if (request.method !== 'GET') return fail('方法不允许', 405);
+    if (request.method !== 'GET') return methodNotAllowed(url.pathname, ['GET']);
     const ctx: Context = { request, url, env, data: {} };
     return subscriptionResponse(ctx);
   }

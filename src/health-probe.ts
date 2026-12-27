@@ -53,6 +53,7 @@ async function lookupType(hostname: string, type: 'A' | 'AAAA', signal: AbortSig
     query.searchParams.set('type', type);
     response = await fetch(query, {
       headers: { Accept: 'application/dns-json' },
+      redirect: 'manual',
       signal,
     });
   } catch { throw new Error('DNS_LOOKUP_FAILED'); }
