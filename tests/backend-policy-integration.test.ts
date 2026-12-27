@@ -64,7 +64,18 @@ function fixture(context: TestContext) {
     const statement = { bind(...args: any[]) { values = args; return statement; }, all: async () => execute(),
       run: async () => execute(), first: async () => execute().results[0] ?? null };
     return statement;
-  }, batch: async (statements: Array<{ all(): Promise<unknown> }>) => Promise.all(statements.map(statement => statement.all())) };
+  }, batch: async (statements: Array<{ all(): Promise<unknown> }>) => {
+    sqlite.exec('BEGIN');
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.all());
+      sqlite.exec('COMMIT');
+      return results;
+    } catch (error) {
+      sqlite.exec('ROLLBACK');
+      throw error;
+    }
+  } };
   const stored = new Map<string, unknown>();
   let rejectCapacityWrite = false;
   let rejectArchiveWrite = false;
@@ -138,7 +149,7 @@ function fixture(context: TestContext) {
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
-  return { sqlite, queries, changes, stored, restart() { coordinator = new SubHubCoordinator(state, env); },
+  return { sqlite, db, queries, changes, stored, restart() { coordinator = new SubHubCoordinator(state, env); },
     tick: () => coordinator.alarm(),
     alarm: () => alarm,
     dropAlarm() { alarm = null; },
@@ -2280,6 +2291,86 @@ test('duplicate source confirmation stays within the request limit and binds lar
   });
   assert.equal(applied.status, 200);
   assert.equal(JSON.parse(view.sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids as string).length, 100);
+});
+
+test('duplicate source confirmation cannot be reused after both feeds move to another duplicate URL', async context => {
+  const view = fixture(context);
+  view.sqlite.exec(`INSERT INTO subscriptions(id,name,url,node_ids,created)
+    SELECT 'source-b','duplicate',url || '#copy','["node-jp"]',created FROM subscriptions WHERE id='source-a'`);
+  const planResponse = await view.call('/api/subs/governance', 'admin', { action: 'plan', keepId: 'source-a', removeId: 'source-b' });
+  assert.equal(planResponse.status, 200);
+  const plan = await planResponse.json() as any;
+  for (const id of ['source-a', 'source-b']) {
+    const update = await view.call('/api/subs/update', 'admin', { id, url: `https://replacement.example.invalid/synthetic#${id}` });
+    assert.equal(update.status, 200);
+  }
+  const applied = await view.call('/api/subs/governance', 'admin', { action: 'apply', confirmed: true, planToken: plan.planToken });
+  assert.equal(applied.status, 400);
+  assert.match((await applied.json() as any).error, /来源已变化/);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM subscriptions').get()!.count, 2);
+});
+
+test('duplicate source apply does not report success when membership changes during the write batch', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('[]', 'source-a');
+  view.sqlite.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run('source-b', 'duplicate', 'https://source.private.invalid/PRIVATE_TOKEN#mirror', '["node-jp"]', '2026-12-02');
+  view.sqlite.prepare('UPDATE nodes SET source=? WHERE id=?').run('sub:source-b', 'node-jp');
+  const planResponse = await view.call('/api/subs/governance', 'admin', { action: 'plan', keepId: 'source-a', removeId: 'source-b' });
+  assert.equal(planResponse.status, 200);
+  const plan = await planResponse.json() as any;
+  const originalBatch = view.db.batch;
+  view.db.batch = async statements => {
+    view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('["node-us"]', 'source-a');
+    return originalBatch.call(view.db, statements);
+  };
+  const applied = await view.call('/api/subs/governance', 'admin', { action: 'apply', confirmed: true, planToken: plan.planToken });
+  assert.equal(applied.status, 409);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM subscriptions WHERE id=?').get('source-b')!.count, 1);
+  assert.equal(view.sqlite.prepare('SELECT source FROM nodes WHERE id=?').get('node-jp')!.source, 'sub:source-b');
+});
+
+test('duplicate source apply does not continue after a stale plan reaches its desired membership', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('[]', 'source-a');
+  view.sqlite.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run('source-b', 'duplicate', 'https://source.private.invalid/PRIVATE_TOKEN#mirror', '["node-jp"]', '2026-12-02');
+  view.sqlite.prepare('UPDATE nodes SET source=? WHERE id=?').run('sub:source-b', 'node-jp');
+  const planResponse = await view.call('/api/subs/governance', 'admin', { action: 'plan', keepId: 'source-a', removeId: 'source-b' });
+  assert.equal(planResponse.status, 200);
+  const plan = await planResponse.json() as any;
+  const originalBatch = view.db.batch;
+  view.db.batch = async statements => {
+    view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('["node-jp"]', 'source-a');
+    return originalBatch.call(view.db, statements);
+  };
+  const applied = await view.call('/api/subs/governance', 'admin', { action: 'apply', confirmed: true, planToken: plan.planToken });
+  assert.equal(applied.status, 409);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM subscriptions WHERE id=?').get('source-b')!.count, 1);
+  assert.equal(view.sqlite.prepare('SELECT source FROM nodes WHERE id=?').get('node-jp')!.source, 'sub:source-b');
+});
+
+test('duplicate source apply rejects a URL change during the write batch', async context => {
+  for (const changedId of ['source-a', 'source-b']) {
+    const view = fixture(context);
+    view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('[]', 'source-a');
+    view.sqlite.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run('source-b', 'duplicate', 'https://source.private.invalid/PRIVATE_TOKEN#mirror', '["node-jp"]', '2026-12-02');
+    view.sqlite.prepare('UPDATE nodes SET source=? WHERE id=?').run('sub:source-b', 'node-jp');
+    const planResponse = await view.call('/api/subs/governance', 'admin', { action: 'plan', keepId: 'source-a', removeId: 'source-b' });
+    assert.equal(planResponse.status, 200);
+    const plan = await planResponse.json() as any;
+    const originalBatch = view.db.batch;
+    view.db.batch = async statements => {
+      view.sqlite.prepare('UPDATE subscriptions SET url=? WHERE id=?')
+        .run('https://unrelated.example.invalid/feed', changedId);
+      return originalBatch.call(view.db, statements);
+    };
+    const applied = await view.call('/api/subs/governance', 'admin', { action: 'apply', confirmed: true, planToken: plan.planToken });
+    assert.equal(applied.status, 409);
+    assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM subscriptions WHERE id=?').get('source-b')!.count, 1);
+    assert.equal(view.sqlite.prepare('SELECT source FROM nodes WHERE id=?').get('node-jp')!.source, 'sub:source-b');
+  }
 });
 
 test('SLA and stored restore previews authenticate and reject invalid input before reading business data', async context => {

@@ -167,7 +167,9 @@ test('token-bound signed-link inventory previews exact revocation and applies on
   assert.equal(stale.status, 409);
   assert.equal((await coordinator.fetch(new Request(origin + first.urlPath))).status, 200);
   assert.equal((await coordinator.fetch(new Request(origin + second.urlPath))).status, 200);
-  assert.equal((await coordinator.fetch(new Request(origin + newer.urlPath))).status, 200);
+  const newerResponse = await coordinator.fetch(new Request(origin + newer.urlPath));
+  assert.equal(newerResponse.status, 409);
+  assert.deepEqual(await newerResponse.json(), { ok: false, error: '没有可导出的节点' });
 
   const currentResponse = await coordinator.fetch(view.post('/api/subscriptions/signed-link/revoke-token',
     { action: 'preview', token }, 'admin'));
@@ -181,7 +183,9 @@ test('token-bound signed-link inventory previews exact revocation and applies on
   assert.equal((await coordinator.fetch(new Request(origin + first.urlPath))).status, 403);
   assert.equal((await coordinator.fetch(new Request(origin + second.urlPath))).status, 403);
   assert.equal((await coordinator.fetch(new Request(origin + newer.urlPath))).status, 403);
-  assert.equal((await coordinator.fetch(new Request(origin + other.urlPath))).status, 200);
+  const otherResponse = await coordinator.fetch(new Request(origin + other.urlPath));
+  assert.equal(otherResponse.status, 409);
+  assert.deepEqual(await otherResponse.json(), { ok: false, error: '没有可导出的节点' });
   const persisted = JSON.stringify(view.stored.get('signed-links'));
   assert.match(persisted, /"version":2/);
   assert.doesNotMatch(persisted, new RegExp(token));
@@ -219,7 +223,9 @@ test('legacy v1 signed registrations stay usable and are not misattributed to a 
   const legacyLink = await issueSignedSubscription(secret, token, 'base64', 600);
   view.stored.set('signed-links', { version: 1, active: { [legacyLink.nonce]: legacyLink.expiresAt } });
   const coordinator = view.restart();
-  assert.equal((await coordinator.fetch(new Request(origin + legacyLink.urlPath))).status, 200);
+  const initialResponse = await coordinator.fetch(new Request(origin + legacyLink.urlPath));
+  assert.equal(initialResponse.status, 409);
+  assert.deepEqual(await initialResponse.json(), { ok: false, error: '没有可导出的节点' });
   const previewResponse = await coordinator.fetch(view.post('/api/subscriptions/signed-link/revoke-token',
     { action: 'preview', token }, 'admin'));
   assert.equal(previewResponse.status, 200);
@@ -231,7 +237,9 @@ test('legacy v1 signed registrations stay usable and are not misattributed to a 
   }, 'admin'));
   assert.equal(applied.status, 200);
   assert.equal((await applied.json() as any).revoked, 0);
-  assert.equal((await coordinator.fetch(new Request(origin + legacyLink.urlPath))).status, 200);
+  const remainingResponse = await coordinator.fetch(new Request(origin + legacyLink.urlPath));
+  assert.equal(remainingResponse.status, 409);
+  assert.deepEqual(await remainingResponse.json(), { ok: false, error: '没有可导出的节点' });
 });
 
 test('basic API tokens only read Clash and keep their tier across coordinator restarts', async context => {
@@ -252,6 +260,11 @@ test('basic API tokens only read Clash and keep their tier across coordinator re
 
 test('token permission matrix is enforced by direct and signed subscription endpoints', async context => {
   const view = fixture(context);
+  const detail = { type: 'ss', server: 'synthetic.example.invalid', port: 443,
+    cipher: 'aes-128-gcm', password: 'synthetic-password' };
+  view.db.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,source,created) VALUES(?,?,?,?,?,?,?,?,?,?)')
+    .run('matrix-node', 'Synthetic matrix node', JSON.stringify(detail), detail.type, detail.server, detail.port,
+      'matrix-fingerprint', 'US', 'synthetic', '2026-12-12');
   const coordinator = view.restart();
   const matrix = {
     basic: ['clash'],

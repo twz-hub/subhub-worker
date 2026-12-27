@@ -8,6 +8,7 @@ import { ApplicationCache } from '../src/cloud-runtime.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 import { subscriptionAccessRoutes } from '../src/subscription-access.ts';
 import { readSubscriptionAccessLedger, SUBSCRIPTION_ACCESS_LEDGER_LIMITS } from '../src/subscription-access-ledger.ts';
+import { sha256 } from '../src/util.ts';
 import type { Context, Env, Session } from '../src/types.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -112,7 +113,7 @@ function fixture(t: { after: (fn: () => void) => void }, cached = false, withLed
     return (await view(user)).token as string;
   };
   const download = (token: string, target = 'clash') => subscriptionResponse(context('/sub/' + token + '?target=' + target, null));
-  return { db, env, memoCalls, call, view, request, review, approve, download };
+  return { db, env, memoCalls, context, call, view, request, review, approve, download };
 }
 
 test('subscription handlers independently enforce login and role boundaries', async t => {
@@ -388,6 +389,27 @@ test('approved personal subscriptions export Clash, sing-box and URI formats fro
   const links = await (await download(token, 'links')).text();
   assert.match(links, /^ss:\/\//);
   assert.equal(Buffer.from(await (await download(token, 'base64')).text(), 'base64').toString('utf8'), links);
+});
+
+test('public URI subscriptions reject empty output when every node is skipped', async t => {
+  const { approve, download, db, context } = fixture(t);
+  db.addNode();
+  db.db.prepare('UPDATE nodes SET detail=? WHERE id=?').run(JSON.stringify({
+    type: 'ss', server: 'synthetic.example.invalid', port: 443,
+    cipher: 'aes-128-gcm', password: 'synthetic-password', udp: false,
+  }), 'test-node');
+  const token = await approve();
+  for (const target of ['links', 'base64']) {
+    const response = await download(token, target);
+    assert.equal(response.status, 409, target);
+    assert.deepEqual(await response.json(), { ok: false, error: '没有可导出的节点' });
+    const etag = '"' + await sha256(`${target}\n\n`) + '"';
+    const conditional = context('/sub/' + token + '?target=' + target, null);
+    conditional.request = new Request(conditional.request, { headers: { 'If-None-Match': etag } });
+    const conditionalResponse = await subscriptionResponse(conditional);
+    assert.equal(conditionalResponse.status, 409, target);
+    assert.deepEqual(await conditionalResponse.json(), { ok: false, error: '没有可导出的节点' });
+  }
 });
 
 test('disabling access invalidates a warm export immediately and reapproval issues a new token', async t => {
