@@ -1,3 +1,5 @@
+import { PublicError } from './util';
+
 export type SubscriptionTarget = 'clash' | 'singbox' | 'base64' | 'links';
 
 function entityTags(header: string): string[] | null {
@@ -34,7 +36,12 @@ export function matchesSubscriptionETag(header: string | null, etag: string): bo
 }
 
 export function subscriptionTarget(url: URL, userAgent: string | null): SubscriptionTarget {
-  const explicit = url.searchParams.get('target') ?? url.searchParams.get('format');
+  const targets = url.searchParams.getAll('target');
+  const formats = url.searchParams.getAll('format');
+  if (targets.length > 1 || formats.length > 1) {
+    throw new PublicError('订阅格式参数无效');
+  }
+  const explicit = targets[0] ?? formats[0] ?? null;
   if (explicit !== null && explicit !== 'auto') {
     return ['clash', 'singbox', 'base64', 'links'].includes(explicit) ? explicit as SubscriptionTarget : 'clash';
   }

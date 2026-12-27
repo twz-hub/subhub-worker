@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parsePayload } from '../src/parser.ts';
 import { subscriptionToolRoutes } from '../src/subscription-tools.ts';
 import type { Context, Env } from '../src/types.ts';
+import { PublicError } from '../src/util.ts';
 
 class MemoryDB {
   readonly sqlite = new DatabaseSync(':memory:');
@@ -126,4 +127,16 @@ test('source export rejects unknown sources, invalid IDs and unsupported formats
   assert.equal((await subscriptionToolRoutes['GET /api/subs/export'](context('/api/subs/export?id=%27%20OR%201%3D1--'))).status, 400);
   assert.equal((await subscriptionToolRoutes['GET /api/subs/export'](context('/api/subs/export?id=source-a&target=unexpected'))).status, 400);
   assert.equal((await subscriptionToolRoutes['GET /api/subs/export'](context('/api/subs/export?id=source-a', 'user'))).status, 403);
+});
+
+test('source export rejects repeated source and target selectors', async t => {
+  const { db, context } = fixture(t);
+  db.addNode('node-a', 'Node A', 'a.example.net');
+  db.addSubscription('source-a', ['node-a'], 'https://test.invalid/');
+  for (const path of [
+    '/api/subs/export?id=source-a&id=source-a',
+    '/api/subs/export?id=source-a&target=clash&target=base64',
+  ]) {
+    await assert.rejects(subscriptionToolRoutes['GET /api/subs/export'](context(path)), PublicError);
+  }
 });

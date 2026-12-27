@@ -3086,11 +3086,15 @@ const routes: Record<string, Handler> = {
     return ok({ nodes: nodes.map(n => nodeView(n)), total: inventory.length, runtime: await runtime(ctx.env) });
   },
   'GET /api/nodes/full': async ctx => {
-    const node = await findNode(ctx.env, ctx.url.searchParams.get('id') || '');
+    const ids = ctx.url.searchParams.getAll('id');
+    if (ids.length > 1) throw new PublicError('节点查询参数无效');
+    const node = await findNode(ctx.env, ids[0] || '');
     return node ? ok({ node: nodeView(node, true) }) : fail('节点不存在', 404);
   },
   'GET /api/nodes/link': async ctx => {
-    const node = await findNode(ctx.env, ctx.url.searchParams.get('id') || '');
+    const ids = ctx.url.searchParams.getAll('id');
+    if (ids.length > 1) throw new PublicError('节点查询参数无效');
+    const node = await findNode(ctx.env, ids[0] || '');
     const link = node ? toLink(node.detail, node.name) : null;
     return link ? ok({ link }) : fail('节点不存在或此类型不支持分享链接', 404);
   },
@@ -3515,7 +3519,9 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/tokens/delete': async ctx => { const tokenId = str(ctx.data.id); await ctx.env.DB.prepare('DELETE FROM tokens WHERE id=?').bind(tokenId).run(); ctx.env.CLOUD?.forgetTokenPermissionTier?.(tokenId); return ok(); },
   'GET /api/preview': async ctx => {
-    const target = ctx.url.searchParams.get('target');
+    const targets = ctx.url.searchParams.getAll('target');
+    if (targets.length > 1) throw new PublicError('预览目标参数无效');
+    const target = targets[0];
     const load = async () => {
       const settings = await getSettings(ctx.env), inventory = await exportNodes(ctx.env);
       const template = ctx.env.CLOUD?.exportTemplate?.(), groups = ctx.env.CLOUD?.smartGroups?.();
@@ -3559,7 +3565,9 @@ const routes: Record<string, Handler> = {
   'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash', false, true),
   'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox', false, true),
   'GET /api/export/links': async ctx => {
-    const response = await exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links', false, true);
+    const formats = ctx.url.searchParams.getAll('format');
+    if (formats.length > 1) throw new PublicError('导出格式参数无效');
+    const response = await exportResponse(ctx, formats[0] === 'base64' ? 'base64' : 'links', false, true);
     return response.headers.get('Content-Length') === '0' ? fail('没有可导出的节点', 409) : response;
   },
   'GET /api/backup': async ctx => {
@@ -3857,7 +3865,9 @@ const routes: Record<string, Handler> = {
     return ok(result);
   },
   'GET /api/backups/download': async ctx => {
-    const name = ctx.url.searchParams.get('name') || '';
+    const names = ctx.url.searchParams.getAll('name');
+    if (names.length > 1) throw new PublicError('备份名称参数无效');
+    const name = names[0] || '';
     if (!/^subhub-[\w-]+\.json$/.test(name)) return fail('备份名称无效');
     const backup = await readVerifiedBackup(ctx.env, name);
     if (!backup) return fail('备份不存在', 404);
