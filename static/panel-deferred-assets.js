@@ -96,7 +96,9 @@
       script.onload = () => {
         if (record.scriptRequest !== request) return;
         if (timeout !== null) clearTimeout(timeout);
-        if (record.name === 'panelSession' && !window.SubHubSessionBoundary) {
+        if (record.name === 'panelSession' && !window.SubHubSessionBoundary ||
+            record.name === 'userWorkspace' && typeof window.SubHubUserWorkspace?.bind !== 'function' ||
+            record.name === 'userWorkspace' && typeof window.SubHubUserWorkspace?.load !== 'function') {
           script.remove();
           record.scriptRequest = null;
           reject(new Error('script_unavailable'));

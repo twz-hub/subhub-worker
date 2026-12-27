@@ -112,6 +112,7 @@ function fixture({ failOnce = false, failResource = null, manualResourceLoading 
     if (document.failResource === resource) document.failResource = null;
     if (!manualResourceLoading) queueMicrotask(() => {
       if (!fail && child.src === '/panel-session.js') window.SubHubSessionBoundary = {};
+      if (!fail && child.src === '/user-workspace.js') window.SubHubUserWorkspace = { bind() {}, load() {} };
       fail ? child.onerror?.() : child.onload?.();
     });
     return child;
@@ -209,6 +210,24 @@ test('a completed script without a session boundary is a retryable loading failu
   assert.equal(view.document.resources.length, 2);
   view.window.SubHubSessionBoundary = {};
   view.document.resources[1].onload();
+  assert.equal(await retry, true);
+});
+
+test('a loaded user-workspace script without its API stays retryable', async () => {
+  const view = fixture({ manualResourceLoading: true });
+  const failed = view.api.loadAsset('userWorkspace');
+  view.document.resources[0].onload();
+  await Promise.resolve();
+  assert.equal(view.document.resources[1].src, '/user-workspace.js');
+  view.document.resources[1].onload();
+  assert.equal(await failed, false);
+  assert.equal(view.document.resources[1].isConnected, false);
+
+  const retry = view.api.loadAsset('userWorkspace');
+  await Promise.resolve();
+  assert.equal(view.document.resources.length, 3);
+  view.window.SubHubUserWorkspace = { bind() {}, load() {} };
+  view.document.resources[2].onload();
   assert.equal(await retry, true);
 });
 

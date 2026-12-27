@@ -559,6 +559,39 @@ test('a personal workspace script that arrives after logout binds once on the ne
   assert.deepEqual(loads, ['second:my-home', 'second:my-account']);
 });
 
+test('failed personal workspace loading reports a retry and clears its pending lock', async () => {
+  const state = { page: 'my-home', me: { id: 'member', authenticated: true } };
+  const attempts: string[] = [], messages: string[] = [], loads: string[] = [];
+  const replies: Array<() => Promise<boolean>> = [async () => false, async () => { throw new Error('script_unavailable'); }, async () => true];
+  const context = {
+    state, authEpoch: 0, isAdmin: () => false, window: { scrollTo() {} },
+    SubHubPanelDeferredAssets: { loadAsset: (name: string) => { attempts.push(name); return replies.shift()?.(); } },
+    $() {}, $$() { return []; }, api() {}, post() {}, esc() {}, iconHTML() {}, toast: (message: string) => messages.push(message),
+    copyText() {}, goto() {}, countryLabel() {}, timeAgo() {}, confirmModal() {},
+  };
+  const ensure = runInNewContext('(() => { const USER_PAGES = new Set(["my-home", "my-nodes", "my-tools", "my-account"]);' +
+    section('function bindUserWorkspace() {', '\ninit();') +
+    '; return ensureUserWorkspace; })()', context);
+
+  ensure();
+  await flush();
+  assert.deepEqual(attempts, ['userWorkspace']);
+  assert.match(messages[0], /个人工作区加载失败/);
+
+  state.page = 'my-tools';
+  ensure();
+  await flush();
+  assert.deepEqual(attempts, ['userWorkspace', 'userWorkspace'], 'a rejected loader must release the lock');
+  assert.equal(messages.length, 2);
+
+  context.window.SubHubUserWorkspace = { bind() {}, load: (page: string) => loads.push(page) };
+  state.page = 'my-nodes';
+  ensure();
+  await flush();
+  assert.deepEqual(loads, ['my-nodes']);
+  assert.equal(messages.length, 2);
+});
+
 test('ordinary user initialization skips all inventory, settings and preview requests', async () => {
   const calls: string[] = [];
   const init = runInNewContext('(() => {' + section('async function init() {', '\nwindow.SubHubSubscriptionAccess?.bind') +
