@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { main, notifyWebhook, parseArguments, runMonitor, textReport } from '../scripts/scheduled-monitor.mjs';
 
@@ -49,13 +52,51 @@ test('health rules are opt-in, use fixed codes and omit backend metadata', async
   const view = fixture({ '/api/health/alerts': { ok: true, enabled: true, nodeCount: 3,
     notifications: ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_SUCCESS_RATE_RECOVERED'], private: privateValue } });
   const report = await runMonitor({ url, cookie: privateValue, healthAlerts: true, fetch: view.fetch });
-  assert.ok(report.alerts.includes('HEALTH_SUCCESS_RATE_LOW'));
-  assert.ok(report.alerts.includes('HEALTH_SUCCESS_RATE_RECOVERED'));
+  assert.deepEqual(report.alerts, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(report.notices, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.equal(report.healthy, false);
   assert.doesNotMatch(JSON.stringify(report), /SENTINEL_PRIVATE/);
   const invalid = await runMonitor({ url, cookie: privateValue, healthAlerts: true,
     fetch: fixture({ '/api/health/alerts': { ok: true, enabled: true, nodeCount: 1, notifications: [privateValue] } }).fetch });
   assert.ok(invalid.alerts.includes('HEALTH_RULES_UNAVAILABLE'));
   assert.doesNotMatch(JSON.stringify(invalid), /SENTINEL_PRIVATE/);
+});
+
+test('recovery-only health notifications are delivered without failing monitor health or exit status', async () => {
+  const recoveries = ['HEALTH_LATENCY_RECOVERED', 'HEALTH_SUCCESS_RATE_RECOVERED'];
+  const view = fixture({ '/api/health/alerts': { ok: true, enabled: true, nodeCount: 1, notifications: recoveries } });
+  const directory = await mkdtemp(join(tmpdir(), 'subhub-monitor-recovery-'));
+  const messages = [], deliveries = [];
+  const fetch = async (target, options) => {
+    if (options?.method === 'POST') {
+      deliveries.push(JSON.parse(options.body));
+      return new Response(null, { status: 204 });
+    }
+    return view.fetch(target, options);
+  };
+  try {
+    const exitCode = await main(['--url', url, '--format', 'json'], { fetch, env: {
+      SUBHUB_MONITOR_COOKIE: privateValue,
+      SUBHUB_MONITOR_HEALTH_ALERTS_ENABLED: 'true',
+      SUBHUB_MONITOR_WEBHOOK_ENABLED: 'true',
+      SUBHUB_MONITOR_WEBHOOK_URL: 'https://hooks.invalid/test',
+      SUBHUB_MONITOR_WEBHOOK_QUEUE_FILE: join(directory, 'queue'),
+    }, log: { log: value => messages.push(value) } });
+    const report = JSON.parse(messages[0]);
+    assert.equal(exitCode, 0);
+    assert.equal(report.healthy, true);
+    assert.deepEqual(report.alerts, []);
+    assert.deepEqual(report.notices, recoveries);
+    assert.deepEqual(report.healthRules.notifications, recoveries);
+    assert.equal(report.notification, 'sent');
+    assert.equal(deliveries.length, 1);
+    assert.deepEqual(deliveries[0].report.alerts, []);
+    assert.deepEqual(deliveries[0].report.notices, recoveries);
+    assert.ok(deliveries[0].text.includes(`Notices: ${recoveries.join(', ')}`));
+    assert.ok(deliveries[0].text.includes('Alerts: none'));
+    assert.equal(deliveries[0].report.alertSeverity, 'notice');
+    assert.equal(deliveries[0].report.healthy, true);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
 test('scheduled monitor defaults to one anonymous healthz request and no notification', async () => {

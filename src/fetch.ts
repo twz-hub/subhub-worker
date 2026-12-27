@@ -249,7 +249,8 @@ export async function fetchSubscription(env: RemoteHttpPolicy, input: string, op
         throw new PublicError('无法连接远程服务或请求超时');
       }
       if (error instanceof InvalidUtf8Error) throw new PublicError('远程响应包含无效 UTF-8');
-      throw error;
+      if (error instanceof PublicError) throw error;
+      throw new PublicError('无法连接远程服务或请求超时');
     }
   }
   throw new PublicError('远程服务重定向次数过多');

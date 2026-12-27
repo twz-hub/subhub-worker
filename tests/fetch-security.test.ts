@@ -189,3 +189,18 @@ test('retries one transient transport exception without leaving its explicit egr
     },
   );
 });
+
+test('response body stream failures become bounded public errors without retrying', async () => {
+  await withMockFetch(
+    (_hostname, type) => publicAnswer(type),
+    () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.error(new TypeError('synthetic body reset')); },
+    })),
+    async calls => {
+      await assert.rejects(fetchSubscription(environment, 'https://subscription.example.test/feed'),
+        error => error instanceof PublicError && error.message === '无法连接远程服务或请求超时' &&
+          !error.message.includes('synthetic body reset'));
+      assert.equal(calls.length, 1);
+    },
+  );
+});

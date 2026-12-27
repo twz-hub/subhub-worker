@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import '../static/node-quality.js';
 import { normalizeTarget, runPublicSmoke } from './public-smoke.mjs';
-import { deliverQueuedWebhook, HEALTH_NOTIFICATION_CODES } from './webhook-retry-queue.mjs';
+import { deliverQueuedWebhook, HEALTH_NOTIFICATION_CODES, HEALTH_RECOVERY_CODES } from './webhook-retry-queue.mjs';
 
 const CLOCK_SKEW_MS = 5 * 60_000;
 
@@ -217,7 +217,8 @@ export async function runMonitor(options) {
           result.notifications.length > 8 || result.notifications.some(code => !HEALTH_NOTIFICATION_CODES.includes(code)) ||
           !Number.isSafeInteger(result.nodeCount) || result.nodeCount < 0 || result.nodeCount > 100) throw new Error('API_SHAPE');
       report.healthRules = { enabled: result.enabled, nodeCount: result.nodeCount, notifications: result.notifications };
-      report.alerts.push(...result.notifications);
+      report.alerts.push(...result.notifications.filter(code => !HEALTH_RECOVERY_CODES.includes(code)));
+      report.notices = [...(report.notices || []), ...result.notifications.filter(code => HEALTH_RECOVERY_CODES.includes(code))];
     } catch { report.alerts.push('HEALTH_RULES_UNAVAILABLE'); }
   }
   report.healthy = report.healthy && report.alerts.length === 0;

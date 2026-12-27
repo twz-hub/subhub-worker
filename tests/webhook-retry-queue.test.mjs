@@ -67,15 +67,67 @@ test('persistent retries back off across restarts with stable key and sanitized 
 test('health recovery codes survive queue sanitization and a durable retry', async () => {
   await fixture(async path => {
     const recoveries = ['HEALTH_LATENCY_RECOVERED', 'HEALTH_SUCCESS_RATE_RECOVERED'];
-    const recovery = { ...report, alerts: [...recoveries, 'UNKNOWN_EVENT'] };
+    const recovery = { ...report, healthy: true, worker: { status: 'ok' }, alerts: [],
+      notices: [...recoveries, 'SUBSCRIPTION_SYNC_HASH_HIT_HIGH', 'UNKNOWN_EVENT'] };
     const options = { enabled: 'true', url: 'https://hooks.invalid/', path, now };
     assert.equal(await deliverQueuedWebhook(recovery, { ...options, send: async () => 'failed' }), 'queued');
     const [pending] = JSON.parse(await readFile(path, 'utf8')).entries;
-    assert.deepEqual(pending.report.alerts, recoveries);
+    assert.deepEqual(pending.report.alerts, []);
+    assert.deepEqual(pending.report.notices, recoveries);
+    assert.equal(pending.report.alertSeverity, 'notice');
     const sent = [];
     assert.equal(await deliverQueuedWebhook(recovery, { ...options, now: pending.nextAt,
-      send: async payload => { sent.push(payload.alerts); return 'sent'; } }), 'sent');
-    assert.deepEqual(sent, [recoveries]);
+      send: async (payload, delivery) => { sent.push({ payload, delivery }); return 'sent'; } }), 'sent');
+    assert.deepEqual(sent, [{ payload: pending.report, delivery: { idempotencyKey: pending.id } }]);
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).entries, []);
+  });
+});
+
+test('retries accept previously stored recovery codes in legacy alerts without dropping the entry', async () => {
+  await fixture(async path => {
+    const url = 'https://hooks.invalid/test';
+    const target = createHash('sha256').update(url).digest('hex');
+    const id = createHash('sha256').update('legacy-recovery').digest('hex');
+    const stored = { checkedAt: report.checkedAt, healthy: false, worker: { status: 'ok' }, metrics: { status: 'omitted' },
+      alerts: ['HEALTH_LATENCY_RECOVERED'], alertSeverity: 'alert' };
+    const queue = { version: 1, entries: [{ id, target, createdAt: now - 60000, nextAt: now, attempts: 1, report: stored }],
+      alertState: { target, streams: [{ code: 'HEALTH_LATENCY_RECOVERED', lastEventAt: now - 60000,
+        lastNotifiedAt: now - 60000, severity: 'alert', events: [now - 60000] }] } };
+    await writeFile(path, JSON.stringify(queue), { mode: 0o600 });
+    const calls = [];
+    assert.equal(await deliverQueuedWebhook(stored, { enabled: 'true', url, path, now,
+      send: async (payload, delivery) => { calls.push({ payload, delivery }); return 'sent'; } }), 'sent');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].delivery.idempotencyKey, id);
+    assert.deepEqual(calls[0].payload, stored);
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).entries, []);
+  });
+});
+
+test('health recovery notifications do not lower concurrent alert severity', async () => {
+  await fixture(async path => {
+    const reportWithBoth = { ...report, alerts: ['PUBLIC_SMOKE_FAILED'], notices: ['HEALTH_LATENCY_RECOVERED'] };
+    let delivered;
+    assert.equal(await deliverQueuedWebhook(reportWithBoth, { enabled: 'true', url: 'https://hooks.invalid/test', path, now,
+      send: async value => { delivered = value; return 'sent'; } }), 'sent');
+    assert.deepEqual(delivered.alerts, ['PUBLIC_SMOKE_FAILED']);
+    assert.deepEqual(delivered.notices, ['HEALTH_LATENCY_RECOVERED']);
+    assert.equal(delivered.alertSeverity, 'critical');
+  });
+});
+
+test('a new alert does not resend a suppressed recovery notice', async () => {
+  await fixture(async path => {
+    const calls = [], options = { enabled: 'true', url: 'https://hooks.invalid/test', path, now,
+      send: async payload => { calls.push(payload); return 'sent'; } };
+    const recovery = { ...report, alerts: [], notices: ['HEALTH_SUCCESS_RATE_RECOVERED'] };
+    assert.equal(await deliverQueuedWebhook(recovery, options), 'sent');
+    assert.equal(await deliverQueuedWebhook({ ...recovery, alerts: ['HEALTH_LATENCY_HIGH'] },
+      { ...options, now: now + 60000 }), 'sent');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1].alerts, ['HEALTH_LATENCY_HIGH']);
+    assert.equal(calls[1].notices, undefined);
+    assert.equal(calls[1].alertSeverity, 'alert');
   });
 });
 

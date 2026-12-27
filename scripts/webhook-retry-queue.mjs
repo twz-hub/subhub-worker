@@ -9,6 +9,7 @@ export const WEBHOOK_QUEUE_LIMITS = Object.freeze({ entries: 64, bytes: 262144, 
 const digest = value => createHash('sha256').update(value).digest('hex');
 export const HEALTH_NOTIFICATION_CODES = Object.freeze(['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH',
   'HEALTH_SUCCESS_RATE_DECLINING', 'HEALTH_SUCCESS_RATE_RECOVERED', 'HEALTH_LATENCY_RECOVERED']);
+export const HEALTH_RECOVERY_CODES = Object.freeze(['HEALTH_SUCCESS_RATE_RECOVERED', 'HEALTH_LATENCY_RECOVERED']);
 const codes = new Set(['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'NODE_ALIVE_BELOW_50_PERCENT',
   'APPLICATION_BUDGET_ABOVE_80_PERCENT', 'BACKUP_MISSING_OR_OLDER_THAN_48_HOURS', 'BACKUP_LAST_ATTEMPT_FAILED',
   'DISTRIBUTION_RATE_LIMIT_BURST', 'DISTRIBUTION_INVALID_ACCESS_BURST', 'METRICS_UNAVAILABLE',
@@ -18,11 +19,25 @@ const criticalCodes = new Set(['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'BAC
 export function queuedReport(report) {
   const dateValue = report?.checkedAt;
   const date = globalThis.SubHubTime.validCalendarDate(dateValue) ? Date.parse(dateValue) : NaN;
-  const alerts = Array.isArray(report?.alerts) ? [...new Set(report.alerts.filter(code => codes.has(code)))].slice(0, 20) : [];
+  const rawAlerts = Array.isArray(report?.alerts) ? report.alerts.filter(code => codes.has(code)) : [];
+  const alerts = [...new Set(rawAlerts.filter(code => !HEALTH_RECOVERY_CODES.includes(code)))].slice(0, 20);
+  const notices = [...new Set([
+    ...(Array.isArray(report?.notices) ? report.notices.filter(code => HEALTH_RECOVERY_CODES.includes(code)) : []),
+    ...rawAlerts.filter(code => HEALTH_RECOVERY_CODES.includes(code)),
+  ])].slice(0, 8);
   const severity = alerts.length ? (alerts.some(code => criticalCodes.has(code)) ? 'critical' : 'alert') : 'notice';
   return { checkedAt: Number.isFinite(date) ? new Date(date).toISOString() : null,
     healthy: report?.healthy === true, worker: { status: report?.worker?.status === 'ok' ? 'ok' : 'unavailable' },
-    metrics: { status: 'omitted' }, alerts, alertSeverity: severity };
+    metrics: { status: 'omitted' }, alerts, ...(notices.length ? { notices } : {}), alertSeverity: severity };
+}
+
+function legacyQueuedReport(report) {
+  const dateValue = report?.checkedAt;
+  const date = globalThis.SubHubTime.validCalendarDate(dateValue) ? Date.parse(dateValue) : NaN;
+  const alerts = Array.isArray(report?.alerts) ? [...new Set(report.alerts.filter(code => codes.has(code)))].slice(0, 20) : [];
+  return { checkedAt: Number.isFinite(date) ? new Date(date).toISOString() : null,
+    healthy: report?.healthy === true, worker: { status: report?.worker?.status === 'ok' ? 'ok' : 'unavailable' },
+    metrics: { status: 'omitted' }, alerts };
 }
 
 function normalizeAlertState(input, target, now) {
@@ -43,11 +58,16 @@ function normalizeAlertState(input, target, now) {
 
 function applyAlertPolicy(report, state, now) {
   const input = queuedReport(report), streams = new Map(state.streams.map(entry => [entry.code, entry]));
-  if (!input.alerts.length) return { ...input, alertSeverity: 'notice' };
-  const alerts = [];
+  if (!input.alerts.length && !input.notices?.length) return { ...input, alertSeverity: 'notice' };
+  const alerts = [], notices = [];
   let severity = 'notice';
   const rank = value => ['notice', 'alert', 'critical'].indexOf(value);
-  for (const code of input.alerts) {
+  const recoveryCodes = new Set(HEALTH_RECOVERY_CODES);
+  const inputCodes = new Map(input.alerts.map(code => [code, true]));
+  for (const code of input.notices ?? []) {
+    inputCodes.set(code, inputCodes.get(code) === true || !recoveryCodes.has(code));
+  }
+  for (const [code, isAlert] of inputCodes) {
     const previous = streams.get(code);
     const stream = previous ?? { code, lastEventAt: 0, lastNotifiedAt: 0, severity: 'notice', events: [] };
     const duplicate = previous && now >= stream.lastEventAt && now - stream.lastEventAt <= WEBHOOK_QUEUE_LIMITS.dedupeMs;
@@ -55,7 +75,8 @@ function applyAlertPolicy(report, state, now) {
     stream.events = stream.events.filter(at => now >= at && now - at <= WEBHOOK_QUEUE_LIMITS.escalationWindowMs);
     stream.events.push(now);
     if (stream.events.length > WEBHOOK_QUEUE_LIMITS.escalationThreshold) stream.events.shift();
-    const desiredSeverity = criticalCodes.has(code) || stream.events.length >= WEBHOOK_QUEUE_LIMITS.escalationThreshold ? 'critical' : 'alert';
+    const desiredSeverity = recoveryCodes.has(code) ? 'notice' :
+      criticalCodes.has(code) || stream.events.length >= WEBHOOK_QUEUE_LIMITS.escalationThreshold ? 'critical' : 'alert';
     const escalation = rank(desiredSeverity) > rank(previous?.severity || 'notice');
     if (!duplicate) {
       const cooling = previous && now >= stream.lastNotifiedAt &&
@@ -63,15 +84,18 @@ function applyAlertPolicy(report, state, now) {
       if (!cooling || escalation) {
         stream.severity = desiredSeverity;
         stream.lastNotifiedAt = now;
-        alerts.push(code);
-        if (rank(stream.severity) > rank(severity)) severity = stream.severity;
+        (isAlert ? alerts : notices).push(code);
+        if (isAlert && rank(stream.severity) > rank(severity)) severity = stream.severity;
       }
     }
     streams.set(code, stream);
   }
   state.streams = [...streams.values()];
-  if (!alerts.length) return null;
-  return { ...input, alerts, alertSeverity: severity };
+  if (!alerts.length && !notices.length) return null;
+  const result = { ...input };
+  delete result.notices;
+  delete result.alertSeverity;
+  return { ...result, alerts, ...(notices.length ? { notices } : {}), alertSeverity: severity };
 }
 
 async function readQueue(path) {
@@ -83,13 +107,11 @@ async function readQueue(path) {
     const value = JSON.parse(await file.readFile('utf8'));
     if (value?.version !== 1 || !Array.isArray(value.entries) || value.entries.length > WEBHOOK_QUEUE_LIMITS.entries) throw new Error('INVALID_QUEUE');
     for (const entry of value.entries) {
-      const canonicalReport = queuedReport(entry.report);
       const storedSeverity = entry.report?.alertSeverity;
-      const expectedReport = storedSeverity === undefined
-        ? Object.fromEntries(Object.entries(canonicalReport).filter(([key]) => key !== 'alertSeverity'))
-        : { ...canonicalReport, alertSeverity: storedSeverity };
-      if (storedSeverity !== undefined && !['notice', 'alert', 'critical'].includes(storedSeverity) ||
-          JSON.stringify(entry.report) !== JSON.stringify(expectedReport)) throw new Error('INVALID_QUEUE');
+      if (storedSeverity !== undefined && !['notice', 'alert', 'critical'].includes(storedSeverity)) throw new Error('INVALID_QUEUE');
+      const expectedReports = [queuedReport(entry.report), legacyQueuedReport(entry.report)].map(canonical =>
+        storedSeverity === undefined ? canonical : { ...canonical, alertSeverity: storedSeverity });
+      if (!expectedReports.some(expected => JSON.stringify(entry.report) === JSON.stringify(expected))) throw new Error('INVALID_QUEUE');
       if (!/^[a-f0-9]{64}$/.test(entry.id) || !/^[a-f0-9]{64}$/.test(entry.target) ||
           !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0 || !Number.isSafeInteger(entry.nextAt) || entry.nextAt < entry.createdAt ||
           !Number.isSafeInteger(entry.attempts) || entry.attempts < 0 || entry.attempts > WEBHOOK_QUEUE_LIMITS.attempts) throw new Error('INVALID_QUEUE');
