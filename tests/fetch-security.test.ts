@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fetchSubscription } from '../src/fetch.ts';
+import { PublicError } from '../src/util.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 const environment = { REMOTE_HTTP_ENABLED: 'true', EGRESS: syntheticEgress };
@@ -112,6 +113,18 @@ test('private redirect destinations are rejected before the redirected request',
   );
 });
 
+test('malformed redirect locations become upstream errors without a second request', async () => {
+  await withMockFetch(
+    (_hostname, type) => publicAnswer(type),
+    () => new Response(null, { status: 302, headers: { Location: 'http://[' } }),
+    async calls => {
+      await assert.rejects(fetchSubscription(environment, 'https://subscription.example.test/feed'),
+        error => error instanceof PublicError && error.message === '远程服务重定向地址无效');
+      assert.equal(calls.length, 1);
+    },
+  );
+});
+
 test('HTTPS redirects cannot downgrade to HTTP', async () => {
   await withMockFetch(
     (_hostname, type) => publicAnswer(type),
@@ -173,6 +186,21 @@ test('retries one transient transport exception without leaving its explicit egr
       const result = await fetchSubscription(environment, 'https://subscription.example.test/feed');
       assert.equal(result.text, 'recovered feed');
       assert.equal(calls.length, 2);
+    },
+  );
+});
+
+test('response body stream failures become bounded public errors without retrying', async () => {
+  await withMockFetch(
+    (_hostname, type) => publicAnswer(type),
+    () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.error(new TypeError('synthetic body reset')); },
+    })),
+    async calls => {
+      await assert.rejects(fetchSubscription(environment, 'https://subscription.example.test/feed'),
+        error => error instanceof PublicError && error.message === '无法连接远程服务或请求超时' &&
+          !error.message.includes('synthetic body reset'));
+      assert.equal(calls.length, 1);
     },
   );
 });

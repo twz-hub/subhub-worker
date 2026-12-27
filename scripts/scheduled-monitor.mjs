@@ -3,7 +3,9 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import '../static/node-quality.js';
 import { normalizeTarget, runPublicSmoke } from './public-smoke.mjs';
-import { deliverQueuedWebhook } from './webhook-retry-queue.mjs';
+import { deliverQueuedWebhook, HEALTH_NOTIFICATION_CODES, HEALTH_RECOVERY_CODES } from './webhook-retry-queue.mjs';
+
+const CLOCK_SKEW_MS = 5 * 60_000;
 
 const usage = 'Usage: node scripts/scheduled-monitor.mjs --url https://host [--interval-seconds 900] [--runs 1] [--format json|text] [--full-smoke true]';
 
@@ -76,35 +78,37 @@ export function backupTimestamp(value) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
-function syncTimestamp(value) {
+function syncTimestamp(value, latest = Infinity) {
   if (value === null) return null;
   if (typeof value !== 'string') throw new Error('API_SHAPE');
   const parsed = new Date(value);
-  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== value) throw new Error('API_SHAPE');
+  if (!Number.isFinite(parsed.getTime()) || parsed.getTime() > latest || parsed.toISOString() !== value) throw new Error('API_SHAPE');
   return value;
 }
 
 function summarizeSync(sources, now = Date.now()) {
   if (!Array.isArray(sources) || sources.length > 100) throw new Error('API_SHAPE');
+  const latest = now + CLOCK_SKEW_MS;
   let ratedSuccesses = 0, weightedHashRate = 0, ratedSources = 0;
   let highHashHitSources = 0, lowHashHitSources = 0, staleSources = 0, unknownSources = 0;
   for (const source of sources) {
     if (!source || typeof source !== 'object' || Array.isArray(source) ||
         !Number.isSafeInteger(source.lastHashHit) || source.lastHashHit < 0 ||
         !Number.isSafeInteger(source.attempts) || source.attempts < 0 ||
-        !Number.isSafeInteger(source.successes) || source.successes < 0 || source.lastHashHit > source.successes ||
+        !Number.isSafeInteger(source.successes) || source.successes < 0 || source.successes > source.attempts ||
+        source.lastHashHit > source.successes ||
         !['scheduled', 'remote_disabled', 'auto_sync_disabled', 'quota_paused'].includes(source.scheduleReason) ||
         typeof source.observationAvailable !== 'boolean') throw new Error('API_SHAPE');
-    const lastSuccess = syncTimestamp(source.lastSyncAt);
-    const observedSince = syncTimestamp(source.observedSince);
-    syncTimestamp(source.lastContentChangedAt);
-    syncTimestamp(source.lastAttemptAt);
-    syncTimestamp(source.lastHashHitAt);
+    const lastSuccess = syncTimestamp(source.lastSyncAt, latest);
+    const observedSince = syncTimestamp(source.observedSince, latest);
+    syncTimestamp(source.lastContentChangedAt, latest);
+    syncTimestamp(source.lastAttemptAt, latest);
+    syncTimestamp(source.lastHashHitAt, latest);
     syncTimestamp(source.nextSyncAt);
     if (source.lastError !== null) {
       if (!source.lastError || typeof source.lastError !== 'object' || Array.isArray(source.lastError) ||
           typeof source.lastError.code !== 'string' || !/^[a-z0-9_]{1,48}$/.test(source.lastError.code)) throw new Error('API_SHAPE');
-      syncTimestamp(source.lastError.at);
+      syncTimestamp(source.lastError.at, latest);
     }
     const rate = source.hashHitRate;
     if (rate !== null && (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate > 1)) throw new Error('API_SHAPE');
@@ -152,8 +156,11 @@ export async function runMonitor(options) {
       const rowsRead = count(usage.rows_read), rowsWritten = count(usage.rows_written);
       const readLimit = count(usage.read_soft_limit), writeLimit = count(usage.write_soft_limit);
       if (!readLimit || !writeLimit) throw new Error('API_SHAPE');
-      const dates = backups.backups.map(item => backupTimestamp(item?.mtime))
-        .filter(value => value && Date.parse(value) <= Date.now() + 300000).sort();
+      const retained = backups.retained === undefined ? backups.backups.length : count(backups.retained);
+      if (retained < backups.backups.length) throw new Error('API_SHAPE');
+      const dates = backups.backups.filter(item => item && (item.state === undefined || item.state === 'ready' || item.state === 'review') &&
+        item.integrity !== 'invalid' && item.chunkIntegrity !== 'invalid').map(item => backupTimestamp(item.mtime))
+        .filter(value => value && Date.parse(value) <= Date.now() + CLOCK_SKEW_MS).sort();
       const latestAt = dates.at(-1) ?? null;
       const stale = !latestAt || Date.now() - Date.parse(latestAt) > 48 * 3600000;
       const backupStatus = summary.runtime?.cloud?.backup;
@@ -182,7 +189,7 @@ export async function runMonitor(options) {
         usage: { scope: usage.scope, rowsRead, rowsWritten, readLimit, writeLimit,
           readPercent: Math.round(rowsRead * 1000 / readLimit) / 10,
           writePercent: Math.round(rowsWritten * 1000 / writeLimit) / 10 },
-        backups: { count: backups.backups.length, latestAt, stale, lastFailure: backupFailure }, distribution: distributionMetrics };
+        backups: { count: retained, latestAt, stale, lastFailure: backupFailure }, distribution: distributionMetrics };
       if (alive + dead > 0 && alive / (alive + dead) < 0.5) report.alerts.push('NODE_ALIVE_BELOW_50_PERCENT');
       if (rowsRead >= readLimit * 0.8 || rowsWritten >= writeLimit * 0.8) report.alerts.push('APPLICATION_BUDGET_ABOVE_80_PERCENT');
       if (stale) report.alerts.push('BACKUP_MISSING_OR_OLDER_THAN_48_HOURS');
@@ -206,13 +213,12 @@ export async function runMonitor(options) {
   if (options.cookie && options.healthAlerts) {
     try {
       const result = await requestJSON(fetcher, `${origin}/api/health/alerts`, options.cookie);
-      const allowed = ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING',
-        'HEALTH_SUCCESS_RATE_RECOVERED', 'HEALTH_LATENCY_RECOVERED'];
       if (typeof result.enabled !== 'boolean' || !Array.isArray(result.notifications) ||
-          result.notifications.length > 8 || result.notifications.some(code => !allowed.includes(code)) ||
+          result.notifications.length > 8 || result.notifications.some(code => !HEALTH_NOTIFICATION_CODES.includes(code)) ||
           !Number.isSafeInteger(result.nodeCount) || result.nodeCount < 0 || result.nodeCount > 100) throw new Error('API_SHAPE');
       report.healthRules = { enabled: result.enabled, nodeCount: result.nodeCount, notifications: result.notifications };
-      report.alerts.push(...result.notifications);
+      report.alerts.push(...result.notifications.filter(code => !HEALTH_RECOVERY_CODES.includes(code)));
+      report.notices = [...(report.notices || []), ...result.notifications.filter(code => HEALTH_RECOVERY_CODES.includes(code))];
     } catch { report.alerts.push('HEALTH_RULES_UNAVAILABLE'); }
   }
   report.healthy = report.healthy && report.alerts.length === 0;

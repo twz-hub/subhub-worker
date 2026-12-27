@@ -222,7 +222,10 @@ export async function fetchSubscription(env: RemoteHttpPolicy, input: string, op
       if (options.redirects === false) throw new PublicError('接口发生重定向，请使用最终 HTTPS 地址');
       const location = response.headers.get('Location');
       if (!location) throw new PublicError('远程服务重定向缺少地址');
-      const redirected = publicURL(new URL(location, url).href, options.httpsOnly);
+      let redirectUrl: URL;
+      try { redirectUrl = new URL(location, url); }
+      catch { throw new PublicError('远程服务重定向地址无效'); }
+      const redirected = publicURL(redirectUrl.href, options.httpsOnly);
       if (url.protocol === 'https:' && redirected.protocol !== 'https:') {
         throw new PublicError('远程服务不允许从 HTTPS 降级到 HTTP');
       }
@@ -246,7 +249,8 @@ export async function fetchSubscription(env: RemoteHttpPolicy, input: string, op
         throw new PublicError('无法连接远程服务或请求超时');
       }
       if (error instanceof InvalidUtf8Error) throw new PublicError('远程响应包含无效 UTF-8');
-      throw error;
+      if (error instanceof PublicError) throw error;
+      throw new PublicError('无法连接远程服务或请求超时');
     }
   }
   throw new PublicError('远程服务重定向次数过多');

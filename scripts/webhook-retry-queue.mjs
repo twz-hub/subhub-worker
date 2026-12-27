@@ -1,27 +1,43 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open, rename, unlink, lstat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { lstat, mkdir, open, readdir, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import '../static/node-quality.js';
 
 export const WEBHOOK_QUEUE_LIMITS = Object.freeze({ entries: 64, bytes: 262144, attempts: 5, ageMs: 86400000, batch: 4,
   dedupeMs: 30000, cooldownMs: 900000, escalationWindowMs: 3600000, escalationThreshold: 3 });
 const digest = value => createHash('sha256').update(value).digest('hex');
+export const HEALTH_NOTIFICATION_CODES = Object.freeze(['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH',
+  'HEALTH_SUCCESS_RATE_DECLINING', 'HEALTH_SUCCESS_RATE_RECOVERED', 'HEALTH_LATENCY_RECOVERED']);
+export const HEALTH_RECOVERY_CODES = Object.freeze(['HEALTH_SUCCESS_RATE_RECOVERED', 'HEALTH_LATENCY_RECOVERED']);
 const codes = new Set(['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'NODE_ALIVE_BELOW_50_PERCENT',
   'APPLICATION_BUDGET_ABOVE_80_PERCENT', 'BACKUP_MISSING_OR_OLDER_THAN_48_HOURS', 'BACKUP_LAST_ATTEMPT_FAILED',
   'DISTRIBUTION_RATE_LIMIT_BURST', 'DISTRIBUTION_INVALID_ACCESS_BURST', 'METRICS_UNAVAILABLE',
-  'SUBSCRIPTION_SYNC_STALE', 'SYNC_STATUS_UNAVAILABLE', 'HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH',
-  'HEALTH_SUCCESS_RATE_DECLINING', 'HEALTH_RULES_UNAVAILABLE']);
+  'SUBSCRIPTION_SYNC_STALE', 'SYNC_STATUS_UNAVAILABLE', ...HEALTH_NOTIFICATION_CODES, 'HEALTH_RULES_UNAVAILABLE']);
 const criticalCodes = new Set(['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'BACKUP_LAST_ATTEMPT_FAILED']);
 
 export function queuedReport(report) {
   const dateValue = report?.checkedAt;
   const date = globalThis.SubHubTime.validCalendarDate(dateValue) ? Date.parse(dateValue) : NaN;
-  const alerts = Array.isArray(report?.alerts) ? [...new Set(report.alerts.filter(code => codes.has(code)))].slice(0, 20) : [];
+  const rawAlerts = Array.isArray(report?.alerts) ? report.alerts.filter(code => codes.has(code)) : [];
+  const alerts = [...new Set(rawAlerts.filter(code => !HEALTH_RECOVERY_CODES.includes(code)))].slice(0, 20);
+  const notices = [...new Set([
+    ...(Array.isArray(report?.notices) ? report.notices.filter(code => HEALTH_RECOVERY_CODES.includes(code)) : []),
+    ...rawAlerts.filter(code => HEALTH_RECOVERY_CODES.includes(code)),
+  ])].slice(0, 8);
   const severity = alerts.length ? (alerts.some(code => criticalCodes.has(code)) ? 'critical' : 'alert') : 'notice';
   return { checkedAt: Number.isFinite(date) ? new Date(date).toISOString() : null,
     healthy: report?.healthy === true, worker: { status: report?.worker?.status === 'ok' ? 'ok' : 'unavailable' },
-    metrics: { status: 'omitted' }, alerts, alertSeverity: severity };
+    metrics: { status: 'omitted' }, alerts, ...(notices.length ? { notices } : {}), alertSeverity: severity };
+}
+
+function legacyQueuedReport(report) {
+  const dateValue = report?.checkedAt;
+  const date = globalThis.SubHubTime.validCalendarDate(dateValue) ? Date.parse(dateValue) : NaN;
+  const alerts = Array.isArray(report?.alerts) ? [...new Set(report.alerts.filter(code => codes.has(code)))].slice(0, 20) : [];
+  return { checkedAt: Number.isFinite(date) ? new Date(date).toISOString() : null,
+    healthy: report?.healthy === true, worker: { status: report?.worker?.status === 'ok' ? 'ok' : 'unavailable' },
+    metrics: { status: 'omitted' }, alerts };
 }
 
 function normalizeAlertState(input, target, now) {
@@ -42,11 +58,16 @@ function normalizeAlertState(input, target, now) {
 
 function applyAlertPolicy(report, state, now) {
   const input = queuedReport(report), streams = new Map(state.streams.map(entry => [entry.code, entry]));
-  if (!input.alerts.length) return { ...input, alertSeverity: 'notice' };
-  const alerts = [];
+  if (!input.alerts.length && !input.notices?.length) return { ...input, alertSeverity: 'notice' };
+  const alerts = [], notices = [];
   let severity = 'notice';
   const rank = value => ['notice', 'alert', 'critical'].indexOf(value);
-  for (const code of input.alerts) {
+  const recoveryCodes = new Set(HEALTH_RECOVERY_CODES);
+  const inputCodes = new Map(input.alerts.map(code => [code, true]));
+  for (const code of input.notices ?? []) {
+    inputCodes.set(code, inputCodes.get(code) === true || !recoveryCodes.has(code));
+  }
+  for (const [code, isAlert] of inputCodes) {
     const previous = streams.get(code);
     const stream = previous ?? { code, lastEventAt: 0, lastNotifiedAt: 0, severity: 'notice', events: [] };
     const duplicate = previous && now >= stream.lastEventAt && now - stream.lastEventAt <= WEBHOOK_QUEUE_LIMITS.dedupeMs;
@@ -54,7 +75,8 @@ function applyAlertPolicy(report, state, now) {
     stream.events = stream.events.filter(at => now >= at && now - at <= WEBHOOK_QUEUE_LIMITS.escalationWindowMs);
     stream.events.push(now);
     if (stream.events.length > WEBHOOK_QUEUE_LIMITS.escalationThreshold) stream.events.shift();
-    const desiredSeverity = criticalCodes.has(code) || stream.events.length >= WEBHOOK_QUEUE_LIMITS.escalationThreshold ? 'critical' : 'alert';
+    const desiredSeverity = recoveryCodes.has(code) ? 'notice' :
+      criticalCodes.has(code) || stream.events.length >= WEBHOOK_QUEUE_LIMITS.escalationThreshold ? 'critical' : 'alert';
     const escalation = rank(desiredSeverity) > rank(previous?.severity || 'notice');
     if (!duplicate) {
       const cooling = previous && now >= stream.lastNotifiedAt &&
@@ -62,15 +84,18 @@ function applyAlertPolicy(report, state, now) {
       if (!cooling || escalation) {
         stream.severity = desiredSeverity;
         stream.lastNotifiedAt = now;
-        alerts.push(code);
-        if (rank(stream.severity) > rank(severity)) severity = stream.severity;
+        (isAlert ? alerts : notices).push(code);
+        if (isAlert && rank(stream.severity) > rank(severity)) severity = stream.severity;
       }
     }
     streams.set(code, stream);
   }
   state.streams = [...streams.values()];
-  if (!alerts.length) return null;
-  return { ...input, alerts, alertSeverity: severity };
+  if (!alerts.length && !notices.length) return null;
+  const result = { ...input };
+  delete result.notices;
+  delete result.alertSeverity;
+  return { ...result, alerts, ...(notices.length ? { notices } : {}), alertSeverity: severity };
 }
 
 async function readQueue(path) {
@@ -82,13 +107,11 @@ async function readQueue(path) {
     const value = JSON.parse(await file.readFile('utf8'));
     if (value?.version !== 1 || !Array.isArray(value.entries) || value.entries.length > WEBHOOK_QUEUE_LIMITS.entries) throw new Error('INVALID_QUEUE');
     for (const entry of value.entries) {
-      const canonicalReport = queuedReport(entry.report);
       const storedSeverity = entry.report?.alertSeverity;
-      const expectedReport = storedSeverity === undefined
-        ? Object.fromEntries(Object.entries(canonicalReport).filter(([key]) => key !== 'alertSeverity'))
-        : { ...canonicalReport, alertSeverity: storedSeverity };
-      if (storedSeverity !== undefined && !['notice', 'alert', 'critical'].includes(storedSeverity) ||
-          JSON.stringify(entry.report) !== JSON.stringify(expectedReport)) throw new Error('INVALID_QUEUE');
+      if (storedSeverity !== undefined && !['notice', 'alert', 'critical'].includes(storedSeverity)) throw new Error('INVALID_QUEUE');
+      const expectedReports = [queuedReport(entry.report), legacyQueuedReport(entry.report)].map(canonical =>
+        storedSeverity === undefined ? canonical : { ...canonical, alertSeverity: storedSeverity });
+      if (!expectedReports.some(expected => JSON.stringify(entry.report) === JSON.stringify(expected))) throw new Error('INVALID_QUEUE');
       if (!/^[a-f0-9]{64}$/.test(entry.id) || !/^[a-f0-9]{64}$/.test(entry.target) ||
           !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0 || !Number.isSafeInteger(entry.nextAt) || entry.nextAt < entry.createdAt ||
           !Number.isSafeInteger(entry.attempts) || entry.attempts < 0 || entry.attempts > WEBHOOK_QUEUE_LIMITS.attempts) throw new Error('INVALID_QUEUE');
@@ -110,41 +133,65 @@ async function saveQueue(path, queue) {
   } finally { await file?.close(); await unlink(temporary).catch(() => {}); }
 }
 
+async function releaseLock(path, marker) {
+  await unlink(join(path, marker));
+  try { await rmdir(path); }
+  catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
+}
+
+async function reclaimLock(path) {
+  const stat = await lstat(path);
+  let marker, owner;
+  if (stat.isDirectory()) {
+    const entries = await readdir(path, { withFileTypes: true });
+    if (!entries.length) return rmdir(path);
+    if (entries.length !== 1 || !entries[0].isFile()) throw new Error('QUEUE_BUSY');
+    marker = entries[0].name;
+    owner = /^(\d+)-[a-f0-9-]{36}$/.exec(marker)?.[1];
+  } else if (stat.isFile() && stat.size <= 16) {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { owner = await file.readFile('utf8'); }
+    finally { await file.close(); }
+  }
+  if (!/^[1-9]\d*$/.test(owner) || !Number.isSafeInteger(Number(owner))) throw new Error('QUEUE_BUSY');
+  try { process.kill(Number(owner), 0); throw new Error('QUEUE_BUSY'); }
+  catch (error) { if (error.code !== 'ESRCH') throw error; }
+  if (marker) await releaseLock(path, marker);
+  else await unlink(path);
+}
+
 async function lockQueue(path) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const file = await open(path, 'wx', 0o600);
-      await file.writeFile(String(process.pid));
-      await file.close();
-      return;
-    } catch (error) {
-      if (error.code !== 'EEXIST' || attempt) throw error;
-      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-      let owner;
-      try {
-        if ((await file.stat()).size > 16) throw new Error('QUEUE_BUSY');
-        owner = Number(await file.readFile('utf8'));
-      } finally { await file.close(); }
-      if (!Number.isSafeInteger(owner) || owner < 1) throw new Error('QUEUE_BUSY');
-      try { process.kill(owner, 0); throw new Error('QUEUE_BUSY'); }
-      catch (failure) { if (failure.code !== 'ESRCH') throw failure; }
-      await unlink(path);
+  const marker = `${process.pid}-${randomUUID()}`;
+  const temporary = `${path}.${marker}.tmp`;
+  await mkdir(temporary, { mode: 0o700 });
+  try {
+    await writeFile(join(temporary, marker), '', { flag: 'wx', mode: 0o600 });
+    try { await rename(temporary, path); }
+    catch (error) {
+      if (!['ENOTEMPTY', 'EEXIST', 'ENOTDIR', 'EPERM'].includes(error.code)) throw error;
+      await reclaimLock(path);
+      await rename(temporary, path);
     }
+    return marker;
+  } catch (error) {
+    await unlink(join(temporary, marker)).catch(() => {});
+    await rmdir(temporary).catch(() => {});
+    throw error;
   }
 }
 
 export async function deliverQueuedWebhook(report, options = {}) {
   if (options.enabled !== 'true') return 'disabled';
-  let locked = false;
   const path = typeof options.path === 'string' && isAbsolute(options.path) ? options.path : null;
   if (!path) return 'failed';
   const lock = path + '.lock';
+  let marker;
   try {
     const target = new URL(options.url);
     if (target.protocol !== 'https:' || target.username || target.password || target.hash) throw new Error('INVALID_TARGET');
     const now = options.now ?? Date.now();
     if (!Number.isSafeInteger(now) || now < 0) throw new Error('INVALID_TIME');
-    await lockQueue(lock); locked = true;
+    marker = await lockQueue(lock);
     const stat = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
     if (stat && (!stat.isFile() || stat.isSymbolicLink())) throw new Error('INVALID_QUEUE');
     const queue = await readQueue(path), targetId = digest(target.href);
@@ -189,5 +236,10 @@ export async function deliverQueuedWebhook(report, options = {}) {
     return exhausted || queue.entries.some(entry => entry.attempts >= WEBHOOK_QUEUE_LIMITS.attempts) ? 'failed' :
       queue.entries.length ? 'queued' : sentCount || summary ? 'sent' : 'suppressed';
   } catch { return 'failed'; }
-  finally { if (locked) await unlink(lock).catch(() => {}); }
+  finally {
+    if (marker) {
+      try { await releaseLock(lock, marker); }
+      catch { return 'failed'; }
+    }
+  }
 }
