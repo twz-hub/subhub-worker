@@ -581,9 +581,23 @@ export async function restoreBackup(env: Env, payload: Record<string, any>, fina
   await env.DB.batch([...statements, ...finalStatements]);
   const tokenIds = restoredTokens.map(token => token.id)
     .filter((value): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value));
-  await onCommit?.(restoredTokens.length <= 500 ? tokenIds : []);
-  await env.CLOUD?.cancelStagedSync?.();
-  const resumableSourceId = await env.CLOUD?.resumableSyncSourceId?.();
-  if (resumableSourceId) await env.CLOUD?.discardResumableSyncSource?.(resumableSourceId);
+  try {
+    await onCommit?.(restoredTokens.length <= 500 ? tokenIds : []);
+  } catch {
+    impact.warnings.push('恢复已提交，但令牌权限缓存未能刷新；请检查访问权限。');
+  }
+  try {
+    await env.CLOUD?.cancelStagedSync?.();
+  } catch {
+    impact.warnings.push('恢复已提交，但分片同步状态未能清理；请检查同步任务。');
+  }
+  try {
+    const resumableSourceId = await env.CLOUD?.resumableSyncSourceId?.();
+    if (resumableSourceId) await env.CLOUD?.discardResumableSyncSource?.(resumableSourceId);
+  } catch {
+    if (!impact.warnings.includes('恢复已提交，但分片同步状态未能清理；请检查同步任务。')) {
+      impact.warnings.push('恢复已提交，但分片同步状态未能清理；请检查同步任务。');
+    }
+  }
   return impact;
 }

@@ -2521,7 +2521,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }
     });
     this.auditPendingWrite = write;
-    this.auditPersistence = write.catch(error => { console.error('audit_persistence_failed', error); });
+    this.auditPersistence = write.catch(() => { console.error('audit_persistence_failed'); });
     if (typeof this.ctx.waitUntil === 'function') this.ctx.waitUntil(this.auditPersistence);
     return write;
   }
@@ -2814,7 +2814,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.auditLog = appendAuditLog(this.auditLog, { action, status: 500 }, nowMs,
         auditRetentionDuration(this.auditRetentionPolicy.maxAgeDays));
     }
-    void this.persistAuditLog().catch(() => console.error('calibration_audit_failed'));
+    void this.persistAuditLog();
   }
 
   private async persistSubscriptions(next: RedriveSubscriptions, resolutions?: ReturnType<typeof appendRedriveAudit>) {
@@ -2961,7 +2961,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     }
     if (sourceLabels !== this.savedSourceLabels) update['source-labels'] = this.sourceLabelState;
     if (regionalProbes !== this.savedRegionalProbes) update['regional-probes'] = this.regionalState;
-    if (auditLog !== this.savedAuditLog) void this.persistAuditLog().catch(error => console.error('audit_persistence_failed', error));
+    if (auditLog !== this.savedAuditLog) void this.persistAuditLog();
     if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
     if (!this.auditAlertHistoryDegraded && auditAlertHistory !== this.savedAuditAlertHistory) update[AUDIT_ALERT_HISTORY] = this.auditAlertHistory;
     if (auditAlertActiveKeys !== this.savedAuditAlertActiveKeys) update['audit-alert-active'] = [...this.auditAlertActiveKeys].sort();

@@ -108,6 +108,9 @@ function fixture(context: TestContext, overrides: Partial<Env> = {}) {
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false', ...overrides } as unknown as Env;
   const payload = Buffer.from(JSON.stringify({ id: 'admin', version: 'v1', exp: Date.now() + 600_000 })).toString('base64url');
   const cookie = '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex');
+  const expiredPayload = Buffer.from(JSON.stringify({ id: 'admin', version: 'v1', exp: Date.now() - 1 })).toString('base64url');
+  const expiredCookie = cookie.slice(0, cookie.indexOf(payload)) + expiredPayload + '.' +
+    createHmac('sha256', secret).update(expiredPayload).digest('hex');
   let coordinator = new SubHubCoordinator(state, env);
   return { db, env, stored, labels, regional, failNextStoragePut(mutateTarget = false) {
     failNextStoragePut = true;
@@ -115,6 +118,12 @@ function fixture(context: TestContext, overrides: Partial<Env> = {}) {
   },
     mutateMetadataBeforeNextTransaction() { mutateMetadataBeforeNextTransaction = true; },
     restart() { coordinator = new SubHubCoordinator(state, env); },
+    async callAs(path: string, session: 'anonymous' | 'expired') {
+      const requestCookie = session === 'expired' ? expiredCookie : null;
+      return coordinator.fetch(new Request('https://subhub.test' + path, {
+        headers: requestCookie ? { Cookie: requestCookie } : {},
+      }));
+    },
     async call(path: string, body?: unknown) {
       return coordinator.fetch(new Request('https://panel.example.invalid' + path, {
         method: body === undefined ? 'GET' : 'POST',
@@ -124,6 +133,54 @@ function fixture(context: TestContext, overrides: Partial<Env> = {}) {
     },
   };
 }
+
+test('backup and export reads reject anonymous and expired sessions without writes or data leakage', async context => {
+  const view = fixture(context);
+  const paths = ['/api/backup', '/api/backup?download=1', '/api/backups/download?name=subhub-test.json',
+    '/api/backups', '/api/export/yaml'];
+  const before = Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n);
+  for (const session of ['anonymous', 'expired'] as const) {
+    for (const path of paths) {
+      const response = await view.callAs(path, session);
+      assert.equal(response.status, 401, `${session} ${path}`);
+      const body = await response.text();
+      assert.doesNotMatch(body, /node-a|source-a|https:\/\/|password|token/i, `${session} ${path}`);
+    }
+  }
+  const after = Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n);
+  assert.equal(after, before);
+});
+
+test('backup downloads keep fixed JSON headers and reject injected filenames', async context => {
+  const view = fixture(context);
+  const ordinary = await view.call('/api/backup');
+  assert.equal(ordinary.status, 200);
+  assert.equal(ordinary.headers.get('Content-Type'), 'application/json; charset=utf-8');
+  assert.equal(ordinary.headers.get('Content-Disposition'), null);
+  const directDownload = await view.call('/api/backup?download=1');
+  assert.equal(directDownload.status, 200);
+  assert.equal(directDownload.headers.get('Content-Type'), 'application/json; charset=utf-8');
+  assert.match(directDownload.headers.get('Content-Disposition') || '',
+    /^attachment; filename="subhub-backup-\d{4}-\d{2}-\d{2}\.json"$/);
+
+  const storedBody = await ordinary.text();
+  const name = 'subhub-test-backup.json';
+  const digest = createHash('sha256').update(storedBody).digest('hex');
+  view.db.sqlite.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)')
+    .run(name, Buffer.byteLength(storedBody), '2026-12-27', digest);
+  view.db.sqlite.prepare('INSERT INTO backup_chunks(name,part,body,sha256) VALUES(?,?,?,?)')
+    .run(name, 0, storedBody, digest);
+  const download = await view.call('/api/backups/download?name=' + name);
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get('Content-Type'), 'application/json; charset=utf-8');
+  assert.equal(download.headers.get('Content-Disposition'), `attachment; filename="${name}"`);
+  assert.equal(await download.text(), storedBody);
+
+  const injected = await view.call('/api/backups/download?name=subhub-test%22%0D%0AX-Injected%3Ayes.json');
+  assert.equal(injected.status, 400);
+  assert.equal(injected.headers.get('Content-Disposition'), null);
+  assert.equal(injected.headers.get('X-Injected'), null);
+});
 
 test('real coordinator backups require opt-in and export only whitelisted DO metadata', async context => {
   const view = fixture(context);
@@ -440,7 +497,7 @@ test('a failed D1 restore transaction leaves the original token tier intact', as
 });
 
 for (const stored of [false, true]) {
-  test(`${stored ? 'stored' : 'uploaded'} restore enforces basic access after post-commit sync cleanup fails`, async context => {
+  test(`${stored ? 'stored' : 'uploaded'} restore reports committed data when post-commit sync cleanup fails`, async context => {
     const view = fixture(context);
     const assertAccess = await checkRestoredAccess(view);
     let path = '/api/restore', body: unknown;
@@ -454,8 +511,10 @@ for (const stored of [false, true]) {
     }
     view.stored.set('staged-sync:job', { invalid: true });
     const response = await view.call(path, body);
-    assert.equal(response.status, 400);
-    assert.equal((await response.json() as any).error, '分片同步存储损坏，拒绝操作');
+    assert.equal(response.status, 200);
+    const result = await response.json() as any;
+    assert.equal(result.restored_nodes, 1);
+    assert.deepEqual(result.warnings, ['恢复已提交，但分片同步状态未能清理；请检查同步任务。']);
     view.stored.delete('staged-sync:job');
     await assertAccess('basic');
   });

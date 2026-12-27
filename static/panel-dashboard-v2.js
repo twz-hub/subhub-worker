@@ -1212,16 +1212,32 @@
     profileJson.value = serialized;
     profileJson.focus?.({ preventScroll: true });
     profileJson.select?.();
+    let url = '';
+    let link = null;
+    let started = false;
     try {
-      if (typeof globalThis.Blob === 'function' && typeof globalThis.URL?.createObjectURL === 'function') {
-        const url = globalThis.URL.createObjectURL(new globalThis.Blob([serialized], { type: 'application/json' }));
-        const link = create('a'); link.href = url; link.download = 'subhub-dashboard-layout.json'; link.click?.();
-        globalThis.setTimeout?.(() => globalThis.URL.revokeObjectURL?.(url), 0);
+      if (typeof globalThis.Blob !== 'function' || typeof globalThis.URL?.createObjectURL !== 'function') {
+        throw new Error('download unavailable');
       }
-    } catch { }
-    profileStatus.textContent = text(`已导出“${selected.name}”布局 JSON；内容已填入文本框，可复制或下载。`,
-      `Exported layout JSON for “${selected.name}”; copy it from the text box or use the downloaded file.`);
-    return true;
+      url = globalThis.URL.createObjectURL(new globalThis.Blob([serialized], { type: 'application/json' }));
+      if (!url) throw new Error('download unavailable');
+      link = create('a'); link.href = url; link.download = 'subhub-dashboard-layout.json';
+      if (typeof link.click !== 'function') throw new Error('download unavailable');
+      link.click();
+      started = true;
+      profileStatus.textContent = text(`已发起“${selected.name}”布局 JSON 下载；内容已填入文本框。`,
+        `Started the layout JSON download for “${selected.name}”; the content is also available in the text box.`);
+    } catch {
+      profileStatus.textContent = text('未能发起布局 JSON 下载；内容已填入文本框，请手动复制。',
+        'Could not start the layout JSON download; the content is in the text box for manual copying.');
+    } finally {
+      link?.remove?.();
+      if (url && typeof globalThis.URL?.revokeObjectURL === 'function') {
+        if (typeof globalThis.setTimeout === 'function') globalThis.setTimeout(() => globalThis.URL.revokeObjectURL(url), 0);
+        else globalThis.URL.revokeObjectURL(url);
+      }
+    }
+    return started;
   }
   async function shareLayoutProfile() {
     profileFileReadToken++;
