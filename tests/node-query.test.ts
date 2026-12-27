@@ -20,3 +20,17 @@ test('free text matches name, endpoint, country code or label, and custom group'
   assert.deepEqual(select({q:'jp'}), entries);
   assert.deepEqual(select({q:'missing'}), []);
 });
+
+test('node filters reject repeated, oversized and control-character values', () => {
+  for (const query of [
+    'q=Alpha&q=Beta',
+    'country=US&country=JP',
+    'status=alive&status=dead',
+    `q=${'a'.repeat(257)}`,
+    'q=bad%00query',
+    'country=group%3Abad%0Agroup',
+  ]) {
+    assert.throws(() => queryNodes(entries, new URLSearchParams(query)));
+  }
+  assert.deepEqual(queryNodes(entries, new URLSearchParams('q=%E6%97%A5%E6%9C%AC')), [entries[1]]);
+});

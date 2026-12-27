@@ -148,3 +148,17 @@ test('backup download verifies stored data and returns redacted failures for tam
     }
   }
 });
+
+test('direct read selectors reject duplicate parameters before accessing stored data', async () => {
+  const cases = [
+    ['GET /api/nodes/full', '/api/nodes/full?id=first&id=second'],
+    ['GET /api/nodes/link', '/api/nodes/link?id=first&id=second'],
+    ['GET /api/preview', '/api/preview?target=clash&target=base64'],
+    ['GET /api/export/links', '/api/export/links?format=links&format=base64'],
+    ['GET /api/backups/download', '/api/backups/download?name=subhub-first.json&name=subhub-second.json'],
+  ] as const;
+  for (const [route, path] of cases) {
+    const fixture = context(path, {});
+    await assert.rejects(apiRoutes[route](fixture.ctx), PublicError);
+  }
+});

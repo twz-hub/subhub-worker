@@ -27,9 +27,12 @@ export const subscriptionToolRoutes: Record<string, Handler> = {
   'GET /api/subs/export': async ctx => {
     const denied = requireAdmin(ctx);
     if (denied) return denied;
-    const sourceId = ctx.url.searchParams.get('id') || '';
+    const sourceIds = ctx.url.searchParams.getAll('id');
+    const targets = ctx.url.searchParams.getAll('target');
+    if (sourceIds.length > 1 || targets.length > 1) throw new PublicError('订阅导出参数无效');
+    const sourceId = sourceIds[0] || '';
     if (!sourceIdPattern.test(sourceId)) return fail('订阅源编号无效');
-    const target = ctx.url.searchParams.get('target') || 'clash';
+    const target = targets[0] || 'clash';
     if (target !== 'clash' && target !== 'singbox' && target !== 'base64') return fail('导出格式无效');
 
     const source = await ctx.env.DB.prepare('SELECT id,name,node_ids FROM subscriptions WHERE id=?').bind(sourceId).first<any>();

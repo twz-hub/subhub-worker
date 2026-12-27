@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { aggregateSubscriptionUserinfo, profileTitleHeader, protocolDistribution, summarizeSubscriptionTraffic } from '../src/subscription-distribution';
+import { aggregateSubscriptionUserinfo, profileTitleHeader, protocolDistribution, subscriptionTarget,
+  summarizeSubscriptionTraffic } from '../src/subscription-distribution';
 
 test('profile title is raw, sanitized and capped', () => {
   assert.equal(new TextDecoder().decode(Uint8Array.from(profileTitleHeader('WZ PROXY 订阅管家'), c => c.charCodeAt(0))), 'WZ PROXY 订阅管家');
@@ -10,6 +11,18 @@ test('profile title is raw, sanitized and capped', () => {
   assert.equal(profileTitleHeader('x'.repeat(200)).length, 128);
   assert.equal(profileTitleHeader('x'.repeat(127) + '😀').length, 127);
   assert.equal(new TextDecoder().decode(Uint8Array.from(profileTitleHeader('😀'), c => c.charCodeAt(0))), '😀');
+});
+
+test('subscription target rejects repeated selectors and preserves target precedence', () => {
+  for (const query of [
+    'target=clash&target=base64',
+    'format=singbox&format=links',
+  ]) {
+    assert.throws(() => subscriptionTarget(new URL(`https://panel.example.invalid/sub/test-token-xxx?${query}`), null));
+  }
+  assert.equal(subscriptionTarget(new URL('https://panel.example.invalid/sub/test-token-xxx?target=singbox'), null), 'singbox');
+  assert.equal(subscriptionTarget(new URL('https://panel.example.invalid/sub/test-token-xxx?format=base64'), null), 'base64');
+  assert.equal(subscriptionTarget(new URL('https://panel.example.invalid/sub/test-token-xxx?format=singbox&target=links'), null), 'links');
 });
 
 test('userinfo aggregates only sources with a positive total', () => {
