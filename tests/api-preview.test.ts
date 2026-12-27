@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { Context, Env } from '../src/types.ts';
 import { ApplicationCache, invalidateHealthViews } from '../src/cloud-runtime.ts';
+import { errorResponse } from '../src/error-response.ts';
 import { parsePayload } from '../src/parser.ts';
 import { parse as parseYAML } from 'yaml';
 
@@ -345,6 +346,10 @@ test('Clash downloads skip invalid TLS nodes and return validated YAML attachmen
   const inline = await apiRoutes['GET /api/export/yaml'](context('/api/export/yaml'));
   assert.equal(inline.headers.get('Content-Type'), 'text/yaml; charset=utf-8');
   assert.equal(inline.headers.get('Content-Disposition'), null);
+
+  const ambiguous = await apiRoutes['GET /api/export/yaml'](
+    context('/api/export/yaml?download=0&download=1')).catch(errorResponse);
+  assert.equal(ambiguous.status, 400);
 });
 
 for (const change of ['dead', 'disabled'] as const) {

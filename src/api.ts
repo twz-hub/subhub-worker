@@ -146,7 +146,12 @@ function sourceMutationLimited(retry: number): Response {
   });
 }
 
-function textResponse(ctx: Context, text: string, contentType: string, filename: string, download = ctx.url.searchParams.get('download') === '1') {
+function textResponse(ctx: Context, text: string, contentType: string, filename: string, download?: boolean) {
+  if (download === undefined) {
+    const downloadValues = ctx.url.searchParams.getAll('download');
+    if (downloadValues.length > 1) throw new PublicError('下载选项参数无效');
+    download = downloadValues[0] === '1';
+  }
   const type = /(?:^|;)\s*charset=/i.test(contentType) ? contentType : contentType + '; charset=utf-8';
   return new Response(text, { headers: { 'Content-Type': type, 'Cache-Control': 'no-store, private',
     ...(download ? { 'Content-Disposition': `attachment; filename="${filename}"` } : {}) } });
@@ -3871,8 +3876,7 @@ const routes: Record<string, Handler> = {
     if (!/^subhub-[\w-]+\.json$/.test(name)) return fail('备份名称无效');
     const backup = await readVerifiedBackup(ctx.env, name);
     if (!backup) return fail('备份不存在', 404);
-    ctx.url.searchParams.set('download', '1');
-    const response = textResponse(ctx, backup.body, 'application/json', name);
+    const response = textResponse(ctx, backup.body, 'application/json', name, true);
     response.headers.set('X-Backup-Integrity', backup.integrity);
     return response;
   },
@@ -3894,6 +3898,8 @@ const routes: Record<string, Handler> = {
 
 export async function exportResponse(ctx: Context, target: string, conditional = false, allowReadyOnly = false) {
   target = ['singbox', 'base64', 'links'].includes(target) ? target : 'clash';
+  const downloadValues = ctx.url.searchParams.getAll('download');
+  if (downloadValues.length > 1) throw new PublicError('下载选项参数无效');
   const readyOnlyValues = ctx.url.searchParams.getAll('readyOnly');
   if (!allowReadyOnly && readyOnlyValues.length || readyOnlyValues.length > 1 ||
       readyOnlyValues.length && readyOnlyValues[0] !== '1') throw new PublicError('无损导出筛选参数无效');
@@ -3919,7 +3925,7 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target + (readyOnly ? ':ready-only' : ''), 300_000, load) : await load();
   const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
     ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', target === 'base64' ? 'subhub-base64.txt' : 'subhub-links.txt'];
-  const response = textResponse(ctx, representation.text, kind[0], kind[1]);
+  const response = textResponse(ctx, representation.text, kind[0], kind[1], downloadValues[0] === '1');
   response.headers.set('ETag', representation.etag);
   response.headers.set('Content-Length', String(representation.bytes));
   if (readyOnly && representation.excluded) {
