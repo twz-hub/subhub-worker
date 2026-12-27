@@ -161,12 +161,15 @@ function parseMembershipSnapshot(raw: unknown): string[] | null {
   } catch { return null; }
 }
 
-async function hashMembershipSnapshot(value: string): Promise<string> {
+type SourceSnapshot = { id: string; url: string; node_ids: string };
+
+async function hashSourceSnapshot(source: SourceSnapshot): Promise<string> {
+  const value = JSON.stringify([source.url, source.node_ids]);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
   return [...digest].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export async function sealDuplicateSourcePlan(keep: { id: string; node_ids: string }, remove: { id: string; node_ids: string }, secret: string, nowMs = Date.now()) {
+export async function sealDuplicateSourcePlan(keep: SourceSnapshot, remove: SourceSnapshot, secret: string, nowMs = Date.now()) {
   if (!secret || secret.length < 32 || !validId(keep.id) || !validId(remove.id) || keep.id === remove.id) throw new PublicError('重复来源计划无效');
   const beforeKeepIds = parseMembershipSnapshot(keep.node_ids), beforeRemoveIds = parseMembershipSnapshot(remove.node_ids);
   if (!beforeKeepIds || !beforeRemoveIds) {
@@ -174,7 +177,7 @@ export async function sealDuplicateSourcePlan(keep: { id: string; node_ids: stri
   }
   if (new Set([...beforeKeepIds, ...beforeRemoveIds]).size > 5000) throw new PublicError('合并后节点引用超过限制');
   const plan: DuplicateSourcePlan = { version: 1, expiresAt: nowMs + 5 * 60_000, keepId: keep.id, removeId: remove.id,
-    keepSnapshotHash: await hashMembershipSnapshot(keep.node_ids), removeSnapshotHash: await hashMembershipSnapshot(remove.node_ids) };
+    keepSnapshotHash: await hashSourceSnapshot(keep), removeSnapshotHash: await hashSourceSnapshot(remove) };
   const body = encode(new TextEncoder().encode(JSON.stringify(plan)));
   return body + '.' + await signPlan(secret, body);
 }
@@ -193,12 +196,11 @@ export async function readDuplicateSourcePlan(token: unknown, secret: string, no
   return plan;
 }
 
-export async function resolveDuplicateSourcePlan(plan: DuplicateSourcePlan, keep: { id: string; node_ids: string }, remove: { id: string; node_ids: string }) {
+export async function resolveDuplicateSourcePlan(plan: DuplicateSourcePlan, keep: SourceSnapshot, remove: SourceSnapshot) {
   if (keep.id !== plan.keepId || remove.id !== plan.removeId) throw new PublicError('订阅来源已变化，请重新生成合并计划');
   const beforeKeepIds = parseMembershipSnapshot(keep.node_ids), beforeRemoveIds = parseMembershipSnapshot(remove.node_ids);
   if (!beforeKeepIds || !beforeRemoveIds) throw new PublicError('来源节点引用损坏或超限');
-  if (await hashMembershipSnapshot(keep.node_ids) !== plan.keepSnapshotHash ||
-      await hashMembershipSnapshot(remove.node_ids) !== plan.removeSnapshotHash) {
+  if (await hashSourceSnapshot(keep) !== plan.keepSnapshotHash || await hashSourceSnapshot(remove) !== plan.removeSnapshotHash) {
     throw new PublicError('订阅来源已变化，请重新生成合并计划');
   }
   const mergedIds = [...new Set([...beforeKeepIds, ...beforeRemoveIds])];

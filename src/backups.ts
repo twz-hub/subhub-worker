@@ -234,14 +234,16 @@ export async function saveAutoBackup(env: Env) {
   const statements = [env.DB.prepare('DELETE FROM backup_chunks WHERE name=?').bind(name)];
   statements.push(env.DB.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET size=excluded.size,created=excluded.created,sha256=excluded.sha256')
     .bind(name, size, now(), digest));
+  const chunks: Array<{ part: number; body: string; sha256: string }> = [];
   for (let start = 0, part = 0; start < payload.length; part++) {
     let end = Math.min(start + BACKUP_CHUNK_SIZE, payload.length);
     if (end < payload.length && /[\uD800-\uDBFF]/.test(payload[end - 1])) end--;
     const body = payload.slice(start, end);
-    statements.push(env.DB.prepare('INSERT INTO backup_chunks(name,part,body,sha256) VALUES(?,?,?,?)')
-      .bind(name, part, body, await sha256(body)));
+    chunks.push({ part, body, sha256: await sha256(body) });
     start = end;
   }
+  for (const batch of jsonBatches(chunks, 4, 900_000)) statements.push(env.DB.prepare(`INSERT INTO backup_chunks(name,part,body,sha256)
+    SELECT ?,json_extract(value,'$.part'),json_extract(value,'$.body'),json_extract(value,'$.sha256') FROM json_each(?)`).bind(name, batch));
   const nowMs = Date.now();
   if (protectionsInstalled) {
     statements.push(env.DB.prepare('DELETE FROM backup_protections WHERE expires_at<=?').bind(nowMs));

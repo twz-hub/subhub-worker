@@ -76,6 +76,11 @@ async function fixture(t: TestContext, initialized = true) {
     db.sqlite.prepare('INSERT INTO user_subscriptions(user_id,status,token,created,updated) VALUES(?,?,?,?,?)')
       .run('reader', 'approved', userToken, '2026-12-05', '2026-12-05');
   }
+  const detail = { type: 'ss', server: 'synthetic.example.invalid', port: 443,
+    cipher: 'aes-128-gcm', password: 'synthetic-password' };
+  db.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,source,created) VALUES(?,?,?,?,?,?,?,?,?,?)')
+    .run('synthetic-node', 'Synthetic node', JSON.stringify(detail), detail.type, detail.server, detail.port,
+      'synthetic-fingerprint', 'US', 'synthetic', '2026-12-05');
   db.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', String(FINGERPRINT_VERSION));
   const stored = new Map<string, unknown>();
   let alarm: number | null = null;
@@ -409,7 +414,7 @@ test('aborted buffered POSTs waiting for the serialized queue do not write and r
 
     assert.equal((await promptResponse(blocker)).status, 200);
     assert.equal((await promptResponse(pending)).status, 408);
-    assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+    assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 1);
     assert.equal(runtime.bufferedBodyPending, 0);
     db.beforeQuery = undefined;
 
@@ -448,7 +453,7 @@ test('authorized body buffering rechecks the session before running the handler'
     source.close();
     const response = await promptResponse(pending);
     assert.equal(response.status, 401);
-    assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+    assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 1);
   } finally {
     await incoming.body?.cancel().catch(() => {});
     await pending.catch(() => {});
@@ -523,7 +528,7 @@ test('direct application calls stop after authorization when the client disconne
     const response = await promptResponse(pending);
     assert.equal(response.status, 408);
     assert.equal(incoming.bodyUsed, false);
-    assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+    assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 1);
   } finally {
     controller.abort();
     continueQuery();

@@ -127,6 +127,11 @@ test('all backup entry points support 5,000 normal nodes with 40 history results
   assert.equal(JSON.parse(restored.db.rows("SELECT history FROM nodes WHERE id='node-4999'")[0].history).length, 40);
   assert.equal(restored.db.rows("SELECT value FROM settings WHERE key='fingerprint_version'")[0].value, String(FINGERPRINT_VERSION));
 
+  const originalBatch = original.db.batch.bind(original.db);
+  original.db.batch = async statements => {
+    assert.ok(statements.length <= 100, `D1 batch statement limit exceeded: ${statements.length}`);
+    return originalBatch(statements);
+  };
   await saveAutoBackup(original.env);
   const metadata = original.db.rows('SELECT name,size FROM backups')[0];
   const chunks = original.db.rows('SELECT body FROM backup_chunks WHERE name=? ORDER BY part', metadata.name);

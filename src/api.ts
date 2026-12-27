@@ -3302,13 +3302,38 @@ const routes: Record<string, Handler> = {
         throw new PublicError('来源不再重复，请重新生成建议');
       }
       const statements = [
-        ctx.env.DB.prepare('UPDATE subscriptions SET node_ids=?,content_hash=NULL WHERE id=? AND node_ids=?').bind(merge.afterKeep, plan.keepId, merge.beforeKeep),
+        ctx.env.DB.prepare(`UPDATE subscriptions SET node_ids=?,content_hash=NULL WHERE id=? AND node_ids=?
+          AND url=? AND EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND node_ids=? AND url=?)`)
+          .bind(merge.afterKeep, plan.keepId, merge.beforeKeep, str(keep.url), plan.removeId, merge.beforeRemove, str(remove.url)),
         ctx.env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json('source merge update conflict') END AS valid"),
-        ctx.env.DB.prepare('UPDATE nodes SET source=? WHERE source=?').bind('sub:' + plan.keepId, 'sub:' + plan.removeId),
-        ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=? AND node_ids=?').bind(plan.removeId, merge.beforeRemove),
+        ctx.env.DB.prepare(`UPDATE nodes SET source=? WHERE source=?
+          AND EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND node_ids=? AND url=?)
+          AND EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND node_ids=? AND url=?)`)
+          .bind('sub:' + plan.keepId, 'sub:' + plan.removeId, plan.keepId, merge.afterKeep, str(keep.url),
+            plan.removeId, merge.beforeRemove, str(remove.url)),
+        ctx.env.DB.prepare(`DELETE FROM subscriptions WHERE id=? AND node_ids=? AND url=?
+          AND EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND node_ids=? AND url=?)`)
+          .bind(plan.removeId, merge.beforeRemove, str(remove.url), plan.keepId, merge.afterKeep, str(keep.url)),
         ctx.env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json('source merge delete conflict') END AS valid"),
       ];
-      await ctx.env.DB.batch(statements);
+      let result: Awaited<ReturnType<typeof ctx.env.DB.batch>>;
+      try {
+        result = await ctx.env.DB.batch(statements);
+      } catch (error) {
+        const current = await ctx.env.DB.prepare('SELECT id,node_ids,url FROM subscriptions WHERE id IN(?,?)')
+          .bind(plan.keepId, plan.removeId).all<{ id: string; node_ids: string; url: string }>();
+        const currentKeep = current.results.find(row => row.id === plan.keepId);
+        const currentRemove = current.results.find(row => row.id === plan.removeId);
+        if (!currentKeep || !currentRemove || str(currentKeep.node_ids) !== merge.beforeKeep ||
+            str(currentRemove.node_ids) !== merge.beforeRemove || str(currentKeep.url) !== str(keep.url) ||
+            str(currentRemove.url) !== str(remove.url)) {
+          return fail('来源状态已变化，请重新生成合并计划', 409);
+        }
+        throw error;
+      }
+      if (Number(result[0]?.meta?.changes) !== 1 || Number(result[3]?.meta?.changes) !== 1) {
+        return fail('来源状态已变化，请重新生成合并计划', 409);
+      }
       await ctx.env.CLOUD?.discardResumableSyncSource?.(plan.removeId);
       ctx.env.CLOUD?.forgetSourceSync?.(plan.removeId);
       ctx.env.CLOUD?.forgetSourceLabels?.(plan.removeId);
@@ -3555,7 +3580,8 @@ const routes: Record<string, Handler> = {
     }
     const rollbackPayload = applyMetadata ? await backupPayload(ctx.env) : null;
     const previousTokenTiers = applyMetadata ? await captureTokenTierSnapshot(ctx.env) : null;
-    const rollbackJobs = applyMetadata ? (await ctx.env.DB.prepare('SELECT * FROM health_jobs').all<Record<string, unknown>>()).results : [];
+    const rollbackJobs = applyMetadata ? (await ctx.env.DB.prepare("SELECT * FROM health_jobs WHERE state='running' ORDER BY id LIMIT 2")
+      .all<Record<string, unknown>>()).results : [];
     const rollbackMetadata = applyMetadata ? ctx.env.CLOUD!.exportMetadataBackup!() : null;
     let committedTokenIds: string[] = [];
     const resetRestoredPermissions = (tokenIds: string[]) => {
@@ -3893,7 +3919,8 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   if (target === 'clash') response.headers.set('profile-update-interval', '6');
   response.headers.set('profile-title', profileTitleHeader('WZ PROXY 订阅管家'));
   if (representation.userinfo) response.headers.set('subscription-userinfo', representation.userinfo);
-  if (conditional && matchesSubscriptionETag(ctx.request.headers.get('If-None-Match'), representation.etag)) {
+  if (conditional && (!(target === 'links' || target === 'base64') || representation.bytes > 0) &&
+      matchesSubscriptionETag(ctx.request.headers.get('If-None-Match'), representation.etag)) {
     const headers = new Headers(response.headers);
     headers.delete('Content-Length');
     return new Response(null, { status: 304, headers });
@@ -3938,6 +3965,10 @@ export async function subscriptionResponse(ctx: Context) {
   }
   await ensureIdentity(ctx.env);
   const response = await exportResponse(ctx, target, true);
+  if ((target === 'links' || target === 'base64') && response.headers.get('Content-Length') === '0') {
+    record?.('failed', target, { bytes: 0, notModified: false });
+    return fail('没有可导出的节点', 409);
+  }
   response.headers.set('Vary', 'User-Agent');
   record?.('served', target, { bytes: response.status === 304 ? 0 : Number(response.headers.get('Content-Length')),
     notModified: response.status === 304 });

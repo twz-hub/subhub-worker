@@ -479,6 +479,29 @@ test('opt-in restore compensates D1 business changes when DO metadata persistenc
   await assertAccess('standard');
 });
 
+test('metadata restore rollback ignores bounded historical health jobs', async context => {
+  const view = fixture(context);
+  const backup = await (await view.call('/api/backup?metadata=1')).json() as any;
+  backup.nodes[0].name = 'Replacement';
+  for (let index = 0; index < 120; index++) {
+    view.db.sqlite.prepare('INSERT INTO health_jobs(id,state,reason,created,updated_at,total) VALUES(?,?,?,?,?,?)')
+      .run(`historical-${index}`, 'done', 'manual', '2026-12-12', 1, 0);
+  }
+  const originalBatch = view.db.batch.bind(view.db);
+  view.db.batch = async statements => {
+    assert.ok(statements.length <= 100, `D1 batch statement limit exceeded: ${statements.length}`);
+    return originalBatch(statements);
+  };
+  view.failNextStoragePut();
+
+  const response = await view.call('/api/restore?metadata=1', backup);
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { ok: false, error: '元数据未能持久化，业务数据已回滚',
+    businessRestored: false, metadataApplied: false, rollbackComplete: true });
+  assert.equal(view.db.sqlite.prepare('SELECT name FROM nodes WHERE id=?').get('node-a')!.name, 'Node');
+  assert.equal(view.db.sqlite.prepare('SELECT COUNT(*) AS n FROM health_jobs').get()!.n, 120);
+});
+
 test('metadata failure compensation preserves a target changed after the restore commit', async context => {
   const view = fixture(context);
   const assertAccess = await checkRestoredAccess(view);

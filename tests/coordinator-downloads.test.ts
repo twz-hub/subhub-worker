@@ -28,6 +28,11 @@ class MemoryD1 {
     for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0013_subscription_access_ledger']) {
       this.sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
     }
+    const detail = { type: 'ss', server: 'synthetic.example.invalid', port: 443,
+      cipher: 'aes-128-gcm', password: 'synthetic-password' };
+    this.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,source,created) VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .run('synthetic-node', 'Synthetic node', JSON.stringify(detail), detail.type, detail.server, detail.port,
+        'synthetic-fingerprint', 'US', 'synthetic', '2026-12-05');
   }
   prepare(sql: string) {
     const database = this;

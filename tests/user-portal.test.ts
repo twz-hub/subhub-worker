@@ -297,8 +297,8 @@ test('personal checks match template-filtered downloads and smart groups without
   env.CLOUD!.smartGroups = () => ({ version: 1, enabled: true, dimension: 'country' });
   const base64 = (await json('GET /api/my/subscription/check', '?target=base64')).check;
   const download = await subscriptionResponse(request('/sub/' + token + '?target=base64'));
-  assert.equal(download.status, 200);
-  assert.equal(await download.text(), '');
+  assert.equal(download.status, 409);
+  assert.deepEqual(await download.json(), { ok: false, error: '没有可导出的节点' });
   assert.equal(base64.eligible, 0);
   assert.equal(base64.exported, 0);
   assert.equal(base64.ready, false);
