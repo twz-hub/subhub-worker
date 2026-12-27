@@ -369,7 +369,7 @@ function toast(msg, type, ms) {
 }
 
 function confirmModal(title, body, okText) {
-  return modalCore(title, body, okText || '确定', null, false, '确定');
+  return modalCore(title, body, okText || '确定', null, false);
 }
 
 const dialogFocusStack = [];
@@ -460,10 +460,10 @@ function promptModal(title, body, placeholder, defaultValue, options) {
     placeholder: placeholder || '',
     value: defaultValue || '',
     type: options && options.type === 'password' ? 'password' : 'text',
-  }, true, '保存');
+  }, true);
 }
 
-function modalCore(title, body, okText, input, isInput, okClass) {
+function modalCore(title, body, okText, input, isInput) {
   if (cancelActiveModal) cancelActiveModal();
   return new Promise(resolve => {
     const prevFocus = document.activeElement;
@@ -543,7 +543,7 @@ async function copyText(text, btn) {
       document.body.appendChild(ta);
       ta.select();
       if (current()) copied = document.execCommand('copy') === true;
-    } catch (fallbackError) {
+    } catch {
       copied = false;
     } finally {
       if (ta) ta.remove();
@@ -1252,7 +1252,7 @@ function statusBadge(n) {
     checking: ['s-checking', '◌', '检测中'],
   };
   const skipped = n.status === 'unknown' && ['udp_unsupported', 'platform_restricted', 'dns'].includes(n.fail_reason);
-  const [cls, mark, label] = skipped ? ['s-unknown', '○', '已跳过'] : map[n.status] || map.unknown;
+  const [cls, , label] = skipped ? ['s-unknown', '○', '已跳过'] : map[n.status] || map.unknown;
   let lat = '';
   if (n.status === 'alive' && n.latency_ms != null) {
     const tier = n.latency_ms < 200 ? 'tier-fast' : n.latency_ms < 500 ? 'tier-mid' : 'tier-slow';
@@ -1543,8 +1543,6 @@ function renderNodes() {
   nodeVirtualScrollOnly = false;
   const list = $('#nodeList');
   const focus = captureNodeListFocus(list);
-  const activePagingControl = document.activeElement?.closest?.('#nodeWindowControls') ? document.activeElement : null;
-  const pagingAction = activePagingControl?.dataset?.nodeWindow || null;
   globalThis.SubHubNodeWindow?.clear?.($('#nodeWindowControls'));
   const nodes = sortedNodes();
   if (!nodes.length) {
@@ -2597,6 +2595,8 @@ $('#subSourceList').addEventListener('click', async e => {
       if (busy) btnBusy(btn, false);
       buttons.forEach(button => { button.disabled = false; });
       subActionBusy = null;
+      const refreshButton = $('#btnRefreshSubs');
+      if (!buttonFeedback(refreshButton).busy) btnBusy(refreshButton, false);
       applyRemoteHttpPolicy();
       if (changed) { loadSubs(true); refreshSummary(false, false); }
       else refreshSubsAfterAction();
@@ -3847,14 +3847,23 @@ function loadUserWorkspacePage() {
   }
   workspace.load(state.page);
 }
+function reportUserWorkspaceLoadFailure() {
+  if (state.me.authenticated && !isAdmin() && USER_PAGES.has(state.page) && state.page !== 'my-subscription') {
+    toast('个人工作区加载失败，请重试。', 'err');
+  }
+}
 function ensureUserWorkspace() {
   if (userWorkspaceLoading) return;
   if (window.SubHubUserWorkspace) return loadUserWorkspacePage();
-  userWorkspaceLoading = globalThis.SubHubPanelDeferredAssets?.loadAsset('userWorkspace')
-    .then(loaded => {
-      userWorkspaceLoading = null;
+  userWorkspaceLoading = (async () => {
+    try {
+      const loaded = await globalThis.SubHubPanelDeferredAssets?.loadAsset('userWorkspace');
       if (loaded) loadUserWorkspacePage();
-    });
+      else reportUserWorkspaceLoadFailure();
+    } catch {
+      reportUserWorkspaceLoadFailure();
+    } finally { userWorkspaceLoading = null; }
+  })();
 }
 init();
 

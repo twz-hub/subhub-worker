@@ -131,6 +131,8 @@ test('same manual source body is an end-to-end zero-D1-write hash hit with remot
   });
   assert.equal(imported.response.status, 200);
   const sourceId = imported.data.sub_id as string;
+  view.db.sqlite.prepare('UPDATE subscriptions SET last_sync=?,last_attempt=?,traffic_updated=? WHERE id=?')
+    .run('2026-11-17 01:00:00', '2026-11-17 01:00:00', '2026-11-17 01:00:00', sourceId);
   const before = Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n);
 
   const synced = await view.send('/api/subs/sync', { id: sourceId, value: feed('stable'), subscription_userinfo: 'upload=50;download=50;total=1000' });
@@ -140,6 +142,10 @@ test('same manual source body is an end-to-end zero-D1-write hash hit with remot
   assert.equal(Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n), before);
   assert.deepEqual(JSON.parse(String(view.db.sqlite.prepare('SELECT traffic FROM subscriptions WHERE id=?').get(sourceId)!.traffic)),
     { upload: 10, download: 20, total: 1000 });
+  const refreshed = view.db.sqlite.prepare('SELECT last_sync,last_attempt,traffic_updated FROM subscriptions WHERE id=?').get(sourceId) as any;
+  assert.equal(refreshed.last_sync, '2026-11-17 01:00:00');
+  assert.equal(refreshed.last_attempt, '2026-11-17 01:00:00');
+  assert.equal(refreshed.traffic_updated, '2026-11-17 01:00:00');
   assert.equal(networkRequests, 0);
   globalThis.fetch = originalFetch;
 });
@@ -240,7 +246,7 @@ test('sync status records hash successes across DO restart and exposes only the 
   assert.equal((await view.get('/api/subs/status', null)).response.status, 401);
 });
 
-test('manual sync admission remains enforced after DO restart and rejects without D1 writes', async t => {
+test('manual sync admission remains enforced after DO restart and rejected requests leave D1 unchanged', async t => {
   const view = await fixture(t);
   const body = feed('rate-limited');
   const imported = await view.send('/api/nodes/import', {
@@ -338,6 +344,25 @@ test('saved-source preview is a read-only exact plan and its fingerprint binds t
   assert.equal(applied.data.removed, 1);
   assert.deepEqual(applied.data.change.counts, { added: 1, removed: 1, renamed: 0, retained: 0, linked: 0, unlinked: 0,
     nameConflicts: 0 });
+
+  view.db.sqlite.prepare('UPDATE subscriptions SET last_sync=?,last_attempt=?,traffic=?,traffic_updated=? WHERE id=?')
+    .run('2026-11-17 01:00:00', '2026-11-17 01:00:00', '{"total":1000}', '2026-11-17 01:00:00', sourceId);
+  const beforeUnchanged = Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n);
+  const unchanged = await view.send('/api/subs/sync/preview', { id: sourceId, value: candidate,
+    subscription_userinfo: 'upload=61;download=62;total=1000' });
+  assert.equal(unchanged.response.status, 200);
+  assert.equal(unchanged.data.action, 'unchanged');
+  const unchangedApply = await view.send('/api/subs/sync', { id: sourceId, value: candidate,
+    subscription_userinfo: 'upload=61;download=62;total=1000',
+    expectedFingerprint: unchanged.data.expectedFingerprint });
+  assert.equal(unchangedApply.response.status, 200);
+  assert.equal(unchangedApply.data.unchanged, true);
+  const refreshed = view.db.sqlite.prepare('SELECT last_sync,last_attempt,traffic,traffic_updated FROM subscriptions WHERE id=?').get(sourceId) as any;
+  assert.equal(refreshed.last_sync, '2026-11-17 01:00:00');
+  assert.equal(refreshed.last_attempt, '2026-11-17 01:00:00');
+  assert.deepEqual(JSON.parse(refreshed.traffic), { total: 1000 });
+  assert.equal(refreshed.traffic_updated, '2026-11-17 01:00:00');
+  assert.equal(Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n), beforeUnchanged);
 });
 
 test('a stale source-sync preview fingerprint rejects with zero D1 writes while legacy sync remains available', async t => {

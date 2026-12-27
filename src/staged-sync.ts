@@ -495,9 +495,18 @@ export class StagedSync {
           return { active: false, nextAt: null, changed: false };
         }
         if (str(sub.content_hash) === job.contentHash) {
-          job.result = await unchangedSubscriptionResult(env, sub);
-          await this.finish(job, 'complete');
-          return { active: false, nextAt: null, changed: false };
+          const { withDataLock } = await import('./api');
+          const unchanged = await withDataLock(env, async leaseToken => {
+            const current = await env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(job.sourceId).first<Record<string, any>>();
+            if (!current) throw new Error('STAGED_SOURCE_CONFLICT');
+            if (str(current.content_hash) !== job.contentHash) return null;
+            return unchangedSubscriptionResult(env, current);
+          }, true);
+          if (unchanged) {
+            job.result = unchanged;
+            await this.finish(job, 'complete');
+            return { active: false, nextAt: null, changed: false };
+          }
         }
         const parsed = parseSubscriptionResponse(body);
         if (parsed.errors.length) throw new PublicError('分片同步要求完整解析');
@@ -572,6 +581,9 @@ export class StagedSync {
         const result = await withDataLock(env, async leaseToken => {
           const sub = await env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(job.sourceId).first<Record<string, any>>();
           if (!sub) throw new Error('STAGED_SOURCE_CONFLICT');
+          if (str(sub.content_hash) === job.contentHash) {
+            return unchangedSubscriptionResult(env, sub);
+          }
           if (str(sub.content_hash) !== job.contentHash && await sourceVersion(sub) !== job.baselineVersion) throw new Error('STAGED_SOURCE_CONFLICT');
           return commitPreparedSubscription(env, sub, { nodes, fingerprints, contentHash: job.contentHash!, kind: job.kind! }, job.userinfo,
             undefined, leaseToken || undefined);

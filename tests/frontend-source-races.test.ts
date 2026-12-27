@@ -70,6 +70,7 @@ function fixture() {
     },
     confirmModal: () => { const pending = deferred<boolean>(); confirmations.push(pending); return pending.promise; },
     btnBusy: (button: any, busy: boolean) => { button.disabled = busy; button.busy = busy; },
+    buttonFeedback: (button: any) => ({ busy: Boolean(button.busy) }),
     isAdmin: () => state.me.authenticated && state.me.role === 'admin',
     requireRemoteHttp: () => true, applyRemoteHttpPolicy() {},
     loadNodes: () => effects.push('nodes'), loadCountries: () => effects.push('countries'),
@@ -210,6 +211,44 @@ for (const action of ['editsub', 'delsub']) {
       assert.equal(view.renders.length, 1);
     });
   }
+}
+
+for (const action of ['editsub', 'delsub']) {
+  test(`a manual source refresh unlocks after a canceled ${action}`, async () => {
+    const view = fixture();
+    const refreshing = view.refresh();
+    const acting = view.click(action);
+    assert.equal(view.element('#btnRefreshSubs').disabled, true);
+    if (action === 'editsub') view.prompts[0].resolve(null);
+    else view.confirmations[0].resolve(false);
+    await acting;
+    assert.equal(view.element('#btnRefreshSubs').disabled, true, 'an active refresh keeps ownership of its button');
+    assert.equal(view.requests.length, 2, 'the invalidated refresh is followed by a fresh source read');
+    view.requests[0].complete(response(200, { subs: [source('stale')] }));
+    await refreshing;
+    assert.equal(view.element('#btnRefreshSubs').disabled, false);
+    view.requests[1].complete(response(200, { subs: [source('fresh')] }));
+    await flush();
+    assert.equal(view.element('#btnRefreshSubs').disabled, false);
+    assert.equal(view.state.subs[0].id, 'fresh');
+  });
+
+  test(`a completed source refresh remains disabled until the canceled ${action} releases it`, async () => {
+    const view = fixture();
+    const refreshing = view.refresh();
+    const acting = view.click(action);
+    view.requests[0].complete(response(200, { subs: [source('stale')] }));
+    await refreshing;
+    assert.equal(view.element('#btnRefreshSubs').disabled, true);
+    if (action === 'editsub') view.prompts[0].resolve(null);
+    else view.confirmations[0].resolve(false);
+    await acting;
+    assert.equal(view.element('#btnRefreshSubs').disabled, false);
+    assert.equal(view.requests.length, 2, 'the invalidated refresh is followed by a fresh source read');
+    view.requests[1].complete(response(200, { subs: [source('fresh')] }));
+    await flush();
+    assert.equal(view.state.subs[0].id, 'fresh');
+  });
 }
 
 test('a read requested during a canceled source edit is resumed and reports a real read failure', async () => {

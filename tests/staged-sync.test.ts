@@ -406,20 +406,56 @@ test('matching staged content does not report success for invalid stored members
 
 test('unchanged staged jobs retry interrupted cleanup without contradicting completed history', async context => {
   const view = fixture(context), engine = view.engine(), body = links(1);
-  view.sqlite.prepare('UPDATE subscriptions SET content_hash=?').run(await sha256(body));
-  await engine.enqueue(view.sub(), body);
+  view.sqlite.prepare('UPDATE subscriptions SET content_hash=?,last_sync=?,last_attempt=?,traffic=?,traffic_updated=?')
+    .run(await sha256(body), '2026-11-17 01:00:00', '2026-11-17 01:00:00', '{"total":1000}', '2026-11-17 01:00:00');
+  const baseline = view.mutations();
+  await engine.enqueue(view.sub(), body, 'upload=30;download=40;total=1000');
   const remove = view.storage.delete.bind(view.storage);
   view.storage.delete = async () => { throw new Error('SYNTHETIC_CLEANUP_FAILURE'); };
   await assert.rejects(view.advance(), /SYNTHETIC_CLEANUP_FAILURE/);
+  assert.equal(view.mutations(), baseline);
   view.storage.delete = remove;
   await view.advance();
   const job = (await engine.status()).job!;
   assert.equal(job.phase, 'complete');
   assert.equal(job.result?.unchanged, true);
+  assert.equal(view.sub().last_sync, '2026-11-17 01:00:00');
+  assert.equal(view.sub().last_attempt, '2026-11-17 01:00:00');
+  assert.deepEqual(JSON.parse(view.sub().traffic as string), { total: 1000 });
+  assert.equal(view.sub().traffic_updated, '2026-11-17 01:00:00');
+  assert.equal(view.mutations(), baseline, 'unchanged staged sync preserves the zero-D1-write contract');
   const history = await engine.history({ beforeId: null, limit: 10 });
   assert.deepEqual(history.entries.map(entry => entry.phase), [job.phase]);
   assert.deepEqual(view.observed, ['unchanged']);
   assert.deepEqual([...view.storage.values.keys()].sort(), ['staged-sync:history', 'staged-sync:job']);
+});
+
+test('staged unchanged detection rechecks the source while holding the data lock', async context => {
+  const view = fixture(context), body = links(1);
+  view.sqlite.prepare('UPDATE subscriptions SET content_hash=?').run(await sha256(body));
+  await view.engine().enqueue(view.sub(), body);
+  const database = view.env.DB as any;
+  const prepare = database.prepare.bind(database);
+  let changedBetweenReads = false;
+  database.prepare = (sql: string) => {
+    const statement = prepare(sql);
+    if (sql === 'SELECT * FROM subscriptions WHERE id=?' && !changedBetweenReads) {
+      const first = statement.first.bind(statement);
+      statement.first = async () => {
+        const row = await first();
+        changedBetweenReads = true;
+        view.sqlite.prepare('UPDATE subscriptions SET content_hash=?').run('concurrent-change');
+        return row;
+      };
+    }
+    return statement;
+  };
+
+  const outcome = await view.advance();
+  assert.equal(outcome.active, true, 'a stale pre-lock hash hit must not finish the job');
+  assert.equal((await view.engine().status()).job?.phase, 'processing');
+  assert.equal(view.sub().content_hash, 'concurrent-change');
+  assert.deepEqual(view.observed, []);
 });
 
 test('UTF-8 bodies are chunked below the DO value limit and oversize node pages never publish', async context => {

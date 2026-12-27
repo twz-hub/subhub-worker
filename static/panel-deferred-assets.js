@@ -57,7 +57,8 @@
   function loadStyle(record) {
     if (record.styleLoaded) return Promise.resolve();
     if (record.styleRequest) return record.styleRequest;
-    record.styleRequest = new Promise((resolve, reject) => {
+    let timeout = null, request;
+    request = new Promise((resolve, reject) => {
       const existing = document.querySelector('link[data-panel-deferred-asset="' + record.name + '"]');
       if (existing?.dataset.loaded === 'true') {
         record.styleLoaded = true;
@@ -69,19 +70,32 @@
       link.href = '/' + record.definition.style + '.css';
       link.dataset.panelDeferredAsset = record.name;
       link.onload = () => {
+        if (record.styleRequest !== request) return;
+        if (timeout !== null) clearTimeout(timeout);
         link.dataset.loaded = 'true';
         record.styleLoaded = true;
         record.styleRequest = null;
         resolve();
       };
       link.onerror = () => {
+        if (record.styleRequest !== request) return;
+        if (timeout !== null) clearTimeout(timeout);
         link.remove();
         record.styleRequest = null;
         reject(new Error('style_unavailable'));
       };
       if (!existing) document.head.appendChild(link);
+      if (record.name === 'userWorkspace' && typeof setTimeout === 'function') {
+        timeout = setTimeout(() => {
+          if (record.styleRequest !== request) return;
+          link.remove();
+          record.styleRequest = null;
+          reject(new Error('style_timeout'));
+        }, 5000);
+      }
     });
-    return record.styleRequest;
+    record.styleRequest = request;
+    return request;
   }
 
   function loadScript(record) {
@@ -96,7 +110,9 @@
       script.onload = () => {
         if (record.scriptRequest !== request) return;
         if (timeout !== null) clearTimeout(timeout);
-        if (record.name === 'panelSession' && !window.SubHubSessionBoundary) {
+        if (record.name === 'panelSession' && !window.SubHubSessionBoundary ||
+            record.name === 'userWorkspace' && typeof window.SubHubUserWorkspace?.bind !== 'function' ||
+            record.name === 'userWorkspace' && typeof window.SubHubUserWorkspace?.load !== 'function') {
           script.remove();
           record.scriptRequest = null;
           reject(new Error('script_unavailable'));
@@ -114,7 +130,7 @@
         reject(new Error('script_unavailable'));
       };
       document.head.appendChild(script);
-      if (record.name === 'panelSession' && typeof setTimeout === 'function') {
+      if ((record.name === 'panelSession' || record.name === 'userWorkspace') && typeof setTimeout === 'function') {
         timeout = setTimeout(() => {
           if (record.scriptRequest !== request) return;
           script.remove();

@@ -112,6 +112,7 @@ function fixture({ failOnce = false, failResource = null, manualResourceLoading 
     if (document.failResource === resource) document.failResource = null;
     if (!manualResourceLoading) queueMicrotask(() => {
       if (!fail && child.src === '/panel-session.js') window.SubHubSessionBoundary = {};
+      if (!fail && child.src === '/user-workspace.js') window.SubHubUserWorkspace = { bind() {}, load() {} };
       fail ? child.onerror?.() : child.onload?.();
     });
     return child;
@@ -210,6 +211,103 @@ test('a completed script without a session boundary is a retryable loading failu
   view.window.SubHubSessionBoundary = {};
   view.document.resources[1].onload();
   assert.equal(await retry, true);
+});
+
+test('a loaded user-workspace script without its API stays retryable', async () => {
+  const view = fixture({ manualResourceLoading: true });
+  const failed = view.api.loadAsset('userWorkspace');
+  view.document.resources[0].onload();
+  await Promise.resolve();
+  assert.equal(view.document.resources[1].src, '/user-workspace.js');
+  view.document.resources[1].onload();
+  assert.equal(await failed, false);
+  assert.equal(view.document.resources[1].isConnected, false);
+
+  const retry = view.api.loadAsset('userWorkspace');
+  await Promise.resolve();
+  assert.equal(view.document.resources.length, 3);
+  view.window.SubHubUserWorkspace = { bind() {}, load() {} };
+  view.document.resources[2].onload();
+  assert.equal(await retry, true);
+});
+
+test('a hung user-workspace style times out and a late event cannot block retry', async () => {
+  const timers = [];
+  const view = fixture({ manualResourceLoading: true,
+    setTimeout(callback, delay) { timers.push({ callback, delay }); return timers.length; }, clearTimeout() {} });
+  const failedStyle = view.api.loadAsset('userWorkspace');
+  assert.equal(view.document.resources[0].href, '/user-workspace.css');
+  timers[0].callback();
+  assert.equal(await failedStyle, false);
+  assert.equal(view.document.resources[0].isConnected, false);
+
+  const styleRetry = view.api.loadAsset('userWorkspace');
+  const staleStyle = view.document.resources[0];
+  staleStyle.onload();
+  timers[1].callback();
+  assert.equal(await Promise.race([styleRetry.then(() => true, () => true),
+    new Promise(resolve => globalThis.setTimeout(() => resolve(false), 0))]), true,
+    'the prior style event must not disarm the active retry timeout');
+  assert.equal(await styleRetry, false, 'a late event from a timed-out style cannot settle a retry');
+  assert.equal(view.document.resources[1].isConnected, false);
+
+  const retry = view.api.loadAsset('userWorkspace');
+  const activeStyle = view.document.resources[2];
+  activeStyle.onload();
+  await Promise.resolve();
+  assert.equal(view.document.resources[3].src, '/user-workspace.js');
+  view.window.SubHubUserWorkspace = { bind() {}, load() {} };
+  view.document.resources[3].onload();
+  assert.equal(await retry, true);
+});
+
+test('a hung user-workspace script times out and can be retried', async () => {
+  const timers = [];
+  const view = fixture({ manualResourceLoading: true,
+    setTimeout(callback, delay) { timers.push({ callback, delay }); return timers.length; }, clearTimeout() {} });
+  const failed = view.api.loadAsset('userWorkspace');
+  view.document.resources[0].onload();
+  await Promise.resolve();
+  assert.equal(view.document.resources[1].src, '/user-workspace.js');
+  timers[1].callback();
+  assert.equal(await failed, false);
+  assert.equal(view.document.resources[1].isConnected, false);
+
+  const retry = view.api.loadAsset('userWorkspace');
+  await Promise.resolve();
+  assert.equal(view.document.resources.length, 3);
+  assert.equal(view.document.resources[2].src, '/user-workspace.js');
+  view.window.SubHubUserWorkspace = { bind() {}, load() {} };
+  view.document.resources[2].onload();
+  assert.equal(await retry, true);
+});
+
+test('a late user-workspace script event cannot disarm an active retry', async () => {
+  const timers = [];
+  const view = fixture({ manualResourceLoading: true,
+    setTimeout(callback, delay) { timers.push({ callback, delay }); return timers.length; }, clearTimeout() {} });
+  const first = view.api.loadAsset('userWorkspace');
+  view.document.resources[0].onload();
+  await Promise.resolve();
+  const staleScript = view.document.resources[1];
+  timers[1].callback();
+  assert.equal(await first, false);
+
+  const retry = view.api.loadAsset('userWorkspace');
+  await Promise.resolve();
+  view.window.SubHubUserWorkspace = { bind() {}, load() {} };
+  staleScript.onload();
+  timers[2].callback();
+  assert.equal(await Promise.race([retry.then(() => true, () => true),
+    new Promise(resolve => globalThis.setTimeout(() => resolve(false), 0))]), true,
+    'the stale script event must not disarm the active retry timeout');
+  assert.equal(await retry, false);
+
+  const finalRetry = view.api.loadAsset('userWorkspace');
+  await Promise.resolve();
+  assert.equal(view.document.resources[3].src, '/user-workspace.js');
+  view.document.resources[3].onload();
+  assert.equal(await finalRetry, true);
 });
 
 test('failed node-view loading offers an accessible in-place retry without leaving the node page', async () => {

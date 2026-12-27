@@ -21,7 +21,7 @@ function harness() {
   const elements = new Map<string, any>();
   const remoteIds = ['importTabUrl', 'subUrl', 'subName', 'btnImportSub', 'setAutoSync',
     'clashApiUrl', 'clashApiSecret', 'clashSyncMin', 'btnSaveClash', 'btnSyncClash'];
-  for (const id of [...remoteIds, 'importTabPaste', 'importPolicyNotice', 'settingsPolicyNotice',
+  for (const id of [...remoteIds, 'btnRefreshSubs', 'importTabPaste', 'importPolicyNotice', 'settingsPolicyNotice',
     'clashStatusChip', 'clashSyncResult', 'btnImportPaste', 'pasteBox', 'previewMask']) {
     const attrs = new Map<string, string>();
     if (remoteIds.includes(id)) attrs.set('data-remote-http', '');
@@ -41,6 +41,7 @@ function harness() {
   const modes: string[] = [];
   const context: any = {
     state, authEpoch: 0, subActionBusy: false, subLoadRequest: 0, subPendingRequest: null,
+    buttonFeedback: button => button._subhubFeedback || (button._subhubFeedback = { busy: false }),
     isAdmin: () => state.me.authenticated && state.me.role === 'admin',
     $: (selector: string) => elements.get(selector),
     $$: (selector: string) => selector === '[data-remote-http]'
