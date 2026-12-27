@@ -1,17 +1,18 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open, rename, unlink, lstat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { lstat, mkdir, open, readdir, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import '../static/node-quality.js';
 
 export const WEBHOOK_QUEUE_LIMITS = Object.freeze({ entries: 64, bytes: 262144, attempts: 5, ageMs: 86400000, batch: 4,
   dedupeMs: 30000, cooldownMs: 900000, escalationWindowMs: 3600000, escalationThreshold: 3 });
 const digest = value => createHash('sha256').update(value).digest('hex');
+export const HEALTH_NOTIFICATION_CODES = Object.freeze(['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH',
+  'HEALTH_SUCCESS_RATE_DECLINING', 'HEALTH_SUCCESS_RATE_RECOVERED', 'HEALTH_LATENCY_RECOVERED']);
 const codes = new Set(['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'NODE_ALIVE_BELOW_50_PERCENT',
   'APPLICATION_BUDGET_ABOVE_80_PERCENT', 'BACKUP_MISSING_OR_OLDER_THAN_48_HOURS', 'BACKUP_LAST_ATTEMPT_FAILED',
   'DISTRIBUTION_RATE_LIMIT_BURST', 'DISTRIBUTION_INVALID_ACCESS_BURST', 'METRICS_UNAVAILABLE',
-  'SUBSCRIPTION_SYNC_STALE', 'SYNC_STATUS_UNAVAILABLE', 'HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH',
-  'HEALTH_SUCCESS_RATE_DECLINING', 'HEALTH_RULES_UNAVAILABLE']);
+  'SUBSCRIPTION_SYNC_STALE', 'SYNC_STATUS_UNAVAILABLE', ...HEALTH_NOTIFICATION_CODES, 'HEALTH_RULES_UNAVAILABLE']);
 const criticalCodes = new Set(['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED', 'BACKUP_LAST_ATTEMPT_FAILED']);
 
 export function queuedReport(report) {
@@ -110,41 +111,65 @@ async function saveQueue(path, queue) {
   } finally { await file?.close(); await unlink(temporary).catch(() => {}); }
 }
 
+async function releaseLock(path, marker) {
+  await unlink(join(path, marker));
+  try { await rmdir(path); }
+  catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
+}
+
+async function reclaimLock(path) {
+  const stat = await lstat(path);
+  let marker, owner;
+  if (stat.isDirectory()) {
+    const entries = await readdir(path, { withFileTypes: true });
+    if (!entries.length) return rmdir(path);
+    if (entries.length !== 1 || !entries[0].isFile()) throw new Error('QUEUE_BUSY');
+    marker = entries[0].name;
+    owner = /^(\d+)-[a-f0-9-]{36}$/.exec(marker)?.[1];
+  } else if (stat.isFile() && stat.size <= 16) {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { owner = await file.readFile('utf8'); }
+    finally { await file.close(); }
+  }
+  if (!/^[1-9]\d*$/.test(owner) || !Number.isSafeInteger(Number(owner))) throw new Error('QUEUE_BUSY');
+  try { process.kill(Number(owner), 0); throw new Error('QUEUE_BUSY'); }
+  catch (error) { if (error.code !== 'ESRCH') throw error; }
+  if (marker) await releaseLock(path, marker);
+  else await unlink(path);
+}
+
 async function lockQueue(path) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const file = await open(path, 'wx', 0o600);
-      await file.writeFile(String(process.pid));
-      await file.close();
-      return;
-    } catch (error) {
-      if (error.code !== 'EEXIST' || attempt) throw error;
-      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-      let owner;
-      try {
-        if ((await file.stat()).size > 16) throw new Error('QUEUE_BUSY');
-        owner = Number(await file.readFile('utf8'));
-      } finally { await file.close(); }
-      if (!Number.isSafeInteger(owner) || owner < 1) throw new Error('QUEUE_BUSY');
-      try { process.kill(owner, 0); throw new Error('QUEUE_BUSY'); }
-      catch (failure) { if (failure.code !== 'ESRCH') throw failure; }
-      await unlink(path);
+  const marker = `${process.pid}-${randomUUID()}`;
+  const temporary = `${path}.${marker}.tmp`;
+  await mkdir(temporary, { mode: 0o700 });
+  try {
+    await writeFile(join(temporary, marker), '', { flag: 'wx', mode: 0o600 });
+    try { await rename(temporary, path); }
+    catch (error) {
+      if (!['ENOTEMPTY', 'EEXIST', 'ENOTDIR', 'EPERM'].includes(error.code)) throw error;
+      await reclaimLock(path);
+      await rename(temporary, path);
     }
+    return marker;
+  } catch (error) {
+    await unlink(join(temporary, marker)).catch(() => {});
+    await rmdir(temporary).catch(() => {});
+    throw error;
   }
 }
 
 export async function deliverQueuedWebhook(report, options = {}) {
   if (options.enabled !== 'true') return 'disabled';
-  let locked = false;
   const path = typeof options.path === 'string' && isAbsolute(options.path) ? options.path : null;
   if (!path) return 'failed';
   const lock = path + '.lock';
+  let marker;
   try {
     const target = new URL(options.url);
     if (target.protocol !== 'https:' || target.username || target.password || target.hash) throw new Error('INVALID_TARGET');
     const now = options.now ?? Date.now();
     if (!Number.isSafeInteger(now) || now < 0) throw new Error('INVALID_TIME');
-    await lockQueue(lock); locked = true;
+    marker = await lockQueue(lock);
     const stat = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
     if (stat && (!stat.isFile() || stat.isSymbolicLink())) throw new Error('INVALID_QUEUE');
     const queue = await readQueue(path), targetId = digest(target.href);
@@ -189,5 +214,10 @@ export async function deliverQueuedWebhook(report, options = {}) {
     return exhausted || queue.entries.some(entry => entry.attempts >= WEBHOOK_QUEUE_LIMITS.attempts) ? 'failed' :
       queue.entries.length ? 'queued' : sentCount || summary ? 'sent' : 'suppressed';
   } catch { return 'failed'; }
-  finally { if (locked) await unlink(lock).catch(() => {}); }
+  finally {
+    if (marker) {
+      try { await releaseLock(lock, marker); }
+      catch { return 'failed'; }
+    }
+  }
 }

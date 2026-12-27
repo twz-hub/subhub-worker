@@ -98,6 +98,24 @@ test('unknown health, expired auth, invalid usage and stale backups become bound
   assert.ok(report.alerts.includes('BACKUP_MISSING_OR_OLDER_THAN_48_HOURS'));
 });
 
+test('damaged recovery points cannot make stale backups look fresh and retained totals survive paging', async () => {
+  const fresh = new Date().toISOString(), old = new Date(Date.now() - 49 * 3600000).toISOString();
+  const monitor = backups => runMonitor({ url, cookie: privateValue,
+    fetch: fixture({ '/api/backups': { ok: true, backups, retained: 21 } }).fetch });
+  const damaged = { mtime: fresh, state: 'damaged', integrity: 'invalid', failure: { code: privateValue } };
+  const stale = await monitor([damaged, { mtime: old, state: 'ready' }]);
+  assert.equal(stale.healthy, false);
+  assert.ok(stale.alerts.includes('BACKUP_MISSING_OR_OLDER_THAN_48_HOURS'));
+  assert.deepEqual(stale.metrics.backups, { count: 21, latestAt: old, stale: true, lastFailure: null });
+  assert.equal(JSON.stringify(stale).includes(privateValue), false);
+  const missing = await monitor([damaged]);
+  assert.equal(missing.metrics.backups.latestAt, null);
+  assert.equal(missing.metrics.backups.stale, true);
+  const review = await monitor([{ mtime: fresh, state: 'review', integrity: 'legacy-size' }]);
+  assert.equal(review.healthy, true);
+  assert.equal(review.metrics.backups.latestAt, fresh);
+});
+
 test('zero tested nodes have an unknown alive rate and quota thresholds trigger an alert', async () => {
   const view = fixture({ '/api/summary': { ok: true, total: 5, alive: 0, dead: 0,
     runtime: { cloud: { usage: { scope: 'this_application_observed_d1', rows_read: 100, rows_written: 36000,
@@ -157,6 +175,23 @@ test('sync status alerts only scheduled work stale over 48 hours and leaves unkn
   assert.equal(stale.sync.staleSources, 2);
   assert.ok(stale.alerts.includes('SUBSCRIPTION_SYNC_STALE'));
   assert.doesNotMatch(JSON.stringify(stale), /SENTINEL_PRIVATE/);
+});
+
+test('sync monitoring rejects future evidence and impossible success counts but allows future schedules', async () => {
+  const future = new Date(Date.now() + 86400000).toISOString();
+  const source = { lastSyncAt: null, lastContentChangedAt: null, lastAttemptAt: null, lastHashHit: 0,
+    attempts: 1, successes: 0, hashHitRate: null, observedSince: new Date().toISOString(), lastHashHitAt: null,
+    lastError: null, nextSyncAt: future, scheduleReason: 'scheduled', observationAvailable: true };
+  const monitor = patch => runMonitor({ url, cookie: privateValue,
+    fetch: fixture({ '/api/subs/status': { ok: true, sources: [{ ...source, ...patch }] } }).fetch });
+  assert.equal((await monitor({})).healthy, true);
+  for (const patch of [{ lastSyncAt: future }, { observedSince: future }, { successes: 2 }]) {
+    const report = await monitor(patch);
+    assert.equal(report.healthy, false);
+    assert.deepEqual(report.alerts, ['SYNC_STATUS_UNAVAILABLE']);
+    assert.equal(report.metrics.status, 'ok');
+    assert.equal(report.sync.status, 'unavailable');
+  }
 });
 
 test('sync hash-hit notices require ten successes and never make the monitor unhealthy', async () => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fetchSubscription } from '../src/fetch.ts';
+import { PublicError } from '../src/util.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 const environment = { REMOTE_HTTP_ENABLED: 'true', EGRESS: syntheticEgress };
@@ -107,6 +108,18 @@ test('private redirect destinations are rejected before the redirected request',
     () => new Response(null, { status: 302, headers: { Location: 'http://127.0.0.1/admin' } }),
     async calls => {
       await assert.rejects(fetchSubscription(environment, 'https://subscription.example.test/feed'), /公网 HTTP\/HTTPS 地址/);
+      assert.equal(calls.length, 1);
+    },
+  );
+});
+
+test('malformed redirect locations become upstream errors without a second request', async () => {
+  await withMockFetch(
+    (_hostname, type) => publicAnswer(type),
+    () => new Response(null, { status: 302, headers: { Location: 'http://[' } }),
+    async calls => {
+      await assert.rejects(fetchSubscription(environment, 'https://subscription.example.test/feed'),
+        error => error instanceof PublicError && error.message === '远程服务重定向地址无效');
       assert.equal(calls.length, 1);
     },
   );

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, writeFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { deliverQueuedWebhook, queuedReport } from '../scripts/webhook-retry-queue.mjs';
 import { main } from '../scripts/scheduled-monitor.mjs';
@@ -61,6 +61,21 @@ test('persistent retries back off across restarts with stable key and sanitized 
     assert.equal(calls.length, 2);
     assert.equal(calls[0].delivery.idempotencyKey, calls[1].delivery.idempotencyKey);
     assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).entries, []);
+  });
+});
+
+test('health recovery codes survive queue sanitization and a durable retry', async () => {
+  await fixture(async path => {
+    const recoveries = ['HEALTH_LATENCY_RECOVERED', 'HEALTH_SUCCESS_RATE_RECOVERED'];
+    const recovery = { ...report, alerts: [...recoveries, 'UNKNOWN_EVENT'] };
+    const options = { enabled: 'true', url: 'https://hooks.invalid/', path, now };
+    assert.equal(await deliverQueuedWebhook(recovery, { ...options, send: async () => 'failed' }), 'queued');
+    const [pending] = JSON.parse(await readFile(path, 'utf8')).entries;
+    assert.deepEqual(pending.report.alerts, recoveries);
+    const sent = [];
+    assert.equal(await deliverQueuedWebhook(recovery, { ...options, now: pending.nextAt,
+      send: async payload => { sent.push(payload.alerts); return 'sent'; } }), 'sent');
+    assert.deepEqual(sent, [recoveries]);
   });
 });
 
@@ -232,6 +247,83 @@ test('concurrent monitor processes share an exclusive queue lock', async () => {
     assert.equal(concurrentAttempts, 0);
     release();
     assert.equal(await pending, 'sent');
+  });
+});
+
+test('legacy queue locks recover dead owners but reject live and malformed owners', async () => {
+  await fixture(async path => {
+    const lock = path + '.lock';
+    let sends = 0;
+    const options = { enabled: 'true', url: 'https://hooks.invalid/', path, now,
+      send: async () => { sends++; return 'sent'; } };
+    for (const owner of [String(process.pid), '', 'malformed']) {
+      await writeFile(lock, owner, { mode: 0o600 });
+      assert.equal(await deliverQueuedWebhook(report, options), 'failed');
+      assert.equal(await readFile(lock, 'utf8'), owner);
+    }
+    assert.equal(sends, 0);
+    await writeFile(lock, '2000000000', { mode: 0o600 });
+    assert.equal(await deliverQueuedWebhook(report, options), 'sent');
+    assert.equal(sends, 1);
+    await assert.rejects(stat(lock), { code: 'ENOENT' });
+  });
+});
+
+test('an interrupted queue release leaves a recoverable empty directory, not a reusable malformed lock', async () => {
+  await fixture(async path => {
+    const lock = path + '.lock';
+    let sends = 0;
+    const options = { enabled: 'true', url: 'https://hooks.invalid/', path, now,
+      send: async () => { sends++; return 'sent'; } };
+    await mkdir(lock);
+    assert.equal(await deliverQueuedWebhook(report, options), 'sent');
+    await mkdir(lock);
+    await writeFile(join(lock, 'unknown'), '');
+    assert.equal(await deliverQueuedWebhook({ ...report, alerts: ['METRICS_UNAVAILABLE'] }, options), 'failed');
+    assert.equal(sends, 1);
+    assert.deepEqual(await readdir(lock), ['unknown']);
+  });
+});
+
+test('queue cleanup reports lost ownership and preserves a replacement lock', async () => {
+  await fixture(async path => {
+    const lock = path + '.lock', replacement = `${process.pid}-${randomUUID()}`;
+    const result = await deliverQueuedWebhook(report, { enabled: 'true', url: 'https://hooks.invalid/', path, now,
+      send: async () => {
+        await rename(lock, lock + '.old');
+        await mkdir(lock);
+        await writeFile(join(lock, replacement), '');
+        return 'sent';
+      } });
+    assert.equal(result, 'failed');
+    assert.deepEqual(await readdir(lock), [replacement]);
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).entries, []);
+  });
+});
+
+test('concurrent stale-lock reclaimers never enter the queue sender together', { timeout: 5000 }, async () => {
+  await fixture(async path => {
+    const lock = path + '.lock';
+    await mkdir(lock);
+    await writeFile(join(lock, `2000000000-${randomUUID()}`), '');
+    let release;
+    const paused = new Promise(resolve => { release = resolve; });
+    let sends = 0;
+    const options = { enabled: 'true', url: 'https://hooks.invalid/', path, now,
+      send: async () => {
+        if (++sends === 1) await paused;
+        return 'sent';
+      } };
+    const first = deliverQueuedWebhook(report, options);
+    const second = deliverQueuedWebhook({ ...report, alerts: ['METRICS_UNAVAILABLE'],
+      checkedAt: new Date(now + 1).toISOString() }, options);
+    const earliest = await Promise.race([first, second]);
+    release();
+    const results = await Promise.all([first, second]);
+    assert.equal(earliest, 'failed');
+    assert.equal(sends, 1);
+    assert.deepEqual(results.sort(), ['failed', 'sent']);
+    await assert.rejects(stat(lock), { code: 'ENOENT' });
   });
 });
 
