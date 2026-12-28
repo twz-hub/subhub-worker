@@ -9,7 +9,7 @@
   let density = 'comfortable';
   let motion = 'system';
   let layout = 'auto';
-  let persisted = true;
+  const persistenceFailures = new Set();
   let root = null;
   let themeControl = null;
   let densityControl = null;
@@ -22,6 +22,7 @@
   let pendingImport = null;
   let transferRevision = 0;
   let status = null;
+  let applying = false;
   let dependencies = {};
   const layoutProfiles = Object.freeze({
     auto: { maxWidth: '', nav: 'expanded', columns: 'auto' },
@@ -29,12 +30,11 @@
     focus: { maxWidth: '72rem', nav: 'compact', columns: 'single' },
   });
   let layoutControl = null;
-  let layoutStatus = null;
   const languages = ['zh-CN', 'en'];
-  const languageApi = () => globalThis.SubHubI18n || window.SubHubI18n;
-  const language = () => languages.includes(languageApi()?.getLang?.()) ? languageApi().getLang() : 'zh-CN';
+  const defaults = { theme: 'dark', density: 'comfortable', language: 'zh-CN', motion: 'system' };
+  const language = () => window.SubHubI18n?.getLang?.() === 'en' ? 'en' : 'zh-CN';
   const media = query => {
-    try { return typeof window.matchMedia === 'function' ? window.matchMedia(query) : null; }
+    try { return window.matchMedia?.(query); }
     catch { return null; }
   };
   const darkQuery = media('(prefers-color-scheme: dark)');
@@ -80,20 +80,16 @@
   function applyImport() {
     const value = normalize(pendingImport);
     if (!value) return false;
-    if (typeof languageApi()?.setLang !== 'function') {
+    if (typeof window.SubHubI18n?.setLang !== 'function') {
       if (transferStatus) transferStatus.textContent = '语言工具尚未就绪，请刷新面板后重新预览；偏好尚未应用。';
       return false;
     }
     const initiator = applyButton, mountedRoot = root, wasFocused = !!initiator && document.activeElement === initiator;
-    setTheme(value.preferences.theme);
-    setDensity(value.preferences.density);
-    setMotion(value.preferences.motion);
-    languageApi().setLang(value.preferences.language);
+    applyPreferences(value.preferences);
     pendingImport = null;
     transferRevision++;
     const restoreFocus = wasFocused && applyButton === initiator && root === mountedRoot && document.activeElement === initiator;
     if (applyButton) applyButton.disabled = true;
-    render();
     if (transferStatus) transferStatus.textContent = '已应用本地偏好。语言与外观的保存状态请查看对应提示；未修改云端设置。';
     if (restoreFocus && applyButton === initiator && root === mountedRoot && !document.hidden && document.visibilityState !== 'hidden' && [initiator, document.body].includes(document.activeElement)) {
       const target = [transferPreview, transferInput].find(candidate => candidate?.isConnected && mountedRoot?.contains?.(candidate) && !candidate.disabled && !candidate.closest?.('[hidden], [inert]') && candidate.getClientRects?.().length);
@@ -124,19 +120,42 @@
     }
   }
 
-  function read(key, fallback, allowed) {
-    try {
-      const value = localStorage.getItem(key);
-      return allowed.includes(value) ? value : fallback;
-    } catch { persisted = false; return fallback; }
+  function loadPreferences(changedKey = null) {
+    function read(key, current, allowed) {
+      if (changedKey !== null && changedKey !== key && persistenceFailures.has(key)) return current;
+      try {
+        const value = localStorage.getItem(key);
+        persistenceFailures.delete(key);
+        return allowed.includes(value) ? value : allowed[0];
+      } catch { persistenceFailures.add(key); return current; }
+    }
+    theme = read(themeKey, theme, ['dark', 'light', 'system']);
+    density = read(densityKey, density, ['comfortable', 'compact']);
+    motion = read(motionKey, motion, ['system', 'reduce']);
+    layout = read(layoutKey, layout, ['auto', 'wide', 'focus']);
   }
 
   function save(key, value) {
-    try { localStorage.setItem(key, value); persisted = true; }
-    catch { persisted = false; }
+    try { localStorage.setItem(key, value); persistenceFailures.delete(key); }
+    catch { persistenceFailures.add(key); }
   }
 
-  function render() {
+  function applyPreferences(values, reset) {
+    applying = true;
+    try {
+      setTheme(values.theme);
+      setDensity(values.density);
+      setMotion(values.motion);
+      if (reset) setLayout('auto');
+      window.SubHubI18n?.setLang?.(values.language);
+    } finally {
+      applying = false;
+      render(reset);
+    }
+  }
+
+  function render(reset) {
+    if (applying) return;
     const resolvedTheme = effectiveTheme();
     document.body.classList.toggle('light', resolvedTheme === 'light');
     document.body.dataset.density = density;
@@ -157,10 +176,12 @@
     if (languageControl) languageControl.value = language();
     if (motionControl) motionControl.value = motion;
     if (layoutControl) layoutControl.value = layout;
-    if (layoutStatus) layoutStatus.textContent = '布局模式：' + ({ auto: '自适应', wide: '宽屏', focus: '专注' }[layout] || '自适应') + '。仅保存在当前浏览器。';
-    if (status) status.textContent = persisted
-      ? '外观偏好保存在当前浏览器，对所有页面生效。' + (theme === 'system' ? ' 主题跟随系统，当前为' + (resolvedTheme === 'light' ? '浅色。' : '深色。') : '')
-      : '当前浏览器无法保存偏好；本次页面内仍可使用，刷新后可能恢复默认。';
+    if (!status) return;
+    const unsaved = [persistenceFailures.size && '外观', window.SubHubI18n?.isPersisted?.() === false && '语言'].filter(Boolean);
+    status.textContent = unsaved.length
+      ? '当前浏览器无法保存' + unsaved.join('和') + '偏好；本次页面内仍可使用，刷新后可能恢复原设置。'
+      : reset === true ? '已恢复本浏览器默认外观偏好。'
+      : '外观偏好保存在当前浏览器，对所有页面生效。' + (theme === 'system' ? ' 主题跟随系统，当前为' + (resolvedTheme === 'light' ? '浅色。' : '深色。') : '');
   }
 
   function setTheme(value) {
@@ -198,10 +219,7 @@
   }
 
   function resetPreferences() {
-    setTheme('dark'); setDensity('comfortable'); setMotion('system'); setLayout('auto');
-    try { languageApi()?.setLang?.('zh-CN'); } catch {}
-    render();
-    if (status) status.textContent = '已恢复本浏览器默认外观偏好。';
+    applyPreferences(defaults, true);
     return true;
   }
 
@@ -237,16 +255,14 @@
     themeControl = control('主题', [['dark', '深色'], ['light', '浅色'], ['system', '跟随系统']], setTheme);
     densityControl = control('节点列表密度', [['comfortable', '舒适'], ['compact', '紧凑']], setDensity);
     languageControl = control('界面语言', [['zh-CN', '简体中文'], ['en', 'English']], value => {
-      if (languages.includes(value)) languageApi()?.setLang?.(value);
-      render();
+      if (languages.includes(value)) window.SubHubI18n?.setLang?.(value);
+      else render();
     });
     motionControl = control('动态效果', [['system', '跟随系统'], ['reduce', '始终减少动态效果']], setMotion);
     layoutControl = control('布局模式', [['auto', '自适应'], ['wide', '宽屏'], ['focus', '专注']], setLayout);
     status = document.createElement('p');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
-    layoutStatus = document.createElement('p'); layoutStatus.setAttribute('role', 'status'); layoutStatus.setAttribute('aria-live', 'polite');
-    status.appendChild(layoutStatus);
     root.append(fields, status);
     const tools = document.createElement('div');
     tools.className = 'panel-preferences-transfer';
@@ -270,7 +286,7 @@
     applyButton = action('确认应用预览', applyImport); applyButton.disabled = true;
     action('导出偏好 JSON', exportSettings);
     action('复制偏好 JSON', copySettings);
-    action('预览恢复默认', () => previewImport(JSON.stringify({ version: 2, preferences: { theme: 'dark', density: 'comfortable', language: 'zh-CN', motion: 'system' } })));
+    action('预览恢复默认', () => previewImport(JSON.stringify({ version: 2, preferences: defaults })));
     action('立即恢复默认', resetPreferences);
     transferStatus = document.createElement('p'); transferStatus.setAttribute('role', 'status'); transferStatus.setAttribute('aria-live', 'polite');
     transferPreview = document.createElement('pre'); transferPreview.tabIndex = -1; transferPreview.setAttribute('aria-label', '偏好导入或导出 JSON 预览');
@@ -281,29 +297,17 @@
     return root;
   }
 
-  theme = read(themeKey, 'dark', ['dark', 'light', 'system']);
-  density = read(densityKey, 'comfortable', ['comfortable', 'compact']);
-  motion = read(motionKey, 'system', ['system', 'reduce']);
-  layout = read(layoutKey, 'auto', ['auto', 'wide', 'focus']);
+  loadPreferences();
   for (const query of [darkQuery, motionQuery]) {
     if (typeof query?.addEventListener === 'function') query.addEventListener('change', render);
     else if (typeof query?.addListener === 'function') query.addListener(render);
   }
-  window.addEventListener('storage', event => {
-    if (event.key !== null && ![themeKey, densityKey, motionKey, layoutKey].includes(event.key)) return;
-    const themeFallback = event.key === null ? 'dark' : theme;
-    const densityFallback = event.key === null ? 'comfortable' : density;
-    theme = read(themeKey, themeFallback, ['dark', 'light', 'system']);
-    density = read(densityKey, densityFallback, ['comfortable', 'compact']);
-    motion = read(motionKey, event.key === null ? 'system' : motion, ['system', 'reduce']);
-    layout = read(layoutKey, event.key === null ? 'auto' : layout, ['auto', 'wide', 'focus']);
+  window.addEventListener('storage', ({ key, storageArea }) => {
+    if (key !== null && ![themeKey, densityKey, motionKey, layoutKey].includes(key)) return;
+    if (storageArea !== localStorage) return;
+    loadPreferences(key);
+    if (key === null && window.SubHubI18n?.isPersisted) return;
     render();
-  });
-  window.addEventListener('keydown', event => {
-    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'l') return;
-    if (event.target?.matches?.('input,textarea,select,[contenteditable="true"]')) return;
-    event.preventDefault(); cycleLayout();
-    if (status) status.textContent = '已切换布局模式；可在偏好中心查看当前值。';
   });
   window.SubHubPanelPreferences = Object.freeze({
     bind(value) { dependencies = value || {}; render(); },

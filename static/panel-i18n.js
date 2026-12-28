@@ -66,8 +66,11 @@
   };
 
   function read() {
-    try { const value = localStorage.getItem('subhub_lang'); return Object.hasOwn(dict, value) ? value : 'zh-CN'; }
-    catch { persisted = false; return language; }
+    try {
+      const value = localStorage.getItem('subhub_lang');
+      persisted = true;
+      return Object.hasOwn(dict, value) ? value : 'zh-CN';
+    } catch { persisted = false; return language; }
   }
 
   function t(key, parameters = {}, fallback) {
@@ -132,11 +135,12 @@
 
   language = read();
   window.addEventListener('storage', event => {
-    if (event.key !== null && event.key !== 'subhub_lang') return;
+    if (event.storageArea !== localStorage || event.key !== null && event.key !== 'subhub_lang') return;
     language = read(); render(); dependencies.onChange?.(language);
   });
   window.SubHubI18n = Object.freeze({
     bind(value) { dependencies = value || {}; render(); }, getLang: () => language, setLang,
+    isPersisted: () => persisted,
     toggleLang: () => setLang(language === 'zh-CN' ? 'en' : 'zh-CN'), t, apply, mount, dict,
     business: value => window.SubHubBusinessCopy?.text(value, language) ?? value,
     translateQuality: result => window.SubHubBusinessCopy?.translateQuality(result, language) ?? result,
