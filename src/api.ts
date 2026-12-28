@@ -3532,8 +3532,7 @@ const routes: Record<string, Handler> = {
       const template = ctx.env.CLOUD?.exportTemplate?.(), groups = ctx.env.CLOUD?.smartGroups?.();
       const select = (format: SubscriptionTarget) => {
         const nodes = selectExportNodes(inventory, format, settings, template, groups);
-        const excluded = inventory.length - nodes.filter(node => node.detail?.server && node.detail.port).length;
-        return { nodes, excluded };
+        return { nodes, excluded: inventory.length - nodes.length };
       };
       const structured = (format: 'clash' | 'singbox') => {
         try {
@@ -3558,7 +3557,7 @@ const routes: Record<string, Handler> = {
           groups: singbox.config.outbounds.filter(group => ['selector', 'urltest'].includes(group.type))
             .map(group => ({ name: group.tag, type: group.type, count: group.outbounds.length })) },
         base64: { target: 'base64', info: { ...common, excluded_count: base64.excluded,
-          proxy_count: links.proxy_count, group_count: 0, countries: [] }, groups: [] },
+          proxy_count: links.proxy_count, skipped: links.skipped, group_count: 0, countries: [] }, groups: [] },
       };
     };
     // Cache all formats together so switching clients shares one inventory read.

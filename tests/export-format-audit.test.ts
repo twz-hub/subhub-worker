@@ -109,6 +109,19 @@ test('rendered links formats preserve skipped metadata for unsupported nodes', (
   }
 });
 
+for (const format of ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const) {
+  test(`${format} counts malformed candidates once without counting disabled or excluded dead nodes`, () => {
+    const detail = { ...endpoint, type: 'trojan', password: 'test-password' };
+    const nodes = [asNode(detail), asNode({ ...detail, server: '' }),
+      { ...asNode(detail), disabled: true }, { ...asNode(detail), status: 'dead' as const }];
+    for (const excludeDead of [true, false]) {
+      const { info } = renderExport(nodes, format, { exclude_dead_in_sub: excludeDead, clash_dns: false });
+      assert.equal(info.proxy_count, excludeDead ? 1 : 2);
+      assert.equal(info.skipped, 1);
+    }
+  });
+}
+
 test('sing-box mappings preserve TLS, Reality, transport, credentials and supported protocol parameters', () => {
   const detail = { ...endpoint, type: 'vless', uuid, tls: true, flow: 'xtls-rprx-vision', servername: 'tls.example.invalid',
     alpn: ['h2'], 'client-fingerprint': 'chrome', 'skip-cert-verify': true,

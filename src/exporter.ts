@@ -118,10 +118,11 @@ export function collect(nodes: NodeRecord[], excludeDead = false, skipInvalidTls
   const used = new Set([MAIN, AUTO, FALLBACK, 'DIRECT', 'REJECT', 'GLOBAL']);
   const groups = new Map<string, string[]>();
   const labels = new Map<string, string>();
-  let membershipCount = 0;
+  let membershipCount = 0, eligible = 0;
   const entries: Array<{ proxy: Record<string, any>; node: NodeRecord }> = [];
   for (const node of [...nodes].sort((a, b) => Number(b.pinned) - Number(a.pinned))) {
     if (node.disabled || (excludeDead && node.status === 'dead')) continue;
+    eligible++;
     const port = normalizeExportPort(node.detail?.port);
     const server = normalizeSubscriptionServer(node.detail?.server);
     if (!server || port === null || !validRequiredFields(node.detail) ||
@@ -159,12 +160,12 @@ export function collect(nodes: NodeRecord[], excludeDead = false, skipInvalidTls
   const rank = (key: string) => key.startsWith('G|') ? -4 : key.startsWith('S|') ? -3 : key.startsWith('B|') ? -2 :
     key.startsWith('L|') ? -1 : regionOrder.includes(key) ? regionOrder.indexOf(key) : 99;
   const keys = [...groups.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-  return { entries, groups, keys, used, labels };
+  return { entries, groups, keys, used, labels, skipped: eligible - entries.length };
 }
 
 export function buildConfig(nodes: NodeRecord[], excludeDead = false, enableDNS = false,
   options: { skipInvalidTls?: boolean } = {}) {
-  const { entries, groups: byGroup, keys, used, labels } = collect(nodes, excludeDead, options.skipInvalidTls);
+  const { entries, groups: byGroup, keys, used, labels, skipped } = collect(nodes, excludeDead, options.skipInvalidTls);
   const proxies = entries.map(e => e.proxy), names = proxies.map(p => p.name);
   const groups: any[] = [], autoNames: string[] = [], selectNames: string[] = [];
   const groupNames = new Map<string, string>();
@@ -193,7 +194,7 @@ export function buildConfig(nodes: NodeRecord[], excludeDead = false, enableDNS 
     'fake-ip-filter': ['*.lan', '*.local', '+.stun.*.*'], 'default-nameserver': ['223.5.5.5', '119.29.29.29'],
     nameserver: ['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query'],
   };
-  return { config, info: { proxy_count: proxies.length, group_count: allGroups.length,
+  return { config, info: { proxy_count: proxies.length, skipped, group_count: allGroups.length,
     countries: keys.map(key => ({ key, label: groupNames.get(key)!, count: byGroup.get(key)!.length })) } };
 }
 export const configYAML = (config: any) => stringify(config, { lineWidth: 0, aliasDuplicateObjects: false });

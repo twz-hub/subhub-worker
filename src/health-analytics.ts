@@ -249,20 +249,23 @@ export function buildProbeAggregates(rows: AnalyticsRow[], days = 14, group: Pro
 }
 
 export async function healthAnalytics(env: Env, days: number) {
+  const nowMs = Date.now();
   const load = async () => {
     const rows = (await env.DB.prepare(`SELECT id,name,country,status,latency_ms,fail_reason,last_check,history,disabled,fail_streak
       FROM nodes ORDER BY created,id LIMIT 5000`).all()).results as AnalyticsRow[];
-    return buildHealthAnalytics(rows, days);
+    return buildHealthAnalytics(rows, days, nowMs);
   };
-  return env.CLOUD ? env.CLOUD.memo('health-analytics-' + Math.min(30, Math.max(1, Math.floor(days))), 300_000, load) : load();
+  const period = Math.min(30, Math.max(1, Math.floor(days)));
+  return env.CLOUD ? env.CLOUD.memo(`health-analytics-${period}-${BEIJING_DAY.format(nowMs)}`, 300_000, load) : load();
 }
 
 export async function probeAnalytics(env: Env, days: number, group: ProbeAggregateGroup) {
+  const nowMs = Date.now();
   const load = async () => {
     const rows = (await env.DB.prepare(`SELECT country,history FROM nodes ORDER BY created,id LIMIT 5000`).all()).results as AnalyticsRow[];
-    return buildProbeAggregates(rows, days, group);
+    return buildProbeAggregates(rows, days, group, nowMs);
   };
-  return env.CLOUD ? env.CLOUD.memo(`probe-analytics-${days}-${group}`, 60_000, load) : load();
+  return env.CLOUD ? env.CLOUD.memo(`probe-analytics-${days}-${group}-${BEIJING_DAY.format(nowMs)}`, 60_000, load) : load();
 }
 
 export const healthAnalyticsRoutes: Record<string, Handler> = {
