@@ -3540,7 +3540,7 @@ globalThis.SubHubSelfSecurity?.bind({
   openDialogFocus, closeDialogFocus, confirmModal,
   signedOut: () => showAuthMask(),
 });
-globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText });
+globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText, authorized: () => isAdmin() && !dialogFocusStack.length });
 globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
 globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes',
   onChange: () => globalThis.SubHubPanelShortcutsV2?.syncPreferences(), openDialogFocus, closeDialogFocus });

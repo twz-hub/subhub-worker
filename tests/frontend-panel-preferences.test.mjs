@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-preferences.js', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../static/panel-preferences.css', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 
 function fixture(values = new Map(), blocked = false, system = null) {
   const listeners = new Map();
@@ -42,7 +43,7 @@ function fixture(values = new Map(), blocked = false, system = null) {
   };
   runInNewContext(source, { window, document, localStorage });
   const api = window.SubHubPanelPreferences;
-  api.bind({ iconHTML: name => name });
+  api.bind({ iconHTML: name => name, authorized: () => true });
   const parent = makeElement(); body.appendChild(parent);
   const root = api.mount(parent);
   return { api, body, classes, buttons, root, parent, values, listeners, media, document, setLanguageHook: callback => { languageHook = callback; } };
@@ -111,6 +112,41 @@ test('reset and layout shortcut do not overwrite a failed storage warning', () =
   view.listeners.get('keydown')({ key: 'l', ctrlKey: true, preventDefault() {} });
   assert.equal(view.api.getLayout(), 'wide');
   assert.match(status.textContent, /无法保存/);
+});
+
+test('the layout shortcut only handles fresh admin keystrokes outside dialogs and editors', () => {
+  const view = fixture(), dialogFocusStack = [];
+  const binding = app.match(/^globalThis\.SubHubPanelPreferences\?\.bind\(.*\);$/m);
+  assert.ok(binding);
+  let admin = false, handled = 0;
+  runInNewContext(binding[0], {
+    SubHubPanelPreferences: view.api, iconHTML: name => name, copyText() {},
+    isAdmin: () => admin, dialogFocusStack, document: view.document,
+  });
+  const press = options => view.listeners.get('keydown')({ key: 'l', ctrlKey: true, preventDefault() { handled++; }, ...options });
+  for (const phase of ['checking', 'unauthenticated', 'unavailable', 'authenticated']) {
+    view.body.dataset.authState = phase;
+    press();
+    assert.equal(handled, 0, phase);
+    assert.equal(view.values.has('subhub_layout_mode'), false);
+  }
+  view.api.toggleTheme();
+  assert.equal(view.classes.has('light'), true);
+  admin = true;
+  dialogFocusStack.push({});
+  press();
+  dialogFocusStack.pop();
+  for (const event of [{ defaultPrevented: true }, { repeat: true }, { isComposing: true }, { keyCode: 229 },
+    { target: { closest: () => ({}) } }]) press(event);
+  assert.equal(handled, 0);
+  assert.equal(view.values.has('subhub_layout_mode'), false);
+  press();
+  assert.equal(handled, 1);
+  assert.equal(view.values.get('subhub_layout_mode'), 'wide');
+  admin = false;
+  press({ ctrlKey: false, metaKey: true });
+  assert.equal(handled, 1);
+  assert.equal(view.api.getLayout(), 'wide');
 });
 
 test('external preference changes update controls and invalid persisted values use safe defaults', () => {

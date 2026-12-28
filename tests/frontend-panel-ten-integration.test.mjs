@@ -44,6 +44,6 @@ test('health calendar, traffic snapshots and local settings backup stay deferred
 
 test('preferences centralize language without duplicating a visible language panel', () => {
   assert.match(html, /id="panelLanguageMount" hidden/);
-  assert.ok(app.includes('SubHubPanelPreferences?.bind({ iconHTML, copyText })'));
+  assert.ok(app.includes('SubHubPanelPreferences?.bind({ iconHTML, copyText, authorized:'));
   assert.ok(app.includes('SubHubPanelPreferences?.applyTheme()'));
 });
