@@ -75,6 +75,31 @@ test('package preview reports format-specific losses for the same enabled invent
   assert.equal(data.info.links_skipped, 2);
 });
 
+test('preview separates policy exclusions from skipped candidates for every target', async context => {
+  const db = new MemoryD1();
+  context.after(() => db.close());
+  db.excludeDead();
+  const detail = { type: 'trojan', server: 'test.example.invalid', port: 443, password: 'test-password' };
+  db.addNode('valid', detail);
+  db.addNode('disabled', detail, { disabled: 1 });
+  db.addNode('dead', detail, { status: 'dead' });
+  db.addNode('missing-server', { ...detail, server: '' }, { server: detail.server });
+  db.addNode('missing-port', { ...detail, port: 0 }, { port: detail.port });
+  db.addNode('clash-only', { ...detail, type: 'vless', uuid: 'test-uuid', network: 'httpupgrade' });
+  for (const target of ['clash', 'singbox', 'base64']) {
+    const url = new URL('https://test.example.invalid/api/preview');
+    url.searchParams.set('target', target);
+    const response = await apiRoutes['GET /api/preview']({ env: { DB: db } as unknown as Env,
+      url, request: new Request(url), data: {} } as Context);
+    const { info } = await response.json() as { info: Record<string, number> };
+    assert.equal(info.excluded_count, 2, target);
+    assert.equal(info.skipped, target === 'clash' ? 2 : 3, target);
+    assert.equal(info.singbox_skipped, 3, target);
+    assert.equal(info.links_skipped, 3, target);
+    assert.equal(info.proxy_count + info.skipped + info.excluded_count, 6, target);
+  }
+});
+
 test('client previews match downloaded groups and share one cached inventory snapshot', async t => {
   const db = new MemoryD1();
   t.after(() => db.close());
@@ -108,6 +133,7 @@ test('client previews match downloaded groups and share one cached inventory sna
   assert.equal(clash.info.proxy_count, 5);
   assert.equal(singbox.info.proxy_count, 4);
   assert.equal(base64.info.proxy_count, 4);
+  assert.equal(base64.info.skipped, 1);
   assert.equal(base64.info.group_count, 0);
   assert.deepEqual(base64.groups, []);
   assert.deepEqual(base64.info.countries, []);

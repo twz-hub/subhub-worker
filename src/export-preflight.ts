@@ -45,7 +45,7 @@ export function renderExport(nodes: NodeRecord[], format: ExportCompatibilityFor
   }
   if (format === 'links' || format === 'base64') {
     const links = exportLinks(nodes, excludeDead, format === 'base64', options.allowLossyLinks);
-    return { text: links.text, info: { proxy_count: links.proxy_count, group_count: 0 } };
+    return { text: links.text, info: { proxy_count: links.proxy_count, skipped: links.skipped, group_count: 0 } };
   }
   const built = buildConfig(nodes, excludeDead, settings.clash_dns,
     options.clashDownload ? { skipInvalidTls: true } : undefined);

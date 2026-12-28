@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildHealthAnalytics, buildProbeAggregates, healthAnalyticsRoutes } from '../src/health-analytics.ts';
+import { ApplicationCache } from '../src/cloud-runtime.ts';
+import { buildHealthAnalytics, buildProbeAggregates, healthAnalytics, healthAnalyticsRoutes, probeAnalytics } from '../src/health-analytics.ts';
 import type { Context, Env } from '../src/types';
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z');
@@ -218,6 +219,30 @@ test('probe aggregate route is admin-only, bounded and validates grouping parame
     assert.equal((await healthAnalyticsRoutes['GET /api/analytics/probes'](invalid)).status, 400);
   }
 });
+
+for (const report of ['health', 'probes']) {
+  test(`${report} cache reuses the same day but rolls the seven-day window at Beijing midnight`, async context => {
+    context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-31T15:59:59Z') });
+    const cache = new ApplicationCache();
+    let reads = 0;
+    const rows = [{ history: [{ t: '2026-12-25 23:59:59', ok: 1, ms: 20 }] }];
+    const env = { CLOUD: cache, DB: { prepare: () => ({ all: async () => {
+      reads++;
+      return { results: rows };
+    } }) } } as unknown as Env;
+    const sampleCount = async () => report === 'health'
+      ? (await healthAnalytics(env, 7)).trend.reduce((total, day) => total + day.checks, 0)
+      : (await probeAnalytics(env, 7, 'day')).scanned_probes;
+
+    assert.equal(await sampleCount(), 1);
+    context.mock.timers.tick(999);
+    assert.equal(await sampleCount(), 1);
+    assert.equal(reads, 1);
+    context.mock.timers.tick(1);
+    assert.equal(await sampleCount(), 0);
+    assert.equal(reads, 2);
+  });
+}
 
 test('quality and probe windows agree at Beijing midnight and exclude unmeasurable probes', () => {
   const rows = [{ history: [
