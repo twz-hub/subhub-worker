@@ -31,6 +31,22 @@ const types = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hys
 const MAX_IMPORT_NODES = 5000;
 const MAX_IMPORT_OUTBOUNDS = MAX_IMPORT_NODES * 2 + 100;
 const decode = (s: string) => decodeURIComponent(s);
+export function normalizeNodeName(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const wellFormed: string[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        wellFormed.push(value[index], value[++index]);
+      }
+    } else if (code < 0xdc00 || code > 0xdfff) {
+      wellFormed.push(value[index]);
+    }
+  }
+  return wellFormed.join('').slice(0, 256).replace(/[\uD800-\uDBFF]$/, '');
+}
 export function normalizeSubscriptionServer(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const raw = value;
@@ -254,8 +270,9 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   delete clean.name;
   if (clean.alpn != null) clean.alpn = (Array.isArray(clean.alpn) ? clean.alpn : clean.alpn.split(',')).filter(Boolean);
   if (JSON.stringify(clean).length > 65536) throw new PublicError('单节点配置过大');
-  const displayName = name.trim() ? name : `${type}-${server}:${port}`;
-  return { detail: clean, name: displayName.slice(0, 256).replace(/[\uD800-\uDBFF]$/, '') };
+  const safeName = normalizeNodeName(name);
+  const displayName = safeName.trim() ? safeName : `${type}-${server}:${port}`;
+  return { detail: clean, name: normalizeNodeName(displayName) };
 }
 export const normalizeNode = normalize;
 

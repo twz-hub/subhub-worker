@@ -56,15 +56,17 @@ export function validRequiredFields(detail: Record<string, any>, allowMissingCre
 
 export function validTlsAndTransportFields(detail: Record<string, any>): boolean {
   const textOrAbsent = (value: unknown) => value == null || typeof value === 'string';
+  const serverNameOrAbsent = (value: unknown) => value == null || value === '' || typeof value === 'string' &&
+    !value.includes(':') && !value.includes('%') && normalizeSubscriptionServer(value) === value;
   if (['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(detail.type) && detail.tls === false) return false;
-  if (!textOrAbsent(detail.sni) || !textOrAbsent(detail.servername)) return false;
+  if (!serverNameOrAbsent(detail.sni) || !serverNameOrAbsent(detail.servername)) return false;
   if (!textOrAbsent(detail['client-fingerprint'])) return false;
   if (detail.alpn != null && (!Array.isArray(detail.alpn) || detail.alpn.some((value: unknown) => typeof value !== 'string'))) return false;
   if (detail['ech-opts'] != null) {
     const ech = detail['ech-opts'];
     if (!record(ech) || ech.config != null && typeof ech.config !== 'string' &&
         (!Array.isArray(ech.config) || ech.config.some((value: unknown) => typeof value !== 'string')) ||
-        ech['query-server-name'] != null && typeof ech['query-server-name'] !== 'string') return false;
+        ech['query-server-name'] != null && !serverNameOrAbsent(ech['query-server-name'])) return false;
   }
   if (detail['reality-opts'] != null) {
     if (!hasValidRealityOptions(detail)) return false;
@@ -430,6 +432,7 @@ function echConfigPem(value: string): string {
 
 export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
   prebuilt?: ReturnType<typeof buildConfig>) {
+  const eligibleNodes = nodes.filter(node => !node.disabled && (!excludeDead || node.status !== 'dead'));
   const clash = prebuilt || buildConfig(nodes, excludeDead);
   const outbounds: any[] = [], supported = new Set<string>();
   for (const p of clash.config.proxies) {
@@ -458,7 +461,7 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
     count: supportedCounts.get(country.label) || 0 })).filter(country => country.count > 0);
   return { config: { log: { level: 'info', timestamp: true }, inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 7890 }], outbounds,
     route: { rules: [{ ip_is_private: true, outbound: 'DIRECT' }], final: MAIN, auto_detect_interface: true } },
-    info: { proxy_count: supported.size, skipped: clash.config.proxies.length - supported.size,
+    info: { proxy_count: supported.size, skipped: Math.max(0, eligibleNodes.length - supported.size),
       group_count: outbounds.filter(o => ['selector', 'urltest'].includes(o.type)).length, countries } };
 }
 

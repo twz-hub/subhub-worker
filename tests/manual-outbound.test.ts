@@ -77,6 +77,26 @@ function request(path: string, cookie: string, body?: unknown) {
     ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 }
 
+test('manual node rename truncates Unicode without breaking structured or link exports', async t => {
+  const { database, env } = fixture(t);
+  const cookie = await adminCookie(database, env);
+  const source = JSON.stringify({ proxies: [{ name: 'seed', type: 'vless', server: 'edge.example.invalid', port: 443,
+    uuid: 'test-uuid-xxx', tls: true, sni: 'tls.example.invalid' }] });
+  const imported = await applicationFetch(request('/api/nodes/import', cookie, { mode: 'text', value: source }), env);
+  assert.equal(imported.status, 200);
+  const row = database.db.prepare('SELECT id FROM nodes LIMIT 1').get() as { id: string };
+  const requestedName = 'a'.repeat(255) + '😀';
+  const renamed = await applicationFetch(request('/api/nodes/rename', cookie, { id: row.id, name: requestedName }), env);
+  assert.equal(renamed.status, 200);
+  assert.equal(database.db.prepare('SELECT name FROM nodes WHERE id=?').get(row.id)!.name, 'a'.repeat(255));
+
+  for (const path of ['/api/export/yaml', '/api/export/singbox', '/api/export/links']) {
+    const response = await applicationFetch(request(path, cookie), env);
+    assert.equal(response.status, 200, path);
+    assert.ok((await response.text()).length > 0, path);
+  }
+});
+
 test('remote HTTP is default-denied before URL handling, DNS or upstream fetch', async t => {
   const calls = noNetwork(t);
   for (const value of [undefined, 'false', 'TRUE', '1', '', true, 1, null, {}, ['true']]) {
