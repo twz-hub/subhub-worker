@@ -12,8 +12,9 @@ function section(start: string, end: string) {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(done => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const previewData = { count: 1, new_count: 1, dup_count: 0, kind: 'links', items: [], errors: [] };
@@ -78,7 +79,8 @@ function harness() {
   const controlIds = new Set(['detailClose', 'detailGroup', 'detailTogglePin', 'detailCopyJson', 'detailCopy',
     'detailSaveGroup', 'backupClose', 'previewGroup', 'previewCancel', 'previewConfirm', 'modalOk', 'modalCancel', 'modalInput']);
   const element = (id: string) => nodes.get(id);
-  const backup = deferred<any>(), detail = deferred<any>(), preview = deferred<any>(), importing = deferred<any>();
+  const backup = deferred<any>(), detail = deferred<any>(), link = deferred<any>(), preview = deferred<any>(), importing = deferred<any>();
+  let linkDeferred = false;
   const syntheticNode = { id: 'synthetic-node', name: 'Synthetic', type: 'ss', server: 'example.com',
     port: 443, status: 'alive', history: [], detail: {} };
   const messages: string[] = [];
@@ -89,7 +91,8 @@ function harness() {
     state: { me: { authenticated: true }, nodes: [syntheticNode] },
     isAdmin: () => true, FAIL_REASON_LABELS: {}, countryLabel: String, kindName: String, iconHTML: () => '',
     api: (path: string) => path === '/api/backups' ? backup.promise :
-      path.includes('/full?') ? detail.promise : Promise.resolve({ link: 'ss://synthetic' }),
+      path.includes('/full?') ? detail.promise :
+        path.includes('/link?') && linkDeferred ? link.promise : Promise.resolve({ link: 'ss://synthetic' }),
     post: (path: string) => path.includes('preview-import') ? preview.promise : importing.promise,
     btnBusy: (button: any, busy: boolean) => { button.disabled = busy; },
     toast: (message: string) => messages.push(message), fmtBytes: String, esc: String,
@@ -106,6 +109,7 @@ function harness() {
     ';({ openDetail, openBackupManager, closeDetail, closeDialogFocus, previewImport, confirmModal, promptModal })', context);
   opener.focus();
   return { ...actions, main, element, document, context, messages, keydown, focusin,
+    deferLink() { linkDeferred = true; },
     replaceOpener() {
       opener.isConnected = false;
       opener.parentElement = null;
@@ -113,6 +117,7 @@ function harness() {
       return node('replacementOpener', row);
     },
     resolveBackup: () => backup.resolve({ backups: [] }), resolveDetail: () => detail.resolve({ node: syntheticNode }),
+    rejectLink: (error: Error) => link.reject(error),
     resolvePreview: () => preview.resolve(previewData), resolveImport: () => importing.resolve({ added: 1, skipped: 0 }),
     key(key: string, shiftKey = false, overrides = {}) {
       const event = { key, shiftKey, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...overrides };
@@ -158,6 +163,40 @@ test('closing detail restores focus to the same node after a background list ref
   assert.equal(view.main.inert, false);
   assert.equal(view.document.activeElement?.id, replacement.id);
   assert.equal(view.focusin.size, 0);
+});
+
+test('node-link request errors are not mislabeled as unsupported share links', async () => {
+  for (const failure of [
+    { message: 'synthetic timeout', status: undefined },
+    { message: 'synthetic unauthorized response', status: 401 },
+  ]) {
+    const view = harness();
+    view.deferLink();
+    const detail = view.openDetail('synthetic-node');
+    view.resolveDetail();
+    await flush();
+    const error = Object.assign(new Error(failure.message), { status: failure.status });
+    view.rejectLink(error);
+    await detail;
+    assert.equal(view.element('#detailMask').hidden, false);
+    assert.match(view.messages.join(' '), new RegExp(failure.message));
+    assert.doesNotMatch(view.messages.join(' '), /该节点类型不支持分享链接/);
+    await view.element('#detailCopy').onclick();
+    assert.doesNotMatch(view.messages.join(' '), /该节点类型不支持分享链接/);
+  }
+});
+
+test('node-link 404 retains the unsupported share-link feedback', async () => {
+  const view = harness();
+  view.deferLink();
+  const detail = view.openDetail('synthetic-node');
+  view.resolveDetail();
+  await flush();
+  view.rejectLink(Object.assign(new Error('synthetic not found'), { status: 404 }));
+  await detail;
+  assert.deepEqual(view.messages, []);
+  await view.element('#detailCopy').onclick();
+  assert.match(view.messages.join(' '), /该节点类型不支持分享链接/);
 });
 
 test('a refreshed detail opener cannot receive focus while its page is hidden', async () => {

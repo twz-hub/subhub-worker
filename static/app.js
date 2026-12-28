@@ -1336,12 +1336,15 @@ async function openDetail(nodeId) {
     } catch (e) { if (current()) toast(e.message, 'err'); return; }
   }
   if (!node || !current()) return;
-  let link = null;
+  let link = null, failed = false;
   if (admin) {
     try {
       const d = await api('/api/nodes/link?id=' + encodeURIComponent(node.id));
       link = d.link;
-    } catch (e) { link = null; }
+    } catch (e) {
+      failed = e.status !== 404;
+      if (failed && current()) toast(e.message, 'err');
+    }
   }
   if (!current()) return;
   detailNodeId = node.id;
@@ -1372,7 +1375,10 @@ async function openDetail(nodeId) {
   $('#detailCopyJson').onclick = admin ? () => copyText(JSON.stringify(node.detail, null, 2)) : null;
   $('#detailGroup').value = node.group || '';
   $('#detailTogglePin').innerHTML = iconHTML('bookmark') + (node.pinned ? '取消置顶' : '置顶');
-  $('#detailCopy').onclick = admin ? () => { if (link) copyText(link); else toast('该节点类型不支持分享链接', 'warn'); } : null;
+  $('#detailCopy').onclick = admin ? () => {
+    if (link) copyText(link);
+    else if (!failed) toast('该节点类型不支持分享链接', 'warn');
+  } : null;
   $('#detailMask').hidden = false;
   openDialogFocus($('#detailMask'), $('#detailClose'), origin, closeDetail,
     () => $$('#nodeList .node-row').find(row => row.dataset.id === nodeId)?.querySelector('.node-name'));
