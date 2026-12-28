@@ -29,9 +29,9 @@
     focus: { maxWidth: '72rem', nav: 'compact', columns: 'single' },
   });
   let layoutControl = null;
-  let layoutStatus = null;
   const languages = ['zh-CN', 'en'];
   const languageApi = () => globalThis.SubHubI18n || window.SubHubI18n;
+  const languageUnsaved = () => languageApi()?.isPersisted?.() === false;
   const language = () => languages.includes(languageApi()?.getLang?.()) ? languageApi().getLang() : 'zh-CN';
   const media = query => {
     try { return typeof window.matchMedia === 'function' ? window.matchMedia(query) : null; }
@@ -165,10 +165,11 @@
     if (languageControl) languageControl.value = language();
     if (motionControl) motionControl.value = motion;
     if (layoutControl) layoutControl.value = layout;
-    if (layoutStatus) layoutStatus.textContent = '布局模式：' + ({ auto: '自适应', wide: '宽屏', focus: '专注' }[layout] || '自适应') + '。仅保存在当前浏览器。';
-    if (status) status.textContent = !persistenceFailures.size
-      ? '外观偏好保存在当前浏览器，对所有页面生效。' + (theme === 'system' ? ' 主题跟随系统，当前为' + (resolvedTheme === 'light' ? '浅色。' : '深色。') : '')
-      : '当前浏览器无法保存偏好；本次页面内仍可使用，刷新后可能恢复默认。';
+    if (!status) return;
+    const unsaved = [persistenceFailures.size && '外观', languageUnsaved() && '语言'].filter(Boolean);
+    status.textContent = unsaved.length
+      ? '当前浏览器无法保存' + unsaved.join('和') + '偏好；本次页面内仍可使用，刷新后可能恢复原设置。'
+      : '外观偏好保存在当前浏览器，对所有页面生效。' + (theme === 'system' ? ' 主题跟随系统，当前为' + (resolvedTheme === 'light' ? '浅色。' : '深色。') : '');
   }
 
   function setTheme(value) {
@@ -209,7 +210,7 @@
     setTheme('dark'); setDensity('comfortable'); setMotion('system'); setLayout('auto');
     try { languageApi()?.setLang?.('zh-CN'); } catch {}
     render();
-    if (status && !persistenceFailures.size) status.textContent = '已恢复本浏览器默认外观偏好。';
+    if (status && !persistenceFailures.size && !languageUnsaved()) status.textContent = '已恢复本浏览器默认外观偏好。';
     return true;
   }
 
@@ -253,8 +254,6 @@
     status = document.createElement('p');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
-    layoutStatus = document.createElement('p'); layoutStatus.setAttribute('role', 'status'); layoutStatus.setAttribute('aria-live', 'polite');
-    status.appendChild(layoutStatus);
     root.append(fields, status);
     const tools = document.createElement('div');
     tools.className = 'panel-preferences-transfer';

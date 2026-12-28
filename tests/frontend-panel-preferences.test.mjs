@@ -29,8 +29,13 @@ function fixture(values = new Map(), blocked = false, system = null) {
   const document = { body, documentElement: Object.assign(makeElement(), { style: {} }), activeElement: body, hidden: false, visibilityState: 'visible', querySelectorAll: () => buttons, createElement: makeElement };
   document.documentElement.appendChild(body);
   let language = 'zh-CN', languageHook = null;
-  const window = { addEventListener(key, handler) { listeners.set(key, handler); },
-    SubHubI18n: { getLang: () => language, setLang(value) { language = value; languageHook?.(); } } };
+  const window = {
+    addEventListener(key, handler) {
+      const previous = listeners.get(key);
+      listeners.set(key, event => { previous?.(event); handler(event); });
+    },
+    SubHubI18n: { getLang: () => language, setLang(value) { language = value; languageHook?.(); } },
+  };
   const media = new Map();
   if (system) window.matchMedia = query => {
     const result = { matches: query.includes('color-scheme') ? system.dark : system.reduce, events: [],
@@ -46,7 +51,7 @@ function fixture(values = new Map(), blocked = false, system = null) {
   api.bind({ iconHTML: name => name });
   const parent = makeElement(); body.appendChild(parent);
   const root = api.mount(parent);
-  return { api, body, classes, buttons, root, parent, values, listeners, media, document, setLanguageHook: callback => { languageHook = callback; } };
+  return { api, body, classes, buttons, root, parent, values, listeners, media, document, window, localStorage, setLanguageHook: callback => { languageHook = callback; } };
 }
 
 test('preferences reuse the existing theme key and persist density without storing account data', () => {
@@ -75,6 +80,47 @@ test('unavailable storage keeps theme and density usable for the current page', 
   assert.match(view.root.children[2].textContent, /无法保存/);
   assert.equal(view.api.setTheme('injected'), false);
   assert.equal(view.api.setDensity('tiny'), false);
+});
+
+test('visible preference status preserves language failures through import, reset and independent writes', () => {
+  const view = fixture(), status = view.root.children[2];
+  const { window, localStorage } = view;
+  const i18n = readFileSync(new URL('../static/panel-i18n.js', import.meta.url), 'utf8');
+  runInNewContext(i18n, { window, localStorage, document: { documentElement: view.document.documentElement } });
+  window.SubHubI18n.bind({ onChange: view.api.applyTheme });
+  const blocked = new Set(['subhub_lang']);
+  localStorage.setItem = (key, value) => {
+    if (blocked.has(key)) throw new Error('test-quota');
+    view.values.set(key, value);
+  };
+  view.api.previewImport(JSON.stringify({ version: 2, preferences: { theme: 'light', density: 'compact', language: 'en', motion: 'reduce' } }));
+  assert.equal(view.api.applyImport(), true);
+  assert.equal(view.api.snapshot().preferences.language, 'en');
+  assert.equal(view.values.has('subhub_lang'), false);
+  assert.match(status.textContent, /无法保存语言偏好/);
+  view.api.resetPreferences();
+  assert.match(status.textContent, /无法保存语言偏好/);
+  blocked.add('subhub_theme');
+  view.api.setTheme('light');
+  view.values.set('subhub_density', 'compact');
+  view.listeners.get('storage')({ key: 'subhub_density' });
+  assert.equal(view.api.snapshot().preferences.density, 'compact');
+  assert.equal(view.api.getEffectiveTheme(), 'light');
+  assert.match(status.textContent, /无法保存外观和语言偏好/);
+  view.values.set('subhub_lang', 'en');
+  view.listeners.get('storage')({ key: 'subhub_lang' });
+  assert.equal(view.api.snapshot().preferences.language, 'en');
+  assert.match(status.textContent, /无法保存外观偏好/);
+  blocked.delete('subhub_theme');
+  view.api.setTheme('light');
+  assert.doesNotMatch(status.textContent, /无法保存/);
+  window.SubHubI18n.setLang('zh-CN');
+  assert.match(status.textContent, /无法保存语言偏好/);
+  view.values.clear();
+  view.listeners.get('storage')({ key: null });
+  assert.equal(view.api.getEffectiveTheme(), 'dark');
+  assert.equal(view.api.snapshot().preferences.language, 'zh-CN');
+  assert.doesNotMatch(status.textContent, /无法保存/);
 });
 
 test('a partial quota failure stays visible through import and unrelated changes until the failed key saves', () => {
@@ -116,23 +162,31 @@ test('the layout shortcut only handles fresh admin keystrokes outside dialogs an
   const start = app.indexOf("document.addEventListener('keydown', e => {", app.indexOf('/* 数字键'));
   const end = app.indexOf('\n});', start) + 4;
   assert.ok(start >= 0 && end > start);
-  let admin = false, preventions = 0;
-  runInNewContext(app.slice(start, end), {
+  const roleCheck = app.match(/^function isAdmin\(\) \{.*\}$/m);
+  assert.ok(roleCheck);
+  const state = { me: { authenticated: false, role: 'user' } };
+  let sessionCurrent = true, preventions = 0;
+  runInNewContext(roleCheck[0] + '\n' + app.slice(start, end), {
     document: { addEventListener: (name, callback) => handlers.set(name, callback) },
-    globalThis: { SubHubPanelPreferences: view.api }, isAdmin: () => admin, dialogFocusStack, $: () => ({ hidden: true }),
+    SubHubPanelPreferences: view.api, SubHubSessionBoundary: { check: () => sessionCurrent },
+    state, dialogFocusStack, $: () => ({ hidden: true }),
   });
   const press = options => handlers.get('keydown')({ key: 'l', ctrlKey: true, repeat: false, isComposing: false,
     keyCode: 0, defaultPrevented: false, altKey: false, shiftKey: false, target: view.body,
     preventDefault() { preventions++; }, ...options });
-  for (const phase of ['checking', 'unauthenticated', 'unavailable', 'authenticated']) {
-    admin = false;
+  for (const [authenticated, role] of [[false, 'user'], [false, 'admin'], [true, 'user']]) {
+    state.me = { authenticated, role };
     press();
-    assert.equal(view.values.has('subhub_layout_mode'), false, phase);
+    press({ ctrlKey: false, metaKey: true });
+    assert.equal(view.values.has('subhub_layout_mode'), false);
   }
   assert.equal(preventions, 0);
   view.api.toggleTheme();
   assert.equal(view.classes.has('light'), true);
-  admin = true;
+  state.me = { authenticated: true, role: 'admin' };
+  sessionCurrent = false;
+  press();
+  sessionCurrent = true;
   dialogFocusStack.push({});
   press();
   dialogFocusStack.pop();
@@ -143,7 +197,7 @@ test('the layout shortcut only handles fresh admin keystrokes outside dialogs an
   press();
   assert.equal(preventions, 1);
   assert.equal(view.values.get('subhub_layout_mode'), 'wide');
-  admin = false;
+  state.me.role = 'user';
   press({ ctrlKey: false, metaKey: true });
   assert.equal(preventions, 1);
   assert.equal(view.api.getLayout(), 'wide');
