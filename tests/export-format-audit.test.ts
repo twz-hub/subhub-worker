@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from '../src/exporter.ts';
+import { renderExport } from '../src/export-preflight.ts';
 import { fingerprint, parsePayload, parseURI } from '../src/parser.ts';
 import type { NodeRecord } from '../src/types.ts';
 
@@ -97,6 +98,15 @@ test('link exports skip nodes with UDP disabled rather than silently restoring U
   const disabledUdp = { ...endpoint, type: 'vless', uuid, udp: false };
   assert.equal(toLink(disabledUdp, 'disabled UDP'), null);
   assert.deepEqual(exportLinks([asNode(disabledUdp)]), { text: '', proxy_count: 0, skipped: 1 });
+});
+
+test('rendered links formats preserve skipped metadata for unsupported nodes', () => {
+  const disabledUdp = asNode({ ...endpoint, type: 'vless', uuid, udp: false });
+  for (const format of ['links', 'base64'] as const) {
+    const rendered = renderExport([disabledUdp], format, { exclude_dead_in_sub: false, clash_dns: false });
+    assert.equal(rendered.info.proxy_count, 0, format);
+    assert.equal(rendered.info.skipped, 1, format);
+  }
 });
 
 test('sing-box mappings preserve TLS, Reality, transport, credentials and supported protocol parameters', () => {
