@@ -21,14 +21,15 @@ function fixture(values = new Map(), blocked = false) {
   const document = { documentElement: {}, createElement: make, querySelectorAll: () => nodes.filter(node => node.matches()) };
   const changes = [];
   const window = { addEventListener: (name, handler) => listeners.set(name, handler) };
-  runInNewContext(script, { window, document, localStorage: {
+  const localStorage = {
     getItem(key) { if (blocked) throw new Error('blocked'); return values.get(key); },
     setItem(key, value) { if (blocked) throw new Error('blocked'); values.set(key, value); },
-  } });
+  };
+  runInNewContext(script, { window, document, localStorage });
   const api = window.SubHubI18n;
   api.bind({ onChange: value => changes.push(value) });
   const parent = make(); const root = api.mount(parent);
-  return { api, make, document, nodes, listeners, changes, values, parent, root };
+  return { api, make, document, nodes, listeners, changes, values, parent, root, localStorage };
 }
 
 test('Chinese is the default, dictionaries have matching keys and language persists without account data', () => {
@@ -63,9 +64,9 @@ test('storage failure keeps in-page switching usable and external language reset
   const unavailable = fixture(new Map(), true); unavailable.api.setLang('en');
   assert.equal(unavailable.api.getLang(), 'en'); assert.match(unavailable.root.children[2].textContent, /cannot save/);
   const view = fixture(new Map([['subhub_lang', 'en']]));
-  view.values.set('subhub_lang', 'zh-CN'); view.listeners.get('storage')({ key: 'subhub_lang' });
+  view.values.set('subhub_lang', 'zh-CN'); view.listeners.get('storage')({ key: 'subhub_lang', storageArea: view.localStorage });
   assert.equal(view.api.getLang(), 'zh-CN'); assert.deepEqual(view.changes, ['zh-CN']);
-  view.values.clear(); view.listeners.get('storage')({ key: null }); assert.equal(view.api.getLang(), 'zh-CN');
+  view.values.clear(); view.listeners.get('storage')({ key: null, storageArea: view.localStorage }); assert.equal(view.api.getLang(), 'zh-CN');
 });
 
 test('language controls can remount, have live feedback and preserve touch focus affordances', () => {

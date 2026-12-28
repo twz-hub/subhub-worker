@@ -135,7 +135,7 @@
 
   language = read();
   window.addEventListener('storage', event => {
-    if (event.key !== null && event.key !== 'subhub_lang') return;
+    if (event.storageArea !== localStorage || event.key !== null && event.key !== 'subhub_lang') return;
     language = read(); render(); dependencies.onChange?.(language);
   });
   window.SubHubI18n = Object.freeze({

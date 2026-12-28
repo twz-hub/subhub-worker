@@ -32,7 +32,7 @@ function fixture(values = new Map(), blocked = false, system = null) {
   const window = {
     addEventListener(key, handler) {
       const previous = listeners.get(key);
-      listeners.set(key, event => { previous?.(event); handler(event); });
+      listeners.set(key, event => { event.storageArea ??= localStorage; previous?.(event); handler(event); });
     },
     SubHubI18n: { getLang: () => language, setLang(value) { language = value; languageHook?.(); } },
   };
@@ -82,17 +82,48 @@ test('unavailable storage keeps theme and density usable for the current page', 
   assert.equal(view.api.setDensity('tiny'), false);
 });
 
-test('visible preference status preserves language failures through import, reset and independent writes', () => {
-  const view = fixture(), status = view.root.children[2];
+function languageFixture(values) {
+  const view = fixture(values);
   const { window, localStorage } = view;
   const i18n = readFileSync(new URL('../static/panel-i18n.js', import.meta.url), 'utf8');
   runInNewContext(i18n, { window, localStorage, document: { documentElement: view.document.documentElement } });
   window.SubHubI18n.bind({ onChange: view.api.applyTheme });
-  const blocked = new Set(['subhub_lang']);
+  const blocked = new Set();
   localStorage.setItem = (key, value) => {
     if (blocked.has(key)) throw new Error('test-quota');
     view.values.set(key, value);
   };
+  return { ...view, blocked, status: view.root.children[2] };
+}
+
+function trackStatus(status) {
+  const messages = [];
+  let text = status.textContent;
+  Object.defineProperty(status, 'textContent', {
+    get() { return text; },
+    set(value) { messages.push(value); text = value; },
+  });
+  return messages;
+}
+
+test('import and reset announce only the final combined persistence result', () => {
+  for (const action of ['import', 'reset']) {
+    const view = languageFixture();
+    view.blocked.add('subhub_lang').add('subhub_motion');
+    const messages = trackStatus(view.status);
+    if (action === 'import') {
+      view.api.previewImport(JSON.stringify({ version: 2, preferences: { theme: 'light', density: 'compact', language: 'en', motion: 'reduce' } }));
+      assert.equal(view.api.applyImport(), true);
+    } else view.api.resetPreferences();
+    assert.match(view.status.textContent, /无法保存外观和语言偏好/);
+    assert.deepEqual(messages, [view.status.textContent], action);
+  }
+});
+
+test('visible preference status preserves language failures through import, reset and independent writes', () => {
+  const view = languageFixture();
+  const { window, blocked, status } = view;
+  blocked.add('subhub_lang');
   view.api.previewImport(JSON.stringify({ version: 2, preferences: { theme: 'light', density: 'compact', language: 'en', motion: 'reduce' } }));
   assert.equal(view.api.applyImport(), true);
   assert.equal(view.api.snapshot().preferences.language, 'en');
@@ -121,6 +152,87 @@ test('visible preference status preserves language failures through import, rese
   assert.equal(view.api.getEffectiveTheme(), 'dark');
   assert.equal(view.api.snapshot().preferences.language, 'zh-CN');
   assert.doesNotMatch(status.textContent, /无法保存/);
+});
+
+test('session storage events never discard unsaved language, motion or layout', () => {
+  for (const key of [null, 'subhub_lang', 'subhub_motion', 'subhub_layout_mode']) {
+    const view = languageFixture();
+    const sessionStorage = new Map();
+    view.blocked.add('subhub_lang').add('subhub_motion').add('subhub_layout_mode');
+    view.api.setLayout('focus');
+    view.api.previewImport(JSON.stringify({ version: 2, preferences: { theme: 'light', density: 'compact', language: 'en', motion: 'reduce' } }));
+    view.api.applyImport();
+    assert.match(view.status.textContent, /无法保存外观和语言偏好/);
+    view.listeners.get('storage')({ key, storageArea: sessionStorage });
+    assert.equal(view.api.snapshot().preferences.language, 'en');
+    assert.equal(view.body.dataset.motion, 'reduce');
+    assert.equal(view.api.getLayout(), 'focus');
+    assert.match(view.status.textContent, /无法保存外观和语言偏好/);
+  }
+});
+
+test('a local clear publishes one consistent status after both listeners reload', () => {
+  const view = languageFixture(new Map([['subhub_lang', 'en'], ['subhub_layout_mode', 'wide']]));
+  view.blocked.add('subhub_lang').add('subhub_layout_mode');
+  view.api.resetPreferences();
+  assert.match(view.status.textContent, /无法保存外观和语言偏好/);
+  const announcements = trackStatus(view.status);
+  view.values.clear();
+  view.listeners.get('storage')({ key: null, storageArea: view.localStorage });
+  assert.equal(announcements.length, 1);
+  assert.doesNotMatch(announcements[0], /无法保存/);
+  assert.equal(view.api.snapshot().preferences.language, 'zh-CN');
+  assert.equal(view.api.getLayout(), 'auto');
+});
+
+test('a partial read failure on clear keeps only the affected warning until its own recovery', () => {
+  for (const key of ['subhub_lang', 'subhub_layout_mode']) {
+    const view = languageFixture();
+    view.blocked.add('subhub_lang').add('subhub_layout_mode');
+    view.api.setLayout('focus');
+    view.window.SubHubI18n.setLang('en');
+    const read = view.localStorage.getItem;
+    view.localStorage.getItem = name => {
+      if (name === key) throw new Error('test-read');
+      return read(name);
+    };
+    const messages = trackStatus(view.status);
+    view.listeners.get('storage')({ key: null, storageArea: view.localStorage });
+    assert.match(view.status.textContent, key === 'subhub_lang' ? /无法保存语言偏好/ : /无法保存外观偏好/);
+    assert.deepEqual(messages, [view.status.textContent]);
+    assert.equal(view.api.snapshot().preferences.language, key === 'subhub_lang' ? 'en' : 'zh-CN');
+    assert.equal(view.api.getLayout(), key === 'subhub_layout_mode' ? 'focus' : 'auto');
+    view.localStorage.getItem = read;
+    view.listeners.get('storage')({ key, storageArea: view.localStorage });
+    assert.doesNotMatch(view.status.textContent, /无法保存/);
+    assert.equal(view.api.snapshot().preferences.language, 'zh-CN');
+    assert.equal(view.api.getLayout(), 'auto');
+  }
+});
+
+test('motion and layout controls retain independent warnings across retries and external reads', () => {
+  const view = languageFixture();
+  const change = (index, value) => {
+    const select = view.root.children[1].children[index].children[1];
+    select.value = value;
+    select.events.change();
+    assert.equal(select.value, value);
+  };
+  view.blocked.add('subhub_motion').add('subhub_layout_mode');
+  change(3, 'reduce');
+  change(4, 'wide');
+  assert.equal(view.body.dataset.motion, 'reduce');
+  assert.equal(view.body.dataset.layout, 'wide');
+  assert.match(view.status.textContent, /无法保存外观偏好/);
+  view.blocked.delete('subhub_motion');
+  change(3, 'system');
+  assert.equal(view.values.get('subhub_motion'), 'system');
+  assert.match(view.status.textContent, /无法保存外观偏好/);
+  view.values.set('subhub_layout_mode', 'focus');
+  view.listeners.get('storage')({ key: 'subhub_layout_mode', storageArea: view.localStorage });
+  assert.equal(view.body.dataset.layout, 'focus');
+  assert.equal(view.root.children[1].children[4].children[1].value, 'focus');
+  assert.doesNotMatch(view.status.textContent, /无法保存/);
 });
 
 test('a partial quota failure stays visible through import and unrelated changes until the failed key saves', () => {
