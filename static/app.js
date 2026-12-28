@@ -3233,8 +3233,16 @@ for (const button of $$('#btnTheme, #btnAuthTheme')) {
 
 /* 数字键 1-5 快速切换页面（登录框或任一弹窗打开时不响应） */
 document.addEventListener('keydown', e => {
-  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey || globalThis.SubHubKeyboardShortcuts?.isOpen() || globalThis.SubHubCommandPalette?.isOpen()) return;
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
   if (e.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
+  if (e.key.toLowerCase() === 'l' && (e.ctrlKey || e.metaKey)) {
+    if (!e.repeat && !e.altKey && !e.shiftKey && isAdmin() && !dialogFocusStack.length) {
+      e.preventDefault();
+      globalThis.SubHubPanelPreferences?.cycleLayout();
+    }
+    return;
+  }
+  if (e.ctrlKey || e.altKey || e.metaKey || globalThis.SubHubKeyboardShortcuts?.isOpen() || globalThis.SubHubCommandPalette?.isOpen()) return;
   const admin = typeof isAdmin === 'function' ? isAdmin() : true;
   const map = admin
     ? { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' }
@@ -3540,7 +3548,7 @@ globalThis.SubHubSelfSecurity?.bind({
   openDialogFocus, closeDialogFocus, confirmModal,
   signedOut: () => showAuthMask(),
 });
-globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText, authorized: () => isAdmin() && !dialogFocusStack.length });
+globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText });
 globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
 globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes',
   onChange: () => globalThis.SubHubPanelShortcutsV2?.syncPreferences(), openDialogFocus, closeDialogFocus });

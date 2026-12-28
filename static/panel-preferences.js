@@ -299,14 +299,6 @@
     loadPreferences(event.key);
     render();
   });
-  window.addEventListener('keydown', event => {
-    if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return;
-    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'l') return;
-    if (event.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
-    if (dependencies.authorized?.() !== true) return;
-    event.preventDefault(); cycleLayout();
-    if (status && !persistenceFailures.size) status.textContent = '已切换布局模式；可在偏好中心查看当前值。';
-  });
   window.SubHubPanelPreferences = Object.freeze({
     bind(value) { dependencies = value || {}; render(); },
     applyTheme: render,

@@ -43,7 +43,7 @@ function fixture(values = new Map(), blocked = false, system = null) {
   };
   runInNewContext(source, { window, document, localStorage });
   const api = window.SubHubPanelPreferences;
-  api.bind({ iconHTML: name => name, authorized: () => true });
+  api.bind({ iconHTML: name => name });
   const parent = makeElement(); body.appendChild(parent);
   const root = api.mount(parent);
   return { api, body, classes, buttons, root, parent, values, listeners, media, document, setLanguageHook: callback => { languageHook = callback; } };
@@ -103,33 +103,33 @@ test('a partial quota failure stays visible through import and unrelated changes
   assert.doesNotMatch(status.textContent, /无法保存/);
 });
 
-test('reset and layout shortcut do not overwrite a failed storage warning', () => {
+test('reset does not overwrite a failed storage warning', () => {
   const view = fixture(new Map(), true), status = view.root.children[2];
   view.api.setDensity('compact');
   view.api.resetPreferences();
   assert.equal(view.body.dataset.density, 'comfortable');
   assert.match(status.textContent, /无法保存/);
-  view.listeners.get('keydown')({ key: 'l', ctrlKey: true, preventDefault() {} });
-  assert.equal(view.api.getLayout(), 'wide');
-  assert.match(status.textContent, /无法保存/);
 });
 
 test('the layout shortcut only handles fresh admin keystrokes outside dialogs and editors', () => {
-  const view = fixture(), dialogFocusStack = [];
-  const binding = app.match(/^globalThis\.SubHubPanelPreferences\?\.bind\(.*\);$/m);
-  assert.ok(binding);
-  let admin = false, handled = 0;
-  runInNewContext(binding[0], {
-    SubHubPanelPreferences: view.api, iconHTML: name => name, copyText() {},
-    isAdmin: () => admin, dialogFocusStack, document: view.document,
+  const view = fixture(), dialogFocusStack = [], handlers = new Map();
+  const start = app.indexOf("document.addEventListener('keydown', e => {", app.indexOf('/* 数字键'));
+  const end = app.indexOf('\n});', start) + 4;
+  assert.ok(start >= 0 && end > start);
+  let admin = false, preventions = 0;
+  runInNewContext(app.slice(start, end), {
+    document: { addEventListener: (name, callback) => handlers.set(name, callback) },
+    globalThis: { SubHubPanelPreferences: view.api }, isAdmin: () => admin, dialogFocusStack, $: () => ({ hidden: true }),
   });
-  const press = options => view.listeners.get('keydown')({ key: 'l', ctrlKey: true, preventDefault() { handled++; }, ...options });
+  const press = options => handlers.get('keydown')({ key: 'l', ctrlKey: true, repeat: false, isComposing: false,
+    keyCode: 0, defaultPrevented: false, altKey: false, shiftKey: false, target: view.body,
+    preventDefault() { preventions++; }, ...options });
   for (const phase of ['checking', 'unauthenticated', 'unavailable', 'authenticated']) {
-    view.body.dataset.authState = phase;
+    admin = false;
     press();
-    assert.equal(handled, 0, phase);
-    assert.equal(view.values.has('subhub_layout_mode'), false);
+    assert.equal(view.values.has('subhub_layout_mode'), false, phase);
   }
+  assert.equal(preventions, 0);
   view.api.toggleTheme();
   assert.equal(view.classes.has('light'), true);
   admin = true;
@@ -138,14 +138,14 @@ test('the layout shortcut only handles fresh admin keystrokes outside dialogs an
   dialogFocusStack.pop();
   for (const event of [{ defaultPrevented: true }, { repeat: true }, { isComposing: true }, { keyCode: 229 },
     { target: { closest: () => ({}) } }]) press(event);
-  assert.equal(handled, 0);
   assert.equal(view.values.has('subhub_layout_mode'), false);
+  assert.equal(preventions, 0);
   press();
-  assert.equal(handled, 1);
+  assert.equal(preventions, 1);
   assert.equal(view.values.get('subhub_layout_mode'), 'wide');
   admin = false;
   press({ ctrlKey: false, metaKey: true });
-  assert.equal(handled, 1);
+  assert.equal(preventions, 1);
   assert.equal(view.api.getLayout(), 'wide');
 });
 
