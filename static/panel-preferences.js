@@ -9,7 +9,7 @@
   let density = 'comfortable';
   let motion = 'system';
   let layout = 'auto';
-  let persisted = true;
+  const persistenceFailures = new Set();
   let root = null;
   let themeControl = null;
   let densityControl = null;
@@ -124,16 +124,24 @@
     }
   }
 
-  function read(key, fallback, allowed) {
-    try {
-      const value = localStorage.getItem(key);
-      return allowed.includes(value) ? value : fallback;
-    } catch { persisted = false; return fallback; }
+  function loadPreferences(changedKey = null) {
+    function read(key, current, fallback, allowed) {
+      if (changedKey !== null && changedKey !== key && persistenceFailures.has(key)) return current;
+      try {
+        const value = localStorage.getItem(key);
+        persistenceFailures.delete(key);
+        return allowed.includes(value) ? value : fallback;
+      } catch { persistenceFailures.add(key); return current; }
+    }
+    theme = read(themeKey, theme, 'dark', ['dark', 'light', 'system']);
+    density = read(densityKey, density, 'comfortable', ['comfortable', 'compact']);
+    motion = read(motionKey, motion, 'system', ['system', 'reduce']);
+    layout = read(layoutKey, layout, 'auto', ['auto', 'wide', 'focus']);
   }
 
   function save(key, value) {
-    try { localStorage.setItem(key, value); persisted = true; }
-    catch { persisted = false; }
+    try { localStorage.setItem(key, value); persistenceFailures.delete(key); }
+    catch { persistenceFailures.add(key); }
   }
 
   function render() {
@@ -158,7 +166,7 @@
     if (motionControl) motionControl.value = motion;
     if (layoutControl) layoutControl.value = layout;
     if (layoutStatus) layoutStatus.textContent = '布局模式：' + ({ auto: '自适应', wide: '宽屏', focus: '专注' }[layout] || '自适应') + '。仅保存在当前浏览器。';
-    if (status) status.textContent = persisted
+    if (status) status.textContent = !persistenceFailures.size
       ? '外观偏好保存在当前浏览器，对所有页面生效。' + (theme === 'system' ? ' 主题跟随系统，当前为' + (resolvedTheme === 'light' ? '浅色。' : '深色。') : '')
       : '当前浏览器无法保存偏好；本次页面内仍可使用，刷新后可能恢复默认。';
   }
@@ -201,7 +209,7 @@
     setTheme('dark'); setDensity('comfortable'); setMotion('system'); setLayout('auto');
     try { languageApi()?.setLang?.('zh-CN'); } catch {}
     render();
-    if (status) status.textContent = '已恢复本浏览器默认外观偏好。';
+    if (status && !persistenceFailures.size) status.textContent = '已恢复本浏览器默认外观偏好。';
     return true;
   }
 
@@ -281,29 +289,21 @@
     return root;
   }
 
-  theme = read(themeKey, 'dark', ['dark', 'light', 'system']);
-  density = read(densityKey, 'comfortable', ['comfortable', 'compact']);
-  motion = read(motionKey, 'system', ['system', 'reduce']);
-  layout = read(layoutKey, 'auto', ['auto', 'wide', 'focus']);
+  loadPreferences();
   for (const query of [darkQuery, motionQuery]) {
     if (typeof query?.addEventListener === 'function') query.addEventListener('change', render);
     else if (typeof query?.addListener === 'function') query.addListener(render);
   }
   window.addEventListener('storage', event => {
     if (event.key !== null && ![themeKey, densityKey, motionKey, layoutKey].includes(event.key)) return;
-    const themeFallback = event.key === null ? 'dark' : theme;
-    const densityFallback = event.key === null ? 'comfortable' : density;
-    theme = read(themeKey, themeFallback, ['dark', 'light', 'system']);
-    density = read(densityKey, densityFallback, ['comfortable', 'compact']);
-    motion = read(motionKey, event.key === null ? 'system' : motion, ['system', 'reduce']);
-    layout = read(layoutKey, event.key === null ? 'auto' : layout, ['auto', 'wide', 'focus']);
+    loadPreferences(event.key);
     render();
   });
   window.addEventListener('keydown', event => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'l') return;
     if (event.target?.matches?.('input,textarea,select,[contenteditable="true"]')) return;
     event.preventDefault(); cycleLayout();
-    if (status) status.textContent = '已切换布局模式；可在偏好中心查看当前值。';
+    if (status && !persistenceFailures.size) status.textContent = '已切换布局模式；可在偏好中心查看当前值。';
   });
   window.SubHubPanelPreferences = Object.freeze({
     bind(value) { dependencies = value || {}; render(); },

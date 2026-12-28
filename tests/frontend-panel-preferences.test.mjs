@@ -76,6 +76,43 @@ test('unavailable storage keeps theme and density usable for the current page', 
   assert.equal(view.api.setDensity('tiny'), false);
 });
 
+test('a partial quota failure stays visible through import and unrelated changes until the failed key saves', () => {
+  const values = new Map([['subhub_theme', 'dark']]);
+  const view = fixture(values), status = view.root.children[2];
+  const write = values.set;
+  values.set = function (key, value) {
+    if (key === 'subhub_theme') throw new Error('test-quota');
+    return write.call(this, key, value);
+  };
+  view.api.previewImport(JSON.stringify({ version: 2, preferences: { theme: 'light', density: 'compact', language: 'en', motion: 'reduce' } }));
+  assert.equal(view.api.applyImport(), true);
+  assert.equal(view.api.getEffectiveTheme(), 'light');
+  assert.equal(values.get('subhub_theme'), 'dark');
+  assert.equal(values.get('subhub_motion'), 'reduce');
+  assert.match(status.textContent, /无法保存/);
+  values.set('subhub_density', 'comfortable');
+  view.listeners.get('storage')({ key: 'subhub_density' });
+  assert.equal(view.body.dataset.density, 'comfortable');
+  assert.equal(view.api.getEffectiveTheme(), 'light');
+  view.api.setLayout('wide');
+  assert.match(status.textContent, /无法保存/);
+  values.set = write;
+  view.api.setTheme('light');
+  assert.equal(fixture(values).api.getEffectiveTheme(), 'light');
+  assert.doesNotMatch(status.textContent, /无法保存/);
+});
+
+test('reset and layout shortcut do not overwrite a failed storage warning', () => {
+  const view = fixture(new Map(), true), status = view.root.children[2];
+  view.api.setDensity('compact');
+  view.api.resetPreferences();
+  assert.equal(view.body.dataset.density, 'comfortable');
+  assert.match(status.textContent, /无法保存/);
+  view.listeners.get('keydown')({ key: 'l', ctrlKey: true, preventDefault() {} });
+  assert.equal(view.api.getLayout(), 'wide');
+  assert.match(status.textContent, /无法保存/);
+});
+
 test('external preference changes update controls and invalid persisted values use safe defaults', () => {
   const values = new Map([['subhub_theme', '<img>'], ['subhub_density', 'smallest']]);
   const view = fixture(values);
@@ -90,6 +127,26 @@ test('external preference changes update controls and invalid persisted values u
   view.listeners.get('storage')({ key: null });
   assert.equal(view.classes.has('light'), false);
   assert.equal(view.body.dataset.density, 'comfortable');
+});
+
+test('removed and malformed preferences match a fresh load and a clear resolves outstanding write failures', () => {
+  const values = new Map([['subhub_theme', 'light'], ['subhub_density', 'compact'], ['subhub_motion', 'reduce'], ['subhub_layout_mode', 'wide']]);
+  const view = fixture(values);
+  for (const key of [...values.keys()]) {
+    if (key === 'subhub_theme' || key === 'subhub_motion') values.delete(key);
+    else values.set(key, 'test-invalid');
+    view.listeners.get('storage')({ key });
+    const reloaded = fixture(values);
+    assert.equal(JSON.stringify(view.api.snapshot()), JSON.stringify(reloaded.api.snapshot()));
+    assert.equal(view.api.getLayout(), reloaded.api.getLayout());
+  }
+  values.set = () => { throw new Error('test-quota'); };
+  view.api.setTheme('light');
+  assert.match(view.root.children[2].textContent, /无法保存/);
+  values.clear();
+  view.listeners.get('storage')({ key: null });
+  assert.equal(view.api.getEffectiveTheme(), 'dark');
+  assert.doesNotMatch(view.root.children[2].textContent, /无法保存/);
 });
 
 test('the module mounts into a caller-selected settings location without duplicating controls', () => {
