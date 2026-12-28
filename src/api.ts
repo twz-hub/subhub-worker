@@ -2,7 +2,7 @@ import type { Context, Env, Handler } from './types';
 import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, previewSubscriptionContent,
   releaseLease, setSettings, SubscriptionSyncPreviewStaleError, SubscriptionSyncStateError, SUBSCRIPTION_SYNC_PREVIEW_LIMITS, syncSubscription,
   syncSubscriptionContent, updateNode } from './store';
-import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
+import { countryLabel, detectCountry, fingerprint, normalizeNodeName, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { exportPreflight, negotiateExport, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
 import { migrateExportClientProfile, parseExportNegotiation } from './export-client-profiles';
@@ -3193,7 +3193,7 @@ const routes: Record<string, Handler> = {
     ? ok({ advanced: false, cloud_managed: true, runtime: await runtime(ctx.env) })
     : ok(await advanceChecks(ctx.env)),
   'POST /api/nodes/rename': async ctx => {
-    const name = str(ctx.data.name).trim().slice(0, 256), nodeId = str(ctx.data.id);
+    const name = normalizeNodeName(str(ctx.data.name).trim()), nodeId = str(ctx.data.id);
     if (!name || !await findNode(ctx.env, nodeId)) return fail('节点不存在或名称为空');
     const country = detectCountry(name);
     await updateNode(ctx.env, nodeId, { name, country }); return ok({ country });

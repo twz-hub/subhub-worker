@@ -56,7 +56,8 @@ export function validRequiredFields(detail: Record<string, any>, allowMissingCre
 
 export function validTlsAndTransportFields(detail: Record<string, any>): boolean {
   const textOrAbsent = (value: unknown) => value == null || typeof value === 'string';
-  const serverNameOrAbsent = (value: unknown) => value == null || typeof value === 'string' && !value.includes(':');
+  const serverNameOrAbsent = (value: unknown) => value == null || value === '' || typeof value === 'string' &&
+    !value.includes(':') && !value.includes('%') && normalizeSubscriptionServer(value) === value;
   if (['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(detail.type) && detail.tls === false) return false;
   if (!serverNameOrAbsent(detail.sni) || !serverNameOrAbsent(detail.servername)) return false;
   if (!textOrAbsent(detail['client-fingerprint'])) return false;
